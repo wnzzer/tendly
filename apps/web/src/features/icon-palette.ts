@@ -10,6 +10,9 @@ export const ICON_PALETTE = {
   blue: "#326EB4",
   rose: "#B54E65",
   slate: "#708797",
+  // Codex's blue-violet and Antigravity's Google blue, darkened for text.
+  indigo: "#4A52D9",
+  azure: "#2C6BD1",
 } as const;
 
 /**

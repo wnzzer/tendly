@@ -1,6 +1,6 @@
 # Third-party brand vectors
 
-Claude asterisk and OpenAI knot paths are sourced from `@lobehub/icons-static-svg@1.95.0` ([LobeHub Icons](https://github.com/lobehub/lobe-icons)). Codex is identified with the OpenAI mark **and the Codex text label**; this does not claim a distinct official Codex logo or any endorsement. Antigravity's mark is from `@lobehub/icons-static-svg@1.106.0`. Pi's mark is the shape of the logo pi.dev publishes (`https://pi.dev/logo-auto.svg`), redrawn in one colour at icon size. Brand trademarks remain their owners' property.
+The Claude asterisk path is sourced from `@lobehub/icons-static-svg@1.95.0` ([LobeHub Icons](https://github.com/lobehub/lobe-icons)) and drawn in its brand colour (`claude-color`). Codex's mark and its gradient are from `@lobehub/icons-static-svg@1.107.0` (`codex`, `codex-color`). Antigravity's outline is from `@lobehub/icons-static-svg@1.106.0`; its colours follow `antigravity-color` from 1.107.0, redrawn with radial gradients instead of that file's blur filters. Pi's mark is the shape of the logo pi.dev publishes (`https://pi.dev/logo-auto.svg`), redrawn in one colour at icon size. These identify the clients Tendly runs and claim no endorsement. Brand trademarks remain their owners' property.
 
 MIT License
 

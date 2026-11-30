@@ -139,12 +139,12 @@
   --term-armed: #2a4f48;
   --claude: #b75b27;
   --claude-soft: #fff0e5;
-  --codex: #7552b8;
-  --codex-soft: #f0e9ff;
+  --codex: #4a52d9;
+  --codex-soft: #eceeff;
   --pi: #326eb4;
   --pi-soft: #e8f0fa;
-  --gemini: #0c8376;
-  --gemini-soft: #e5f4f1;
+  --gemini: #2c6bd1;
+  --gemini-soft: #e8f0fe;
   /* How strongly a pastel tint shows: full on light surfaces, a trace on dark. */
   --tint-mix: 100%;
   /* Chart series, validated as a set (adjacent CVD and contrast) for these surfaces. */
@@ -294,12 +294,12 @@
     --code-selection: #3b8fd966;
     --claude: #e3905e;
     --claude-soft: #3a2519;
-    --codex: #ad91ec;
-    --codex-soft: #2a2242;
+    --codex: #9ea6ff;
+    --codex-soft: #23264a;
     --pi: #7fb0ea;
     --pi-soft: #1c2a3d;
-    --gemini: #5cc2b4;
-    --gemini-soft: #15302c;
+    --gemini: #7eaaff;
+    --gemini-soft: #172740;
     --tint-mix: 14%;
     --chart-1: #3987e5;
     --chart-2: #d95926;
@@ -381,12 +381,12 @@
   --code-selection: #3b8fd966;
   --claude: #e3905e;
   --claude-soft: #3a2519;
-  --codex: #ad91ec;
-  --codex-soft: #2a2242;
+  --codex: #9ea6ff;
+  --codex-soft: #23264a;
   --pi: #7fb0ea;
   --pi-soft: #1c2a3d;
-  --gemini: #5cc2b4;
-  --gemini-soft: #15302c;
+  --gemini: #7eaaff;
+  --gemini-soft: #172740;
   --tint-mix: 14%;
   --chart-1: #3987e5;
   --chart-2: #d95926;

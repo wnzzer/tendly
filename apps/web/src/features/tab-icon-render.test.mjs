@@ -59,6 +59,23 @@ test("TabIcon renders the existing official provider vectors with an explicit co
   }
 });
 
+test("each client's mark is drawn in its own colours, with ids no two icons share", async () => {
+  const { h } = await import("vue");
+  const both = await render({
+    render: () => h("div", [h(ProviderIcon, { provider: "gemini" }), h(ProviderIcon, { provider: "gemini" })]),
+  });
+  const ids = [...both.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+  assert.ok(ids.length > 0, "Antigravity's gradients are defined");
+  assert.equal(new Set(ids).size, ids.length, "every gradient id is unique in the page");
+  for (const id of ids) assert.ok(both.includes(`url(#${id})`), `${id} is used`);
+  const codex = await render(ProviderIcon, { provider: "codex" });
+  assert.match(codex, /<linearGradient\b/);
+  assert.match(codex, /data-colors/);
+  assert.ok((await render(ProviderIcon, { provider: "claude_code" })).includes('fill="#D97757"'));
+  // Pi has no colours of its own: one tone, as before.
+  assert.doesNotMatch(await render(ProviderIcon, { provider: "pi" }), /data-colors/);
+});
+
 test("active and inactive session tabs keep their provider colors when selection changes", async () => {
   const panes = [
     pane("claude-tab", "agent_chat", { provider: "claude_code" }),
