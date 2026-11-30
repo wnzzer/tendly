@@ -6,6 +6,7 @@ import {
   GRANT_NOTES,
   foundAction,
   looksLikeInvite,
+  readyToPair,
   remoteState,
   sidebarMachine,
   ticketFromHash,
@@ -31,6 +32,13 @@ test("only a link with an invite code in it is offered for pairing", () => {
   );
   assert.equal(looksLikeInvite("AB12CD34EF56"), false);
   assert.equal(looksLikeInvite(""), false);
+});
+
+test("pairing asks the server once there is an invite link, or an address and a code", () => {
+  assert.equal(readyToPair("https://box.tail1.ts.net/#tendly-pair=AB12", ""), true);
+  assert.equal(readyToPair("192.168.0.5:28789", "AB12"), true);
+  assert.equal(readyToPair("192.168.0.5:28789", "  "), false);
+  assert.equal(readyToPair("  ", "AB12"), false);
 });
 
 test("every grant is named and explained, in both languages, from least to most", () => {

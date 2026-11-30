@@ -2767,7 +2767,11 @@ export const zhCN: Readonly<Record<string, string>> = {
     "在这里生成链接，粘贴到另一台机器的「设置 → 机器」中。链接只能用一次，10 分钟内有效。",
   "Make invite link": "生成邀请链接",
   "Add a machine": "添加机器",
-  "Paste the invite link the other machine made.": "粘贴另一台机器生成的邀请链接。",
+  "Paste the invite link the other machine made, or type its address and the invite code.":
+    "粘贴另一台机器生成的邀请链接，或填写它的地址和邀请码。",
+  "Invite link, or address like 192.168.0.5:28789": "邀请链接，或地址如 192.168.0.5:28789",
+  "Invite code": "邀请码",
+  "Or type the address and the code there:": "或在那台机器上填写地址和邀请码：",
   "What it may do here": "它在本机可以做什么",
   "Pairing…": "配对中…",
   Pair: "配对",

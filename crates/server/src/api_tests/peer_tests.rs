@@ -216,7 +216,8 @@ async fn paired(
         here.app(),
         "POST",
         "/api/peers",
-        json!({ "invite": format!("http://{address}/#tendly-pair={code}"), "grant": "view" }),
+        // The address as typed off a LAN, no scheme, and the code apart.
+        json!({ "address": address.to_string(), "code": code.to_lowercase(), "grant": "view" }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{peer}");

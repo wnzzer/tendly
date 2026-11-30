@@ -7,13 +7,13 @@ import {
   GRANTS,
   GRANT_LABELS,
   GRANT_NOTES,
-  addPeer,
   discoverPeers,
   foundAction,
   invitePeer,
   looksLikeInvite,
+  requestPairing,
+  readyToPair,
   openPeer,
-  pairOnTailnet,
   peerSessions,
   readPeers,
   regrantPeer,
@@ -56,9 +56,10 @@ const invite = ref<Invite>(),
   inviting = ref(false);
 // Adding: the link another machine made.
 const link = ref(""),
+  code = ref(""),
   addError = ref(""),
   adding = ref(false);
-const linkOk = computed(() => looksLikeInvite(link.value));
+const linkOk = computed(() => readyToPair(link.value, code.value));
 /**
  * A link to a tailnet name opens only while Tailscale runs here, on the same
  * tailnet. When it does not, pairing cannot work, and a line of the server's
@@ -67,7 +68,8 @@ const linkOk = computed(() => looksLikeInvite(link.value));
  */
 const linkHost = computed(() => {
   try {
-    return new URL(link.value.trim()).hostname.toLowerCase();
+    const typed = link.value.trim();
+    return new URL(typed.includes("://") ? typed : `http://${typed}`).hostname.toLowerCase();
   } catch {
     return "";
   }
@@ -150,8 +152,9 @@ async function pair() {
   adding.value = true;
   addError.value = "";
   try {
-    await addPeer(link.value.trim(), here.value);
+    await requestPairing({ address: link.value, code: code.value, grant: here.value });
     link.value = "";
+    code.value = "";
     tailnetUnknownHere.value = false;
     await load(true);
   } catch (cause) {
@@ -261,7 +264,7 @@ async function pairWith(machine: Discovered) {
       pairErrors.value[machine.url] = tailnet.value?.problem?.detail ?? t("Remote access did not turn on here.");
       return;
     }
-    await pairOnTailnet(machine.url, here.value, there.value);
+    await requestPairing({ address: machine.url, grant: here.value, asked: there.value });
     machine.paired = true;
     await load(true);
   } catch (cause) {
@@ -519,6 +522,10 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             <div v-if="invite" class="machine-invite">
               <code>{{ invite.link }}</code><CopyButton :text="invite.link" :label="t('Copy link')" />
             </div>
+            <p v-if="invite" class="machine-hint">
+              {{ t("Or type the address and the code there:") }}
+              <code>{{ invite.url }}</code> · <code>{{ invite.code }}</code>
+            </p>
             <p v-if="inviteError" class="inline-error" role="alert">
               {{ inviteError }}
               <button type="button" class="link-button" @click="emit('remote')">{{ t("Remote access") }}</button>
@@ -526,15 +533,28 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
           </div>
           <div class="machine-invite-side">
             <strong>{{ t("Use a link from there") }}</strong>
-            <p class="machine-hint">{{ t("Paste the invite link the other machine made.") }}</p>
+            <p class="machine-hint">
+              {{ t("Paste the invite link the other machine made, or type its address and the invite code.") }}
+            </p>
             <div class="machine-link-row">
               <input
                 v-model="link"
                 class="machine-link"
-                type="url"
+                type="text"
                 spellcheck="false"
                 autocomplete="off"
-                placeholder="https://…#tendly-pair=…"
+                :placeholder="t('Invite link, or address like 192.168.0.5:28789')"
+                @keydown.enter="linkOk && !adding && pair()"
+              />
+              <input
+                v-if="!looksLikeInvite(link)"
+                v-model="code"
+                class="machine-code"
+                type="text"
+                spellcheck="false"
+                autocomplete="off"
+                :aria-label="t('Invite code')"
+                :placeholder="t('Invite code')"
                 @keydown.enter="linkOk && !adding && pair()"
               />
               <button
@@ -973,7 +993,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   height: 28px;
   font-size: var(--text-xs);
 }
-.machine-link {
+.machine-link,
+.machine-code {
   width: 100%;
   min-width: 0;
   height: 32px;
@@ -985,7 +1006,14 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   font-size: var(--text-xs);
   color: var(--ink);
 }
+.machine-code {
+  flex: 0 0 9.5em;
+  width: 9.5em;
+  font-family: var(--font-mono, monospace);
+  text-transform: uppercase;
+}
 .machine-link:focus-visible,
+.machine-code:focus-visible,
 .machine-card select:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;

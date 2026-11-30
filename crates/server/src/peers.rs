@@ -458,20 +458,59 @@ fn base_url(raw: &str) -> Result<url::Url> {
     Ok(url)
 }
 
-/// An invite link split into the address to call and the code to give it.
-fn parse_invite(link: &str) -> Result<(url::Url, String)> {
-    let parsed =
-        url::Url::parse(link.trim()).map_err(|_| ApiError::bad("That is not an invite link"))?;
-    let code = parsed
-        .fragment()
-        .and_then(|fragment| {
-            url::form_urlencoded::parse(fragment.as_bytes())
-                .find(|(key, _)| key == INVITE_FRAGMENT)
-                .map(|(_, value)| value.trim().to_owned())
-        })
+/// Whatever was typed to add a machine, as the address to call and the invite
+/// code to give it, if any. One reading for every way in: an invite link
+/// carries its code in `#tendly-pair=…`; an address typed with the code apart,
+/// `192.168.0.5:28789` and `AB12CD34EF56`, is the same invite; an address with
+/// no code at all is the two-way pairing of one Tailscale account. An address
+/// without a scheme is plain HTTP, as `tendly --lan` serves.
+fn pairing_target(address: &str, code: Option<&str>) -> Result<(url::Url, Option<String>)> {
+    let typed = address.trim();
+    if typed.is_empty() {
+        return Err(ApiError::bad(
+            "Give the other machine's address or invite link",
+        ));
+    }
+    let has_scheme = typed.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    });
+    let raw = if has_scheme {
+        typed.to_owned()
+    } else {
+        format!("http://{typed}")
+    };
+    let url = base_url(&raw)?;
+    let in_link = url::Url::parse(&raw).ok().and_then(|parsed| {
+        url::form_urlencoded::parse(parsed.fragment()?.as_bytes())
+            .find(|(key, _)| key == INVITE_FRAGMENT)
+            .map(|(_, value)| value.trim().to_owned())
+    });
+    let typed_code = code
+        .map(str::trim)
         .filter(|code| !code.is_empty())
-        .ok_or_else(|| ApiError::bad("That link has no invite code in it"))?;
-    Ok((base_url(link)?, code))
+        .map(str::to_owned);
+    let code = match (in_link, typed_code) {
+        (Some(linked), _) if linked.is_empty() => {
+            return Err(ApiError::bad("That link has no invite code in it"));
+        }
+        (Some(linked), Some(typed)) if !linked.eq_ignore_ascii_case(&typed) => {
+            return Err(ApiError::bad(
+                "The link and the code are from different invites",
+            ));
+        }
+        (Some(linked), _) => Some(linked),
+        (None, typed) => typed,
+    };
+    if code
+        .as_deref()
+        .is_some_and(|code| !code.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return Err(ApiError::bad("That is not an invite code"));
+    }
+    Ok((url, code))
 }
 
 fn client() -> reqwest::Client {
@@ -707,13 +746,13 @@ async fn invite(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AddInput {
-    /// The invite link the other machine made.
+    /// The other machine: an invite link it made, or its address. See
+    /// [`pairing_target`] for how each is read.
+    #[serde(default, alias = "invite", alias = "url")]
+    address: String,
+    /// The invite code, when the address came without it.
     #[serde(default)]
-    invite: Option<String>,
-    /// Or its tailnet address, when it is signed in to the same Tailscale
-    /// account as this one.
-    #[serde(default)]
-    url: Option<String>,
+    code: Option<String>,
     /// What that machine may do here.
     grant: Grant,
     /// What this machine may do there; only a machine of the same account
@@ -725,14 +764,7 @@ struct AddInput {
 }
 
 async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Result<Json<Value>> {
-    let (url, code) = match (input.invite.as_deref(), input.url.as_deref()) {
-        (Some(invite), None) => {
-            let (url, code) = parse_invite(invite)?;
-            (url, Some(code))
-        }
-        (None, Some(url)) => (base_url(url)?, None),
-        _ => return Err(ApiError::bad("Give an invite link or a tailnet address")),
-    };
+    let (url, code) = pairing_target(&input.address, input.code.as_deref())?;
     let base = url.to_string();
     // Pairing without an invite is the two-way kind: the other machine has to
     // be able to call back.
@@ -1589,15 +1621,38 @@ mod tests {
     }
 
     #[test]
-    fn an_invite_link_is_its_address_and_its_code() {
-        let (url, code) =
-            parse_invite("https://box.tail1.ts.net/settings/machines#tendly-pair=ab12CD34ef56")
-                .unwrap();
-        assert_eq!(url.as_str(), "https://box.tail1.ts.net/");
-        assert_eq!(code, "ab12CD34ef56");
-        assert!(parse_invite("https://box.tail1.ts.net/").is_err());
-        assert!(parse_invite("not a link").is_err());
-        assert!(parse_invite("ftp://box/#tendly-pair=x").is_err());
+    fn every_way_to_add_a_machine_reads_as_an_address_and_maybe_a_code() {
+        let target = |address: &str, code: Option<&str>| {
+            pairing_target(address, code).map(|(url, code)| (url.to_string(), code))
+        };
+        let link = "https://box.tail1.ts.net/settings/machines#tendly-pair=ab12CD34ef56";
+        let invite = Some("ab12CD34ef56".to_owned());
+        assert_eq!(
+            target(link, None).unwrap(),
+            ("https://box.tail1.ts.net/".into(), invite.clone())
+        );
+        // The code typed apart is the same invite, and agreeing with the link is fine.
+        assert_eq!(target(link, Some(" AB12CD34EF56 ")).unwrap().1, invite);
+        assert!(target(link, Some("OTHER")).is_err());
+        // An address alone, with or without a scheme.
+        assert_eq!(
+            target(" 192.168.0.5:28789 ", Some("X1")).unwrap(),
+            ("http://192.168.0.5:28789/".into(), Some("X1".into()))
+        );
+        assert_eq!(
+            target("[fd00::5]:28789", Some("X1")).unwrap().0,
+            "http://[fd00::5]:28789/"
+        );
+        assert_eq!(
+            target("https://box.tail1.ts.net/", None).unwrap(),
+            ("https://box.tail1.ts.net/".into(), None)
+        );
+        assert_eq!(target("box.tail1.ts.net", Some("  ")).unwrap().1, None);
+        assert!(target("https://box/#tendly-pair=", None).is_err());
+        assert!(target("box", Some("X 1")).is_err());
+        assert!(target("", Some("X1")).is_err());
+        assert!(target("not a link", None).is_err());
+        assert!(target("ftp://box/#tendly-pair=x", None).is_err());
     }
 
     #[test]

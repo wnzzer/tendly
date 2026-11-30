@@ -69,11 +69,14 @@ export interface RemoteSessions {
 const origin = () => (typeof location === "undefined" ? undefined : location.origin);
 export const readPeers = () => request<Peers>("/peers");
 export const invitePeer = (grant: Grant) => request<Invite>("/peers/invite", json("POST", { grant, origin: origin() }));
-export const addPeer = (invite: string, grant: Grant) =>
-  request<Peer>("/peers", json("POST", { invite, grant, origin: origin() }));
-/** Pair with a machine of the same Tailscale account: both grants are decided here. */
-export const pairOnTailnet = (url: string, grant: Grant, asked: Grant) =>
-  request<Peer>("/peers", json("POST", { url, grant, asked, origin: origin() }));
+/**
+ * Pair with another machine, however it was given: an invite link, an address
+ * and the invite code apart (`192.168.0.5:28789` + `AB12CD34EF56`), or the
+ * address alone of a machine of the same Tailscale account, which takes
+ * `asked` as what this one may do there. The server reads them all one way.
+ */
+export const requestPairing = (pairing: { address: string; code?: string; grant: Grant; asked?: Grant }) =>
+  request<Peer>("/peers", json("POST", { ...pairing, origin: origin() }));
 export const regrantPeer = (id: string, grant: Grant) =>
   request<Peer>(`/peers/${encodeURIComponent(id)}`, json("PUT", { grant }));
 export const removePeer = (id: string) => request<void>(`/peers/${encodeURIComponent(id)}`, json("DELETE"));
@@ -176,11 +179,15 @@ export function ticketFromHash(hash: string): string | null {
   const value = new URLSearchParams(hash.replace(/^#/, "")).get(TICKET_FRAGMENT);
   return value?.trim() || null;
 }
-/** Whether a pasted text is an invite link at all, before asking the server. */
+/** Whether a pasted text is an invite link, its code inside, before asking the server. */
 export function looksLikeInvite(text: string): boolean {
   try {
     return new URLSearchParams(new URL(text.trim()).hash.replace(/^#/, "")).has("tendly-pair");
   } catch {
     return false;
   }
+}
+/** Whether what was typed is enough to ask the server: an invite link, or an address and a code. */
+export function readyToPair(address: string, code: string): boolean {
+  return looksLikeInvite(address) || (address.trim() !== "" && code.trim() !== "");
 }
