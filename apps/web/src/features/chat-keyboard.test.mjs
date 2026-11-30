@@ -55,20 +55,36 @@ test("the working indicator actually animates rather than showing three still do
   const markup = markupOf(new URL("./ChatSessionPane.vue", import.meta.url));
   const source = styleOf(new URL("./ChatSessionPane.vue", import.meta.url));
   // "Agent is working" was a static row for long enough to look frozen. The
-  // turning mark is the client's own, so it also says which agent is thinking.
-  assert.match(markup, /class="chat-working-mark" :provider="session\.provider"/);
+  // moving mark is the client's own, so it also says which agent is thinking,
+  // and moves the way its shape suits (clients.ts): a lopsided one turning
+  // only tumbles, so it hops instead.
+  assert.match(markup, /class="chat-working-mark"\s+:data-motion="workingMotion"\s+:provider="session\.provider"/);
   assert.match(source, /\.chat-working-mark\{animation:chat-spin/);
+  assert.match(source, /\.chat-working-mark\[data-motion="hop"\]\{animation:chat-mark-hop var\(--beat,/);
   // Eased, not a constant sweep: a linear spin reads as a loading GIF, so the
   // mark surges and settles twice per turn instead.
   const spin = /@keyframes chat-spin\{[\s\S]*?\n\}/.exec(source)[0];
   assert.ok(spin.split("transform:rotate").length - 1 >= 4, spin);
   assert.doesNotMatch(source, /animation:chat-spin [^;]*linear/);
-  // The label is a sweep of light across the words, the way a running tool
-  // row reads, rather than a fade that could pass for a stuck transition.
-  assert.match(source, /\.chat-working-label\{[^}]*animation:chat-text-shimmer/);
-  // Motion is opt-out, like every other animation in this pane.
+  // The words move with the mark: a wave of letters lifting in the client's
+  // colour, on the mark's beat, rather than a grey sweep on a clock of its own.
+  assert.match(
+    markup,
+    /class="chat-working"\s+:data-motion="workingMotion"\s+:style="clientTone\(session\.provider\)"/,
+  );
+  assert.match(markup, /class="chat-working-letter"\s+aria-hidden="true"/);
+  assert.match(source, /\.chat-working-letter\{[^}]*animation:chat-wave var\(--beat\)/);
+  assert.match(/@keyframes chat-wave\{[\s\S]*?\n\}/.exec(source)[0], /color:color-mix\(in srgb,var\(--client-ink/);
+  // No two keyframes share a name: the later one would silently drive both.
+  const names = [...source.matchAll(/@keyframes ([\w-]+)/g)].map(match => match[1]);
+  assert.equal(new Set(names).size, names.length, names.join(" "));
+  // Motion is opt-out, like every other animation in this pane, the hop
+  // included, whose rule would outrank a bare class.
   const reduced = /@media\(prefers-reduced-motion:reduce\)\{[^}]*\}[^@]*/.exec(source)[0];
-  assert.match(reduced, /\.chat-working-mark,\.chat-working-label\{animation:none\}/);
+  assert.match(
+    reduced,
+    /\.chat-working-mark,\.chat-working-mark\[data-motion="hop"\],\.chat-working-letter\{animation:none\}/,
+  );
 });
 
 test("an open suggestion list takes the arrows, Tab, Enter and Escape, and nothing else", () => {

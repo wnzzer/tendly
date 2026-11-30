@@ -16,7 +16,7 @@ import {
 } from "./api";
 import { placeKey } from "./checkout-place";
 import { backendCapabilities } from "./backend-capabilities";
-import { agentClient } from "./clients";
+import { agentClient, clientTone } from "./clients";
 import { sessionConnections } from "./session-connection";
 import { createSessionStream, type SessionStreamState } from "./session-stream";
 import { onPageReturn } from "./page-return";
@@ -381,6 +381,11 @@ const endpointName = computed(
 );
 /** What this client's headless mode does differently from its terminal, said before the first message. */
 const chatNote = computed(() => agentClient(props.session.provider)?.chatNote);
+const workingMotion = computed(() => agentClient(props.session.provider)?.working ?? "hop");
+const workingLabel = computed(() => {
+  const agent = agentClient(props.session.provider)?.shortLabel;
+  return agent ? t("{agent} is working", { agent }) : t("Agent is working");
+});
 const turnBusy = computed(() => view.value.turn === "running" || view.value.awaitingApproval || !!draft.value.pending);
 // Kept with the draft, like the text, so switching tabs does not drop them.
 const attachments = computed<Attachment[]>({
@@ -2404,10 +2409,26 @@ function keydown(event: KeyboardEvent) {
         </div>
         <p v-else-if="item.type === 'error'" class="chat-alert" role="alert">{{ item.text }}</p>
       </VirtualRows>
-      <div v-if="view.turn === 'running'" class="chat-working">
-        <ProviderIcon class="chat-working-mark" :provider="session.provider" :size="15" /><span
-          class="chat-working-label"
-          >{{ t("Agent is working") }}</span
+      <div
+        v-if="view.turn === 'running'"
+        class="chat-working"
+        :data-motion="workingMotion"
+        :style="clientTone(session.provider)"
+      >
+        <ProviderIcon
+          class="chat-working-mark"
+          :data-motion="workingMotion"
+          :provider="session.provider"
+          :size="15"
+        /><span class="chat-working-label" :aria-label="workingLabel"
+          ><span
+            v-for="(letter, index) in [...workingLabel]"
+            :key="index"
+            class="chat-working-letter"
+            aria-hidden="true"
+            :style="{ '--i': index }"
+            >{{ letter }}</span
+          ></span
         >
       </div>
       <p v-if="draft.pending" class="chat-delivery" role="status">
@@ -2821,9 +2842,12 @@ function keydown(event: KeyboardEvent) {
                 emit('profiles');
               " /></ChipMenu
           ><span v-if="booting" class="chat-boot-chip" role="status"
-            ><ProviderIcon class="chat-working-mark" :provider="session.provider" :size="12" />{{
-              t("Starting…")
-            }}</span
+            ><ProviderIcon
+              class="chat-working-mark"
+              :data-motion="workingMotion"
+              :provider="session.provider"
+              :size="12"
+            />{{ t("Starting…") }}</span
           ><ChatModelChip
             v-if="tunableModel || (mobile && !isPreview)"
             ref="modelMenu"
@@ -3343,16 +3367,71 @@ function keydown(event: KeyboardEvent) {
   transform-origin: 50% 50%;
   will-change: transform;
 }
-.chat-working-label {
-  background: linear-gradient(90deg, var(--muted) 0%, var(--ink) 45%, var(--muted) 100%) 0 0/200% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: chat-text-shimmer 2.2s linear infinite;
+/* The words follow the mark. A lopsided mark hops (a turn would only tumble
+   it) and, as it lands, the hop runs on through the words, letter by letter,
+   each lifting in the client's colour; under a turning mark the same wave
+   rides each surge. One beat for both, so they read as one movement. */
+.chat-working {
+  --beat: 2.2s;
 }
-@keyframes chat-text-shimmer {
-  to {
-    background-position: -200% 0;
+.chat-working[data-motion="spin"] {
+  --beat: 2.6s;
+}
+/* Small, and mostly still: a lift that eases out, a fall that eases in, a
+   landing that gives a little and settles, then half the beat at rest. */
+.chat-working-mark[data-motion="hop"] {
+  animation: chat-mark-hop var(--beat, 2.2s) linear infinite;
+  transform-origin: 50% 100%;
+}
+@keyframes chat-mark-hop {
+  0% {
+    transform: none;
+    animation-timing-function: cubic-bezier(0.4, 0, 0.6, 1);
+  }
+  7% {
+    transform: scale(1.05, 0.95);
+    animation-timing-function: cubic-bezier(0.2, 0.6, 0.35, 1);
+  }
+  21% {
+    transform: translateY(-3.5px) scale(0.98, 1.02);
+    animation-timing-function: cubic-bezier(0.55, 0, 0.8, 0.4);
+  }
+  31% {
+    transform: scale(1.04, 0.96);
+    animation-timing-function: cubic-bezier(0.3, 0, 0.3, 1);
+  }
+  40% {
+    transform: scale(0.99, 1.01);
+    animation-timing-function: ease-in-out;
+  }
+  48%,
+  100% {
+    transform: none;
+  }
+}
+.chat-working-label {
+  display: inline-flex;
+  white-space: pre;
+}
+/* Each letter's light overlaps a few of its neighbours', so the wave reads
+   as a narrow band of colour passing through, not letters blinking one by
+   one, nor the whole line flashing at once. */
+.chat-working-letter {
+  display: inline-block;
+  color: var(--ink-soft);
+  animation: chat-wave var(--beat) ease-in-out infinite;
+  animation-delay: calc(var(--beat) * 0.28 + var(--i) * 60ms);
+}
+@keyframes chat-wave {
+  0%,
+  16%,
+  100% {
+    transform: none;
+    color: var(--ink-soft);
+  }
+  7% {
+    transform: translateY(-1.5px);
+    color: color-mix(in srgb, var(--client-ink, var(--teal)) 78%, var(--ink));
   }
 }
 @keyframes chat-spin {
@@ -3592,7 +3671,8 @@ function keydown(event: KeyboardEvent) {
     scroll-behavior: auto;
   }
   .chat-working-mark,
-  .chat-working-label {
+  .chat-working-mark[data-motion="hop"],
+  .chat-working-letter {
     animation: none;
   }
 }

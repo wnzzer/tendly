@@ -27,6 +27,11 @@ export interface ClientInfo {
   tabTint: string;
   /** The theme token in styles.css that retints its marks: `--{token}` and `--{token}-soft`. */
   colorToken: string;
+  /**
+   * How its mark moves while it works. A mark that is the same all round, as
+   * Claude's asterisk is, turns; a lopsided one turning only tumbles, so it hops.
+   */
+  working: "spin" | "hop";
   /** The permission modes a session can switch between, in menu order. */
   permissionModes: readonly string[];
   /** Whether it asks before running tools at all; one that never does has no permission intent to choose. */
@@ -68,6 +73,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     iconTone: "orange",
     tabTint: "#FFF0E5",
     colorToken: "claude",
+    working: "spin",
     permissionModes: ["ask", "plan", "accept_edits", "danger"],
     approvals: true,
     profilePlan: true,
@@ -99,6 +105,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     iconTone: "indigo",
     tabTint: "#ECEEFF",
     colorToken: "codex",
+    working: "hop",
     permissionModes: ["ask", "danger"],
     approvals: true,
     profilePlan: false,
@@ -124,6 +131,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     iconTone: "blue",
     tabTint: "#E8F0FA",
     colorToken: "pi",
+    working: "hop",
     // The provider Tendly writes for a profile's endpoint (server adapters/pi.rs).
     endpointModelPrefix: "tendly/",
     apis: [
@@ -164,6 +172,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     iconTone: "azure",
     tabTint: "#E8F0FE",
     colorToken: "gemini",
+    working: "hop",
     // `danger` runs agy in its auto mode and Tendly approves what it still asks (server gemini_chat.rs).
     permissionModes: ["ask", "plan", "accept_edits", "danger"],
     approvals: true,
