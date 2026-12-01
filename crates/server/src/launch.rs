@@ -168,6 +168,24 @@ fn configuration_revision(state: &AppState, session: &Session) -> Result<u64, Ap
     }
 }
 
+/// Send a launch through `proxy`, in both cases so an inherited lowercase
+/// variable cannot win, and with no host exemption to slip past it.
+fn route_through(environment: &mut BTreeMap<String, String>, proxy: &str) {
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        environment.insert(key.into(), proxy.to_owned());
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        environment.insert(key.into(), String::new());
+    }
+}
+
 fn build_base(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnSpec, ApiError> {
     if session.native_source_id.is_some() {
         return crate::native_history::resume_spec(state, session, cwd);
@@ -191,6 +209,12 @@ fn build_base(state: &AppState, session: &Session, cwd: PathBuf) -> Result<Spawn
         if let Some(effort) = profile.effort.as_deref() {
             spec.args
                 .extend(crate::adapters::agent(session.provider)?.effort_args(effort));
+        }
+        // An official account's proxy is how it reaches its own service; a
+        // region the service refuses is otherwise all the session sees.
+        if let Some(proxy) = profile.proxy_url.as_deref() {
+            route_through(&mut spec.env, proxy);
+            spec.env_remove.retain(|key| !spec.env.contains_key(key));
         }
         return Ok(spec);
     }
@@ -252,21 +276,8 @@ fn build_base(state: &AppState, session: &Session, cwd: PathBuf) -> Result<Spawn
         {
             args.extend(client.model_args(p, &model));
         }
-        if let Some(proxy) = p.and_then(|p| p.proxy_url.as_ref()) {
-            // Override both cases so an inherited lowercase variable cannot win.
-            for key in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
-                environment.insert(key.into(), proxy.clone());
-            }
-            for key in ["NO_PROXY", "no_proxy"] {
-                environment.insert(key.into(), String::new());
-            }
+        if let Some(proxy) = p.and_then(|p| p.proxy_url.as_deref()) {
+            route_through(&mut environment, proxy);
         }
         client.configure(crate::adapters::EndpointLaunch {
             state,

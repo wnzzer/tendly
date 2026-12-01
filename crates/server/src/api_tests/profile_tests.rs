@@ -335,6 +335,50 @@ async fn claude_plan_mode_is_native_and_codex_does_not_fake_it() {
 }
 
 #[tokio::test]
+async fn an_official_account_proxy_reaches_its_sessions() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let id = register(&f).await;
+    std::fs::create_dir_all(&f.state.state_dir).unwrap();
+    for provider in ["claude_code", "codex", "gemini"] {
+        let (status, account) = call(
+            f.app(),
+            "POST",
+            "/api/accounts",
+            json!({"name":"official","provider":provider}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{account}");
+        let (status, _) = call(
+            f.app(),
+            "POST",
+            &format!("/api/accounts/{}/proxy", account["id"].as_str().unwrap()),
+            json!({"proxy_url":"http://127.0.0.1:7890"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, s) = call(
+            f.app(),
+            "POST",
+            &format!("/api/workspaces/{id}/sessions"),
+            json!({"title":"official","provider":provider,"endpoint_profile_id":account["profile_id"]}),
+        )
+        .await;
+        let record = f
+            .state
+            .store
+            .get_session(s["id"].as_str().unwrap().parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let spec = launch::build(&f.state, &record, f.path.join("repo")).unwrap();
+        for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY"] {
+            assert_eq!(spec.env[key], "http://127.0.0.1:7890", "{provider} {key}");
+        }
+        assert_eq!(spec.env["NO_PROXY"], "", "{provider}");
+        assert!(!spec.env_remove.iter().any(|key| key == "HTTPS_PROXY"));
+    }
+}
+
+#[tokio::test]
 async fn proxy_alias_and_session_model_override_are_snapshotted() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let id = register(&f).await;
