@@ -5,6 +5,7 @@
  * nothing is read out of the brain's replies.
  */
 import type { ProviderKind, Session } from "@tendly/protocol";
+import { ref } from "vue";
 import { json, request } from "./api";
 
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
@@ -104,8 +105,22 @@ export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] 
 
 const base = "/orchestrator";
 export const listBrains = () => request<{ brains: BrainSummary[] }>(`${base}/brains`).then(body => body.brains);
-export const createBrain = (workspaceId: string, provider: ProviderKind) =>
-  request<Session>(`${base}/brains`, json("POST", { workspace_id: workspaceId, provider }));
+export const createBrain = (workspaceId: string, provider: ProviderKind, endpointId?: string | null) =>
+  request<Session>(
+    `${base}/brains`,
+    json("POST", { workspace_id: workspaceId, provider, ...(endpointId && { endpoint_profile_id: endpointId }) }),
+  );
+/**
+ * The brains as last read, shared: the sidebar keeps it fresh, and opening a
+ * session asks it whether that session is a brain, which opens in the super
+ * agent's pane rather than as a plain conversation.
+ */
+export const knownBrains = ref<BrainSummary[]>([]);
+export async function refreshBrains(): Promise<BrainSummary[]> {
+  knownBrains.value = await listBrains();
+  return knownBrains.value;
+}
+export const isBrain = (sessionId: string) => knownBrains.value.some(brain => brain.session.id === sessionId);
 export const listRequirements = (brainId: string) =>
   request<{ requirements: RequirementView[] }>(
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,

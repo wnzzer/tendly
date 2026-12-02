@@ -2923,6 +2923,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   Own: "独立",
   Shared: "共享",
   Interrupt: "中断",
+  "The brain is the conversation below: change its endpoint and model under the message box":
+    "大脑就是下面这段对话：端点和模型在输入框底下换",
   "Unknown endpoint": "未知端点",
   "Who runs {key}": "{key} 由谁执行",
   "In conversations": "会话内容",

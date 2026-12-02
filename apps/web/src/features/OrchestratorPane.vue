@@ -331,13 +331,27 @@ const barSegments = (view: RequirementView) => segments(view.progress).filter(se
 const BRAIN_CLIENTS: ProviderKind[] = ["claude_code", "codex"];
 const setupWorkspace = ref(props.workspaceId ?? props.workspaces[0]?.id ?? "");
 const setupClient = ref<ProviderKind>("claude_code");
+/** Empty: the person's default endpoint for that client. */
+const setupEndpoint = ref("");
+const setupProfiles = computed(() => props.profiles.filter(profile => profile.provider === setupClient.value));
+watch(setupClient, () => (setupEndpoint.value = ""));
+/** The endpoint the brain runs on: the same one its composer shows and changes. */
+const brainEndpoint = computed(() => {
+  const session = brain.value;
+  if (!session) return "";
+  return (
+    props.profiles.find(profile => profile.id === session.endpoint_profile_id)?.name ??
+    session.endpoint_snapshot?.name ??
+    ""
+  );
+});
 const setupError = ref("");
 async function setUp() {
   if (!setupWorkspace.value) return;
   busy.value = "setup";
   setupError.value = "";
   try {
-    emit("brainCreated", await createBrain(setupWorkspace.value, setupClient.value));
+    emit("brainCreated", await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value || null));
   } catch (error) {
     setupError.value = errorMessage(error);
   } finally {
@@ -384,6 +398,13 @@ async function setUp() {
           <ProviderIcon :provider="client" :size="13" />{{ providerLabel(client) }}
         </button>
       </div>
+      <label
+        >{{ t("Endpoint") }}
+        <select v-model="setupEndpoint">
+          <option value="">{{ t("Default endpoint") }}</option>
+          <option v-for="profile in setupProfiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
+        </select></label
+      >
       <button class="primary-button" :disabled="!setupWorkspace || busy === 'setup'" @click="setUp">
         {{ t("Start the super agent") }}
       </button>
@@ -394,10 +415,11 @@ async function setUp() {
       <div class="orch-main">
         <header class="orch-head">
           <span class="orch-title"><span class="orch-star">★</span>{{ t("Super agent") }}</span>
-          <span class="orch-chip"
-            >{{ t("Brain") }} <ProviderIcon :provider="brain.provider" :size="13" />{{
-              providerLabel(brain.provider)
-            }}</span
+          <span
+            class="orch-chip"
+            :title="t('The brain is the conversation below: change its endpoint and model under the message box')"
+            >{{ t("Brain") }} <ProviderIcon :provider="brain.provider" :size="13" />{{ providerLabel(brain.provider)
+            }}<template v-if="brainEndpoint"> · {{ brainEndpoint }}</template></span
           >
           <span class="orch-chip" :title="t('Worker sessions running at once; your own sessions do not count')"
             >{{ t("Slots") }} {{ running }}/{{ slots }}</span

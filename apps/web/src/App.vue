@@ -28,6 +28,7 @@ import HostFilePreview from "./features/HostFilePreview.vue";
 import HostUsage from "./features/HostUsage.vue";
 import { requestJump } from "./features/file-jumps";
 import { requestFind, searchConversations } from "./features/conversation-finds";
+import { isBrain, knownBrains, refreshBrains } from "./features/orchestrator";
 import { resolveWithTerminalCwd } from "./features/terminal-links";
 import { announceFilesChanged, createFileWatch } from "./features/file-watch";
 import { onPageReturn } from "./features/page-return";
@@ -93,6 +94,7 @@ import {
   acceptsScopedPane,
   ephemeralSessionIds,
   withoutDiscardedPanes,
+  withoutBrainTabs,
 } from "./features/pane-context";
 import { lastQuickProvider, planQuickSession, rememberQuickProvider } from "./features/quick-session";
 import { backendCapabilities, setBackendCapabilities, type BackendHealth } from "./features/backend-capabilities";
@@ -506,7 +508,18 @@ watch([sessions, sessionsKnown, canvasRevision, canvasReady], () => {
   const root = withoutDiscardedPanes(layout.value.root, sessions.value);
   if (root !== layout.value.root) layout.value = { ...layout.value, root };
 });
+watch([knownBrains, canvasRevision, canvasReady], () => {
+  if (!canvasReady.value || !knownBrains.value.length) return;
+  const root = withoutBrainTabs(layout.value.root, isBrain);
+  if (root !== layout.value.root) layout.value = { ...layout.value, root };
+});
 function openSession(session: Session) {
+  // The brain is the super agent's conversation: it opens in that pane, never as a plain chat.
+  if (isBrain(session.id)) {
+    sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)];
+    openOrchestrator(session.id);
+    return;
+  }
   if (!workspaces.value.some(workspace => workspace.id === session.workspace_id)) {
     // A session can arrive before its workspace does -- one opened in a
     // worktree made a moment ago, from inside a pane. Fetch it rather than
@@ -1372,6 +1385,8 @@ onUnmounted(() => {
   cancelPrefix();
 });
 onMounted(() => window.addEventListener("keydown", onGlobalKey));
+// Whether a session is a brain decides where it opens; the sidebar keeps this fresh.
+onMounted(() => void refreshBrains().catch(() => undefined));
 onUnmounted(() => window.removeEventListener("keydown", onGlobalKey));
 
 /**

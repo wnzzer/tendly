@@ -125,6 +125,19 @@ export function withoutDiscardedPanes(root: LayoutNode, sessions: readonly Sessi
   for (const pane of gone) root = closePane(root, pane.id);
   return root;
 }
+/**
+ * A brain's conversation lives in the super agent's pane: a plain session tab
+ * on it, left from before or opened elsewhere, is closed, since the pane
+ * already shows the same conversation.
+ */
+export function withoutBrainTabs(root: LayoutNode, isBrain: (sessionId: string) => boolean): LayoutNode {
+  const plain = flattenPanes(root).filter(pane => {
+    const id = paneString(pane, "session_id");
+    return pane.kind !== "orchestrator" && !!id && isBrain(id);
+  });
+  for (const pane of plain) root = closePane(root, pane.id);
+  return root;
+}
 export function acceptsScopedPane(pane: PaneNode, workspaces: Workspace[], sessions: Session[]): boolean {
   // Its workspace is on the machine it came from.
   if (pane.metadata?.remote_session_id) return true;

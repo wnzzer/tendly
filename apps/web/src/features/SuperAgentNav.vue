@@ -6,7 +6,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Workspace } from "@tendly/protocol";
-import { listBrains, superAgentSessionIds, type BrainSummary } from "./orchestrator";
+import { knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{ workspaces: Workspace[] }>();
@@ -16,11 +16,11 @@ const emit = defineEmits<{
   hidden: [ids: string[]];
 }>();
 const { t } = useI18n();
-const brains = ref<BrainSummary[]>([]);
+const brains = knownBrains;
 let timer: ReturnType<typeof setInterval> | undefined;
 async function refresh() {
   try {
-    brains.value = await listBrains();
+    await refreshBrains();
   } catch {
     // An older server has no super agent; the entry still opens its setup.
   }

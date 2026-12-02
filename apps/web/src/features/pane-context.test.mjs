@@ -9,6 +9,8 @@ import {
   renameSessionPanes,
   scopeLegacyLayout,
   sessionPane,
+  orchestratorPane,
+  withoutBrainTabs,
 } from "./pane-context.ts";
 import { applyPreset, dockPane, flattenPanes, projectLayout, validateLayout } from "../layout/layout-engine.ts";
 
@@ -142,4 +144,23 @@ test("cross-workspace docking, presets and responsive tabs retain all operation 
   for (const pane of flattenPanes(projected)) assert.equal(pane.metadata.workspace_id, lookup[pane.id]);
   assert.equal(flattenPanes(root).length, 6);
   assert.equal(validateLayout({ version: 1, root }), true);
+});
+
+test("a brain's conversation is not kept open as a plain tab beside the super agent's pane", () => {
+  const root = {
+    type: "stack",
+    kind: "stack",
+    id: "s",
+    panes: [orchestratorPane("one"), sessionPane(sessions[0]), sessionPane(sessions[1])],
+  };
+  const kept = withoutBrainTabs(root, id => id === "one");
+  assert.deepEqual(
+    flattenPanes(kept).map(pane => (pane.kind === "orchestrator" ? "orchestrator" : pane.metadata.session_id)),
+    ["orchestrator", "two"],
+  );
+  assert.equal(
+    withoutBrainTabs(root, () => false),
+    root,
+    "nothing to close: the same layout",
+  );
 });
