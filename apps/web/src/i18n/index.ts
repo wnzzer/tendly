@@ -2881,7 +2881,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "A coordinating session plans your requirements into tickets and hands them to Claude Code, Codex, Pi and Gemini sessions. You approve each plan before anything starts.":
     "一个调度会话把你的需求拆成工单，派给 Claude Code、Codex、Pi 和 Gemini 会话去做。每份计划都要你批准后才开工。",
   "This super agent's session is gone.": "这个超级 agent 的会话已经不在了。",
-  Brain: "大脑",
+  "New super agent": "新建超级 agent",
   "Start the super agent": "启动超级 agent",
   Tickets: "工单",
   "{count} tickets": "{count} 张单",
@@ -2914,7 +2914,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   Finished: "已结束",
   "Worker sessions running at once; your own sessions do not count": "同时运行的执行会话数；你自己的会话不算",
   "Hide tickets": "收起工单",
-  "Show the super agent's sessions": "显示超级 agent 的会话",
+  "Show the super agent's sessions": "显示其会话",
   "{count} reports": "{count} 条汇报",
   Ticket: "工单",
   Executor: "执行者",
@@ -2923,8 +2923,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   Own: "独立",
   Shared: "共享",
   Interrupt: "中断",
-  "The brain is the conversation below: change its endpoint and model under the message box":
-    "大脑就是下面这段对话：端点和模型在输入框底下换",
+  "The super agent is the conversation below: change its endpoint and model under the message box":
+    "超级 agent 就是下面这段对话：端点和模型在输入框底下换",
   "Unknown endpoint": "未知端点",
   "Who runs {key}": "{key} 由谁执行",
   "In conversations": "会话内容",
@@ -2944,11 +2944,11 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{keys} was not running": "{keys} 没在运行",
   "Select {key}": "选中 {key}",
   "To the selected workers…": "发给选中的执行者…",
-  "Tell the brain what you want done": "告诉大脑你想做什么",
+  "Tell the super agent what you want done": "告诉超级 agent 你想做什么",
   "It splits the work into tickets for you to approve; their reports fold into one line here, the tickets live in the drawer.":
     "它会拆成工单等你批准；执行者的汇报在这里折成一行，工单都在右边抽屉里。",
-  "Tell the brain… a new requirement, a change of priority, a question about a ticket":
-    "对大脑说… 新需求 / 调整优先级 / 追问某张单",
+  "Tell the super agent… a new requirement, a change of priority, a question about a ticket":
+    "对超级 agent 说… 新需求 / 调整优先级 / 追问某张单",
   "Show its sessions in workspaces": "在工作区里显示它的会话",
 };
 

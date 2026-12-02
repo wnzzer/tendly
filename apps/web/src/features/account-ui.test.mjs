@@ -325,6 +325,12 @@ test("a window that has reset counts as unused, and nothing shows without a real
   assert.equal(accountQuota({ status: "signed_out", limits: { primary: { used_percent: 10 } } }, now), undefined);
   assert.equal(accountQuota({ status: "signed_in" }, now), undefined);
   assert.equal(
+    accountQuota({ status: "unknown", limits: { primary: { used_percent: 62 } } }, now).remaining,
+    38,
+    "after a restart, before the sign-in is checked, the last reading still shows",
+  );
+  assert.equal(accountQuota({ status: "error", limits: { primary: { used_percent: 10 } } }, now), undefined);
+  assert.equal(
     accountQuota({ status: "signed_in", limits: { primary: { used_percent: Number.NaN } } }, now),
     undefined,
   );

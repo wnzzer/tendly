@@ -803,14 +803,16 @@ async function newSessionCreated(session: Session) {
   canvas.value?.focusSelected();
 }
 /** The super agent's pane, opened or focused; on one requirement when named. */
-function openOrchestrator(brainId?: string, requirementId?: string) {
+function openOrchestrator(brainId?: string | null, requirementId?: string) {
   if (route.name !== "canvas") void router.push({ name: "canvas" });
   sidebarOpen.value = false;
   const existing = flattenPanes(layout.value.root).find(pane => pane.id === ORCHESTRATOR_PANE_ID);
-  const brain = brainId ?? (existing ? paneString(existing, "brain_session_id") : undefined);
+  // `null` asks for a new one: the pane shows its setup.
+  const brain =
+    brainId === null ? undefined : (brainId ?? (existing ? paneString(existing, "brain_session_id") : undefined));
   canvas.value?.openPane(orchestratorPane(brain, requirementId));
 }
-/** The super agent's first brain, made from its pane: the pane shows it from now on. */
+/** A super agent just made from its pane: the pane shows it from now on. */
 function brainCreated(_paneId: string, session: Session) {
   sessionsRevision++;
   sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)];

@@ -18,6 +18,7 @@ import {
   checkRequirement,
   counts,
   createBrain,
+  superAgentName,
   getSettings,
   saveSettings,
   setExecutor,
@@ -345,13 +346,21 @@ const brainEndpoint = computed(() => {
     ""
   );
 });
+const setupName = ref("");
+const setupWorkspaceName = computed(() => props.workspaces.find(w => w.id === setupWorkspace.value)?.name ?? "");
+/** What the header calls this one: its name, else its workspace's. */
+const title = computed(() => {
+  const session = brain.value;
+  if (!session) return t("Super agent");
+  return superAgentName(session, props.workspaces.find(w => w.id === session.workspace_id)?.name ?? "") || t("Super agent");
+});
 const setupError = ref("");
 async function setUp() {
   if (!setupWorkspace.value) return;
   busy.value = "setup";
   setupError.value = "";
   try {
-    emit("brainCreated", await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value || null));
+    emit("brainCreated", await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value || null, setupName.value));
   } catch (error) {
     setupError.value = errorMessage(error);
   } finally {
@@ -385,7 +394,11 @@ async function setUp() {
           </option>
         </select></label
       >
-      <div class="orch-seg" role="radiogroup" :aria-label="t('Brain')">
+      <label
+        >{{ t("Name") }}
+        <input v-model="setupName" :placeholder="setupWorkspaceName" maxlength="60" @keydown.enter="setUp"
+      /></label>
+      <div class="orch-seg" role="radiogroup" :aria-label="t('Client')">
         <button
           v-for="client in BRAIN_CLIENTS"
           :key="client"
@@ -414,11 +427,15 @@ async function setUp() {
     <template v-else>
       <div class="orch-main">
         <header class="orch-head">
-          <span class="orch-title"><span class="orch-star">★</span>{{ t("Super agent") }}</span>
+          <button class="orch-title" :title="t('Rename')" @click="emit('renameRequest', brain.id)">
+            <span class="orch-star">★</span>{{ title }}
+          </button>
           <span
             class="orch-chip"
-            :title="t('The brain is the conversation below: change its endpoint and model under the message box')"
-            >{{ t("Brain") }} <ProviderIcon :provider="brain.provider" :size="13" />{{ providerLabel(brain.provider)
+            :title="
+              t('The super agent is the conversation below: change its endpoint and model under the message box')
+            "
+            ><ProviderIcon :provider="brain.provider" :size="13" />{{ providerLabel(brain.provider)
             }}<template v-if="brainEndpoint"> · {{ brainEndpoint }}</template></span
           >
           <span class="orch-chip" :title="t('Worker sessions running at once; your own sessions do not count')"
@@ -862,8 +879,24 @@ async function setUp() {
   display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
+  max-width: 260px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
   font-size: var(--text-md);
   font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: text;
+}
+.orch-title:hover {
+  background: var(--fill);
 }
 .orch-chip {
   display: inline-flex;
@@ -1597,7 +1630,8 @@ async function setUp() {
   text-align: left;
 }
 /* As the settings' selects draw it, with the focus on the box itself. */
-.orch-setup select {
+.orch-setup select,
+.orch-setup input {
   width: 100%;
   height: 36px;
   padding: 0 10px;
@@ -1610,10 +1644,15 @@ async function setUp() {
     border-color var(--duration-fast, 0.12s),
     box-shadow var(--duration-fast, 0.12s);
 }
-.orch-setup select:hover {
+.orch-setup input::placeholder {
+  color: var(--faint);
+}
+.orch-setup select:hover,
+.orch-setup input:hover {
   border-color: var(--line-strong);
 }
-.orch-setup select:focus-visible {
+.orch-setup select:focus-visible,
+.orch-setup input:focus-visible {
   outline: none;
   border-color: var(--focus);
   box-shadow: 0 0 0 3px var(--accent-soft);

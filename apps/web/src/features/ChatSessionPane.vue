@@ -870,7 +870,11 @@ function useStarter(prompt: string) {
  */
 /** Who wrote a reply: this session's client, or the one a carried-over reply came from. */
 const authorOf = (item: { provider?: string }) => (item.provider ?? props.session.provider) as ProviderKind;
-const handoffChoices = computed(() => handoffChoicesFor(props.session.provider, props.profiles, t));
+// A super agent stays on its client: handing it to Pi or Gemini would leave a
+// conversation that cannot run the ledger's tools.
+const handoffChoices = computed(() =>
+  orchestrator ? [] : handoffChoicesFor(props.session.provider, props.profiles, t),
+);
 const handoffTarget = ref<HandoffChoice>();
 function pickHandoff(choice: HandoffChoice) {
   endpointMenu.value?.close(true);
@@ -2210,7 +2214,7 @@ function keydown(event: KeyboardEvent) {
         {{ t("Earlier display history was trimmed. Native history remains managed by the official client.") }}
       </p>
       <div v-if="!view.items.length && orchestrator" class="chat-welcome orch-welcome">
-        <h3>{{ t("Tell the brain what you want done") }}</h3>
+        <h3>{{ t("Tell the super agent what you want done") }}</h3>
         <p>
           {{
             t(
@@ -2284,7 +2288,7 @@ function keydown(event: KeyboardEvent) {
         <article v-else-if="item.type === 'message'" :class="['chat-message', item.role]">
           <div class="chat-message-label">
             <ProviderIcon v-if="item.role === 'assistant'" :provider="authorOf(item)" :size="15" /><span>{{
-              item.role === "user" ? t("You") : orchestrator ? t("Brain") : providerLabel(authorOf(item))
+              item.role === "user" ? t("You") : orchestrator ? t("Super agent") : providerLabel(authorOf(item))
             }}</span
             ><em
               v-if="item.steered"
@@ -2797,7 +2801,7 @@ function keydown(event: KeyboardEvent) {
                 ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
                 : t('Agent is working — what you send goes after this turn')
               : orchestrator
-                ? t('Tell the brain… a new requirement, a change of priority, a question about a ticket')
+                ? t('Tell the super agent… a new requirement, a change of priority, a question about a ticket')
                 : mobile
                   ? t('Message {provider}…', { provider: providerLabel(session.provider) })
                   : t('Ask your agent to build, explore, or fix something…')

@@ -55,7 +55,7 @@ const props = withDefaults(
 );
 const emit = defineEmits<{
   /** The super agent's pane, on one brain and requirement when named. */
-  openOrchestrator: [brainId?: string, requirementId?: string];
+  openOrchestrator: [brainId?: string | null, requirementId?: string];
   branchSwitched: [id: string];
   selectWorkspace: [id: string];
   openSession: [session: Session];

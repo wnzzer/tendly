@@ -398,14 +398,16 @@ export interface AccountQuota {
 
 /**
  * What an endpoint chip shows for an official account: the remaining share of
- * its tightest window. Nothing for an account that is not signed in or has
+ * its tightest window. Nothing for an account signed out or failing, or one that has
  * reported no window, rather than a figure that looks like an empty allowance.
  */
 export function accountQuota(
   account: Pick<AccountView, "status" | "limits">,
   now = Date.now(),
 ): AccountQuota | undefined {
-  if (account.status !== "signed_in") return undefined;
+  // "unknown" is how every account starts after a restart, before anyone
+  // checks its sign-in; the figures it last read are still the best there is.
+  if (account.status !== "signed_in" && account.status !== "unknown") return undefined;
   let tightest: AccountQuota | undefined;
   for (const slot of ["primary", "secondary"] as const) {
     const limit = account.limits?.[slot],

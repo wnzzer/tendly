@@ -1174,6 +1174,9 @@ struct BrainInput {
     #[serde(default = "default_brain")]
     provider: ProviderKind,
     endpoint_profile_id: Option<Uuid>,
+    /** What the person calls it, when there are several. */
+    #[serde(default)]
+    title: Option<String>,
 }
 fn default_brain() -> ProviderKind {
     ProviderKind::ClaudeCode
@@ -1195,10 +1198,17 @@ async fn create_brain(
         Some(id) => id,
         None => crate::agent_sessions::default_endpoint(&state, input.provider).await?,
     };
+    let title = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("Super agent")
+        .to_owned();
     let create: crate::CreateSession = serde_json::from_value(json!({
         "interaction_mode": "structured",
         "provider": input.provider,
-        "title": "Super agent",
+        "title": title,
         "endpoint_profile_id": endpoint,
         "ephemeral": false,
     }))

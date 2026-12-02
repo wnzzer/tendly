@@ -105,11 +105,25 @@ export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] 
 
 const base = "/orchestrator";
 export const listBrains = () => request<{ brains: BrainSummary[] }>(`${base}/brains`).then(body => body.brains);
-export const createBrain = (workspaceId: string, provider: ProviderKind, endpointId?: string | null) =>
+export const createBrain = (
+  workspaceId: string,
+  provider: ProviderKind,
+  endpointId?: string | null,
+  title?: string,
+) =>
   request<Session>(
     `${base}/brains`,
-    json("POST", { workspace_id: workspaceId, provider, ...(endpointId && { endpoint_profile_id: endpointId }) }),
+    json("POST", {
+      workspace_id: workspaceId,
+      provider,
+      ...(endpointId && { endpoint_profile_id: endpointId }),
+      ...(title?.trim() && { title: title.trim() }),
+    }),
   );
+/** A super agent's name: the one the person gave it, else its workspace's. */
+export function superAgentName(session: Session, workspaceName: string): string {
+  return session.title && session.title !== "Super agent" ? session.title : workspaceName;
+}
 /**
  * The brains as last read, shared: the sidebar keeps it fresh, and opening a
  * session asks it whether that session is a brain, which opens in the super

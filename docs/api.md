@@ -47,7 +47,7 @@ POST /api/orchestrator/tickets/:id/acceptance/:index      [{met}]
 POST /api/orchestrator/tickets/:id/cancel
 PUT  /api/orchestrator/tickets/:id/executor {provider,endpoint_id?}  (409 once started; no endpoint_id: the default)
 GET  /api/orchestrator/brains                             -> {brains:[{session,running,waiting,requirements,worker_session_ids}]}
-POST /api/orchestrator/brains {workspace_id,provider?,endpoint_profile_id?}  -> 201 session (role brain; claude_code by default)
+POST /api/orchestrator/brains {workspace_id,provider?,endpoint_profile_id?,title?}  -> 201 session (role brain; claude_code by default; several may run, sharing the slots)
 GET  /api/orchestrator/settings                           -> {slots,per_requirement,per_endpoint,paused}
 PUT  /api/orchestrator/settings {slots,per_requirement?,per_endpoint?,paused?}
 ```

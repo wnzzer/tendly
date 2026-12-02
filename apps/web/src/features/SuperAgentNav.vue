@@ -6,12 +6,13 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Workspace } from "@tendly/protocol";
-import { knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
+import { knownBrains, refreshBrains, superAgentName, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{ workspaces: Workspace[] }>();
 const emit = defineEmits<{
-  open: [brainId?: string, requirementId?: string];
+  /** `null`: set up a new one. */
+  open: [brainId?: string | null, requirementId?: string];
   /** The sessions the workspace lists should leave out: the super agent's, unless shown. */
   hidden: [ids: string[]];
 }>();
@@ -59,6 +60,8 @@ function toggleSessions() {
 const owned = computed(() => superAgentSessionIds(brains.value));
 watch([owned, showSessions], () => emit("hidden", showSessions.value ? [] : owned.value), { immediate: true });
 const workspaceName = (id: string) => props.workspaces.find(workspace => workspace.id === id)?.name ?? "";
+const nameOf = (brain: (typeof brains.value)[number]) =>
+  superAgentName(brain.session, workspaceName(brain.session.workspace_id)) || t("Super agent");
 </script>
 
 <template>
@@ -70,7 +73,11 @@ const workspaceName = (id: string) => props.workspaces.find(workspace => workspa
     </button>
     <template v-for="brain in brains" :key="brain.session.id">
       <button v-if="brains.length > 1" class="sa-brain" @click="emit('open', brain.session.id)">
-        {{ workspaceName(brain.session.workspace_id) || brain.session.title }}
+        <span class="sa-req-name">{{ nameOf(brain) }}</span>
+        <span class="sa-counts"
+          ><span v-if="brain.running" class="run">● {{ brain.running }}</span
+          ><span v-if="brain.waiting" class="wait">◐ {{ brain.waiting }}</span></span
+        >
       </button>
       <button
         v-for="requirement in brain.requirements"
@@ -90,11 +97,14 @@ const workspaceName = (id: string) => props.workspaces.find(workspace => workspa
         <span v-else class="sa-pct">{{ Math.round(requirement.progress.estimate * 100) }}%</span>
       </button>
     </template>
-    <button v-if="owned.length" class="sa-toggle" role="switch" :aria-checked="showSessions" @click="toggleSessions">
-      <span :class="['sa-switch', { on: showSessions }]" />{{ t("Show the super agent's sessions") }} ({{
-        owned.length
-      }})
-    </button>
+    <div v-if="brains.length" class="sa-foot">
+      <button v-if="owned.length" class="sa-toggle" role="switch" :aria-checked="showSessions" @click="toggleSessions">
+        <span :class="['sa-switch', { on: showSessions }]" />{{ t("Show the super agent's sessions") }} ({{
+          owned.length
+        }})
+      </button>
+      <button class="sa-new" :title="t('New super agent')" @click="emit('open', null)">+ {{ t("New") }}</button>
+    </div>
   </nav>
 </template>
 
@@ -116,6 +126,37 @@ const workspaceName = (id: string) => props.workspaces.find(workspace => workspa
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+.sa-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 8px 0;
+}
+.sa-new {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  color: var(--muted) !important;
+  font-size: var(--text-xs) !important;
+}
+.sa-new:hover {
+  background: var(--fill) !important;
+  color: var(--accent-ink) !important;
+}
+.sa-counts {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.sa-counts .run {
+  color: var(--accent-ink);
+}
+.sa-counts .wait {
+  color: var(--warn-ink);
 }
 .sa-h {
   display: flex;
@@ -208,7 +249,7 @@ const workspaceName = (id: string) => props.workspaces.find(workspace => workspa
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 8px 0;
+  min-width: 0;
   padding: 2px 0;
   color: var(--faint) !important;
   font-size: var(--text-xs) !important;

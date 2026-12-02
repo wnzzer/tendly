@@ -655,6 +655,18 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
     let (_, listed) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
     assert_eq!(listed["brains"][0]["session"]["id"], brain["id"]);
     assert_eq!(listed["brains"][0]["running"], 0);
+    // A second one, named, beside the first.
+    let (code, second) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({ "workspace_id": workspace.id, "title": "  Docs  " }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{second}");
+    assert_eq!(second["title"], "Docs");
+    let (_, listed) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    assert_eq!(listed["brains"].as_array().unwrap().len(), 2);
 
     let layout = |brain: Value| {
         json!({"layout":{"version":1,"root":{"type":"stack","kind":"stack","id":"s","panes":[
