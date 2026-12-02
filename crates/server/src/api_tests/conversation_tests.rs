@@ -1502,3 +1502,72 @@ async fn a_worker_whose_turn_ends_without_a_report_is_asked_once() {
     )
     .await;
 }
+
+/// One search across every conversation finds what the person and the agents
+/// said, not tool output or streamed pieces, newest match per session, and
+/// leaves archived sessions out.
+#[tokio::test]
+async fn every_conversation_is_searched_for_what_was_said() {
+    let fixture = chat_fixture();
+    let store = &fixture.state.store;
+    let workspace = store
+        .create_workspace("Search", fixture.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let session = |title: &str| {
+        store
+            .create_session(workspace.id, ProviderKind::ClaudeCode, title)
+            .unwrap()
+            .id
+    };
+    let (talk, tools, archived) = (session("talk"), session("tools"), session("archived"));
+    let say = |id, role: &str, text: &str, delta: bool| {
+        store
+            .append_conversation_event(
+                id,
+                json!({"type":"message","id":format!("{role}{text}"),"role":role,"text":text,"delta":delta}),
+            )
+            .unwrap();
+    };
+    say(talk, "user", "看看小说的进度", false);
+    say(talk, "assistant", "小说", true);
+    say(talk, "assistant", "小说写到第 12 章了", false);
+    store
+        .append_conversation_event(
+            tools,
+            json!({"type":"tool","id":"t","name":"Bash","status":"completed","text":"小说.md"}),
+        )
+        .unwrap();
+    say(archived, "user", "小说的大纲", false);
+    store.set_session_archived(archived, true).unwrap();
+
+    let (status, found) = call(
+        fixture.app(),
+        "GET",
+        "/api/conversations/search?q=%E5%B0%8F%E8%AF%B4",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{found}");
+    assert_eq!(matches[0]["session_id"], talk.to_string());
+    assert_eq!(matches[0]["role"], "assistant");
+    assert_eq!(matches[0]["snippet"], "小说写到第 12 章了");
+    assert_eq!(
+        matches[0]["matches"], 2,
+        "the streamed piece is not counted"
+    );
+
+    let (_, none) = call(
+        fixture.app(),
+        "GET",
+        "/api/conversations/search?q=%25",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        none["matches"],
+        json!([]),
+        "a % is a character, not a pattern"
+    );
+}

@@ -1564,6 +1564,28 @@ async function setUp() {
   font-size: var(--text-xs);
   text-align: left;
 }
+/* As the settings' selects draw it, with the focus on the box itself. */
+.orch-setup select {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  transition:
+    border-color var(--duration-fast, 0.12s),
+    box-shadow var(--duration-fast, 0.12s);
+}
+.orch-setup select:hover {
+  border-color: var(--line-strong);
+}
+.orch-setup select:focus-visible {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
 .orch-error {
   margin: 4px 16px;
   color: var(--danger-ink);

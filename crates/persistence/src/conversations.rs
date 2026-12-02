@@ -93,6 +93,30 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// A conversation where a search across all of them found the words: its
+/// newest match, and how many messages match there.
+#[derive(Debug, Clone)]
+pub struct ConversationMatch {
+    pub session_id: String,
+    pub seq: u64,
+    /// Who said it: `user` or `assistant`.
+    pub role: String,
+    pub snippet: String,
+    pub matches: u64,
+}
+
+/// A query as a LIKE pattern that matches it as written, not as a pattern.
+fn like_pattern(query: &str) -> String {
+    let escaped: String = query
+        .chars()
+        .flat_map(|c| match c {
+            '\\' | '%' | '_' => vec!['\\', c],
+            c => vec![c],
+        })
+        .collect();
+    format!("%{escaped}%")
+}
+
 /// The match with a little on either side, on one line, cut on characters.
 pub fn snippet_of(text: &str, query: &str) -> String {
     const AROUND: usize = 40;
@@ -402,14 +426,7 @@ impl Store {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let escaped: String = query
-            .chars()
-            .flat_map(|c| match c {
-                '\\' | '%' | '_' => vec!['\\', c],
-                c => vec![c],
-            })
-            .collect();
-        let pattern = format!("%{escaped}%");
+        let pattern = like_pattern(query);
         let conn = self.connection.lock().expect("sqlite lock");
         let mut stmt = conn.prepare(
             "SELECT seq,event_json FROM conversation_events WHERE session_id=?1 \
@@ -450,6 +467,52 @@ impl Store {
             }
         }
         Ok(hits)
+    }
+    /// Every conversation that holds the words, in what the person and the
+    /// agents said (not tool output), most recently active first, at most
+    /// `limit`. Archived sessions are left out, as their lists leave them out.
+    /// Matched as written, without regard to case for Latin letters.
+    pub fn search_conversations(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ConversationMatch>> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.connection.lock().expect("sqlite lock");
+        let mut stmt = conn.prepare(
+            "SELECT t.session_id, max(t.seq), count(*) FROM conversation_text t \
+             JOIN sessions s ON s.id = t.session_id \
+             WHERE s.archived_at IS NULL AND t.text LIKE ?1 ESCAPE '\\' \
+             GROUP BY t.session_id ORDER BY max(s.updated_at) DESC LIMIT ?2",
+        )?;
+        let found = stmt
+            .query_map(params![like_pattern(query), limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let mut matches = Vec::with_capacity(found.len());
+        for (session_id, seq, count) in found {
+            let (role, text): (String, String) = conn.query_row(
+                "SELECT role, text FROM conversation_text WHERE session_id=?1 AND seq=?2",
+                params![session_id, seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            matches.push(ConversationMatch {
+                session_id,
+                seq,
+                role,
+                snippet: snippet_of(&text, query),
+                matches: count,
+            });
+        }
+        Ok(matches)
     }
     /// The events after `after`, or `None` when there are more than `limit` --
     /// a view that far behind is better sent the latest page -- or when
@@ -762,6 +825,23 @@ pub(super) fn append(
         "UPDATE conversation_meta SET next_seq=?1 WHERE session_id=?2",
         params![seq + 1, id.to_string()],
     )?;
+    // A finished message is also kept as text, for searching conversations.
+    if event["type"] == "message"
+        && event["delta"].as_bool() != Some(true)
+        && let Some(text) = event["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO conversation_text(session_id,seq,role,text) VALUES (?1,?2,?3,?4)",
+            params![
+                id.to_string(),
+                seq,
+                event["role"].as_str().unwrap_or("user"),
+                text
+            ],
+        )?;
+    }
     // The display window may rotate while a tool waits for input. Keep a
     // separate bounded set of exact native approval cards and current controls.
     let kind = event["type"].as_str().unwrap_or("");

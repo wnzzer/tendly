@@ -10,6 +10,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/sessions/{id}/conversation/search",
             get(search_conversation),
         )
+        .route("/api/conversations/search", get(search_conversations))
 }
 
 /// How many events a page holds: the latest page a view opens with, and the
@@ -74,6 +75,30 @@ async fn search_conversation(
         .map(|hit| json!({"seq":hit.seq,"kind":hit.kind,"id":hit.id,"snippet":hit.snippet}))
         .collect();
     Ok(Json(json!({"hits":hits,"more":more})))
+}
+/// The most conversations one search across them reports.
+const CONVERSATIONS_LIMIT: usize = 50;
+/// The conversations that hold the words, most recently active first: for
+/// each, its newest match with the words around it, and how many there are.
+/// The session's own search then steps through them.
+async fn search_conversations(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>> {
+    if query.q.chars().count() > 200 {
+        return Err(ApiError::bad("A search is at most 200 characters"));
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, CONVERSATIONS_LIMIT);
+    let text = query.q.clone();
+    let found = db(&state, move |s| s.search_conversations(&text, limit)).await?;
+    let matches: Vec<Value> = found
+        .into_iter()
+        .map(|found| {
+            json!({"session_id":found.session_id,"seq":found.seq,"role":found.role,
+                   "snippet":found.snippet,"matches":found.matches})
+        })
+        .collect();
+    Ok(Json(json!({ "matches": matches })))
 }
 /// Which page of a conversation: the latest, or the one before `before`.
 #[derive(Deserialize)]

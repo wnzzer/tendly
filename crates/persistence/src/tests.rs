@@ -939,7 +939,7 @@ fn version_three_migration_preserves_profiles_and_legacy_snapshots() {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            27
+            28
         );
         let current = store.get_endpoint_profile(profile.id).unwrap().unwrap();
         assert!(current.native_config.is_none());
@@ -1329,7 +1329,7 @@ fn version_four_shared_canvas_migration_leaves_legacy_resources_unchanged() {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            27
+            28
         );
         assert!(matches!(
             store.get_session(session_id).unwrap().unwrap().status,
@@ -1377,4 +1377,36 @@ fn shared_canvas_concurrent_writers_cannot_overwrite_the_winning_revision() {
             revision: 1
         }
     );
+}
+
+#[test]
+fn version_twenty_eight_copies_what_was_said_for_search() {
+    let fixture = TempProfileDatabase::new();
+    let id = {
+        let store = Store::open(&fixture.path).unwrap();
+        let workspace = store.create_workspace("fixture", "/fixture").unwrap();
+        let id = store
+            .create_session(workspace.id, ProviderKind::Codex, "s")
+            .unwrap()
+            .id;
+        for event in [
+            serde_json::json!({"type":"message","id":"u","role":"user","text":"find the needle"}),
+            serde_json::json!({"type":"message","id":"a","role":"assistant","text":"nee","delta":true}),
+            serde_json::json!({"type":"message","id":"a","role":"assistant","text":"a needle here","delta":false}),
+            serde_json::json!({"type":"tool","id":"t","name":"Bash","status":"completed","text":"needle.txt"}),
+        ] {
+            store.append_conversation_event(id, event).unwrap();
+        }
+        // As a database from before the table: the events alone.
+        let conn = store.connection.lock().unwrap();
+        conn.execute_batch("DROP TABLE conversation_text; PRAGMA user_version=27;")
+            .unwrap();
+        id
+    };
+    let store = Store::open(&fixture.path).unwrap();
+    let found = store.search_conversations("NEEDLE", 10).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].session_id, id.to_string());
+    assert_eq!(found[0].matches, 2, "the user's and the finished reply");
+    assert_eq!(found[0].role, "assistant");
 }

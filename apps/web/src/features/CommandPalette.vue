@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ProviderKind } from "@tendly/protocol";
 import { fuzzyFilter } from "./fuzzy-search";
 import Icon from "./Icon.vue";
@@ -25,7 +25,12 @@ export interface PaletteItem {
   keywords?: string;
   run: () => void;
 }
-const props = defineProps<{ items: PaletteItem[]; placeholder?: string }>();
+/** `remote`: more to find on the server as the query settles, shown after what matched here. */
+const props = defineProps<{
+  items: PaletteItem[];
+  placeholder?: string;
+  remote?: (query: string) => Promise<PaletteItem[]>;
+}>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
 const query = ref(""),
@@ -44,11 +49,33 @@ const results = computed(() => {
   // Keep the groups together, in the order they first appear.
   const order: string[] = [];
   for (const item of found) if (!order.includes(item.group)) order.push(item.group);
-  return order.flatMap(group => found.filter(item => item.group === group));
+  return [...order.flatMap(group => found.filter(item => item.group === group)), ...remoteItems.value];
 });
-watch(query, () => {
+// What the server found for the query, once typing pauses; a stale answer is dropped.
+const remoteItems = ref<PaletteItem[]>([]),
+  remoteBusy = ref(false);
+let remoteTimer: ReturnType<typeof setTimeout> | undefined,
+  remoteGeneration = 0;
+watch(query, value => {
   active.value = 0;
+  clearTimeout(remoteTimer);
+  const own = ++remoteGeneration;
+  remoteItems.value = [];
+  remoteBusy.value = false;
+  if (!props.remote || !value.trim()) return;
+  remoteTimer = setTimeout(async () => {
+    remoteBusy.value = true;
+    try {
+      const found = await props.remote!(value);
+      if (own === remoteGeneration) remoteItems.value = found;
+    } catch {
+      /* What matched here still stands. */
+    } finally {
+      if (own === remoteGeneration) remoteBusy.value = false;
+    }
+  }, 220);
 });
+onBeforeUnmount(() => clearTimeout(remoteTimer));
 watch(active, async index => {
   await nextTick();
   list.value?.querySelector<HTMLElement>(`[data-index="${index}"]`)?.scrollIntoView({ block: "nearest" });
@@ -122,7 +149,8 @@ const startsGroup = (index: number) => index === 0 || results.value[index - 1]?.
               <kbd v-if="item.hint">{{ item.hint }}</kbd>
             </button>
           </template>
-          <p v-if="!results.length" class="palette-empty">{{ t("Nothing matches “{query}”.", { query }) }}</p>
+          <p v-if="remoteBusy" class="palette-empty">{{ t("Searching conversations…") }}</p>
+          <p v-else-if="!results.length" class="palette-empty">{{ t("Nothing matches “{query}”.", { query }) }}</p>
         </div>
         <footer class="palette-footer">
           <span><kbd>↑</kbd><kbd>↓</kbd> {{ t("to move") }}</span

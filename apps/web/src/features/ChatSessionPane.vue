@@ -111,6 +111,7 @@ import { mentionQuery, applyMention } from "./file-mentions";
 import { createFileSearch } from "./file-search";
 import type { SearchHit } from "./file-search";
 import { useI18n } from "../i18n";
+import { pendingFind, takeFind } from "./conversation-finds";
 import { ORCHESTRATOR_CHAT, isConversation, parseReportBatch, plannedRequirement } from "./orchestrator-chat";
 import OrchestratorReports from "./OrchestratorReports.vue";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
@@ -312,6 +313,18 @@ const {
   },
   t,
 });
+// Opened from a search across conversations: find the same words here, once
+// the conversation has loaded, and land on the newest match.
+watch(
+  [() => pendingFind(props.session.id), () => view.value.items.length],
+  ([query, loaded]) => {
+    if (!query || !loaded) return;
+    takeFind(props.session.id);
+    searchQuery.value = query;
+    openSearch();
+  },
+  { immediate: true },
+);
 // A custom balance or an official allowance moves as turns are spent: read it
 // again when one ends, and when this session first shows such an endpoint
 // (both throttled).

@@ -27,6 +27,7 @@ import type { SettingsSection } from "./router";
 import HostFilePreview from "./features/HostFilePreview.vue";
 import HostUsage from "./features/HostUsage.vue";
 import { requestJump } from "./features/file-jumps";
+import { requestFind, searchConversations } from "./features/conversation-finds";
 import { resolveWithTerminalCwd } from "./features/terminal-links";
 import { announceFilesChanged, createFileWatch } from "./features/file-watch";
 import { onPageReturn } from "./features/page-return";
@@ -1191,6 +1192,34 @@ const paletteItems = computed(() =>
       ? allPaletteItems.value.filter(item => item.id.startsWith("session:")).map(item => ({ ...item, suggested: true }))
       : allPaletteItems.value,
 );
+/**
+ * What was said in conversations, searched on the server once typing pauses.
+ * Choosing one opens the session with its find bar on the words, at the
+ * newest match.
+ */
+async function paletteConversations(query: string): Promise<PaletteItem[]> {
+  if (paletteMode.value === "views") return [];
+  const found = await searchConversations(query);
+  return found.flatMap(match => {
+    const session = sessions.value.find(item => item.id === match.session_id);
+    if (!session) return [];
+    const who = match.role === "user" ? t("You") : providerLabel(session.provider);
+    const more = match.matches > 1 ? ` · ${t("{count} matches", { count: String(match.matches) })}` : "";
+    return [
+      {
+        id: `said:${session.id}`,
+        title: session.title,
+        subtitle: `${who}: ${match.snippet}${more}`,
+        group: t("In conversations"),
+        provider: session.provider,
+        run: () => {
+          requestFind(session.id, query.trim());
+          openSession(session);
+        },
+      },
+    ];
+  });
+}
 const palettePlaceholder = computed(() =>
   paletteMode.value === "views"
     ? t("Go to an open view…")
@@ -2209,6 +2238,7 @@ onUnmounted(() => {
     :key="paletteMode"
     :items="paletteItems"
     :placeholder="palettePlaceholder"
+    :remote="paletteConversations"
     @close="
       closeOverlay(() => {
         paletteOpen = false;
