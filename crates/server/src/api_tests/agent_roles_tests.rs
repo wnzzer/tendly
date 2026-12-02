@@ -349,14 +349,8 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
     let at = |wanted: &str| overrides.iter().rposition(|value| value.as_str() == wanted);
     assert!(at("features.shell_tool=false").is_some(), "{args:?}");
     assert!(at("features.unified_exec=false").is_some(), "{args:?}");
-    // The read-only sandbox comes after any other, so it is the one in force.
-    let read_only = at("sandbox_mode=\"read-only\"").expect("read-only sandbox");
-    assert!(
-        overrides
-            .iter()
-            .rposition(|value| value.starts_with("sandbox_mode="))
-            .is_some_and(|last| last == read_only)
-    );
+    // It may still change code, in the sandbox its permission mode sets.
+    assert!(at("sandbox_mode=\"read-only\"").is_none(), "{args:?}");
     assert!(
         overrides
             .iter()

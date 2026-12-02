@@ -65,7 +65,7 @@ pub fn preamble(role: AgentRole) -> &'static str {
             "You are a worker in work Tendly supervises. Follow the instructions of Tendly's MCP server (tendly), and report with tendly_report whenever how your work stands changes and before every turn ends."
         }
         AgentRole::Brain => {
-            "You are the coordinating session of work Tendly supervises: you plan the work and hand it to worker sessions, and you do not edit files or run commands yourself. Follow the instructions of Tendly's MCP server (tendly)."
+            "You are the coordinating session of work Tendly supervises: you plan the work and hand it to worker sessions rather than doing it yourself. Follow the instructions of Tendly's MCP server (tendly)."
         }
     }
 }

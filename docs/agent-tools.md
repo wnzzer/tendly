@@ -68,7 +68,7 @@ Where a client has the flags, a launch with a role also says so in the client's 
 | Client | Told its role through | Brain |
 | --- | --- | --- |
 | Claude Code | `--append-system-prompt` | `--tools Read,Grep,Glob`: no shell, no edits |
-| Codex | `-c developer_instructions=…` | shell tools off (`features.shell_tool`, `features.unified_exec`) and a read-only sandbox. Codex has no switch for its patch tool, so every edit the brain tries asks you instead |
+| Codex | `-c developer_instructions=…` | shell tools off (`features.shell_tool`, `features.unified_exec`); it keeps its patch tool and may change code, within the sandbox and approvals of its permission mode |
 | Pi | `--append-system-prompt` | cannot be the brain: its tools cannot be taken away |
 | Gemini | the MCP server's instructions only (no prompt flag) | cannot be the brain |
 
