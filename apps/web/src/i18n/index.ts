@@ -2904,7 +2904,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{count} steps left": "还差 {count} 步",
   Slots: "槽位",
   "Plan to approve: {count} tickets": "待批准计划：{count} 张单",
-  Review: "验收",
+  Review: "查看",
   about: "约",
   "Conversation only": "只看对话",
   "With events": "含事件",
