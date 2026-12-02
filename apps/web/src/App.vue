@@ -234,10 +234,39 @@ function openSettings(section: SettingsSection = "preferences") {
   sidebarOpen.value = false;
   void router.push({ name: "settings", params: { section } });
 }
+function openCanvas() {
+  sidebarOpen.value = false;
+  if (route.name !== "canvas") void router.push({ name: "canvas" });
+}
 function openPage(name: "sessions" | "system" | "usage", query?: Record<string, string>) {
+  if (name === "system" || name === "usage") {
+    openSettings(name);
+    return;
+  }
   sidebarOpen.value = false;
   void router.push({ name, query });
 }
+const brandTitle = computed(() =>
+  [
+    "Tendly",
+    instanceLabel.value,
+    serverVersion.value ? t("Tendly {version}", { version: serverVersion.value }) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · "),
+);
+const topCrumbTail = computed(() => {
+  if (page.value === "sessions") return t("All sessions");
+  if (page.value === "settings") {
+    if (settingsRouteSection.value === "usage") return t("Usage");
+    if (settingsRouteSection.value === "system") return t("System");
+    return t("Settings");
+  }
+  if (page.value === "usage") return t("Usage");
+  if (page.value === "system") return t("System");
+  if (focusedPane.value) return paneTitle(focusedPane.value);
+  return undefined;
+});
 /** Back from a page: to wherever you came from inside the app, else the canvas. */
 function leavePage() {
   if (window.history.state?.back) router.back();
@@ -1586,16 +1615,25 @@ onUnmounted(() => {
           @click="toggleSidebar"
         >
           <Icon name="panelLeft" /></button
-        ><span class="brand-mark"><span /></span
-        ><strong :title="serverVersion ? t('Tendly {version}', { version: serverVersion }) : undefined"
-          >Tendly<span v-if="instanceLabel" class="brand-version">{{ instanceLabel }}</span></strong
+        ><button
+          type="button"
+          class="brand-home"
+          :title="brandTitle"
+          :aria-label="t('Workspace canvas')"
+          @click="openCanvas"
         >
+          <span class="brand-mark"><span /></span><strong>Tendly</strong>
+        </button>
       </div>
       <span v-if="mobile && page" class="mobile-title mobile-page-title"
         ><strong>{{
           t(
             page === "settings"
-              ? "Settings"
+              ? settingsRouteSection === "usage"
+                ? "Usage"
+                : settingsRouteSection === "system"
+                  ? "System"
+                  : "Settings"
               : page === "sessions"
                 ? "All sessions"
                 : page === "usage"
@@ -1657,9 +1695,13 @@ onUnmounted(() => {
         :id="`session-actions-${focusedPane.id}`"
       />
       <div class="top-crumb">
-        <span>{{ t("Shared workspace canvas") }}</span><Icon name="chevron" :size="13" /><strong>{{
-          contextWorkspace?.name || t("Your next workspace")
-        }}</strong>
+        <button type="button" class="top-crumb-workspace" @click="openCanvas">
+          {{ contextWorkspace?.name || t("Your next workspace") }}
+        </button>
+        <template v-if="topCrumbTail"
+          ><span class="top-crumb-sep" aria-hidden="true">/</span
+          ><span class="top-crumb-tail">{{ topCrumbTail }}</span></template
+        >
       </div>
       <div class="top-actions">
         <span v-if="loading || !apiOnline" class="connection-badge"
@@ -1679,7 +1721,7 @@ onUnmounted(() => {
         </button>
         <div v-if="workspaces.length" class="new-session-split">
           <button
-            class="primary-button new-session-top"
+            class="secondary-button new-session-top"
             :disabled="!contextWorkspace || quickBusy"
             :aria-label="t('New session')"
             :title="
@@ -1696,7 +1738,7 @@ onUnmounted(() => {
           </button>
           <details v-if="!mobile" class="new-session-more">
             <summary
-              class="primary-button"
+              class="secondary-button"
               :aria-label="t('More ways to start a session')"
               :title="t('More ways to start a session')"
             >
@@ -1815,21 +1857,15 @@ onUnmounted(() => {
           @quick-session="quickSession"
           @load-history="loadHistory"
           @add-workspace="showWorkspace = true"
-          @canvas="
-            sidebarOpen = false;
-            router.push({ name: 'canvas' });
-          "
           @all-sessions="openPage('sessions')"
-          @system="openPage('system')"
-          @usage="openPage('usage')"
           @machines="openSettings('machines')"
           @show-in-sessions="
             (id, archived) => openPage('sessions', { highlight: id, archive: archived ? 'archived' : 'current' })
           "
           :current-page="page ?? 'canvas'"
         />
-        <div v-if="!mobile" class="host-card">
-          <span class="host-symbol"><Icon name="monitor" :size="17" /></span>
+        <button v-if="!mobile" type="button" class="host-card" :title="t('System')" @click="openSettings('system')">
+          <span class="host-symbol"><Icon name="monitor" :size="16" /></span>
           <div class="host-card-text">
             <strong>{{ t("Runs on this machine") }}</strong><small>{{ platformLabel }}</small>
           </div>
@@ -1840,7 +1876,7 @@ onUnmounted(() => {
             :aria-label="apiOnline ? t('Round-trip to host: {ms}', { ms: hostStatus.text }) : t('Offline')"
             ><i class="host-dot" /><span>{{ hostStatus.text }}</span></span
           >
-        </div>
+        </button>
 
         <div v-else class="drawer-footer">
           <div v-if="contextWorkspace" class="drawer-git">
@@ -1874,7 +1910,7 @@ onUnmounted(() => {
             </button>
           </div>
           <div class="drawer-host">
-            <HostUsage v-if="signedIn && !showAuth" :sessions="sessions" @open="openPage('system')" /><span
+            <HostUsage v-if="signedIn && !showAuth" :sessions="sessions" @open="openSettings('system')" /><span
               v-if="layoutTrouble"
               class="danger-text"
               >{{ t("Layout {status}", { status: t(layoutStatus) }) }}</span
@@ -2041,10 +2077,13 @@ onUnmounted(() => {
         <SettingsPage
           v-if="page === 'settings'"
           :profiles="profiles"
+          :sessions="sessions"
+          :workspaces="workspaces"
           :section="settingsRouteSection"
           @back="leavePage"
           @navigate="section => router.replace({ name: 'settings', params: { section } })"
           @changed="refreshProfiles"
+          @open-session="openSession"
         />
         <SessionsPage
           v-else-if="page === 'sessions'"
@@ -2195,7 +2234,7 @@ onUnmounted(() => {
       ><span class="flex-spacer" /><span v-if="canvasReady" :class="{ 'danger-text': layoutTrouble }">{{
         t("Layout {status}", { status: t(layoutStatus) })
       }}</span
-      ><HostUsage v-if="signedIn && !showAuth" :sessions="sessions" @open="openPage('system')" /><span
+      ><HostUsage v-if="signedIn && !showAuth" :sessions="sessions" @open="openSettings('system')" /><span
         class="status-agent-count"
         ><i :class="['state-dot', activeSessions.length ? 'running' : 'stopped']" />{{
           t("{count} active sessions", { count: activeSessions.length })
@@ -2508,6 +2547,10 @@ onUnmounted(() => {
 .new-session-split > .new-session-top {
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
+  border-right: 0;
+  background: var(--surface);
+  border-color: transparent;
+  box-shadow: var(--shadow-sm);
 }
 .new-session-more > summary {
   list-style: none;
@@ -2515,7 +2558,10 @@ onUnmounted(() => {
   padding: 0 7px;
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
-  border-left: 1px solid color-mix(in srgb, var(--on-accent) 25%, transparent);
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
   cursor: pointer;
 }
 .new-session-more > summary::-webkit-details-marker {
@@ -2573,21 +2619,18 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-width: 200px;
-  height: 32px;
+  min-width: 220px;
+  height: 30px;
   padding: 0 6px 0 10px;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  background: color-mix(in srgb, var(--surface) 58%, transparent);
   color: var(--muted);
   font-size: var(--text-sm);
   cursor: pointer;
-  transition:
-    border-color var(--duration-fast),
-    background var(--duration-fast);
+  transition: background var(--duration-fast);
 }
 .topbar-search:hover {
-  border-color: var(--line-strong);
   background: var(--surface);
   color: var(--ink-soft);
 }
@@ -2596,12 +2639,12 @@ onUnmounted(() => {
   text-align: left;
 }
 .topbar-search kbd {
-  padding: 0 5px;
-  border: 1px solid var(--line);
+  padding: 1px 5px;
+  border: 0;
   border-radius: var(--radius-xs);
-  background: var(--surface);
+  background: var(--bg);
   font: var(--text-xs) var(--font-body);
-  color: var(--muted);
+  color: var(--faint);
 }
 @media (max-width: 1100px) {
   .topbar-search {
@@ -2633,10 +2676,10 @@ onUnmounted(() => {
   min-height: 30px;
 }
 .top-actions {
-  gap: 9px;
+  gap: 8px;
 }
 .main-workspace {
-  padding: 10px 12px 0;
+  padding: 0;
 }
 .canvas-compat-notice > span {
   flex: 1;
@@ -2748,8 +2791,8 @@ onUnmounted(() => {
   }
 }
 @media (max-width: 1100px) {
-  .top-crumb > span,
-  .top-crumb > svg {
+  .top-crumb-sep,
+  .top-crumb-tail {
     display: none;
   }
   .connection-badge {
@@ -2758,7 +2801,7 @@ onUnmounted(() => {
 }
 @media (max-width: 700px) {
   .main-workspace {
-    padding: 6px 6px 0;
+    padding: 0;
   }
   .new-session-top > span {
     display: none;

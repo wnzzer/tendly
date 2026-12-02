@@ -64,11 +64,11 @@
   align-items: center;
   min-width: 0;
   gap: 6px;
-  background: var(--sunken);
-  border: 1px solid var(--fill-hover);
-  padding: 7px 8px;
-  border-radius: var(--radius-sm);
-  margin: 5px 12px 11px;
+  background: var(--fill);
+  border: 1px solid transparent;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  margin: 5px 10px 8px;
   color: var(--faint);
   transition:
     border-color var(--duration-fast, 0.12s),

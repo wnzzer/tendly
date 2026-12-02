@@ -16,6 +16,8 @@ export const SETTINGS_SECTIONS = [
   "agents",
   "endpoints",
   "accounts",
+  "usage",
+  "system",
   "remote",
   "machines",
   "updates",
@@ -27,8 +29,9 @@ export const router = createRouter({
   routes: [
     { path: "/", name: "canvas", component: Page },
     { path: "/sessions", name: "sessions", component: Page },
-    { path: "/system", name: "system", component: Page },
-    { path: "/usage", name: "usage", component: Page },
+    // Usage and System now live inside Settings; keep the old addresses redirecting there.
+    { path: "/system", name: "system", redirect: { name: "settings", params: { section: "system" } } },
+    { path: "/usage", name: "usage", redirect: { name: "settings", params: { section: "usage" } } },
     {
       path: "/settings/:section?",
       name: "settings",

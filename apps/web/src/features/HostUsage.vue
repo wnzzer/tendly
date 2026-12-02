@@ -124,12 +124,12 @@ function bytes(value: number) {
   color: var(--muted);
 }
 .host-meter i {
-  --bar: var(--teal);
+  --bar: var(--muted);
   position: relative;
-  width: 34px;
-  height: 4px;
+  width: 28px;
+  height: 3px;
   border-radius: var(--radius-xs);
-  background: var(--fill);
+  background: var(--bg-accent);
   overflow: hidden;
 }
 .host-meter i::after {

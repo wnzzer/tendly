@@ -180,6 +180,7 @@
   --space-6: 24px;
   --space-7: 32px;
   --space-8: 40px;
+  --panel-gap: var(--space-2);
 
   /* --corner-scale grows to 1.25 where the engine draws a superellipse (see
      the @supports block at the end of this file): a continuous corner reads
@@ -203,7 +204,7 @@
   --shadow-card: 0 0 0 1px #141c260a, 0 1px 3px #141c2612, 0 8px 24px #141c260f;
   --shadow-glow: 0 2px 12px var(--accent-glow);
 
-  --topbar-height: 48px;
+  --topbar-height: 44px;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
@@ -815,86 +816,104 @@ svg {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 0 16px;
-  background: var(--glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border-bottom: 1px solid var(--glass-edge);
-  box-shadow: inset 0 1px 0 var(--card-highlight);
+  gap: var(--space-2);
+  padding: 0 var(--panel-gap);
+  background: transparent;
   z-index: 30;
 }
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 205px;
+  gap: 6px;
+  flex-shrink: 0;
 }
-.brand > strong {
-  font-size: var(--text-lg);
+.brand-home {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px 2px 2px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+  transition: background var(--duration-fast);
+}
+.brand-home:hover {
+  background: var(--bg-accent);
+}
+.brand-home > strong {
+  font-size: var(--text-md);
   font-weight: 650;
   letter-spacing: -0.02em;
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 .brand-mark {
-  width: 28px;
-  height: 28px;
-  background: linear-gradient(150deg, var(--accent-hover), var(--accent));
+  width: 26px;
+  height: 26px;
+  background: var(--accent);
   border-radius: var(--radius-sm);
   position: relative;
-  transform: rotate(-3deg);
-  box-shadow:
-    var(--shadow-glow),
-    inset 0 1px 0 #ffffff40;
+  flex-shrink: 0;
 }
 .brand-mark:before,
 .brand-mark:after,
 .brand-mark span {
   position: absolute;
   content: "";
-  background: var(--surface);
+  background: var(--on-accent);
   border-radius: var(--radius-xs);
 }
 .brand-mark:before {
-  width: 16px;
-  height: 4px;
+  width: 14px;
+  height: 3px;
   left: 6px;
   top: 7px;
 }
 .brand-mark:after {
-  width: 4px;
-  height: 15px;
-  left: 12px;
+  width: 3px;
+  height: 13px;
+  left: 11.5px;
   top: 7px;
 }
 .brand-mark span {
   display: none;
 }
-.brand-version {
-  font-size: var(--text-xs);
-  color: var(--faint);
-  font-weight: 500;
-  letter-spacing: 0.3px;
-  padding: 3px 5px;
-  border: 1px solid var(--fill-hover);
-  border-radius: var(--radius-xs);
-}
 .top-crumb {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 7px;
   color: var(--muted);
-  font-size: var(--text-xs);
+  font-size: var(--text-md);
   min-width: 0;
 }
-.top-crumb strong {
-  color: var(--ink-soft);
-  font-weight: 500;
+.top-crumb-workspace {
+  border: 0;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 240px;
+}
+.top-crumb-workspace:hover {
+  background: var(--bg-accent);
+}
+.top-crumb-sep {
+  color: var(--faint);
+  flex-shrink: 0;
+}
+.top-crumb-tail {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .top-actions {
   margin-left: auto;
@@ -1053,13 +1072,14 @@ svg {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Side rails are custom properties so a collapsed panel is one override at
-   every breakpoint instead of a duplicated grid template. */
+/* Side panels sit as --sunken cards on --bg, separated by --panel-gap. Flex
+   lets a collapsed or fixed-position drawer leave without leaving an empty gap. */
 .app-body {
-  --rail-left: 224px;
-  --rail-right: 246px;
-  display: grid;
-  grid-template-columns: var(--rail-left) minmax(0, 1fr) var(--rail-right);
+  --rail-left: 248px;
+  --rail-right: 232px;
+  display: flex;
+  gap: var(--panel-gap);
+  padding: 0 var(--panel-gap);
   flex: 1;
   min-height: 0;
 }
@@ -1068,17 +1088,6 @@ svg {
 }
 .sidebar-collapsed .app-body {
   --rail-left: 0px;
-}
-/* Placed explicitly: a hidden or fixed-position panel leaves the grid, and
-   auto-placement would otherwise slide the canvas into a collapsed rail. */
-.sidebar {
-  grid-column: 1;
-}
-.main-workspace {
-  grid-column: 2;
-}
-.explorer-panel {
-  grid-column: 3;
 }
 @media (min-width: 761px) {
   .sidebar-collapsed .sidebar {
@@ -1089,19 +1098,20 @@ svg {
   position: relative;
   display: flex;
   flex-direction: column;
+  width: var(--rail-left);
+  flex: none;
   min-height: 0;
   min-width: 0;
-  border-right: 1px solid var(--glass-edge);
-  background: var(--glass-side);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  padding: 14px 12px 0;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--sunken);
+  padding: var(--space-2) var(--space-2) 0;
 }
 .sidebar-resizer {
   position: absolute;
-  top: 0;
-  right: -4px;
-  bottom: 0;
+  top: 8px;
+  right: -8px;
+  bottom: 8px;
   width: 8px;
   cursor: col-resize;
   z-index: 5;
@@ -1398,10 +1408,21 @@ svg {
   display: flex;
   align-items: center;
   gap: 9px;
-  border-top: 1px solid var(--glass-edge);
-  margin: 0 -12px;
-  padding: 12px 17px;
+  width: calc(100% + var(--space-4));
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  margin: 0 calc(var(--space-2) * -1);
+  padding: 10px 12px;
   background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: background var(--duration-fast);
+}
+.host-card:hover {
+  background: var(--fill);
 }
 .host-symbol {
   width: 30px;
@@ -1464,7 +1485,8 @@ svg {
 }
 .main-workspace {
   position: relative;
-  padding: 20px 21px 0;
+  flex: 1;
+  padding: 0;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1549,10 +1571,13 @@ svg {
   flex-shrink: 0;
 }
 .explorer-panel {
-  border-left: 1px solid var(--glass-edge);
-  background: var(--glass-side);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  display: flex;
+  flex-direction: column;
+  width: var(--rail-right);
+  flex: none;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--sunken);
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -1560,14 +1585,12 @@ svg {
 .statusbar {
   display: flex;
   align-items: center;
-  gap: 17px;
-  height: 28px;
+  gap: 14px;
+  height: 26px;
   flex-shrink: 0;
-  border-top: 1px solid var(--glass-edge);
-  padding: 0 17px;
-  background: var(--glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  border-top: 0;
+  padding: 0 var(--space-3);
+  background: transparent;
   color: var(--muted);
   font-size: var(--text-xs);
 }
@@ -1835,61 +1858,49 @@ svg {
 }
 @media (min-width: 1500px) {
   .app-body {
-    --rail-left: 242px;
-    --rail-right: 270px;
-  }
-  .main-workspace {
-    padding-left: 27px;
-    padding-right: 27px;
+    --rail-left: 264px;
+    --rail-right: 248px;
   }
 }
 @media (max-width: 1250px) {
   .app-body {
-    --rail-left: 205px;
-    --rail-right: 220px;
-  }
-  .main-workspace {
-    padding: 18px 15px 0;
-  }
-  .brand {
-    min-width: 180px;
-  }
-  .brand-version {
-    display: none;
+    --rail-left: 224px;
+    --rail-right: 212px;
   }
   .topbar {
-    gap: 14px;
-    padding: 0 16px;
+    gap: var(--space-2);
+    padding: 0 var(--panel-gap);
   }
   .top-actions {
-    gap: 9px;
+    gap: 8px;
   }
   .connection-badge {
     font-size: var(--text-xs);
   }
   .top-crumb {
-    font-size: var(--text-xs);
+    font-size: var(--text-sm);
   }
 }
 @media (max-width: 1100px) {
-  /* The explorer leaves the grid and floats over the canvas. */
+  /* The explorer leaves the flex row and floats over the canvas. */
   .app-body {
-    --rail-left: 205px;
+    --rail-left: 216px;
     --rail-right: 0px;
   }
   .explorer-panel {
     position: fixed;
     top: var(--topbar-height);
     right: 0;
-    bottom: 27px;
+    bottom: 26px;
     width: min(310px, 88vw);
+    border-radius: var(--radius-lg) 0 0 var(--radius-lg);
     z-index: 45;
-    box-shadow: -6px 0 30px #2138491a;
+    box-shadow: var(--shadow-lg);
   }
   .explorer-overlay {
     display: block;
     position: fixed;
-    inset: var(--topbar-height) 0 27px;
+    inset: var(--topbar-height) 0 26px;
     border: 0;
     background: color-mix(in srgb, var(--shade) 12%, transparent);
     z-index: 40;
@@ -1897,15 +1908,14 @@ svg {
   .explorer-close {
     display: inline-flex;
   }
-  .brand {
-    min-width: 165px;
-  }
 }
 @media (max-width: 760px) {
   /* Both panels become drawers, so neither holds a column. */
   .app-body {
     --rail-left: 0px;
     --rail-right: 0px;
+    padding: 0;
+    gap: 0;
   }
   .mobile-menu {
     display: inline-flex;
@@ -1915,14 +1925,15 @@ svg {
   }
   .topbar {
     padding: 0 11px;
-    height: 53px;
+    height: 52px;
     gap: 8px;
+    background: var(--sunken);
   }
   .brand {
     min-width: 0;
     gap: 8px;
   }
-  .brand > strong {
+  .brand-home > strong {
     font-size: var(--text-lg);
   }
   .brand-mark {
@@ -1940,13 +1951,14 @@ svg {
   .sidebar {
     position: fixed;
     left: 0;
-    top: 53px;
-    bottom: 27px;
-    width: 248px;
+    top: 52px;
+    bottom: 26px;
+    width: 260px;
     z-index: 45;
+    border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
     transform: translateX(-100%);
     transition: transform 0.2s;
-    box-shadow: 5px 0 20px #243b4c0a;
+    box-shadow: var(--shadow-lg);
   }
   .sidebar.drawer-open {
     transform: translateX(0);
@@ -1954,19 +1966,19 @@ svg {
   .sidebar-overlay {
     display: block;
     position: fixed;
-    inset: 53px 0 27px;
+    inset: 52px 0 26px;
     z-index: 40;
     background: color-mix(in srgb, var(--shade) 17%, transparent);
     border: 0;
   }
   .explorer-panel {
-    top: 53px;
+    top: 52px;
   }
   .explorer-overlay {
-    top: 53px;
+    top: 52px;
   }
   .main-workspace {
-    padding: 16px 10px 0;
+    padding: 0;
   }
   .workspace-heading {
     margin-bottom: 9px;
@@ -2195,9 +2207,10 @@ svg {
 }
 .app-shell.is-mobile .topbar {
   height: calc(52px + env(safe-area-inset-top));
-  padding: env(safe-area-inset-top) 4px 0;
+  padding: env(safe-area-inset-top) 6px 0;
   gap: 2px;
-  border-bottom-color: var(--fill);
+  background: var(--sunken);
+  border-bottom: 0;
 }
 .app-shell.is-mobile .brand {
   flex: none;
@@ -2364,10 +2377,10 @@ svg {
   padding-top: calc(14px + env(safe-area-inset-top));
   border-right: 0;
   border-radius: 0 var(--radius-xl) var(--radius-xl) 0;
-  background: var(--bg-accent);
+  background: var(--sunken);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  box-shadow: 8px 0 40px #1b2a3629;
+  box-shadow: var(--shadow-xl);
   transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .app-shell.is-mobile .sidebar:not(.drawer-open) {
@@ -2391,7 +2404,7 @@ svg {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin: 0 -12px;
+  margin: 0 calc(var(--space-2) * -1);
   padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--border);
   font-size: var(--text-md);

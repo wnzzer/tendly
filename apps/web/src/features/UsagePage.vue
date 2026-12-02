@@ -45,7 +45,7 @@ import {
  * first, then ten figures with their change, then when the work happened.
  * Everything comes from the clients' own logs on this host.
  */
-const props = defineProps<{ sessions: Session[]; workspaces: Workspace[] }>();
+const props = defineProps<{ sessions: Session[]; workspaces: Workspace[]; embedded?: boolean }>();
 const emit = defineEmits<{ back: []; openSession: [session: Session] }>();
 const { t, locale } = useI18n();
 
@@ -343,6 +343,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 <template>
   <PageShell
     named-above
+    :embedded="embedded"
     :title="t('Usage')"
     :subtitle="t('Tokens and cost for every agent client, read from this host\'s own client logs.')"
     @back="emit('back')"
