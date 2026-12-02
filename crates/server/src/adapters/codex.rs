@@ -167,6 +167,31 @@ impl ClientAdapter for Codex {
         Ok(())
     }
 
+    // Appended, so they come after the sandbox `configure` chose and win.
+    // Codex has no switch for its patch tool: a read-only sandbox makes every
+    // edit the brain tries ask the person instead.
+    fn equip_role(&self, role: tendly_domain::AgentRole, args: &mut Vec<String>) {
+        let mut overrides = vec![format!(
+            "developer_instructions={}",
+            encode(crate::agent_roles::preamble(role))
+        )];
+        if role == tendly_domain::AgentRole::Brain {
+            overrides.extend([
+                "features.shell_tool=false".to_owned(),
+                "features.unified_exec=false".to_owned(),
+                "sandbox_mode=\"read-only\"".to_owned(),
+            ]);
+        }
+        args.extend(
+            overrides
+                .into_iter()
+                .flat_map(|value| ["-c".to_owned(), value]),
+        );
+    }
+    fn can_coordinate(&self) -> bool {
+        true
+    }
+
     fn transcripts(&self) -> &'static [(&'static str, usize)] {
         &[("sessions", 4), ("archived_sessions", 4)]
     }

@@ -32,7 +32,7 @@ pub fn tools() -> Vec<Value> {
     vec![
         crate::agent::tool(
             "tendly_spawn",
-            "Start another Claude Code or Codex session in your workspace, with a first message. It runs on its own; follow it with tendly_session. Use it for independent work worth doing in parallel, not for quick questions. If it will change files while you or anyone else also does, make it isolated: it then works in a new Git worktree on a new branch started from yours, so neither of you overwrites the other, and the person reviews and merges that branch when it is done. Do not make worktrees or switch branches yourself for this. The first start is confirmed by the person; a started session cannot start more.",
+            "Start another Claude Code, Codex, Pi or Gemini session in your workspace, with a first message. It runs on its own; follow it with tendly_session. Use it for independent work worth doing in parallel, not for quick questions. If it will change files while you or anyone else also does, make it isolated: it then works in a new Git worktree on a new branch started from yours, so neither of you overwrites the other, and the person reviews and merges that branch when it is done. Do not make worktrees or switch branches yourself for this. The first start is confirmed by the person; a started session cannot start more.",
             object(
                 json!({
                     "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) },

@@ -1,5 +1,6 @@
 use super::*;
 pub(super) use tower::ServiceExt;
+mod agent_roles_tests;
 mod agent_tools_tests;
 mod archive_tests;
 mod balance_tests;
@@ -193,11 +194,10 @@ fn without_tendly(args: &[String]) -> Vec<String> {
         let arg = &args[index];
         if arg.starts_with("--mcp-config=") || arg == "--allowedTools=mcp__tendly" {
             index += 1;
-        } else if arg == "-c"
-            && args
-                .get(index + 1)
-                .is_some_and(|value| value.starts_with("mcp_servers.tendly."))
-        {
+        } else if args.get(index + 1).is_some_and(|value| {
+            (arg == "-c" && value.starts_with("mcp_servers.tendly."))
+                || (arg == "--extension" && value.contains("agent-mcp"))
+        }) {
             index += 2;
         } else {
             kept.push(arg.clone());

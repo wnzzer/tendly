@@ -174,6 +174,20 @@ async fn load(state: &AppState, id: Uuid) -> Result<(Document, Option<String>), 
     };
     Ok((document, raw))
 }
+/// An endpoint's last balance, for comparing endpoints: the reading and
+/// whether it is current, without the query that produced it. Null when the
+/// endpoint has no balance query.
+pub(crate) async fn summary(state: &AppState, id: Uuid) -> Result<Value, ApiError> {
+    let view = View::from(load(state, id).await?.0);
+    if view.document.config.is_none() {
+        return Ok(Value::Null);
+    }
+    Ok(json!({
+        "reading": view.document.reading,
+        "stale": view.stale,
+        "error": view.document.error,
+    }))
+}
 async fn save_config(state: &AppState, id: Uuid, config: Option<Config>) -> Result<View, ApiError> {
     profile(state, id).await?;
     if let Some(config) = &config {

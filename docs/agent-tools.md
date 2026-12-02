@@ -1,10 +1,10 @@
 # Agent tools
 
-Claude Code and Codex sessions can look at Tendly and, with your say, configure it: set up an endpoint, change new-session defaults, add a workspace, start another session in parallel, or point you at a file. Back to the [README](../README.md).
+Claude Code, Codex, Pi and Gemini sessions can look at Tendly and, with your say, configure it: set up an endpoint, change new-session defaults, add a workspace, start another session in parallel, or point you at a file. Back to the [README](../README.md).
 
 ## How agents reach it
 
-Every Claude Code and Codex session Tendly launches carries an `tendly` MCP server, added through that launch's own flags (`--mcp-config` for Claude, `-c mcp_servers.tendly.*` for Codex). Your `~/.claude`, `~/.codex` and any host configuration a profile points at are never written. Terminals get only the environment variables below.
+Every agent session Tendly launches carries an `tendly` MCP server, added through that launch alone: `--mcp-config` for Claude, `-c mcp_servers.tendly.*` for Codex, a small generated extension named by `--extension` for Pi (it registers the server for that run), and the ACP session's `mcpServers` for Gemini. Your `~/.claude`, `~/.codex`, `~/.pi` and any host configuration a profile points at are never written. Terminals get only the environment variables below.
 
 The MCP server is `tendly mcp`, a stdio relay: it forwards tool calls to the running Tendly server, which decides everything. To use the same tools from a client you run yourself, outside Tendly:
 
@@ -24,11 +24,11 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 | Tool | What it does | Asks you first |
 | --- | --- | --- |
 | `tendly_status` | Which session, workspace, directory, branch and endpoint is calling, and which other sessions share that directory | — |
-| `tendly_list` | Workspaces, sessions (metadata only), endpoint profiles (whether a key is set, never the key), installed clients | — |
+| `tendly_list` | Workspaces, sessions (metadata only), endpoint profiles (whether a key is set, never the key; each with its last balance reading and an official account's last quota), installed clients | — |
 | `tendly_endpoint` | Create, change, delete, test, or import a host configuration as an endpoint profile | Yes, except `test` |
 | `tendly_preferences` | New-session defaults per client: endpoint, effort, permission; the interface and terminal theme | Only a switch to running tools without asking |
 | `tendly_workspace` | Add a directory as a workspace | — |
-| `tendly_spawn` | Start a Claude Code or Codex session with a first message, optionally as an isolated task | The first time per session |
+| `tendly_spawn` | Start a Claude Code, Codex, Pi or Gemini session with a first message, optionally as an isolated task | The first time per session |
 | `tendly_session` | Follow sessions it started (`list`, `result`, `wait`, `message`); rename or keep its own | — |
 | `tendly_show` | Open a file at a line, the Git changes, or a session in your window | — |
 | `tendly_usage` | The quota its official account last reported | — |
@@ -50,6 +50,31 @@ Everything an agent changes without asking is shown as a notice, with **Undo** f
 `tendly_spawn` with `isolated: true` (or a `branch` name) gives the new session a worktree and branch of its own, started from the branch the caller is on: the two never edit the same files. The card asking you says so. The worktree is prepared as the workspace's setup says before the task is sent (the call returns at once and says it is preparing). The new branch must be checked out nowhere else; agents are told not to make worktrees or switch branches themselves for this. Merging the task back, or throwing it away, is yours: the session's branch chip opens **Review and finish**.
 
 `tendly_status` reports `checkout`: the directory, branch, `isolated_from` (the base, for an isolated task) and `shared_with`, the other sessions working in the same directory, with a note on what not to do there.
+
+## Roles
+
+A session can be given a part in supervised work (`PUT /api/sessions/:id/role`, while it is stopped), which changes the tools it is offered and what it is told when it connects. Every client reads both from the MCP server, so this works the same for all four, including Gemini, which has no way to add to its system prompt.
+
+| Role | Tools | Told to |
+| --- | --- | --- |
+| none (ordinary session) | everything above | — |
+| `worker` | `tendly_status`, `tendly_report`, `tendly_usage` | do only the work it was given, commit in its own directory and branch, and report with `tendly_report` whenever how its work stands changes and before every turn ends |
+| `brain` | `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint` | plan and hand out work and do none of it; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
+
+A tool a role does not list is refused when called, not only left out of the list.
+
+Where a client has the flags, a launch with a role also says so in the client's own system prompt, and the brain loses the client's own tools for doing the work:
+
+| Client | Told its role through | Brain |
+| --- | --- | --- |
+| Claude Code | `--append-system-prompt` | `--tools Read,Grep,Glob`: no shell, no edits |
+| Codex | `-c developer_instructions=…` | shell tools off (`features.shell_tool`, `features.unified_exec`) and a read-only sandbox. Codex has no switch for its patch tool, so every edit the brain tries asks you instead |
+| Pi | `--append-system-prompt` | cannot be the brain: its tools cannot be taken away |
+| Gemini | the MCP server's instructions only (no prompt flag) | cannot be the brain |
+
+A session with a role always gets Tendly's tools, whatever the preference or its own switch says: a worker without them could not report. The brain keeps any MCP servers of your own; they are not Tendly's to take away.
+
+`tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Reports are stored as they are: nothing is read out of a reply's text. `GET /api/sessions/:id/reports` lists them.
 
 ## Limits
 

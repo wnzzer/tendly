@@ -180,6 +180,24 @@ impl ClientAdapter for ClaudeCode {
         Ok(())
     }
 
+    // `--tools` names the built-in tools it keeps; MCP tools are not among
+    // them, so the brain keeps Tendly's.
+    fn equip_role(&self, role: tendly_domain::AgentRole, args: &mut Vec<String>) {
+        args.extend([
+            "--append-system-prompt".to_owned(),
+            crate::agent_roles::preamble(role).to_owned(),
+        ]);
+        if role == tendly_domain::AgentRole::Brain {
+            args.extend([
+                "--tools".to_owned(),
+                crate::agent_roles::BRAIN_READ_TOOLS.to_owned(),
+            ]);
+        }
+    }
+    fn can_coordinate(&self) -> bool {
+        true
+    }
+
     fn transcripts(&self) -> &'static [(&'static str, usize)] {
         &[("projects", 3)]
     }

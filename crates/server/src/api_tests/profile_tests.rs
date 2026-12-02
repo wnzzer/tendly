@@ -146,7 +146,18 @@ async fn a_pi_profile_becomes_a_provider_in_its_own_models_json() {
     assert!(args.contains("--model tendly/qwen-local"), "{args}");
     assert!(args.contains("--thinking high"), "{args}");
     assert!(args.contains("--name pi task"), "{args}");
-    assert!(!args.contains("mcp"), "Pi has no MCP: {args}");
+    let extension = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--extension")
+        .map(|at| spec.args[at + 1].clone())
+        .expect("Tendly's tools as an extension");
+    let written = fs::read_to_string(&extension).unwrap();
+    assert!(
+        written.contains("pi.registerMcpServer(\"tendly\""),
+        "{written}"
+    );
+    assert!(!args.contains("--mcp-config"), "{args}");
     assert_eq!(
         spec.env.get("TENDLY_PI_API_KEY").map(String::as_str),
         Some("sk-pi-value")

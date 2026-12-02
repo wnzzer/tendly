@@ -228,6 +228,18 @@ pub trait ClientAdapter: Sync {
         args: &mut Vec<String>,
     ) -> Result<(), ApiError>;
 
+    /// Tell a launch its part in supervised work (agent_roles.rs) through the
+    /// client's own system prompt, and for the brain take away the tools
+    /// that would let it do the work itself. A client with no such flags
+    /// leaves `args` alone: it still gets the role's MCP tools and
+    /// instructions.
+    fn equip_role(&self, _role: tendly_domain::AgentRole, _args: &mut Vec<String>) {}
+    /// Whether it can be the brain: its own shell and file tools can be taken
+    /// away (or every use of them made to ask), so it plans rather than works.
+    fn can_coordinate(&self) -> bool {
+        false
+    }
+
     /// The newest rate-limit reading its own logs under `home` carry, for an
     /// account nobody has asked about.
     fn logged_limits(&self, _home: &Path) -> Option<crate::usage::LoggedLimits> {

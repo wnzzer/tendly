@@ -1,9 +1,10 @@
 //! Pi (`pi`, @earendil-works/pi-coding-agent): configured through
 //! `PI_CODING_AGENT_DIR`, a generated `models.json` and flags.
 //!
-//! Pi has no approval prompts and no MCP: it runs its tools without asking,
-//! so it offers no permission modes, and Tendly's own tools do not reach
-//! it. Its chat runs over `pi --mode rpc` (pi_chat.rs).
+//! Pi has no approval prompts: it runs its tools without asking, so it
+//! offers no permission modes. Tendly's own tools reach it as an MCP server a
+//! small generated extension registers. Its chat runs over `pi --mode rpc`
+//! (pi_chat.rs).
 use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch};
 use crate::providers::KEY_STAND_IN;
 use crate::usage::{
@@ -361,16 +362,47 @@ impl ClientAdapter for Pi {
         Some(format!("{prefix}pi   # then /login"))
     }
 
-    // Pi has no MCP: its extensions are its own way to add tools.
+    // Pi reads MCP servers only from its own `mcp.json` files, which are the
+    // person's; an extension named by `--extension` can register one for this
+    // run alone. `direct`, so the model sees the tools without searching, and
+    // a long timeout: a call waiting on the person's confirmation outlasts
+    // Pi's default minute.
     fn equip_tools(
         &self,
-        _state: &AppState,
-        _session: tendly_domain::SessionId,
-        _program: &str,
-        _identity: &[(String, String)],
-        _args: &mut Vec<String>,
+        state: &AppState,
+        session: tendly_domain::SessionId,
+        program: &str,
+        identity: &[(String, String)],
+        args: &mut Vec<String>,
     ) -> Result<(), ApiError> {
+        let directory = crate::providers::private_dir(&state.state_dir.join("agent-mcp"))?;
+        let path = directory.join(format!("{session}-pi.mjs"));
+        let environment: serde_json::Map<String, Value> = identity
+            .iter()
+            .map(|(key, value)| (key.clone(), Value::from(value.as_str())))
+            .collect();
+        let server = json!({
+            "command": program, "args": ["mcp"], "env": environment,
+            "exposure": "direct", "timeout": 600,
+        });
+        let extension = format!(
+            "// Written by Tendly for one Pi session: its own tools, for this run only.\n\
+             export default function (pi) {{\n  pi.registerMcpServer(\"tendly\", {server});\n}}\n"
+        );
+        crate::security::write_owner_only(&path, &extension).map_err(ApiError::internal)?;
+        args.extend([
+            "--extension".to_owned(),
+            path.to_string_lossy().into_owned(),
+        ]);
         Ok(())
+    }
+
+    // A worker only: Pi has no way to take its own tools away.
+    fn equip_role(&self, role: tendly_domain::AgentRole, args: &mut Vec<String>) {
+        args.extend([
+            "--append-system-prompt".to_owned(),
+            crate::agent_roles::preamble(role).to_owned(),
+        ]);
     }
 
     fn transcripts(&self) -> &'static [(&'static str, usize)] {

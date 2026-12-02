@@ -166,6 +166,89 @@ pub struct WorktreeSetup {
     pub command: Option<String>,
 }
 
+/// What a session is for in a supervised piece of work, beyond an ordinary
+/// conversation. It decides which of Tendly's own tools the session gets and
+/// what it is told about its part; no role is an ordinary session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    /// Does one piece of work and reports how it stands.
+    Worker,
+    /// Plans the work and hands it out; does none of it itself.
+    Brain,
+}
+
+impl AgentRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentRole::Worker => "worker",
+            AgentRole::Brain => "brain",
+        }
+    }
+    pub fn parse(name: &str) -> Option<AgentRole> {
+        match name {
+            "worker" => Some(AgentRole::Worker),
+            "brain" => Some(AgentRole::Brain),
+            _ => None,
+        }
+    }
+}
+
+/// How a worker says its work stands, in a report (`tendly_report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportState {
+    /// Working; this is news along the way.
+    Progress,
+    /// Stopped until someone answers a question or something outside happens.
+    Waiting,
+    /// Done and ready for review.
+    Ready,
+    /// Cannot go on without something it does not have.
+    Blocked,
+    /// Tried and could not do it.
+    Failed,
+    /// Looked and found nothing to do.
+    NoAction,
+}
+
+impl ReportState {
+    pub const ALL: [ReportState; 6] = [
+        ReportState::Progress,
+        ReportState::Waiting,
+        ReportState::Ready,
+        ReportState::Blocked,
+        ReportState::Failed,
+        ReportState::NoAction,
+    ];
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReportState::Progress => "progress",
+            ReportState::Waiting => "waiting",
+            ReportState::Ready => "ready",
+            ReportState::Blocked => "blocked",
+            ReportState::Failed => "failed",
+            ReportState::NoAction => "no_action",
+        }
+    }
+    pub fn parse(name: &str) -> Option<ReportState> {
+        Self::ALL.into_iter().find(|state| state.as_str() == name)
+    }
+}
+
+/// One report a worker made, as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub id: i64,
+    pub session_id: SessionId,
+    pub state: ReportState,
+    pub summary: String,
+    pub detail: Option<String>,
+    /// A question for the person, when the worker needs an answer to go on.
+    pub question: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {

@@ -67,6 +67,44 @@ async fn every_client_launch_carries_tendly_tools_unless_turned_off() {
             .contains(&"mcp_servers.tendly.tool_timeout_sec=600".to_owned())
     );
 
+    let pi = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Pi, "pi")
+        .unwrap();
+    let spec = launch::build(&f.state, &pi, cwd.clone()).unwrap();
+    let at = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--extension")
+        .expect("extension flag");
+    let extension = &spec.args[at + 1];
+    let written = fs::read_to_string(extension).unwrap();
+    let server: Value = serde_json::from_str(
+        written
+            .split_once("pi.registerMcpServer(\"tendly\", ")
+            .and_then(|(_, rest)| rest.split_once(");\n"))
+            .expect("one registration")
+            .0,
+    )
+    .unwrap();
+    assert_eq!(server["args"], json!(["mcp"]));
+    assert_eq!(server["exposure"], "direct");
+    assert_eq!(server["timeout"], 600);
+    assert_eq!(
+        server["env"]["TENDLY_AGENT_TOKEN"],
+        spec.env["TENDLY_AGENT_TOKEN"]
+    );
+    assert_eq!(server["env"]["TENDLY_SESSION_ID"], pi.id.to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(extension).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     let terminal = f
         .state
         .store

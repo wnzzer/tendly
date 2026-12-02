@@ -21,9 +21,19 @@ pub fn pi_launch(init: &ChatInit) -> Result<Vec<String>, String> {
         let flag = arg.name;
         let mut value = || launch.value(&arg);
         match flag {
-            "--model" | "--provider" | "--thinking" | "--name" | "-n" => {
+            "--model"
+            | "--provider"
+            | "--thinking"
+            | "--name"
+            | "-n"
+            | "--append-system-prompt" => {
                 let v = value()?;
                 args.extend([flag.to_owned(), v]);
+            }
+            // Tendly's own tools come as an extension (adapters/pi.rs).
+            "--extension" | "-e" => {
+                let v = value()?;
+                args.extend(["--extension".to_owned(), v]);
             }
             "--session" => {
                 if !take_resume(&mut resume, value()?) {
@@ -895,6 +905,26 @@ mod tests {
         assert_eq!(
             pi_launch(&init(&["--session=abc"])).unwrap(),
             ["--mode", "rpc", "--session", "abc"]
+        );
+        assert_eq!(
+            pi_launch(&init(&["--append-system-prompt", "You are a worker."])).unwrap(),
+            [
+                "--mode",
+                "rpc",
+                "--append-system-prompt",
+                "You are a worker."
+            ]
+        );
+        assert_eq!(
+            pi_launch(&init(&["--extension=/x/tools.mjs", "-e", "/y.mjs"])).unwrap(),
+            [
+                "--mode",
+                "rpc",
+                "--extension",
+                "/x/tools.mjs",
+                "--extension",
+                "/y.mjs"
+            ]
         );
     }
 

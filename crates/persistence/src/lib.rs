@@ -10,6 +10,7 @@
 
 mod conversations;
 pub use conversations::{ConversationPage, MessageSubmission, SearchHit, StoredConversation};
+pub use roles::NewReport;
 mod balances;
 mod canvas;
 pub mod metrics;
@@ -17,6 +18,7 @@ mod migrations;
 mod native_import;
 mod preferences;
 mod profiles;
+mod roles;
 mod rows;
 mod sessions;
 #[cfg(test)]

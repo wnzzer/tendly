@@ -146,13 +146,25 @@ pub fn equip(
         .into_owned();
     if let Some(client) = crate::adapters::adapter(session.provider) {
         client.equip_tools(state, session.id, &program, &identity, &mut spec.args)?;
+        if let Some(role) = role_of_launch(state, session.id) {
+            client.equip_role(role, &mut spec.args);
+        }
     }
     Ok(())
+}
+
+fn role_of_launch(state: &AppState, session: SessionId) -> Option<tendly_domain::AgentRole> {
+    state.store.session_role(session).ok().flatten()
 }
 
 /// Whether a session's launches carry the tools: its own choice, else the
 /// preference for every session.
 fn tools_enabled(state: &AppState, session: SessionId) -> bool {
+    // A role is worked through these tools: a worker without them could not
+    // report.
+    if role_of_launch(state, session).is_some() {
+        return true;
+    }
     state
         .store
         .session_agent_tools(session)
@@ -211,15 +223,15 @@ async fn set_session_tools(
 
 /// What the MCP server hands the model at connection time.
 pub const INSTRUCTIONS: &str = "\
-Tendly is the workspace this agent may be running in: a local web app that runs Claude Code, Codex and terminals side by side, with workspaces, Git worktrees and endpoint profiles. These tools let you inspect it and, where the person allows, configure it.
+Tendly is the workspace this agent may be running in: a local web app that runs Claude Code, Codex, Pi, Gemini and terminals side by side, with workspaces, Git worktrees and endpoint profiles. These tools let you inspect it and, where the person allows, configure it.
 
 - Start with tendly_status to learn which session, workspace and endpoint you are.
-- tendly_list shows workspaces, sessions (titles and status only, never conversations), endpoint profiles and installed clients.
+- tendly_list shows workspaces, sessions (titles and status only, never conversations), endpoint profiles with what is left on each (balance, quota), and installed clients.
 - tendly_balance configures custom endpoint balances with a reviewed JS script, or reads/tests/refreshes a saved balance. Money keeps its original currency; percentage means remaining.
 - tendly_endpoint creates, changes, tests or imports endpoint profiles. To set up an API endpoint, call create with the provider, URL and model: the person confirms in the Tendly window and types the key there. Then call test to check it works.
 - Never ask the person to paste an API key into the conversation, and never put one in a tool argument. Tendly collects keys in its own window.
 - tendly_preferences sets what new sessions start with, and the light or dark theme of the interface and its terminals; tendly_workspace adds a directory as a workspace.
-- tendly_spawn starts another Claude Code or Codex session with a self-contained task, optionally on its own branch, for independent work worth doing in parallel. Follow it with tendly_session (wait, result, message). You can only follow sessions you started, and a session you start cannot start more.
+- tendly_spawn starts another Claude Code, Codex, Pi or Gemini session with a self-contained task, optionally on its own branch, for independent work worth doing in parallel. Follow it with tendly_session (wait, result, message). You can only follow sessions you started, and a session you start cannot start more.
 - tendly_show opens a file at a line, your Git changes, or a session in the person's Tendly window: use it to point at what you changed instead of describing where it is.
 - tendly_usage reports the quota your official account last reported.
 - tendly_canvas lists the tabs open on the canvas and closes some or all of them. Closing a tab never ends a session, except a temporary one.
@@ -272,8 +284,17 @@ pub fn tools() -> Vec<Value> {
     tools
 }
 
-async fn list_tools() -> Json<Value> {
-    Json(json!({ "instructions": INSTRUCTIONS, "tools": tools() }))
+/// The tools and instructions for whoever is asking: a session with a role
+/// in supervised work gets that role's (agent_roles.rs).
+async fn list_tools(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let role = crate::agent_roles::role_of(&state, caller(&state, &headers)).await?;
+    Ok(Json(json!({
+        "instructions": crate::agent_roles::instructions_for(role),
+        "tools": crate::agent_roles::tools_for(role, tools()),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -310,6 +331,16 @@ async fn call_tool(
     } else {
         input.arguments
     };
+    match crate::agent_roles::role_of(&state, caller).await {
+        Ok(role) if !crate::agent_roles::allowed(role, &input.name) => {
+            return result(Err(ApiError::bad(format!(
+                "{} is not available to this session",
+                input.name
+            ))));
+        }
+        Ok(_) => {}
+        Err(error) => return result(Err(error)),
+    }
     if text(&arguments, "machine").is_some()
         && matches!(
             input.name.as_str(),
@@ -331,6 +362,7 @@ async fn call_tool(
         "tendly_show" => crate::agent_sessions::show(&state, caller, &arguments).await,
         "tendly_usage" => crate::agent_sessions::usage(&state, caller).await,
         "tendly_canvas" => crate::agent_canvas::canvas(&state, caller, &arguments).await,
+        "tendly_report" => crate::agent_roles::report(&state, caller, &arguments).await,
         other => Err(ApiError::bad(format!("Unknown Tendly tool {other:?}"))),
     })
 }
@@ -504,12 +536,24 @@ pub(crate) async fn list(
         }
         Some("endpoints") => {
             let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
-            Ok(json!(
-                profiles
+            // What is left on each, so a caller can choose among them in one
+            // read: a custom balance's last reading, and an official
+            // account's last reported quota.
+            let axum::Json(accounts) =
+                crate::accounts::list(axum::extract::State(state.clone())).await?;
+            let mut listed = Vec::with_capacity(profiles.len());
+            for profile in &profiles {
+                let mut view = endpoint_view(&state.state_dir, profile);
+                view["balance"] = crate::balances::summary(state, profile.id).await?;
+                view["quota"] = accounts
                     .iter()
-                    .map(|profile| endpoint_view(&state.state_dir, profile))
-                    .collect::<Vec<_>>()
-            ))
+                    .find(|account| account.profile_id == profile.id)
+                    .map_or(Value::Null, |account| {
+                        json!({ "account": account.name, "plan": account.plan, "checked_at": account.checked_at, "usage": account.usage })
+                    });
+                listed.push(view);
+            }
+            Ok(json!(listed))
         }
         Some("clients") => {
             let mut clients = Vec::new();

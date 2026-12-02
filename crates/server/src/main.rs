@@ -4,6 +4,7 @@ mod adapters;
 mod agent;
 mod agent_canvas;
 mod agent_config;
+mod agent_roles;
 mod agent_sessions;
 #[cfg(test)]
 mod api_tests;
@@ -471,6 +472,7 @@ fn router(state: AppState) -> Router {
         .merge(preferences::routes())
         .merge(secrets::routes())
         .merge(agent::routes())
+        .merge(agent_roles::routes())
         .merge(activity::routes())
         .merge(conversations::routes())
         .merge(file_watch::routes())
