@@ -490,3 +490,86 @@ async fn a_folder_is_added_from_this_machine_and_then_takes_a_workspace() {
     std::fs::remove_dir_all(&outside).ok();
     std::fs::remove_dir_all(&f.path).ok();
 }
+
+#[tokio::test]
+async fn a_file_a_conversation_named_can_be_read_from_that_conversation() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let outside = f.path.join("outside");
+    fs::create_dir_all(outside.join(".ssh")).unwrap();
+    fs::write(outside.join("report.md"), "what the agent wrote").unwrap();
+    fs::write(outside.join("other.md"), "never mentioned").unwrap();
+    fs::write(outside.join(".ssh/id_ed25519"), "secret").unwrap();
+    let path = |name: &str| {
+        dunce::canonicalize(outside.join(name))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let workspace = f
+        .state
+        .store
+        .create_workspace("w", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let session = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "c")
+        .unwrap();
+    let elsewhere = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "d")
+        .unwrap();
+    let text = format!(
+        "Done: see {} (and {})",
+        path("report.md"),
+        path(".ssh/id_ed25519")
+    );
+    f.state
+        .store
+        .append_conversation_event(
+            session.id,
+            json!({"type":"message","id":"m","role":"assistant","text":text,"delta":false}),
+        )
+        .unwrap();
+    let read = |name: &str, from: Uuid| {
+        format!(
+            "/api/host/file?path={}&session={from}",
+            url_escape(&path(name))
+        )
+    };
+
+    let (status, body) = call(f.app(), "GET", &read("report.md", session.id), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["content"], "what the agent wrote");
+    let raw = format!(
+        "/api/host/raw?path={}&session={}",
+        url_escape(&path("report.md")),
+        session.id
+    );
+    let (status, _) = call(f.app(), "GET", &raw, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "the raw bytes have the same reach");
+
+    let (status, _) = call(f.app(), "GET", &read("other.md", session.id), Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "not named there");
+    let (status, _) = call(
+        f.app(),
+        "GET",
+        &read("report.md", elsewhere.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "named in another conversation"
+    );
+    let (status, _) = call(
+        f.app(),
+        "GET",
+        &read(".ssh/id_ed25519", session.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "credentials stay refused");
+}

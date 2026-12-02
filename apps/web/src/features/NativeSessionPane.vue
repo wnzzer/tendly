@@ -34,7 +34,7 @@ const emit = defineEmits<{
   structured: [id: string];
   profiles: [];
   leave: [];
-  openFile: [reference: { path: string; line?: number; checkout?: string | null; cwd?: string }];
+  openFile: [reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }];
 }>();
 const endpointSetup = ref<{ prepare: () => Promise<Session | undefined>; busy: boolean }>();
 const preparing = ref(false);

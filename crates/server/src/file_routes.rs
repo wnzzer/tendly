@@ -10,6 +10,9 @@ pub(super) struct PathQuery {
     pub(super) format: Option<String>,
     #[serde(default)]
     pub(super) staged: bool,
+    /// For a host file: the session whose conversation named it.
+    #[serde(default)]
+    pub(super) session: Option<SessionId>,
 }
 
 #[derive(Deserialize)]

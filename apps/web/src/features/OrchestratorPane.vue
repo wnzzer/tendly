@@ -56,7 +56,7 @@ const emit = defineEmits<{
   profiles: [];
   reveal: [id: string];
   keep: [id: string];
-  openFile: [reference: { path: string; line?: number; checkout?: string | null; cwd?: string }];
+  openFile: [reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }];
 }>();
 const { t } = useI18n();
 

@@ -34,7 +34,10 @@ const emit = defineEmits<{
   /** `place`: the workspace and checkout (`placeKey`) a Git or file pane shows. */
   gitChanged: [place: string, status: GitStatus];
   openFile: [id: string, path: string, checkout: string | null];
-  openReference: [id: string, reference: { path: string; line?: number; checkout?: string | null; cwd?: string }];
+  openReference: [
+    id: string,
+    reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
+  ];
   filesSaved: [place: string];
   browse: [id: string | undefined];
   draftCreated: [paneId: string, session: Session];
@@ -123,7 +126,7 @@ function renameSession(id: string) {
     @reveal="emit('revealSession', $event)"
     @keep="emit('keepSession', $event)"
     @open-file="
-      (reference: { path: string; line?: number; checkout?: string | null; cwd?: string }) => {
+      (reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }) => {
         const brain = sessions.find(item => item.id === paneString(pane, 'brain_session_id'));
         if (brain) emit('openReference', brain.workspace_id, reference);
       }
@@ -168,7 +171,7 @@ function renameSession(id: string) {
       @keep="emit('keepSession', $event)"
       @leave="emit('leaveTerminal', pane.id)"
       @open-file="
-        (reference: { path: string; line?: number; checkout?: string | null; cwd?: string }) =>
+        (reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }) =>
           workspace && emit('openReference', workspace.id, reference)
       "
     />
@@ -196,7 +199,7 @@ function renameSession(id: string) {
       @structured="emit('structuredSession', $event)"
       @profiles="emit('profiles')"
       @open-file="
-        (reference: { path: string; line?: number; checkout?: string | null; cwd?: string }) =>
+        (reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }) =>
           workspace && emit('openReference', workspace.id, reference)
       "
     />

@@ -197,7 +197,7 @@ const showWorkspace = ref(false),
 /** The host has let this browser in: until it says so, nothing that polls is mounted. */
 const signedIn = ref(false);
 /** A file an agent named outside every workspace, shown read-only. */
-const hostPreview = ref<{ path: string; line?: number }>();
+const hostPreview = ref<{ path: string; line?: number; session?: string }>();
 /**
  * App also renders without a router (the read-only UI preview, and tests that
  * mount it alone); it is then always on the canvas and navigation is a no-op.
@@ -651,7 +651,7 @@ function fileMoved(id: string, checkout: string | null, from: string, to: string
  */
 async function openReference(
   id: string,
-  reference: { path: string; line?: number; checkout?: string | null; cwd?: string },
+  reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
 ) {
   const workspace = workspaces.value.find(item => item.id === id);
   if (!workspace) return;
@@ -686,7 +686,7 @@ async function openReference(
     }
   }
   if (target.kind === "host") {
-    hostPreview.value = { path: target.path, line: reference.line };
+    hostPreview.value = { path: target.path, line: reference.line, session: reference.session };
     return;
   }
   let path: string;
@@ -2171,6 +2171,7 @@ onUnmounted(() => {
     :key="hostPreview.path"
     :path="hostPreview.path"
     :line="hostPreview.line"
+    :session="hostPreview.session"
     @close="hostPreview = undefined"
     @add-workspace="
       folder => {

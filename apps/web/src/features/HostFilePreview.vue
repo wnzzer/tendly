@@ -13,7 +13,8 @@ import { useI18n } from "../i18n";
  * read-only, at the line it named. Editing belongs to a workspace; the way
  * there is adding the folder as one.
  */
-const props = defineProps<{ path: string; line?: number }>();
+/** `session`: the conversation that named it, which lets it be read without a grant. */
+const props = defineProps<{ path: string; line?: number; session?: string }>();
 const emit = defineEmits<{ close: []; addWorkspace: [folder: string] }>();
 const { t } = useI18n();
 const content = ref<string>(),
@@ -29,7 +30,10 @@ const folder = computed(() => props.path.slice(0, props.path.lastIndexOf("/")) |
 const lines = computed(() => (content.value ?? "").split("\n"));
 /** Images, video, audio and PDFs are shown as themselves; so is a file the host says is not text. */
 const kind = ref<MediaKind>(mediaKind(props.path));
-const rawUrl = computed(() => `/api/host/raw?${new URLSearchParams({ path: props.path })}`);
+const query = computed(
+  () => new URLSearchParams({ path: props.path, ...(props.session && { session: props.session }) }),
+);
+const rawUrl = computed(() => `/api/host/raw?${query.value}`);
 const media = ref(false);
 
 async function load() {
@@ -48,7 +52,7 @@ async function load() {
       media.value = true;
       return;
     }
-    const file = await request<{ content: string }>(`/host/file?${new URLSearchParams({ path: props.path })}`);
+    const file = await request<{ content: string }>(`/host/file?${query.value}`);
     content.value = file.content;
     const language = languageFor(props.path);
     if (language && file.content.length <= MAX_HIGHLIGHT_BYTES) {

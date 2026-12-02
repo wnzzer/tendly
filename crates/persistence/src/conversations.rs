@@ -496,6 +496,24 @@ impl Store {
     /// the client only -- the stored message, and so the view, stays as typed.
     /// Tool calls are left out, and a `/clear` ends what is carried. The most
     /// recent messages within `budget` bytes are kept.
+    /// Whether a session's conversation names `needle` anywhere: in a message,
+    /// a tool call or its result. A file it names is one its agent pointed the
+    /// person at, which is what lets the person read it from there.
+    pub fn conversation_mentions(&self, id: SessionId, needle: &str) -> Result<bool> {
+        if needle.is_empty() {
+            return Ok(false);
+        }
+        // Stored as JSON: a Windows path's backslashes are doubled there.
+        let escaped = serde_json::to_string(needle).map_err(conversion_error)?;
+        let escaped = &escaped[1..escaped.len() - 1];
+        let conn = self.connection.lock().expect("sqlite lock");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_events WHERE session_id=?1 \
+             AND (instr(event_json, ?2) > 0 OR instr(event_json, ?3) > 0))",
+            params![id.to_string(), needle, escaped],
+            |r| r.get(0),
+        )
+    }
     pub fn carried_transcript(&self, id: SessionId, budget: usize) -> Result<Option<String>> {
         let conn = self.connection.lock().expect("sqlite lock");
         let session = id.to_string();

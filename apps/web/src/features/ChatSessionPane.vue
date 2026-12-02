@@ -138,7 +138,7 @@ const emit = defineEmits<{
   legacy: [];
   profiles: [];
   openSession: [session: Session];
-  openFile: [reference: { path: string; line?: number; checkout?: string | null }];
+  openFile: [reference: { path: string; line?: number; checkout?: string | null; session?: string }];
 }>();
 const { t, locale } = useI18n();
 const isPreview = computed(() => props.previewSnapshot !== undefined);
@@ -367,10 +367,11 @@ onBeforeUnmount(() => widthObserver?.disconnect());
 /** A path the conversation names is the session's: in its worktree, if it works in one. */
 const workspaceImage = (path: string) => assetUrl(props.session.workspace_id, path, props.session.checkout_path);
 const hostImage = (path: string) =>
-  `/api${onMachineOf(props.session.id, `/host/raw?${new URLSearchParams({ path })}`)}`;
-/** A file a message points at opens in the file pane; the shell resolves where. */
+  `/api${onMachineOf(props.session.id, `/host/raw?${new URLSearchParams({ path, session: props.session.id })}`)}`;
+/** A file a message points at opens in the file pane; the shell resolves where. One
+ * outside every workspace may still be read, because this conversation named it. */
 const openReference = (reference: { path: string; line?: number }) =>
-  emit("openFile", { ...reference, checkout: props.session.checkout_path });
+  emit("openFile", { ...reference, checkout: props.session.checkout_path, session: props.session.id });
 /** While a run is going, its summary names the call in progress. */
 function runningLine(run: ToolRun) {
   const current = [...run.tools].reverse().find(tool => tool.status === "running");

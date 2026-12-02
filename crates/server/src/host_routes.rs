@@ -17,13 +17,37 @@ pub(super) async fn read_host_file(
         .path
         .as_deref()
         .ok_or_else(|| ApiError::bad("Path required"))?;
-    Ok(Json(
-        workspace_io::read_host_file(
-            &[state.roots.browse(), state.host_grants.roots()].concat(),
-            path,
-        )
-        .await?,
-    ))
+    let roots = host_roots(&state, path, q.session).await?;
+    Ok(Json(workspace_io::read_host_file(&roots, path).await?))
+}
+
+/// Where a host file may be read from: the folders Tendly may browse, what
+/// the person granted, and a file the given session's conversation named.
+///
+/// An agent that wrote `/tmp/report.md` in its answer already read or wrote
+/// it, so the person may read it from that conversation without granting it
+/// first. Credentials and client configuration stay refused, as for a grant.
+async fn host_roots(
+    state: &AppState,
+    path: &str,
+    session: Option<SessionId>,
+) -> Result<Vec<std::path::PathBuf>> {
+    let mut roots = [state.roots.browse(), state.host_grants.roots()].concat();
+    let Some(id) = session else {
+        return Ok(roots);
+    };
+    let needle = path.to_owned();
+    if !db(state, move |store| store.conversation_mentions(id, &needle)).await? {
+        return Ok(roots);
+    }
+    let requested = std::path::Path::new(path);
+    if let Ok(target) = dunce::canonicalize(requested)
+        && requested.is_absolute()
+        && !workspace_io::is_protected_path(&target)
+    {
+        roots.push(target);
+    }
+    Ok(roots)
 }
 pub(super) async fn browse_directories(
     State(state): State<AppState>,
@@ -145,7 +169,7 @@ pub(super) async fn read_host_raw(
         .path
         .clone()
         .ok_or_else(|| ApiError::bad("Path required"))?;
-    let roots = [state.roots.browse(), state.host_grants.roots()].concat();
+    let roots = host_roots(&state, &path, q.session).await?;
     let (target, _) =
         tokio::task::spawn_blocking(move || workspace_io::resolve_host_file(&roots, &path))
             .await

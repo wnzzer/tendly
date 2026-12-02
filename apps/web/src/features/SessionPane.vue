@@ -26,7 +26,7 @@ const emit = defineEmits<{
   reveal: [id: string];
   keep: [id: string];
   leave: [];
-  openFile: [reference: { path: string; line?: number; checkout?: string | null; cwd?: string }];
+  openFile: [reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }];
 }>();
 
 const { t } = useI18n();
