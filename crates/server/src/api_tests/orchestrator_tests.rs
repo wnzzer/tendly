@@ -522,6 +522,19 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     )
     .await;
     assert_eq!(added["isError"], false, "{added}");
+    // Paused, the scheduler does not even try: no start, no error.
+    let (code, set) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 2, "paused": true }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{set}");
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][2]["stage"], "queued");
+    assert_eq!(view["tickets"][2]["start_error"], Value::Null, "{view}");
     let (code, set) = call(
         f.app(),
         "PUT",
@@ -530,6 +543,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{set}");
+    assert_eq!(set["paused"], false);
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][2]["stage"], "queued");

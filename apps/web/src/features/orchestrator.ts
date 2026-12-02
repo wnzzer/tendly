@@ -114,8 +114,12 @@ export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;
   per_endpoint?: Record<string, number>;
+  /** Start nothing new; running workers go on. */
+  paused?: boolean;
 }
 export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
+export const saveSettings = (settings: SchedulerSettings) =>
+  request<SchedulerSettings>(`${base}/settings`, json("PUT", settings));
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);

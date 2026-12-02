@@ -629,7 +629,12 @@ async fn brain_call(
                 let tickets = db(state, move |store| store.tickets_of(id)).await?;
                 views.push(summary_view(&requirement, &tickets));
             }
-            Ok(json!({ "requirements": views }))
+            let mut listed = json!({ "requirements": views });
+            if crate::scheduler::settings(state).paused {
+                listed["dispatch"] =
+                    json!("paused by the person: queued tickets do not start until they resume it");
+            }
+            Ok(listed)
         }
         Call::Get { requirement_id } => {
             let (requirement, tickets) = owned(state, brain, requirement_id).await?;
@@ -1029,6 +1034,8 @@ async fn put_settings(
     Json(settings): Json<crate::scheduler::Settings>,
 ) -> Result<Json<Value>, ApiError> {
     crate::scheduler::save_settings(&state, &settings)?;
+    // Resuming, or a slot more, can start what waits now rather than at the next tick.
+    crate::scheduler::wake();
     Ok(Json(json!(settings)))
 }
 

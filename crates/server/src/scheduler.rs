@@ -40,6 +40,10 @@ pub struct Settings {
     /// Endpoint profiles that allow fewer at once than `slots`.
     #[serde(default)]
     pub per_endpoint: HashMap<uuid::Uuid, usize>,
+    /// Start nothing new. Running workers go on, and their reports still
+    /// reach the brain; tickets stay queued until dispatch resumes.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +52,7 @@ impl Default for Settings {
             slots: 4,
             per_requirement: None,
             per_endpoint: HashMap::new(),
+            paused: false,
         }
     }
 }
@@ -154,6 +159,9 @@ fn waiting_on(ticket: &Ticket, tickets: &[Ticket]) -> bool {
 
 async fn start_ready(state: &AppState) -> Result<(), ApiError> {
     let limits = settings(state);
+    if limits.paused {
+        return Ok(());
+    }
     let requirements = db(state, |store| store.active_requirements()).await?;
     let running = db(state, |store| store.tickets_in_stage(TicketStage::Running)).await?;
     let mut total = running.len();

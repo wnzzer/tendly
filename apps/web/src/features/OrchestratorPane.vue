@@ -19,6 +19,7 @@ import {
   counts,
   createBrain,
   getSettings,
+  saveSettings,
   listRequirements,
   segments,
   since,
@@ -28,6 +29,7 @@ import {
   type AttentionItem,
   type Deliverable,
   type RequirementView,
+  type SchedulerSettings,
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
@@ -60,7 +62,14 @@ const { t } = useI18n();
 
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
 const views = ref<RequirementView[]>([]);
-const slots = ref(4);
+const settings = ref<SchedulerSettings>({ slots: 4 });
+const slots = computed(() => settings.value.slots);
+const paused = computed(() => !!settings.value.paused);
+/** Stop starting new workers, or start again; running ones are left alone. */
+function togglePause() {
+  const next = { ...settings.value, paused: !paused.value };
+  void act("pause", async () => (settings.value = await saveSettings(next)));
+}
 const loadError = ref("");
 const busy = ref("");
 const now = ref(Date.now());
@@ -94,6 +103,10 @@ async function refresh() {
   try {
     views.value = await listRequirements(props.brainSessionId);
     loadError.value = "";
+    // Another window may pause or resize the slots.
+    void getSettings()
+      .then(value => (settings.value = value))
+      .catch(() => undefined);
   } catch (error) {
     loadError.value = errorMessage(error);
   }
@@ -101,9 +114,6 @@ async function refresh() {
 }
 onMounted(() => {
   void refresh();
-  void getSettings()
-    .then(settings => (slots.value = settings.slots))
-    .catch(() => undefined);
   // The ledger moves on its own (workers report, the scheduler starts them).
   timer = setInterval(() => {
     if (document.visibilityState === "visible") void refresh();
@@ -389,6 +399,19 @@ async function setUp() {
             >{{ t("Slots") }} {{ running }}/{{ slots }}</span
           >
           <span class="orch-spacer" />
+          <button
+            :class="['orch-chip', 'button', { paused }]"
+            :disabled="busy === 'pause'"
+            :aria-pressed="paused"
+            :title="
+              paused
+                ? t('Queued tickets start again as slots allow')
+                : t('Start no new workers; those running go on and still report')
+            "
+            @click="togglePause"
+          >
+            {{ paused ? `▶ ${t("Resume dispatch")}` : `‖ ${t("Pause dispatch")}` }}
+          </button>
           <button v-if="!drawerOpen" class="orch-chip button" @click="drawerOpen = true">
             {{ t("Tickets") }} {{ ticketCount }} ▸
           </button>
@@ -617,7 +640,7 @@ async function setUp() {
           <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
             {{ t("Slots") }}<i v-for="n in slots" :key="n" :class="['slot', { used: n <= running }]" />{{ running }}/{{
               slots
-            }}
+            }}<b v-if="paused" class="slots-paused">· {{ t("Dispatch paused") }}</b>
           </div>
 
           <section v-for="view in open" :key="view.requirement.id" class="grp">
@@ -829,6 +852,12 @@ async function setUp() {
 }
 .orch-chip.button:hover {
   border-color: var(--line-strong);
+}
+.orch-chip.paused {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-weight: 600;
 }
 .orch-btn {
   display: inline-flex;
@@ -1251,6 +1280,10 @@ async function setUp() {
   margin-top: 8px;
   color: var(--muted);
   font-size: var(--text-xs);
+}
+.slots-paused {
+  color: var(--warn-ink);
+  font-weight: 600;
 }
 .slots {
   display: flex;
