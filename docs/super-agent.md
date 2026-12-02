@@ -7,7 +7,7 @@
 | 角色 | 能用的客户端 | Tendly 工具 | 原生工具 |
 | --- | --- | --- | --- |
 | 大脑 `brain` | Claude Code、Codex | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码 |
-| 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage` | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
+| 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage`、`tendly_show`（仅限自己 worktree 内的文件与自身会话/Git 变更） | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
 
 细节见 [Agent tools · Roles](agent-tools.md#roles)。角色只能在会话停止时设置（`PUT /api/sessions/:id/role`）。
 

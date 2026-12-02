@@ -12,6 +12,97 @@ import { openLightbox } from "./image-lightbox";
 import { mediaKind } from "./media-kind";
 import CopyButton from "./CopyButton.vue";
 
+function fileRefButton(
+  path: string,
+  line: number | undefined,
+  code: boolean,
+  openFile: (reference: { path: string; line?: number }) => void,
+) {
+  const slash = path.lastIndexOf("/"),
+    name = path.slice(slash + 1),
+    dir = slash > 0 ? path.slice(0, slash + 1) : "";
+  return h(
+    "button",
+    {
+      type: "button",
+      class: ["chat-file-ref", { "is-code": code }],
+      title: path + (line ? `:${line}` : ""),
+      onClick: (event: MouseEvent) => {
+        event.stopPropagation();
+        openFile({ path, line });
+      },
+    },
+    [
+      h("svg", { viewBox: "0 0 16 16", width: 11, height: 11, "aria-hidden": "true" }, [
+        h("path", {
+          d: "M4 1.5h5l3 3v10H4zM9 1.5v3h3",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": 1.3,
+          "stroke-linejoin": "round",
+        }),
+      ]),
+      dir ? h("span", { class: "chat-file-dir" }, dir.length > 28 ? "…" + dir.slice(-27) : dir) : null,
+      h("span", { class: "chat-file-name" }, name),
+      line ? h("span", { class: "chat-file-line" }, `:${line}`) : null,
+    ],
+  );
+}
+
+/** A single clickable file reference chip, for paths outside prose (like a file condition). */
+export const FileRefButton = defineComponent({
+  props: {
+    path: { type: String, required: true },
+    line: { type: Number, required: false },
+    code: { type: Boolean, default: false },
+    openFile: {
+      type: Function as unknown as () => (reference: { path: string; line?: number }) => void,
+      required: true,
+    },
+  },
+  setup(props) {
+    return () => fileRefButton(props.path, props.line, props.code, props.openFile);
+  },
+});
+
+/** Inline markdown (and file references) without block wrappers, for compact rows like worker reports and tickets. */
+export const InlineFileText = defineComponent({
+  props: {
+    text: { type: String, required: true },
+    openFile: {
+      type: Function as unknown as () => (reference: { path: string; line?: number }) => void,
+      required: false,
+    },
+  },
+  setup(props) {
+    return () =>
+      markdownInline(props.text).map((part: MarkdownInline) =>
+        part.type === "file"
+          ? props.openFile
+            ? fileRefButton(part.path, part.line, part.code, props.openFile)
+            : part.code
+              ? h("code", part.text)
+              : part.text
+          : part.type === "link"
+            ? h(
+                "a",
+                {
+                  href: part.href,
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  onClick: (event: MouseEvent) => event.stopPropagation(),
+                },
+                part.text,
+              )
+            : part.type === "image"
+              ? part.alt || part.src
+              : part.type === "text"
+                ? part.text
+                : h(part.type === "strong" ? "strong" : part.type === "em" ? "em" : "code", part.text),
+      );
+  },
+});
+
 /**
  * Renders the markdown subset both the conversation and the file pane show.
  *
@@ -181,34 +272,7 @@ export const MarkdownContent = defineComponent({
       markdownInline(text).map((part: MarkdownInline) =>
         part.type === "file"
           ? props.openFile
-            ? (() => {
-                const slash = part.path.lastIndexOf("/"),
-                  name = part.path.slice(slash + 1),
-                  dir = slash > 0 ? part.path.slice(0, slash + 1) : "";
-                return h(
-                  "button",
-                  {
-                    type: "button",
-                    class: ["chat-file-ref", { "is-code": part.code }],
-                    title: part.path + (part.line ? `:${part.line}` : ""),
-                    onClick: () => props.openFile!({ path: part.path, line: part.line }),
-                  },
-                  [
-                    h("svg", { viewBox: "0 0 16 16", width: 11, height: 11, "aria-hidden": "true" }, [
-                      h("path", {
-                        d: "M4 1.5h5l3 3v10H4zM9 1.5v3h3",
-                        fill: "none",
-                        stroke: "currentColor",
-                        "stroke-width": 1.3,
-                        "stroke-linejoin": "round",
-                      }),
-                    ]),
-                    dir ? h("span", { class: "chat-file-dir" }, dir.length > 28 ? "…" + dir.slice(-27) : dir) : null,
-                    h("span", { class: "chat-file-name" }, name),
-                    part.line ? h("span", { class: "chat-file-line" }, `:${part.line}`) : null,
-                  ],
-                );
-              })()
+            ? fileRefButton(part.path, part.line, part.code, props.openFile)
             : part.code
               ? h("code", part.text)
               : part.text

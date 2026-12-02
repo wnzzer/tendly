@@ -248,6 +248,8 @@ pub struct PendingReport {
     pub key: String,
     pub title: String,
     pub provider: ProviderKind,
+    /// The worktree the reporting worker runs in, if any.
+    pub checkout_path: Option<String>,
 }
 
 impl Store {
@@ -289,10 +291,11 @@ impl Store {
     pub fn pending_reports(&self, brain: SessionId, limit: usize) -> Result<Vec<PendingReport>> {
         let connection = self.connection.lock().expect("sqlite lock");
         let mut statement = connection.prepare(
-            "SELECT r.id, r.session_id, r.state, r.summary, r.detail, r.question, r.created_at, t.id, t.key, t.title, t.provider
+            "SELECT r.id, r.session_id, r.state, r.summary, r.detail, r.question, r.created_at, t.id, t.key, t.title, t.provider, s.checkout_path
              FROM agent_reports r
              JOIN tickets t ON t.session_id=r.session_id
              JOIN requirements q ON q.id=t.requirement_id
+             LEFT JOIN sessions s ON s.id=r.session_id
              WHERE q.brain_session_id=?1
                AND r.id > COALESCE((SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=?1), 0)
              ORDER BY r.id LIMIT ?2",
@@ -318,6 +321,7 @@ impl Store {
                     key: row.get(8)?,
                     title: row.get(9)?,
                     provider: from_name(row.get(10)?)?,
+                    checkout_path: row.get(11)?,
                 })
             })?
             .collect()

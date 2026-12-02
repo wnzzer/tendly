@@ -368,8 +368,9 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
             message.push_str(&format!("- {}{how}\n", condition.label));
         }
     }
-    message
-        .push_str("\nReport with tendly_report as you go, and with state ready when it is done.");
+    message.push_str(
+        "\nReport with tendly_report as you go, and with state ready when it is done. When delivering files for the person to inspect, you can open them in Tendly with tendly_show.",
+    );
     message
 }
 
@@ -441,6 +442,13 @@ pub fn reports_message(pending: &[tendly_persistence::PendingReport]) -> String 
             state = item.report.state.as_str(),
             summary = item.report.summary,
         );
+        if let Some(worktree) = item
+            .checkout_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+        {
+            line.push_str(&format!("\n  Worktree: {worktree}"));
+        }
         if let Some(question) = &item.report.question {
             line.push_str(&format!("\n  Asks the person: {question}"));
         }

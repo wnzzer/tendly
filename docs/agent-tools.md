@@ -58,10 +58,10 @@ These roles are the ground the [super agent](super-agent.md) is built on. A sess
 | Role | Tools | Told to |
 | --- | --- | --- |
 | none (ordinary session) | everything above | — |
-| `worker` | `tendly_status`, `tendly_report`, `tendly_usage` | do only the work it was given, commit in its own directory and branch, and report with `tendly_report` whenever how its work stands changes and before every turn ends |
+| `worker` | `tendly_status`, `tendly_report`, `tendly_usage`, `tendly_show` | do only the work it was given, commit in its own directory and branch, open files inside its own worktree for the person to inspect with `tendly_show`, and report with `tendly_report` whenever how its work stands changes and before every turn ends |
 | `brain` | `tendly_ticket`, `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint` | plan requirements and tickets with `tendly_ticket` (drafts until the person approves) and do none of the work; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
 
-A tool a role does not list is refused when called, not only left out of the list.
+A tool a role does not list is refused when called, not only left out of the list. For a `worker`, `tendly_show` is restricted to files inside its own checkout (its worktree, or the workspace directory if not isolated), its own Git changes, and its own session; paths outside its checkout are refused.
 
 Where a client has the flags, a launch with a role also says so in the client's own system prompt, and the brain loses the client's own tools for doing the work:
 

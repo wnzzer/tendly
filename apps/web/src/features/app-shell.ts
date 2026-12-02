@@ -20,23 +20,34 @@ function folded(value: string): string {
   return /^[A-Za-z]:/.test(plain) ? plain.toLowerCase() : plain;
 }
 
+/** A known worktree checkout belonging to a workspace. */
+export interface KnownCheckout {
+  workspaceId: string;
+  checkout: string;
+}
+
 /**
  * Where a file a chat message pointed at opens. An absolute path inside the
- * workspace (or the session's own checkout) becomes relative to it, and opens
- * in that checkout; one inside another workspace opens there, in the most
- * specific of them; any other absolute path is shown read-only rather than
- * refused, since the agent named it for a reason. A relative path or a bare
- * name is the session's: it opens, or is looked up, in its checkout.
+ * workspace (or the session's own checkout, or any known worktree) becomes
+ * relative to it, and opens in that checkout; one inside another workspace
+ * opens there, in the most specific of them; any other absolute path is shown
+ * read-only rather than refused, since the agent named it for a reason. A
+ * relative path or a bare name is the session's: it opens, or is looked up, in
+ * its checkout.
  */
 export function resolveReference(
-  reference: { path: string; checkout?: string | null },
+  reference: { path: string; checkout?: string | null; exact?: boolean },
   workspace: { id: string; root_path: string },
   workspaces: readonly { id: string; root_path: string }[],
+  checkouts: readonly KnownCheckout[] = [],
 ): ReferenceTarget {
   const path = reference.path.replace(/^\.\//, "");
+  if (reference.exact) {
+    return { kind: "workspace", workspaceId: workspace.id, checkout: reference.checkout ?? null, path };
+  }
   if (/^([A-Za-z]:)?\//.test(path)) {
     const inside = (root?: string | null) => !!root && folded(path).startsWith(folded(root) + "/");
-    const base = [workspace.root_path, reference.checkout].find(inside);
+    const base = [reference.checkout, workspace.root_path].find(inside);
     if (base)
       return {
         kind: "workspace",
@@ -44,9 +55,19 @@ export function resolveReference(
         checkout: base === workspace.root_path ? null : base,
         path: path.slice(folded(base).length + 1),
       };
+    const tree = checkouts
+      .filter(item => inside(item.checkout))
+      .sort((a, b) => b.checkout.length - a.checkout.length)[0];
     const other = workspaces
       .filter(item => inside(item.root_path))
       .sort((a, b) => b.root_path.length - a.root_path.length)[0];
+    if (tree && (!other || tree.checkout.length >= other.root_path.length))
+      return {
+        kind: "workspace",
+        workspaceId: tree.workspaceId,
+        checkout: tree.checkout,
+        path: path.slice(folded(tree.checkout).length + 1),
+      };
     if (other)
       return {
         kind: "workspace",

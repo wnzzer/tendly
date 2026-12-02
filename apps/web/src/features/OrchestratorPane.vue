@@ -26,6 +26,7 @@ import {
   segments,
   since,
   ticketAttention,
+  ticketFileReference,
   ticketOrder,
   waitingOn,
   type AttentionItem,
@@ -35,6 +36,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
+import { FileRefButton, InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
 import { formatChord } from "./shortcuts";
 import { batchPlan, reachable, runBatch, type BatchAction, type BatchOutcome } from "./orchestrator-batch";
@@ -144,6 +146,21 @@ function openTicket(ticket: Ticket) {
   const session = sessionOf(ticket);
   if (session) emit("openSession", session);
 }
+function openTicketFile(
+  ticket: Ticket | undefined,
+  reference: { path: string; line?: number },
+  reportCheckout?: string | null,
+) {
+  emit(
+    "openFile",
+    ticketFileReference(reference, ticket, props.sessions, {
+      reportCheckout,
+      fallbackCheckout: brain.value?.checkout_path ?? null,
+      fallbackSession: brain.value?.id,
+    }),
+  );
+}
+const refFor = (ticket?: Ticket) => (reference: { path: string; line?: number }) => openTicketFile(ticket, reference);
 
 // ⌥↑ / ⌥↓ move through what waits for the person; Enter on a row does its main
 // action. One item at a time: there is no "approve everything".
@@ -229,6 +246,10 @@ provide(ORCHESTRATOR_CHAT, {
     const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
     if (ticket) openTicket(ticket);
   },
+  openTicketFile: (id, reference, reportCheckout) => {
+    const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
+    openTicketFile(ticket, reference, reportCheckout);
+  },
 });
 
 /** The mark, tone and label each kind of waiting item gets. */
@@ -272,10 +293,8 @@ function dot(ticket: Ticket) {
   if (need) return "w";
   return ({ running: "run", delivered: "ok", review: "ok" } as Record<string, string>)[ticket.stage] ?? "i";
 }
-function subline(ticket: Ticket) {
-  const branch = sessionOf(ticket)?.checkout_branch;
-  return [ticket.start_error ?? ticket.last_report?.summary, branch].filter(Boolean).join(" · ");
-}
+const noteOf = (ticket: Ticket) => ticket.start_error ?? ticket.last_report?.summary ?? "";
+const branchOf = (ticket: Ticket) => sessionOf(ticket)?.checkout_branch ?? ticket.checkout_branch ?? "";
 /** What a requirement's line says after its bar: what it waits on, or how far it is from done. */
 function lineNote(view: RequirementView) {
   if (view.requirement.status === "draft") return t("Draft");
@@ -320,10 +339,15 @@ const checklist = computed(() => {
   const view = selected.value;
   if (!view) return [];
   return [
-    ...view.requirement.acceptance.map((condition, index) => ({ condition, index, key: "" })),
+    ...view.requirement.acceptance.map((condition, index) => ({
+      condition,
+      index,
+      key: "",
+      ticket: undefined as Ticket | undefined,
+    })),
     ...view.tickets
       .filter(ticket => ticket.stage !== "cancelled")
-      .flatMap(ticket => ticket.acceptance.map(condition => ({ condition, index: -1, key: ticket.key }))),
+      .flatMap(ticket => ticket.acceptance.map(condition => ({ condition, index: -1, key: ticket.key, ticket }))),
   ];
 });
 const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
@@ -488,10 +512,14 @@ async function setUp() {
               <template v-if="item.kind === 'plan'">{{
                 t("Plan to approve: {count} tickets", { count: Number(item.text) })
               }}</template>
-              <template v-else-if="item.kind === 'question'">“{{ item.text }}”</template>
-              <template v-else
-                >{{ t(ATTENTION[item.kind].label) }}<template v-if="item.text"> · {{ item.text }}</template></template
+              <template v-else-if="item.kind === 'question'"
+                >“<InlineFileText :text="item.text" :open-file="refFor(item.ticket)" />”</template
               >
+              <template v-else
+                >{{ t(ATTENTION[item.kind].label)
+                }}<template v-if="item.text">
+                  · <InlineFileText :text="item.text" :open-file="refFor(item.ticket)" /></template
+              ></template>
               <span v-if="item.ticket" class="att-req"> · {{ item.requirement.title }}</span>
             </span>
             <span class="att-actions">
@@ -670,7 +698,16 @@ async function setUp() {
                     )
                   "
                 /><span v-else class="ac-mark">{{ item.condition.met ? "✓" : "○" }}</span
-                >{{ item.condition.label }}<template v-if="item.key"> ({{ item.key }})</template
+                ><span class="ac-text"
+                  ><InlineFileText :text="item.condition.label" :open-file="refFor(item.ticket)" /><template
+                    v-if="
+                      item.condition.kind === 'file' &&
+                      item.condition.path &&
+                      !item.condition.label.includes(item.condition.path)
+                    "
+                  >
+                    <FileRefButton :path="item.condition.path" :open-file="refFor(item.ticket)" /></template
+                  ><template v-if="item.key"> ({{ item.key }})</template></span
                 ><span class="ac-time">{{ item.condition.met_at ? since(item.condition.met_at, now) : "" }}</span>
               </label>
             </div>
@@ -734,7 +771,9 @@ async function setUp() {
                   :aria-label="t('Select {key}', { key: ticket.key })"
                   @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
                 /><span v-else class="tr-pick" />
-                <button
+                <div
+                  role="button"
+                  tabindex="0"
                   :class="[
                     'tr',
                     {
@@ -744,6 +783,8 @@ async function setUp() {
                   ]"
                   :title="ticket.task"
                   @click="openTicket(ticket)"
+                  @keydown.enter.self="openTicket(ticket)"
+                  @keydown.space.self.prevent="openTicket(ticket)"
                 >
                   <span :class="['dt', dot(ticket)]" />
                   <ProviderIcon :provider="ticket.provider" :size="14" />
@@ -759,8 +800,15 @@ async function setUp() {
                     }}</span>
                     {{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span
                   >
-                  <span v-if="subline(ticket)" class="sub">{{ subline(ticket) }}</span>
-                </button>
+                  <span v-if="noteOf(ticket) || branchOf(ticket)" class="sub"
+                    ><InlineFileText
+                      v-if="noteOf(ticket)"
+                      :text="noteOf(ticket)"
+                      :open-file="refFor(ticket)"
+                    /><template v-if="noteOf(ticket) && branchOf(ticket)"> · </template
+                    ><template v-if="branchOf(ticket)">{{ branchOf(ticket) }}</template></span
+                  >
+                </div>
               </div>
             </template>
           </section>
@@ -1336,6 +1384,15 @@ async function setUp() {
 .ac label.met .ac-mark {
   color: var(--ok-ink);
   font-weight: 700;
+}
+.ac-text {
+  min-width: 0;
+}
+.att-what :deep(.chat-file-ref),
+.sub :deep(.chat-file-ref),
+.ac-text :deep(.chat-file-ref) {
+  padding: 0 4px;
+  line-height: 1.25;
 }
 .ac-time {
   margin-left: auto;
