@@ -199,6 +199,16 @@ pub async fn save(state: &AppState, input: &Preferences) -> Result<()> {
 /// comes back asking -- so the preference applies at every start, not only
 /// the first; without one, the client's own default stands.
 pub async fn initial_permission(state: &AppState, session: &Session) -> Result<Option<String>> {
+    // A worker in a worktree of its own runs its tools without asking: what
+    // it does there is reviewed before it is merged (docs/super-agent.md).
+    if session.checkout_path.is_some() && permission_modes(&session.provider).contains(&"danger") {
+        let id = session.id;
+        if db(state, move |store| store.session_role(id)).await?
+            == Some(tendly_domain::AgentRole::Worker)
+        {
+            return Ok(Some("danger".to_owned()));
+        }
+    }
     let preferences = load(state).await?;
     Ok(preferences
         .for_provider(&session.provider)

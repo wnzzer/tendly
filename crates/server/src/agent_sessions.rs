@@ -188,8 +188,8 @@ pub(crate) struct Start {
     pub(crate) isolated: bool,
     pub(crate) branch: Option<String>,
     pub(crate) keep: bool,
-    endpoint_id: Option<String>,
-    model: Option<String>,
+    pub(crate) endpoint_id: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 /// Read a `tendly_spawn` call; `keep` is its default when the call says nothing.

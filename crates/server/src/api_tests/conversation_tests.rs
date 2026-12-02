@@ -1,6 +1,6 @@
 use super::*;
 
-fn chat_fixture() -> Fixture {
+pub(super) fn chat_fixture() -> Fixture {
     let mut fixture = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     fixture.state.chat_fixture = Some(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -8,7 +8,7 @@ fn chat_fixture() -> Fixture {
     );
     fixture
 }
-async fn new_chat(fixture: &Fixture) -> Uuid {
+pub(super) async fn new_chat(fixture: &Fixture) -> Uuid {
     let workspace = fixture
         .state
         .store
@@ -19,7 +19,12 @@ async fn new_chat(fixture: &Fixture) -> Uuid {
     assert_eq!(session["interaction_mode"], "structured");
     Uuid::parse_str(session["id"].as_str().unwrap()).unwrap()
 }
-async fn wait_event(fixture: &Fixture, id: Uuid, kind: &str, status: Option<&str>) -> Vec<Value> {
+pub(super) async fn wait_event(
+    fixture: &Fixture,
+    id: Uuid,
+    kind: &str,
+    status: Option<&str>,
+) -> Vec<Value> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let events = fixture.state.store.conversation(id).unwrap().events;
@@ -695,7 +700,7 @@ async fn agent_chat(fixture: &Fixture) -> (Uuid, String) {
 
 /// A Codex endpoint profile, which a spawned Codex session starts with when
 /// the call names none: without one there is nothing to start it with.
-async fn codex_profile(fixture: &Fixture) -> Value {
+pub(super) async fn codex_profile(fixture: &Fixture) -> Value {
     let (status, profile) = call(
         fixture.app(),
         "POST",

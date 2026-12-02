@@ -86,7 +86,7 @@ impl ChatRuntime {
     pub fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
-    fn idle(&self) -> bool {
+    pub(crate) fn idle(&self) -> bool {
         self.ready.load(Ordering::Acquire)
             && !self.busy.load(Ordering::Acquire)
             && self.approvals.lock().expect("approvals").is_empty()

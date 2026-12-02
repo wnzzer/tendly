@@ -297,3 +297,247 @@ async fn cancelling_leaves_delivered_work_and_closes_the_rest() {
     assert_eq!(view["tickets"][0]["stage"], "delivered");
     assert_eq!(view["tickets"][1]["stage"], "cancelled");
 }
+
+fn git(repo: &std::path::Path, args: &[&str]) {
+    assert!(
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn token_of(f: &Fixture, id: Uuid) -> String {
+    let session = f.state.store.get_session(id).unwrap().unwrap();
+    let cwd = session
+        .checkout_path
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| f.path.join("repo"));
+    launch::build(&f.state, &session, cwd).unwrap().env["TENDLY_AGENT_TOKEN"].clone()
+}
+
+async fn view_of(f: &Fixture, requirement: &str) -> Value {
+    call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/requirements/{requirement}"),
+        Value::Null,
+    )
+    .await
+    .1
+}
+
+#[tokio::test]
+async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_brain() {
+    use super::conversation_tests::{chat_fixture, codex_profile, new_chat, wait_event};
+    let f = chat_fixture();
+    codex_profile(&f).await;
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
+
+    // A Codex brain, given its role while stopped, then started.
+    let brain = new_chat(&f).await;
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let token = token_of(&f, brain);
+
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 0 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 1 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan", "title": "Fix", "goal": "It works",
+                "tickets": [ticket("A", &[], "code"), ticket("B", &["A"], "conclusion")],
+            }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    // A draft starts nothing.
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(
+        view_of(&f, &requirement).await["progress"]["stages"]["draft"],
+        2
+    );
+
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "running", "{view}");
+    // B waits for A to be delivered.
+    assert_eq!(view["tickets"][1]["stage"], "queued");
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let session = f.state.store.get_session(worker).unwrap().unwrap();
+    assert_eq!(
+        f.state.store.session_role(worker).unwrap(),
+        Some(tendly_domain::AgentRole::Worker)
+    );
+    assert_eq!(f.state.store.agent_parent(worker).unwrap(), Some(brain));
+    assert!(
+        session.checkout_path.is_some(),
+        "a code ticket gets a worktree"
+    );
+    assert_eq!(session.checkout_base.as_deref(), Some("main"));
+    assert_eq!(
+        crate::preferences::initial_permission(&f.state, &session)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("danger"),
+        "a worker in its own worktree runs without asking"
+    );
+    let events = wait_event(&f, worker, "message", None).await;
+    assert!(
+        events.iter().any(|e| e["role"] == "user"
+            && e["text"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Ticket A: Ticket A")),
+        "the worker is sent its ticket"
+    );
+
+    // Ready: the ticket waits for acceptance, and the brain is told.
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let worker_token = token_of(&f, worker);
+    let reported = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({ "state": "ready", "summary": "Fixed, tests pass" }),
+    )
+    .await;
+    assert_eq!(reported["isError"], false, "{reported}");
+    assert_eq!(
+        view_of(&f, &requirement).await["tickets"][0]["stage"],
+        "review"
+    );
+    crate::scheduler::pass(&f.state).await;
+    let told = |f: &Fixture| {
+        f.state
+            .store
+            .conversation(brain)
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| {
+                e["role"] == "user"
+                    && e["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Fixed, tests pass"))
+            })
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while told(&f) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the brain is handed the report");
+    wait_event(&f, brain, "turn", Some("completed")).await;
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(told(&f), 1, "a report is handed over once");
+
+    // Accepted: A is delivered and B starts, in the workspace itself.
+    let a = view["tickets"][0]["id"].as_str().unwrap().to_owned();
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{a}/accept"),
+        Value::Null,
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][1]["stage"], "running", "{view}");
+    let second: Uuid = view["tickets"][1]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        f.state
+            .store
+            .get_session(second)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .is_none()
+    );
+
+    // A ticket that cannot start says why and stays queued.
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement,
+                "ticket": { "key": "C", "title": "Docs", "task": "Write", "provider": "pi", "deliverable": "file" } }),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+    let (code, set) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 2 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{set}");
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][2]["stage"], "queued");
+    assert!(
+        view["tickets"][2]["start_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("no endpoint profile")),
+        "{view}"
+    );
+    f.state.chats.shutdown().await;
+}

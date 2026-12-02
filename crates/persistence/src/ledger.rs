@@ -239,3 +239,97 @@ impl Store {
         Ok(())
     }
 }
+
+/// A report a brain has not been told yet, with the ticket it is about.
+#[derive(Debug, Clone)]
+pub struct PendingReport {
+    pub report: tendly_domain::AgentReport,
+    pub ticket_id: TicketId,
+    pub key: String,
+    pub title: String,
+    pub provider: ProviderKind,
+}
+
+impl Store {
+    /// Requirements under way, the ones to start tickets for first first.
+    pub fn active_requirements(&self) -> Result<Vec<Requirement>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {REQUIREMENT_COLUMNS} FROM requirements WHERE status='active' ORDER BY priority DESC, created_at"
+        ))?;
+        statement.query_map([], requirement_row)?.collect()
+    }
+
+    /// Tickets in one stage, across every requirement.
+    pub fn tickets_in_stage(&self, stage: TicketStage) -> Result<Vec<Ticket>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {TICKET_COLUMNS} FROM tickets WHERE stage=?1 ORDER BY created_at, position"
+        ))?;
+        statement.query_map([name(&stage)], ticket_row)?.collect()
+    }
+
+    /// Brains with reports from their workers they have not been told,
+    /// oldest report first.
+    pub fn brains_with_pending_reports(&self) -> Result<Vec<SessionId>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(
+            "SELECT q.brain_session_id, MIN(r.id) AS first FROM agent_reports r
+             JOIN tickets t ON t.session_id=r.session_id
+             JOIN requirements q ON q.id=t.requirement_id
+             LEFT JOIN brain_deliveries d ON d.brain_session_id=q.brain_session_id
+             WHERE r.id > COALESCE(d.delivered_report_id, 0)
+             GROUP BY q.brain_session_id ORDER BY first",
+        )?;
+        statement.query_map([], |row| uuid(row.get(0)?))?.collect()
+    }
+
+    /// What a brain's workers reported since it was last told, oldest first,
+    /// at most `limit`.
+    pub fn pending_reports(&self, brain: SessionId, limit: usize) -> Result<Vec<PendingReport>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(
+            "SELECT r.id, r.session_id, r.state, r.summary, r.detail, r.question, r.created_at, t.id, t.key, t.title, t.provider
+             FROM agent_reports r
+             JOIN tickets t ON t.session_id=r.session_id
+             JOIN requirements q ON q.id=t.requirement_id
+             WHERE q.brain_session_id=?1
+               AND r.id > COALESCE((SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=?1), 0)
+             ORDER BY r.id LIMIT ?2",
+        )?;
+        statement
+            .query_map(params![brain.to_string(), limit as i64], |row| {
+                let state: String = row.get(2)?;
+                Ok(PendingReport {
+                    report: tendly_domain::AgentReport {
+                        id: row.get(0)?,
+                        session_id: uuid(row.get(1)?)?,
+                        state: tendly_domain::ReportState::parse(&state).ok_or_else(|| {
+                            conversion_error(std::io::Error::other(format!(
+                                "unknown report state {state:?}"
+                            )))
+                        })?,
+                        summary: row.get(3)?,
+                        detail: row.get(4)?,
+                        question: row.get(5)?,
+                        created_at: time(row.get(6)?)?,
+                    },
+                    ticket_id: uuid(row.get(7)?)?,
+                    key: row.get(8)?,
+                    title: row.get(9)?,
+                    provider: from_name(row.get(10)?)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// The brain has been told every report up to `report`.
+    pub fn mark_reports_delivered(&self, brain: SessionId, report: i64) -> Result<()> {
+        self.connection.lock().expect("sqlite lock").execute(
+            "INSERT INTO brain_deliveries (brain_session_id,delivered_report_id) VALUES (?1,?2)
+             ON CONFLICT(brain_session_id) DO UPDATE SET delivered_report_id=MAX(delivered_report_id, excluded.delivered_report_id)",
+            params![brain.to_string(), report],
+        )?;
+        Ok(())
+    }
+}

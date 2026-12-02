@@ -31,7 +31,7 @@ const CONDITIONS_LIMIT: usize = 10;
 
 /// One change to the ledger at a time: each reads a requirement, decides and
 /// writes it back, and the brain and the person may act at once.
-static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn tool_definition() -> Value {
     let acceptance = json!({
@@ -417,6 +417,7 @@ fn critical_path(tickets: &[Ticket]) -> (Vec<String>, Vec<String>) {
 
 fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     let mut view = serde_json::to_value(ticket).unwrap_or_default();
+    view["start_error"] = json!(crate::scheduler::start_error(ticket.id));
     view["depends_on_keys"] = json!(
         ticket
             .depends_on
@@ -514,7 +515,18 @@ async fn settle(state: &AppState, id: RequirementId) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The brain's `tendly_ticket`; the scheduler then looks at what changed.
 pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result<Value, ApiError> {
+    let outcome = brain_call(state, caller, arguments).await;
+    crate::scheduler::wake();
+    outcome
+}
+
+async fn brain_call(
+    state: &AppState,
+    caller: Caller,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
     let Caller::Session(brain) = caller else {
         return Err(ApiError::bad("Only the coordinating session plans tickets"));
     };
@@ -798,6 +810,10 @@ pub fn routes() -> Router<AppState> {
             "/api/orchestrator/tickets/{id}/cancel",
             post(cancel_ticket_route),
         )
+        .route(
+            "/api/orchestrator/settings",
+            get(get_settings).put(put_settings),
+        )
 }
 
 #[derive(Deserialize)]
@@ -846,6 +862,7 @@ async fn approve(
     }
     requirement.status = RequirementStatus::Active;
     save_requirement(&state, requirement).await?;
+    crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
     Ok(Json(requirement_view(&requirement, &tickets)))
 }
@@ -856,6 +873,7 @@ async fn cancel_requirement_route(
 ) -> Result<Json<Value>, ApiError> {
     let _change = CHANGES.lock().await;
     cancel_requirement(&state, id).await?;
+    crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
     Ok(Json(requirement_view(&requirement, &tickets)))
 }
@@ -868,6 +886,7 @@ async fn cancel_ticket_route(
     let ticket = ticket_record(&state, id).await?;
     let requirement = ticket.requirement_id;
     cancel_ticket(&state, ticket).await?;
+    crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
     Ok(Json(requirement_view(&requirement, &tickets)))
 }
@@ -912,6 +931,7 @@ async fn check_requirement(
     tick(&mut requirement.acceptance, index, met)?;
     save_requirement(&state, requirement).await?;
     settle(&state, id).await?;
+    crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
     Ok(Json(requirement_view(&requirement, &tickets)))
 }
@@ -929,6 +949,7 @@ async fn check_ticket(
     let ticket = save_ticket(&state, ticket).await?;
     deliver_if_met(&state, ticket).await?;
     settle(&state, requirement).await?;
+    crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
     Ok(Json(requirement_view(&requirement, &tickets)))
 }
@@ -958,6 +979,7 @@ async fn accept(
     let ticket = save_ticket(&state, ticket).await?;
     deliver_if_met(&state, ticket).await?;
     settle(&state, requirement).await?;
+    crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
     Ok(Json(requirement_view(&requirement, &tickets)))
 }
@@ -968,4 +990,16 @@ async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<(), ApiE
         save_ticket(state, ticket).await?;
     }
     Ok(())
+}
+
+async fn get_settings(State(state): State<AppState>) -> Json<Value> {
+    Json(json!(crate::scheduler::settings(&state)))
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(settings): Json<crate::scheduler::Settings>,
+) -> Result<Json<Value>, ApiError> {
+    crate::scheduler::save_settings(&state, &settings)?;
+    Ok(Json(json!(settings)))
 }
