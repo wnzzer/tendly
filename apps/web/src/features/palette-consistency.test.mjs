@@ -15,12 +15,12 @@ const css = file => {
 test("the existing workspace palette remains the source for new conversation and account surfaces", () => {
   const shell = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
   for (const token of [
-    "--accent: #0f7f70",
-    "--accent-soft: #e3f1ec",
-    "--violet: #7760b5",
-    "--border: #e6e2da",
-    "--muted: #817b72",
-    "--surface: #fcfbf9",
+    "--accent: #2f6bea",
+    "--accent-soft: #eaf0fd",
+    "--violet: var(--accent)",
+    "--border: #eef0f3",
+    "--muted: #5d6878",
+    "--surface: #ffffff",
     "--elevated: #ffffff",
     "--teal: var(--accent)",
     "--teal-soft: var(--accent-soft)",
