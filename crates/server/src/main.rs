@@ -505,8 +505,36 @@ fn router(state: AppState) -> Router {
                 // /settings is the app, served with 200 as the embedded copy does.
                 ServeDir::new(&web).fallback(ServeFile::new(web.join("index.html"))),
             )
+            // The same caching as the embedded copy; ServeDir revalidates by date.
+            .layer(middleware::from_fn(
+                |request: axum::extract::Request, next: middleware::Next| async move {
+                    let cache = embedded::cache_control(request.uri().path());
+                    let mut response = next.run(request).await;
+                    // A missing asset falls back to the page, which must not be
+                    // kept under the asset's name.
+                    let page = response
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
+                    if response.status().is_success() {
+                        response.headers_mut().insert(
+                            axum::http::header::CACHE_CONTROL,
+                            if page {
+                                embedded::cache_control("/index.html")
+                            } else {
+                                cache
+                            },
+                        );
+                    }
+                    response
+                },
+            ))
         } else {
-            axum::routing::any(|uri: axum::http::Uri| async move { embedded::serve_web(&uri) })
+            axum::routing::any(
+                |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                    embedded::serve_web(&uri, &headers)
+                },
+            )
         })
         .layer(DefaultBodyLimit::max(3 * 1024 * 1024))
         .layer(CompressionLayer::new().compress_when(compressible))

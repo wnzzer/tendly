@@ -14,7 +14,7 @@
 
 use axum::{
     body::Body,
-    http::{HeaderValue, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use rust_embed::RustEmbed;
@@ -50,9 +50,26 @@ pub fn has_web() -> bool {
     Web::iter().next().is_some()
 }
 
+/// How long a browser may keep a file of the web build without asking again.
+///
+/// Everything under `assets/` is named by its content hash, so a name never
+/// comes back with other contents: it is kept for a year and not even
+/// revalidated. Anything else, `index.html` above all, names the bundle of the
+/// day and is checked every time, which costs an empty 304 when nothing
+/// changed. Over a tailnet relay each round trip can take a second, and
+/// without this every page load fetched the whole bundle again.
+pub fn cache_control(path: &str) -> HeaderValue {
+    HeaderValue::from_static(if path.trim_start_matches('/').starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    })
+}
+
 /// Serve one embedded file, falling back to `index.html` so client-side routes
-/// resolve the way `ServeDir`'s not-found service did.
-pub fn serve_web(uri: &Uri) -> Response {
+/// resolve the way `ServeDir`'s not-found service did. A request that already
+/// holds this version gets an empty 304.
+pub fn serve_web(uri: &Uri, headers: &HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     let nested = format!("{}/index.html", path.trim_end_matches('/'));
     // Resolve which file answers this request before describing it. The type has
@@ -76,11 +93,39 @@ pub fn serve_web(uri: &Uri) -> Response {
         )
             .into_response();
     };
+    let etag = format!(
+        "\"{}\"",
+        file.metadata
+            .sha256_hash()
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let held = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|held| {
+            held.split(',')
+                .any(|tag| tag.trim() == etag || tag.trim() == "*")
+        });
+    let mut response = if held {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response
+    } else {
+        Response::new(Body::from(file.data.into_owned()))
+    };
     let mime = mime_guess::from_path(name).first_or_octet_stream();
-    let mut response = Response::new(Body::from(file.data.into_owned()));
+    let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
+        headers.insert(header::CONTENT_TYPE, value);
     }
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, value);
+    }
+    // By the file served: a client-side route is index.html, not an asset.
+    headers.insert(header::CACHE_CONTROL, cache_control(name));
     response
 }
 
@@ -112,7 +157,7 @@ mod tests {
     use super::*;
 
     fn content_type(path: &str) -> String {
-        let response = serve_web(&path.parse::<Uri>().unwrap());
+        let response = serve_web(&path.parse::<Uri>().unwrap(), &HeaderMap::new());
         response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -153,6 +198,49 @@ mod tests {
                 continue;
             };
             assert_eq!(content_type(&format!("/{asset}")), expected, "{asset}");
+        }
+    }
+
+    /// A hashed asset is kept for good; the page that names them is checked
+    /// every time, and a browser that holds it already gets an empty 304.
+    #[test]
+    fn hashed_assets_are_kept_and_the_page_is_revalidated() {
+        assert_eq!(
+            cache_control("/assets/index-Ab12.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_control("assets/x.woff2"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(cache_control("/index.html"), "no-cache");
+        assert_eq!(cache_control("/favicon.svg"), "no-cache");
+        if !has_web() {
+            return;
+        }
+        let page = serve_web(&"/settings".parse::<Uri>().unwrap(), &HeaderMap::new());
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-cache");
+        let etag = page.headers()[header::ETAG].clone();
+        let mut asking = HeaderMap::new();
+        asking.insert(header::IF_NONE_MATCH, etag.clone());
+        let again = serve_web(&"/".parse::<Uri>().unwrap(), &asking);
+        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(again.headers()[header::ETAG], etag);
+        asking.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"stale\""));
+        assert_eq!(
+            serve_web(&"/".parse::<Uri>().unwrap(), &asking).status(),
+            StatusCode::OK
+        );
+        let asset = Web::iter()
+            .find(|name| name.starts_with("assets/"))
+            .map(|name| format!("/{name}"));
+        if let Some(asset) = asset {
+            let response = serve_web(&asset.parse::<Uri>().unwrap(), &HeaderMap::new());
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable"
+            );
         }
     }
 

@@ -1367,7 +1367,19 @@ async function bootstrap() {
   connectionError.value = "";
   try {
     linkSignInFailed.value = (await linkSignIn) === "failed";
-    const auth = await request<{ required: boolean; authenticated: boolean; via_tailnet?: boolean }>("/auth");
+    // What the page shows is asked for alongside the sign-in check, not after
+    // it. Over a tailnet relay a round trip can take a second, and a page that
+    // is signed in, the usual case, saves one; one that is not drops the
+    // refusals unread.
+    const asked = request<{ required: boolean; authenticated: boolean; via_tailnet?: boolean }>("/auth");
+    const loaded = Promise.all([
+      request<Workspace[]>("/workspaces"),
+      request<Session[]>("/sessions"),
+      request<EndpointProfile[]>("/endpoint-profiles"),
+      request<BackendHealth>("/health"),
+    ]);
+    loaded.catch(() => {});
+    const auth = await asked;
     authViaTailnet.value = !!auth.via_tailnet;
     if (auth.required && !auth.authenticated) {
       showAuth.value = true;
@@ -1378,12 +1390,7 @@ async function bootstrap() {
     signedIn.value = true;
     // The appearance is a preference too; it applies itself when it arrives (theme.ts).
     void loadPreferences(true);
-    const [workspaceList, sessionList, profileList, health] = await Promise.all([
-      request<Workspace[]>("/workspaces"),
-      request<Session[]>("/sessions"),
-      request<EndpointProfile[]>("/endpoint-profiles"),
-      request<BackendHealth>("/health"),
-    ]);
+    const [workspaceList, sessionList, profileList, health] = await loaded;
     if (disposed || own !== bootstrapRevision) return;
     apiOnline.value = health.ok;
     platform.value = health.platform;
