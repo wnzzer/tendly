@@ -2782,10 +2782,10 @@ function keydown(event: KeyboardEvent) {
               ? steers
                 ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
                 : t('Agent is working — what you send goes after this turn')
-              : mobile
-                ? t('Message {provider}…', { provider: providerLabel(session.provider) })
-                : orchestrator
-                  ? t('Tell the brain… a new requirement, a change of priority, a question about a ticket')
+              : orchestrator
+                ? t('Tell the brain… a new requirement, a change of priority, a question about a ticket')
+                : mobile
+                  ? t('Message {provider}…', { provider: providerLabel(session.provider) })
                   : t('Ask your agent to build, explore, or fix something…')
         "
         rows="2"

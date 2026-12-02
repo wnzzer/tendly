@@ -31,6 +31,8 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
+import { formatChord } from "./shortcuts";
+import { batchPlan, reachable, runBatch, type BatchAction, type BatchOutcome } from "./orchestrator-batch";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{
@@ -129,6 +131,77 @@ function openTicket(ticket: Ticket) {
   const session = sessionOf(ticket);
   if (session) emit("openSession", session);
 }
+
+// ⌥↑ / ⌥↓ move through what waits for the person; Enter on a row does its main
+// action. One item at a time: there is no "approve everything".
+const current = ref(0);
+const MOVE_KEYS = `${formatChord({ key: "↑", alt: true })} ${formatChord({ key: "↓", alt: true })}`;
+const attRows: (HTMLElement | null)[] = [];
+watch(
+  () => waiting.value.length,
+  length => {
+    if (current.value >= length) current.value = Math.max(0, length - 1);
+  },
+);
+function moveAttention(event: KeyboardEvent) {
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  if (!waiting.value.length) return;
+  event.preventDefault();
+  const step = event.key === "ArrowDown" ? 1 : -1;
+  current.value = (current.value + step + waiting.value.length) % waiting.value.length;
+  attRows[current.value]?.focus();
+}
+function primary(item: AttentionItem) {
+  if (busy.value) return;
+  if (item.kind === "plan") void act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id));
+  else if (item.kind === "ready") void act(`accept:${item.ticket!.id}`, () => acceptTicket(item.ticket!.id));
+  else if (item.ticket) openTicket(item.ticket);
+}
+
+// The drawer's batch bar: pick tickets, then send, steer or interrupt their workers at once.
+const picked = ref(new Set<string>());
+const pickedTickets = computed(() =>
+  views.value.flatMap(view => view.tickets).filter(ticket => picked.value.has(ticket.id) && reachable(ticket)),
+);
+function pick(ticket: Ticket, on: boolean) {
+  const next = new Set(picked.value);
+  if (on) next.add(ticket.id);
+  else next.delete(ticket.id);
+  picked.value = next;
+}
+const batchText = ref("");
+const batchOutcome = ref<BatchOutcome[]>([]);
+async function batch(action: BatchAction) {
+  const content = batchText.value.trim();
+  if (action !== "interrupt" && !content) return;
+  busy.value = `batch:${action}`;
+  try {
+    batchOutcome.value = await runBatch(batchPlan(action, pickedTickets.value), content);
+    if (action !== "interrupt" && batchOutcome.value.some(step => step.call && !step.error)) batchText.value = "";
+    await refresh();
+  } finally {
+    busy.value = "";
+  }
+}
+/** One line for what the last batch did: who got it, who did not and why. */
+const batchLine = computed(() => {
+  const keys = (steps: BatchOutcome[]) => steps.map(step => step.ticket.key).join(", ");
+  const done = batchOutcome.value.filter(step => step.call && !step.error && !step.queued),
+    queued = batchOutcome.value.filter(step => step.queued && !step.error),
+    busyOnes = batchOutcome.value.filter(step => step.skip === "busy"),
+    idle = batchOutcome.value.filter(step => step.skip === "idle"),
+    failed = batchOutcome.value.filter(step => step.error);
+  return [
+    done.length ? t("Reached {keys}", { keys: keys(done) }) : "",
+    queued.length ? t("{keys} cannot steer: it gets it next turn", { keys: keys(queued) }) : "",
+    busyOnes.length ? t("{keys} is working: steer it or wait", { keys: keys(busyOnes) }) : "",
+    idle.length ? t("{keys} was not running", { keys: keys(idle) }) : "",
+    ...failed.map(step => `${step.ticket.key}: ${step.error}`),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+});
 
 // The brain's conversation reads the ledger too: plans as tables, reports folded.
 const conversationOnly = ref(false);
@@ -260,7 +333,11 @@ async function setUp() {
 </script>
 
 <template>
-  <section ref="root" :class="['orch', { narrow, 'drawer-closed': !drawerOpen || !brain }]">
+  <section
+    ref="root"
+    :class="['orch', { narrow, 'drawer-closed': !drawerOpen || !brain }]"
+    @keydown.capture="moveAttention"
+  >
     <div v-if="!brainSessionId || !brain" class="orch-setup">
       <span class="orch-star big">★</span>
       <h3>{{ t("Super agent") }}</h3>
@@ -318,11 +395,18 @@ async function setUp() {
         </header>
 
         <section v-if="waiting.length" class="orch-att" :aria-label="t('Waiting for you')">
-          <div class="att-head">◐ {{ t("Waiting for you") }} · {{ waiting.length }}</div>
+          <div class="att-head">
+            ◐ {{ t("Waiting for you") }} · {{ waiting.length
+            }}<span class="att-keys">{{ t("{keys} to move · no approve-all", { keys: MOVE_KEYS }) }}</span>
+          </div>
           <div
             v-for="(item, index) in waiting"
             :key="`${item.kind}:${item.ticket?.id ?? item.requirement.id}`"
-            :class="['att-row', { first: index === 0 }]"
+            :ref="row => (attRows[index] = row as HTMLElement | null)"
+            :class="['att-row', { first: index === current }]"
+            tabindex="0"
+            @focus="current = index"
+            @keydown.enter.self.prevent="primary(item)"
           >
             <span :class="['att-mark', ATTENTION[item.kind].tone]">{{ ATTENTION[item.kind].mark }}</span>
             <span class="att-who">
@@ -418,7 +502,19 @@ async function setUp() {
         </div>
       </div>
 
-      <aside v-if="drawerOpen" class="orch-drawer" :aria-label="t('Tickets')">
+      <button
+        v-if="narrow && drawerOpen"
+        type="button"
+        class="orch-scrim"
+        :aria-label="t('Close')"
+        @click="drawerOpen = false"
+      />
+      <aside
+        v-if="drawerOpen"
+        class="orch-drawer"
+        @keydown.esc="narrow && (drawerOpen = false)"
+        :aria-label="t('Tickets')"
+      >
         <header class="dh">
           <b>{{ t("Tickets") }}</b><span class="dh-count">{{ ticketCount }}</span>
           <div class="orch-seg small" role="tablist">
@@ -554,35 +650,43 @@ async function setUp() {
               </button>
             </div>
             <template v-if="view.requirement.status !== 'draft' && !collapsed.has(view.requirement.id)">
-              <button
-                v-for="ticket in ticketOrder(view.tickets).filter(visible)"
-                :key="ticket.id"
-                :class="[
-                  'tr',
-                  {
-                    faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
-                    openable: !!sessionOf(ticket),
-                  },
-                ]"
-                :title="ticket.task"
-                @click="openTicket(ticket)"
-              >
-                <span :class="['dt', dot(ticket)]" />
-                <ProviderIcon :provider="ticket.provider" :size="14" />
-                <span class="nm"
-                  >{{ ticket.key }} {{ ticket.title }}
-                  <span v-if="ticket.deliverable !== 'code'" class="pill i">{{
-                    t(DELIVERABLE[ticket.deliverable])
-                  }}</span></span
+              <div v-for="ticket in ticketOrder(view.tickets).filter(visible)" :key="ticket.id" class="tr-line">
+                <input
+                  v-if="reachable(ticket)"
+                  type="checkbox"
+                  class="tr-pick"
+                  :checked="picked.has(ticket.id)"
+                  :aria-label="t('Select {key}', { key: ticket.key })"
+                  @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
+                /><span v-else class="tr-pick" />
+                <button
+                  :class="[
+                    'tr',
+                    {
+                      faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
+                      openable: !!sessionOf(ticket),
+                    },
+                  ]"
+                  :title="ticket.task"
+                  @click="openTicket(ticket)"
                 >
-                <span class="meta"
-                  ><span :class="['pill', pill(ticket, view.tickets).tone]">{{
-                    pill(ticket, view.tickets).label
-                  }}</span>
-                  {{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span
-                >
-                <span v-if="subline(ticket)" class="sub">{{ subline(ticket) }}</span>
-              </button>
+                  <span :class="['dt', dot(ticket)]" />
+                  <ProviderIcon :provider="ticket.provider" :size="14" />
+                  <span class="nm"
+                    >{{ ticket.key }} {{ ticket.title }}
+                    <span v-if="ticket.deliverable !== 'code'" class="pill i">{{
+                      t(DELIVERABLE[ticket.deliverable])
+                    }}</span></span
+                  >
+                  <span class="meta"
+                    ><span :class="['pill', pill(ticket, view.tickets).tone]">{{
+                      pill(ticket, view.tickets).label
+                    }}</span>
+                    {{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span
+                  >
+                  <span v-if="subline(ticket)" class="sub">{{ subline(ticket) }}</span>
+                </button>
+              </div>
             </template>
           </section>
           <details v-if="closed.length" class="grp closed">
@@ -606,6 +710,35 @@ async function setUp() {
             {{ t("No requirements yet. Tell the super agent what you want done.") }}
           </p>
         </div>
+        <footer v-if="pickedTickets.length || batchLine" class="orch-bar">
+          <p v-if="batchLine" class="orch-bar-line" role="status">
+            {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
+          </p>
+          <template v-if="pickedTickets.length">
+            <div class="orch-bar-who">
+              {{ t("{count} selected", { count: pickedTickets.length }) }} ·
+              <span v-for="ticket in pickedTickets" :key="ticket.id" class="orch-bar-chip"
+                ><ProviderIcon :provider="ticket.provider" :size="12" />{{ ticket.key }} {{ ticket.title }}</span
+              ><button type="button" class="orch-bar-clear" @click="picked = new Set()">{{ t("Clear") }}</button>
+            </div>
+            <div class="orch-bar-act">
+              <input
+                v-model="batchText"
+                :placeholder="t('To the selected workers…')"
+                @keydown.enter.exact.prevent="batch('send')"
+              />
+              <button type="button" :disabled="!!busy || !batchText.trim()" @click="batch('send')">
+                {{ t("Send") }}
+              </button>
+              <button type="button" :disabled="!!busy || !batchText.trim()" @click="batch('steer')">
+                {{ t("Steer") }}
+              </button>
+              <button type="button" class="danger" :disabled="!!busy" @click="batch('interrupt')">
+                {{ t("Interrupt") }}
+              </button>
+            </div>
+          </template>
+        </footer>
       </aside>
     </template>
   </section>
@@ -633,9 +766,17 @@ async function setUp() {
 .orch.drawer-closed {
   grid-template-columns: minmax(0, 1fr);
 }
-.orch.narrow:not(.drawer-closed) {
+/* On a narrow pane the drawer is a sheet over the conversation, as on a phone. */
+.orch.narrow {
+  position: relative;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) minmax(0, 45%);
+}
+.orch-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  border: 0;
+  background: color-mix(in srgb, var(--ink) 22%, transparent);
 }
 .orch-main {
   display: flex;
@@ -729,6 +870,18 @@ async function setUp() {
   border: 1px solid var(--warn-line);
   border-radius: var(--radius-md);
   background: linear-gradient(var(--warn-soft), color-mix(in srgb, var(--warn-soft) 30%, var(--surface)));
+}
+.att-keys {
+  float: right;
+  color: var(--faint);
+  font-weight: 400;
+}
+.narrow .att-keys {
+  display: none;
+}
+.att-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .att-head {
   padding: 6px 12px;
@@ -897,7 +1050,33 @@ async function setUp() {
   background: var(--surface);
 }
 .narrow .orch-drawer {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 5;
+  height: min(78%, 640px);
   border-top: 1px solid var(--border);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  box-shadow: var(--shadow-xl);
+}
+.narrow .orch-drawer::before {
+  content: "";
+  flex: none;
+  align-self: center;
+  width: 36px;
+  height: 4px;
+  margin-top: 6px;
+  border-radius: var(--radius-full);
+  background: var(--line);
+}
+.narrow .att-row {
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+}
+.narrow .att-what {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  white-space: normal;
 }
 .dh {
   display: flex;
@@ -1143,6 +1322,93 @@ async function setUp() {
   font: inherit;
   font-size: var(--text-sm);
   text-align: left;
+}
+.tr-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+.tr-line > .tr {
+  flex: 1;
+  min-width: 0;
+}
+.tr-pick {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 8px 0 0 4px;
+  accent-color: var(--accent);
+}
+.orch-bar {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: var(--text-xs);
+}
+.orch-bar-line {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  color: var(--muted);
+}
+.orch-bar-line button,
+.orch-bar-clear {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font: inherit;
+  cursor: pointer;
+}
+.orch-bar-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-soft);
+}
+.orch-bar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 140px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.orch-bar-act {
+  display: flex;
+  gap: 6px;
+}
+.orch-bar-act input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg, var(--surface));
+  color: inherit;
+  font: inherit;
+}
+.orch-bar-act button {
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font: inherit;
+  cursor: pointer;
+}
+.orch-bar-act button.danger {
+  color: var(--danger);
+}
+.orch-bar-act button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .tr.openable {
   cursor: pointer;

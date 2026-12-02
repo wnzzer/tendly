@@ -146,7 +146,7 @@ export const PREFIX_GROUPS: readonly PrefixGroup[] = ["Panes", "Layout", "Tabs",
  * live with their areas; the shared verbs come from CHORDS, so a key shown
  * here is the key that works.
  */
-export type KeyArea = "Everywhere" | "Lists" | "Conversation" | "Terminal" | "Files" | "Git";
+export type KeyArea = "Everywhere" | "Lists" | "Conversation" | "Super agent" | "Terminal" | "Files" | "Git";
 export interface AreaKey {
   area: KeyArea;
   keys: readonly (Chord | string)[];
@@ -171,6 +171,15 @@ export const AREA_KEYS: readonly AreaKey[] = [
   { area: "Conversation", keys: [CHORDS.confirm], label: "Accept the request waiting on you" },
   { area: "Conversation", keys: [CHORDS.remove], label: "Decline it, with the composer empty" },
   { area: "Conversation", keys: ["/"], label: "Commands, typed anywhere in the conversation" },
+  {
+    area: "Super agent",
+    keys: [
+      { key: "↑", alt: true },
+      { key: "↓", alt: true },
+    ],
+    label: "Move through what waits for you",
+  },
+  { area: "Super agent", keys: ["Enter"], label: "Its main action: approve the plan, accept, or open to answer" },
   // ⌘ is not a terminal key, so a Mac uses it; elsewhere Ctrl belongs to the shell and the app's keys add Shift, as other terminals do.
   {
     area: "Terminal",
@@ -191,7 +200,15 @@ export const AREA_KEYS: readonly AreaKey[] = [
   { area: "Files", keys: [CHORDS.save], label: "Save" },
   { area: "Git", keys: [CHORDS.confirm], label: "Commit" },
 ];
-export const KEY_AREAS: readonly KeyArea[] = ["Everywhere", "Lists", "Conversation", "Terminal", "Files", "Git"];
+export const KEY_AREAS: readonly KeyArea[] = [
+  "Everywhere",
+  "Lists",
+  "Conversation",
+  "Super agent",
+  "Terminal",
+  "Files",
+  "Git",
+];
 
 /** F2, with no modifier: rename what is focused. */
 export function isRename(event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">): boolean {
