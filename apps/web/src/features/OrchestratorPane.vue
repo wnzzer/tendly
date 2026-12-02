@@ -1,15 +1,14 @@
 <script setup lang="ts">
 /**
- * The super agent (docs/super-agent.md): the brain's conversation, with what
- * waits for the person above it and the tickets in a drawer beside it. State
- * stays in compact rows the conversation cannot wash away; the conversation
- * itself is the brain's session, as anywhere else.
+ * The super agent (docs/super-agent.md, prototype in
+ * docs/assets/super-agent-prototype.html): the brain's conversation, what
+ * waits for the person above it, and the tickets in a drawer beside it.
+ * State stays in compact rows the conversation cannot wash away.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
-import Icon from "./Icon.vue";
 import { errorMessage } from "./api";
 import { providerLabel } from "./clients";
 import {
@@ -17,18 +16,21 @@ import {
   approveRequirement,
   attention,
   checkRequirement,
-  checkTicket,
   counts,
   createBrain,
+  getSettings,
   listRequirements,
   segments,
   since,
   ticketAttention,
   ticketOrder,
+  waitingOn,
   type AttentionItem,
+  type Deliverable,
   type RequirementView,
   type Ticket,
 } from "./orchestrator";
+import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{
@@ -56,6 +58,7 @@ const { t } = useI18n();
 
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
 const views = ref<RequirementView[]>([]);
+const slots = ref(4);
 const loadError = ref("");
 const busy = ref("");
 const now = ref(Date.now());
@@ -67,17 +70,21 @@ watch(
   },
 );
 
-/** Requirements still open come first; finished ones stay reachable below. */
-const shown = computed(() => {
-  const open = views.value.filter(view => view.requirement.status === "draft" || view.requirement.status === "active");
-  const closed = views.value.filter(view => !open.includes(view));
-  return [...open, ...closed];
-});
-const selected = computed(() => shown.value.find(view => view.requirement.id === selectedId.value) ?? shown.value[0]);
-const waiting = computed(() => attention(views.value));
-const activeLines = computed(() =>
-  shown.value.filter(view => view.requirement.status === "draft" || view.requirement.status === "active"),
+const open = computed(() =>
+  views.value.filter(view => view.requirement.status === "draft" || view.requirement.status === "active"),
 );
+const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
+const selected = computed(
+  () =>
+    views.value.find(view => view.requirement.id === selectedId.value) ??
+    open.value.find(view => view.requirement.status === "active") ??
+    open.value[0],
+);
+const waiting = computed(() => attention(views.value));
+const running = computed(() =>
+  views.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticket.stage === "running").length, 0),
+);
+const ticketCount = computed(() => open.value.reduce((sum, view) => sum + view.progress.tickets, 0));
 
 let timer: ReturnType<typeof setInterval> | undefined;
 async function refresh() {
@@ -92,8 +99,10 @@ async function refresh() {
 }
 onMounted(() => {
   void refresh();
-  // The ledger moves on its own (workers report, the scheduler starts them):
-  // look again every few seconds while the pane is open.
+  void getSettings()
+    .then(settings => (slots.value = settings.slots))
+    .catch(() => undefined);
+  // The ledger moves on its own (workers report, the scheduler starts them).
   timer = setInterval(() => {
     if (document.visibilityState === "visible") void refresh();
   }, 3000);
@@ -115,50 +124,94 @@ async function act(key: string, action: () => Promise<unknown>) {
     busy.value = "";
   }
 }
-
-function sessionOf(ticket: Ticket) {
-  return props.sessions.find(session => session.id === ticket.session_id);
-}
-function open(ticket: Ticket) {
+const sessionOf = (ticket: Ticket) => props.sessions.find(session => session.id === ticket.session_id);
+function openTicket(ticket: Ticket) {
   const session = sessionOf(ticket);
   if (session) emit("openSession", session);
 }
 
-const ATTENTION_LABELS: Record<AttentionItem["kind"], string> = {
-  start_failed: "Could not start",
-  question: "Asks you",
-  approval: "Waits for approval",
-  plan: "Plan to approve",
-  ready: "Ready for review",
-  stuck: "Stuck",
-  unreported: "Did not report",
+// The brain's conversation reads the ledger too: plans as tables, reports folded.
+const conversationOnly = ref(false);
+provide(ORCHESTRATOR_CHAT, {
+  views,
+  conversationOnly,
+  busy,
+  approve: id => void act(`approve:${id}`, () => approveRequirement(id)),
+  openTicket: id => {
+    const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
+    if (ticket) openTicket(ticket);
+  },
+});
+
+/** The mark, tone and label each kind of waiting item gets. */
+const ATTENTION: Record<AttentionItem["kind"], { mark: string; tone: string; label: string }> = {
+  start_failed: { mark: "×", tone: "d", label: "Could not start" },
+  question: { mark: "?", tone: "q", label: "Waiting for your answer" },
+  approval: { mark: "!", tone: "w", label: "Waits for approval" },
+  plan: { mark: "▤", tone: "w", label: "Plan to approve" },
+  ready: { mark: "✓", tone: "r", label: "Waiting for your review" },
+  stuck: { mark: "!", tone: "d", label: "Stuck" },
+  unreported: { mark: "…", tone: "d", label: "Did not report" },
 };
-const STAGE_LABELS: Record<Ticket["stage"], string> = {
-  draft: "Draft",
-  queued: "Queued",
-  running: "Running",
-  review: "In review",
-  delivered: "Delivered",
-  cancelled: "Cancelled",
+const STAGE: Record<Ticket["stage"], { tone: string; label: string }> = {
+  draft: { tone: "i", label: "Draft" },
+  queued: { tone: "i", label: "Queued" },
+  running: { tone: "run", label: "Running" },
+  review: { tone: "r", label: "Waiting for your review" },
+  delivered: { tone: "r", label: "Delivered" },
+  cancelled: { tone: "i", label: "Cancelled" },
 };
-const STATUS_LABELS: Record<RequirementView["requirement"]["status"], string> = {
-  draft: "Draft",
-  active: "Under way",
-  done: "Done",
-  cancelled: "Cancelled",
+const DELIVERABLE: Record<Deliverable, string> = {
+  code: "Code",
+  file: "File",
+  conclusion: "Conclusion",
+  external: "External",
 };
-function ticketState(ticket: Ticket) {
+function pill(ticket: Ticket, tickets: readonly Ticket[]) {
   const need = ticketAttention(ticket);
-  return need ? t(ATTENTION_LABELS[need.kind]) : t(STAGE_LABELS[ticket.stage]);
+  if (need) return { tone: ATTENTION[need.kind].tone, label: t(ATTENTION[need.kind].label) };
+  const stage = STAGE[ticket.stage];
+  const blockers = ticket.stage === "queued" ? waitingOn(ticket, tickets) : [];
+  return {
+    tone: stage.tone,
+    label: blockers.length ? `${t(stage.label)} · ${t("after {keys}", { keys: blockers.join(" ") })}` : t(stage.label),
+  };
 }
 function dot(ticket: Ticket) {
   const need = ticketAttention(ticket);
-  if (need?.kind === "ready") return "ready";
-  if (need) return "waiting";
-  return ticket.stage;
+  if (need?.kind === "ready") return "ok";
+  if (need?.kind === "question") return "q";
+  if (need) return "w";
+  return ({ running: "run", delivered: "ok", review: "ok" } as Record<string, string>)[ticket.stage] ?? "i";
+}
+function subline(ticket: Ticket) {
+  const branch = sessionOf(ticket)?.checkout_branch;
+  return [ticket.start_error ?? ticket.last_report?.summary, branch].filter(Boolean).join(" · ");
+}
+/** What a requirement's line says after its bar: what it waits on, or how far it is from done. */
+function lineNote(view: RequirementView) {
+  if (view.requirement.status === "draft") return t("Draft");
+  const first = view.tickets.map(ticketAttention).find(Boolean);
+  if (first) return `◐ ${t(ATTENTION[first.kind].label)}`;
+  const left = view.progress.critical_path.length;
+  return left ? t("{count} steps left", { count: left }) : "";
 }
 
-// The drawer: open on a wide pane, a toggle on a narrow one.
+// The drawer's filter, and the drawer itself: open on a wide pane, a toggle on a narrow one.
+type Filter = "all" | "waiting" | "running";
+const filter = ref<Filter>("all");
+function visible(ticket: Ticket) {
+  if (filter.value === "waiting") return !!ticketAttention(ticket);
+  if (filter.value === "running") return ticket.stage === "running";
+  return true;
+}
+const collapsed = ref<Set<string>>(new Set());
+function toggleGroup(id: string) {
+  const next = new Set(collapsed.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  collapsed.value = next;
+}
 const root = ref<HTMLElement>();
 const narrow = ref(false);
 const drawerOpen = ref(true);
@@ -166,13 +219,26 @@ let observer: ResizeObserver | undefined;
 onMounted(() => {
   if (!root.value || typeof ResizeObserver === "undefined") return;
   observer = new ResizeObserver(([entry]) => {
-    const isNarrow = entry.contentRect.width < 820;
+    const isNarrow = entry.contentRect.width < 860;
     if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow;
     narrow.value = isNarrow;
   });
   observer.observe(root.value);
 });
 onBeforeUnmount(() => observer?.disconnect());
+
+/** The overview's checklist: the requirement's own conditions, then each ticket's, marked with its key. */
+const checklist = computed(() => {
+  const view = selected.value;
+  if (!view) return [];
+  return [
+    ...view.requirement.acceptance.map((condition, index) => ({ condition, index, key: "" })),
+    ...view.tickets
+      .filter(ticket => ticket.stage !== "cancelled")
+      .flatMap(ticket => ticket.acceptance.map(condition => ({ condition, index: -1, key: ticket.key }))),
+  ];
+});
+const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
 // No brain yet: choose where it lives and which client it is.
 const BRAIN_CLIENTS: ProviderKind[] = ["claude_code", "codex"];
@@ -194,9 +260,9 @@ async function setUp() {
 </script>
 
 <template>
-  <section ref="root" class="orchestrator" :class="{ narrow }">
-    <div v-if="!brainSessionId || !brain" class="orchestrator-setup">
-      <Icon name="spark" :size="26" />
+  <section ref="root" :class="['orch', { narrow, 'drawer-closed': !drawerOpen || !brain }]">
+    <div v-if="!brainSessionId || !brain" class="orch-setup">
+      <span class="orch-star big">★</span>
       <h3>{{ t("Super agent") }}</h3>
       <p>
         {{
@@ -205,7 +271,7 @@ async function setUp() {
           )
         }}
       </p>
-      <p v-if="brainSessionId && !brain" class="orchestrator-error">{{ t("This super agent's session is gone.") }}</p>
+      <p v-if="brainSessionId && !brain" class="orch-error">{{ t("This super agent's session is gone.") }}</p>
       <label
         >{{ t("Workspace") }}
         <select v-model="setupWorkspace">
@@ -214,124 +280,127 @@ async function setUp() {
           </option>
         </select></label
       >
-      <div class="orchestrator-clients" role="radiogroup" :aria-label="t('Brain')">
+      <div class="orch-seg" role="radiogroup" :aria-label="t('Brain')">
         <button
           v-for="client in BRAIN_CLIENTS"
           :key="client"
           type="button"
           role="radio"
           :aria-checked="setupClient === client"
-          :class="['small-button', { primary: setupClient === client }]"
+          :class="{ on: setupClient === client }"
           @click="setupClient = client"
         >
-          <ProviderIcon :provider="client" :size="14" />{{ providerLabel(client) }}
+          <ProviderIcon :provider="client" :size="13" />{{ providerLabel(client) }}
         </button>
       </div>
       <button class="primary-button" :disabled="!setupWorkspace || busy === 'setup'" @click="setUp">
         {{ t("Start the super agent") }}
       </button>
-      <p v-if="setupError" class="orchestrator-error">{{ setupError }}</p>
+      <p v-if="setupError" class="orch-error">{{ setupError }}</p>
     </div>
 
     <template v-else>
-      <div class="orchestrator-main">
-        <header class="orchestrator-head">
-          <span class="orchestrator-name"
-            ><Icon name="spark" :size="14" />{{ t("Super agent") }}
-            <small
-              ><ProviderIcon :provider="brain.provider" :size="12" />{{ providerLabel(brain.provider) }}</small
-            ></span
+      <div class="orch-main">
+        <header class="orch-head">
+          <span class="orch-title"><span class="orch-star">★</span>{{ t("Super agent") }}</span>
+          <span class="orch-chip"
+            >{{ t("Brain") }} <ProviderIcon :provider="brain.provider" :size="13" />{{
+              providerLabel(brain.provider)
+            }}</span
           >
-          <button
-            class="icon-button"
-            :aria-pressed="drawerOpen"
-            :aria-label="t('Tickets')"
-            :title="t('Tickets')"
-            @click="drawerOpen = !drawerOpen"
+          <span class="orch-chip" :title="t('Worker sessions running at once; your own sessions do not count')"
+            >{{ t("Slots") }} {{ running }}/{{ slots }}</span
           >
-            <Icon name="layout" :size="14" />
+          <span class="orch-spacer" />
+          <button v-if="!drawerOpen" class="orch-chip button" @click="drawerOpen = true">
+            {{ t("Tickets") }} {{ ticketCount }} ▸
           </button>
         </header>
 
-        <section v-if="waiting.length" class="orchestrator-attention" :aria-label="t('Waiting for you')">
-          <h4>{{ t("Waiting for you") }} ({{ waiting.length }})</h4>
+        <section v-if="waiting.length" class="orch-att" :aria-label="t('Waiting for you')">
+          <div class="att-head">◐ {{ t("Waiting for you") }} · {{ waiting.length }}</div>
           <div
-            v-for="item in waiting"
+            v-for="(item, index) in waiting"
             :key="`${item.kind}:${item.ticket?.id ?? item.requirement.id}`"
-            :class="['attention-row', item.kind]"
+            :class="['att-row', { first: index === 0 }]"
           >
-            <span class="attention-kind">{{ t(ATTENTION_LABELS[item.kind]) }}</span>
-            <span class="attention-what">
+            <span :class="['att-mark', ATTENTION[item.kind].tone]">{{ ATTENTION[item.kind].mark }}</span>
+            <span class="att-who">
               <template v-if="item.ticket"
-                ><ProviderIcon :provider="item.ticket.provider" :size="12" /><b>{{ item.ticket.key }}</b>
+                ><ProviderIcon :provider="item.ticket.provider" :size="13" />{{ item.ticket.key }}
                 {{ item.ticket.title }}</template
-              ><template v-else
-                ><b>{{ item.requirement.title }}</b> ·
-                {{ t("{count} tickets", { count: Number(item.text) }) }}</template
-              >
+              ><template v-else>{{ item.requirement.title }}</template>
             </span>
-            <span v-if="item.ticket && item.text" class="attention-text" :title="item.text">{{ item.text }}</span>
-            <span class="attention-actions">
-              <button
-                v-if="item.kind === 'plan'"
-                class="small-button primary"
-                :disabled="!!busy"
-                @click="act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id))"
+            <span class="att-what">
+              <template v-if="item.kind === 'plan'">{{
+                t("Plan to approve: {count} tickets", { count: Number(item.text) })
+              }}</template>
+              <template v-else-if="item.kind === 'question'">“{{ item.text }}”</template>
+              <template v-else
+                >{{ t(ATTENTION[item.kind].label) }}<template v-if="item.text"> · {{ item.text }}</template></template
               >
-                {{ t("Approve start") }}
-              </button>
-              <button
-                v-if="item.kind === 'plan'"
-                class="small-button"
-                @click="
-                  selectedId = item.requirement.id;
-                  drawerOpen = true;
-                "
-              >
-                {{ t("Plan") }}
-              </button>
+              <span v-if="item.ticket" class="att-req"> · {{ item.requirement.title }}</span>
+            </span>
+            <span class="att-actions">
+              <template v-if="item.kind === 'plan'">
+                <button
+                  class="orch-btn ok"
+                  :disabled="!!busy"
+                  @click="act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id))"
+                >
+                  {{ t("Approve start") }}
+                </button>
+                <button class="orch-btn" @click="((selectedId = item.requirement.id), (drawerOpen = true))">
+                  {{ t("Plan") }}
+                </button>
+              </template>
               <button
                 v-if="item.kind === 'ready'"
-                class="small-button primary"
+                class="orch-btn ok"
                 :disabled="!!busy"
                 @click="act(`accept:${item.ticket!.id}`, () => acceptTicket(item.ticket!.id))"
               >
                 {{ t("Accept") }}
               </button>
-              <button v-if="item.ticket && sessionOf(item.ticket)" class="small-button" @click="open(item.ticket)">
-                {{ item.kind === "question" ? t("Answer") : t("Open") }}
+              <button v-if="item.ticket && sessionOf(item.ticket)" class="orch-btn" @click="openTicket(item.ticket)">
+                {{ item.kind === "question" ? t("Answer") : item.kind === "ready" ? t("Review") : t("Open") }}
               </button>
             </span>
           </div>
         </section>
 
-        <section v-if="activeLines.length" class="orchestrator-lines" :aria-label="t('Requirements')">
+        <nav class="orch-prog" :aria-label="t('Requirements')">
           <button
-            v-for="view in activeLines"
+            v-for="view in open"
             :key="view.requirement.id"
-            :class="['requirement-line', { current: selected?.requirement.id === view.requirement.id }]"
-            @click="
-              selectedId = view.requirement.id;
-              drawerOpen = true;
-            "
+            :class="['prog-item', { draft: view.requirement.status === 'draft', current: selected === view }]"
+            @click="((selectedId = view.requirement.id), (drawerOpen = true))"
           >
-            <span class="requirement-title">{{ view.requirement.title }}</span>
-            <span class="stage-bar" aria-hidden="true"
+            <b>{{ view.requirement.title }}</b>
+            <span class="seg5" :style="{ width: view.requirement.status === 'draft' ? '56px' : '84px' }"
               ><i
-                v-for="segment in segments(view.progress)"
+                v-for="segment in barSegments(view)"
                 :key="segment.stage"
                 :class="segment.stage"
                 :style="{ width: `${segment.share * 100}%` }"
             /></span>
-            <span class="requirement-count">{{ view.progress.delivered }}/{{ view.progress.tickets }}</span>
-            <span v-if="view.requirement.status === 'draft'" class="requirement-draft">{{ t("Draft") }}</span>
-            <span v-if="counts(view).running" class="count running">● {{ counts(view).running }}</span>
-            <span v-if="counts(view).waiting" class="count waiting">◐ {{ counts(view).waiting }}</span>
+            <span v-if="view.requirement.status !== 'draft'" class="pct"
+              >{{ t("about") }} {{ Math.round(view.progress.estimate * 100) }}%</span
+            >
+            <span class="note">{{ lineNote(view) }}</span>
           </button>
-        </section>
-        <p v-if="loadError" class="orchestrator-error">{{ loadError }}</p>
+          <span class="orch-spacer" />
+          <button
+            class="orch-chip button"
+            :aria-pressed="conversationOnly"
+            @click="conversationOnly = !conversationOnly"
+          >
+            {{ conversationOnly ? t("Conversation only") : t("With events") }} ▾
+          </button>
+        </nav>
+        <p v-if="loadError" class="orch-error">{{ loadError }}</p>
 
-        <div class="orchestrator-chat">
+        <div class="orch-chat">
           <SessionPane
             :key="`brain:${brain.id}`"
             :pane-id="paneId"
@@ -349,458 +418,855 @@ async function setUp() {
         </div>
       </div>
 
-      <aside v-if="drawerOpen" class="orchestrator-drawer" :aria-label="t('Tickets')">
-        <section v-if="selected" class="overview">
-          <h4>
-            {{ selected.requirement.title }}
-            <small>{{ t(STATUS_LABELS[selected.requirement.status]) }}</small>
-          </h4>
-          <p v-if="selected.requirement.goal" class="overview-goal">{{ selected.requirement.goal }}</p>
-          <div class="overview-bar">
-            <span class="stage-bar wide" aria-hidden="true"
+      <aside v-if="drawerOpen" class="orch-drawer" :aria-label="t('Tickets')">
+        <header class="dh">
+          <b>{{ t("Tickets") }}</b><span class="dh-count">{{ ticketCount }}</span>
+          <div class="orch-seg small" role="tablist">
+            <button
+              role="tab"
+              :aria-selected="filter === 'all'"
+              :class="{ on: filter === 'all' }"
+              @click="filter = 'all'"
+            >
+              {{ t("All") }}
+            </button>
+            <button
+              role="tab"
+              :aria-selected="filter === 'waiting'"
+              :class="{ on: filter === 'waiting' }"
+              @click="filter = 'waiting'"
+            >
+              {{ t("For you") }} {{ waiting.length }}
+            </button>
+            <button
+              role="tab"
+              :aria-selected="filter === 'running'"
+              :class="{ on: filter === 'running' }"
+              @click="filter = 'running'"
+            >
+              {{ t("Running") }} {{ running }}
+            </button>
+          </div>
+          <button
+            class="dh-close"
+            :aria-label="t('Hide tickets')"
+            :title="t('Hide tickets')"
+            @click="drawerOpen = false"
+          >
+            ◂
+          </button>
+        </header>
+
+        <div class="drawer-scroll">
+          <section v-if="selected" class="ov">
+            <div class="ov-h">
+              <span class="ov-title">{{ selected.requirement.title }}</span><small>{{ t("estimated by stage") }}</small
+              ><span class="ov-pct">{{ Math.round(selected.progress.estimate * 100) }}%</span>
+            </div>
+            <span class="seg5 tall"
               ><i
-                v-for="segment in segments(selected.progress)"
+                v-for="segment in barSegments(selected)"
                 :key="segment.stage"
                 :class="segment.stage"
                 :style="{ width: `${segment.share * 100}%` }"
             /></span>
-            <b>{{ Math.round(selected.progress.estimate * 100) }}%</b>
-            <small>{{ t("estimated by stage") }}</small>
-          </div>
-          <p v-if="selected.requirement.status === 'done'" class="overview-done">
-            <Icon name="check" :size="13" />{{ t("Done: every ticket delivered and every condition met") }}
-          </p>
-          <p v-else-if="selected.progress.critical_path.length" class="overview-path">
-            {{ t("Still to go") }}: <b>{{ selected.progress.critical_path.join(" → ") }}</b> → {{ t("delivered") }}
-            <template v-if="selected.progress.off_path.length">
-              · {{ t("off the path") }}: {{ selected.progress.off_path.join(", ") }}</template
-            >
-          </p>
-          <ul v-if="selected.requirement.acceptance.length" class="overview-checks">
-            <li v-for="(condition, index) in selected.requirement.acceptance" :key="index">
-              <label
-                ><input
-                  type="checkbox"
-                  :checked="condition.met"
-                  :disabled="condition.kind !== 'person' || !!busy"
-                  @change="
-                    act(`check:${index}`, () =>
-                      checkRequirement(selected!.requirement.id, index, ($event.target as HTMLInputElement).checked),
-                    )
-                  "
-                />{{ condition.label }}</label
-              >
-            </li>
-          </ul>
-          <small class="overview-meta"
-            >{{ t("Acceptance") }} {{ selected.progress.acceptance.met }}/{{ selected.progress.acceptance.total }} ·
-            {{ since(selected.requirement.created_at, now) }}</small
-          >
-        </section>
-
-        <section v-for="view in shown" :key="view.requirement.id" class="ticket-group">
-          <h5 @click="selectedId = view.requirement.id">
-            {{ view.requirement.title }}
-            <small>{{ view.progress.delivered }}/{{ view.progress.tickets }}</small>
-          </h5>
-          <div v-for="ticket in ticketOrder(view.tickets)" :key="ticket.id" class="ticket-row-wrap">
-            <button
-              :class="['ticket-row', { openable: !!sessionOf(ticket) }]"
-              :title="ticket.start_error ?? ticket.last_report?.summary ?? ticket.task"
-              @click="open(ticket)"
-            >
-              <span :class="['ticket-dot', dot(ticket)]" aria-hidden="true" />
-              <ProviderIcon :provider="ticket.provider" :size="13" />
-              <span class="ticket-key">{{ ticket.key }}</span>
-              <span class="ticket-title">{{ ticket.title }}</span>
-              <span class="ticket-state">{{ ticketState(ticket) }}</span>
-              <span class="ticket-since">{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span>
-            </button>
-            <div v-if="ticket.stage === 'review' && ticket.acceptance.length > 1" class="ticket-checks">
-              <label v-for="(condition, index) in ticket.acceptance" :key="index"
-                ><input
-                  type="checkbox"
-                  :checked="condition.met"
-                  :disabled="condition.kind !== 'person' || !!busy"
-                  @change="
-                    act(`tcheck:${ticket.id}:${index}`, () =>
-                      checkTicket(ticket.id, index, ($event.target as HTMLInputElement).checked),
-                    )
-                  "
-                />{{ condition.label }}</label
+            <div class="lg">
+              <span v-for="segment in segments(selected.progress)" :key="segment.stage"
+                ><i :class="segment.stage" />{{ t(STAGE[segment.stage].label) }} {{ segment.count }}</span
               >
             </div>
+            <div v-if="selected.requirement.status === 'done'" class="cp done">
+              ✓ {{ t("Done: every ticket delivered and every condition met") }}
+            </div>
+            <div v-else-if="selected.progress.critical_path.length" class="cp">
+              {{ t("Still to go") }}:
+              <template v-for="(key, index) in selected.progress.critical_path" :key="key"
+                ><b :class="{ now: index === 0 }">{{ key }}</b
+                ><span class="arr">→</span></template
+              ><b>{{ t("delivered") }}</b>
+              <div v-if="selected.progress.off_path.length" class="cp-off">
+                {{ t("{keys} off the critical path", { keys: selected.progress.off_path.join("、") }) }}
+              </div>
+            </div>
+            <div v-if="checklist.length" class="ac">
+              <label v-for="(item, index) in checklist" :key="index" :class="{ met: item.condition.met }">
+                <input
+                  v-if="item.index >= 0 && item.condition.kind === 'person'"
+                  type="checkbox"
+                  :checked="item.condition.met"
+                  :disabled="!!busy"
+                  @change="
+                    act(`check:${item.index}`, () =>
+                      checkRequirement(
+                        selected!.requirement.id,
+                        item.index,
+                        ($event.target as HTMLInputElement).checked,
+                      ),
+                    )
+                  "
+                /><span v-else class="ac-mark">{{ item.condition.met ? "✓" : "○" }}</span
+                >{{ item.condition.label }}<template v-if="item.key"> ({{ item.key }})</template
+                ><span class="ac-time">{{ item.condition.met_at ? since(item.condition.met_at, now) : "" }}</span>
+              </label>
+            </div>
+            <div class="ov-f">
+              <span
+                >{{ t("Acceptance") }} {{ selected.progress.acceptance.met }}/{{
+                  selected.progress.acceptance.total
+                }}</span
+              ><span>{{ t("Started {time} ago", { time: since(selected.requirement.created_at, now) }) }}</span>
+            </div>
+          </section>
+
+          <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
+            {{ t("Slots") }}<i v-for="n in slots" :key="n" :class="['slot', { used: n <= running }]" />{{ running }}/{{
+              slots
+            }}
           </div>
-        </section>
-        <p v-if="!shown.length" class="drawer-empty">
-          {{ t("No requirements yet. Tell the super agent what you want done.") }}
-        </p>
+
+          <section v-for="view in open" :key="view.requirement.id" class="grp">
+            <div class="gh-row">
+              <button class="gh" @click="toggleGroup(view.requirement.id)">
+                {{ collapsed.has(view.requirement.id) || view.requirement.status === "draft" ? "▸" : "▾" }}
+                {{ view.requirement.title }}
+                <span v-if="view.requirement.status === 'draft'" class="pill i">{{ t("Draft") }}</span>
+                <span v-else class="seg5 mini"
+                  ><i
+                    v-for="segment in barSegments(view)"
+                    :key="segment.stage"
+                    :class="segment.stage"
+                    :style="{ width: `${segment.share * 100}%` }"
+                /></span>
+                <span class="gh-c">
+                  <template v-if="view.requirement.status !== 'draft'"
+                    >{{ t("about") }} {{ Math.round(view.progress.estimate * 100) }}%</template
+                  >
+                  <span v-if="counts(view).waiting" class="w">◐{{ counts(view).waiting }}</span>
+                </span>
+              </button>
+              <button
+                v-if="view.requirement.status === 'draft'"
+                class="orch-btn"
+                :disabled="!!busy"
+                @click="act(`approve:${view.requirement.id}`, () => approveRequirement(view.requirement.id))"
+              >
+                {{ t("Approve start") }}
+              </button>
+            </div>
+            <template v-if="view.requirement.status !== 'draft' && !collapsed.has(view.requirement.id)">
+              <button
+                v-for="ticket in ticketOrder(view.tickets).filter(visible)"
+                :key="ticket.id"
+                :class="[
+                  'tr',
+                  {
+                    faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
+                    openable: !!sessionOf(ticket),
+                  },
+                ]"
+                :title="ticket.task"
+                @click="openTicket(ticket)"
+              >
+                <span :class="['dt', dot(ticket)]" />
+                <ProviderIcon :provider="ticket.provider" :size="14" />
+                <span class="nm"
+                  >{{ ticket.key }} {{ ticket.title }}
+                  <span v-if="ticket.deliverable !== 'code'" class="pill i">{{
+                    t(DELIVERABLE[ticket.deliverable])
+                  }}</span></span
+                >
+                <span class="meta"
+                  ><span :class="['pill', pill(ticket, view.tickets).tone]">{{
+                    pill(ticket, view.tickets).label
+                  }}</span>
+                  {{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span
+                >
+                <span v-if="subline(ticket)" class="sub">{{ subline(ticket) }}</span>
+              </button>
+            </template>
+          </section>
+          <details v-if="closed.length" class="grp closed">
+            <summary class="gh">▸ {{ t("Finished") }} {{ closed.length }}</summary>
+            <button
+              v-for="view in closed"
+              :key="view.requirement.id"
+              class="tr openable"
+              @click="selectedId = view.requirement.id"
+            >
+              <span :class="['dt', view.requirement.status === 'done' ? 'ok' : 'i']" /><span />
+              <span class="nm">{{ view.requirement.title }}</span>
+              <span class="meta"
+                ><span :class="['pill', view.requirement.status === 'done' ? 'r' : 'i']">{{
+                  view.requirement.status === "done" ? t("Done") : t("Cancelled")
+                }}</span></span
+              >
+            </button>
+          </details>
+          <p v-if="!views.length" class="drawer-empty">
+            {{ t("No requirements yet. Tell the super agent what you want done.") }}
+          </p>
+        </div>
       </aside>
     </template>
   </section>
 </template>
 
 <style scoped>
-.orchestrator {
-  display: flex;
+.orch {
+  --seg-delivered: var(--ok-ink);
+  --seg-review: color-mix(in srgb, var(--ok) 50%, var(--surface));
+  --seg-running: repeating-linear-gradient(
+    135deg,
+    var(--accent) 0 4px,
+    color-mix(in srgb, var(--accent) 60%, var(--surface)) 4px 8px
+  );
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 372px;
   flex: 1;
   min-height: 0;
   min-width: 0;
   height: 100%;
   overflow: hidden;
+  background: var(--surface);
+  font-size: var(--text-sm);
 }
-.orchestrator.narrow {
-  flex-direction: column;
+.orch.drawer-closed {
+  grid-template-columns: minmax(0, 1fr);
 }
-.orchestrator-main {
+.orch.narrow:not(.drawer-closed) {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) minmax(0, 45%);
+}
+.orch-main {
   display: flex;
-  flex: 1;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  border-right: 1px solid var(--border);
 }
-.orchestrator-head {
+.orch-spacer {
+  flex: 1;
+}
+.orch-star {
+  color: var(--accent);
+}
+.orch-star.big {
+  font-size: var(--text-3xl);
+}
+/* head */
+.orch-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.orch-title {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 7px;
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+.orch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 25px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--elevated);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.orch-chip.button {
+  cursor: pointer;
+}
+.orch-chip.button:hover {
+  border-color: var(--line-strong);
+}
+.orch-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 23px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.orch-btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.orch-btn.ok {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.orch-btn.ok:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: var(--on-accent);
+}
+.orch-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+/* waiting for you */
+.orch-att {
   flex: none;
-  padding: 4px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--sunken);
+  max-height: 34%;
+  overflow: auto;
+  margin: 10px 14px 0;
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-md);
+  background: linear-gradient(var(--warn-soft), color-mix(in srgb, var(--warn-soft) 30%, var(--surface)));
+}
+.att-head {
+  padding: 6px 12px;
+  color: var(--warn-ink);
+  font-size: var(--text-xs);
+  font-weight: 650;
+}
+.att-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 168px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--warn-line) 60%, transparent);
   font-size: var(--text-sm);
 }
-.orchestrator-name {
+.att-row.first {
+  background: color-mix(in srgb, var(--warn-soft) 70%, var(--elevated));
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+.att-mark {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: var(--text-xs);
+  font-weight: 700;
+}
+.att-mark.w {
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.att-mark.q {
+  background: var(--info-soft);
+  color: var(--info-ink);
+}
+.att-mark.r {
+  background: var(--ok-soft);
+  color: var(--ok-ink);
+}
+.att-mark.d {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+.att-who {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-weight: 600;
+  overflow: hidden;
+  font-weight: 560;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.orchestrator-name small {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.att-what {
+  overflow: hidden;
   color: var(--ink-soft);
-  font-weight: 400;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.orchestrator-attention,
-.orchestrator-lines {
-  flex: none;
-  max-height: 32%;
-  overflow: auto;
-  border-bottom: 1px solid var(--line);
-  padding: 4px 10px;
-  font-size: var(--text-sm);
+.att-req {
+  color: var(--muted);
 }
-.orchestrator-attention h4 {
-  margin: 2px 0 4px;
-  font-size: var(--text-xs);
-  color: var(--ink-soft);
-  font-weight: 600;
-}
-.attention-row {
+.att-actions {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  min-width: 0;
-}
-.attention-kind {
-  flex: none;
-  width: 8em;
-  font-size: var(--text-xs);
-  color: var(--warn-ink);
-}
-.attention-row.start_failed .attention-kind,
-.attention-row.stuck .attention-kind {
-  color: var(--danger-ink);
-}
-.attention-row.ready .attention-kind {
-  color: var(--ok-ink);
-}
-.attention-what {
-  display: inline-flex;
-  align-items: center;
   gap: 5px;
-  flex: none;
-  max-width: 40%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
-.attention-text {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--ink-soft);
-}
-.attention-actions {
+/* progress line */
+.orch-prog {
   display: flex;
-  gap: 4px;
   flex: none;
-  margin-left: auto;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  min-height: 40px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
 }
-.requirement-line {
+.prog-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 26px;
-  padding: 0 4px;
+  gap: 7px;
+  margin: 0 -6px;
+  padding: 3px 6px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: left;
+  white-space: nowrap;
   cursor: pointer;
 }
-.requirement-line:hover,
-.requirement-line.current {
+.prog-item:hover,
+.prog-item.current {
   background: var(--fill);
 }
-.requirement-title {
-  flex: 0 1 14em;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.prog-item b {
+  color: var(--ink);
+  font-weight: 600;
 }
-.stage-bar {
+.prog-item.draft,
+.prog-item.draft b {
+  color: var(--faint);
+}
+.prog-item .pct {
+  color: var(--ink);
+  font-weight: 650;
+}
+.prog-item .note {
+  color: var(--muted);
+}
+.seg5 {
   display: flex;
-  flex: 1 1 8em;
-  max-width: 14em;
+  flex: none;
   height: 6px;
   overflow: hidden;
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-xs);
   background: var(--fill);
 }
-.stage-bar.wide {
-  max-width: none;
+.seg5.tall {
+  height: 8px;
+  margin-top: 7px;
 }
-.stage-bar i {
+.seg5.mini {
+  width: 48px;
+  height: 5px;
+}
+.seg5 i,
+.lg i {
   display: block;
   height: 100%;
 }
-.stage-bar .delivered {
-  background: var(--ok);
+.seg5 .delivered,
+.lg .delivered {
+  background: var(--seg-delivered);
 }
-.stage-bar .review {
-  background: var(--teal);
+.seg5 .review,
+.lg .review {
+  background: var(--seg-review);
 }
-.stage-bar .running {
-  background: var(--accent);
+.seg5 .running,
+.lg .running {
+  background: var(--seg-running);
 }
-.stage-bar .queued {
-  background: var(--line-strong);
+.lg .queued {
+  background: var(--line);
 }
-.requirement-count,
-.count,
-.requirement-draft {
-  flex: none;
-  font-size: var(--text-xs);
-  color: var(--ink-soft);
-}
-.count.running {
-  color: var(--accent-ink);
-}
-.count.waiting {
-  color: var(--warn-ink);
-}
-.orchestrator-chat {
+/* chat */
+.orch-chat {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
   flex-direction: column;
-  /* Its empty state centres itself; it must not spill over the rows above. */
-  position: relative;
   overflow: hidden;
 }
-.orchestrator-drawer {
-  flex: none;
-  width: 360px;
-  overflow: auto;
-  border-left: 1px solid var(--line);
-  background: var(--sunken);
-  padding: 8px 10px;
-  font-size: var(--text-sm);
-}
-.narrow .orchestrator-drawer {
-  width: auto;
-  max-height: 45%;
-  border-left: 0;
-  border-top: 1px solid var(--line);
-}
-.overview {
-  margin-bottom: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+/* drawer */
+.orch-drawer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   background: var(--surface);
 }
-.overview h4 {
-  margin: 0 0 4px;
+.narrow .orch-drawer {
+  border-top: 1px solid var(--border);
+}
+.dh {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.dh b {
   font-size: var(--text-md);
 }
-.overview-goal {
-  margin: 0 0 6px;
-  color: var(--ink-soft);
+.dh-count {
+  color: var(--muted);
   font-size: var(--text-xs);
 }
-.overview-bar {
+.orch-seg {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
 }
-.overview-bar small,
-.overview-meta {
-  color: var(--faint);
-  font-size: var(--text-xs);
+.orch-seg.small {
+  margin-left: auto;
 }
-.overview-path,
-.overview-done {
-  margin: 6px 0;
-  font-size: var(--text-xs);
-}
-.overview-done {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--ok-ink);
-}
-.overview-checks {
-  margin: 4px 0;
-  padding: 0;
-  list-style: none;
-  font-size: var(--text-xs);
-}
-.overview-checks label,
-.ticket-checks label {
-  display: flex;
+.orch-seg button {
+  display: inline-flex;
   align-items: center;
   gap: 5px;
-}
-.ticket-group h5 {
-  display: flex;
-  justify-content: space-between;
-  margin: 8px 0 2px;
-  font-size: var(--text-xs);
-  color: var(--ink-soft);
-  cursor: pointer;
-}
-.ticket-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 26px;
-  padding: 0 4px;
+  padding: 3px 10px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: inherit;
+  color: var(--muted);
   font: inherit;
-  text-align: left;
-}
-.ticket-row.openable {
+  font-size: var(--text-xs);
   cursor: pointer;
 }
-.ticket-row.openable:hover {
-  background: var(--fill);
+.orch-seg.small button {
+  padding: 2px 8px;
+  font-size: var(--text-xs);
 }
-.ticket-dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--line-strong);
+.orch-seg button.on {
+  background: var(--elevated);
+  box-shadow: var(--shadow-sm);
+  color: var(--ink);
+  font-weight: 550;
 }
-.ticket-dot.running {
-  background: var(--accent);
-}
-.ticket-dot.waiting {
-  background: var(--warn);
-}
-.ticket-dot.ready,
-.ticket-dot.review {
-  background: var(--teal);
-}
-.ticket-dot.delivered {
-  background: var(--ok);
-}
-.ticket-dot.cancelled {
+.dh-close {
+  border: 0;
   background: transparent;
-  border: 1px solid var(--line-strong);
+  color: var(--faint);
+  cursor: pointer;
 }
-.ticket-key {
-  flex: none;
-  font-weight: 600;
-}
-.ticket-title {
+.drawer-scroll {
   flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 10px;
+}
+.ov {
+  margin: 10px 12px 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-md);
+  background: linear-gradient(color-mix(in srgb, var(--accent-soft) 55%, var(--surface)), var(--surface));
+}
+.ov-h {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+.ov-title {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.ticket-state,
-.ticket-since {
+.ov-h small {
   flex: none;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 450;
+}
+.ov-pct {
+  margin-left: auto;
+  color: var(--accent-ink);
+  font-size: var(--text-xl);
+}
+.ov .seg5 {
+  width: 100%;
+}
+.lg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 6px 0 8px;
   color: var(--ink-soft);
   font-size: var(--text-xs);
 }
-.ticket-since {
-  width: 3em;
-  text-align: right;
+.lg span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.lg i {
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-xs);
+}
+.cp {
+  padding: 6px 0;
+  border-top: 1px dashed var(--line);
+  border-bottom: 1px dashed var(--line);
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+.cp b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.cp b.now {
+  color: var(--warn-ink);
+}
+.cp .arr {
+  margin: 0 3px;
   color: var(--faint);
 }
-.ticket-checks {
-  padding: 0 0 4px 26px;
+.cp.done {
+  color: var(--ok-ink);
+}
+.cp-off {
+  color: var(--muted);
+}
+.ac {
+  display: grid;
+  gap: 3px;
+  margin-top: 6px;
   font-size: var(--text-xs);
+}
+.ac label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-soft);
+}
+.ac input {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.ac-mark {
+  width: 12px;
+  color: var(--faint);
+}
+.ac label.met .ac-mark {
+  color: var(--ok-ink);
+  font-weight: 700;
+}
+.ac-time {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: var(--text-xs);
+}
+.ov-f {
+  display: flex;
+  gap: 12px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.slots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.slot {
+  width: 14px;
+  height: 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--fill);
+}
+.slot.used {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.grp {
+  padding: 8px 10px 2px;
+}
+.gh-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.gh {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 4px 4px 5px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 620;
+  text-align: left;
+  cursor: pointer;
+  list-style: none;
+}
+.gh-c {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 450;
+}
+.gh-c .w {
+  color: var(--warn-ink);
+}
+.tr {
+  display: grid;
+  grid-template-columns: 10px 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+}
+.tr.openable {
+  cursor: pointer;
+}
+.tr.openable:hover {
+  background: var(--accent-soft);
+}
+.tr.faded {
+  opacity: 0.6;
+}
+.nm {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.meta {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: right;
+  white-space: nowrap;
+}
+.sub {
+  grid-column: 3 / 5;
+  margin-top: -3px;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.dt {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.dt.ok {
+  background: var(--ok);
+}
+.dt.run {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.dt.w {
+  background: var(--warn);
+}
+.dt.q {
+  background: var(--info);
+}
+.pill {
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  font-weight: 550;
+}
+.pill.w {
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.pill.r {
+  background: var(--ok-soft);
+  color: var(--ok-ink);
+}
+.pill.run {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.pill.i {
+  background: var(--fill);
+  color: var(--muted);
+}
+.pill.q {
+  background: var(--info-soft);
+  color: var(--info-ink);
+}
+.pill.d {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+.grp.closed summary::-webkit-details-marker {
+  display: none;
+}
+.grp.closed .gh {
+  color: var(--muted);
+  font-weight: 560;
 }
 .drawer-empty {
+  padding: 16px 14px;
   color: var(--faint);
   font-size: var(--text-xs);
 }
-.orchestrator-setup {
+/* setup */
+.orch-setup {
   display: flex;
+  grid-column: 1 / -1;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  max-width: 440px;
+  gap: 12px;
+  max-width: 460px;
   margin: auto;
   padding: 24px;
   text-align: center;
 }
-.orchestrator-setup h3 {
+.orch-setup h3 {
   margin: 0;
 }
-.orchestrator-setup p {
+.orch-setup p {
   margin: 0;
   color: var(--ink-soft);
+  line-height: 1.6;
 }
-.orchestrator-setup label {
+.orch-setup label {
   display: flex;
   flex-direction: column;
   gap: 4px;
   width: 100%;
+  color: var(--muted);
+  font-size: var(--text-xs);
   text-align: left;
-  font-size: var(--text-sm);
 }
-.orchestrator-clients {
-  display: flex;
-  gap: 6px;
-}
-.orchestrator-clients .small-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.orchestrator-error {
-  margin: 4px 10px;
+.orch-error {
+  margin: 4px 16px;
   color: var(--danger-ink);
   font-size: var(--text-xs);
 }

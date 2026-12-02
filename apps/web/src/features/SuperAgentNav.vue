@@ -1,16 +1,15 @@
 <script setup lang="ts">
 /**
- * The super agent's place at the top of the sidebar: two levels only, the
- * super agent and its open requirements, with counts shown only when there
- * is something to count.
+ * The super agent's place at the top of the sidebar: a card with two levels
+ * only, the super agent and its open requirements, with counts shown only
+ * when there is something to count.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Workspace } from "@tendly/protocol";
-import Icon from "./Icon.vue";
 import { listBrains, superAgentSessionIds, type BrainSummary } from "./orchestrator";
 import { useI18n } from "../i18n";
 
-const props = defineProps<{ workspaces: Workspace[]; current?: boolean }>();
+const props = defineProps<{ workspaces: Workspace[] }>();
 const emit = defineEmits<{
   open: [brainId?: string, requirementId?: string];
   /** The sessions the workspace lists should leave out: the super agent's, unless shown. */
@@ -37,6 +36,7 @@ defineExpose({ refresh });
 
 const running = computed(() => brains.value.reduce((sum, brain) => sum + brain.running, 0));
 const waiting = computed(() => brains.value.reduce((sum, brain) => sum + brain.waiting, 0));
+
 // A session appears in one place: the super agent's under it, unless the
 // person asks to see them in their workspaces too.
 const SHOW_KEY = "tendly:super-agent-sessions";
@@ -62,112 +62,180 @@ const workspaceName = (id: string) => props.workspaces.find(workspace => workspa
 </script>
 
 <template>
-  <nav class="super-agent-nav" :aria-label="t('Super agent')">
-    <button :class="['nav-item', 'super-agent-entry', { current }]" @click="emit('open', brains[0]?.session.id)">
-      <Icon name="spark" :size="16" /><span>{{ t("Super agent") }}</span>
-      <small v-if="running" class="super-count running" :title="t('Running')">● {{ running }}</small>
-      <small v-if="waiting" class="super-count waiting" :title="t('Waiting for you')">◐ {{ waiting }}</small>
-    </button>
-    <button v-if="owned.length" class="super-agent-toggle" :aria-pressed="showSessions" @click="toggleSessions">
-      {{ showSessions ? t("Hide its sessions in workspaces") : t("Show its sessions in workspaces") }}
+  <nav class="sa" :aria-label="t('Super agent')">
+    <button class="sa-h" @click="emit('open', brains[0]?.session.id)">
+      <span class="sa-star">★</span><span class="sa-name">{{ t("Super agent") }}</span>
+      <span v-if="running" class="badge run" :title="t('Running')">● {{ running }}</span>
+      <span v-if="waiting" class="badge wait" :title="t('Waiting for you')">◐ {{ waiting }}</span>
     </button>
     <template v-for="brain in brains" :key="brain.session.id">
-      <button v-if="brains.length > 1" class="super-agent-brain" @click="emit('open', brain.session.id)">
+      <button v-if="brains.length > 1" class="sa-brain" @click="emit('open', brain.session.id)">
         {{ workspaceName(brain.session.workspace_id) || brain.session.title }}
       </button>
       <button
         v-for="requirement in brain.requirements"
         :key="requirement.id"
-        class="super-agent-requirement"
+        :class="['sa-req', { draft: requirement.status === 'draft' }]"
         @click="emit('open', brain.session.id, requirement.id)"
       >
-        <span class="requirement-name">{{ requirement.title }}</span>
-        <small v-if="requirement.status === 'draft'">{{ t("Draft") }}</small>
-        <small v-else>{{ requirement.progress.delivered }}/{{ requirement.progress.tickets }}</small>
+        <span class="sa-req-name"
+          >{{ requirement.title }}<template v-if="requirement.status === 'draft'">（{{ t("Draft") }}）</template></span
+        >
+        <span
+          v-if="requirement.status !== 'draft' && requirement.waiting"
+          class="sa-dot"
+          :title="t('Waiting for you')"
+        />
+        <span v-if="requirement.status === 'draft'" class="sa-mini" />
+        <span v-else class="sa-pct">{{ Math.round(requirement.progress.estimate * 100) }}%</span>
       </button>
     </template>
+    <button v-if="owned.length" class="sa-toggle" role="switch" :aria-checked="showSessions" @click="toggleSessions">
+      <span :class="['sa-switch', { on: showSessions }]" />{{ t("Show the super agent's sessions") }} ({{
+        owned.length
+      }})
+    </button>
   </nav>
 </template>
 
 <style scoped>
-.super-agent-nav {
+.sa {
   display: flex;
   flex-direction: column;
-  padding: 0 8px 6px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 6px;
+  margin: 8px 8px 6px;
+  padding: 6px 4px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
-.super-agent-entry {
+.sa button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sa-h {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-weight: 620;
 }
-.super-agent-entry > span {
+.sa-h:hover {
+  background: var(--fill);
+}
+.sa-star {
+  color: var(--accent);
+}
+.sa-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  text-align: left;
 }
-.super-count {
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-md);
   font-size: var(--text-xs);
+  font-weight: 600;
 }
-.super-count.running {
+.badge.run {
+  background: var(--accent-soft);
   color: var(--accent-ink);
 }
-.super-count.waiting {
+.badge.wait {
+  background: var(--warn-soft);
   color: var(--warn-ink);
 }
-.super-agent-toggle {
-  order: 99;
-  align-self: flex-start;
-  margin: 2px 0 0 24px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--faint);
-  font: inherit;
+.sa-brain,
+.sa-req {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px 4px 22px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-soft) !important;
+  font-size: var(--text-sm) !important;
+  white-space: nowrap;
+}
+.sa-brain {
+  padding-left: 14px;
+  color: var(--ink) !important;
+  font-weight: 560;
+}
+.sa-brain:hover,
+.sa-req:hover {
+  background: var(--accent-soft) !important;
+  color: var(--accent-ink) !important;
+}
+.sa-req.draft {
+  color: var(--faint) !important;
+}
+.sa-req-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sa-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+.sa-pct {
+  margin-left: auto;
+  color: var(--muted);
   font-size: var(--text-xs);
-  cursor: pointer;
 }
-.super-agent-toggle:hover {
-  color: var(--ink-soft);
+.sa-mini {
+  flex: none;
+  width: 34px;
+  height: 4px;
+  margin-left: auto;
+  border-radius: var(--radius-xs);
+  background: var(--fill);
 }
-.super-agent-brain,
-.super-agent-requirement {
+.sa-toggle {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
-  padding: 0 8px 0 32px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink-soft);
-  font: inherit;
-  font-size: var(--text-sm);
-  text-align: left;
-  cursor: pointer;
+  margin: 4px 8px 0;
+  padding: 2px 0;
+  color: var(--faint) !important;
+  font-size: var(--text-xs) !important;
 }
-.super-agent-brain {
-  padding-left: 24px;
-  color: var(--ink);
-}
-.super-agent-brain:hover,
-.super-agent-requirement:hover {
-  background: var(--fill);
-}
-.requirement-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.super-agent-requirement small {
+.sa-switch {
+  position: relative;
   flex: none;
-  color: var(--faint);
-  font-size: var(--text-xs);
+  width: 22px;
+  height: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--line);
+}
+.sa-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--on-accent);
+  transition: left var(--duration-fast, 0.12s);
+}
+.sa-switch.on {
+  background: var(--accent);
+}
+.sa-switch.on::after {
+  left: 12px;
 }
 </style>

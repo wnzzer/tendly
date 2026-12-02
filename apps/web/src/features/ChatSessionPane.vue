@@ -111,6 +111,9 @@ import { mentionQuery, applyMention } from "./file-mentions";
 import { createFileSearch } from "./file-search";
 import type { SearchHit } from "./file-search";
 import { useI18n } from "../i18n";
+import { ORCHESTRATOR_CHAT, isConversation, parseReportBatch, plannedRequirement } from "./orchestrator-chat";
+import OrchestratorReports from "./OrchestratorReports.vue";
+import OrchestratorPlan from "./OrchestratorPlan.vue";
 import { CHORDS, formatChord, matches } from "./shortcuts";
 import { suggestionKey } from "./chat-keyboard";
 import { deliveryUncertain, pendingMessage, settleAccepted, settleFailed } from "./message-delivery";
@@ -215,9 +218,20 @@ const view = computed(() => conversationView(events.value, running.value));
 /** Tool calls made back to back read as one card; see tool-runs.ts. */
 // A running subagent lives in the dock above the composer, not in the history;
 // it takes its place there once it is done.
-const displayItems = computed(() =>
-  toolRuns(running.value ? view.value.items.filter(item => !(item.type === "tool" && inDock(item))) : view.value.items),
-);
+// Inside the super agent's pane, the brain's conversation can leave out reports and tool calls.
+const orchestrator = inject(ORCHESTRATOR_CHAT, undefined);
+const displayItems = computed(() => {
+  let items = running.value
+    ? view.value.items.filter(item => !(item.type === "tool" && inDock(item)))
+    : view.value.items;
+  if (orchestrator?.conversationOnly.value) items = items.filter(isConversation);
+  return toolRuns(items);
+});
+/** The requirement a run of tool calls planned, when this is a brain in the super agent's pane. */
+const plannedIn = (run: { tools: readonly { name: string; text?: string; status?: string }[] }) =>
+  orchestrator ? run.tools.map(plannedRequirement).filter(Boolean).pop() : undefined;
+const reportBatch = (item: { role: string; text: string }) =>
+  !!orchestrator && item.role === "user" && !!parseReportBatch(item.text);
 // Rows keep their identity while unchanged (stable-items.ts), so with v-memo a
 // reply streaming into the last row re-renders that row, not the conversation.
 const stabilize = createStableRows();
@@ -2181,7 +2195,17 @@ function keydown(event: KeyboardEvent) {
       <p v-if="truncated" class="chat-history-notice">
         {{ t("Earlier display history was trimmed. Native history remains managed by the official client.") }}
       </p>
-      <div v-if="!view.items.length" class="chat-welcome">
+      <div v-if="!view.items.length && orchestrator" class="chat-welcome orch-welcome">
+        <h3>{{ t("Tell the brain what you want done") }}</h3>
+        <p>
+          {{
+            t(
+              "It splits the work into tickets for you to approve; their reports fold into one line here, the tickets live in the drawer.",
+            )
+          }}
+        </p>
+      </div>
+      <div v-else-if="!view.items.length" class="chat-welcome">
         <span class="chat-welcome-mark"><ProviderIcon :provider="session.provider" :size="32" /></span>
         <h3>{{ t("What shall we build?") }}</h3>
         <p>{{ t("A real conversation with your native agent, with room for tools, changes and your next idea.") }}</p>
@@ -2242,10 +2266,11 @@ function keydown(event: KeyboardEvent) {
         @resize="onRowsResize"
         @range="onRowsRange"
       >
-        <article v-if="item.type === 'message'" :class="['chat-message', item.role]">
+        <OrchestratorReports v-if="item.type === 'message' && reportBatch(item)" :text="item.text" />
+        <article v-else-if="item.type === 'message'" :class="['chat-message', item.role]">
           <div class="chat-message-label">
             <ProviderIcon v-if="item.role === 'assistant'" :provider="authorOf(item)" :size="15" /><span>{{
-              item.role === "user" ? t("You") : providerLabel(authorOf(item))
+              item.role === "user" ? t("You") : orchestrator ? t("Brain") : providerLabel(authorOf(item))
             }}</span
             ><em
               v-if="item.steered"
@@ -2282,10 +2307,10 @@ function keydown(event: KeyboardEvent) {
           </div>
         </article>
         <component
-          :is="item.type === 'tool_run' && item.tools.length > 1 ? 'details' : 'div'"
+          :is="item.type === 'tool_run' && item.tools.length > 1 && !plannedIn(item) ? 'details' : 'div'"
           v-else-if="item.type === 'tool_run'"
           :class="item.tools.length > 1 ? ['chat-tool-run', toolRunStatus(item)] : 'chat-tool-solo'"
-          ><summary v-if="item.tools.length > 1">
+          ><summary v-if="item.tools.length > 1 && !plannedIn(item)">
             <span :class="['tool-indicator', toolRunStatus(item)]">{{
               toolIndicator({ status: toolRunStatus(item) })
             }}</span><strong>{{ t("{count} tool calls", { count: item.tools.length }) }}</strong
@@ -2361,8 +2386,9 @@ function keydown(event: KeyboardEvent) {
             <p v-else-if="!tool.activity && !tool.children?.length">
               {{ t("The client did not provide tool output.") }}
             </p>
-          </details></component
-        >
+          </details>
+          <OrchestratorPlan v-if="plannedIn(item)" :requirement-id="plannedIn(item)!"
+        /></component>
         <p v-else-if="item.type === 'approval'" :class="['chat-approval-record', { pending: !item.resolved }]">
           <Icon :name="item.resolved ? 'check' : 'shield'" :size="13" /><span>{{ item.title }}</span
           ><small>{{ t(item.resolved ? "Resolved" : "Waiting for you below") }}</small>
@@ -2758,7 +2784,9 @@ function keydown(event: KeyboardEvent) {
                 : t('Agent is working — what you send goes after this turn')
               : mobile
                 ? t('Message {provider}…', { provider: providerLabel(session.provider) })
-                : t('Ask your agent to build, explore, or fix something…')
+                : orchestrator
+                  ? t('Tell the brain… a new requirement, a change of priority, a question about a ticket')
+                  : t('Ask your agent to build, explore, or fix something…')
         "
         rows="2"
         :disabled="!supported || !structuredSession || !!draft.pending"

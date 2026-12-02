@@ -91,7 +91,8 @@ export interface BrainSummary {
   session: Session;
   running: number;
   waiting: number;
-  requirements: { id: string; title: string; status: RequirementStatus; progress: Progress }[];
+  /** `waiting`: how many of its tickets wait for the person. */
+  requirements: { id: string; title: string; status: RequirementStatus; progress: Progress; waiting: number }[];
   /** Sessions it started for tickets: listed under it, not in their workspace. */
   worker_session_ids: string[];
 }
@@ -109,6 +110,12 @@ export const listRequirements = (brainId: string) =>
   request<{ requirements: RequirementView[] }>(
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,
   ).then(body => body.requirements);
+export interface SchedulerSettings {
+  slots: number;
+  per_requirement?: number | null;
+  per_endpoint?: Record<string, number>;
+}
+export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
@@ -222,4 +229,11 @@ export function since(time: string | null | undefined, now = Date.now()): string
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
   if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
   return `${Math.floor(seconds / 86400)}d`;
+}
+
+/** The keys of what a queued ticket still waits on. */
+export function waitingOn(ticket: Ticket, tickets: readonly Ticket[]): string[] {
+  return tickets
+    .filter(other => ticket.depends_on.includes(other.id) && other.stage !== "delivered")
+    .map(other => other.key);
 }

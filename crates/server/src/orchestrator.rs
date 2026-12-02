@@ -1085,23 +1085,25 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
             let rid = requirement.id;
             let tickets = db(&state, move |store| store.tickets_of(rid)).await?;
             workers.extend(tickets.iter().filter_map(|ticket| ticket.session_id));
+            let mut here = 0;
             match requirement.status {
-                RequirementStatus::Draft => waiting += 1,
+                RequirementStatus::Draft => here += 1,
                 RequirementStatus::Active => {
                     for ticket in &tickets {
                         if ticket.stage == TicketStage::Running {
                             running += 1;
                         }
                         if needs_person(&state, ticket).await? {
-                            waiting += 1;
+                            here += 1;
                         }
                     }
                 }
                 RequirementStatus::Done | RequirementStatus::Cancelled => continue,
             }
+            waiting += here;
             open.push(json!({
                 "id": requirement.id, "title": requirement.title, "status": requirement.status,
-                "progress": progress(&requirement, &tickets),
+                "progress": progress(&requirement, &tickets), "waiting": here,
             }));
         }
         workers.sort();
