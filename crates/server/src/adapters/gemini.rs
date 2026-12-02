@@ -152,6 +152,17 @@ pub fn listed_default(output: &str) -> Option<(String, Option<String>)> {
 }
 
 impl ClientAdapter for Gemini {
+    // ACP has no steering (gemini_chat.rs) and no system prompt to add to.
+    fn steers(&self) -> bool {
+        false
+    }
+    fn limits(&self) -> &'static [&'static str] {
+        &[
+            "Cannot be steered: a message sent while it works waits, and goes as the next turn.",
+            "Has no system prompt to add to: it learns its role from Tendly's MCP instructions alone.",
+            "Cannot be the brain: its own tools cannot be taken away.",
+        ]
+    }
     fn kind(&self) -> ProviderKind {
         ProviderKind::Gemini
     }

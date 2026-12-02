@@ -31,10 +31,10 @@ POST /api/sessions/:id/message {content}
 WS   /api/sessions/:id/pty/ws?cols=120&rows=40
 GET  /api/sessions/:id/role                -> {role}
 PUT  /api/sessions/:id/role {role}         (worker | brain | null; 409 while running)
-GET  /api/sessions/:id/reports             -> {reports:[{id,state,summary,detail,question,created_at}]}
+GET  /api/sessions/:id/reports             -> {reports:[{id,state,summary,detail,question,created_at}],last_turn,unreported}
 ```
 
-A session's `role` gives it a part in supervised work, and with it the Tendly agent tools and instructions of that part (see [Agent tools](agent-tools.md#roles)). It is read when the session connects, so it changes only while the session is stopped. `reports` are what a worker said through `tendly_report`, oldest first, at most the newest 200. Neither route is reachable with a session's own agent token.
+A session's `role` gives it a part in supervised work, and with it the Tendly agent tools and instructions of that part (see [Agent tools](agent-tools.md#roles)). It is read when the session connects, so it changes only while the session is stopped. `reports` are what a worker said through `tendly_report`, oldest first, at most the newest 200. `last_turn` is the worker's latest finished turn (`started_at`, `ended_at`, `status`, `reported`, `reminded`), and `unreported` is true when that turn ended without a report. Neither route is reachable with a session's own agent token.
 
 Providers: `claude_code`, `codex`, `terminal`. Create records a stopped session and an immutable `endpoint_snapshot`; profile environment defaults plus explicit request overrides form the session's effective `environment` map. A new isolated/custom-profile session may override its model; native-reference profiles keep the native model setting. Start is idempotent for a running process. Stop is idempotent for an existing stopped session. Clients cannot PATCH runtime states. The UI calls start when the user opens/reopens a session, coalescing concurrent requests; ordinary view remounts never revive stopped sessions. End is a secondary, confirmed menu action. These lifecycle APIs remain available even though primary Start/Stop buttons were removed. Opening environment settings from the sidebar gear or pane menu only inspects configuration and never starts a session.
 

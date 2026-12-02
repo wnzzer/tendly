@@ -186,6 +186,9 @@ impl ClientAdapter for Codex {
                 .flat_map(|value| ["-c".to_owned(), value]),
         );
     }
+    fn takes_role_prompt(&self) -> bool {
+        true
+    }
     fn can_coordinate(&self) -> bool {
         true
     }

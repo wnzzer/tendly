@@ -2,6 +2,7 @@
 //! reports a worker makes.
 
 use super::*;
+use tendly_domain::{AgentRole, ReportState};
 
 fn names(tools: &Value) -> Vec<String> {
     tools["tools"]
@@ -378,4 +379,66 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
     let spec = launch::build(&f.state, &gemini, cwd).unwrap();
     assert!(spec.env.contains_key("TENDLY_AGENT_TOKEN"));
     assert!(!spec.args.iter().any(|arg| arg.contains("tendly_report")));
+}
+
+#[tokio::test]
+async fn a_turn_counts_as_reported_only_for_a_report_made_during_it() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("turns", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let worker = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Codex, "worker")
+        .unwrap();
+    f.state
+        .store
+        .set_session_role(worker.id, Some(AgentRole::Worker))
+        .unwrap();
+    let runtime = crate::conversations::ChatRuntime::for_test();
+    let turn = async |status: &str, report: bool| {
+        crate::conversations::handle_event_for_test(
+            &f.state,
+            worker.id,
+            &runtime,
+            json!({"type":"turn","id":"t","status":"running"}),
+        )
+        .await
+        .unwrap();
+        if report {
+            f.state
+                .store
+                .add_report(
+                    worker.id,
+                    tendly_persistence::NewReport {
+                        state: ReportState::Ready,
+                        summary: "Done.",
+                        detail: None,
+                        question: None,
+                    },
+                )
+                .unwrap();
+        }
+        crate::conversations::handle_event_for_test(
+            &f.state,
+            worker.id,
+            &runtime,
+            json!({"type":"turn","id":"t","status":status}),
+        )
+        .await
+        .unwrap();
+        f.state.store.last_worker_turn(worker.id).unwrap().unwrap()
+    };
+
+    let reported = turn("completed", true).await;
+    assert!(reported.reported && !reported.reminded);
+    // The report before this turn does not count for it; the person stopped
+    // it, so nobody is asked.
+    let interrupted = turn("interrupted", false).await;
+    assert!(!interrupted.reported && !interrupted.reminded);
+    let failed = turn("failed", false).await;
+    assert!(!failed.reported && !failed.reminded);
 }

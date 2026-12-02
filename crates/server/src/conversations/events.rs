@@ -278,9 +278,13 @@ pub(super) async fn handle_event(
             }
         }
         Some("turn") => match event["status"].as_str() {
-            Some("running") => runtime.busy.store(true, Ordering::Release),
-            Some("completed" | "failed" | "interrupted") => {
-                runtime.busy.store(false, Ordering::Release)
+            Some("running") => {
+                runtime.busy.store(true, Ordering::Release);
+                crate::agent_roles::turn_started(runtime);
+            }
+            Some(status @ ("completed" | "failed" | "interrupted")) => {
+                runtime.busy.store(false, Ordering::Release);
+                crate::agent_roles::turn_ended(state, id, runtime, status).await;
             }
             _ => return Err(ApiError::bad("Invalid turn state")),
         },

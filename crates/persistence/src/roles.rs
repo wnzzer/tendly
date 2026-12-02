@@ -2,7 +2,7 @@
 //! workers make about how their work stands.
 
 use super::*;
-use tendly_domain::{AgentReport, AgentRole, ReportState};
+use tendly_domain::{AgentReport, AgentRole, ReportState, WorkerTurn};
 
 /// What a worker reports, before it is stored.
 pub struct NewReport<'a> {
@@ -109,5 +109,45 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         reports.reverse();
         Ok(reports)
+    }
+
+    pub fn add_worker_turn(&self, session: SessionId, turn: &WorkerTurn) -> Result<()> {
+        self.connection.lock().expect("sqlite lock").execute(
+            "INSERT INTO worker_turns (session_id,started_at,ended_at,status,reported,reminded) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                session.to_string(),
+                turn.started_at.to_rfc3339(),
+                turn.ended_at.to_rfc3339(),
+                turn.status,
+                turn.reported as i64,
+                turn.reminded as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_worker_turn(&self, session: SessionId) -> Result<Option<WorkerTurn>> {
+        let time = |text: String| {
+            DateTime::parse_from_rfc3339(&text)
+                .map(|time| time.with_timezone(&Utc))
+                .map_err(conversion_error)
+        };
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT started_at,ended_at,status,reported,reminded FROM worker_turns WHERE session_id=?1 ORDER BY id DESC LIMIT 1",
+                [session.to_string()],
+                |row| {
+                    Ok(WorkerTurn {
+                        started_at: time(row.get(0)?)?,
+                        ended_at: time(row.get(1)?)?,
+                        status: row.get(2)?,
+                        reported: row.get::<_, i64>(3)? != 0,
+                        reminded: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
     }
 }

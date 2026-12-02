@@ -85,6 +85,7 @@ export const zhCN: Readonly<Record<string, string>> = {
     "Enter 发送 · Shift+Enter 换行 · Esc 关闭或取消",
   "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line":
     "Enter 引导 · ⌥/Alt+Enter 等这轮结束 · Shift+Enter 换行",
+  "Enter sends after this turn · Shift+Enter for a new line": "Enter 发送，等这轮结束后执行 · Shift+Enter 换行",
   "Ctrl / ⌘ Enter also sends. Esc closes menus first; in the message box it cancels the active reply, not the session.":
     "Ctrl / ⌘ Enter 也可发送。Esc 优先关闭菜单；在输入框中会取消当前回复，不会结束会话。",
   "Session view for {session}": "{session} 的会话视图",
@@ -168,6 +169,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Add folder as workspace": "把所在文件夹添加为工作区",
   "Agent is working — Enter steers it, ⌥/Alt+Enter queues for after":
     "Agent 正在工作 — Enter 引导它，⌥/Alt+Enter 排到这轮之后",
+  "Agent is working — what you send goes after this turn": "Agent 正在工作 — 现在发送的内容会在这轮结束后执行",
   "Hand this to the running turn; the agent reads it at its next step": "交给正在进行的这一轮，agent 下一步就会读到",
   Steer: "引导",
   "Steer the running turn": "引导正在进行的这一轮",

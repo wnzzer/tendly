@@ -234,10 +234,28 @@ pub trait ClientAdapter: Sync {
     /// leaves `args` alone: it still gets the role's MCP tools and
     /// instructions.
     fn equip_role(&self, _role: tendly_domain::AgentRole, _args: &mut Vec<String>) {}
-    /// Whether it can be the brain: its own shell and file tools can be taken
-    /// away (or every use of them made to ask), so it plans rather than works.
+    /// Whether it can be the brain: its own shell can be taken away, so it
+    /// plans and hands work out rather than running it.
     fn can_coordinate(&self) -> bool {
         false
+    }
+    /// Whether a message can reach a turn already running. One that cannot
+    /// holds the message for the next turn instead.
+    fn steers(&self) -> bool {
+        true
+    }
+    /// Whether it ever asks before running a tool.
+    fn asks_approval(&self) -> bool {
+        true
+    }
+    /// Whether a launch can add to its own system prompt (`equip_role`).
+    fn takes_role_prompt(&self) -> bool {
+        false
+    }
+    /// What it does instead where it lacks something above, said plainly, for
+    /// whoever hands it work and for the person.
+    fn limits(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// The newest rate-limit reading its own logs under `home` carry, for an
@@ -326,4 +344,26 @@ mod tests {
             "each reads its own home"
         );
     }
+}
+
+/// What a client can do in supervised work, and what it falls back to where
+/// it cannot: so whoever hands it work says so instead of pretending.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Capabilities {
+    pub steer: bool,
+    pub approvals: bool,
+    pub role_prompt: bool,
+    pub coordinate: bool,
+    pub limits: &'static [&'static str],
+}
+
+pub fn capabilities(kind: ProviderKind) -> Option<Capabilities> {
+    let client = adapter(kind)?;
+    Some(Capabilities {
+        steer: client.steers(),
+        approvals: client.asks_approval(),
+        role_prompt: client.takes_role_prompt(),
+        coordinate: client.can_coordinate(),
+        limits: client.limits(),
+    })
 }

@@ -381,6 +381,8 @@ const endpointName = computed(
 );
 /** What this client's headless mode does differently from its terminal, said before the first message. */
 const chatNote = computed(() => agentClient(props.session.provider)?.chatNote);
+/** Whether Enter reaches the running turn, or waits for the next one. */
+const steers = computed(() => agentClient(props.session.provider)?.steers ?? true);
 const workingMotion = computed(() => agentClient(props.session.provider)?.working ?? "hop");
 const workingLabel = computed(() => {
   const agent = agentClient(props.session.provider)?.shortLabel;
@@ -2751,7 +2753,9 @@ function keydown(event: KeyboardEvent) {
           booting
             ? t('{provider} is starting — you can already type…', { provider: providerLabel(session.provider) })
             : view.turn === 'running'
-              ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
+              ? steers
+                ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
+                : t('Agent is working — what you send goes after this turn')
               : mobile
                 ? t('Message {provider}…', { provider: providerLabel(session.provider) })
                 : t('Ask your agent to build, explore, or fix something…')
@@ -2953,7 +2957,9 @@ function keydown(event: KeyboardEvent) {
           >{{
             t(
               view.turn === "running"
-                ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
+                ? steers
+                  ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
+                  : "Enter sends after this turn · Shift+Enter for a new line"
                 : "Enter to send · Shift+Enter for a new line · Esc to dismiss or cancel",
             )
           }}</span><span class="chat-usage"

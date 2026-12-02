@@ -36,6 +36,8 @@ export interface ClientInfo {
   permissionModes: readonly string[];
   /** Whether it asks before running tools at all; one that never does has no permission intent to choose. */
   approvals: boolean;
+  /** Whether a message can reach a turn already running; one that cannot holds it for the next turn (server adapters `steers`). */
+  steers: boolean;
   /** Whether a profile can ask for `plan` as its permission intent. */
   profilePlan: boolean;
   /** For a model that advertises no levels: every level (depth is a client option), or none (levels belong to the model). */
@@ -76,6 +78,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     working: "spin",
     permissionModes: ["ask", "plan", "accept_edits", "danger"],
     approvals: true,
+    steers: true,
     profilePlan: true,
     effortLadder: true,
     modelSlots: true,
@@ -108,6 +111,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     working: "hop",
     permissionModes: ["ask", "danger"],
     approvals: true,
+    steers: true,
     profilePlan: false,
     effortLadder: false,
     modelSlots: false,
@@ -142,6 +146,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     ],
     permissionModes: [],
     approvals: false,
+    steers: true,
     profilePlan: false,
     effortLadder: false,
     modelSlots: false,
@@ -176,6 +181,8 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     // `danger` runs agy in its auto mode and Tendly approves what it still asks (server gemini_chat.rs).
     permissionModes: ["ask", "plan", "accept_edits", "danger"],
     approvals: true,
+    // ACP has no steering: a message sent while it works waits for the next turn.
+    steers: false,
     profilePlan: true,
     effortLadder: false,
     modelSlots: false,

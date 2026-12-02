@@ -1419,3 +1419,81 @@ async fn a_session_starts_one_on_another_machine_and_follows_it() {
     .await;
     assert!(refused.is_err());
 }
+
+#[tokio::test]
+async fn a_worker_whose_turn_ends_without_a_report_is_asked_once() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let (status, body) = call(
+        fixture.app(),
+        "PUT",
+        &format!("/api/sessions/{id}/role"),
+        json!({"role":"worker"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/message"),
+        json!({"id":Uuid::new_v4().to_string(),"content":"Do the work."}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // The fixture never reports: its turn ends, Tendly asks once, and the
+    // turn that asking started ends without a report too.
+    let reminders = |events: &[Value]| {
+        events
+            .iter()
+            .filter(|e| {
+                e["type"] == "message"
+                    && e["role"] == "user"
+                    && e["text"] == crate::agent_roles::REMINDER
+            })
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = fixture.state.store.conversation(id).unwrap().events;
+            let ended = events
+                .iter()
+                .filter(|e| e["type"] == "turn" && e["status"] == "completed")
+                .count();
+            if reminders(&events) == 1 && ended == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a reminder and its turn");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let events = fixture.state.store.conversation(id).unwrap().events;
+    assert_eq!(reminders(&events), 1, "asked once, not forever");
+
+    let (_, read) = call(
+        fixture.app(),
+        "GET",
+        &format!("/api/sessions/{id}/reports"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(read["unreported"], true, "{read}");
+    assert_eq!(read["last_turn"]["status"], "completed");
+    assert_eq!(read["last_turn"]["reminded"], false);
+    call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        json!({}),
+    )
+    .await;
+}

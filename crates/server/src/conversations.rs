@@ -78,6 +78,9 @@ pub struct ChatRuntime {
     /// The process this conversation owns: the bridge, with the native client
     /// beneath it, or the native client itself. Known once it has started.
     pid: Mutex<Option<u32>>,
+    /// The running turn and its reminders, for a worker's reports
+    /// (agent_roles.rs).
+    pub(crate) worker: Mutex<crate::agent_roles::TurnWatch>,
 }
 impl ChatRuntime {
     pub fn running(&self) -> bool {
@@ -211,6 +214,7 @@ impl ChatRuntime {
             busy: AtomicBool::new(false),
             approvals: Mutex::new(HashMap::new()),
             pid: Mutex::new(None),
+            worker: Mutex::default(),
         }
     }
 }

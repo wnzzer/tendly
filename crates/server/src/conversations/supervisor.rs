@@ -107,6 +107,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         busy: AtomicBool::new(false),
         approvals: Mutex::new(HashMap::new()),
         pid: Mutex::new(adapter.pid()),
+        worker: Mutex::default(),
     });
     db(state, move |s| {
         s.set_session_status(id, SessionStatus::Starting)

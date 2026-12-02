@@ -52,6 +52,8 @@ pub struct ClientView {
     /// A managed copy exists but `PATH` wins, so installing changed nothing for
     /// sessions. Saying so avoids an install that looks like a no-op.
     pub shadowed: bool,
+    /// What it can do in supervised work, and what it falls back to.
+    pub capabilities: Option<crate::adapters::Capabilities>,
 }
 
 pub fn npm_package(provider: &ProviderKind) -> Option<&'static str> {
@@ -166,6 +168,7 @@ pub async fn view(state: &AppState, provider: ProviderKind) -> Option<ClientView
         // A client not published on npm (Gemini's agy) installs its own way.
         install_available: !package.is_empty() && on_path("npm").is_some(),
         program,
+        capabilities: crate::adapters::capabilities(provider),
     })
 }
 

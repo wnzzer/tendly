@@ -76,6 +76,10 @@ A session with a role always gets Tendly's tools, whatever the preference or its
 
 `tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Reports are stored as they are: nothing is read out of a reply's text. `GET /api/sessions/:id/reports` lists them.
 
+A worker's turn that ends without a report is noticed by its turn, not its words: each finished turn is recorded with whether a report came during it. After a turn that completed without one, Tendly asks once (a message telling it to report and start nothing new). It does not ask after a turn you interrupted or one that failed, nor again after the turn its own reminder started, so a worker that will not report is left as it is and shown as unreported.
+
+What each client can do in supervised work, and what it falls back to, is part of `GET /api/clients` and `tendly_list clients` (`capabilities`: `steer`, `approvals`, `role_prompt`, `coordinate` and plain-language `limits`). Gemini cannot be steered: a message sent while it works waits for the next turn, and its message box says so. Pi never asks before running a tool, which its chat says.
+
 ## Limits
 
 - A session can read and message only the sessions it started, and a session started this way cannot start more. At most four it started may run at once. Started sessions are temporary unless the agent asks to keep them.

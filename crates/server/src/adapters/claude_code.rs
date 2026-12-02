@@ -194,6 +194,9 @@ impl ClientAdapter for ClaudeCode {
             ]);
         }
     }
+    fn takes_role_prompt(&self) -> bool {
+        true
+    }
     fn can_coordinate(&self) -> bool {
         true
     }

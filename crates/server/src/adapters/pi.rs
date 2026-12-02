@@ -397,6 +397,18 @@ impl ClientAdapter for Pi {
         Ok(())
     }
 
+    fn asks_approval(&self) -> bool {
+        false
+    }
+    fn takes_role_prompt(&self) -> bool {
+        true
+    }
+    fn limits(&self) -> &'static [&'static str] {
+        &[
+            "Never asks before running a tool: it runs every command and edit it decides on.",
+            "Cannot be the brain: its own tools cannot be taken away.",
+        ]
+    }
     // A worker only: Pi has no way to take its own tools away.
     fn equip_role(&self, role: tendly_domain::AgentRole, args: &mut Vec<String>) {
         args.extend([

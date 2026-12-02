@@ -13,7 +13,7 @@ use crate::{ApiError, AppState, db};
 use axum::{Json, Router, extract::State, routing::get};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tendly_domain::{AgentRole, ReportState, SessionId};
+use tendly_domain::{AgentRole, ReportState, SessionId, WorkerTurn};
 use tendly_persistence::NewReport;
 
 /// The tools each role gets. An ordinary session gets every tool but these
@@ -179,6 +179,89 @@ pub async fn report(
     Ok(json!({ "recorded": stored.id, "state": stored.state }))
 }
 
+/// What the conversation keeps about its running turn, for a worker: when
+/// it began, and whether the turn before was the one a reminder started.
+#[derive(Default)]
+pub struct TurnWatch {
+    started: Option<chrono::DateTime<chrono::Utc>>,
+    reminded: bool,
+}
+
+/// What a worker is told when a turn ends without a report.
+pub const REMINDER: &str = "Your turn ended without a tendly_report. Report how your work stands now with tendly_report, and start no new work in this turn.";
+
+pub fn turn_started(runtime: &crate::conversations::ChatRuntime) {
+    runtime.worker.lock().expect("worker turn").started = Some(chrono::Utc::now());
+}
+
+/// A turn ended. For a worker, note whether it reported during the turn;
+/// after a turn that finished without one, ask for a report once. Not after
+/// a turn the person interrupted or the client failed, and not again after
+/// the turn that reminder started, so a worker that will not report is not
+/// asked forever. Never fails the event it came with.
+pub async fn turn_ended(
+    state: &AppState,
+    id: SessionId,
+    runtime: &crate::conversations::ChatRuntime,
+    status: &str,
+) {
+    let Some(started_at) = runtime.worker.lock().expect("worker turn").started.take() else {
+        return;
+    };
+    if let Err(error) = note_turn(state, id, runtime, started_at, status).await {
+        tracing::warn!(session = %id, "could not note a worker's turn: {}", error.message);
+    }
+}
+
+async fn note_turn(
+    state: &AppState,
+    id: SessionId,
+    runtime: &crate::conversations::ChatRuntime,
+    started_at: chrono::DateTime<chrono::Utc>,
+    status: &str,
+) -> Result<(), ApiError> {
+    if db(state, move |store| store.session_role(id)).await? != Some(AgentRole::Worker) {
+        return Ok(());
+    }
+    let reported = db(state, move |store| store.reports(id, 1))
+        .await?
+        .last()
+        .is_some_and(|report| report.created_at >= started_at);
+    let remind = {
+        let mut watch = runtime.worker.lock().expect("worker turn");
+        let remind = !reported && status == "completed" && !watch.reminded;
+        // A reported turn starts the count again.
+        watch.reminded = remind || (!reported && watch.reminded);
+        remind
+    };
+    let turn = WorkerTurn {
+        started_at,
+        ended_at: chrono::Utc::now(),
+        status: status.to_owned(),
+        reported,
+        reminded: remind,
+    };
+    db(state, move |store| store.add_worker_turn(id, &turn)).await?;
+    if remind {
+        remind_later(state.clone(), id);
+    }
+    Ok(())
+}
+
+/// Ask a worker to report, from a task of its own: not from inside the event
+/// that ended its turn, since the message waits on the conversation still
+/// handling that event. Boxed, because sending it leads back to that handler.
+fn remind_later(state: AppState, id: SessionId) {
+    let reminder: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
+        async move {
+            if let Err(error) = crate::conversations::say(&state, id, REMINDER.to_owned()).await {
+                tracing::warn!(session = %id, "could not remind a worker to report: {}", error.message);
+            }
+        },
+    );
+    tokio::spawn(reminder);
+}
+
 pub fn routes() -> Router<AppState> {
     // Outside /api/agent/: a session's own token can neither change its role
     // nor read reports.
@@ -248,5 +331,11 @@ async fn list_reports(
 ) -> Result<Json<Value>, ApiError> {
     existing(&state, id).await?;
     let reports = db(&state, move |store| store.reports(id, REPORTS_LIMIT)).await?;
-    Ok(Json(json!({ "reports": reports })))
+    let last_turn = db(&state, move |store| store.last_worker_turn(id)).await?;
+    // The latest turn ended without a report: whatever the last report says
+    // may no longer be how the work stands.
+    let unreported = last_turn.as_ref().is_some_and(|turn| !turn.reported);
+    Ok(Json(
+        json!({ "reports": reports, "last_turn": last_turn, "unreported": unreported }),
+    ))
 }

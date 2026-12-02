@@ -249,6 +249,18 @@ pub struct AgentReport {
     pub created_at: DateTime<Utc>,
 }
 
+/// A turn a worker finished, and whether it reported during it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerTurn {
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    /// `completed`, `failed` or `interrupted`.
+    pub status: String,
+    pub reported: bool,
+    /// Whether Tendly asked it to report after this turn.
+    pub reminded: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
