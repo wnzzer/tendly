@@ -30,14 +30,14 @@
  *              tab. The accent is kept for primary actions, focus and the
  *              send button, so it still means something when it appears.
  *   Accent     --accent, with -hover / -soft fill / -line edge / -ink text / -glow
- *   Status     three: running = accent, waiting for you = --warn, failed =
- *              --danger. --ok and --info (each with -soft, -line, -ink) are
- *              aliases of the accent in the default palette.
+ *   Status     --ok / --warn / --danger / --info, each with -soft, -line and -ink
+ *              (slate folds --ok and --info into the accent: running = accent,
+ *              waiting for you = --warn, failed = --danger)
  *   Type       --text-* scale with --text-scale (Settings → Appearance);
  *              --font-ui for the chrome, --font-chat for conversation prose.
  *
- * Palettes: `dock` (default, cool grey and one blue accent), `slate` (cool grey and
- * blue), `ember` (charcoal and coral). Each has a light and a dark block;
+ * Palettes: `dock` (default, cool grey and teal), `slate` (the same cool grey
+ * with one blue accent), `ember` (charcoal and coral). Each has a light and a dark block;
  * html[data-palette] picks the family, data-theme / prefers-color-scheme the
  * mode. The older names (--teal, --teal-soft, --teal-deep, --teal-line,
  * --violet) are aliases kept so existing rules keep working. */
@@ -88,32 +88,32 @@
   --line: #e8ebef;
   --line-strong: #d5dae2;
 
-  --accent: #2f6bea;
-  --accent-hover: #2459cf;
-  --accent-soft: #eaf0fd;
-  --accent-line: #cddbfa;
-  --accent-ink: #2356c4;
-  --accent-glow: color-mix(in srgb, var(--accent) 24%, transparent);
-  --focus: #5a8cf0;
+  --accent: #0f7f70;
+  --accent-hover: #0a6a5e;
+  --accent-soft: #e3f1ec;
+  --accent-line: #c6e3d9;
+  --accent-ink: #146c60;
+  --accent-glow: color-mix(in srgb, var(--accent) 28%, transparent);
+  --focus: #2fa08f;
 
-  --ok: var(--accent);
-  --ok-soft: var(--accent-soft);
-  --ok-line: var(--accent-line);
-  --ok-ink: var(--accent-ink);
-  --warn: #d98a12;
-  --warn-soft: #fdf4e3;
-  --warn-line: #f3e0b8;
-  --warn-ink: #99600a;
-  --danger: #d6455a;
-  --danger-soft: #fdeef0;
-  --danger-line: #f5d3d8;
-  --danger-ink: #b3344a;
-  --info: var(--accent);
-  --info-soft: var(--accent-soft);
-  --info-line: var(--accent-line);
-  --info-ink: var(--accent-ink);
-  --violet: var(--accent);
-  --violet-soft: var(--accent-soft);
+  --ok: #2f9e7f;
+  --ok-soft: #e8f5ef;
+  --ok-line: #cbe7db;
+  --ok-ink: #1f7a61;
+  --warn: #c0861e;
+  --warn-soft: #fbf4e6;
+  --warn-line: #eedfbd;
+  --warn-ink: #8a6418;
+  --danger: #b8414f;
+  --danger-soft: #fdf1f2;
+  --danger-line: #f1d7da;
+  --danger-ink: #a0404f;
+  --info: #3f7fbf;
+  --info-soft: #edf4fb;
+  --info-line: #d3e3f3;
+  --info-ink: #2f659c;
+  --violet: #7760b5;
+  --violet-soft: #f1eef8;
   /* Code: syntax colours, readable on --surface (each at least 4.5:1). */
   --syn-text: #24292f;
   --syn-comment: #6a737d;
@@ -139,9 +139,9 @@
   --term-line: #2c3136;
   --term-ink: #e4e2dd;
   --term-muted: #9c9a94;
-  --term-accent: #8fb3f5;
-  --term-active: #26324a;
-  --term-armed: #2b3f66;
+  --term-accent: #7fd4c3;
+  --term-active: #2b3d3b;
+  --term-armed: #2a4f48;
   --claude: #b75b27;
   --claude-soft: #fff0e5;
   --codex: #4a52d9;
@@ -403,43 +403,45 @@
   color-scheme: dark;
 }
 
-/* Slate: cool greys and a blue accent, for those who liked the old look. */
+/* Slate: the default's cool grey tiers with a single blue accent. */
 :root[data-palette="slate"] {
-  --bg: #f0f2f5;
-  --bg-accent: #e7eaef;
-  --surface: #fbfcfd;
-  --elevated: #ffffff;
-  --sunken: #f4f6f9;
-  --fill: #edf0f4;
-  --fill-hover: #e2e6ec;
-  --shade: #141c26;
-  --overlay: #141c2640;
-  --ink: #1d2733;
-  --ink-soft: #566573;
-  --muted: #7b8894;
-  --faint: #a3adb7;
-  --border: #e2e7ec;
-  --line: #d8dee5;
-  --line-strong: #c1cad3;
-  --accent: #2f6fdb;
-  --accent-hover: #255dc0;
-  --accent-soft: #e8effc;
-  --accent-line: #cbdaf6;
-  --accent-ink: #2558b5;
-  --focus: #4f8ae8;
+  /* The UI refresh prototype (docs/assets/ui-refresh-prototype.html): the
+     default's cool grey tiers with one blue accent. Status is three colours:
+     running = accent, waiting for you = --warn, failed = --danger; --ok,
+     --info and --violet fold into the accent. */
+  --accent: #2f6bea;
+  --accent-hover: #2459cf;
+  --accent-soft: #eaf0fd;
+  --accent-line: #cddbfa;
+  --accent-ink: #2356c4;
+  --accent-glow: color-mix(in srgb, var(--accent) 24%, transparent);
+  --focus: #5a8cf0;
+  --ok: var(--accent);
+  --ok-soft: var(--accent-soft);
+  --ok-line: var(--accent-line);
+  --ok-ink: var(--accent-ink);
+  --warn: #d98a12;
+  --warn-soft: #fdf4e3;
+  --warn-line: #f3e0b8;
+  --warn-ink: #99600a;
+  --danger: #d6455a;
+  --danger-soft: #fdeef0;
+  --danger-line: #f5d3d8;
+  --danger-ink: #b3344a;
+  --info: var(--accent);
+  --info-soft: var(--accent-soft);
+  --info-line: var(--accent-line);
+  --info-ink: var(--accent-ink);
+  --violet: var(--accent);
+  --violet-soft: var(--accent-soft);
   --term-bg: #151a21;
   --term-raised: #1b222a;
   --term-control: #242c36;
   --term-line: #2d3743;
-  --term-accent: #7fb6ff;
-  --backdrop-glow:
-    radial-gradient(1100px 620px at -8% -12%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 62%),
-    radial-gradient(900px 560px at 108% 112%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 60%);
-  --shadow-sm: 0 1px 2px #141c2612;
-  --shadow-md: 0 4px 14px #141c2618;
-  --shadow-lg: 0 12px 32px #141c2622;
-  --shadow-xl: 0 24px 56px #141c262e;
-  --shadow-card: 0 0 0 1px #141c260f, 0 1px 2px #141c260d, 0 4px 12px #141c260d;
+  --term-accent: #8fb3f5;
+  --term-active: #26324a;
+  --term-armed: #2b3f66;
+  --shadow-lg: 0 12px 32px #141c2624;
 }
 @media (prefers-color-scheme: dark) {
   :root[data-palette="slate"]:not([data-theme="light"]) {
@@ -464,6 +466,26 @@
     --accent-ink: #9cbfff;
     --focus: #6ea2ff;
     --on-accent: #0a1526;
+    /* The light block folds status into the accent; dark keeps the shared dark status colours. */
+    --accent-glow: color-mix(in srgb, var(--accent) 28%, transparent);
+    --ok: #4cc39b;
+    --ok-soft: #13302a;
+    --ok-line: #1c4439;
+    --ok-ink: #7fd8b7;
+    --warn: #e2a63c;
+    --warn-soft: #30250f;
+    --warn-line: #4a3916;
+    --warn-ink: #f1c472;
+    --danger: #ef6b80;
+    --danger-soft: #371a20;
+    --danger-line: #55262f;
+    --danger-ink: #ff9eae;
+    --info: #6ba8e6;
+    --info-soft: #142435;
+    --info-line: #1f3650;
+    --info-ink: #9dc7f2;
+    --violet: #a18de2;
+    --violet-soft: #251f38;
     --shadow-sm: 0 1px 2px #00000059;
     --shadow-md: 0 4px 16px #0000006b;
     --shadow-lg: 0 12px 32px #00000080;
@@ -493,6 +515,26 @@
   --accent-ink: #9cbfff;
   --focus: #6ea2ff;
   --on-accent: #0a1526;
+  /* The light block folds status into the accent; dark keeps the shared dark status colours. */
+  --accent-glow: color-mix(in srgb, var(--accent) 28%, transparent);
+  --ok: #4cc39b;
+  --ok-soft: #13302a;
+  --ok-line: #1c4439;
+  --ok-ink: #7fd8b7;
+  --warn: #e2a63c;
+  --warn-soft: #30250f;
+  --warn-line: #4a3916;
+  --warn-ink: #f1c472;
+  --danger: #ef6b80;
+  --danger-soft: #371a20;
+  --danger-line: #55262f;
+  --danger-ink: #ff9eae;
+  --info: #6ba8e6;
+  --info-soft: #142435;
+  --info-line: #1f3650;
+  --info-ink: #9dc7f2;
+  --violet: #a18de2;
+  --violet-soft: #251f38;
   --shadow-sm: 0 1px 2px #00000059;
   --shadow-md: 0 4px 16px #0000006b;
   --shadow-lg: 0 12px 32px #0000080;

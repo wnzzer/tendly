@@ -15,9 +15,9 @@ const css = file => {
 test("the existing workspace palette remains the source for new conversation and account surfaces", () => {
   const shell = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
   for (const token of [
-    "--accent: #2f6bea",
-    "--accent-soft: #eaf0fd",
-    "--violet: var(--accent)",
+    "--accent: #0f7f70",
+    "--accent-soft: #e3f1ec",
+    "--violet: #7760b5",
     "--border: #eef0f3",
     "--muted: #5d6878",
     "--surface: #ffffff",
