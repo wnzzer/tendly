@@ -111,7 +111,7 @@ async fn child(state: &AppState, parent: SessionId, id: SessionId) -> Result<Ses
         .ok_or_else(|| ApiError::missing("Session"))
 }
 
-fn activity(state: &AppState, id: SessionId) -> &'static str {
+pub(crate) fn activity(state: &AppState, id: SessionId) -> &'static str {
     state
         .chats
         .get(id)
@@ -239,7 +239,7 @@ pub(crate) fn start_of(arguments: &Value, keep: bool) -> Result<Start, ApiError>
 /// the only host configuration, or the only profile of any kind. With several,
 /// guessing would pick an account; with none, the client would start in a
 /// blank home with no sign-in. Both are refused with what to do instead.
-async fn default_endpoint(
+pub(crate) async fn default_endpoint(
     state: &AppState,
     provider: ProviderKind,
 ) -> Result<uuid::Uuid, ApiError> {

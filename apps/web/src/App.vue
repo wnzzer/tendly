@@ -86,6 +86,8 @@ import {
   filePane,
   changesPane,
   sessionPane,
+  orchestratorPane,
+  ORCHESTRATOR_PANE_ID,
   renameSessionPanes,
   acceptsScopedPane,
   ephemeralSessionIds,
@@ -786,6 +788,20 @@ async function newSessionCreated(session: Session) {
   await nextTick();
   canvas.value?.focusSelected();
 }
+/** The super agent's pane, opened or focused; on one requirement when named. */
+function openOrchestrator(brainId?: string, requirementId?: string) {
+  if (route.name !== "canvas") void router.push({ name: "canvas" });
+  sidebarOpen.value = false;
+  const existing = flattenPanes(layout.value.root).find(pane => pane.id === ORCHESTRATOR_PANE_ID);
+  const brain = brainId ?? (existing ? paneString(existing, "brain_session_id") : undefined);
+  canvas.value?.openPane(orchestratorPane(brain, requirementId));
+}
+/** The super agent's first brain, made from its pane: the pane shows it from now on. */
+function brainCreated(_paneId: string, session: Session) {
+  sessionsRevision++;
+  sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)];
+  canvas.value?.openPane(orchestratorPane(session.id));
+}
 /** A draft tab becomes the session it created, in the same place. */
 function draftCreated(paneId: string, session: Session) {
   sessionsRevision++;
@@ -1105,6 +1121,7 @@ const VIEW_ICONS: Record<string, string> = {
   git_diff: "git",
   editor: "file",
   file_preview: "image",
+  orchestrator: "spark",
 };
 const viewItems = computed<PaletteItem[]>(() =>
   openPanes.value.map(pane => {
@@ -1747,6 +1764,7 @@ onUnmounted(() => {
           "
           @open-files="openFiles"
           @open-changes="openChanges"
+          @open-orchestrator="openOrchestrator"
           @new-session="newSession"
           @quick-session="quickSession"
           @load-history="loadHistory"
@@ -1947,6 +1965,7 @@ onUnmounted(() => {
                 @files-saved="filesSaved"
                 @browse="id => openFiles(id ?? selectedWorkspaceId)"
                 @draft-created="draftCreated"
+                @brain-created="brainCreated"
                 @close-draft="id => canvas?.closePane(id)"
                 @leave-terminal="id => canvas?.closePane(id)"
             /></template>

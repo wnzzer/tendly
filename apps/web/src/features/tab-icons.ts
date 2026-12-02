@@ -55,6 +55,7 @@ export function resolveTabIcon(
     return kind === "terminal" ? appearance("terminal", "terminal") : appearance("agent", "spark");
   }
   if (kind === "git_diff") return appearance("git", "git");
+  if (kind === "orchestrator") return appearance("agent", "spark");
   const path = typeof metadata?.path === "string" ? metadata.path : "";
   const media = mediaKind(path);
   if (media === "image" || media === "converted") return appearance("image", "image");

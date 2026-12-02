@@ -1,0 +1,225 @@
+/**
+ * The super agent's ledger as the screen reads it (docs/super-agent.md): the
+ * brains, their requirements and tickets, and what waits for the person.
+ * Everything here is computed by the server or derived from what it sent;
+ * nothing is read out of the brain's replies.
+ */
+import type { ProviderKind, Session } from "@tendly/protocol";
+import { json, request } from "./api";
+
+export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
+export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
+export type Deliverable = "code" | "file" | "conclusion" | "external";
+export type ReportState = "progress" | "waiting" | "ready" | "blocked" | "failed" | "no_action";
+
+export interface Acceptance {
+  label: string;
+  kind: "command" | "file" | "person" | "review";
+  run?: string;
+  path?: string;
+  met: boolean;
+  met_at?: string | null;
+}
+
+export interface Report {
+  id: number;
+  state: ReportState;
+  summary: string;
+  detail?: string | null;
+  question?: string | null;
+  created_at: string;
+}
+
+export interface Ticket {
+  id: string;
+  requirement_id: string;
+  key: string;
+  title: string;
+  task: string;
+  deliverable: Deliverable;
+  stage: TicketStage;
+  provider: ProviderKind;
+  endpoint_id: string | null;
+  model: string | null;
+  isolated: boolean;
+  scope: string[];
+  depends_on: string[];
+  depends_on_keys: string[];
+  acceptance: Acceptance[];
+  session_id: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  start_error: string | null;
+  last_report?: Report | null;
+  unreported?: boolean;
+  /** What its worker does now: running, idle, waiting_for_approval, stopped… */
+  activity?: string;
+}
+
+export interface Requirement {
+  id: string;
+  brain_session_id: string;
+  title: string;
+  goal: string;
+  priority: number;
+  status: RequirementStatus;
+  acceptance: Acceptance[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Progress {
+  tickets: number;
+  delivered: number;
+  stages: Partial<Record<TicketStage, number>>;
+  /** 0–1, by stage: an estimate, and shown as one. */
+  estimate: number;
+  critical_path: string[];
+  off_path: string[];
+  acceptance: { met: number; total: number };
+  requirement_acceptance: { met: number; total: number };
+}
+
+export interface RequirementView {
+  requirement: Requirement;
+  tickets: Ticket[];
+  progress: Progress;
+}
+
+export interface BrainSummary {
+  session: Session;
+  running: number;
+  waiting: number;
+  requirements: { id: string; title: string; status: RequirementStatus; progress: Progress }[];
+  /** Sessions it started for tickets: listed under it, not in their workspace. */
+  worker_session_ids: string[];
+}
+
+/** The sessions the super agent owns, which workspace lists leave out unless asked. */
+export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] {
+  return brains.flatMap(brain => [brain.session.id, ...brain.worker_session_ids]);
+}
+
+const base = "/orchestrator";
+export const listBrains = () => request<{ brains: BrainSummary[] }>(`${base}/brains`).then(body => body.brains);
+export const createBrain = (workspaceId: string, provider: ProviderKind) =>
+  request<Session>(`${base}/brains`, json("POST", { workspace_id: workspaceId, provider }));
+export const listRequirements = (brainId: string) =>
+  request<{ requirements: RequirementView[] }>(
+    `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,
+  ).then(body => body.requirements);
+const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
+export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
+export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
+export const acceptTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/accept`);
+export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
+export const checkRequirement = (id: string, index: number, met: boolean) =>
+  post(`/requirements/${encodeURIComponent(id)}/acceptance/${index}`, { met });
+export const checkTicket = (id: string, index: number, met: boolean) =>
+  post(`/tickets/${encodeURIComponent(id)}/acceptance/${index}`, { met });
+
+/** What waits for the person, most urgent first (docs/super-agent.md). */
+export type AttentionKind = "start_failed" | "question" | "approval" | "plan" | "ready" | "stuck" | "unreported";
+const ATTENTION_ORDER: readonly AttentionKind[] = [
+  "start_failed",
+  "question",
+  "approval",
+  "plan",
+  "ready",
+  "stuck",
+  "unreported",
+];
+
+export interface AttentionItem {
+  kind: AttentionKind;
+  requirement: Requirement;
+  ticket?: Ticket;
+  /** What it is about, in the server's words: an error, a question, a summary. */
+  text: string;
+}
+
+/** What a ticket needs from the person now, if anything. */
+export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
+  if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
+  const report = ticket.last_report;
+  if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
+  if (ticket.stage === "review") return { kind: "ready", text: report?.summary ?? "" };
+  if (ticket.stage !== "running") return undefined;
+  if (report?.state === "waiting") return { kind: "question", text: report.question ?? report.summary };
+  if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
+  if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };
+  if (ticket.unreported) return { kind: "unreported", text: report?.summary ?? "" };
+  return undefined;
+}
+
+export function attention(views: readonly RequirementView[]): AttentionItem[] {
+  const items: AttentionItem[] = [];
+  for (const view of views) {
+    if (view.requirement.status === "draft")
+      items.push({
+        kind: "plan",
+        requirement: view.requirement,
+        text: `${view.progress.tickets}`,
+      });
+    if (view.requirement.status !== "active") continue;
+    for (const ticket of view.tickets) {
+      const need = ticketAttention(ticket);
+      if (need) items.push({ ...need, requirement: view.requirement, ticket });
+    }
+  }
+  // Stable: within a kind, requirements keep the server's priority order.
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => ATTENTION_ORDER.indexOf(a.item.kind) - ATTENTION_ORDER.indexOf(b.item.kind) || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+/** A requirement's bar: how many tickets in each stage, furthest first. */
+export const SEGMENT_STAGES = ["delivered", "review", "running", "queued"] as const;
+export type SegmentStage = (typeof SEGMENT_STAGES)[number];
+export function segments(progress: Progress): { stage: SegmentStage; count: number; share: number }[] {
+  const total = progress.tickets;
+  if (!total) return [];
+  return SEGMENT_STAGES.map(stage => {
+    // Drafts wait to be approved: on the bar they wait like queued ones.
+    const count = (progress.stages[stage] ?? 0) + (stage === "queued" ? (progress.stages.draft ?? 0) : 0);
+    return { stage, count, share: count / total };
+  }).filter(segment => segment.count > 0);
+}
+
+/** The drawer's order within a requirement: what waits for the person, then running, then the rest. */
+export function ticketOrder(tickets: readonly Ticket[]): Ticket[] {
+  const rank = (ticket: Ticket) => {
+    const need = ticketAttention(ticket);
+    if (need) return ATTENTION_ORDER.indexOf(need.kind);
+    return (
+      ATTENTION_ORDER.length + ["running", "queued", "draft", "review", "delivered", "cancelled"].indexOf(ticket.stage)
+    );
+  };
+  return tickets
+    .map((ticket, index) => ({ ticket, index }))
+    .sort((a, b) => rank(a.ticket) - rank(b.ticket) || a.index - b.index)
+    .map(({ ticket }) => ticket);
+}
+
+/** Running and waiting counts for a requirement's line. */
+export function counts(view: RequirementView): { running: number; waiting: number } {
+  let running = 0,
+    waiting = view.requirement.status === "draft" ? 1 : 0;
+  for (const ticket of view.tickets) {
+    if (ticket.stage === "running") running++;
+    if (view.requirement.status === "active" && ticketAttention(ticket)) waiting++;
+  }
+  return { running, waiting };
+}
+
+/** "3m", "2h", "4d": how long ago, for a narrow column. */
+export function since(time: string | null | undefined, now = Date.now()): string {
+  if (!time) return "";
+  const seconds = Math.max(0, Math.round((now - Date.parse(time)) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
+  return `${Math.floor(seconds / 86400)}d`;
+}

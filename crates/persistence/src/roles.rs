@@ -55,6 +55,18 @@ impl Store {
         Ok(true)
     }
 
+    /// Every session with this role, oldest first.
+    pub fn sessions_with_role(&self, role: AgentRole) -> Result<Vec<SessionId>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(
+            "SELECT r.session_id FROM session_roles r JOIN sessions s ON s.id=r.session_id WHERE r.role=?1 AND s.archived_at IS NULL ORDER BY s.created_at",
+        )?;
+        statement
+            .query_map([role.as_str()], |row| row.get::<_, String>(0))?
+            .map(|id| id.and_then(|id| Uuid::parse_str(&id).map_err(conversion_error)))
+            .collect()
+    }
+
     pub fn add_report(&self, session: SessionId, report: NewReport<'_>) -> Result<AgentReport> {
         let created_at = Utc::now();
         let connection = self.connection.lock().expect("sqlite lock");

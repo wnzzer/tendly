@@ -304,6 +304,7 @@ const titles: Record<LeafPaneKind, string> = {
   editor: "File editor",
   file_preview: "File preview",
   terminal: "Terminal",
+  orchestrator: "Super agent",
 };
 function add(targetId: string, kind: LeafPaneKind) {
   let id: string;

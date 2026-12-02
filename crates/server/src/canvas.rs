@@ -130,6 +130,17 @@ fn validate_pane(store: &Store, pane: &Value, workspaces: &mut HashSet<Workspace
         workspaces.insert(workspace_id);
     }
 
+    // The super agent's pane names its brain, which must be one.
+    if kind == "orchestrator"
+        && let Some(brain) = metadata.get("brain_session_id")
+    {
+        let brain = parse_id(brain, "brain_session_id")?;
+        if store.session_role(brain).map_err(ApiError::internal)?
+            != Some(tendly_domain::AgentRole::Brain)
+        {
+            return Err(ApiError::bad("An orchestrator pane names a brain session"));
+        }
+    }
     let path = metadata.get("path");
     let session_id = metadata.get("session_id");
     if (matches!(kind, "git_diff" | "file_preview") || path.is_some() || session_id.is_some())

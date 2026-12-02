@@ -51,7 +51,14 @@ pub(super) fn valid_layout(layout: &Value) -> bool {
         match value.get("type").and_then(Value::as_str) {
             Some("pane") => matches!(
                 value.get("kind").and_then(Value::as_str),
-                Some("agent_chat" | "terminal" | "editor" | "file_preview" | "git_diff")
+                Some(
+                    "agent_chat"
+                        | "terminal"
+                        | "editor"
+                        | "file_preview"
+                        | "git_diff"
+                        | "orchestrator"
+                )
             ),
             Some("split") => {
                 value

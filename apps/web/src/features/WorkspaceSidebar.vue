@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
+import SuperAgentNav from "./SuperAgentNav.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ComponentPublicInstance } from "vue";
 import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
@@ -53,6 +54,8 @@ const props = withDefaults(
   },
 );
 const emit = defineEmits<{
+  /** The super agent's pane, on one brain and requirement when named. */
+  openOrchestrator: [brainId?: string, requirementId?: string];
   branchSwitched: [id: string];
   selectWorkspace: [id: string];
   openSession: [session: Session];
@@ -94,8 +97,17 @@ const sessionCount = computed(() => new Set(props.sessions.map(session => sessio
 const persistenceKey = computed(() =>
   workspaceGroupStorageKey(props.storageKey ?? (typeof window === "undefined" ? "default" : window.location.origin)),
 );
+/** The super agent's own sessions, listed under it rather than here; the focused one stays findable. */
+const superAgentHidden = ref<Set<string>>(new Set());
+const listedSessions = computed(() =>
+  superAgentHidden.value.size
+    ? props.sessions.filter(
+        session => !superAgentHidden.value.has(session.id) || session.id === props.selectedSessionId,
+      )
+    : props.sessions,
+);
 const groups = computed(() =>
-  groupWorkspaces(props.workspaces, props.sessions, {
+  groupWorkspaces(props.workspaces, listedSessions.value, {
     query: query.value,
     selectedWorkspaceId: props.selectedWorkspaceId,
     preferences: preferences.value,
@@ -307,6 +319,11 @@ defineExpose({ revealSession });
         <Icon name="gauge" :size="16" /><span>{{ t("System") }}</span>
       </button>
     </nav>
+    <SuperAgentNav
+      :workspaces="workspaces"
+      @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
+      @hidden="ids => (superAgentHidden = new Set(ids))"
+    />
     <header class="workspace-group-label">
       <span>{{ t("Workspaces") }}</span><small>{{ workspaces.length }}</small
       ><!-- Finding the open session in the list belongs to the list, like an

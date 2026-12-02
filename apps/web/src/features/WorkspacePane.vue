@@ -9,6 +9,7 @@ import SessionPane from "./SessionPane.vue";
 import RemoteSessionPane from "./RemoteSessionPane.vue";
 import FilePane from "./FilePane.vue";
 import GitPane from "./GitPane.vue";
+import OrchestratorPane from "./OrchestratorPane.vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 const { t } = useI18n();
@@ -40,6 +41,8 @@ const emit = defineEmits<{
   closeDraft: [paneId: string];
   /** An escape-hatch terminal is done: its tab closes, which returns to its conversation. */
   leaveTerminal: [paneId: string];
+  /** The super agent's pane made its brain: bind the pane to it. */
+  brainCreated: [paneId: string, session: Session];
 }>();
 const workspace = computed(() => paneWorkspace(props.pane, props.workspaces, props.sessions));
 const session = computed(() => paneSession(props.pane, props.sessions));
@@ -102,6 +105,29 @@ function renameSession(id: string) {
     :key="`remote:${paneString(pane, 'remote_session_id')}`"
     :pane="pane"
     @open-session="(machine, session) => emit('openRemoteSession', machine, session)"
+  />
+  <OrchestratorPane
+    v-else-if="pane.kind === 'orchestrator'"
+    :pane-id="pane.id"
+    :brain-session-id="paneString(pane, 'brain_session_id')"
+    :requirement-id="paneString(pane, 'requirement_id')"
+    :workspaces="workspaces"
+    :sessions="sessions"
+    :profiles="profiles"
+    @brain-created="emit('brainCreated', pane.id, $event)"
+    @open-session="emit('openSession', $event)"
+    @changed="emit('sessionChanged')"
+    @rename-request="renameSession"
+    @environment="emit('sessionEnvironment', $event)"
+    @profiles="emit('profiles')"
+    @reveal="emit('revealSession', $event)"
+    @keep="emit('keepSession', $event)"
+    @open-file="
+      (reference: { path: string; line?: number; checkout?: string | null; cwd?: string }) => {
+        const brain = sessions.find(item => item.id === paneString(pane, 'brain_session_id'));
+        if (brain) emit('openReference', brain.workspace_id, reference);
+      }
+    "
   />
   <section
     v-else

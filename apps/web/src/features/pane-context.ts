@@ -190,7 +190,22 @@ const PANE_NAMES: Record<string, string> = {
   editor: "File editor",
   file_preview: "File preview",
   terminal: "Terminal",
+  orchestrator: "Super agent",
 };
+/** The super agent's pane: one, whichever brain it shows. */
+export const ORCHESTRATOR_PANE_ID = "orchestrator";
+export function orchestratorPane(brainSessionId?: string, requirementId?: string): PaneNode {
+  return {
+    type: "pane",
+    id: ORCHESTRATOR_PANE_ID,
+    kind: "orchestrator",
+    title: "Super agent",
+    metadata: {
+      ...(brainSessionId ? { brain_session_id: brainSessionId } : {}),
+      ...(requirementId ? { requirement_id: requirementId } : {}),
+    },
+  };
+}
 
 /**
  * What a pane is called on screen. A session's or a file's title is its own

@@ -10,6 +10,8 @@ export type PaneKind =
   | "terminal"
   | "git_diff"
   | "file_preview"
+  /** The super agent: its brain's conversation and the work it hands out. */
+  | "orchestrator"
   | "stack";
 
 export type LeafPaneKind = Exclude<PaneKind, "stack">;

@@ -541,3 +541,74 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     );
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("brains", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"Claude","provider":"claude_code"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED);
+    let (code, refused) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({ "workspace_id": workspace.id, "provider": "pi" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{refused}");
+    let (code, brain) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({ "workspace_id": workspace.id }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{brain}");
+    assert_eq!(brain["provider"], "claude_code");
+    assert_eq!(brain["interaction_mode"], "structured");
+    let id: Uuid = brain["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        f.state.store.session_role(id).unwrap(),
+        Some(tendly_domain::AgentRole::Brain)
+    );
+    let (_, listed) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    assert_eq!(listed["brains"][0]["session"]["id"], brain["id"]);
+    assert_eq!(listed["brains"][0]["running"], 0);
+
+    let layout = |brain: Value| {
+        json!({"layout":{"version":1,"root":{"type":"stack","kind":"stack","id":"s","panes":[
+            {"type":"pane","id":"super","kind":"orchestrator","metadata":{"brain_session_id":brain}}
+        ]}},"expected_revision":0})
+    };
+    let ordinary = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Codex, "plain")
+        .unwrap();
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        "/api/canvas/layout",
+        layout(json!(ordinary.id)),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "only a brain's pane");
+    let (code, saved) = call(
+        f.app(),
+        "PUT",
+        "/api/canvas/layout",
+        layout(brain["id"].clone()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{saved}");
+}

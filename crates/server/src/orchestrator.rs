@@ -17,8 +17,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, Deliverable, ProviderKind, Requirement, RequirementId,
-    RequirementStatus, SessionId, Ticket, TicketId, TicketStage,
+    Acceptance, AcceptanceCheck, Deliverable, ProviderKind, ReportState, Requirement,
+    RequirementId, RequirementStatus, SessionId, Ticket, TicketId, TicketStage,
 };
 use uuid::Uuid;
 
@@ -438,6 +438,30 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     })
 }
 
+/// What the person's screen needs besides: each worker's latest report,
+/// whether its last turn ended without one, and what it is doing now.
+async fn person_view(
+    state: &AppState,
+    requirement: &Requirement,
+    tickets: &[Ticket],
+) -> Result<Value, ApiError> {
+    let mut view = requirement_view(requirement, tickets);
+    for (index, ticket) in tickets.iter().enumerate() {
+        let Some(session) = ticket.session_id else {
+            continue;
+        };
+        let report = db(state, move |store| store.reports(session, 1))
+            .await?
+            .pop();
+        let turn = db(state, move |store| store.last_worker_turn(session)).await?;
+        let entry = &mut view["tickets"][index];
+        entry["last_report"] = json!(report);
+        entry["unreported"] = json!(turn.is_some_and(|turn| !turn.reported));
+        entry["activity"] = json!(crate::agent_sessions::activity(state, session));
+    }
+    Ok(view)
+}
+
 /// The short form the brain lists: no tasks, no conditions.
 fn summary_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     json!({
@@ -811,6 +835,10 @@ pub fn routes() -> Router<AppState> {
             post(cancel_ticket_route),
         )
         .route(
+            "/api/orchestrator/brains",
+            get(list_brains).post(create_brain),
+        )
+        .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
         )
@@ -831,7 +859,7 @@ async fn list_requirements(
     for requirement in requirements {
         let id = requirement.id;
         let tickets = db(&state, move |store| store.tickets_of(id)).await?;
-        views.push(requirement_view(&requirement, &tickets));
+        views.push(person_view(&state, &requirement, &tickets).await?);
     }
     Ok(Json(json!({ "requirements": views })))
 }
@@ -841,7 +869,7 @@ async fn get_requirement(
     Path(id): Path<RequirementId>,
 ) -> Result<Json<Value>, ApiError> {
     let (requirement, tickets) = load(&state, id).await?;
-    Ok(Json(requirement_view(&requirement, &tickets)))
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
 /// The person lets a planned requirement start: its drafts are queued.
@@ -864,7 +892,7 @@ async fn approve(
     save_requirement(&state, requirement).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
-    Ok(Json(requirement_view(&requirement, &tickets)))
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
 async fn cancel_requirement_route(
@@ -875,7 +903,7 @@ async fn cancel_requirement_route(
     cancel_requirement(&state, id).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
-    Ok(Json(requirement_view(&requirement, &tickets)))
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
 async fn cancel_ticket_route(
@@ -888,7 +916,7 @@ async fn cancel_ticket_route(
     cancel_ticket(&state, ticket).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
-    Ok(Json(requirement_view(&requirement, &tickets)))
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
 #[derive(Deserialize)]
@@ -933,7 +961,7 @@ async fn check_requirement(
     settle(&state, id).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
-    Ok(Json(requirement_view(&requirement, &tickets)))
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
 async fn check_ticket(
@@ -951,7 +979,7 @@ async fn check_ticket(
     settle(&state, requirement).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
-    Ok(Json(requirement_view(&requirement, &tickets)))
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
 /// The person accepts what a ticket handed over: each of their conditions
@@ -981,7 +1009,7 @@ async fn accept(
     settle(&state, requirement).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
-    Ok(Json(requirement_view(&requirement, &tickets)))
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
 async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<(), ApiError> {
@@ -1002,4 +1030,132 @@ async fn put_settings(
 ) -> Result<Json<Value>, ApiError> {
     crate::scheduler::save_settings(&state, &settings)?;
     Ok(Json(json!(settings)))
+}
+
+/// Whether a ticket waits for the person, by the same rules as the screen's
+/// "waiting for you" bar: a failed start, work to accept, or a worker that
+/// asks, is stuck, waits for an approval or ended a turn without a report.
+async fn needs_person(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
+    match ticket.stage {
+        TicketStage::Queued => return Ok(crate::scheduler::start_error(ticket.id).is_some()),
+        TicketStage::Review => return Ok(true),
+        TicketStage::Running => {}
+        _ => return Ok(false),
+    }
+    let Some(session) = ticket.session_id else {
+        return Ok(false);
+    };
+    if crate::agent_sessions::activity(state, session) == "waiting_for_approval" {
+        return Ok(true);
+    }
+    let report = db(state, move |store| store.reports(session, 1))
+        .await?
+        .pop();
+    if report.is_some_and(|report| {
+        matches!(
+            report.state,
+            ReportState::Waiting | ReportState::Blocked | ReportState::Failed
+        )
+    }) {
+        return Ok(true);
+    }
+    Ok(db(state, move |store| store.last_worker_turn(session))
+        .await?
+        .is_some_and(|turn| !turn.reported))
+}
+
+/// Every brain, with how much it has running and how much waits for the
+/// person, for the sidebar's entry; and the sessions it owns, which the
+/// workspace lists leave out.
+async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let ids = db(&state, |store| {
+        store.sessions_with_role(tendly_domain::AgentRole::Brain)
+    })
+    .await?;
+    let mut brains = Vec::new();
+    for id in ids {
+        let Some(session) = db(&state, move |store| store.get_session(id)).await? else {
+            continue;
+        };
+        let requirements = db(&state, move |store| store.requirements_of(id)).await?;
+        let (mut running, mut waiting) = (0, 0);
+        let mut open = Vec::new();
+        let mut workers = Vec::new();
+        for requirement in requirements {
+            let rid = requirement.id;
+            let tickets = db(&state, move |store| store.tickets_of(rid)).await?;
+            workers.extend(tickets.iter().filter_map(|ticket| ticket.session_id));
+            match requirement.status {
+                RequirementStatus::Draft => waiting += 1,
+                RequirementStatus::Active => {
+                    for ticket in &tickets {
+                        if ticket.stage == TicketStage::Running {
+                            running += 1;
+                        }
+                        if needs_person(&state, ticket).await? {
+                            waiting += 1;
+                        }
+                    }
+                }
+                RequirementStatus::Done | RequirementStatus::Cancelled => continue,
+            }
+            open.push(json!({
+                "id": requirement.id, "title": requirement.title, "status": requirement.status,
+                "progress": progress(&requirement, &tickets),
+            }));
+        }
+        workers.sort();
+        workers.dedup();
+        brains.push(json!({
+            "session": session, "running": running, "waiting": waiting,
+            "requirements": open, "worker_session_ids": workers,
+        }));
+    }
+    Ok(Json(json!({ "brains": brains })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrainInput {
+    workspace_id: tendly_domain::WorkspaceId,
+    #[serde(default = "default_brain")]
+    provider: ProviderKind,
+    endpoint_profile_id: Option<Uuid>,
+}
+fn default_brain() -> ProviderKind {
+    ProviderKind::ClaudeCode
+}
+
+/// A new brain: a structured session of a client that can coordinate,
+/// kept, with the role given before it ever starts.
+async fn create_brain(
+    State(state): State<AppState>,
+    Json(input): Json<BrainInput>,
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
+    if !crate::adapters::adapter(input.provider).is_some_and(|client| client.can_coordinate()) {
+        return Err(ApiError::bad(format!(
+            "{} cannot be the brain. Use Claude Code or Codex.",
+            input.provider.label()
+        )));
+    }
+    let endpoint = match input.endpoint_profile_id {
+        Some(id) => id,
+        None => crate::agent_sessions::default_endpoint(&state, input.provider).await?,
+    };
+    let create: crate::CreateSession = serde_json::from_value(json!({
+        "interaction_mode": "structured",
+        "provider": input.provider,
+        "title": "Super agent",
+        "endpoint_profile_id": endpoint,
+        "ephemeral": false,
+    }))
+    .map_err(|error| ApiError::bad(error.to_string()))?;
+    let (_, Json(session)) =
+        crate::create_session(State(state.clone()), Path(input.workspace_id), Json(create)).await?;
+    let id = session.id;
+    db(&state, move |store| {
+        store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))
+    })
+    .await?;
+    Ok((axum::http::StatusCode::CREATED, Json(json!(session))))
 }
