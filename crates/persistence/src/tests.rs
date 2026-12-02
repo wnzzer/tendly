@@ -1,6 +1,7 @@
 use super::*;
 use tendly_domain::EnvironmentValue;
 mod archive_tests;
+mod ledger_tests;
 
 #[test]
 fn environment_overrides_merge_snapshot_and_reopen_without_changing_templates() {
@@ -938,7 +939,7 @@ fn version_three_migration_preserves_profiles_and_legacy_snapshots() {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            25
+            26
         );
         let current = store.get_endpoint_profile(profile.id).unwrap().unwrap();
         assert!(current.native_config.is_none());
@@ -1328,7 +1329,7 @@ fn version_four_shared_canvas_migration_leaves_legacy_resources_unchanged() {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            25
+            26
         );
         assert!(matches!(
             store.get_session(session_id).unwrap().unwrap().status,

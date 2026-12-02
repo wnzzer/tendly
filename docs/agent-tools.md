@@ -59,7 +59,7 @@ These roles are the ground the [super agent](super-agent.md) is built on. A sess
 | --- | --- | --- |
 | none (ordinary session) | everything above | — |
 | `worker` | `tendly_status`, `tendly_report`, `tendly_usage` | do only the work it was given, commit in its own directory and branch, and report with `tendly_report` whenever how its work stands changes and before every turn ends |
-| `brain` | `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint` | plan and hand out work and do none of it; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
+| `brain` | `tendly_ticket`, `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint` | plan requirements and tickets with `tendly_ticket` (drafts until the person approves) and do none of the work; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
 
 A tool a role does not list is refused when called, not only left out of the list.
 

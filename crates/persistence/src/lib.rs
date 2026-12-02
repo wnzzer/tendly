@@ -13,6 +13,7 @@ pub use conversations::{ConversationPage, MessageSubmission, SearchHit, StoredCo
 pub use roles::NewReport;
 mod balances;
 mod canvas;
+mod ledger;
 pub mod metrics;
 mod migrations;
 mod native_import;

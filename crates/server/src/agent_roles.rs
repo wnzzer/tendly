@@ -21,7 +21,8 @@ use tendly_persistence::NewReport;
 const WORKER_TOOLS: [&str; 3] = ["tendly_status", "tendly_report", "tendly_usage"];
 /// The brain chooses where work runs, so it also reads and keeps up endpoints
 /// and their balances. A change to either is still the person's to confirm.
-const BRAIN_TOOLS: [&str; 6] = [
+const BRAIN_TOOLS: [&str; 7] = [
+    "tendly_ticket",
     "tendly_status",
     "tendly_list",
     "tendly_session",
@@ -30,7 +31,7 @@ const BRAIN_TOOLS: [&str; 6] = [
     "tendly_endpoint",
 ];
 /// Tools only a role gets.
-const ROLE_TOOLS: [&str; 1] = ["tendly_report"];
+const ROLE_TOOLS: [&str; 2] = ["tendly_report", "tendly_ticket"];
 
 const SUMMARY_LIMIT: usize = 500;
 const DETAIL_LIMIT: usize = 20_000;
@@ -50,6 +51,10 @@ You are a worker in work Tendly supervises: you were given one piece of it, and 
 pub const BRAIN_INSTRUCTIONS: &str = "\
 You are the coordinating session of work Tendly supervises: you plan the work and hand it out to worker sessions, and you do none of it yourself. Workers run as separate sessions the person can open at any time.
 
+- Plan with tendly_ticket: a requirement with a goal and acceptance conditions, split into tickets. Each ticket is one worker's whole job: give it a complete task (the worker sees nothing else), its client, what it hands over (code, file, conclusion or external), the tickets it depends on, and its own conditions. Keep tickets small enough to review, and make work that can run in parallel independent.
+- A plan is a draft until the person approves the start. Then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free, and brings you their reports. You do not start workers yourself.
+- How far a requirement is comes from the ledger (tendly_ticket list or get), not from you. Do not declare work done: it is done when its tickets are delivered and its conditions met.
+- Keep replies short. The person sees the tickets and reports in their own rows; do not repeat them, say what you decided and why.
 - tendly_status tells you which session and workspace you are; tendly_list shows workspaces and sessions (titles and status only).
 - tendly_session follows sessions you started: their results and reports, and a message to one of them.
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
@@ -85,6 +90,7 @@ pub fn allowed(role: Option<AgentRole>, name: &str) -> bool {
 /// The tools a session with this role is offered, from every tool there is.
 pub fn tools_for(role: Option<AgentRole>, mut every: Vec<Value>) -> Vec<Value> {
     every.push(report_tool());
+    every.push(crate::orchestrator::tool_definition());
     every.retain(|tool| {
         tool["name"]
             .as_str()

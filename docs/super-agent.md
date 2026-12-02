@@ -6,7 +6,7 @@
 
 | 角色 | 能用的客户端 | Tendly 工具 | 原生工具 |
 | --- | --- | --- | --- |
-| 大脑 `brain` | Claude Code、Codex | `tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码 |
+| 大脑 `brain` | Claude Code、Codex | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码 |
 | 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage` | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
 
 细节见 [Agent tools · Roles](agent-tools.md#roles)。角色只能在会话停止时设置（`PUT /api/sessions/:id/role`）。
@@ -129,7 +129,7 @@
 
 ## 接下来（P0）
 
-1. **账本**：需求（验收条件）、工单（交付物类型、阶段、依赖、验收条件、预计改动范围、倾向的客户端和端点）、派工、待投递队列（先落库再执行，失败按 2 秒起翻倍到 1 分钟重试）。完成度、关键路径和验收进度都从账本算，不靠大脑。
-2. **`tendly_ticket`**（大脑）：create / update / cancel / list。大脑建的单默认是草案。
+1. **账本**（需求、工单、验收条件、完成度和关键路径已实现，见 [API](api.md)；派工记录和待投递队列随调度器做）：需求（验收条件）、工单（交付物类型、阶段、依赖、验收条件、预计改动范围、倾向的客户端和端点）、派工、待投递队列（先落库再执行，失败按 2 秒起翻倍到 1 分钟重试）。完成度、关键路径和验收进度都从账本算，不靠大脑。
+2. **`tendly_ticket`**（大脑，已实现）：plan / add / update / cancel / list / get。大脑建的单默认是草案，你批准开工后排队；已开工的单不能再改，只能给执行者发消息或取消。验收由你在界面里点，满足全部条件才算交付，需求全部交付且条件满足才算完成。
 3. **调度器**：server 内常驻任务。依赖完成且有空槽时，准备 worktree、以 `worker` 角色和 `trusted` 权限起会话、投递首条任务说明、记录派工；汇报回来更新工单，并按批合并后投给大脑。槽位限的是同时运行的执行会话，不是工单数：一个需求可以拆任意多张单，槽位满了就排队，有空槽时按依赖和优先级补上。上限分三层：全局默认 4 个（设置里可改）、每个需求的上限（免得一个大需求占满）、每个端点的上限（比如某个 key 只允许并发 2，大脑选端点时会避开占满的）。另给人留 1 个槽，你自己开的会话不会被派出去的活挡住。执行者内部自己开的子 agent 不计入。
 4. **UI**：按上面的划分和原型实现，先做侧栏入口、等你处理栏、需求进度行、需求概览卡片和工单抽屉（只读），再做对话区的事件折叠、小表渲染和批量指令。

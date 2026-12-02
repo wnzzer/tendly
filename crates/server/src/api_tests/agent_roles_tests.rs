@@ -4,7 +4,7 @@
 use super::*;
 use tendly_domain::{AgentRole, ReportState};
 
-fn names(tools: &Value) -> Vec<String> {
+pub(super) fn names(tools: &Value) -> Vec<String> {
     tools["tools"]
         .as_array()
         .unwrap()
@@ -13,7 +13,7 @@ fn names(tools: &Value) -> Vec<String> {
         .collect()
 }
 
-async fn agent_call(f: &Fixture, token: &str, name: &str, arguments: Value) -> Value {
+pub(super) async fn agent_call(f: &Fixture, token: &str, name: &str, arguments: Value) -> Value {
     let (code, result) = agent_request(
         f.app(),
         "POST",
@@ -27,7 +27,7 @@ async fn agent_call(f: &Fixture, token: &str, name: &str, arguments: Value) -> V
     result
 }
 
-async fn tools_of(f: &Fixture, token: &str) -> Value {
+pub(super) async fn tools_of(f: &Fixture, token: &str) -> Value {
     let (code, tools) = agent_request(
         f.app(),
         "GET",
@@ -42,7 +42,7 @@ async fn tools_of(f: &Fixture, token: &str) -> Value {
 }
 
 /// A launched session with a running process, and its token.
-async fn running(f: &Fixture, session: &Session) -> String {
+pub(super) async fn running(f: &Fixture, session: &Session) -> String {
     let spec = launch::build(&f.state, session, f.path.join("repo")).unwrap();
     f.state
         .runtime
@@ -129,6 +129,7 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
             "tendly_list",
             "tendly_session",
             "tendly_status",
+            "tendly_ticket",
             "tendly_usage"
         ]
     );

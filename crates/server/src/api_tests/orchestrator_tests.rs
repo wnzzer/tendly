@@ -1,0 +1,299 @@
+//! The super agent's ledger: the brain plans with tendly_ticket, the person
+//! approves and accepts, and how far the work is comes from the ledger.
+
+use super::agent_roles_tests::{agent_call, running};
+use super::*;
+use tendly_domain::TicketStage;
+
+async fn brain_with_token(f: &Fixture) -> (Session, String) {
+    let workspace = f
+        .state
+        .store
+        .create_workspace("ledger", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let brain = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "brain")
+        .unwrap();
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{}/role", brain.id),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let token = running(f, &brain).await;
+    (brain, token)
+}
+
+fn ticket(key: &str, depends_on: &[&str], deliverable: &str) -> Value {
+    json!({ "key": key, "title": format!("Ticket {key}"), "task": "Do it", "provider": "codex",
+            "deliverable": deliverable, "depends_on": depends_on })
+}
+
+/// Move a ticket as the scheduler will, until it exists.
+fn set_stage(f: &Fixture, id: &Value, stage: TicketStage) {
+    let id: uuid::Uuid = id.as_str().unwrap().parse().unwrap();
+    let mut ticket = f.state.store.ticket(id).unwrap().unwrap();
+    ticket.stage = stage;
+    f.state.store.update_ticket(&ticket).unwrap();
+}
+
+#[tokio::test]
+async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+
+    // Refused: a cycle, a key named twice, an unknown dependency, no tickets.
+    for tickets in [
+        json!([ticket("A", &["B"], "code"), ticket("B", &["A"], "code")]),
+        json!([ticket("A", &[], "code"), ticket("A", &[], "file")]),
+        json!([ticket("A", &["Z"], "code")]),
+        json!([]),
+    ] {
+        let refused = agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({ "action": "plan", "title": "Bad", "tickets": tickets }),
+        )
+        .await;
+        assert_eq!(refused["isError"], true, "{tickets}");
+    }
+
+    let planned = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "plan", "title": "Onboarding", "goal": "Guide new writers",
+            "acceptance": [{ "label": "Reads well", "kind": "person", "met": true }],
+            "tickets": [
+                ticket("A", &[], "code"),
+                ticket("B", &["A"], "code"),
+                ticket("C", &["A"], "conclusion"),
+                ticket("D", &["B", "C"], "file"),
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    let planned = tool_text(&planned);
+    assert_eq!(planned["status"], "draft");
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let id_of = |key: &str| {
+        planned["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == key)
+            .unwrap()["id"]
+            .clone()
+    };
+
+    let (code, view) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/requirements/{requirement}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    // The brain cannot mark its own conditions met.
+    assert_eq!(view["requirement"]["acceptance"][0]["met"], false);
+    assert_eq!(view["progress"]["stages"]["draft"], 4);
+    assert_eq!(view["progress"]["critical_path"], json!(["A", "B", "D"]));
+    assert_eq!(view["progress"]["off_path"], json!(["C"]));
+    assert_eq!(view["tickets"][3]["depends_on_keys"], json!(["B", "C"]));
+    assert_eq!(view["tickets"][0]["isolated"], true);
+    assert_eq!(view["tickets"][2]["isolated"], false);
+
+    // A ticket not yet started can change; a dependency loop cannot be made.
+    let looped = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+        "action": "update", "ticket_id": id_of("A"), "changes": { "depends_on": ["D"] } }),
+    )
+    .await;
+    assert_eq!(looped["isError"], true);
+    let changed = agent_call(&f, &token, "tendly_ticket", json!({
+        "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "task": "Look into it" } })).await;
+    assert_eq!(changed["isError"], false, "{changed}");
+
+    let (code, listed) = call(
+        f.app(),
+        "GET",
+        &format!(
+            "/api/orchestrator/requirements?brain_session_id={}",
+            brain.id
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(listed["requirements"].as_array().unwrap().len(), 1);
+
+    // The person approves the start: drafts are queued.
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["requirement"]["status"], "active");
+    assert_eq!(view["progress"]["stages"]["queued"], 4);
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+
+    // Only a ticket waiting for acceptance is accepted.
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!(
+            "/api/orchestrator/tickets/{}/accept",
+            id_of("A").as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    // Started tickets are the worker's; the brain sends it a message instead.
+    set_stage(&f, &id_of("A"), TicketStage::Review);
+    let started = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+        "action": "update", "ticket_id": id_of("A"), "changes": { "title": "x" } }),
+    )
+    .await;
+    assert_eq!(started["isError"], true);
+
+    for key in ["A", "B", "C", "D"] {
+        set_stage(&f, &id_of(key), TicketStage::Review);
+        let (code, view) = call(
+            f.app(),
+            "POST",
+            &format!(
+                "/api/orchestrator/tickets/{}/accept",
+                id_of(key).as_str().unwrap()
+            ),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{view}");
+    }
+    let (_, view) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/requirements/{requirement}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(view["progress"]["delivered"], 4);
+    assert_eq!(view["progress"]["estimate"], 1.0);
+    assert_eq!(view["progress"]["critical_path"], json!([]));
+    // Every ticket delivered, but a condition of the requirement is not met.
+    assert_eq!(view["requirement"]["status"], "active");
+
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/acceptance/0"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["requirement"]["status"], "done");
+    assert_eq!(
+        view["progress"]["acceptance"]["met"],
+        view["progress"]["acceptance"]["total"]
+    );
+
+    // The brain lists its own requirements; tasks stay out of the list.
+    let listed =
+        tool_text(&agent_call(&f, &token, "tendly_ticket", json!({ "action": "list" })).await);
+    assert_eq!(listed["requirements"][0]["status"], "done");
+    assert!(
+        listed["requirements"][0]["tickets"][0]
+            .get("task")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_leaves_delivered_work_and_closes_the_rest() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, token) = brain_with_token(&f).await;
+    let planned = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
+        "action": "plan", "title": "Small", "tickets": [ticket("A", &[], "external"), ticket("B", &[], "code")],
+    })).await);
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let a = planned["tickets"][0]["id"].clone();
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    set_stage(&f, &a, TicketStage::Delivered);
+
+    // Only the brain that planned it can touch it through the tool.
+    let other = f
+        .state
+        .store
+        .create_session(
+            f.state.store.list_workspaces().unwrap()[0].id,
+            ProviderKind::Codex,
+            "other brain",
+        )
+        .unwrap();
+    call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{}/role", other.id),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    let other_token = running(&f, &other).await;
+    let refused = agent_call(
+        &f,
+        &other_token,
+        "tendly_ticket",
+        json!({ "action": "get", "requirement_id": requirement }),
+    )
+    .await;
+    assert_eq!(refused["isError"], true);
+
+    let cancelled = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "cancel", "requirement_id": requirement }),
+    )
+    .await;
+    assert_eq!(cancelled["isError"], false, "{cancelled}");
+    let (_, view) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/requirements/{requirement}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(view["requirement"]["status"], "cancelled");
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][1]["stage"], "cancelled");
+}

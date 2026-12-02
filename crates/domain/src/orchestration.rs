@@ -1,0 +1,158 @@
+//! The super agent's ledger: requirements, the tickets they are split into,
+//! and what each must meet to count as done (docs/super-agent.md).
+//!
+//! The ledger, not the brain, says how far a piece of work is: a ticket's
+//! stage moves only by what Tendly saw happen (approved, started, reported
+//! ready, accepted), and a requirement is done when its tickets are
+//! delivered and its acceptance conditions met.
+
+use crate::{ProviderKind, SessionId, WorkspaceId};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub type RequirementId = Uuid;
+pub type TicketId = Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementStatus {
+    /// Planned, not yet approved to start.
+    Draft,
+    Active,
+    /// Every ticket delivered and every condition met.
+    Done,
+    Cancelled,
+}
+
+/// What a ticket hands over, which says what "delivered" means for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Deliverable {
+    /// A reviewed diff, merged into its target branch.
+    Code,
+    /// A file at a path, accepted by the person.
+    File,
+    /// A conclusion in a report, adopted by the person.
+    Conclusion,
+    /// Something done outside Tendly, confirmed by the person.
+    External,
+}
+
+/// Where a ticket is. Moves forward only on what Tendly saw happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketStage {
+    /// Planned; waits for the person to approve the start.
+    Draft,
+    /// Approved; waits for what it depends on and a free slot.
+    Queued,
+    /// A worker has it.
+    Running,
+    /// The worker reported it ready; waits for acceptance.
+    Review,
+    Delivered,
+    Cancelled,
+}
+
+impl TicketStage {
+    /// How far this stage is toward delivery, for an estimate that says it
+    /// is one.
+    pub fn weight(&self) -> f64 {
+        match self {
+            TicketStage::Draft | TicketStage::Queued | TicketStage::Cancelled => 0.0,
+            TicketStage::Running => 0.35,
+            TicketStage::Review => 0.75,
+            TicketStage::Delivered => 1.0,
+        }
+    }
+}
+
+/// How a condition is checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcceptanceCheck {
+    /// A command in the ticket's directory that must exit 0.
+    Command { run: String },
+    /// A file that must exist, relative to the ticket's directory.
+    File { path: String },
+    /// The person says it is met.
+    Person,
+    /// Another client's review finds nothing blocking.
+    Review,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acceptance {
+    pub label: String,
+    #[serde(flatten)]
+    pub check: AcceptanceCheck,
+    #[serde(default)]
+    pub met: bool,
+    #[serde(default)]
+    pub met_at: Option<DateTime<Utc>>,
+}
+
+impl Acceptance {
+    pub fn person(label: &str) -> Self {
+        Acceptance {
+            label: label.to_owned(),
+            check: AcceptanceCheck::Person,
+            met: false,
+            met_at: None,
+        }
+    }
+    /// What a ticket of this kind must meet when its plan names nothing.
+    pub fn defaults(deliverable: Deliverable) -> Vec<Acceptance> {
+        vec![Acceptance::person(match deliverable {
+            Deliverable::Code => "Diff reviewed",
+            Deliverable::File => "File accepted",
+            Deliverable::Conclusion => "Conclusion adopted",
+            Deliverable::External => "Confirmed done",
+        })]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Requirement {
+    pub id: RequirementId,
+    /// The brain that planned it, and whose conversation follows it.
+    pub brain_session_id: SessionId,
+    pub title: String,
+    pub goal: String,
+    /// Higher goes first.
+    pub priority: i64,
+    pub status: RequirementStatus,
+    pub acceptance: Vec<Acceptance>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ticket {
+    pub id: TicketId,
+    pub requirement_id: RequirementId,
+    /// Its short name within the requirement ("A", "B"), as the plan named it.
+    pub key: String,
+    pub title: String,
+    /// The complete, self-contained task its worker is sent.
+    pub task: String,
+    pub deliverable: Deliverable,
+    pub stage: TicketStage,
+    pub provider: ProviderKind,
+    pub endpoint_id: Option<Uuid>,
+    pub model: Option<String>,
+    pub workspace_id: WorkspaceId,
+    /// A worktree and branch of its own.
+    pub isolated: bool,
+    /// Paths it expects to change, to warn when two running tickets overlap.
+    pub scope: Vec<String>,
+    pub depends_on: Vec<TicketId>,
+    pub acceptance: Vec<Acceptance>,
+    /// The worker session that has it now, if any.
+    pub session_id: Option<SessionId>,
+    /// `brain` or `person`.
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
