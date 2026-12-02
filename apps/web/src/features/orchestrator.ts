@@ -56,6 +56,10 @@ export interface Ticket {
   unreported?: boolean;
   /** What its worker does now: running, idle, waiting_for_approval, stopped… */
   activity?: string;
+  /** The worktree its worker works in, or null for the workspace directory. */
+  checkout_path?: string | null;
+  /** The branch its worker is on, when it works in a worktree. */
+  checkout_branch?: string | null;
 }
 
 export interface Requirement {
@@ -270,4 +274,45 @@ export function waitingOn(ticket: Ticket, tickets: readonly Ticket[]): string[] 
   return tickets
     .filter(other => ticket.depends_on.includes(other.id) && other.stage !== "delivered")
     .map(other => other.key);
+}
+
+/**
+ * The worktree a ticket's worker works in, or `null` for the workspace
+ * directory. Prefers the live session list, falls back to what the ledger view
+ * or a report batch recorded, and uses `fallback` (the brain's checkout) only
+ * when the ticket has no worker checkout of its own.
+ */
+export function ticketCheckout(
+  ticket: Pick<Ticket, "session_id" | "checkout_path"> | undefined,
+  sessions: readonly Pick<Session, "id" | "checkout_path">[],
+  reportCheckout?: string | null,
+  fallback: string | null = null,
+): string | null {
+  if (ticket?.session_id) {
+    const live = sessions.find(session => session.id === ticket.session_id);
+    if (live) return live.checkout_path ?? null;
+    if (ticket.checkout_path !== undefined) return ticket.checkout_path ?? null;
+  }
+  if (ticket?.checkout_path) return ticket.checkout_path;
+  if (reportCheckout !== undefined) return reportCheckout ?? null;
+  return fallback;
+}
+
+/**
+ * Resolve a file reference named in a worker report or ticket against that
+ * worker's worktree rather than the brain's checkout.
+ */
+export function ticketFileReference(
+  reference: { path: string; line?: number },
+  ticket: Pick<Ticket, "session_id" | "checkout_path"> | undefined,
+  sessions: readonly Pick<Session, "id" | "checkout_path">[],
+  options: { reportCheckout?: string | null; fallbackCheckout?: string | null; fallbackSession?: string } = {},
+): { path: string; line?: number; checkout: string | null; session?: string } {
+  const checkout = ticketCheckout(ticket, sessions, options.reportCheckout, options.fallbackCheckout ?? null);
+  const session = ticket?.session_id ?? options.fallbackSession;
+  return {
+    ...reference,
+    checkout,
+    ...(session ? { session } : {}),
+  };
 }

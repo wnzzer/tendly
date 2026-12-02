@@ -167,6 +167,7 @@ async fn summary(state: &AppState, session: &Session) -> Result<Value, ApiError>
         "id": session.id,
         "title": session.title,
         "provider": session.provider,
+        "worktree": session.checkout_path,
         "branch": session.checkout_branch,
         "activity": activity(state, session.id),
         "last_turn": turn,
@@ -458,7 +459,8 @@ where
 pub(crate) fn child_view(state: &AppState, session: &Session) -> Value {
     json!({
         "id": session.id, "title": session.title, "provider": session.provider,
-        "branch": session.checkout_branch, "activity": activity(state, session.id),
+        "worktree": session.checkout_path, "branch": session.checkout_branch,
+        "activity": activity(state, session.id),
     })
 }
 

@@ -6,6 +6,7 @@
  */
 import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
+import { InlineFileText } from "./MarkdownContent";
 import TicketExecutor from "./TicketExecutor.vue";
 import { useI18n } from "../i18n";
 
@@ -14,6 +15,8 @@ const chat = inject(ORCHESTRATOR_CHAT, undefined);
 const { t } = useI18n();
 const view = computed(() => chat?.views.value.find(item => item.requirement.id === props.requirementId));
 const profiles = computed(() => chat?.profiles.value ?? []);
+const openFile = (ticketId: string) =>
+  chat ? (reference: { path: string; line?: number }) => chat.openTicketFile(ticketId, reference) : undefined;
 </script>
 
 <template>
@@ -42,7 +45,9 @@ const profiles = computed(() => chat?.profiles.value ?? []);
       <tbody>
         <tr v-for="ticket in view.tickets" :key="ticket.id">
           <td class="ticket">
-            <b>{{ ticket.key }}</b> {{ ticket.title }}
+            <b>{{ ticket.key }}</b>
+            {{ " " }}
+            <InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)" />
             <small v-if="compact && ticket.depends_on_keys.length">
               · {{ t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) }}</small
             >

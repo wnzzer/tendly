@@ -439,7 +439,8 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
 }
 
 /// What the person's screen needs besides: each worker's latest report,
-/// whether its last turn ended without one, and what it is doing now.
+/// whether its last turn ended without one, what it is doing now, and the
+/// worktree it works in.
 async fn person_view(
     state: &AppState,
     requirement: &Requirement,
@@ -454,10 +455,14 @@ async fn person_view(
             .await?
             .pop();
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
+        let worker = db(state, move |store| store.get_session(session)).await?;
         let entry = &mut view["tickets"][index];
         entry["last_report"] = json!(report);
         entry["unreported"] = json!(turn.is_some_and(|turn| !turn.reported));
         entry["activity"] = json!(crate::agent_sessions::activity(state, session));
+        entry["checkout_path"] = json!(worker.as_ref().and_then(|s| s.checkout_path.as_deref()));
+        entry["checkout_branch"] =
+            json!(worker.as_ref().and_then(|s| s.checkout_branch.as_deref()));
     }
     Ok(view)
 }
@@ -638,7 +643,18 @@ async fn brain_call(
         }
         Call::Get { requirement_id } => {
             let (requirement, tickets) = owned(state, brain, requirement_id).await?;
-            Ok(requirement_view(&requirement, &tickets))
+            let mut view = requirement_view(&requirement, &tickets);
+            for (index, ticket) in tickets.iter().enumerate() {
+                let Some(session) = ticket.session_id else {
+                    continue;
+                };
+                if let Some(worker) = db(state, move |store| store.get_session(session)).await? {
+                    let entry = &mut view["tickets"][index];
+                    entry["checkout_path"] = json!(worker.checkout_path);
+                    entry["checkout_branch"] = json!(worker.checkout_branch);
+                }
+            }
+            Ok(view)
         }
     }
 }

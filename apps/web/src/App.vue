@@ -669,8 +669,16 @@ async function openReference(
 ) {
   const workspace = workspaces.value.find(item => item.id === id);
   if (!workspace) return;
+  const knownCheckouts = sessions.value.flatMap(session =>
+    session.checkout_path ? [{ workspaceId: session.workspace_id, checkout: session.checkout_path }] : [],
+  );
   const cwdResolved = resolveWithTerminalCwd(reference.path, reference.cwd, reference.checkout ?? workspace.root_path);
-  let target = resolveReference({ path: cwdResolved.path, checkout: reference.checkout }, workspace, workspaces.value);
+  let target = resolveReference(
+    { path: cwdResolved.path, checkout: reference.checkout },
+    workspace,
+    workspaces.value,
+    knownCheckouts,
+  );
   if (cwdResolved.fallbackPath && target.kind === "workspace") {
     const primaryPath = target.path;
     const baseName = primaryPath.split("/").pop() ?? primaryPath;
@@ -687,6 +695,7 @@ async function openReference(
           { path: cwdResolved.fallbackPath, checkout: reference.checkout },
           workspace,
           workspaces.value,
+          knownCheckouts,
         );
         if (
           alt.kind === "search" ||

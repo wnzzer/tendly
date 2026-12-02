@@ -2,12 +2,15 @@
 /** A batch of worker reports Tendly handed the brain, folded to one line that opens to a row each. */
 import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT, batchSummary, parseReportBatch } from "./orchestrator-chat";
+import { InlineFileText } from "./MarkdownContent";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{ text: string }>();
 const chat = inject(ORCHESTRATOR_CHAT, undefined);
 const { t } = useI18n();
 const reports = computed(() => parseReportBatch(props.text) ?? []);
+const openFile = (ticketId: string, checkout?: string) =>
+  chat ? (reference: { path: string; line?: number }) => chat.openTicketFile(ticketId, reference, checkout) : undefined;
 const TONE: Record<string, string> = { waiting: "q", ready: "r", blocked: "d", failed: "d", progress: "run" };
 </script>
 
@@ -22,9 +25,13 @@ const TONE: Record<string, string> = { waiting: "q", ready: "r", blocked: "d", f
       <span class="orch-batch-client">{{ report.client }}</span>
       <span class="orch-batch-what"
         ><b>{{ report.key }}</b> {{ report.title }} · <em>{{ report.state }}</em>:
-        {{ report.question ?? report.summary }}</span
-      >
-      <button v-if="chat" type="button" @click="chat.openTicket(report.ticketId)">{{ t("Open") }}</button>
+        <InlineFileText
+          :text="report.question ?? report.summary"
+          :open-file="openFile(report.ticketId, report.checkout)"
+      /></span>
+      <button v-if="chat" type="button" class="orch-batch-open" @click="chat.openTicket(report.ticketId)">
+        {{ t("Open") }}
+      </button>
     </div>
   </details>
 </template>
@@ -98,7 +105,11 @@ const TONE: Record<string, string> = { waiting: "q", ready: "r", blocked: "d", f
   font-style: normal;
   color: var(--muted);
 }
-.orch-batch button {
+.orch-batch-what :deep(.chat-file-ref) {
+  padding: 0 4px;
+  line-height: 1.25;
+}
+.orch-batch-open {
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--surface);

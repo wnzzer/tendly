@@ -19,9 +19,12 @@ export interface BatchReport {
   state: ReportState | string;
   summary: string;
   question?: string;
+  /** The worktree the reporting worker ran in, when Tendly recorded it. */
+  checkout?: string;
 }
 
 const REPORT_LINE = /^- (\S+) (.*) \((.+?), ticket ([0-9a-f-]{36})\) ([a-z_]+): (.*)$/;
+const WORKTREE_LINE = /^ {2}Worktree: (.*)$/;
 const QUESTION_LINE = /^ {2}Asks the person: (.*)$/;
 
 /** The reports in a message Tendly sent the brain, or nothing when it is not one. */
@@ -33,6 +36,11 @@ export function parseReportBatch(text: string): BatchReport[] | undefined {
     if (report) {
       const [, key, title, client, ticketId, state, summary] = report;
       reports.push({ key, title, client, ticketId, state, summary });
+      continue;
+    }
+    const worktree = WORKTREE_LINE.exec(line);
+    if (worktree && reports.length) {
+      reports[reports.length - 1].checkout = worktree[1];
       continue;
     }
     const question = QUESTION_LINE.exec(line);
@@ -62,6 +70,11 @@ export interface OrchestratorChat {
   conversationOnly: Ref<boolean>;
   approve: (requirementId: string) => void;
   openTicket: (ticketId: string) => void;
+  openTicketFile: (
+    ticketId: string,
+    reference: { path: string; line?: number },
+    reportCheckout?: string | null,
+  ) => void;
   busy: Ref<string>;
   /** The endpoints a ticket's executor may be given. */
   profiles: Ref<readonly EndpointProfile[]>;

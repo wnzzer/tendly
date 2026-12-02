@@ -480,6 +480,29 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         session.checkout_path.is_some(),
         "a code ticket gets a worktree"
     );
+    assert_eq!(
+        view["tickets"][0]["checkout_path"].as_str(),
+        session.checkout_path.as_deref(),
+        "the person's view carries the worker's worktree"
+    );
+    assert_eq!(
+        view["tickets"][0]["checkout_branch"].as_str(),
+        session.checkout_branch.as_deref()
+    );
+    let brain_view = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({ "action": "get", "requirement_id": requirement }),
+        )
+        .await,
+    );
+    assert_eq!(
+        brain_view["tickets"][0]["checkout_path"].as_str(),
+        session.checkout_path.as_deref(),
+        "tendly_ticket get carries the worker's worktree"
+    );
     assert_eq!(session.checkout_base.as_deref(), Some("main"));
     assert_eq!(
         crate::preferences::initial_permission(&f.state, &session)
@@ -515,6 +538,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         "review"
     );
     crate::scheduler::pass(&f.state).await;
+    let worktree_line = format!("  Worktree: {}", session.checkout_path.as_deref().unwrap());
     let told = |f: &Fixture| {
         f.state
             .store
@@ -524,9 +548,9 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             .iter()
             .filter(|e| {
                 e["role"] == "user"
-                    && e["text"]
-                        .as_str()
-                        .is_some_and(|text| text.contains("Fixed, tests pass"))
+                    && e["text"].as_str().is_some_and(|text| {
+                        text.contains("Fixed, tests pass") && text.contains(&worktree_line)
+                    })
             })
             .count()
     };
@@ -568,6 +592,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             .checkout_path
             .is_none()
     );
+    assert_eq!(view["tickets"][1]["checkout_path"], Value::Null);
 
     // A ticket that cannot start says why and stays queued.
     let added = agent_call(

@@ -7,6 +7,8 @@ import {
   since,
   superAgentSessionIds,
   ticketAttention,
+  ticketCheckout,
+  ticketFileReference,
   ticketOrder,
 } from "./orchestrator.ts";
 
@@ -132,4 +134,61 @@ test("the super agent's own sessions are its brains and their workers", () => {
     worker_session_ids: workers,
   });
   assert.deepEqual(superAgentSessionIds([brain("b1", ["w1", "w2"]), brain("b2", [])]), ["b1", "w1", "w2", "b2"]);
+});
+
+test("relative file paths in worker reports and tickets resolve against the worker's worktree", () => {
+  const sessions = [
+    { id: "w1", checkout_path: "/work/app.worktrees/ticket-a" },
+    { id: "w2", checkout_path: null },
+  ];
+  assert.equal(
+    ticketCheckout(ticket("A", "running", { session_id: "w1" }), sessions, undefined, "/work/app.worktrees/brain"),
+    "/work/app.worktrees/ticket-a",
+  );
+  // A non-isolated worker runs in the workspace directory, not the brain's worktree.
+  assert.equal(
+    ticketCheckout(ticket("B", "running", { session_id: "w2" }), sessions, undefined, "/work/app.worktrees/brain"),
+    null,
+  );
+  // An archived or not-yet-polled worker still carries its worktree from the ledger view.
+  assert.equal(
+    ticketCheckout(
+      ticket("C", "review", { session_id: "w3", checkout_path: "/work/app.worktrees/ticket-c" }),
+      sessions,
+      undefined,
+      null,
+    ),
+    "/work/app.worktrees/ticket-c",
+  );
+  // A historical report batch keeps the worktree even if the ticket is no longer in views.
+  assert.equal(ticketCheckout(undefined, sessions, "/work/app.worktrees/old", null), "/work/app.worktrees/old");
+  // Before a ticket has a worker, fall back to the brain's checkout.
+  assert.equal(
+    ticketCheckout(ticket("D", "draft"), sessions, undefined, "/work/app.worktrees/brain"),
+    "/work/app.worktrees/brain",
+  );
+  assert.deepEqual(
+    ticketFileReference({ path: "src/main.rs", line: 42 }, ticket("A", "review", { session_id: "w1" }), sessions, {
+      fallbackCheckout: null,
+      fallbackSession: "brain",
+    }),
+    {
+      path: "src/main.rs",
+      line: 42,
+      checkout: "/work/app.worktrees/ticket-a",
+      session: "w1",
+    },
+  );
+  assert.deepEqual(
+    ticketFileReference({ path: "docs/story.md" }, undefined, sessions, {
+      reportCheckout: "/work/app.worktrees/story",
+      fallbackCheckout: null,
+      fallbackSession: "brain",
+    }),
+    {
+      path: "docs/story.md",
+      checkout: "/work/app.worktrees/story",
+      session: "brain",
+    },
+  );
 });

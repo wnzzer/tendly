@@ -78,6 +78,19 @@ test("a path in another workspace opens there, in the most specific one", () => 
   });
 });
 
+test("an absolute path inside another session's worktree opens in that worktree", () => {
+  const checkouts = [{ workspaceId: "app", checkout: "/work/app.worktrees/story" }];
+  assert.deepEqual(
+    resolveReference({ path: "/work/app.worktrees/story/docs/chapter.md", checkout: null }, app, all, checkouts),
+    {
+      kind: "workspace",
+      workspaceId: "app",
+      checkout: "/work/app.worktrees/story",
+      path: "docs/chapter.md",
+    },
+  );
+});
+
 test("a path in no workspace is shown read-only, and a bare name is looked up", () => {
   assert.deepEqual(resolveReference({ path: "/etc/hosts" }, app, all), { kind: "host", path: "/etc/hosts" });
   assert.deepEqual(

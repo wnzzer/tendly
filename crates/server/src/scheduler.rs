@@ -441,6 +441,13 @@ pub fn reports_message(pending: &[tendly_persistence::PendingReport]) -> String 
             state = item.report.state.as_str(),
             summary = item.report.summary,
         );
+        if let Some(worktree) = item
+            .checkout_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+        {
+            line.push_str(&format!("\n  Worktree: {worktree}"));
+        }
         if let Some(question) = &item.report.question {
             line.push_str(&format!("\n  Asks the person: {question}"));
         }

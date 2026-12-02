@@ -30,6 +30,28 @@ test("a batch of reports Tendly sent the brain is read back line by line", () =>
   assert.equal(parseReportBatch("Please look at the reports"), undefined);
 });
 
+test("a report batch keeps the worker's worktree when Tendly included it", () => {
+  const text = [
+    "Tendly: your workers reported. Decide what follows; do not repeat these to the person, who sees them.",
+    "",
+    `- B 后端接口 (Codex, ticket ${B}) ready: updated src/api.rs:12`,
+    "  Worktree: /work/app.worktrees/tendly-api",
+    `- C 结论 (Claude Code, ticket ${C}) ready: done`,
+  ].join("\n");
+  assert.deepEqual(parseReportBatch(text), [
+    {
+      key: "B",
+      title: "后端接口",
+      client: "Codex",
+      ticketId: B,
+      state: "ready",
+      summary: "updated src/api.rs:12",
+      checkout: "/work/app.worktrees/tendly-api",
+    },
+    { key: "C", title: "结论", client: "Claude Code", ticketId: C, state: "ready", summary: "done" },
+  ]);
+});
+
 test("a plan is found in the result of the brain's tendly_ticket call, under any client's prefix", () => {
   const text = `{\n  "requirement_id": "${B}",\n  "status": "draft"\n}`;
   assert.equal(plannedRequirement({ name: "mcp__tendly__tendly_ticket", text, status: "completed" }), B);
