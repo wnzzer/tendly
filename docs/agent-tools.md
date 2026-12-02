@@ -53,7 +53,7 @@ Everything an agent changes without asking is shown as a notice, with **Undo** f
 
 ## Roles
 
-A session can be given a part in supervised work (`PUT /api/sessions/:id/role`, while it is stopped), which changes the tools it is offered and what it is told when it connects. Every client reads both from the MCP server, so this works the same for all four, including Gemini, which has no way to add to its system prompt.
+These roles are the ground the [super agent](super-agent.md) is built on. A session can be given a part in supervised work (`PUT /api/sessions/:id/role`, while it is stopped), which changes the tools it is offered and what it is told when it connects. Every client reads both from the MCP server, so this works the same for all four, including Gemini, which has no way to add to its system prompt.
 
 | Role | Tools | Told to |
 | --- | --- | --- |
