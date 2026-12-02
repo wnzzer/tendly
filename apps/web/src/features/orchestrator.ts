@@ -105,12 +105,7 @@ export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] 
 
 const base = "/orchestrator";
 export const listBrains = () => request<{ brains: BrainSummary[] }>(`${base}/brains`).then(body => body.brains);
-export const createBrain = (
-  workspaceId: string,
-  provider: ProviderKind,
-  endpointId?: string | null,
-  title?: string,
-) =>
+export const createBrain = (workspaceId: string, provider: ProviderKind, endpointId?: string | null, title?: string) =>
   request<Session>(
     `${base}/brains`,
     json("POST", {

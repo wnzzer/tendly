@@ -352,7 +352,9 @@ const setupWorkspaceName = computed(() => props.workspaces.find(w => w.id === se
 const title = computed(() => {
   const session = brain.value;
   if (!session) return t("Super agent");
-  return superAgentName(session, props.workspaces.find(w => w.id === session.workspace_id)?.name ?? "") || t("Super agent");
+  return (
+    superAgentName(session, props.workspaces.find(w => w.id === session.workspace_id)?.name ?? "") || t("Super agent")
+  );
 });
 const setupError = ref("");
 async function setUp() {
@@ -360,7 +362,10 @@ async function setUp() {
   busy.value = "setup";
   setupError.value = "";
   try {
-    emit("brainCreated", await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value || null, setupName.value));
+    emit(
+      "brainCreated",
+      await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value || null, setupName.value),
+    );
   } catch (error) {
     setupError.value = errorMessage(error);
   } finally {
@@ -432,9 +437,7 @@ async function setUp() {
           </button>
           <span
             class="orch-chip"
-            :title="
-              t('The super agent is the conversation below: change its endpoint and model under the message box')
-            "
+            :title="t('The super agent is the conversation below: change its endpoint and model under the message box')"
             ><ProviderIcon :provider="brain.provider" :size="13" />{{ providerLabel(brain.provider)
             }}<template v-if="brainEndpoint"> · {{ brainEndpoint }}</template></span
           >
