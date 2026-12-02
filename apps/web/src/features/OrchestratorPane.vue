@@ -13,11 +13,19 @@ import { errorMessage } from "./api";
 import { providerLabel } from "./clients";
 import {
   acceptTicket,
+  acceptanceDetail,
+  acceptanceStatus,
   approveRequirement,
   attention,
   checkRequirement,
+  checkTicket,
   counts,
   createBrain,
+  hasAutoChecks,
+  hasFailedChecks,
+  isAcceptanceRunning,
+  recheckRequirement,
+  recheckTicket,
   superAgentName,
   getSettings,
   saveSettings,
@@ -27,7 +35,9 @@ import {
   since,
   ticketAttention,
   ticketOrder,
+  unmetConditions,
   waitingOn,
+  type Acceptance,
   type AttentionItem,
   type Deliverable,
   type RequirementView,
@@ -165,10 +175,43 @@ function moveAttention(event: KeyboardEvent) {
   current.value = (current.value + step + waiting.value.length) % waiting.value.length;
   attRows[current.value]?.focus();
 }
+const acceptBlocked = ref<string | null>(null);
+async function handleAccept(ticket: Ticket, force = false) {
+  busy.value = `accept:${ticket.id}`;
+  try {
+    const view = await acceptTicket(ticket.id, force);
+    const updated = view.tickets.find(item => item.id === ticket.id);
+    if (updated && updated.stage !== "delivered") {
+      acceptBlocked.value = updated.id;
+      selectedId.value = updated.requirement_id;
+    } else if (acceptBlocked.value === ticket.id) {
+      acceptBlocked.value = null;
+    }
+    await refresh();
+  } catch (error) {
+    loadError.value = errorMessage(error);
+  } finally {
+    busy.value = "";
+  }
+}
+function conditionBadge(condition: Acceptance): { tone: string; label: string } {
+  const status = acceptanceStatus(condition);
+  if (status === "running") return { tone: "run", label: t("Checking…") };
+  if (status === "failed") return { tone: "d", label: t("Failed") };
+  if (status === "passed") return { tone: "r", label: condition.manual ? t("Manual") : t("Passed") };
+  if (condition.kind === "review") return { tone: "w", label: t("Waiting for review") };
+  if (condition.kind === "person") return { tone: "i", label: t("Waiting for confirmation") };
+  return { tone: "i", label: t("Pending") };
+}
+function showAttentionChecks(ticket: Ticket): boolean {
+  return (
+    acceptBlocked.value === ticket.id || hasFailedChecks(ticket.acceptance) || isAcceptanceRunning(ticket.acceptance)
+  );
+}
 function primary(item: AttentionItem) {
   if (busy.value) return;
   if (item.kind === "plan") void act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id));
-  else if (item.kind === "ready") void act(`accept:${item.ticket!.id}`, () => acceptTicket(item.ticket!.id));
+  else if (item.kind === "ready") void handleAccept(item.ticket!);
   else if (item.ticket) openTicket(item.ticket);
 }
 
@@ -319,13 +362,51 @@ onBeforeUnmount(() => observer?.disconnect());
 const checklist = computed(() => {
   const view = selected.value;
   if (!view) return [];
+  const reqEditable = view.requirement.status === "active";
   return [
-    ...view.requirement.acceptance.map((condition, index) => ({ condition, index, key: "" })),
+    ...view.requirement.acceptance.map((condition, index) => ({
+      condition,
+      index,
+      target: "requirement" as const,
+      targetId: view.requirement.id,
+      key: "",
+      editable: reqEditable,
+      canRecheck: false,
+    })),
     ...view.tickets
       .filter(ticket => ticket.stage !== "cancelled")
-      .flatMap(ticket => ticket.acceptance.map(condition => ({ condition, index: -1, key: ticket.key }))),
+      .flatMap(ticket => {
+        const editable =
+          reqEditable && ticket.stage !== "draft" && ticket.stage !== "delivered" && ticket.stage !== "cancelled";
+        const firstAuto = ticket.acceptance.findIndex(c => c.kind === "command" || c.kind === "file");
+        return ticket.acceptance.map((condition, index) => ({
+          condition,
+          index,
+          target: "ticket" as const,
+          targetId: ticket.id,
+          key: ticket.key,
+          editable,
+          canRecheck: editable && index === firstAuto,
+        }));
+      }),
   ];
 });
+const canRecheckSelectedRequirement = computed(
+  () =>
+    !!selected.value &&
+    selected.value.requirement.status === "active" &&
+    hasAutoChecks(selected.value.requirement.acceptance),
+);
+function toggleCondition(
+  item: { target: "requirement" | "ticket"; targetId: string; index: number },
+  checked: boolean,
+) {
+  void act(`check:${item.target}:${item.targetId}:${item.index}`, () =>
+    item.target === "requirement"
+      ? checkRequirement(item.targetId, item.index, checked)
+      : checkTicket(item.targetId, item.index, checked),
+  );
+}
 const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
 // No brain yet: choose where it lives and which client it is.
@@ -468,58 +549,108 @@ async function setUp() {
             ◐ {{ t("Waiting for you") }} · {{ waiting.length
             }}<span class="att-keys">{{ t("{keys} to move · no approve-all", { keys: MOVE_KEYS }) }}</span>
           </div>
-          <div
-            v-for="(item, index) in waiting"
-            :key="`${item.kind}:${item.ticket?.id ?? item.requirement.id}`"
-            :ref="row => (attRows[index] = row as HTMLElement | null)"
-            :class="['att-row', { first: index === current }]"
-            tabindex="0"
-            @focus="current = index"
-            @keydown.enter.self.prevent="primary(item)"
-          >
-            <span :class="['att-mark', ATTENTION[item.kind].tone]">{{ ATTENTION[item.kind].mark }}</span>
-            <span class="att-who">
-              <template v-if="item.ticket"
-                ><ProviderIcon :provider="item.ticket.provider" :size="13" />{{ item.ticket.key }}
-                {{ item.ticket.title }}</template
-              ><template v-else>{{ item.requirement.title }}</template>
-            </span>
-            <span class="att-what">
-              <template v-if="item.kind === 'plan'">{{
-                t("Plan to approve: {count} tickets", { count: Number(item.text) })
-              }}</template>
-              <template v-else-if="item.kind === 'question'">“{{ item.text }}”</template>
-              <template v-else
-                >{{ t(ATTENTION[item.kind].label) }}<template v-if="item.text"> · {{ item.text }}</template></template
-              >
-              <span v-if="item.ticket" class="att-req"> · {{ item.requirement.title }}</span>
-            </span>
-            <span class="att-actions">
-              <template v-if="item.kind === 'plan'">
+          <template v-for="(item, index) in waiting" :key="`${item.kind}:${item.ticket?.id ?? item.requirement.id}`">
+            <div
+              :ref="row => (attRows[index] = row as HTMLElement | null)"
+              :class="['att-row', { first: index === current }]"
+              tabindex="0"
+              @focus="current = index"
+              @keydown.enter.self.prevent="primary(item)"
+            >
+              <span :class="['att-mark', ATTENTION[item.kind].tone]">{{ ATTENTION[item.kind].mark }}</span>
+              <span class="att-who">
+                <template v-if="item.ticket"
+                  ><ProviderIcon :provider="item.ticket.provider" :size="13" />{{ item.ticket.key }}
+                  {{ item.ticket.title }}</template
+                ><template v-else>{{ item.requirement.title }}</template>
+              </span>
+              <span class="att-what">
+                <template v-if="item.kind === 'plan'">{{
+                  t("Plan to approve: {count} tickets", { count: Number(item.text) })
+                }}</template>
+                <template v-else-if="item.kind === 'question'">“{{ item.text }}”</template>
+                <template v-else
+                  >{{ t(ATTENTION[item.kind].label) }}<template v-if="item.text"> · {{ item.text }}</template></template
+                >
+                <span v-if="item.ticket" class="att-req"> · {{ item.requirement.title }}</span>
+              </span>
+              <span class="att-actions">
+                <template v-if="item.kind === 'plan'">
+                  <button
+                    class="orch-btn ok"
+                    :disabled="!!busy"
+                    @click="act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id))"
+                  >
+                    {{ t("Approve start") }}
+                  </button>
+                  <button class="orch-btn" @click="((selectedId = item.requirement.id), (drawerOpen = true))">
+                    {{ t("Plan") }}
+                  </button>
+                </template>
                 <button
+                  v-if="item.kind === 'ready'"
                   class="orch-btn ok"
                   :disabled="!!busy"
-                  @click="act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id))"
+                  @click="handleAccept(item.ticket!)"
                 >
-                  {{ t("Approve start") }}
+                  {{ t("Accept") }}
                 </button>
-                <button class="orch-btn" @click="((selectedId = item.requirement.id), (drawerOpen = true))">
-                  {{ t("Plan") }}
+                <button v-if="item.ticket && sessionOf(item.ticket)" class="orch-btn" @click="openTicket(item.ticket)">
+                  {{ item.kind === "question" ? t("Answer") : item.kind === "ready" ? t("Review") : t("Open") }}
                 </button>
-              </template>
-              <button
-                v-if="item.kind === 'ready'"
-                class="orch-btn ok"
-                :disabled="!!busy"
-                @click="act(`accept:${item.ticket!.id}`, () => acceptTicket(item.ticket!.id))"
-              >
-                {{ t("Accept") }}
-              </button>
-              <button v-if="item.ticket && sessionOf(item.ticket)" class="orch-btn" @click="openTicket(item.ticket)">
-                {{ item.kind === "question" ? t("Answer") : item.kind === "ready" ? t("Review") : t("Open") }}
-              </button>
-            </span>
-          </div>
+              </span>
+            </div>
+            <div v-if="item.kind === 'ready' && item.ticket && showAttentionChecks(item.ticket)" class="att-checks">
+              <div class="att-checks-head">
+                <span class="att-checks-msg">{{
+                  t("Cannot deliver yet — {count} unmet", { count: unmetConditions(item.ticket.acceptance).length })
+                }}</span>
+                <span class="att-checks-act">
+                  <button
+                    v-if="hasAutoChecks(item.ticket.acceptance)"
+                    type="button"
+                    class="orch-btn"
+                    :disabled="!!busy"
+                    @click="act(`recheck:${item.ticket!.id}`, () => recheckTicket(item.ticket!.id))"
+                  >
+                    {{ t("Recheck") }}
+                  </button>
+                  <button
+                    v-if="unmetConditions(item.ticket.acceptance).length"
+                    type="button"
+                    class="orch-btn"
+                    :disabled="!!busy"
+                    @click="handleAccept(item.ticket!, true)"
+                  >
+                    {{ t("Accept anyway") }}
+                  </button>
+                  <button
+                    v-if="acceptBlocked === item.ticket.id"
+                    type="button"
+                    class="ac-dismiss"
+                    :aria-label="t('Dismiss')"
+                    @click="acceptBlocked = null"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+              <div v-for="entry in unmetConditions(item.ticket.acceptance)" :key="entry.index" class="att-check-item">
+                <div class="att-check-row">
+                  <span :class="['pill', conditionBadge(entry.condition).tone]">{{
+                    conditionBadge(entry.condition).label
+                  }}</span>
+                  <span class="att-check-label" :title="acceptanceDetail(entry.condition)">{{
+                    entry.condition.label
+                  }}</span>
+                  <code v-if="acceptanceDetail(entry.condition)" class="ac-detail">{{
+                    acceptanceDetail(entry.condition)
+                  }}</code>
+                </div>
+                <pre v-if="entry.condition.output" class="ac-out">{{ entry.condition.output }}</pre>
+              </div>
+            </div>
+          </template>
         </section>
 
         <nav class="orch-prog" :aria-label="t('Requirements')">
@@ -654,25 +785,45 @@ async function setUp() {
               </div>
             </div>
             <div v-if="checklist.length" class="ac">
-              <label v-for="(item, index) in checklist" :key="index" :class="{ met: item.condition.met }">
-                <input
-                  v-if="item.index >= 0 && item.condition.kind === 'person'"
-                  type="checkbox"
-                  :checked="item.condition.met"
-                  :disabled="!!busy"
-                  @change="
-                    act(`check:${item.index}`, () =>
-                      checkRequirement(
-                        selected!.requirement.id,
-                        item.index,
-                        ($event.target as HTMLInputElement).checked,
-                      ),
-                    )
-                  "
-                /><span v-else class="ac-mark">{{ item.condition.met ? "✓" : "○" }}</span
-                >{{ item.condition.label }}<template v-if="item.key"> ({{ item.key }})</template
-                ><span class="ac-time">{{ item.condition.met_at ? since(item.condition.met_at, now) : "" }}</span>
-              </label>
+              <div v-for="item in checklist" :key="`${item.target}:${item.targetId}:${item.index}`" class="ac-item">
+                <div class="ac-row">
+                  <label :class="{ met: item.condition.met }" :title="acceptanceDetail(item.condition)">
+                    <input
+                      type="checkbox"
+                      :checked="item.condition.met"
+                      :disabled="!!busy || !item.editable"
+                      @change="toggleCondition(item, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span class="ac-label"
+                      >{{ item.condition.label }}<template v-if="item.key"> ({{ item.key }})</template></span
+                    >
+                  </label>
+                  <span :class="['pill', conditionBadge(item.condition).tone]">{{
+                    conditionBadge(item.condition).label
+                  }}</span>
+                  <button
+                    v-if="item.canRecheck"
+                    type="button"
+                    class="ac-recheck"
+                    :disabled="!!busy"
+                    :title="t('Recheck')"
+                    @click="act(`recheck:${item.targetId}`, () => recheckTicket(item.targetId))"
+                  >
+                    ↻
+                  </button>
+                  <span v-if="item.condition.met_at || item.condition.checked_at" class="ac-time">{{
+                    since(item.condition.met_at ?? item.condition.checked_at, now)
+                  }}</span>
+                </div>
+                <details
+                  v-if="item.condition.output"
+                  class="ac-out-wrap"
+                  :open="acceptanceStatus(item.condition) === 'failed'"
+                >
+                  <summary>{{ t("View output") }}</summary>
+                  <pre class="ac-out">{{ item.condition.output }}</pre>
+                </details>
+              </div>
             </div>
             <div class="ov-f">
               <span
@@ -680,6 +831,17 @@ async function setUp() {
                   selected.progress.acceptance.total
                 }}</span
               ><span>{{ t("Started {time} ago", { time: since(selected.requirement.created_at, now) }) }}</span>
+              <button
+                v-if="canRecheckSelectedRequirement"
+                type="button"
+                class="ac-recheck ov-recheck"
+                :disabled="!!busy"
+                @click="
+                  act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))
+                "
+              >
+                {{ t("Recheck") }}
+              </button>
             </div>
           </section>
 
@@ -1313,34 +1475,142 @@ async function setUp() {
 }
 .ac {
   display: grid;
-  gap: 3px;
+  gap: 4px;
   margin-top: 6px;
   font-size: var(--text-xs);
 }
+.ac-item {
+  display: grid;
+  gap: 3px;
+}
+.ac-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .ac label {
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: center;
   gap: 7px;
   color: var(--ink-soft);
 }
+.ac-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ac input {
+  flex: none;
   width: 12px;
   height: 12px;
   margin: 0;
   accent-color: var(--accent);
 }
-.ac-mark {
-  width: 12px;
-  color: var(--faint);
-}
-.ac label.met .ac-mark {
-  color: var(--ok-ink);
-  font-weight: 700;
-}
 .ac-time {
-  margin-left: auto;
+  flex: none;
   color: var(--faint);
   font-size: var(--text-xs);
+}
+.ac-recheck {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.ac-recheck:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.ac-recheck:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ov-recheck {
+  margin-left: auto;
+}
+.ac-out-wrap {
+  margin-left: 19px;
+  color: var(--muted);
+}
+.ac-out-wrap summary {
+  cursor: pointer;
+  user-select: none;
+}
+.ac-out {
+  margin: 3px 0 0;
+  padding: 5px 7px;
+  max-height: 120px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  color: var(--ink-soft);
+  font-family: var(--font-mono, monospace);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ac-detail {
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--font-mono, monospace);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ac-dismiss {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.att-checks {
+  display: grid;
+  gap: 5px;
+  padding: 6px 12px 8px 38px;
+  border-top: 1px dashed color-mix(in srgb, var(--warn-line) 60%, transparent);
+  background: color-mix(in srgb, var(--surface) 75%, var(--warn-soft));
+  font-size: var(--text-xs);
+}
+.att-checks-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.att-checks-msg {
+  color: var(--danger-ink);
+  font-weight: 550;
+}
+.att-checks-act {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+.att-check-item {
+  display: grid;
+  gap: 3px;
+}
+.att-check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.att-check-label {
+  color: var(--ink);
+  font-weight: 520;
+  white-space: nowrap;
 }
 .ov-f {
   display: flex;

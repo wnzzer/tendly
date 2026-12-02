@@ -695,3 +695,448 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
     .await;
     assert_eq!(code, StatusCode::OK, "{saved}");
 }
+
+async fn wait_checks_settled(f: &Fixture, requirement: &str, ticket_index: usize) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let view = view_of(f, requirement).await;
+            let running = view["tickets"][ticket_index]["acceptance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["status"] == "running");
+            if !running {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ticket acceptance checks settled")
+}
+
+#[tokio::test]
+async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, token) = brain_with_token(&f).await;
+    let repo = f.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("present.txt"), "hello").unwrap();
+    let outside = f.path.join("outside-secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, repo.join("escape-link.txt")).unwrap();
+
+    // Configure a short check timeout (1s) to exercise command timeout handling.
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "check_timeout_secs": 0 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, set) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "check_timeout_secs": 1 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{set}");
+    assert_eq!(set["check_timeout_secs"], 1);
+
+    let mut checks = vec![
+        json!({ "label": "Cmd ok", "kind": "command", "run": "echo cmd-passed-tail" }),
+        json!({ "label": "Cmd fail", "kind": "command", "run": "echo cmd-failed-tail >&2; exit 3" }),
+        json!({ "label": "File ok", "kind": "file", "path": "present.txt" }),
+        json!({ "label": "File missing", "kind": "file", "path": "missing.txt" }),
+        json!({ "label": "File traversal", "kind": "file", "path": "../outside-secret.txt" }),
+        json!({ "label": "File absolute", "kind": "file", "path": outside.to_str().unwrap() }),
+        json!({ "label": "Cmd timeout", "kind": "command", "run": "sleep 5" }),
+    ];
+    #[cfg(unix)]
+    checks
+        .push(json!({ "label": "File symlink escape", "kind": "file", "path": "escape-link.txt" }));
+
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan",
+                "title": "Check matrix",
+                "tickets": [{
+                    "key": "A",
+                    "title": "Matrix",
+                    "task": "Verify checks",
+                    "provider": "codex",
+                    "deliverable": "file",
+                    "isolated": false,
+                    "acceptance": checks,
+                }],
+            }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let ticket_a = planned["tickets"][0]["id"].as_str().unwrap().to_owned();
+
+    // Draft requirements refuse recheck so unapproved commands never run.
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/recheck"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    set_stage(&f, &json!(ticket_a), TicketStage::Review);
+
+    // Recheck returns immediately while commands run in the background.
+    let (code, immediate) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/recheck"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{immediate}");
+    assert_eq!(
+        immediate["tickets"][0]["acceptance"][0]["status"],
+        "running"
+    );
+    // A second concurrent recheck does not fail or double-spawn.
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/recheck"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let view = wait_checks_settled(&f, &requirement, 0).await;
+    let ac = view["tickets"][0]["acceptance"].as_array().unwrap();
+    // 0: command exit 0
+    assert_eq!(ac[0]["met"], true, "{ac:?}");
+    assert_eq!(ac[0]["status"], "passed");
+    assert!(
+        ac[0]["output"]
+            .as_str()
+            .is_some_and(|out| out.contains("cmd-passed-tail")),
+        "{ac:?}"
+    );
+    // 1: command exit 3
+    assert_eq!(ac[1]["met"], false);
+    assert_eq!(ac[1]["status"], "failed");
+    assert!(
+        ac[1]["output"]
+            .as_str()
+            .is_some_and(|out| out.contains("cmd-failed-tail") && out.contains("code 3")),
+        "{ac:?}"
+    );
+    // 2: file exists
+    assert_eq!(ac[2]["met"], true);
+    assert_eq!(ac[2]["status"], "passed");
+    // 3: file missing
+    assert_eq!(ac[3]["met"], false);
+    assert_eq!(ac[3]["status"], "failed");
+    assert!(
+        ac[3]["output"]
+            .as_str()
+            .is_some_and(|out| out.contains("not found") || out.contains("Not found")),
+        "{ac:?}"
+    );
+    // 4: file traversal
+    assert_eq!(ac[4]["met"], false);
+    assert_eq!(ac[4]["status"], "failed");
+    assert!(
+        ac[4]["output"]
+            .as_str()
+            .is_some_and(|out| out.contains("escapes checkout")),
+        "{ac:?}"
+    );
+    // 5: absolute path
+    assert_eq!(ac[5]["met"], false);
+    assert_eq!(ac[5]["status"], "failed");
+    assert!(
+        ac[5]["output"]
+            .as_str()
+            .is_some_and(|out| out.contains("escapes checkout")),
+        "{ac:?}"
+    );
+    // 6: command timeout
+    assert_eq!(ac[6]["met"], false);
+    assert_eq!(ac[6]["status"], "failed");
+    assert!(
+        ac[6]["output"]
+            .as_str()
+            .is_some_and(|out| out.contains("Timed out")),
+        "{ac:?}"
+    );
+    // 7: symlink escape (unix)
+    #[cfg(unix)]
+    {
+        assert_eq!(ac[7]["met"], false);
+        assert_eq!(ac[7]["status"], "failed");
+        assert!(
+            ac[7]["output"]
+                .as_str()
+                .is_some_and(|out| out.contains("escapes checkout")),
+            "{ac:?}"
+        );
+    }
+
+    // Manual tick on a failed command records manual = true; unticking clears it.
+    let (code, ticked) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/acceptance/1"),
+        json!({ "met": true }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{ticked}");
+    assert_eq!(ticked["tickets"][0]["acceptance"][1]["met"], true);
+    assert_eq!(ticked["tickets"][0]["acceptance"][1]["manual"], true);
+    assert_eq!(ticked["tickets"][0]["acceptance"][1]["status"], "passed");
+
+    // Force-accept overrides all remaining unmet checks as manual and delivers the ticket.
+    let (code, forced) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/accept"),
+        json!({ "force": true }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{forced}");
+    assert_eq!(forced["tickets"][0]["stage"], "delivered");
+    let forced_ac = forced["tickets"][0]["acceptance"].as_array().unwrap();
+    assert!(forced_ac.iter().all(|c| c["met"] == true));
+    assert_eq!(
+        forced_ac[0]["manual"], false,
+        "already passed automatically"
+    );
+    assert_eq!(forced_ac[3]["manual"], true, "overridden missing file");
+    assert_eq!(forced_ac[6]["manual"], true, "overridden timeout command");
+}
+
+#[tokio::test]
+async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_downstream() {
+    use super::conversation_tests::{chat_fixture, codex_profile, new_chat, wait_event};
+    let f = chat_fixture();
+    codex_profile(&f).await;
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
+
+    let brain = new_chat(&f).await;
+    call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    let token = token_of(&f, brain);
+
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan",
+                "title": "Auto checks end to end",
+                "acceptance": [
+                    { "label": "Req file", "kind": "file", "path": "req-output.txt" },
+                    { "label": "Req cmd", "kind": "command", "run": "echo req-check-ok" },
+                ],
+                "tickets": [
+                    {
+                        "key": "A",
+                        "title": "Build",
+                        "task": "Produce artifact",
+                        "provider": "codex",
+                        "deliverable": "code",
+                        "acceptance": [
+                            { "label": "Artifact cmd", "kind": "command", "run": "test -f wt-done.txt && echo wt-ok || (echo missing-wt-done >&2; exit 1)" },
+                            { "label": "Artifact file", "kind": "file", "path": "wt-done.txt" },
+                            { "label": "Peer review", "kind": "review" },
+                            { "label": "Person signoff", "kind": "person" },
+                        ],
+                    },
+                    {
+                        "key": "B",
+                        "title": "Followup",
+                        "task": "Use artifact",
+                        "provider": "codex",
+                        "deliverable": "conclusion",
+                        "depends_on": ["A"],
+                    },
+                ],
+            }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let ticket_a = planned["tickets"][0]["id"].as_str().unwrap().to_owned();
+    let ticket_b = planned["tickets"][1]["id"].as_str().unwrap().to_owned();
+
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "running");
+    assert_eq!(view["tickets"][1]["stage"], "queued");
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let worktree = PathBuf::from(
+        f.state
+            .store
+            .get_session(worker)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .expect("isolated worktree"),
+    );
+
+    // Worker reports ready BEFORE creating wt-done.txt -> command and file checks auto-run and fail.
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let worker_token = token_of(&f, worker);
+    let reported = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({ "state": "ready", "summary": "First attempt" }),
+    )
+    .await;
+    assert_eq!(reported["isError"], false, "{reported}");
+    let view = wait_checks_settled(&f, &requirement, 0).await;
+    assert_eq!(view["tickets"][0]["stage"], "review");
+    assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "failed");
+    assert_eq!(view["tickets"][0]["acceptance"][1]["status"], "failed");
+
+    // The brain receives the failure notice with which check failed and the output tail.
+    crate::scheduler::pass(&f.state).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = f.state.store.conversation(brain).unwrap().events;
+            let saw_failure = events.iter().any(|e| {
+                e["role"] == "user"
+                    && e["text"].as_str().is_some_and(|text| {
+                        text.contains("Acceptance check failed")
+                            && (text.contains("Artifact file") || text.contains("Artifact cmd"))
+                    })
+            });
+            if saw_failure {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("brain was told about failed acceptance checks");
+    wait_event(&f, brain, "turn", Some("completed")).await;
+
+    // Normal accept marks person met and re-evaluates unmet checks, but does NOT deliver while checks still fail.
+    let (code, accepted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/accept"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{accepted}");
+    let view = wait_checks_settled(&f, &requirement, 0).await;
+    assert_eq!(view["tickets"][0]["stage"], "review");
+    assert_eq!(view["tickets"][0]["acceptance"][3]["met"], true);
+    assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "failed");
+
+    // Create the file inside the worker's worktree (not the main repo root) and recheck.
+    std::fs::write(worktree.join("wt-done.txt"), "done").unwrap();
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/recheck"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let view = wait_checks_settled(&f, &requirement, 0).await;
+    assert_eq!(view["tickets"][0]["acceptance"][0]["met"], true);
+    assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "passed");
+    assert_eq!(view["tickets"][0]["acceptance"][1]["met"], true);
+    assert_eq!(view["tickets"][0]["acceptance"][1]["status"], "passed");
+    // Still waiting for the review check.
+    assert_eq!(view["tickets"][0]["stage"], "review");
+
+    // Human manually marks the review check met -> ticket A delivers immediately and B starts.
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/acceptance/2"),
+        json!({ "met": true }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["tickets"][0]["acceptance"][2]["manual"], true);
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][1]["stage"], "running", "{view}");
+
+    // Deliver B; requirement-level file & command checks run in the workspace root and settle to done.
+    std::fs::write(repo.join("req-output.txt"), "all good").unwrap();
+    set_stage(&f, &json!(ticket_b), TicketStage::Review);
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_b}/accept"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let view = view_of(&f, &requirement).await;
+            if view["requirement"]["status"] == "done" {
+                assert_eq!(view["requirement"]["acceptance"][0]["status"], "passed");
+                assert_eq!(view["requirement"]["acceptance"][1]["status"], "passed");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("requirement checks ran and settled requirement to done");
+
+    f.state.chats.shutdown().await;
+}
