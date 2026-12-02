@@ -125,6 +125,12 @@ export const approveRequirement = (id: string) => post(`/requirements/${encodeUR
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
 export const acceptTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/accept`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
+/** Who runs a ticket not yet started: a client and its endpoint, or its default (`null`). */
+export const setExecutor = (id: string, provider: string, endpointId: string | null) =>
+  request<RequirementView>(
+    `${base}/tickets/${encodeURIComponent(id)}/executor`,
+    json("PUT", { provider, endpoint_id: endpointId }),
+  );
 export const checkRequirement = (id: string, index: number, met: boolean) =>
   post(`/requirements/${encodeURIComponent(id)}/acceptance/${index}`, { met });
 export const checkTicket = (id: string, index: number, met: boolean) =>

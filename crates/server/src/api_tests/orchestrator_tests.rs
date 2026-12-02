@@ -124,6 +124,55 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
         "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "task": "Look into it" } })).await;
     assert_eq!(changed["isError"], false, "{changed}");
 
+    // The person picks who runs a ticket before it starts: a client and one
+    // of its endpoints, or its default; an endpoint of another client is refused.
+    let (code, profile) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"Claude","provider":"claude_code"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{profile}");
+    let executor = |id: &Value| {
+        format!(
+            "/api/orchestrator/tickets/{}/executor",
+            id.as_str().unwrap()
+        )
+    };
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &executor(&id_of("D")),
+        json!({ "provider": "codex", "endpoint_id": profile["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "a Claude endpoint for Codex");
+    let (code, view) = call(
+        f.app(),
+        "PUT",
+        &executor(&id_of("D")),
+        json!({ "provider": "claude_code", "endpoint_id": profile["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["tickets"][3]["provider"], "claude_code");
+    assert_eq!(view["tickets"][3]["endpoint_id"], profile["id"]);
+    let (code, view) = call(
+        f.app(),
+        "PUT",
+        &executor(&id_of("D")),
+        json!({ "provider": "codex" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["tickets"][3]["provider"], "codex");
+    assert_eq!(
+        view["tickets"][3]["endpoint_id"],
+        Value::Null,
+        "its default"
+    );
+
     let (code, listed) = call(
         f.app(),
         "GET",
@@ -171,6 +220,14 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
     assert_eq!(code, StatusCode::CONFLICT);
     // Started tickets are the worker's; the brain sends it a message instead.
     set_stage(&f, &id_of("A"), TicketStage::Review);
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &executor(&id_of("A")),
+        json!({ "provider": "pi" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "started: its executor stays");
     let started = agent_call(
         &f,
         &token,

@@ -5,6 +5,7 @@
  * provides the context, and without it nothing here applies.
  */
 import type { InjectionKey, Ref } from "vue";
+import type { EndpointProfile } from "@tendly/protocol";
 import type { ReportState, RequirementView } from "./orchestrator";
 
 /** How the scheduler's message to the brain begins (crates/server/src/scheduler.rs). */
@@ -62,6 +63,9 @@ export interface OrchestratorChat {
   approve: (requirementId: string) => void;
   openTicket: (ticketId: string) => void;
   busy: Ref<string>;
+  /** The endpoints a ticket's executor may be given. */
+  profiles: Ref<readonly EndpointProfile[]>;
+  setExecutor: (ticketId: string, provider: string, endpointId: string | null) => void;
 }
 export const ORCHESTRATOR_CHAT: InjectionKey<OrchestratorChat> = Symbol("orchestrator-chat");
 

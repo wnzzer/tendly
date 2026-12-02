@@ -1,19 +1,24 @@
 <script setup lang="ts">
-/** The plan a brain's `tendly_ticket` call made, as a table of its tickets, read from the ledger. */
+/**
+ * The plan a brain's `tendly_ticket` call made, as a table of its tickets,
+ * read from the ledger. Until a ticket starts, who runs it can be changed
+ * here, before or after approving. `compact`: one ticket a row, for the drawer.
+ */
 import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
-import { providerLabel } from "./clients";
+import TicketExecutor from "./TicketExecutor.vue";
 import { useI18n } from "../i18n";
 
-const props = defineProps<{ requirementId: string }>();
+const props = defineProps<{ requirementId: string; compact?: boolean }>();
 const chat = inject(ORCHESTRATOR_CHAT, undefined);
 const { t } = useI18n();
 const view = computed(() => chat?.views.value.find(item => item.requirement.id === props.requirementId));
+const profiles = computed(() => chat?.profiles.value ?? []);
 </script>
 
 <template>
-  <div v-if="view && view.tickets.length" class="orch-plan">
-    <div class="orch-plan-head">
+  <div v-if="view && view.tickets.length" :class="['orch-plan', { compact }]">
+    <div v-if="!compact" class="orch-plan-head">
       <b>{{ view.requirement.title }}</b><small>{{ t("{count} tickets", { count: view.tickets.length }) }}</small>
       <button
         v-if="view.requirement.status === 'draft'"
@@ -26,24 +31,34 @@ const view = computed(() => chat?.views.value.find(item => item.requirement.id =
       </button>
     </div>
     <table>
-      <thead>
+      <thead v-if="!compact">
         <tr>
           <th>{{ t("Ticket") }}</th>
           <th>{{ t("Executor") }}</th>
-          <th>{{ t("Endpoint") }}</th>
           <th>{{ t("Depends on") }}</th>
           <th>{{ t("Worktree") }}</th>
         </tr>
       </thead>
       <tbody>
         <tr v-for="ticket in view.tickets" :key="ticket.id">
-          <td>
+          <td class="ticket">
             <b>{{ ticket.key }}</b> {{ ticket.title }}
+            <small v-if="compact && ticket.depends_on_keys.length">
+              · {{ t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) }}</small
+            >
           </td>
-          <td>{{ providerLabel(ticket.provider) }}</td>
-          <td>{{ ticket.endpoint_id ?? t("Default") }}</td>
-          <td>{{ ticket.depends_on_keys.join(", ") || "—" }}</td>
-          <td>{{ ticket.isolated ? t("Own") : t("Shared") }}</td>
+          <td>
+            <TicketExecutor
+              :ticket="ticket"
+              :profiles="profiles"
+              :disabled="!!chat?.busy.value"
+              @change="(provider, endpoint) => chat?.setExecutor(ticket.id, provider, endpoint)"
+            />
+          </td>
+          <template v-if="!compact">
+            <td>{{ ticket.depends_on_keys.join(", ") || "—" }}</td>
+            <td>{{ ticket.isolated ? t("Own") : t("Shared") }}</td>
+          </template>
         </tr>
       </tbody>
     </table>
@@ -58,6 +73,12 @@ const view = computed(() => chat?.views.value.find(item => item.requirement.id =
   background: var(--surface);
   overflow: hidden;
   font-size: var(--text-sm);
+}
+.orch-plan.compact {
+  margin: 2px 6px 8px 18px;
+  border: 0;
+  background: transparent;
+  font-size: var(--text-xs);
 }
 .orch-plan-head {
   display: flex;
@@ -86,6 +107,7 @@ const view = computed(() => chat?.views.value.find(item => item.requirement.id =
 table {
   width: 100%;
   border-collapse: collapse;
+  table-layout: auto;
 }
 th,
 td {
@@ -93,8 +115,17 @@ td {
   text-align: left;
   white-space: nowrap;
 }
-td:first-child {
+td.ticket {
   white-space: normal;
+}
+.compact td {
+  padding: 4px 4px;
+}
+.compact td.ticket {
+  width: 55%;
+}
+td small {
+  color: var(--faint);
 }
 th {
   color: var(--faint);

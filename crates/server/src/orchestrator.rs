@@ -840,6 +840,10 @@ pub fn routes() -> Router<AppState> {
             post(cancel_ticket_route),
         )
         .route(
+            "/api/orchestrator/tickets/{id}/executor",
+            axum::routing::put(set_executor),
+        )
+        .route(
             "/api/orchestrator/brains",
             get(list_brains).post(create_brain),
         )
@@ -919,6 +923,46 @@ async fn cancel_ticket_route(
     let ticket = ticket_record(&state, id).await?;
     let requirement = ticket.requirement_id;
     cancel_ticket(&state, ticket).await?;
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, requirement).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutorInput {
+    provider: String,
+    /// None: the person's default endpoint for that client.
+    #[serde(default)]
+    endpoint_id: Option<Uuid>,
+}
+
+/// The person picks who runs a ticket that has not started: the client and
+/// its endpoint, before or after approving. A new client starts on its
+/// endpoint's default model, since a model is one client's.
+async fn set_executor(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+    Json(input): Json<ExecutorInput>,
+) -> Result<Json<Value>, ApiError> {
+    let _change = CHANGES.lock().await;
+    let mut ticket = ticket_record(&state, id).await?;
+    if !matches!(ticket.stage, TicketStage::Draft | TicketStage::Queued) {
+        return Err(ApiError::conflict(format!(
+            "Ticket {} has started; cancel it and add another to run it elsewhere",
+            ticket.key
+        )));
+    }
+    let provider = provider(&input.provider)?;
+    check_endpoint(&state, input.endpoint_id, provider).await?;
+    if provider != ticket.provider {
+        ticket.model = None;
+    }
+    ticket.provider = provider;
+    ticket.endpoint_id = input.endpoint_id;
+    ticket.updated_at = chrono::Utc::now();
+    let requirement = ticket.requirement_id;
+    db(&state, move |store| store.update_ticket(&ticket)).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))

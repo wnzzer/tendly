@@ -20,6 +20,7 @@ import {
   createBrain,
   getSettings,
   saveSettings,
+  setExecutor,
   listRequirements,
   segments,
   since,
@@ -33,6 +34,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
+import OrchestratorPlan from "./OrchestratorPlan.vue";
 import { formatChord } from "./shortcuts";
 import { batchPlan, reachable, runBatch, type BatchAction, type BatchOutcome } from "./orchestrator-batch";
 import { useI18n } from "../i18n";
@@ -219,6 +221,8 @@ provide(ORCHESTRATOR_CHAT, {
   views,
   conversationOnly,
   busy,
+  profiles: computed(() => props.profiles),
+  setExecutor: (id, provider, endpoint) => void act(`executor:${id}`, () => setExecutor(id, provider, endpoint)),
   approve: id => void act(`approve:${id}`, () => approveRequirement(id)),
   openTicket: id => {
     const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
@@ -646,7 +650,7 @@ async function setUp() {
           <section v-for="view in open" :key="view.requirement.id" class="grp">
             <div class="gh-row">
               <button class="gh" @click="toggleGroup(view.requirement.id)">
-                {{ collapsed.has(view.requirement.id) || view.requirement.status === "draft" ? "▸" : "▾" }}
+                {{ collapsed.has(view.requirement.id) ? "▸" : "▾" }}
                 {{ view.requirement.title }}
                 <span v-if="view.requirement.status === 'draft'" class="pill i">{{ t("Draft") }}</span>
                 <span v-else class="seg5 mini"
@@ -672,6 +676,12 @@ async function setUp() {
                 {{ t("Approve start") }}
               </button>
             </div>
+            <!-- A plan to approve shows its tickets, and who will run each can be changed first. -->
+            <OrchestratorPlan
+              v-if="view.requirement.status === 'draft' && !collapsed.has(view.requirement.id)"
+              :requirement-id="view.requirement.id"
+              compact
+            />
             <template v-if="view.requirement.status !== 'draft' && !collapsed.has(view.requirement.id)">
               <div v-for="ticket in ticketOrder(view.tickets).filter(visible)" :key="ticket.id" class="tr-line">
                 <input

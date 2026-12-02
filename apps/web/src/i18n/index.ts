@@ -2923,6 +2923,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   Own: "独立",
   Shared: "共享",
   Interrupt: "中断",
+  "Unknown endpoint": "未知端点",
+  "Who runs {key}": "{key} 由谁执行",
   "In conversations": "会话内容",
   "{count} matches": "{count} 处",
   "Searching conversations…": "正在搜索会话内容…",
