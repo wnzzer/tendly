@@ -45,7 +45,14 @@ interface Notice {
 }
 /** Where an agent pointed the person: a file and line, a diff, a session. */
 export type ShowTarget =
-  | { kind: "file"; workspace_id: string; path: string; line?: number | null; checkout?: string | null }
+  | {
+      kind: "file";
+      workspace_id: string;
+      path: string;
+      line?: number | null;
+      checkout?: string | null;
+      exact?: boolean;
+    }
   | { kind: "changes"; workspace_id: string; checkout?: string | null }
   | { kind: "session"; session_id: string };
 

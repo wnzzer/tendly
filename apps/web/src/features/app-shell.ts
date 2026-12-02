@@ -36,12 +36,15 @@ export interface KnownCheckout {
  * its checkout.
  */
 export function resolveReference(
-  reference: { path: string; checkout?: string | null },
+  reference: { path: string; checkout?: string | null; exact?: boolean },
   workspace: { id: string; root_path: string },
   workspaces: readonly { id: string; root_path: string }[],
   checkouts: readonly KnownCheckout[] = [],
 ): ReferenceTarget {
   const path = reference.path.replace(/^\.\//, "");
+  if (reference.exact) {
+    return { kind: "workspace", workspaceId: workspace.id, checkout: reference.checkout ?? null, path };
+  }
   if (/^([A-Za-z]:)?\//.test(path)) {
     const inside = (root?: string | null) => !!root && folded(path).startsWith(folded(root) + "/");
     const base = [reference.checkout, workspace.root_path].find(inside);

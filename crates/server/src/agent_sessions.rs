@@ -63,7 +63,7 @@ pub fn tools() -> Vec<Value> {
         ),
         crate::agent::tool(
             "tendly_show",
-            "Show the person something in the Tendly window: a file (at a line), your workspace's Git changes, or a session you started.",
+            "Show the person something in the Tendly window: a file (at a line), your working directory's Git changes, or your session (or one you started).",
             object(
                 json!({
                     "file": { "type": "string", "description": "Path relative to your working directory, or absolute inside it." },
@@ -548,16 +548,150 @@ pub async fn session(
     }
 }
 
+/// Resolve a `tendly_show` file path for a worker: it must stay inside the
+/// worker's own checkout (its worktree, or the workspace directory if not
+/// isolated), never follow a symlink out of it, avoid protected paths, and
+/// name an existing regular file. Returns the normalized checkout-relative
+/// path with `/` separators.
+fn resolve_worker_file(root: &std::path::Path, raw: &str, place: &str) -> Result<String, ApiError> {
+    use std::path::{Component, Path};
+
+    if raw.as_bytes().contains(&0) {
+        return Err(ApiError::bad("File path contains NUL"));
+    }
+    let canonical_root = dunce::canonicalize(root)
+        .map_err(|_| ApiError::conflict(format!("Worker {place} directory is unavailable")))?;
+    if !canonical_root.is_dir() {
+        return Err(ApiError::conflict(format!(
+            "Worker {place} directory is unavailable"
+        )));
+    }
+
+    let requested = Path::new(raw);
+    let candidate = if requested.is_absolute() {
+        if requested
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(ApiError::bad(format!(
+                "Path traversal (..) is not allowed; file must be inside your {place}"
+            )));
+        }
+        requested.to_path_buf()
+    } else {
+        let rel = crate::workspace_io::safe_relative(raw).map_err(|_| {
+            ApiError::bad(format!(
+                "File path is outside your {place} (path traversal is not allowed)"
+            ))
+        })?;
+        if rel.as_os_str().is_empty() {
+            return Err(ApiError::bad(format!(
+                "File path must name a file inside your {place}"
+            )));
+        }
+        canonical_root.join(rel)
+    };
+
+    let canonical = match dunce::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Check the nearest existing ancestor first so out-of-bounds paths
+            // always report a scope error rather than "not found".
+            let mut ancestor = candidate.as_path();
+            while !ancestor.exists() {
+                let Some(parent) = ancestor.parent() else {
+                    return Err(ApiError::bad(format!("File path is outside your {place}")));
+                };
+                if parent == ancestor {
+                    return Err(ApiError::bad(format!("File path is outside your {place}")));
+                }
+                ancestor = parent;
+            }
+            let canonical_ancestor = dunce::canonicalize(ancestor)
+                .map_err(|_| ApiError::bad(format!("File path is outside your {place}")))?;
+            if !canonical_ancestor.starts_with(&canonical_root) {
+                return Err(ApiError::bad(format!("File path is outside your {place}")));
+            }
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(ApiError::bad(format!(
+                    "Symlink target does not exist or is outside your {place}"
+                )));
+            }
+            return Err(ApiError::bad(format!(
+                "File not found in your {place}: {raw}"
+            )));
+        }
+        Err(_) => {
+            return Err(ApiError::bad(format!("File path is outside your {place}")));
+        }
+    };
+
+    if !canonical.starts_with(&canonical_root) {
+        return Err(ApiError::bad(format!("File path is outside your {place}")));
+    }
+    let relative = canonical
+        .strip_prefix(&canonical_root)
+        .map_err(|_| ApiError::bad(format!("File path is outside your {place}")))?;
+    if relative.as_os_str().is_empty() {
+        return Err(ApiError::bad("File path must name a file, not a directory"));
+    }
+    if crate::workspace_io::is_protected_path(relative) {
+        return Err(ApiError::bad("Protected path cannot be opened"));
+    }
+    if let Ok(lexical_rel) = candidate.strip_prefix(&canonical_root)
+        && crate::workspace_io::is_protected_path(lexical_rel)
+    {
+        return Err(ApiError::bad("Protected path cannot be opened"));
+    }
+    if !canonical.is_file() {
+        return Err(ApiError::bad("File path must name a file, not a directory"));
+    }
+
+    Ok(relative.to_string_lossy().replace('\\', "/"))
+}
+
 pub async fn show(state: &AppState, caller: Caller, arguments: &Value) -> Result<Value, ApiError> {
     let me = own_session(state, caller, "tendly_show").await?;
+    let is_worker =
+        crate::agent_roles::role_of(state, caller).await? == Some(tendly_domain::AgentRole::Worker);
     let target = if let Some(file) = text(arguments, "file") {
         let line = arguments.get("line").and_then(Value::as_u64);
-        json!({ "kind": "file", "workspace_id": me.workspace_id, "path": file, "line": line, "checkout": me.checkout_path })
+        if is_worker {
+            let workspace_id = me.workspace_id;
+            let (root, place) = match me.checkout_path.as_deref().filter(|path| !path.is_empty()) {
+                Some(checkout) => (std::path::PathBuf::from(checkout), "worktree"),
+                None => {
+                    let workspace = db(state, move |s| s.get_workspace(workspace_id))
+                        .await?
+                        .ok_or_else(|| ApiError::missing("Workspace"))?;
+                    (std::path::PathBuf::from(workspace.root_path), "workspace")
+                }
+            };
+            let raw = file.to_owned();
+            let resolved =
+                tokio::task::spawn_blocking(move || resolve_worker_file(&root, &raw, place))
+                    .await
+                    .map_err(ApiError::internal)??;
+            json!({
+                "kind": "file",
+                "workspace_id": me.workspace_id,
+                "path": resolved,
+                "line": line,
+                "checkout": me.checkout_path,
+                "exact": true,
+            })
+        } else {
+            json!({ "kind": "file", "workspace_id": me.workspace_id, "path": file, "line": line, "checkout": me.checkout_path })
+        }
     } else if arguments.get("changes").and_then(Value::as_bool) == Some(true) {
         json!({ "kind": "changes", "workspace_id": me.workspace_id, "checkout": me.checkout_path })
     } else if text(arguments, "session_id").is_some() {
         let id = session_id(arguments)?;
         if id != me.id {
+            if is_worker {
+                return Err(ApiError::bad("A worker can only open its own session"));
+            }
             child(state, me.id, id).await?;
         }
         json!({ "kind": "session", "session_id": id })

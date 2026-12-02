@@ -368,8 +368,9 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
             message.push_str(&format!("- {}{how}\n", condition.label));
         }
     }
-    message
-        .push_str("\nReport with tendly_report as you go, and with state ready when it is done.");
+    message.push_str(
+        "\nReport with tendly_report as you go, and with state ready when it is done. When delivering files for the person to inspect, you can open them in Tendly with tendly_show.",
+    );
     message
 }
 

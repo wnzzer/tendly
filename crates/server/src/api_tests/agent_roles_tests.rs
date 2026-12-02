@@ -208,12 +208,26 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
     let tools = tools_of(&f, &token).await;
     let mut listed = names(&tools);
     listed.sort();
-    assert_eq!(listed, ["tendly_report", "tendly_status", "tendly_usage"]);
+    assert_eq!(
+        listed,
+        [
+            "tendly_report",
+            "tendly_show",
+            "tendly_status",
+            "tendly_usage"
+        ]
+    );
     assert!(
         tools["instructions"]
             .as_str()
             .unwrap()
             .contains("Call tendly_report")
+    );
+    assert!(
+        tools["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("tendly_show")
     );
     let refused = agent_call(&f, &token, "tendly_list", json!({"what":"sessions"})).await;
     assert_eq!(refused["isError"], true);
@@ -442,4 +456,287 @@ async fn a_turn_counts_as_reported_only_for_a_report_made_during_it() {
     assert!(!interrupted.reported && !interrupted.reminded);
     let failed = turn("failed", false).await;
     assert!(!failed.reported && !failed.reminded);
+}
+
+#[tokio::test]
+async fn a_worker_can_show_only_files_and_views_inside_its_own_worktree() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let repo = f.path.join("repo");
+    fs::write(repo.join("README.md"), "# main repo\n").unwrap();
+    for args in [
+        vec!["checkout", "-qb", "main"],
+        vec!["add", "README.md"],
+        vec!["commit", "-q", "-m", "initial"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let trees = f.path.join("repo.worktrees");
+    let worker_tree = trees.join("worker-a");
+    let other_tree = trees.join("worker-b");
+    for (tree, branch) in [(&worker_tree, "worker-a"), (&other_tree, "worker-b")] {
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    tree.to_str().unwrap(),
+                    "main",
+                ])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Minimal valid 1x1 PNG bytes.
+    const PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::create_dir_all(worker_tree.join("shots")).unwrap();
+    fs::write(worker_tree.join("shots/preview.png"), PNG).unwrap();
+    fs::write(worker_tree.join("shot.png"), PNG).unwrap();
+    fs::create_dir_all(worker_tree.join("src")).unwrap();
+    fs::write(worker_tree.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(other_tree.join("secret.png"), PNG).unwrap();
+    let outside = f.path.join("outside.txt");
+    fs::write(&outside, "secret\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(repo.join("README.md"), worker_tree.join("leak.md")).unwrap();
+        std::os::unix::fs::symlink(
+            f.path.join("missing-outside.png"),
+            worker_tree.join("dangling.png"),
+        )
+        .unwrap();
+    }
+
+    let workspace = f
+        .state
+        .store
+        .create_workspace("repo", repo.to_str().unwrap())
+        .unwrap();
+    let worker = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Codex, "worker-a")
+        .unwrap();
+    let other = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Codex, "other")
+        .unwrap();
+    let plain_worker = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Codex, "plain-worker")
+        .unwrap();
+    f.state
+        .store
+        .set_session_role(worker.id, Some(AgentRole::Worker))
+        .unwrap();
+    f.state
+        .store
+        .set_session_role(plain_worker.id, Some(AgentRole::Worker))
+        .unwrap();
+    let worker_tree_str = worker_tree.to_str().unwrap().to_owned();
+    f.state
+        .store
+        .set_session_checkout(
+            worker.id,
+            Some(&worker_tree_str),
+            Some("worker-a"),
+            Some("main"),
+            "worktree",
+        )
+        .unwrap();
+    let worker = f.state.store.get_session(worker.id).unwrap().unwrap();
+    let token = running(&f, &worker).await;
+    let mut events = f.state.activity.subscribe();
+
+    // 1. Relative PNG inside worktree: resolves with the worker's checkout and serves as image/png.
+    let shown = agent_call(
+        &f,
+        &token,
+        "tendly_show",
+        json!({"file": "shots/preview.png"}),
+    )
+    .await;
+    assert_eq!(shown["isError"], false, "{shown}");
+    let event = next_event(&mut events, "show").await;
+    assert_eq!(event["target"]["kind"], "file");
+    assert_eq!(event["target"]["workspace_id"], workspace.id.to_string());
+    assert_eq!(event["target"]["path"], "shots/preview.png");
+    assert_eq!(event["target"]["checkout"], worker_tree_str);
+    assert_eq!(event["target"]["exact"], true);
+
+    let asset_uri = format!(
+        "/api/workspaces/{}/asset?path={}&checkout={}",
+        workspace.id,
+        url_escape(event["target"]["path"].as_str().unwrap()),
+        url_escape(event["target"]["checkout"].as_str().unwrap()),
+    );
+    let response = f
+        .app()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&asset_uri)
+                .header("host", "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], PNG);
+
+    // 2. Root-level `./shot.png` and absolute path inside worktree normalize to clean relative paths.
+    let shown = agent_call(&f, &token, "tendly_show", json!({"file": "./shot.png"})).await;
+    assert_eq!(shown["isError"], false, "{shown}");
+    let event = next_event(&mut events, "show").await;
+    assert_eq!(event["target"]["path"], "shot.png");
+    assert_eq!(event["target"]["checkout"], worker_tree_str);
+    assert_eq!(event["target"]["exact"], true);
+
+    let abs_inside = worker_tree.join("src/lib.rs").to_str().unwrap().to_owned();
+    let shown = agent_call(
+        &f,
+        &token,
+        "tendly_show",
+        json!({"file": abs_inside, "line": 1}),
+    )
+    .await;
+    assert_eq!(shown["isError"], false, "{shown}");
+    let event = next_event(&mut events, "show").await;
+    assert_eq!(event["target"]["path"], "src/lib.rs");
+    assert_eq!(event["target"]["line"], 1);
+    assert_eq!(event["target"]["checkout"], worker_tree_str);
+    assert_eq!(event["target"]["exact"], true);
+
+    // 3. Out-of-bounds, symlink escape, protected, directory, and missing paths are refused cleanly.
+    let mut refused_paths = vec![
+        "../repo/README.md".to_owned(),
+        "shots/../../outside.txt".to_owned(),
+        repo.join("README.md").to_str().unwrap().to_owned(),
+        other_tree.join("secret.png").to_str().unwrap().to_owned(),
+        outside.to_str().unwrap().to_owned(),
+        f.path
+            .join("no-such-outside.png")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        ".git".to_owned(),
+        "shots".to_owned(),
+        ".".to_owned(),
+        "shots/missing.png".to_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        refused_paths.push("leak.md".to_owned());
+        refused_paths.push("dangling.png".to_owned());
+    }
+    for bad in refused_paths {
+        let result = agent_call(&f, &token, "tendly_show", json!({"file": bad})).await;
+        assert_eq!(
+            result["isError"], true,
+            "expected error for {bad}: {result}"
+        );
+        let message = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(!message.is_empty(), "expected clear error for {bad}");
+    }
+
+    // 4. Git changes open the worker's own worktree.
+    let shown = agent_call(&f, &token, "tendly_show", json!({"changes": true})).await;
+    assert_eq!(shown["isError"], false, "{shown}");
+    let event = next_event(&mut events, "show").await;
+    assert_eq!(event["target"]["kind"], "changes");
+    assert_eq!(event["target"]["workspace_id"], workspace.id.to_string());
+    assert_eq!(event["target"]["checkout"], worker_tree_str);
+
+    // 5. Session view allows only the worker's own session, never another session.
+    let shown = agent_call(
+        &f,
+        &token,
+        "tendly_show",
+        json!({"session_id": worker.id.to_string()}),
+    )
+    .await;
+    assert_eq!(shown["isError"], false, "{shown}");
+    let event = next_event(&mut events, "show").await;
+    assert_eq!(event["target"]["kind"], "session");
+    assert_eq!(event["target"]["session_id"], worker.id.to_string());
+
+    let denied = agent_call(
+        &f,
+        &token,
+        "tendly_show",
+        json!({"session_id": other.id.to_string()}),
+    )
+    .await;
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert!(
+        denied["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("own session"),
+        "{denied}"
+    );
+
+    // 6. A non-isolated worker is scoped to the workspace directory, not outside it.
+    let plain_token = running(&f, &plain_worker).await;
+    let shown = agent_call(
+        &f,
+        &plain_token,
+        "tendly_show",
+        json!({"file": "README.md"}),
+    )
+    .await;
+    assert_eq!(shown["isError"], false, "{shown}");
+    let event = next_event(&mut events, "show").await;
+    assert_eq!(event["target"]["path"], "README.md");
+    assert!(event["target"]["checkout"].is_null());
+    assert_eq!(event["target"]["exact"], true);
+
+    let escaped = agent_call(
+        &f,
+        &plain_token,
+        "tendly_show",
+        json!({"file": outside.to_str().unwrap()}),
+    )
+    .await;
+    assert_eq!(escaped["isError"], true, "{escaped}");
+
+    f.state.runtime.stop(&worker.id.to_string()).await.unwrap();
+    f.state
+        .runtime
+        .stop(&plain_worker.id.to_string())
+        .await
+        .unwrap();
 }

@@ -375,6 +375,7 @@ async function agentShow(target: ShowTarget) {
       path: target.path,
       line: target.line ?? undefined,
       checkout: target.checkout,
+      exact: target.exact,
     });
   else if (target.kind === "changes") openChanges(target.workspace_id, target.checkout ?? null);
   else {
@@ -665,16 +666,18 @@ function fileMoved(id: string, checkout: string | null, from: string, to: string
  */
 async function openReference(
   id: string,
-  reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
+  reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string; exact?: boolean },
 ) {
   const workspace = workspaces.value.find(item => item.id === id);
   if (!workspace) return;
   const knownCheckouts = sessions.value.flatMap(session =>
     session.checkout_path ? [{ workspaceId: session.workspace_id, checkout: session.checkout_path }] : [],
   );
-  const cwdResolved = resolveWithTerminalCwd(reference.path, reference.cwd, reference.checkout ?? workspace.root_path);
+  const cwdResolved = reference.exact
+    ? { path: reference.path, fallbackPath: undefined }
+    : resolveWithTerminalCwd(reference.path, reference.cwd, reference.checkout ?? workspace.root_path);
   let target = resolveReference(
-    { path: cwdResolved.path, checkout: reference.checkout },
+    { path: cwdResolved.path, checkout: reference.checkout, exact: reference.exact },
     workspace,
     workspaces.value,
     knownCheckouts,

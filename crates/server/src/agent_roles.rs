@@ -18,7 +18,12 @@ use tendly_persistence::NewReport;
 
 /// The tools each role gets. An ordinary session gets every tool but these
 /// roles' own.
-const WORKER_TOOLS: [&str; 3] = ["tendly_status", "tendly_report", "tendly_usage"];
+const WORKER_TOOLS: [&str; 4] = [
+    "tendly_status",
+    "tendly_report",
+    "tendly_usage",
+    "tendly_show",
+];
 /// The brain chooses where work runs, so it also reads and keeps up endpoints
 /// and their balances. A change to either is still the person's to confirm.
 const BRAIN_TOOLS: [&str; 7] = [
@@ -46,6 +51,7 @@ You are a worker in work Tendly supervises: you were given one piece of it, and 
 - Keep `summary` to a sentence or two. Put the rest (files, commands you ran and their results) in `detail`.
 - Do only the work you were given. Work you find outside it goes in a report, not into your changes.
 - tendly_status tells you your directory and branch. Commit your work there; do not switch branches, make worktrees or rewrite history.
+- When delivering files for the person to inspect (such as screenshots or generated artifacts), you can open them in the Tendly window with tendly_show; paths must stay inside your worktree.
 - Never ask the person to paste an API key into the conversation.";
 
 pub const BRAIN_INSTRUCTIONS: &str = "\

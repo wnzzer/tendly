@@ -38,6 +38,16 @@ test("a path inside the workspace or its checkout opens relative to it", () => {
     checkout: "/work/app.worktrees/feat",
     name: "a.ts",
   });
+  // An exact path verified by the server (e.g. a worker's tendly_show) opens directly in its checkout, even at the root.
+  assert.deepEqual(
+    resolveReference({ path: "shot.png", checkout: "/work/app.worktrees/feat", exact: true }, app, all),
+    {
+      kind: "workspace",
+      workspaceId: "app",
+      checkout: "/work/app.worktrees/feat",
+      path: "shot.png",
+    },
+  );
   // An absolute path into the workspace directory opens there, even from a worktree session.
   assert.deepEqual(resolveReference({ path: "/work/app/b.ts", checkout: "/work/app.worktrees/feat" }, app, all), {
     kind: "workspace",
