@@ -395,3 +395,93 @@ export function acceptanceDetail(condition: Acceptance): string {
   if (condition.kind === "file") return condition.path ?? "";
   return "";
 }
+
+export interface RequirementSummary {
+  count: number;
+  active: number;
+  draft: number;
+  label: string;
+  detail: string;
+  estimate: number | null;
+  segments: { stage: SegmentStage; count: number; share: number }[];
+}
+
+/**
+ * Single-line summary for the progress strip above the super agent's chat:
+ * empty state for 0, the requirement's own title for 1, and a compact count
+ * breakdown with aggregated progress for multiple open requirements.
+ */
+export function requirementSummary(
+  openViews: readonly RequirementView[],
+  t: (key: string, values?: Record<string, string | number>) => string,
+): RequirementSummary {
+  const count = openViews.length;
+  if (count === 0) {
+    return {
+      count: 0,
+      active: 0,
+      draft: 0,
+      label: t("No open requirements"),
+      detail: "",
+      estimate: null,
+      segments: [],
+    };
+  }
+  if (count === 1) {
+    const view = openViews[0];
+    const isDraft = view.requirement.status === "draft";
+    return {
+      count: 1,
+      active: isDraft ? 0 : 1,
+      draft: isDraft ? 1 : 0,
+      label: view.requirement.title,
+      detail: isDraft ? t("Draft") : `${Math.round(view.progress.estimate * 100)}%`,
+      estimate: isDraft ? null : view.progress.estimate,
+      segments: segments(view.progress),
+    };
+  }
+  let active = 0;
+  let draft = 0;
+  let totalTickets = 0;
+  let delivered = 0;
+  let weightedEstimate = 0;
+  let estimateWeight = 0;
+  const stages: Partial<Record<TicketStage, number>> = {};
+  for (const view of openViews) {
+    if (view.requirement.status === "draft") draft++;
+    else {
+      active++;
+      const weight = Math.max(1, view.progress.tickets);
+      weightedEstimate += view.progress.estimate * weight;
+      estimateWeight += weight;
+    }
+    totalTickets += view.progress.tickets;
+    delivered += view.progress.delivered;
+    for (const [stage, n] of Object.entries(view.progress.stages) as [TicketStage, number | undefined][]) {
+      if (n) stages[stage] = (stages[stage] ?? 0) + n;
+    }
+  }
+  const parts = [t("{count} requirements", { count })];
+  if (active > 0) parts.push(t("{count} in progress", { count: active }));
+  if (draft > 0) parts.push(t("{count} draft", { count: draft }));
+  const estimate = estimateWeight > 0 ? weightedEstimate / estimateWeight : null;
+  const aggregated: Progress = {
+    tickets: totalTickets,
+    delivered,
+    stages,
+    estimate: estimate ?? 0,
+    critical_path: [],
+    off_path: [],
+    acceptance: { met: 0, total: 0 },
+    requirement_acceptance: { met: 0, total: 0 },
+  };
+  return {
+    count,
+    active,
+    draft,
+    label: parts.join(" · "),
+    detail: estimate === null ? "" : `${Math.round(estimate * 100)}%`,
+    estimate,
+    segments: segments(aggregated),
+  };
+}
