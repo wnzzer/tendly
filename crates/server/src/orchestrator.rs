@@ -1536,3 +1536,1610 @@ async fn restart(
                 base: old.checkout_base.clone(),
             })
     });
+<<<<<<< HEAD
+=======
+    let brain = crate::session_record(state, requirement.brain_session_id).await?;
+>>>>>>> tendly/branchflow-cherry-pick-test
+    let mut next = ticket.clone();
+    next.provider = provider;
+    next.endpoint_id = Some(endpoint);
+    next.model = model.clone();
+    let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
+    let mut prompt = crate::scheduler::task_message(&requirement, &next);
+    prompt.push_str(&format!(
+        "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
+        reason.as_deref().map(|reason| format!(" ({reason})")).unwrap_or_default(),
+        match (&reused, previous.as_ref().and_then(|old| old.checkout_path.as_ref())) {
+            (Some(reused), _) => format!(
+                "Its work is in this checkout, {}{}.",
+                reused.path,
+                reused.branch.as_deref().map(|branch| format!(" on branch {branch}")).unwrap_or_default()
+            ),
+            _ => "Its work, if any, is in this directory.".to_owned(),
+        }
+    ));
+    let start = crate::agent_sessions::Start {
+        provider,
+        prompt,
+        title: format!("{} · {}", ticket.key, ticket.title),
+        isolated: reused.is_none() && ticket.isolated,
+        branch: None,
+        keep: true,
+        endpoint_id: Some(endpoint.to_string()),
+        model: model.clone(),
+        ticket_git: if reused.is_none() {
+            crate::ticket_git::prepare(state, &ticket).await?
+        } else {
+            None
+        },
+        checkout: reused,
+    };
+    let (brain_id, by) = (requirement.brain_session_id, by.to_owned());
+    let from = (ticket.session_id, ticket.provider, ticket.endpoint_id);
+    let started = crate::agent_sessions::start_in(
+        state,
+        ticket.workspace_id,
+        start,
+        None,
+<<<<<<< HEAD
+        None,
+=======
+        who,
+>>>>>>> tendly/branchflow-cherry-pick-test
+        |session| async move {
+            db(state, move |store| {
+                store.set_session_role(session, Some(tendly_domain::AgentRole::Worker))?;
+                store.set_agent_parent(session, brain_id)
+            })
+            .await?;
+            let _change = CHANGES.lock().await;
+            let mut current = ticket_record(state, id).await?;
+            if current.stage != TicketStage::Running || current.session_id != from.0 {
+                db(state, move |store| store.delete_session(session)).await?;
+                return Err(ApiError::conflict("The ticket changed while restarting"));
+            }
+            current.restarts.push(tendly_domain::Restart {
+                from_session_id: from.0,
+                from_provider: from.1,
+                from_endpoint_id: from.2,
+                to_session_id: session,
+                to_provider: provider,
+                to_endpoint_id: Some(endpoint),
+                by,
+                reason,
+                at: Utc::now(),
+            });
+            current.session_id = Some(session);
+            current.provider = provider;
+            current.endpoint_id = Some(endpoint);
+            current.model = model;
+            current.stall = None;
+            save_ticket(state, current).await?;
+            Ok(())
+        },
+    )
+    .await;
+    crate::scheduler::wake();
+    started?;
+    ticket_record(state, id).await
+}
+
+/// The person moves a started ticket to another client or endpoint.
+async fn restart_route(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    // No body, or `null`: every default.
+    let to: RestartInput = if body.iter().all(u8::is_ascii_whitespace) {
+        RestartInput::default()
+    } else {
+        serde_json::from_slice::<Option<RestartInput>>(&body)
+            .map_err(|error| ApiError::bad(error.to_string()))?
+            .unwrap_or_default()
+    };
+    let ticket = restart(&state, id, to, "person").await?;
+    let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// Endpoints that get no new tickets now, and until when.
+async fn list_holds() -> Json<Value> {
+    Json(json!({ "holds": crate::stall::holds() }))
+}
+
+/// The person says an endpoint works again.
+async fn release_hold(Path(id): Path<Uuid>) -> Json<Value> {
+    Json(json!({ "released": crate::stall::release(id) }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckInput {
+    met: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct AcceptInput {
+    /// Override any unmet automated/review conditions as manually passed by the person.
+    #[serde(default)]
+    force: bool,
+}
+
+/// `{"met": false}` takes a tick back; no body, or `null`, sets it.
+fn met_from(body: &[u8]) -> Result<bool, ApiError> {
+    match serde_json::from_slice::<Option<CheckInput>>(body) {
+        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(true),
+        Ok(input) => Ok(input.is_none_or(|input| input.met)),
+        Err(error) => Err(ApiError::bad(error.to_string())),
+    }
+}
+
+/// `{"force": true}` overrides remaining unmet conditions; empty or `null` is normal accept.
+fn accept_from(body: &[u8]) -> Result<AcceptInput, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(AcceptInput::default());
+    }
+    match serde_json::from_slice::<Option<AcceptInput>>(body) {
+        Ok(input) => Ok(input.unwrap_or_default()),
+        Err(error) => Err(ApiError::bad(error.to_string())),
+    }
+}
+
+/// The person marks any condition met or not. Marking a command/file/review
+/// condition met records `manual = true` so overrides are visible and not
+/// overwritten by an in-flight automated check.
+fn tick(conditions: &mut [Acceptance], index: usize, met: bool) -> Result<(), ApiError> {
+    let condition = conditions
+        .get_mut(index)
+        .ok_or_else(|| ApiError::missing("Condition"))?;
+    let now = Utc::now();
+    condition.met = met;
+    condition.met_at = met.then_some(now);
+    condition.status = if met {
+        AcceptanceStatus::Passed
+    } else {
+        AcceptanceStatus::Pending
+    };
+    condition.manual = met && condition.check != AcceptanceCheck::Person;
+    condition.judged_by = met.then_some(Judge::Person);
+    if met {
+        condition.checked_at = Some(now);
+    }
+    Ok(())
+}
+
+async fn check_requirement(
+    State(state): State<AppState>,
+    Path((id, index)): Path<(RequirementId, usize)>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    {
+        let _change = CHANGES.lock().await;
+        let met = met_from(&body)?;
+        let (mut requirement, _) = load(&state, id).await?;
+        tick(&mut requirement.acceptance, index, met)?;
+        save_requirement(&state, requirement).await?;
+        settle(&state, id).await?;
+    }
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+async fn check_ticket(
+    State(state): State<AppState>,
+    Path((id, index)): Path<(TicketId, usize)>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (requirement, delivered) = {
+        let _change = CHANGES.lock().await;
+        let met = met_from(&body)?;
+        let mut ticket = ticket_record(&state, id).await?;
+        tick(&mut ticket.acceptance, index, met)?;
+        let requirement = ticket.requirement_id;
+        let ticket = save_ticket(&state, ticket).await?;
+        let delivered = deliver_if_met(&state, ticket).await?;
+        if delivered {
+            settle(&state, requirement).await?;
+        }
+        (requirement, delivered)
+    };
+    if delivered {
+        maybe_evaluate_requirement(&state, requirement).await?;
+    }
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, requirement).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// The person accepts what a ticket handed over: each of their conditions
+/// on it is met, any unmet automated checks are re-evaluated (or overridden
+/// when `force: true`), and it is delivered once every condition is met.
+async fn accept(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let input = accept_from(&body)?;
+    let (requirement, needs_eval, delivered) = {
+        let _change = CHANGES.lock().await;
+        let mut ticket = ticket_record(&state, id).await?;
+        if ticket.stage != TicketStage::Review {
+            return Err(ApiError::conflict(format!(
+                "Ticket {} is not waiting for acceptance",
+                ticket.key
+            )));
+        }
+        let now = Utc::now();
+        for condition in &mut ticket.acceptance {
+            if !condition.met && (input.force || condition.check == AcceptanceCheck::Person) {
+                condition.met = true;
+                condition.met_at = Some(now);
+                condition.status = AcceptanceStatus::Passed;
+                condition.checked_at = Some(now);
+                condition.judged_by = Some(Judge::Person);
+                if condition.check != AcceptanceCheck::Person {
+                    condition.manual = true;
+                }
+            }
+        }
+        let requirement = ticket.requirement_id;
+        let ticket = save_ticket(&state, ticket).await?;
+        let delivered = deliver_if_met(&state, ticket.clone()).await?;
+        let needs_eval = !delivered
+            && !input.force
+            && ticket.acceptance.iter().any(|c| {
+                !c.met
+                    && matches!(
+                        c.check,
+                        AcceptanceCheck::File { .. } | AcceptanceCheck::Command { .. }
+                    )
+            });
+        if delivered {
+            settle(&state, requirement).await?;
+        }
+        (requirement, needs_eval, delivered)
+    };
+    if needs_eval {
+        evaluate_ticket(&state, id, false).await?;
+    } else if delivered {
+        maybe_evaluate_requirement(&state, requirement).await?;
+    }
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, requirement).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+async fn recheck_ticket(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+) -> Result<Json<Value>, ApiError> {
+    let requirement_id = {
+        let _change = CHANGES.lock().await;
+        let ticket = ticket_record(&state, id).await?;
+        let (requirement, _) = load(&state, ticket.requirement_id).await?;
+        if requirement.status != RequirementStatus::Active {
+            return Err(ApiError::conflict(
+                "Only an active requirement can run acceptance checks",
+            ));
+        }
+        if matches!(
+            ticket.stage,
+            TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
+        ) {
+            return Err(ApiError::conflict(format!(
+                "Ticket {} cannot be rechecked in stage {:?}",
+                ticket.key, ticket.stage
+            )));
+        }
+        ticket.requirement_id
+    };
+    evaluate_ticket(&state, id, true).await?;
+    crate::verifier::review(&state, id).await;
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, requirement_id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+async fn recheck_requirement(
+    State(state): State<AppState>,
+    Path(id): Path<RequirementId>,
+) -> Result<Json<Value>, ApiError> {
+    {
+        let _change = CHANGES.lock().await;
+        let (requirement, _) = load(&state, id).await?;
+        if requirement.status != RequirementStatus::Active {
+            return Err(ApiError::conflict(
+                "Only an active requirement can run acceptance checks",
+            ));
+        }
+    }
+    evaluate_requirement(&state, id, true).await?;
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// A condition was met outside a check run (the verifier's review): deliver
+/// the ticket if that was the last, and what follows from it.
+pub(crate) async fn condition_met(state: &AppState, ticket: Ticket) -> Result<(), ApiError> {
+    let requirement = ticket.requirement_id;
+    let delivered = {
+        let _change = CHANGES.lock().await;
+        let current = ticket_record(state, ticket.id).await?;
+        let delivered = deliver_if_met(state, current).await?;
+        if delivered {
+            settle(state, requirement).await?;
+        }
+        delivered
+    };
+    if delivered {
+        maybe_evaluate_requirement(state, requirement).await?;
+    }
+    Ok(())
+}
+
+async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, ApiError> {
+    if ticket.stage == TicketStage::Review && ticket.acceptance.iter().all(|c| c.met) {
+        ticket.stage = TicketStage::Delivered;
+        save_ticket(state, ticket).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CheckTarget {
+    Ticket(TicketId),
+    Requirement(RequirementId),
+}
+
+static RUNNING_CHECKS: StdMutex<Option<HashSet<CheckTarget>>> = StdMutex::new(None);
+
+fn try_claim_check(target: CheckTarget) -> bool {
+    RUNNING_CHECKS
+        .lock()
+        .expect("running checks")
+        .get_or_insert_with(HashSet::new)
+        .insert(target)
+}
+
+fn release_check(target: CheckTarget) {
+    if let Some(set) = RUNNING_CHECKS.lock().expect("running checks").as_mut() {
+        set.remove(&target);
+    }
+}
+
+fn is_check_running(target: CheckTarget) -> bool {
+    RUNNING_CHECKS
+        .lock()
+        .expect("running checks")
+        .as_ref()
+        .is_some_and(|set| set.contains(&target))
+}
+
+struct CheckGuard(CheckTarget);
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        release_check(self.0);
+    }
+}
+
+#[derive(Clone)]
+struct CheckContext {
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+    env_remove: Vec<String>,
+}
+
+fn build_check_env(
+    state: &AppState,
+    session: Option<&Session>,
+    cwd: &FsPath,
+) -> Result<CheckContext, ApiError> {
+    let mut env = BTreeMap::new();
+    let env_remove: Vec<String> = crate::bridge::tendly_secrets()
+        .chain(crate::bridge::host_client_session())
+        .chain(
+            std::env::vars()
+                .map(|(key, _)| key)
+                .filter(|key| key.starts_with("GIT_")),
+        )
+        .collect();
+    if let Some(session) = session {
+        if let Some(proxy) = session
+            .endpoint_snapshot
+            .as_ref()
+            .and_then(|profile| profile.proxy_url.as_deref())
+        {
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                env.insert(key.into(), proxy.to_owned());
+            }
+            for key in ["NO_PROXY", "no_proxy"] {
+                env.insert(key.into(), String::new());
+            }
+        }
+        let main_model = session
+            .endpoint_snapshot
+            .as_ref()
+            .and_then(crate::providers::resolve_model);
+        let main_context = main_model
+            .as_deref()
+            .and_then(|model| crate::model_limits::context_override(&state.state_dir, model));
+        let mut spec = tendly_runtime::SpawnSpec {
+            program: String::new(),
+            args: Vec::new(),
+            cwd: cwd.to_path_buf(),
+            env,
+            env_remove,
+        };
+        crate::environment::apply(
+            &mut spec,
+            &session.environment,
+            &state.state_dir,
+            crate::environment::Launch {
+                main_model: main_model.as_deref(),
+                main_context,
+            },
+        )?;
+        spec.env_remove.retain(|key| !spec.env.contains_key(key));
+        return Ok(CheckContext {
+            cwd: spec.cwd,
+            env: spec.env,
+            env_remove: spec.env_remove,
+        });
+    }
+    Ok(CheckContext {
+        cwd: cwd.to_path_buf(),
+        env,
+        env_remove,
+    })
+}
+
+async fn ticket_check_context(state: &AppState, ticket: &Ticket) -> Result<CheckContext, ApiError> {
+    let session = match ticket.session_id {
+        Some(sid) => db(state, move |store| store.get_session(sid)).await?,
+        None => None,
+    };
+    let cwd = match &session {
+        Some(session) => crate::checkouts::session_cwd(state, session).await?,
+        None => crate::root(state, ticket.workspace_id).await?,
+    };
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || build_check_env(&state, session.as_ref(), &cwd))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn requirement_check_context(
+    state: &AppState,
+    requirement: &Requirement,
+    index: usize,
+) -> Result<CheckContext, ApiError> {
+    let brain = crate::session_record(state, requirement.brain_session_id).await?;
+    let workspace = requirement.acceptance[index].workspace.as_deref();
+    let workspace = resolve_workspace(state, workspace).await?;
+    let cwd = crate::root(state, workspace).await?;
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || build_check_env(&state, Some(&brain), &cwd))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+/// Check that `relative` names an existing file or directory inside `checkout`,
+/// refusing absolute paths, `..` traversal, and symlinks resolving outside.
+fn check_file_path(checkout: &FsPath, relative: &str) -> (bool, Option<String>) {
+    if relative.trim().is_empty() || relative.as_bytes().contains(&0) {
+        return (false, Some(format!("Invalid path: {relative}")));
+    }
+    let canonical_root = match dunce::canonicalize(checkout) {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => return (false, Some("Checkout root is not a directory".to_owned())),
+        Err(error) => {
+            return (
+                false,
+                Some(format!("Checkout directory is unavailable: {error}")),
+            );
+        }
+    };
+    let path = FsPath::new(relative);
+    if path.is_absolute() {
+        return (
+            false,
+            Some(format!("Path escapes checkout directory: {relative}")),
+        );
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => clean.push(part),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return (
+                    false,
+                    Some(format!("Path escapes checkout directory: {relative}")),
+                );
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return (false, Some(format!("Invalid path: {relative}")));
+    }
+    let candidate = canonical_root.join(&clean);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(_) => match dunce::canonicalize(&candidate) {
+            Ok(canonical) if canonical.starts_with(&canonical_root) => (true, None),
+            Ok(_) => (
+                false,
+                Some(format!("Path escapes checkout directory: {relative}")),
+            ),
+            Err(error) => (false, Some(format!("Cannot resolve {relative}: {error}"))),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (false, Some(format!("File not found: {relative}")))
+        }
+        Err(error) => (false, Some(format!("Cannot inspect {relative}: {error}"))),
+    }
+}
+
+#[derive(Default)]
+struct TailBuf(String);
+
+impl TailBuf {
+    fn push(&mut self, text: &str) {
+        self.0.push_str(text);
+        if self.0.len() > CHECK_OUTPUT_TAIL * 2 {
+            let mut cut = self.0.len() - CHECK_OUTPUT_TAIL;
+            while !self.0.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.0.drain(..cut);
+        }
+    }
+    fn line(&mut self, text: impl AsRef<str>) {
+        if !self.0.is_empty() && !self.0.ends_with('\n') {
+            self.0.push('\n');
+        }
+        self.push(text.as_ref());
+    }
+    fn tail(&self) -> Option<String> {
+        let text: String = self
+            .0
+            .split_inclusive('\n')
+            .filter(|line| !crate::user_shell::is_job_control_notice(line))
+            .collect();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if text.len() <= CHECK_OUTPUT_TAIL {
+            return Some(trimmed.to_owned());
+        }
+        let mut cut = text.len() - CHECK_OUTPUT_TAIL;
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        Some(format!("…{}", text[cut..].trim_end()))
+    }
+}
+
+async fn run_shell_check(
+    run: &str,
+    ctx: &CheckContext,
+    timeout: Duration,
+) -> (bool, Option<String>) {
+    let shell = crate::user_shell::shell();
+    let mut std_cmd = crate::user_shell::command(&shell, run);
+    tendly_runtime::process::own_group(&mut std_cmd);
+    let mut process = tokio::process::Command::from(std_cmd);
+    for key in &ctx.env_remove {
+        process.env_remove(key);
+    }
+    for (key, value) in &ctx.env {
+        process.env(key, value);
+    }
+    process
+        .current_dir(&ctx.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(error) => return (false, Some(format!("Could not start {shell}: {error}"))),
+    };
+    let mut group = tendly_runtime::process::OwnedGroup::new(child.id());
+    let log = Arc::new(StdMutex::new(TailBuf::default()));
+    let read = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| {
+        let log = log.clone();
+        async move {
+            let Some(mut stream) = stream else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut buffer).await {
+                if n == 0 {
+                    break;
+                }
+                log.lock()
+                    .expect("check log")
+                    .push(&String::from_utf8_lossy(&buffer[..n]));
+            }
+        }
+    };
+    let stdout = child.stdout.take().map(|s| Box::new(s) as Box<_>);
+    let stderr = child.stderr.take().map(|s| Box::new(s) as Box<_>);
+    let finished = tokio::time::timeout(timeout, async {
+        tokio::join!(read(stdout), read(stderr));
+        child.wait().await
+    })
+    .await;
+    match finished {
+        Ok(Ok(status)) if status.success() => {
+            group.finish();
+            let tail = log.lock().expect("check log").tail();
+            (true, tail)
+        }
+        Ok(Ok(status)) => {
+            group.finish();
+            let mut buf = log.lock().expect("check log");
+            match status.code() {
+                Some(code) => buf.line(format!("Exited with code {code}.")),
+                None => buf.line(format!("Exited with {status}.")),
+            }
+            if status.code() == Some(COMMAND_NOT_FOUND) {
+                buf.line(COMMAND_NOT_FOUND_HINT);
+            }
+            (false, buf.tail())
+        }
+        Ok(Err(error)) => {
+            group.finish();
+            let mut buf = log.lock().expect("check log");
+            buf.line(error.to_string());
+            (false, buf.tail())
+        }
+        Err(_) => {
+            group.terminate();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            group.finish();
+            let _ = child.wait().await;
+            let mut buf = log.lock().expect("check log");
+            buf.line(format!("Timed out after {}s.", timeout.as_secs()));
+            (false, buf.tail())
+        }
+    }
+}
+
+fn check_detail(check: &AcceptanceCheck) -> String {
+    match check {
+        AcceptanceCheck::Command { run } => format!("command `{run}`"),
+        AcceptanceCheck::File { path } => format!("file `{path}`"),
+        AcceptanceCheck::Person => "person".to_owned(),
+        AcceptanceCheck::Review => "review".to_owned(),
+    }
+}
+
+/// Evaluate automated (`file` and `command`) acceptance conditions on a ticket.
+/// `file` checks run synchronously; `command` checks run in a background task
+/// so HTTP handlers and MCP calls never block. At most one command runner runs
+/// concurrently per ticket.
+pub async fn evaluate_ticket(
+    state: &AppState,
+    ticket_id: TicketId,
+    recheck_all: bool,
+) -> Result<(), ApiError> {
+    let (ticket, requirement, file_targets, cmd_targets) = {
+        let _change = CHANGES.lock().await;
+        let Some(ticket) = db(state, move |store| store.ticket(ticket_id)).await? else {
+            return Ok(());
+        };
+        let (requirement, _) = load(state, ticket.requirement_id).await?;
+        // Never run commands from an unapproved draft plan.
+        if requirement.status != RequirementStatus::Active
+            || matches!(
+                ticket.stage,
+                TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
+            )
+        {
+            return Ok(());
+        }
+        let mut files = Vec::new();
+        let mut cmds = Vec::new();
+        for (index, condition) in ticket.acceptance.iter().enumerate() {
+            let should_check = if recheck_all {
+                !condition.manual
+            } else {
+                !condition.met
+            };
+            if !should_check {
+                continue;
+            }
+            match &condition.check {
+                AcceptanceCheck::File { path } => files.push((index, path.clone())),
+                AcceptanceCheck::Command { run } => cmds.push((
+                    index,
+                    condition.run_as.clone().unwrap_or_else(|| run.clone()),
+                )),
+                AcceptanceCheck::Person | AcceptanceCheck::Review => {}
+            }
+        }
+        if files.is_empty() && cmds.is_empty() {
+            let delivered = deliver_if_met(state, ticket).await?;
+            if delivered {
+                settle(state, requirement.id).await?;
+            }
+            return Ok(());
+        }
+        (ticket, requirement, files, cmds)
+    };
+
+    let ctx = match ticket_check_context(state, &ticket).await {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            let reason = error.message;
+            let failures = {
+                let _change = CHANGES.lock().await;
+                let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await?
+                else {
+                    return Ok(());
+                };
+                if matches!(
+                    current.stage,
+                    TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
+                ) {
+                    return Ok(());
+                }
+                let now = Utc::now();
+                let mut failed = Vec::new();
+                for (index, _) in file_targets.iter().chain(cmd_targets.iter()) {
+                    if let Some(cond) = current.acceptance.get_mut(*index)
+                        && !cond.manual
+                    {
+                        cond.met = false;
+                        cond.met_at = None;
+                        cond.status = AcceptanceStatus::Failed;
+                        cond.checked_at = Some(now);
+                        cond.judged_by = Some(Judge::Tendly);
+                        cond.output = Some(reason.clone());
+                        failed.push(crate::scheduler::FailedCheckItem {
+                            label: cond.label.clone(),
+                            detail: check_detail(&cond.check),
+                            output: cond.output.clone(),
+                            analysis: None,
+                        });
+                    }
+                }
+                save_ticket(state, current).await?;
+                failed
+            };
+            if !failures.is_empty() {
+                crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
+                    id: 0,
+                    brain_session_id: requirement.brain_session_id,
+                    ticket_id: Some(ticket.id),
+                    key: Some(ticket.key.clone()),
+                    title: ticket.title.clone(),
+                    provider: Some(ticket.provider),
+                    failures,
+                });
+            }
+            return Ok(());
+        }
+    };
+
+    let file_results: Vec<(usize, bool, Option<String>)> = if file_targets.is_empty() {
+        Vec::new()
+    } else {
+        let cwd = ctx.cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            file_targets
+                .into_iter()
+                .map(|(index, path)| {
+                    let (ok, output) = check_file_path(&cwd, &path);
+                    (index, ok, output)
+                })
+                .collect()
+        })
+        .await
+        .map_err(ApiError::internal)?
+    };
+
+    let (delivered, spawn_commands, file_failures) = {
+        let _change = CHANGES.lock().await;
+        let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await? else {
+            return Ok(());
+        };
+        if matches!(
+            current.stage,
+            TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
+        ) {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let mut failed_files = Vec::new();
+        for (index, passed, output) in file_results {
+            if let Some(cond) = current.acceptance.get_mut(index)
+                && !cond.manual
+            {
+                cond.met = passed;
+                cond.met_at = passed.then_some(now);
+                cond.status = if passed {
+                    AcceptanceStatus::Passed
+                } else {
+                    AcceptanceStatus::Failed
+                };
+                cond.checked_at = Some(now);
+                cond.judged_by = Some(Judge::Tendly);
+                cond.output = output;
+                if !passed {
+                    failed_files.push(crate::scheduler::FailedCheckItem {
+                        label: cond.label.clone(),
+                        detail: check_detail(&cond.check),
+                        output: cond.output.clone(),
+                        analysis: None,
+                    });
+                }
+            }
+        }
+        let mut to_spawn: Vec<(usize, String)> = Vec::new();
+        if !cmd_targets.is_empty() && try_claim_check(CheckTarget::Ticket(ticket_id)) {
+            for (index, run) in cmd_targets {
+                if let Some(cond) = current.acceptance.get_mut(index)
+                    && !cond.manual
+                {
+                    if recheck_all {
+                        cond.met = false;
+                        cond.met_at = None;
+                    }
+                    // A new round: the verifier may ask for reruns again.
+                    cond.reruns = 0;
+                    cond.status = AcceptanceStatus::Running;
+                    to_spawn.push((index, run));
+                }
+            }
+            if to_spawn.is_empty() {
+                release_check(CheckTarget::Ticket(ticket_id));
+            }
+        }
+        let saved = save_ticket(state, current).await?;
+        let delivered = if to_spawn.is_empty() {
+            let delivered = deliver_if_met(state, saved).await?;
+            if delivered {
+                settle(state, requirement.id).await?;
+            }
+            delivered
+        } else {
+            false
+        };
+        (delivered, to_spawn, failed_files)
+    };
+
+    if !file_failures.is_empty() {
+        crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
+            id: 0,
+            brain_session_id: requirement.brain_session_id,
+            ticket_id: Some(ticket.id),
+            key: Some(ticket.key.clone()),
+            title: ticket.title.clone(),
+            provider: Some(ticket.provider),
+            failures: file_failures.clone(),
+        });
+    }
+
+    if delivered {
+        maybe_evaluate_requirement(state, requirement.id).await?;
+        crate::scheduler::wake();
+        return Ok(());
+    }
+
+    if !spawn_commands.is_empty() {
+        let state = state.clone();
+        let brain_id = requirement.brain_session_id;
+        let requirement_id = requirement.id;
+        let ticket_key = ticket.key.clone();
+        let ticket_title = ticket.title.clone();
+        let ticket_provider = ticket.provider;
+        tokio::spawn(async move {
+            let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
+            let mut failed_commands = Vec::new();
+            for (index, run) in spawn_commands {
+                match run_and_record(&state, ticket_id, &ctx, index, &run).await {
+                    None => return,
+                    Some(false) => failed_commands.push(index),
+                    Some(true) => {}
+                }
+            }
+            drop(guard);
+            let delivered = {
+                let _change = CHANGES.lock().await;
+                let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
+                else {
+                    return;
+                };
+                let delivered = deliver_if_met(&state, current).await.unwrap_or(false);
+                if delivered {
+                    let _ = settle(&state, requirement_id).await;
+                }
+                delivered
+            };
+            if delivered {
+                let _ = maybe_evaluate_requirement(&state, requirement_id).await;
+            } else if !file_failures.is_empty() || !failed_commands.is_empty() {
+                // A failed command goes to the verifier to triage first; what
+                // it cannot take reaches the brain now.
+                let untriaged = crate::verifier::triage(&state, ticket_id, &failed_commands).await;
+                let mut failures = file_failures;
+                failures.extend(untriaged);
+                if !failures.is_empty() {
+                    crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
+                        id: 0,
+                        brain_session_id: brain_id,
+                        ticket_id: Some(ticket_id),
+                        key: Some(ticket_key),
+                        title: ticket_title,
+                        provider: Some(ticket_provider),
+                        failures,
+                    });
+                }
+            }
+            crate::scheduler::wake();
+        });
+    }
+
+    Ok(())
+}
+
+/// Run one command condition of a ticket and record what its exit code says,
+/// as Tendly decided it. `None` when the ticket closed meanwhile; the
+/// person's own decision on the condition stands over the result.
+async fn run_and_record(
+    state: &AppState,
+    ticket_id: TicketId,
+    ctx: &CheckContext,
+    index: usize,
+    run: &str,
+) -> Option<bool> {
+    let timeout = crate::scheduler::check_timeout(state);
+    let (passed, output) = run_shell_check(run, ctx, timeout).await;
+    let _change = CHANGES.lock().await;
+    let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await else {
+        return None;
+    };
+    if matches!(
+        current.stage,
+        TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
+    ) {
+        return None;
+    }
+    let now = Utc::now();
+    let cond = current.acceptance.get_mut(index)?;
+    if cond.manual {
+        return Some(cond.met);
+    }
+    cond.met = passed;
+    cond.met_at = passed.then_some(now);
+    cond.status = if passed {
+        AcceptanceStatus::Passed
+    } else {
+        AcceptanceStatus::Failed
+    };
+    cond.checked_at = Some(now);
+    cond.judged_by = Some(Judge::Tendly);
+    cond.output = output;
+    let _ = save_ticket(state, current).await;
+    Some(passed)
+}
+
+/// The item a failed condition is reported to the brain as, with what the
+/// verifier concluded about it.
+pub(crate) fn failed_item(condition: &Acceptance) -> crate::scheduler::FailedCheckItem {
+    let mut detail = check_detail(&condition.check);
+    if let Some(run_as) = &condition.run_as {
+        detail.push_str(&format!(", run as `{run_as}`"));
+    }
+    crate::scheduler::FailedCheckItem {
+        label: condition.label.clone(),
+        detail,
+        output: condition.output.clone(),
+        analysis: condition.verifier.as_ref().map(|note| {
+            let mut text = format!("{}: {}", note.verdict.as_str(), note.summary);
+            for issue in &note.issues {
+                text.push_str(&format!("\n- {issue}"));
+            }
+            text
+        }),
+    }
+}
+
+/// Run one failed command condition again, as the verifier asked after
+/// preparing the environment. Tendly runs it and reads the exit code exactly
+/// as the first time; the verifier hears back only when it fails again.
+pub(crate) async fn rerun_command(
+    state: &AppState,
+    ticket_id: TicketId,
+    index: usize,
+) -> Result<(), ApiError> {
+    let ticket = ticket_record(state, ticket_id).await?;
+    let run = match ticket.acceptance.get(index) {
+        Some(Acceptance {
+            check: AcceptanceCheck::Command { run },
+            run_as,
+            ..
+        }) => run_as.clone().unwrap_or_else(|| run.clone()),
+        _ => return Err(ApiError::bad("That condition is not a command")),
+    };
+    let ctx = ticket_check_context(state, &ticket).await?;
+    if !try_claim_check(CheckTarget::Ticket(ticket_id)) {
+        return Err(ApiError::conflict(
+            "This ticket's checks are running now; call again when they finish",
+        ));
+    }
+    let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
+    {
+        let _change = CHANGES.lock().await;
+        let mut current = ticket_record(state, ticket_id).await?;
+        if let Some(cond) = current.acceptance.get_mut(index) {
+            cond.status = AcceptanceStatus::Running;
+        }
+        save_ticket(state, current).await?;
+    }
+    let state = state.clone();
+    let requirement_id = ticket.requirement_id;
+    tokio::spawn(async move {
+        let result = run_and_record(&state, ticket_id, &ctx, index, &run).await;
+        drop(guard);
+        match result {
+            None => {}
+            Some(true) => {
+                let delivered = {
+                    let _change = CHANGES.lock().await;
+                    let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
+                    else {
+                        return;
+                    };
+                    let delivered = deliver_if_met(&state, current).await.unwrap_or(false);
+                    if delivered {
+                        let _ = settle(&state, requirement_id).await;
+                    }
+                    delivered
+                };
+                if delivered {
+                    let _ = maybe_evaluate_requirement(&state, requirement_id).await;
+                }
+            }
+            Some(false) => crate::verifier::rerun_failed(&state, ticket_id, index).await,
+        }
+        crate::scheduler::wake();
+    });
+    Ok(())
+}
+
+/// When every live ticket of an active requirement is delivered and the
+/// requirement itself has unmet `file`/`command` conditions, evaluate them in
+/// the workspace directory.
+async fn maybe_evaluate_requirement(
+    state: &AppState,
+    requirement_id: RequirementId,
+) -> Result<(), ApiError> {
+    let should_eval = {
+        let _change = CHANGES.lock().await;
+        let (requirement, tickets) = load(state, requirement_id).await?;
+        if requirement.status != RequirementStatus::Active {
+            return Ok(());
+        }
+        let counted: Vec<&Ticket> = tickets.iter().filter(|t| live(t)).collect();
+        !counted.is_empty()
+            && counted.iter().all(|t| t.stage == TicketStage::Delivered)
+            && requirement.acceptance.iter().any(|c| {
+                !c.met
+                    && matches!(
+                        c.check,
+                        AcceptanceCheck::File { .. } | AcceptanceCheck::Command { .. }
+                    )
+            })
+    };
+    if should_eval {
+        evaluate_requirement(state, requirement_id, false).await?;
+    }
+    Ok(())
+}
+
+/// Evaluate automated (`file` and `command`) acceptance conditions on a
+/// requirement, rooted in its brain's workspace directory.
+pub async fn evaluate_requirement(
+    state: &AppState,
+    requirement_id: RequirementId,
+    recheck_all: bool,
+) -> Result<(), ApiError> {
+    let (requirement, file_targets, cmd_targets) = {
+        let _change = CHANGES.lock().await;
+        let (requirement, _) = load(state, requirement_id).await?;
+        if requirement.status != RequirementStatus::Active {
+            return Ok(());
+        }
+        let mut files = Vec::new();
+        let mut cmds = Vec::new();
+        for (index, condition) in requirement.acceptance.iter().enumerate() {
+            let should_check = if recheck_all {
+                !condition.manual
+            } else {
+                !condition.met
+            };
+            if !should_check {
+                continue;
+            }
+            match &condition.check {
+                AcceptanceCheck::File { path } => files.push((index, path.clone())),
+                AcceptanceCheck::Command { run } => cmds.push((index, run.clone())),
+                AcceptanceCheck::Person | AcceptanceCheck::Review => {}
+            }
+        }
+        if files.is_empty() && cmds.is_empty() {
+            settle(state, requirement_id).await?;
+            return Ok(());
+        }
+        (requirement, files, cmds)
+    };
+
+    let mut file_results = Vec::new();
+    for (index, path) in file_targets {
+        let (passed, output) = match requirement_check_context(state, &requirement, index).await {
+            Ok(ctx) => tokio::task::spawn_blocking(move || check_file_path(&ctx.cwd, &path))
+                .await
+                .map_err(ApiError::internal)?,
+            Err(error) => (false, Some(error.message)),
+        };
+        file_results.push((index, passed, output));
+    }
+
+    let (spawn_commands, file_failures) = {
+        let _change = CHANGES.lock().await;
+        let (mut current, _) = load(state, requirement_id).await?;
+        if current.status != RequirementStatus::Active {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let mut failed_files = Vec::new();
+        for (index, passed, output) in file_results {
+            if let Some(cond) = current.acceptance.get_mut(index)
+                && !cond.manual
+            {
+                cond.met = passed;
+                cond.met_at = passed.then_some(now);
+                cond.status = if passed {
+                    AcceptanceStatus::Passed
+                } else {
+                    AcceptanceStatus::Failed
+                };
+                cond.checked_at = Some(now);
+                cond.judged_by = Some(Judge::Tendly);
+                cond.output = output;
+                if !passed {
+                    failed_files.push(crate::scheduler::FailedCheckItem {
+                        label: cond.label.clone(),
+                        detail: check_detail(&cond.check),
+                        output: cond.output.clone(),
+                        analysis: None,
+                    });
+                }
+            }
+        }
+        let mut to_spawn: Vec<(usize, String)> = Vec::new();
+        if !cmd_targets.is_empty() && try_claim_check(CheckTarget::Requirement(requirement_id)) {
+            for (index, run) in cmd_targets {
+                if let Some(cond) = current.acceptance.get_mut(index)
+                    && !cond.manual
+                {
+                    if recheck_all {
+                        cond.met = false;
+                        cond.met_at = None;
+                    }
+                    cond.status = AcceptanceStatus::Running;
+                    to_spawn.push((index, run));
+                }
+            }
+            if to_spawn.is_empty() {
+                release_check(CheckTarget::Requirement(requirement_id));
+            }
+        }
+        save_requirement(state, current).await?;
+        if to_spawn.is_empty() {
+            settle(state, requirement_id).await?;
+        }
+        (to_spawn, failed_files)
+    };
+
+    if !file_failures.is_empty() {
+        crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
+            id: 0,
+            brain_session_id: requirement.brain_session_id,
+            ticket_id: None,
+            key: None,
+            title: requirement.title.clone(),
+            provider: None,
+            failures: file_failures.clone(),
+        });
+    }
+
+    if !spawn_commands.is_empty() {
+        let state = state.clone();
+        let brain_id = requirement.brain_session_id;
+        let title = requirement.title.clone();
+        tokio::spawn(async move {
+            let _guard = CheckGuard(CheckTarget::Requirement(requirement_id));
+            let mut failed_items = file_failures;
+            for (index, run) in spawn_commands {
+                let timeout = crate::scheduler::check_timeout(&state);
+                let (passed, output) =
+                    match requirement_check_context(&state, &requirement, index).await {
+                        Ok(ctx) => run_shell_check(&run, &ctx, timeout).await,
+                        Err(error) => (false, Some(error.message)),
+                    };
+                let _change = CHANGES.lock().await;
+                let Ok((mut current, _)) = load(&state, requirement_id).await else {
+                    return;
+                };
+                if current.status != RequirementStatus::Active {
+                    return;
+                }
+                let now = Utc::now();
+                if let Some(cond) = current.acceptance.get_mut(index)
+                    && !cond.manual
+                {
+                    cond.met = passed;
+                    cond.met_at = passed.then_some(now);
+                    cond.status = if passed {
+                        AcceptanceStatus::Passed
+                    } else {
+                        AcceptanceStatus::Failed
+                    };
+                    cond.checked_at = Some(now);
+                    cond.output = output;
+                    if !passed {
+                        failed_items.push(crate::scheduler::FailedCheckItem {
+                            label: cond.label.clone(),
+                            detail: check_detail(&cond.check),
+                            output: cond.output.clone(),
+                            analysis: None,
+                        });
+                    }
+                }
+                let _ = save_requirement(&state, current).await;
+            }
+            {
+                let _change = CHANGES.lock().await;
+                let _ = settle(&state, requirement_id).await;
+            }
+            if !failed_items.is_empty() {
+                crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
+                    id: 0,
+                    brain_session_id: brain_id,
+                    ticket_id: None,
+                    key: None,
+                    title,
+                    provider: None,
+                    failures: failed_items,
+                });
+            }
+            crate::scheduler::wake();
+        });
+    }
+
+    Ok(())
+}
+
+async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(
+        crate::scheduler::configured_settings(&state).await?
+    )))
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(settings): Json<crate::scheduler::Settings>,
+) -> Result<Json<Value>, ApiError> {
+    crate::scheduler::save_settings(&state, &settings).await?;
+    // Resuming, or a slot more, can start what waits now rather than at the next tick.
+    crate::scheduler::wake();
+    Ok(Json(json!(settings)))
+}
+
+/// Whether a ticket waits for the person, by the same rules as the screen's
+/// "waiting for you" bar (apps/web/src/features/orchestrator.ts): a failed
+/// start, work to accept, or a worker that asks, is stuck or waits for an
+/// approval. Not a worker whose turn ended without a report (Tendly reminds
+/// it), nor handed-over work the brain sent back and that is being worked on.
+fn needs_person(
+    ticket: &Ticket,
+    activity: Option<&str>,
+    report: Option<ReportState>,
+    start_failed: bool,
+) -> bool {
+    match ticket.stage {
+        TicketStage::Queued => start_failed,
+        TicketStage::Review => !matches!(activity, Some("working" | "starting")),
+        TicketStage::Running if ticket.stall.is_some() => true,
+        TicketStage::Running => {
+            activity == Some("waiting_for_approval")
+                || matches!(
+                    report,
+                    Some(ReportState::Waiting | ReportState::Blocked | ReportState::Failed)
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Coarse reasons for notifications. The original error or report stays in the ledger.
+pub(crate) fn quota_error(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "quota exhausted",
+        "exceeded your current quota",
+        "insufficient_quota",
+        "out of quota",
+        "no quota",
+        "quota exceeded",
+        "quota limit",
+        "usage limit",
+        "out of balance",
+        "insufficient balance",
+        "额度用尽",
+        "额度不足",
+        "额度耗尽",
+        "余额不足",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
+}
+
+fn worker_quota_exhausted(state: &AppState, session: SessionId) -> bool {
+    state
+        .chats
+        .get(session)
+        .is_some_and(|chat| chat.quota_exhausted())
+}
+
+fn checks_failed(conditions: &[Acceptance]) -> bool {
+    conditions
+        .iter()
+        .any(|condition| condition.effective_status() == AcceptanceStatus::Failed)
+}
+
+/// Whether a ticket that does not wait for the person counts as running, as
+/// the drawer's "Running" filter has it: a worker in a turn or between turns
+/// having reported, or handed-over work sent back and being worked on. Not a
+/// worker idle after a turn without a report.
+async fn reads_running(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
+    let working = |session| {
+        matches!(
+            crate::agent_sessions::activity(state, session),
+            "working" | "starting"
+        )
+    };
+    match (ticket.stage, ticket.session_id) {
+        (TicketStage::Review, Some(session)) => Ok(working(session)),
+        (TicketStage::Running, None) => Ok(true),
+        (TicketStage::Running, Some(session)) => {
+            if working(session) {
+                return Ok(true);
+            }
+            Ok(!db(state, move |store| store.last_worker_turn(session))
+                .await?
+                .is_some_and(|turn| !turn.reported))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Every brain, with how much it has running and how much waits for the
+/// person, for the sidebar's entry; and the sessions it owns, which the
+/// workspace lists leave out.
+async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let ids = db(&state, |store| {
+        store.sessions_with_role(tendly_domain::AgentRole::Brain)
+    })
+    .await?;
+    let mut managed_sessions = db(&state, |store| {
+        store.sessions_with_role(tendly_domain::AgentRole::Verifier)
+    })
+    .await?;
+    let mut brains = Vec::new();
+    for id in ids {
+        managed_sessions.extend(db(&state, move |store| store.agent_children(id)).await?);
+        let Some(session) = db(&state, move |store| store.get_session(id)).await? else {
+            continue;
+        };
+        let requirements = db(&state, move |store| store.requirements_of(id)).await?;
+        let (mut running, mut waiting) = (0, 0);
+        let mut open = Vec::new();
+        let mut workers = Vec::new();
+        let mut ticket_notices = Vec::new();
+        let mut requirement_notices = Vec::new();
+        for requirement in requirements {
+            let rid = requirement.id;
+            let tickets = db(&state, move |store| store.tickets_of(rid)).await?;
+            workers.extend(tickets.iter().filter_map(|ticket| ticket.session_id));
+            workers.extend(
+                tickets
+                    .iter()
+                    .flat_map(|ticket| ticket.restarts.iter())
+                    .filter_map(|restart| restart.from_session_id),
+            );
+            requirement_notices.push(json!({
+                "id": requirement.id, "title": requirement.title, "status": requirement.status,
+                "acceptance_failed": checks_failed(&requirement.acceptance),
+            }));
+            let mut here = 0;
+            match requirement.status {
+                RequirementStatus::Draft => here += 1,
+                RequirementStatus::Active => {
+                    for ticket in &tickets {
+                        let activity = ticket
+                            .session_id
+                            .map(|id| crate::agent_sessions::activity(&state, id));
+                        let report = match (ticket.stage, ticket.session_id) {
+                            (TicketStage::Running, Some(id)) => {
+                                db(&state, move |store| store.reports(id, 1)).await?.pop()
+                            }
+                            _ => None,
+                        };
+                        let report_state = report.as_ref().map(|report| report.state);
+                        let worker_quota = ticket.stage == TicketStage::Running
+                            && ticket
+                                .session_id
+                                .is_some_and(|id| worker_quota_exhausted(&state, id));
+                        let approvals = ticket_permissions(&state, ticket).await;
+                        let has_approval = !approvals.is_empty();
+                        let start_error = crate::scheduler::start_error(ticket.id).or_else(|| {
+                            (ticket.stage == TicketStage::Queued)
+                                .then(|| crate::scheduler::blocked(ticket.id))
+                                .flatten()
+                        });
+                        if matches!(
+                            ticket.stage,
+                            TicketStage::Queued | TicketStage::Running | TicketStage::Review
+                        ) {
+                            let blocked_report = report.as_ref().filter(|report| {
+                                matches!(report.state, ReportState::Blocked | ReportState::Failed)
+                            });
+                            ticket_notices.push(json!({
+                                "id": ticket.id, "requirement_id": requirement.id, "requirement_title": requirement.title,
+                                "key": ticket.key, "stage": ticket.stage, "activity": activity, "report": report_state,
+                                "start_failed": start_error.is_some(), "approvals": approvals,
+                                "worker_quota": worker_quota,
+                                "stall": ticket.stall.as_ref().map(|stall| stall.kind),
+                                "quota": start_error.as_deref().is_some_and(quota_error)
+                                    || blocked_report.is_some_and(|report| quota_error(&report.summary) || report.detail.as_deref().is_some_and(quota_error)),
+                                "acceptance_failed": checks_failed(&ticket.acceptance) || ticket.acceptance.iter().any(|condition|
+                                    condition.check == AcceptanceCheck::Review && !condition.met
+                                        && condition.output.as_deref().is_some_and(|output| output.starts_with(crate::verifier::REVIEW_UNAVAILABLE))),
+                                "acceptance_running": ticket.acceptance.iter().any(|condition|
+                                    if condition.check == AcceptanceCheck::Review {
+                                        !condition.met && (condition.status == AcceptanceStatus::Running
+                                            || (condition.status == AcceptanceStatus::Pending && condition.output.is_none()))
+                                    } else {
+                                        condition.status == AcceptanceStatus::Running && is_check_running(CheckTarget::Ticket(ticket.id))
+                                    }),
+                            }));
+                        }
+                        if has_approval
+                            || worker_quota
+                            || needs_person(ticket, activity, report_state, start_error.is_some())
+                        {
+                            here += 1;
+                        } else if reads_running(&state, ticket).await? {
+                            running += 1;
+                        }
+                    }
+                }
+                RequirementStatus::Done | RequirementStatus::Cancelled => continue,
+            }
+            waiting += here;
+            open.push(json!({
+                "id": requirement.id, "title": requirement.title, "status": requirement.status,
+                "progress": progress(&requirement, &tickets), "waiting": here,
+            }));
+        }
+        workers.sort();
+        workers.dedup();
+        managed_sessions.push(id);
+        managed_sessions.extend(workers.iter().copied());
+        brains.push(json!({
+            "session": session, "running": running, "waiting": waiting,
+            "requirements": open, "worker_session_ids": workers,
+            "approvals": crate::conversations::pending_permissions(&state, id),
+            "ticket_notices": ticket_notices, "requirement_notices": requirement_notices,
+        }));
+    }
+    managed_sessions.sort();
+    managed_sessions.dedup();
+    Ok(Json(
+        json!({ "brains": brains, "managed_session_ids": managed_sessions }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrainInput {
+    #[serde(default = "default_brain")]
+    provider: ProviderKind,
+    endpoint_profile_id: Option<Uuid>,
+    /** What the person calls it, when there are several. */
+    #[serde(default)]
+    title: Option<String>,
+}
+fn default_brain() -> ProviderKind {
+    ProviderKind::ClaudeCode
+}
+
+/// A new brain: a structured session of a client that can coordinate,
+/// kept, with the role given before it ever starts.
+async fn create_brain(
+    State(state): State<AppState>,
+    Json(input): Json<BrainInput>,
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
+    if !crate::adapters::adapter(input.provider).is_some_and(|client| client.can_coordinate()) {
+        return Err(ApiError::bad(format!(
+            "{} cannot be the brain. Use Claude Code or Codex.",
+            input.provider.label()
+        )));
+    }
+    // Named, and usable now: there is no default endpoint to fall back on.
+    let endpoint =
+        crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider)
+            .await?
+            .id;
+    let title = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("Super agent")
+        .to_owned();
+    let create: crate::CreateSession = serde_json::from_value(json!({
+        "interaction_mode": "structured",
+        "provider": input.provider,
+        "title": title,
+        "endpoint_profile_id": endpoint,
+        "ephemeral": false,
+    }))
+    .map_err(|error| ApiError::bad(error.to_string()))?;
+    let directory = state
+        .state_dir
+        .join("brains")
+        .join(Uuid::new_v4().to_string());
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(ApiError::internal)?;
+    let directory = directory
+        .to_str()
+        .ok_or_else(|| ApiError::internal("Invalid brain directory"))?
+        .to_owned();
+    let backing = db(&state, move |store| {
+        store.create_brain_directory(&directory)
+    })
+    .await?;
+    let (_, Json(session)) =
+        crate::create_session(State(state.clone()), Path(backing.id), Json(create)).await?;
+    let id = session.id;
+    db(&state, move |store| {
+        store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))
+    })
+    .await?;
+    crate::preferences::remember_endpoint(&state, input.provider, endpoint).await;
+    Ok((axum::http::StatusCode::CREATED, Json(json!(session))))
+}
