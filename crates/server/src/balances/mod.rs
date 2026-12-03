@@ -174,6 +174,15 @@ async fn load(state: &AppState, id: Uuid) -> Result<(Document, Option<String>), 
     };
     Ok((document, raw))
 }
+/// The last reading as a number, when the endpoint has a balance query and
+/// one has been read: what the endpoint usability judgement checks.
+pub(crate) async fn last_value(state: &AppState, id: Uuid) -> Result<Option<f64>, ApiError> {
+    let (document, _) = load(state, id).await?;
+    Ok(document
+        .config
+        .and(document.reading)
+        .and_then(|reading| reading.value.trim().parse::<f64>().ok()))
+}
 /// An endpoint's last balance, for comparing endpoints: the reading and
 /// whether it is current, without the query that produced it. Null when the
 /// endpoint has no balance query.

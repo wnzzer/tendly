@@ -10,8 +10,8 @@ async fn a_temporary_session_is_declared_at_creation_and_only_then_can_be_discar
     let create = |body: Value| call(f.app(), "POST", &sessions_path, body);
 
     let (_, temporary) =
-        create(json!({"title":"Scratch","provider":"claude_code","ephemeral":true})).await;
-    let (_, permanent) = create(json!({"title":"Keep me","provider":"claude_code"})).await;
+        create(json!({"title":"Scratch","provider":"claude_code","ephemeral":true,"endpoint_profile_id":f.endpoint("claude_code")})).await;
+    let (_, permanent) = create(json!({"title":"Keep me","provider":"claude_code","endpoint_profile_id":f.endpoint("claude_code")})).await;
     let temporary_id = temporary["id"].as_str().unwrap().to_owned();
     let permanent_id = permanent["id"].as_str().unwrap().to_owned();
     assert_eq!(temporary["ephemeral"], true);
@@ -152,8 +152,8 @@ async fn a_restart_clears_temporary_sessions_and_keeps_every_permanent_one() {
     let sessions_path = format!("/api/workspaces/{workspace}/sessions");
     let create = |body: Value| call(f.app(), "POST", &sessions_path, body);
     let (_, temporary) =
-        create(json!({"title":"Scratch","provider":"claude_code","ephemeral":true})).await;
-    let (_, permanent) = create(json!({"title":"Keep me","provider":"claude_code"})).await;
+        create(json!({"title":"Scratch","provider":"claude_code","ephemeral":true,"endpoint_profile_id":f.endpoint("claude_code")})).await;
+    let (_, permanent) = create(json!({"title":"Keep me","provider":"claude_code","endpoint_profile_id":f.endpoint("claude_code")})).await;
 
     f.state.store.reconcile_after_restart().unwrap();
 
@@ -184,7 +184,7 @@ async fn session_title_can_be_renamed_without_changing_identity_or_process_state
         f.app(),
         "POST",
         &format!("/api/workspaces/{workspace}/sessions"),
-        json!({"title":"Initial Claude task","provider":"claude_code"}),
+        json!({"title":"Initial Claude task","provider":"claude_code","endpoint_profile_id":f.endpoint("claude_code")}),
     )
     .await;
     let id = created["id"].as_str().unwrap().to_owned();
@@ -504,7 +504,7 @@ async fn steering_is_validated_like_a_message() {
         f.app(),
         "POST",
         &format!("/api/workspaces/{workspace}/sessions"),
-        json!({"title":"steer","provider":"claude_code","interaction_mode":"structured"}),
+        json!({"title":"steer","provider":"claude_code","interaction_mode":"structured","endpoint_profile_id":f.endpoint("claude_code")}),
     )
     .await;
     let path = format!(
@@ -531,7 +531,7 @@ async fn creating_a_cross_client_handoff_persists_the_source_history() {
         f.app(),
         "POST",
         &path,
-        json!({"title":"CC","provider":"claude_code","interaction_mode":"structured"}),
+        json!({"title":"CC","provider":"claude_code","interaction_mode":"structured","endpoint_profile_id":f.endpoint("claude_code")}),
     )
     .await;
     let source_id = source["id"].as_str().unwrap().parse().unwrap();
@@ -542,7 +542,7 @@ async fn creating_a_cross_client_handoff_persists_the_source_history() {
             json!({"type":"message","id":"u","role":"user","text":"Keep the retry fix"}),
         )
         .unwrap();
-    let (status, target) = call(f.app(), "POST", &path, json!({"title":"Codex","provider":"codex","interaction_mode":"structured","handoff_source_id":source_id})).await;
+    let (status, target) = call(f.app(), "POST", &path, json!({"title":"Codex","provider":"codex","interaction_mode":"structured","handoff_source_id":source_id,"endpoint_profile_id":f.endpoint("codex")})).await;
     assert_eq!(status, StatusCode::CREATED, "{target}");
     let target_id = target["id"].as_str().unwrap().parse().unwrap();
     assert!(
@@ -561,7 +561,7 @@ async fn creating_a_cross_client_handoff_persists_the_source_history() {
         f.app(),
         "POST",
         &path,
-        json!({"title":"Invalid","provider":"codex","handoff_source_id":source_id}),
+        json!({"title":"Invalid","provider":"codex","handoff_source_id":source_id,"endpoint_profile_id":f.endpoint("codex")}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

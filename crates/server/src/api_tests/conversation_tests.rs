@@ -14,7 +14,7 @@ pub(super) async fn new_chat(fixture: &Fixture) -> Uuid {
         .store
         .create_workspace("Chat fixture", fixture.path.join("repo").to_str().unwrap())
         .unwrap();
-    let (status,session)=call(fixture.app(),"POST",&format!("/api/workspaces/{}/sessions",workspace.id),json!({"provider":"codex","title":"Fixture chat","interaction_mode":"structured","environment":{"OLD_ACCOUNT_VALUE":{"kind":"literal","value":"not-carried"}}})).await;
+    let (status,session)=call(fixture.app(),"POST",&format!("/api/workspaces/{}/sessions",workspace.id),json!({"provider":"codex","title":"Fixture chat","interaction_mode":"structured","endpoint_profile_id":fixture.endpoint("codex"),"environment":{"OLD_ACCOUNT_VALUE":{"kind":"literal","value":"not-carried"}}})).await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
     assert_eq!(session["interaction_mode"], "structured");
     Uuid::parse_str(session["id"].as_str().unwrap()).unwrap()
@@ -178,7 +178,7 @@ async fn native_approvals_require_explicit_supported_decisions_and_block_endpoin
             fixture.app(),
             "PATCH",
             &(base.clone() + "/configuration"),
-            json!({"endpoint_profile_id":null,"confirmed":true})
+            json!({"endpoint_profile_id":fixture.endpoint("codex"),"confirmed":true})
         )
         .await
         .0,
@@ -700,15 +700,17 @@ async fn agent_chat(fixture: &Fixture) -> (Uuid, String) {
 
 /// A Codex endpoint profile, which a spawned Codex session starts with when
 /// the call names none: without one there is nothing to start it with.
+/// The usable Codex endpoint the fixture's sessions run on, as the API lists it.
 pub(super) async fn codex_profile(fixture: &Fixture) -> Value {
+    let id = fixture.endpoint("codex");
     let (status, profile) = call(
         fixture.app(),
-        "POST",
-        "/api/endpoint-profiles",
-        json!({"name":"Codex","provider":"codex"}),
+        "GET",
+        &format!("/api/endpoint-profiles/{id}"),
+        Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    assert_eq!(status, StatusCode::OK, "{profile}");
     profile
 }
 
@@ -732,7 +734,7 @@ async fn a_spawn_with_no_profile_for_its_client_is_refused_with_what_to_do() {
     let mut events = fixture.state.activity.subscribe();
     let app = fixture.app();
     let spawn = tokio::spawn(async move {
-        agent_request(app, "POST", "/api/agent/call", Some(&token), Some("agent"), json!({"name":"tendly_spawn","arguments":{"provider":"codex","prompt":"Anything","title":"Nowhere to start"}})).await.1
+        agent_request(app, "POST", "/api/agent/call", Some(&token), Some("agent"), json!({"name":"tendly_spawn","arguments":{"provider":"claude_code","prompt":"Anything","title":"Nowhere to start"}})).await.1
     });
     let request = next_event(&mut events, "request").await;
     call(
@@ -748,7 +750,7 @@ async fn a_spawn_with_no_profile_for_its_client_is_refused_with_what_to_do() {
     let refused = spawn.await.unwrap();
     assert_eq!(refused["isError"], true, "{refused}");
     assert!(
-        refused.to_string().contains("no endpoint profile yet"),
+        refused.to_string().contains("no usable endpoint profile"),
         "{refused}"
     );
     let (_, sessions) = call(fixture.app(), "GET", "/api/sessions", Value::Null).await;
@@ -763,6 +765,7 @@ async fn a_session_starts_another_follows_its_reply_and_only_its_own() {
     let fixture = chat_fixture();
     let (parent, token) = agent_chat(&fixture).await;
     let profile = codex_profile(&fixture).await;
+    let named = profile["id"].clone();
     let mut events = fixture.state.activity.subscribe();
 
     // The first start is the person's call.
@@ -770,7 +773,7 @@ async fn a_session_starts_another_follows_its_reply_and_only_its_own() {
     let spawn = {
         let token = token.clone();
         tokio::spawn(async move {
-            agent_request(app, "POST", "/api/agent/call", Some(&token), Some("agent"), json!({"name":"tendly_spawn","arguments":{"provider":"codex","prompt":"Try the other approach","title":"Other approach"}})).await.1
+            agent_request(app, "POST", "/api/agent/call", Some(&token), Some("agent"), json!({"name":"tendly_spawn","arguments":{"provider":"codex","prompt":"Try the other approach","title":"Other approach","endpoint_id":named}})).await.1
         })
     };
     let request = next_event(&mut events, "request").await;
@@ -797,7 +800,7 @@ async fn a_session_starts_another_follows_its_reply_and_only_its_own() {
         fixture.state.store.agent_parent(child).unwrap(),
         Some(parent)
     );
-    // Named no endpoint, it starts with the only Codex profile, never a blank home.
+    // On the endpoint it named: with two usable ones, none would be guessed.
     assert_eq!(
         fixture
             .state
@@ -1287,6 +1290,7 @@ async fn a_session_starts_one_on_another_machine_and_follows_it() {
     let profile: tendly_domain::EndpointProfile = serde_json::from_value(json!({
         "id": Uuid::new_v4(), "name": "Codex", "provider": "codex", "endpoint_url": null,
         "model": null, "permission_mode": "native", "secret_ref": null,
+        "environment": { "FIXTURE_ENDPOINT": { "kind": "literal", "value": "1" } },
         "created_at": "2026-11-11T00:00:00Z",
     }))
     .unwrap();

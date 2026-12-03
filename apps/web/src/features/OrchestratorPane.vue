@@ -54,6 +54,9 @@ import {
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { FileRefButton, InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
+import EndpointPicker from "./EndpointPicker.vue";
+import { PROFILE_CHOICE_REQUIRED, isProfileSelectionValid, preferredProfileSelection } from "./profile-preferences";
+import { loadPreferences, preferenceFor } from "./preferences";
 import { formatChord } from "./shortcuts";
 import { batchPlan, reachable, runBatch, type BatchAction, type BatchOutcome } from "./orchestrator-batch";
 import { useI18n } from "../i18n";
@@ -65,8 +68,6 @@ const props = defineProps<{
   workspaces: Workspace[];
   sessions: Session[];
   profiles: EndpointProfile[];
-  /** The workspace to offer first when there is no brain yet. */
-  workspaceId?: string;
 }>();
 const emit = defineEmits<{
   brainCreated: [session: Session];
@@ -77,7 +78,10 @@ const emit = defineEmits<{
   profiles: [];
   reveal: [id: string];
   keep: [id: string];
-  openFile: [reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }];
+  openFile: [
+    workspace: string | undefined,
+    reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
+  ];
 }>();
 const { t } = useI18n();
 
@@ -109,7 +113,22 @@ const open = computed(() =>
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
 const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
 const endpointHolds = ref<EndpointHold[]>([]);
-const waiting = computed(() => attention(views.value));
+const workspaceFilter = ref("");
+const allTickets = computed(() => views.value.flatMap(view => view.tickets));
+const ticketWorkspaces = computed(() => [...new Set(allTickets.value.map(ticket => ticket.workspace_id))]);
+const workspaceName = (id: string) => props.workspaces.find(workspace => workspace.id === id)?.name ?? id;
+const workspaceLabel = (id: string) => (ticketWorkspaces.value.length > 1 ? workspaceName(id) : "");
+const matchesWorkspace = (ticket: Ticket) => !workspaceFilter.value || ticket.workspace_id === workspaceFilter.value;
+watch(ticketWorkspaces, ids => {
+  if (!ids.includes(workspaceFilter.value)) workspaceFilter.value = "";
+});
+const waiting = computed(() =>
+  attention(views.value).filter(item =>
+    item.ticket
+      ? matchesWorkspace(item.ticket)
+      : views.value.some(view => view.requirement.id === item.requirement.id && view.tickets.some(matchesWorkspace)),
+  ),
+);
 const running = computed(() =>
   views.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
 );
@@ -167,6 +186,7 @@ function restartOptions(ticket: Ticket) {
   return props.profiles.filter(
     profile =>
       profile.provider !== "terminal" &&
+      profile.usable !== false &&
       profile.id !== (ticket.stall?.endpoint_id ?? ticket.endpoint_id) &&
       !endpointHolds.value.some(hold => hold.endpoint_id === profile.id),
   );
@@ -193,17 +213,16 @@ function openTicketFile(
   ticket: Ticket | undefined,
   reference: { path: string; line?: number },
   reportCheckout?: string | null,
+  workspace?: string,
 ) {
   emit(
     "openFile",
-    ticketFileReference(reference, ticket, props.sessions, {
-      reportCheckout,
-      fallbackCheckout: brain.value?.checkout_path ?? null,
-      fallbackSession: brain.value?.id,
-    }),
+    ticket?.workspace_id ?? workspace,
+    ticketFileReference(reference, ticket, props.sessions, { reportCheckout }),
   );
 }
-const refFor = (ticket?: Ticket) => (reference: { path: string; line?: number }) => openTicketFile(ticket, reference);
+const refFor = (ticket?: Ticket, workspace?: string) => (reference: { path: string; line?: number }) =>
+  openTicketFile(ticket, reference, undefined, workspace);
 
 // ⌥↑ / ⌥↓ move through what waits for the person; Enter on a row does its main
 // action. One item at a time: there is no "approve everything".
@@ -326,6 +345,8 @@ const batchLine = computed(() => {
 const conversationOnly = ref(false);
 provide(ORCHESTRATOR_CHAT, {
   views,
+  workspaceLabel,
+  matchesWorkspace,
   conversationOnly,
   busy,
   profiles: computed(() => props.profiles),
@@ -344,6 +365,7 @@ provide(ORCHESTRATOR_CHAT, {
 /** The mark, tone and label each kind of waiting item gets. */
 const ATTENTION: Record<AttentionItem["kind"], { mark: string; tone: string; label: string }> = {
   start_failed: { mark: "×", tone: "danger", label: "Could not start" },
+  held: { mark: "‖", tone: "danger", label: "Endpoint unavailable" },
   question: { mark: "?", tone: "ask", label: "Waiting for your answer" },
   approval: { mark: "!", tone: "wait", label: "Waits for approval" },
   plan: { mark: "▤", tone: "wait", label: "Plan to approve" },
@@ -360,8 +382,8 @@ const DELIVERABLE: Record<Deliverable, string> = {
 const itemTitle = (item: AttentionItem) =>
   item.ticket ? `${item.ticket.key} ${item.ticket.title}` : item.requirement.title;
 /** What a queued ticket still waits on, as secondary text. */
-function afterOf(ticket: Ticket, tickets: readonly Ticket[]) {
-  const blockers = ticket.stage === "queued" ? waitingOn(ticket, tickets) : [];
+function afterOf(ticket: Ticket) {
+  const blockers = ticket.stage === "queued" ? waitingOn(ticket, allTickets.value) : [];
   return blockers.length ? t("after {keys}", { keys: blockers.join(" ") }) : "";
 }
 /** A row's hover: its task, what it delivers and where it works; none of it needs a column. */
@@ -386,12 +408,14 @@ const summary = computed(() => requirementSummary(open.value, t));
 type Filter = "all" | "waiting" | "running";
 const filter = ref<Filter>("all");
 function visible(ticket: Ticket) {
+  if (!matchesWorkspace(ticket)) return false;
   if (filter.value === "waiting") return ticketStatus(ticket).waiting;
   if (filter.value === "running") return ticketStatus(ticket).running;
   return true;
 }
 /** Under a filter, a group shows only when something in it matches: a plan waits for the person. */
 function groupVisible(view: RequirementView) {
+  if (workspaceFilter.value && !view.tickets.some(matchesWorkspace)) return false;
   if (filter.value === "all") return true;
   if (view.requirement.status === "draft") return filter.value === "waiting";
   return view.tickets.some(visible);
@@ -540,24 +564,50 @@ const barSegments = (view: RequirementView) => segments(view.progress).filter(se
 
 // No brain yet: choose where it lives and which client it is.
 const BRAIN_CLIENTS: ProviderKind[] = ["claude_code", "codex"];
-const setupWorkspace = ref(props.workspaceId ?? props.workspaces[0]?.id ?? "");
 const setupClient = ref<ProviderKind>("claude_code");
-/** Empty: the person's default endpoint for that client. */
-const setupEndpoint = ref("");
+/**
+ * Always an explicit, usable endpoint: there is no default. The one this
+ * client last used is preselected while it can still run; otherwise none is.
+ */
+const lastUsedEndpoint = () =>
+  preferredProfileSelection(
+    setupClient.value,
+    props.profiles,
+    preferenceFor(setupClient.value)?.last_endpoint_profile_id,
+  );
+const setupEndpoint = ref(lastUsedEndpoint());
+const setupTouched = ref(false);
 const setupProfiles = computed(() => props.profiles.filter(profile => profile.provider === setupClient.value));
-watch(setupClient, () => (setupEndpoint.value = ""));
+const setupEndpointValid = computed(() =>
+  isProfileSelectionValid(setupClient.value, setupEndpoint.value, props.profiles),
+);
+watch(setupClient, () => {
+  setupTouched.value = false;
+  setupEndpoint.value = lastUsedEndpoint();
+});
+// Preferences and the endpoint list arrive after the form: preselect once they do,
+// and drop a choice that is no longer usable.
+watch(
+  () => props.profiles,
+  () => {
+    if (!setupTouched.value) setupEndpoint.value = lastUsedEndpoint();
+    else if (!setupEndpointValid.value) setupEndpoint.value = PROFILE_CHOICE_REQUIRED;
+  },
+);
+void loadPreferences().then(() => {
+  if (!setupTouched.value) setupEndpoint.value = lastUsedEndpoint();
+});
 const setupName = ref("");
-const setupWorkspaceName = computed(() => props.workspaces.find(w => w.id === setupWorkspace.value)?.name ?? "");
 const setupError = ref("");
 async function setUp() {
-  if (!setupWorkspace.value) return;
+  if (!setupEndpointValid.value) return;
   busy.value = "setup";
   setupError.value = "";
   try {
-    emit(
-      "brainCreated",
-      await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value || null, setupName.value),
-    );
+    const created = await createBrain(setupClient.value, setupEndpoint.value, setupName.value);
+    // The server remembered this endpoint as the client's last used.
+    void loadPreferences(true);
+    emit("brainCreated", created);
   } catch (error) {
     setupError.value = errorMessage(error);
   } finally {
@@ -584,16 +634,8 @@ async function setUp() {
       </p>
       <p v-if="brainSessionId && !brain" class="orch-error">{{ t("This super agent's session is gone.") }}</p>
       <label
-        >{{ t("Workspace") }}
-        <select v-model="setupWorkspace">
-          <option v-for="workspace in workspaces" :key="workspace.id" :value="workspace.id">
-            {{ workspace.name }}
-          </option>
-        </select></label
-      >
-      <label
         >{{ t("Name") }}
-        <input v-model="setupName" :placeholder="setupWorkspaceName" maxlength="60" @keydown.enter="setUp"
+        <input v-model="setupName" :placeholder="t('Super agent')" maxlength="60" @keydown.enter="setUp"
       /></label>
       <div class="orch-seg" role="radiogroup" :aria-label="t('Client')">
         <button
@@ -608,14 +650,23 @@ async function setUp() {
           <ProviderIcon :provider="client" :size="13" />{{ providerLabel(client) }}
         </button>
       </div>
-      <label
-        >{{ t("Endpoint") }}
-        <select v-model="setupEndpoint">
-          <option value="">{{ t("Default endpoint") }}</option>
-          <option v-for="profile in setupProfiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
-        </select></label
-      >
-      <button class="primary-button" :disabled="!setupWorkspace || busy === 'setup'" @click="setUp">
+      <div class="orch-setup-endpoint">
+        <span>{{ t("Endpoint") }}</span>
+        <EndpointPicker
+          :model-value="setupEndpoint"
+          :profiles="setupProfiles"
+          :client="providerLabel(setupClient)"
+          :disabled="busy === 'setup'"
+          @update:model-value="
+            id => {
+              setupEndpoint = id;
+              setupTouched = true;
+            }
+          "
+          @manage="emit('profiles')"
+        />
+      </div>
+      <button class="primary-button" :disabled="!setupEndpointValid || busy === 'setup'" @click="setUp">
         {{ t("Start the super agent") }}
       </button>
       <p v-if="setupError" class="orch-error">{{ setupError }}</p>
@@ -695,6 +746,12 @@ async function setUp() {
                     >{{ item.ticket.key }} {{ item.ticket.title }}</span
                   ></template
                 ><span v-else class="att-who-text">{{ item.requirement.title }}</span>
+                <span
+                  v-if="item.ticket && workspaceLabel(item.ticket.workspace_id)"
+                  class="orch-workspace-label"
+                  :title="workspaceName(item.ticket.workspace_id)"
+                  >{{ workspaceLabel(item.ticket.workspace_id) }}</span
+                >
               </span>
               <span class="att-what" :title="item.text">
                 <span :class="['att-state', ATTENTION[item.kind].tone]">{{
@@ -800,7 +857,7 @@ async function setUp() {
             @profiles="emit('profiles')"
             @reveal="emit('reveal', $event)"
             @keep="emit('keep', $event)"
-            @open-file="emit('openFile', $event)"
+            @open-file="emit('openFile', undefined, $event)"
           >
             <template v-if="narrow && !drawerOpen" #before-composer>
               <button
@@ -880,6 +937,15 @@ async function setUp() {
         </header>
 
         <div ref="drawerScroll" class="drawer-scroll">
+          <select
+            v-if="ticketWorkspaces.length > 1"
+            v-model="workspaceFilter"
+            class="orch-btn orch-workspace-filter"
+            :aria-label="t('Workspace')"
+          >
+            <option value="">{{ t("All workspaces") }}</option>
+            <option v-for="id in ticketWorkspaces" :key="id" :value="id">{{ workspaceName(id) }}</option>
+          </select>
           <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
           </p>
@@ -947,14 +1013,19 @@ async function setUp() {
                       @change="toggleCondition(item, ($event.target as HTMLInputElement).checked)"
                     />
                     <span class="ac-label"
-                      ><InlineFileText :text="item.condition.label" :open-file="refFor(item.ticket)" /><template
+                      ><InlineFileText
+                        :text="item.condition.label"
+                        :open-file="refFor(item.ticket, item.condition.workspace)"
+                      /><template
                         v-if="
                           item.condition.kind === 'file' &&
                           item.condition.path &&
                           !item.condition.label.includes(item.condition.path)
                         "
                       >
-                        <FileRefButton :path="item.condition.path" :open-file="refFor(item.ticket)" /></template
+                        <FileRefButton
+                          :path="item.condition.path"
+                          :open-file="refFor(item.ticket, item.condition.workspace)" /></template
                       ><template v-if="item.key"> ({{ item.key }})</template></span
                     >
                   </label>
@@ -1090,16 +1161,24 @@ async function setUp() {
                 >
                   <span :class="['dt', ticketStatus(ticket).tone]" />
                   <ProviderIcon :provider="ticket.provider" :size="14" />
-                  <span class="nm">{{ ticket.key }} {{ ticket.title }}</span>
+                  <span class="nm"
+                    >{{ ticket.key }} {{ ticket.title }}
+                    <span
+                      v-if="workspaceLabel(ticket.workspace_id)"
+                      class="orch-workspace-label"
+                      :title="workspaceName(ticket.workspace_id)"
+                      >{{ workspaceLabel(ticket.workspace_id) }}</span
+                    >
+                  </span>
                   <span class="meta"
                     ><span :class="['st', ticketStatus(ticket).tone]">{{ t(ticketStatus(ticket).label) }}</span
                     ><span class="ago">{{
                       since(ticket.last_report?.created_at ?? ticket.updated_at, now)
                     }}</span></span
                   >
-                  <span v-if="drawerNote(ticket) || afterOf(ticket, view.tickets)" class="sub"
-                    ><template v-if="afterOf(ticket, view.tickets)"
-                      >{{ afterOf(ticket, view.tickets) }}<template v-if="drawerNote(ticket)"> · </template></template
+                  <span v-if="drawerNote(ticket) || afterOf(ticket)" class="sub"
+                    ><template v-if="afterOf(ticket)"
+                      >{{ afterOf(ticket) }}<template v-if="drawerNote(ticket)"> · </template></template
                     ><InlineFileText v-if="drawerNote(ticket)" :text="drawerNote(ticket)" :open-file="refFor(ticket)"
                   /></span>
                 </div>
@@ -1114,7 +1193,7 @@ async function setUp() {
               <Icon class="gh-chevron" name="chevron" :size="12" />{{ t("Finished") }} {{ closed.length }}
             </summary>
             <button
-              v-for="view in closed"
+              v-for="view in closed.filter(groupVisible)"
               :key="view.requirement.id"
               class="tr openable"
               @click="showDetail(view.requirement.id)"
@@ -1724,6 +1803,10 @@ async function setUp() {
 .narrow .dh-close {
   width: 40px;
   height: 40px;
+}
+.orch-workspace-filter {
+  margin: 6px 8px;
+  max-width: calc(100% - 16px);
 }
 .drawer-scroll {
   flex: 1;
@@ -2346,6 +2429,14 @@ async function setUp() {
   outline: none;
   border-color: var(--focus);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.orch-setup-endpoint {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: left;
 }
 .orch-error {
   margin: 4px 16px;

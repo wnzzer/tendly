@@ -479,6 +479,22 @@ async fn status(state: &AppState, caller: Caller) -> Result<Value, ApiError> {
         None => {
             json!({ "kind": "external", "note": "Not a session Tendly launched; session-specific tools are unavailable." })
         }
+        Some(session)
+            if crate::agent_roles::role_of(state, caller).await?
+                == Some(tendly_domain::AgentRole::Brain) =>
+        {
+            let mut view = session_view(session);
+            if let Some(fields) = view.as_object_mut() {
+                fields.remove("workspace_id");
+                fields.remove("branch");
+            }
+            json!({
+                "kind": "session",
+                "session": view,
+                "working_directory": crate::checkouts::session_cwd(state, session).await?,
+                "endpoint": session.endpoint_snapshot.as_ref().map(|profile| endpoint_view(&state.state_dir, profile)),
+            })
+        }
         Some(session) => {
             let workspace_id = session.workspace_id;
             let workspace = db(state, move |store| store.get_workspace(workspace_id)).await?;
@@ -544,8 +560,17 @@ pub(crate) async fn list(
             let axum::Json(accounts) =
                 crate::accounts::list(axum::extract::State(state.clone())).await?;
             let mut listed = Vec::with_capacity(profiles.len());
+            let judged = crate::endpoint_usability::all(state, &profiles).await?;
             for profile in &profiles {
                 let mut view = endpoint_view(&state.state_dir, profile);
+                // Whether it can start a session now: a ticket or a spawn on
+                // one that cannot is refused or held (endpoint_usability.rs).
+                if let Some(usability) = judged.get(&profile.id) {
+                    let fields = usability.fields();
+                    view["usable"] = fields["usable"].clone();
+                    view["reason"] = fields["reason"].clone();
+                    view["reason_text"] = fields["reason_text"].clone();
+                }
                 view["balance"] = crate::balances::summary(state, profile.id).await?;
                 view["quota"] = accounts
                     .iter()

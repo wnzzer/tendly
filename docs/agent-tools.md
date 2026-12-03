@@ -91,3 +91,13 @@ What each client can do in supervised work, and what it falls back to, is part o
 - Agents cannot read other sessions' conversations, approve their own tool calls, change their own permission mode, or sign accounts in or out.
 
 The token identifies the caller; it is not the security boundary. On a deployment without an access token (the local default), any process running as you can already call Tendly's whole API. What protects the changes that matter is the confirmation in your window.
+
+### Planning across workspaces
+
+The brain can discover every registered workspace with `tendly_list {what:"workspaces"}`. Its `tendly_status` gives the session, working directory and endpoint. Workspace and checkout metadata belong to its workers.
+
+Set `workspace` to a workspace name or id for each `tendly_ticket plan` or `add` ticket and in `update.changes`. When exactly one workspace exists, the field can be omitted. With multiple registered workspaces, an omitted or ambiguous selection returns the available names and ids. The resolved `workspace_id` determines the worker directory, worktree and branch, verification, and where worker reports and `tendly_show` resolve file paths. Restarting a ticket keeps that checkout. Changing providers on restart requires the new provider’s usable `endpoint_id`.
+
+Requirement-level `command` and `file` acceptance conditions each take their own `workspace` with the same selection rules. Each check runs at its named workspace root. Ticket-level checks use the ticket checkout.
+
+Use local ticket keys in `depends_on` or use ticket ids from `tendly_ticket get` to depend on another requirement's tickets. A dependency can cross workspace boundaries as long as both tickets belong to the same brain. Tendly dispatches the dependent ticket after the upstream ticket is delivered.

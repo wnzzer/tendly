@@ -2,8 +2,9 @@
 
 use super::*;
 
+/// There is no default endpoint: adding one changes no preference.
 #[tokio::test]
-async fn first_custom_endpoint_sets_only_its_clients_unset_default() {
+async fn adding_an_endpoint_sets_no_default() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let hidden = Uuid::new_v4();
     call(
@@ -13,7 +14,7 @@ async fn first_custom_endpoint_sets_only_its_clients_unset_default() {
         json!({"codex":{"effort":"high"},"hidden_account_quotas":[hidden]}),
     )
     .await;
-    let (status, first) = call(
+    let (status, _) = call(
         f.app(),
         "POST",
         "/api/endpoint-profiles",
@@ -22,39 +23,99 @@ async fn first_custom_endpoint_sets_only_its_clients_unset_default() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let (_, prefs) = call(f.app(), "GET", "/api/preferences", Value::Null).await;
-    assert_eq!(prefs["codex"]["endpoint_profile_id"], first["id"]);
-    assert_eq!(prefs["codex"]["effort"], "high");
+    assert_eq!(prefs["codex"], json!({"effort":"high"}));
     assert_eq!(prefs["hidden_account_quotas"], json!([hidden]));
     assert_eq!(prefs["claude_code"], json!({}));
-    call(
+}
+
+/// The list says which endpoints can start a session, and the create calls
+/// refuse one that cannot, or none at all, with a 400 that says why.
+#[tokio::test]
+async fn the_list_marks_unusable_endpoints_and_creating_on_one_is_refused() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = register(&f).await;
+    let (_, blank) = call(
         f.app(),
         "POST",
         "/api/endpoint-profiles",
-        json!({"name":"second","provider":"codex"}),
+        json!({"name":"blank","provider":"codex"}),
     )
     .await;
-    assert_eq!(
-        call(f.app(), "GET", "/api/preferences", Value::Null)
-            .await
-            .1["codex"]["endpoint_profile_id"],
-        first["id"]
-    );
-    // Clearing the default is a user choice; creating another endpoint preserves it.
-    call(f.app(), "PUT", "/api/preferences", json!({"codex":{}})).await;
-    call(
+    let (_, keyless) = call(f.app(), "POST", "/api/endpoint-profiles", json!({"name":"keyless","provider":"codex","endpoint_url":"https://example.test/v1","secret_ref":"env:TENDLY_SECRET_NEVER_SET"})).await;
+    let usable = f.endpoint("codex");
+    let (status, listed) = call(f.app(), "GET", "/api/endpoint-profiles", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = |id: &Value| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| &p["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row(&blank["id"])["usable"], false);
+    assert_eq!(row(&blank["id"])["reason"], "incomplete");
+    assert_eq!(row(&keyless["id"])["usable"], false, "{listed}");
+    assert_eq!(row(&keyless["id"])["reason"], "no_key");
+    assert_eq!(row(&json!(usable))["usable"], true);
+    assert!(row(&json!(usable))["reason"].is_null());
+    let path = format!("/api/workspaces/{workspace}/sessions");
+    for body in [
+        json!({"title":"none","provider":"codex"}),
+        json!({"title":"blank","provider":"codex","endpoint_profile_id":blank["id"]}),
+        json!({"title":"keyless","provider":"codex","endpoint_profile_id":keyless["id"]}),
+    ] {
+        let (status, error) = call(f.app(), "POST", &path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {error}");
+    }
+    let (status, error) = call(
         f.app(),
         "POST",
-        "/api/endpoint-profiles",
-        json!({"name":"third","provider":"codex"}),
+        &path,
+        json!({"title":"none","provider":"codex"}),
     )
     .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(
-        call(f.app(), "GET", "/api/preferences", Value::Null)
-            .await
-            .1["codex"]
-            .get("endpoint_profile_id")
-            .is_none()
+        error
+            .to_string()
+            .contains("endpoint_profile_id is required"),
+        "{error}"
     );
+    // A terminal takes none.
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"title":"shell","provider":"terminal"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"title":"ok","provider":"codex","endpoint_profile_id":usable}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // A super agent the same way.
+    for body in [
+        json!({"provider":"codex"}),
+        json!({"provider":"codex","endpoint_profile_id":blank["id"]}),
+    ] {
+        let (status, error) = call(f.app(), "POST", "/api/orchestrator/brains", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {error}");
+    }
+    let (status, brain) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({"provider":"codex","endpoint_profile_id":usable}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{brain}");
 }
 
 #[tokio::test]
@@ -214,7 +275,7 @@ async fn a_pi_profile_becomes_a_provider_in_its_own_models_json() {
 async fn profiles_validate_snapshot_and_session_states() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let id = register(&f).await;
-    let (_,p)=call(f.app(),"POST","/api/endpoint-profiles",json!({"name":"work","provider":"codex","endpoint_url":"https://example.test/v1","permission_mode":"interactive"})).await;
+    let (_,p)=call(f.app(),"POST","/api/endpoint-profiles",json!({"name":"work","provider":"codex","endpoint_url":"https://example.test/v1","permission_mode":"interactive","environment":{"FIXTURE_ENDPOINT":{"kind":"literal","value":"1"}}})).await;
     let pid = p["id"].as_str().unwrap();
     let (status, s) = call(
         f.app(),
@@ -310,7 +371,7 @@ async fn claude_plan_mode_is_native_and_codex_does_not_fake_it() {
         f.app(),
         "POST",
         "/api/endpoint-profiles",
-        json!({"name":"Claude plan","provider":"claude_code","permission_mode":"plan"}),
+        json!({"name":"Claude plan","provider":"claude_code","permission_mode":"plan","environment":{"FIXTURE_ENDPOINT":{"kind":"literal","value":"1"}}}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -393,7 +454,7 @@ async fn an_official_account_proxy_reaches_its_sessions() {
 async fn proxy_alias_and_session_model_override_are_snapshotted() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let id = register(&f).await;
-    let (status,p)=call(f.app(),"POST","/api/endpoint-profiles",json!({"name":"mapped","provider":"codex","proxy_url":"http://127.0.0.1:7890","model":"fast","effort":"high","model_aliases":{"fast":"actual-model-id"}})).await;
+    let (status,p)=call(f.app(),"POST","/api/endpoint-profiles",json!({"name":"mapped","provider":"codex","proxy_url":"http://127.0.0.1:7890","model":"fast","effort":"high","model_aliases":{"fast":"actual-model-id"},"environment":{"FIXTURE_ENDPOINT":{"kind":"literal","value":"1"}}})).await;
     assert_eq!(status, StatusCode::CREATED);
     let (_,s)=call(f.app(),"POST",&format!("/api/workspaces/{id}/sessions"),json!({"title":"mapped session","provider":"codex","endpoint_profile_id":p["id"],"model":"fast","effort":"low"})).await;
     let record = f

@@ -14,6 +14,7 @@ import ProviderIcon from "./ProviderIcon.vue";
 import { providerLabel } from "./api";
 import { balanceFor, balances, refreshBalance } from "./balance-store";
 import { profileNote, type HandoffChoice } from "./handoff";
+import { profileUsable, unusableReason } from "./profile-preferences";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{
@@ -36,7 +37,7 @@ const { t } = useI18n();
 
 /** One row per way the session can be configured: how it is now, if no profile says so, then each profile. */
 const options = computed(() => {
-  const rows: { id: string; title?: string; note: string; profile?: EndpointProfile }[] = [];
+  const rows: { id: string; title?: string; note: string; profile?: EndpointProfile; unusable?: boolean }[] = [];
   if (props.session.native_source_id && !props.session.endpoint_profile_id)
     rows.push({
       id: "original",
@@ -51,7 +52,13 @@ const options = computed(() => {
         "A blank home of its own, without the host's sign-in or settings. New sessions no longer start this way; switch it to an endpoint profile.",
       ),
     });
-  for (const profile of props.profiles) rows.push({ id: profile.id, note: profileNote(profile, t), profile });
+  // One that cannot run now stays listed, greyed, saying why; it cannot be picked.
+  for (const profile of props.profiles)
+    rows.push(
+      profileUsable(profile)
+        ? { id: profile.id, note: profileNote(profile, t), profile }
+        : { id: profile.id, note: t(unusableReason(profile)), profile, unusable: true },
+    );
   return rows;
 });
 /** The session's profile, when it is not one this client's list still offers. */
@@ -71,8 +78,8 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
       :key="option.id"
       type="button"
       :class="{ selected: !option.profile || selected === option.id }"
-      :disabled="!option.profile || !configurable"
-      @click="option.profile && emit('pick', option.id)"
+      :disabled="!option.profile || !configurable || (option.unusable && selected !== option.id)"
+      @click="option.profile && !option.unusable && emit('pick', option.id)"
     >
       <strong v-if="option.profile"
         ><span>{{ option.profile.name }}</span
@@ -127,8 +134,8 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
         :key="option.id"
         type="button"
         :class="{ selected: !option.profile || selected === option.id }"
-        :disabled="!option.profile || !configurable"
-        @click="option.profile && emit('pick', option.id)"
+        :disabled="!option.profile || !configurable || (option.unusable && selected !== option.id)"
+        @click="option.profile && !option.unusable && emit('pick', option.id)"
       >
         <strong v-if="option.profile"
           ><span>{{ option.profile.name }}</span

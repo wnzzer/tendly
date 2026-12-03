@@ -43,11 +43,17 @@ const openFile = (ticketId: string) =>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="ticket in view.tickets" :key="ticket.id">
+        <tr
+          v-for="ticket in view.tickets.filter(ticket => !compact || chat?.matchesWorkspace(ticket))"
+          :key="ticket.id"
+        >
           <td class="ticket">
             <b>{{ ticket.key }}</b>
             {{ " " }}
             <InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)" />
+            <span v-if="chat?.workspaceLabel(ticket.workspace_id)" class="orch-workspace-label">{{
+              chat.workspaceLabel(ticket.workspace_id)
+            }}</span>
             <small v-if="compact && ticket.depends_on_keys.length">
               · {{ t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) }}</small
             >

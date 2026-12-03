@@ -100,6 +100,9 @@ pub enum AcceptanceStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acceptance {
     pub label: String,
+    /// A requirement check's workspace. Stored as an id after planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     #[serde(flatten)]
     pub check: AcceptanceCheck,
     #[serde(default)]
@@ -195,6 +198,7 @@ pub struct VerifierNote {
 impl Acceptance {
     pub fn person(label: &str) -> Self {
         Acceptance {
+            workspace: None,
             label: label.to_owned(),
             check: AcceptanceCheck::Person,
             met: false,

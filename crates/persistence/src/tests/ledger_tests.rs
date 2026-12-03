@@ -45,6 +45,7 @@ fn a_plan_round_trips_and_its_tickets_keep_their_order() {
         priority: 1,
         status: RequirementStatus::Draft,
         acceptance: vec![Acceptance {
+            workspace: None,
             label: "Tests pass".to_owned(),
             check: AcceptanceCheck::Command {
                 run: "cargo test".to_owned(),

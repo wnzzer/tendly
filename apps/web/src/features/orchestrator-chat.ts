@@ -6,7 +6,7 @@
  */
 import type { InjectionKey, Ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
-import type { ReportState, RequirementView } from "./orchestrator";
+import type { ReportState, RequirementView, Ticket } from "./orchestrator";
 
 /** How the scheduler's message to the brain begins (crates/server/src/scheduler.rs). */
 export const REPORTS_PREFIX = "Tendly: your workers reported.";
@@ -79,6 +79,8 @@ export function plannedRequirement(tool: { name: string; text?: string; status?:
 /** What the super agent's pane offers the brain's conversation inside it. */
 export interface OrchestratorChat {
   views: Ref<RequirementView[]>;
+  workspaceLabel: (id: string) => string;
+  matchesWorkspace: (ticket: Ticket) => boolean;
   /** Show only what the person and the brain said, not reports and tool calls. */
   conversationOnly: Ref<boolean>;
   approve: (requirementId: string) => void;
@@ -91,7 +93,7 @@ export interface OrchestratorChat {
   busy: Ref<string>;
   /** The endpoints a ticket's executor may be given. */
   profiles: Ref<readonly EndpointProfile[]>;
-  setExecutor: (ticketId: string, provider: string, endpointId: string | null) => void;
+  setExecutor: (ticketId: string, provider: string, endpointId: string) => void;
 }
 export const ORCHESTRATOR_CHAT: InjectionKey<OrchestratorChat> = Symbol("orchestrator-chat");
 

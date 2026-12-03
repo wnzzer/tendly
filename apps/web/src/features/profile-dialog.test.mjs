@@ -43,30 +43,33 @@ async function render(profiles, initialProvider = "claude_code") {
   const output = await renderToString(createSSRApp(Dialog, { workspace, profiles, initialProvider }), context);
   return output + Object.values(context.teleports ?? {}).join("");
 }
-function selectedOptions(html) {
-  return html.match(/<option\b[^>]*>/g)?.filter(tag => /\bselected\b/.test(tag)) ?? [];
-}
+const checked = html =>
+  html.match(/<input\b[^>]*type="radio"[^>]*value="[0-9a-f-]{36}"[^>]*>/g)?.filter(tag => /\bchecked\b/.test(tag)) ??
+  [];
+const createButton = html => html.match(/<button\b[^>]*class="primary-button"[^>]*>/g)?.at(-1);
 
-test("new-session SFC actually selects the only imported Claude profile, not isolation", async () => {
+test("there is no default endpoint: even a sole usable profile waits for an explicit choice", async () => {
   const html = await render([profile(firstId)]);
-  assert.ok(selectedOptions(html).some(tag => tag.includes(firstId)));
-  assert.ok(!selectedOptions(html).some(tag => tag.includes('value=""')));
-  assert.ok(!html.includes("session-model-options"));
-  assert.ok(html.includes("/fixture/claude"));
-});
-test("multiple imported accounts keep creation disabled until an explicit selection", async () => {
-  const html = await render([profile(firstId), profile(secondId)]);
-  assert.ok(selectedOptions(html).some(tag => tag.includes("__choose_profile__")));
-  const create = html.match(/<button\b[^>]*class="primary-button"[^>]*>/g)?.at(-1);
-  assert.ok(create && /\bdisabled\b/.test(create));
+  assert.equal(checked(html).length, 0);
+  assert.ok(html.includes("endpoint-picker-hint"));
+  assert.ok(/\bdisabled\b/.test(createButton(html)));
   assert.ok(!html.includes("session-model-options"));
 });
-test("a Claude import does not become the default profile for Codex; with none, Codex asks for one", async () => {
+test("an unusable endpoint is greyed out with why and cannot be picked", async () => {
+  const html = await render([
+    { ...profile(firstId), usable: false, reason: "incomplete" },
+    { ...profile(secondId), name: "Working" },
+  ]);
+  const blank = html.match(new RegExp(`<input\\b[^>]*value="${firstId}"[^>]*>`))?.[0];
+  assert.ok(blank && /\bdisabled\b/.test(blank), blank);
+  const working = html.match(new RegExp(`<input\\b[^>]*value="${secondId}"[^>]*>`))?.[0];
+  assert.ok(working && !/\bdisabled\b/.test(working), working);
+  assert.ok(html.includes("未完成配置 · 需单独登录"), "the reason, in the page language");
+  assert.ok(/\bdisabled\b/.test(createButton(html)));
+});
+test("a Claude import is not offered to Codex; with none, Codex points to the endpoint settings", async () => {
   const html = await render([profile(firstId)], "codex");
   assert.ok(!html.includes(firstId));
-  // No blank home with no sign-in is offered in its place.
-  assert.ok(!html.includes('<option value=""'));
-  assert.ok(html.includes("session-no-profile"));
-  const create = html.match(/<button\b[^>]*class="primary-button"[^>]*>/g)?.at(-1);
-  assert.ok(create && /\bdisabled\b/.test(create));
+  assert.ok(html.includes("endpoint-picker-none"));
+  assert.ok(/\bdisabled\b/.test(createButton(html)));
 });

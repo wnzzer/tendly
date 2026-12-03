@@ -6,7 +6,7 @@ impl Store {
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let conn = self.connection.lock().expect("sqlite lock");
         let mut stmt = conn.prepare(
-            "SELECT id,name,root_path,created_at,worktree_setup FROM workspaces ORDER BY created_at DESC,id",
+            "SELECT id,name,root_path,created_at,worktree_setup FROM workspaces WHERE internal_brain=0 ORDER BY created_at DESC,id",
         )?;
         stmt.query_map([], workspace_row)?.collect()
     }
@@ -24,12 +24,26 @@ impl Store {
     }
 
     pub fn create_workspace(&self, name: &str, root_path: &str) -> Result<Workspace> {
+        self.insert_workspace(name, root_path, false)
+    }
+
+    /// A neutral working directory backing a brain session's runtime.
+    pub fn create_brain_directory(&self, root_path: &str) -> Result<Workspace> {
+        self.insert_workspace("Super agent", root_path, true)
+    }
+
+    fn insert_workspace(
+        &self,
+        name: &str,
+        root_path: &str,
+        internal_brain: bool,
+    ) -> Result<Workspace> {
         let conn = self.connection.lock().expect("sqlite lock");
         // Registering the same directory twice reopens its existing workspace.
         if let Some(existing) = conn
             .query_row(
-                "SELECT id,name,root_path,created_at,worktree_setup FROM workspaces WHERE root_path=?1 LIMIT 1",
-                [root_path],
+                "SELECT id,name,root_path,created_at,worktree_setup FROM workspaces WHERE root_path=?1 AND internal_brain=?2 LIMIT 1",
+                params![root_path, internal_brain],
                 workspace_row,
             )
             .optional()?
@@ -44,12 +58,13 @@ impl Store {
             worktree_setup: None,
         };
         conn.execute(
-            "INSERT INTO workspaces (id,name,root_path,created_at) VALUES (?1,?2,?3,?4)",
+            "INSERT INTO workspaces (id,name,root_path,created_at,internal_brain) VALUES (?1,?2,?3,?4,?5)",
             params![
                 workspace.id.to_string(),
                 workspace.name,
                 workspace.root_path,
-                workspace.created_at.to_rfc3339()
+                workspace.created_at.to_rfc3339(),
+                internal_brain
             ],
         )?;
         Ok(workspace)
