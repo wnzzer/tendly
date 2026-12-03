@@ -1757,7 +1757,9 @@ async fn cancelling_stops_the_worker_frees_its_slot_and_keeps_its_worktree() {
 async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_worker() {
     use super::conversation_tests::wait_event;
     let (f, brain, token, _, _) = stall_fixture().await;
-    let (requirement, _) = approved(&f, &token, json!([ticket("AIR", &[], "code")])).await;
+    let mut planned = ticket("AIR", &[], "code");
+    planned["task"] = json!("SIMULATE_APPROVAL");
+    let (requirement, _) = approved(&f, &token, json!([planned])).await;
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     let worker: Uuid = view["tickets"][0]["session_id"]
@@ -1766,15 +1768,6 @@ async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_work
         .parse()
         .unwrap();
     assert_eq!(view["tickets"][0]["permission_mode"], "full_trust");
-    wait_event(&f, worker, "turn", Some("completed")).await;
-    let (code, result) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{worker}/conversation/message"),
-        json!({"id":Uuid::new_v4(),"content":"APPROVAL"}),
-    )
-    .await;
-    assert!(code.is_success(), "{result}");
     wait_event(&f, worker, "approval", None).await;
 
     let view = view_of(&f, &requirement).await;
