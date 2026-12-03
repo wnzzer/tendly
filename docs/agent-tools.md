@@ -116,3 +116,9 @@ Choose faster, cheaper models with low effort for mechanical tasks and stronger 
 For isolated tickets, `tendly_ticket plan`, `add` and `update.changes` accept `base` (a Git ref) and `push_to` (an array of existing branch names on `origin`). With a base, Tendly fetches before resolving the starting commit. A failed fetch or a missing base holds the ticket with a reason. Omit the base to start from the workspace's current local branch. To clear it before the worker starts, update it to an empty string. An empty `push_to` grants no push targets. The requirement API and `tendly_ticket get` show both fields. Restart keeps the worktree and push policy.
 
 To cherry-pick a fix into the test branch before testing, set `"base": "origin/test"` and `"push_to": ["test"]`. Tell the worker to run `git cherry-pick <sha>` in its worktree and stop and report if it conflicts. After a successful pick, it can run `git push origin HEAD:test` and hand off for testing. Pushes must be fast-forward updates to the named branches. Worker instructions forbid force options, deleting remote branches and bypassing Git hooks.
+
+### 额度保留
+
+`tendly_list endpoints` 的 `below_reserve` 表示该端点是否低于保留线，`quota_reserve` 包含阈值、未知状态、提示及各窗口剩余和重置时间。选择 worker 端点时同时查看 `usable` 和 `below_reserve`。
+
+`tendly_ticket plan` 的 `warnings` 和 `add`、`update`、`restart` 的 `warning` 会提示低额度。工具接受这些选择，新 worker 等待额度恢复。已经运行的 worker 会继续执行，大脑收到提示后可用 `restart` 换端点并复用原工作树。

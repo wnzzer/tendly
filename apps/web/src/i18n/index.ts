@@ -8,6 +8,15 @@ export const DEFAULT_LOCALE: Locale = "zh-CN";
 /** Only application-owned copy is translated. File names, session titles,
  * commands, provider messages, model IDs and API diagnostics remain untouched. */
 export const zhCN: Readonly<Record<string, string>> = {
+  "Quota reserve": "额度保留",
+  "Below quota reserve": "低于保留线",
+  "Decrease quota reserve": "降低额度保留",
+  "Increase quota reserve": "提高额度保留",
+  "New workers wait when quota falls below this reserve.": "剩余额度低于保留线时，新工单继续排队。",
+  "Use global reserve": "跟随全局保留线",
+  "Money reserve": "金额保留线",
+  "Could not save quota reserve": "无法保存额度保留",
+  "Quota unknown": "额度未知",
   "Concurrent workers": "同时运行的 worker",
   "Reducing the limit lets running workers finish.": "调小后，已在运行的 worker 会继续完成。",
   "Maximum per endpoint": "每个端点最多",

@@ -58,6 +58,7 @@ mod price_list;
 mod profile_routes;
 mod providers;
 mod pty_routes;
+mod quota_reserve;
 mod resources;
 mod resume;
 mod scheduler;
@@ -375,6 +376,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         chats: conversations::ChatManager::default(),
         watches: file_watch::FileWatches::default(),
         accounts: accounts::AccountManager::new(),
+        reserve_notices: Default::default(),
         state_dir,
         roots,
         host_grants: host_grants::HostGrants::default(),

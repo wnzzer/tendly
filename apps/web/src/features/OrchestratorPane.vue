@@ -397,6 +397,7 @@ provide(ORCHESTRATOR_CHAT, {
 const ATTENTION: Record<AttentionItem["kind"], { mark: string; tone: string; label: string }> = {
   start_failed: { mark: "×", tone: "danger", label: "Could not start" },
   held: { mark: "‖", tone: "danger", label: "Endpoint unavailable" },
+  reserve: { mark: "‖", tone: "wait", label: "Below quota reserve" },
   question: { mark: "?", tone: "ask", label: "Waiting for your answer" },
   approval: { mark: "!", tone: "wait", label: "Waits for approval" },
   plan: { mark: "▤", tone: "wait", label: "Plan to approve" },
@@ -906,11 +907,11 @@ async function setUp() {
                   {{ t("Accept") }}
                 </button>
                 <button
-                  v-if="item.ticket?.stall"
+                  v-if="item.ticket && (item.ticket.stall || item.kind === 'reserve')"
                   type="button"
                   class="orch-btn"
                   :disabled="!!busy"
-                  @click="showTicket(item.ticket.id, true)"
+                  @click="showTicket(item.ticket.id, item.ticket.stage === 'running')"
                 >
                   {{ t("Continue on another endpoint") }}
                 </button>
@@ -1166,28 +1167,19 @@ async function setUp() {
                 @decided="refreshApprovals"
               />
               <p v-if="ticketNote(selectedTicket)">{{ ticketNote(selectedTicket) }}</p>
-              <select
-                v-if="selectedTicket?.stall && restartOptions(selectedTicket).length"
-                class="orch-btn"
-                :aria-label="t('Continue on another endpoint')"
-                :disabled="!!busy"
-                @change="resumeOnEndpoint(selectedTicket, $event)"
-              >
-                <option value="" selected disabled>{{ t("Continue on another endpoint") }}</option>
-                <option v-for="profile in restartOptions(selectedTicket)" :key="profile.id" :value="profile.id">
-                  {{ providerLabel(profile.provider) }} · {{ profile.name }}
-                </option>
-              </select>
-              <TicketExecutor
-                v-if="selectedTicket.stage === 'queued'"
-                :ticket="selectedTicket"
-                :profiles="profiles"
-                :disabled="!!busy"
-                @change="
-                  (provider, endpoint) =>
-                    act(`executor:${selectedTicket!.id}`, () => setExecutor(selectedTicket!.id, provider, endpoint))
+              <button
+                v-if="
+                  selectedTicket.stage === 'queued' ||
+                  selectedTicket.stall ||
+                  selectedTicket.quota_reserve?.below_reserve
                 "
-              />
+                type="button"
+                class="orch-btn"
+                :disabled="!!busy"
+                @click="showTicket(selectedTicket.id, selectedTicket.stage === 'running')"
+              >
+                {{ t("Details") }}
+              </button>
               <button
                 v-if="ticketAttention(selectedTicket)?.kind === 'ready'"
                 type="button"
@@ -1356,13 +1348,13 @@ async function setUp() {
                       'tr',
                       {
                         faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
-                        openable: !!sessionOf(ticket),
+                        openable: true,
                       },
                     ]"
                     :title="ticketTip(ticket)"
-                    @click="openTicket(ticket)"
-                    @keydown.enter.self="openTicket(ticket)"
-                    @keydown.space.self.prevent="openTicket(ticket)"
+                    @click="sessionOf(ticket) ? openTicket(ticket) : showTicket(ticket.id)"
+                    @keydown.enter.self="sessionOf(ticket) ? openTicket(ticket) : showTicket(ticket.id)"
+                    @keydown.space.self.prevent="sessionOf(ticket) ? openTicket(ticket) : showTicket(ticket.id)"
                   >
                     <span :class="['dt', ticketStatus(ticket).tone]" />
                     <ProviderIcon :provider="ticket.provider" :size="14" />
@@ -1381,6 +1373,8 @@ async function setUp() {
                         since(ticket.last_report?.created_at ?? ticket.updated_at, now)
                       }}</span></span
                     >
+                    <TicketExecutor class="sub" :ticket="ticket" :profiles="profiles" />
+                    <span v-if="ticketBranches(ticket, t)" class="sub">{{ ticketBranches(ticket, t) }}</span>
                     <span v-if="drawerNote(ticket) || afterOf(ticket)" class="sub"
                       ><template v-if="afterOf(ticket)"
                         >{{ afterOf(ticket) }}<template v-if="drawerNote(ticket)"> · </template></template
@@ -1388,12 +1382,11 @@ async function setUp() {
                     /></span>
                   </div>
                   <button
-                    v-if="ticket.permission_mode"
                     class="icon-button ticket-details"
                     type="button"
                     :aria-label="t('Details') + ' · ' + ticket.key"
                     :title="t('Details')"
-                    @click="showDetail(view.requirement.id, ticket.id)"
+                    @click="showTicket(ticket.id)"
                   >
                     <Icon name="info" :size="14" />
                   </button>

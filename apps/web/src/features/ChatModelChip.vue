@@ -39,7 +39,7 @@ const props = defineProps<{
   /** The endpoint answered with a catalog of its own, so the list is not only the client's. */
   fromEndpoint: boolean;
 }>();
-const emit = defineEmits<{ pick: [id: string] }>();
+const emit = defineEmits<{ pick: [id: string]; opened: [] }>();
 const { t } = useI18n();
 const mobile = useMobile();
 const menu = ref<InstanceType<typeof ChipMenu>>();
@@ -100,6 +100,7 @@ function pickCustomModel() {
     :active="tunable && !modelDefault"
     :disabled="mobile ? !pickable && !openable : !pickable"
     :title="pickable ? t('Model') : t('Model: {model}', { model: modelName })"
+    @opened="emit('opened')"
     ><template #mark
       ><ProviderIcon v-if="mobile" :provider="session.provider" :size="13" /><Icon
         v-else

@@ -108,6 +108,8 @@ onMounted(() => dialog.value?.showModal());
     </header>
     <TicketExecutor :ticket="ticket" :profiles="profiles" />
     <p v-if="selected?.usable === false">{{ selected.reason_text }}</p>
+    <p v-if="ticket.quota_reserve?.message">{{ ticket.quota_reserve.message }}</p>
+    <p v-else-if="ticket.quota_reserve?.unknown">{{ t("Quota unknown") }}</p>
     <p v-if="ticket.effort_ignored">{{ t("The worker ignored the requested thinking depth.") }}</p>
     <p class="ticket-task">{{ ticket.task }}</p>
     <form v-if="configuring" @submit.prevent="save">
