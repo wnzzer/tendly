@@ -882,53 +882,56 @@ onUnmounted(() => {
       @step="stepSearch"
       @close="closeSearch"
     />
-    <button
-      v-if="scrolledBack"
-      type="button"
-      :class="['terminal-latest', { 'above-keys': touchDevice, 'above-more': touchDevice && moreKeys }]"
-      :aria-label="t('Jump to latest output')"
-      :title="t('Jump to latest output')"
-      @pointerdown="keepFocus"
-      @click="scrollToLatest"
-    >
-      <Icon name="chevron" :size="14" /><span>{{ t("Latest") }}</span>
-    </button>
-    <TerminalKeyBar
-      v-if="touchDevice"
-      :client="keyClient(provider)"
-      v-model:ctrl-armed="ctrlArmed"
-      v-model:shift-armed="shiftArmed"
-      v-model:tap-select="tapSelect"
-      v-model:more-keys="moreKeys"
-      @keys="sendPresses"
-      @tab="sendKeys(tabSequence({ shift: shiftArmed }))"
-      @arrow="pressArrow"
-      @enter="sendKeys(ENTER_SEQUENCE)"
-      @paste="pressPaste"
-      @pick-files="pickFiles"
-    />
-    <form
-      v-if="pasteDraft !== undefined"
-      class="terminal-paste"
-      @submit.prevent="sendPaste"
-      @keydown.esc.prevent="cancelPaste"
-    >
-      <textarea
-        ref="pasteField"
-        v-model="pasteDraft"
-        :aria-label="t('Text to paste')"
-        :placeholder="t('Long-press here to paste text, a photo or a file, then send it to the terminal')"
-        @paste="onFieldPaste"
+    <div class="terminal-controls" :class="{ 'is-touch': touchDevice }">
+      <button
+        v-if="scrolledBack && pasteDraft === undefined"
+        type="button"
+        class="terminal-latest"
+        :class="{ 'mobile-surface-button': touchDevice }"
+        :aria-label="t('Jump to latest output')"
+        :title="t('Jump to latest output')"
+        @pointerdown="keepFocus"
+        @click="scrollToLatest"
+      >
+        <Icon :name="touchDevice ? 'arrow' : 'chevron'" :size="touchDevice ? 18 : 14" /><span>{{ t("Latest") }}</span>
+      </button>
+      <TerminalKeyBar
+        v-if="touchDevice"
+        :client="keyClient(provider)"
+        v-model:ctrl-armed="ctrlArmed"
+        v-model:shift-armed="shiftArmed"
+        v-model:tap-select="tapSelect"
+        v-model:more-keys="moreKeys"
+        @keys="sendPresses"
+        @tab="sendKeys(tabSequence({ shift: shiftArmed }))"
+        @arrow="pressArrow"
+        @enter="sendKeys(ENTER_SEQUENCE)"
+        @paste="pressPaste"
+        @pick-files="pickFiles"
       />
-      <div>
-        <button type="button" class="secondary-button" @click="cancelPaste">{{ t("Cancel") }}</button><button
-          type="submit"
-          class="primary-button"
-          :disabled="!pasteDraft"
-        >
-          {{ t("Send") }}
-        </button>
-      </div>
-    </form>
+      <form
+        v-if="pasteDraft !== undefined"
+        class="terminal-paste"
+        @submit.prevent="sendPaste"
+        @keydown.esc.prevent="cancelPaste"
+      >
+        <textarea
+          ref="pasteField"
+          v-model="pasteDraft"
+          :aria-label="t('Text to paste')"
+          :placeholder="t('Long-press here to paste text, a photo or a file, then send it to the terminal')"
+          @paste="onFieldPaste"
+        />
+        <div>
+          <button type="button" class="secondary-button" @click="cancelPaste">{{ t("Cancel") }}</button><button
+            type="submit"
+            class="primary-button"
+            :disabled="!pasteDraft"
+          >
+            {{ t("Send") }}
+          </button>
+        </div>
+      </form>
+    </div>
   </div>
 </template>

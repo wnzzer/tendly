@@ -894,7 +894,6 @@ async function setUp() {
                 @touchstart.passive="onSheetTouchStart"
                 @touchend.passive="onSheetTouchEnd($event, true)"
               >
-                <i class="orch-sheet-grab" aria-hidden="true" />
                 <span class="orch-sheet-row">
                   <b>{{ t("Tickets") }}</b>
                   <span class="orch-sheet-count">{{ ticketCount }}</span>
@@ -903,6 +902,7 @@ async function setUp() {
                     <i class="orch-sheet-dot run" />{{ t("{count} running", { count: runningCount }) }}
                   </span>
                   <span v-if="summary.detail" class="orch-sheet-pct">{{ summary.detail }}</span>
+                  <Icon name="chevron" :size="15" class="orch-sheet-chevron" />
                 </span>
               </button>
             </template>
@@ -952,7 +952,7 @@ async function setUp() {
             </button>
           </div>
           <button
-            class="dh-close"
+            :class="['dh-close', { 'mobile-surface-button': narrow }]"
             :aria-label="t('Hide tickets')"
             :title="t('Hide tickets')"
             @click="drawerOpen = false"
@@ -1615,27 +1615,27 @@ async function setUp() {
   display: flex;
   gap: 5px;
 }
-/* mobile bottom-sheet handle above the composer */
+/* The ticket entry shares the composer dock. */
 .orch-sheet-handle {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 6px;
   width: 100%;
-  padding: 6px 14px 8px;
+  min-height: 44px;
+  padding: 0 14px;
   border: 0;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
   text-align: left;
   cursor: pointer;
 }
-.orch-sheet-grab {
-  display: block;
-  width: 36px;
-  height: 4px;
-  border-radius: var(--radius-full);
-  background: var(--line-strong);
+.orch-sheet-handle:hover {
+  background: var(--fill-hover);
+}
+.orch-sheet-chevron {
+  flex: none;
+  transform: rotate(-90deg);
 }
 .orch-sheet-row {
   display: flex;
@@ -1761,7 +1761,8 @@ async function setUp() {
   height: min(78%, 640px);
   border-top: 0;
   border-radius: var(--radius-xl) var(--radius-xl) 0 0;
-  box-shadow: var(--shadow-xl);
+  box-shadow: var(--shadow-lg);
+  padding-bottom: env(safe-area-inset-bottom);
 }
 .narrow .orch-drawer::before {
   content: "";
@@ -1851,8 +1852,12 @@ async function setUp() {
   color: var(--ink);
 }
 .narrow .dh-close {
-  width: 40px;
-  height: 40px;
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--ink);
 }
 .orch-workspace-filter {
   margin: 6px 8px;

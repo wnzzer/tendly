@@ -762,24 +762,33 @@
    has none of them. Floating over the terminal rather than taking a row of it:
    a full-screen program has already been told how tall the screen is, and
    shrinking it under the program would misalign every subsequent redraw. */
-/* The everyday keys fit one phone-wide row; the rest open as a second row
-   above it from ⋯, so the bar never covers more than it has to. */
-.terminal-keys {
+.terminal-controls {
+  display: contents;
+}
+.terminal-controls.is-touch {
   position: absolute;
-  right: 9px;
-  bottom: 9px;
+  inset: auto 9px calc(9px + env(safe-area-inset-bottom));
   z-index: 3;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
-  max-width: calc(100% - 18px);
+  pointer-events: none;
+}
+.terminal-controls.is-touch > * {
+  pointer-events: auto;
+}
+.terminal-keys {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: 100%;
   padding: 4px;
   border-radius: var(--radius-md);
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
-  backdrop-filter: blur(6px);
-  box-shadow: var(--shadow-md);
+  background: var(--elevated);
+  box-shadow: var(--shadow-sm);
 }
 .terminal-keys-row {
   display: flex;
@@ -809,11 +818,11 @@
   align-items: center;
   justify-content: center;
   width: 32px;
-  height: 30px;
+  height: 44px;
   border: 0;
   border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--muted);
+  background: var(--fill);
+  color: var(--ink);
   padding: 0;
 }
 .terminal-keys button.key-text {
@@ -837,12 +846,6 @@
   padding: 0 9px;
   font: 400 var(--text-xs)/1 var(--font-body);
 }
-/* 30px keys were hard to hit; width stays so the everyday row still fits a phone. */
-@media (pointer: coarse) {
-  .terminal-keys button {
-    height: 38px;
-  }
-}
 /* The glyph set has one chevron, pointing right; the arrow keys are that
    chevron turned, so the two directions stay visually identical. */
 .terminal-keys .key-up {
@@ -857,11 +860,11 @@
 /* On a phone the row spans the pane and its keys share the width, so every key
    stays on screen instead of the last ones hiding behind a sideways scroll. */
 @media (max-width: 440px) {
+  .terminal-controls.is-touch {
+    inset: auto 6px calc(6px + env(safe-area-inset-bottom));
+  }
   .terminal-keys {
-    left: 6px;
-    right: 6px;
-    bottom: 6px;
-    max-width: none;
+    align-self: stretch;
     align-items: stretch;
   }
   .terminal-keys-row {
@@ -899,11 +902,24 @@
 .terminal-latest svg {
   transform: rotate(90deg);
 }
-.terminal-latest.above-keys {
-  bottom: 66px;
+.terminal-latest.mobile-surface-button,
+.native-terminal.dark .terminal-latest.mobile-surface-button {
+  position: relative;
+  inset: auto;
+  transform: none;
+  display: inline-grid;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  backdrop-filter: none;
+  box-shadow: none;
+  color: var(--ink);
 }
-.terminal-latest.above-more {
-  bottom: 108px;
+.terminal-latest.mobile-surface-button span {
+  display: none;
 }
 .native-terminal.dark .terminal-latest {
   border-color: var(--term-line);
@@ -925,6 +941,11 @@
   border: 1px solid var(--line);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
+}
+.terminal-controls.is-touch .terminal-paste {
+  position: static;
+  align-self: stretch;
+  order: -1;
 }
 /* 16px keeps iOS from zooming the page when the field takes focus. */
 .terminal-paste > textarea {
@@ -955,12 +976,12 @@
 }
 .native-terminal.dark .terminal-keys {
   border-color: var(--term-line);
-  background: color-mix(in srgb, var(--term-raised) 90%, transparent);
-  box-shadow: 0 3px 14px #0008;
+  background: var(--term-raised);
+  box-shadow: var(--shadow-sm);
 }
 .native-terminal.dark .terminal-keys button {
   background: var(--term-control);
-  color: var(--term-muted);
+  color: var(--term-ink);
 }
 .native-terminal.dark .terminal-keys button:active {
   background: var(--term-active);
@@ -1825,10 +1846,27 @@
   min-height: 30px;
   padding-right: 40px;
 }
-@media (any-pointer: coarse) {
+@media (max-width: 760px) {
+  .chat-markdown .chat-code {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
   .chat-markdown .chat-code > small {
-    min-height: 36px;
-    padding-top: 10px;
+    align-self: center;
+    min-height: 0;
+    padding: 0 12px;
+  }
+  .chat-markdown .chat-code > pre {
+    grid-column: 1 / -1;
+  }
+  .chat-code-copy {
+    position: static;
+    grid-column: 2;
+    background: none;
+  }
+  .chat-code-copy > .copy-icon-button {
+    width: 44px;
+    height: 44px;
   }
 }
 /* A field under 16px makes iOS zoom the page on focus; under a finger every

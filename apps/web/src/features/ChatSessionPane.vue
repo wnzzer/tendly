@@ -2630,7 +2630,7 @@ function keydown(event: KeyboardEvent) {
       </ul>
     </section>
     <button
-      v-if="!followBottom && overflowing"
+      v-if="!mobile && !followBottom && overflowing"
       class="chat-latest"
       :style="latestBottom !== undefined ? { bottom: latestBottom + 'px' } : undefined"
       @click="scrollToLatest(true)"
@@ -2838,6 +2838,16 @@ function keydown(event: KeyboardEvent) {
           @click="syncCaret"
           @input="syncCaret"
         />
+        <button
+          v-if="mobile && !followBottom && overflowing"
+          type="button"
+          class="chat-jump mobile-surface-button"
+          :aria-label="t('Latest message')"
+          :title="t('Latest message')"
+          @click="scrollToLatest(true)"
+        >
+          <Icon name="arrow" :size="18" />
+        </button>
         <ul v-if="attachments.length" class="chat-attachments" :aria-label="t('Attached files')">
           <li v-for="file in attachments" :key="file.path">
             <Icon name="file" :size="13" /><span class="chat-attachment-name" :title="file.path">{{ file.name }}</span
@@ -3536,10 +3546,6 @@ function keydown(event: KeyboardEvent) {
   50% {
     opacity: 1;
   }
-}
-.chat-pane.is-phone .chat-latest {
-  align-self: flex-end;
-  right: 16px;
 }
 .chat-latest {
   position: absolute;
@@ -5187,7 +5193,7 @@ function keydown(event: KeyboardEvent) {
   flex: none;
   background: var(--sunken);
   border-radius: var(--radius-xl) var(--radius-xl) 0 0;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-sm);
 }
 .chat-composer-wrap.has-dock > .chat-composer {
   margin: 0 8px 8px;
@@ -5201,6 +5207,21 @@ function keydown(event: KeyboardEvent) {
 :global(html[data-keyboard]) .chat-composer.is-phone {
   margin-bottom: 6px;
   padding-bottom: 6px;
+}
+.chat-composer.is-phone:has(.chat-jump) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-auto-flow: row;
+}
+.chat-composer.is-phone:has(.chat-jump) > :not(textarea, .chat-jump) {
+  grid-column: 1 / -1;
+}
+.chat-jump {
+  position: relative;
+  align-self: start;
+}
+.chat-jump svg {
+  transform: rotate(90deg);
 }
 .chat-composer.is-phone > textarea {
   min-height: 40px;

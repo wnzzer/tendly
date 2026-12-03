@@ -318,12 +318,27 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   text-overflow: ellipsis;
 }
 @media (hover: none) {
-  .sa .sa-more-button {
-    opacity: 1;
-    color: var(--faint);
+  .sa-more {
+    position: relative;
+    top: auto;
+    right: auto;
+    flex: none;
+    transform: none;
   }
-  .sa-h > :is(.sa-count, .sa-running) {
-    margin-right: 28px;
+  .sa .sa-h {
+    min-height: 44px;
+  }
+  .sa .sa-more-button {
+    width: 44px;
+    height: 44px;
+    color: var(--ink);
+    opacity: 1;
+  }
+  .sa-row:is(:hover, :focus-within, .open) .sa-h > :is(.sa-count, .sa-running) {
+    visibility: visible;
+  }
+  .sa .sa-menu button {
+    min-height: 44px;
   }
 }
 </style>
