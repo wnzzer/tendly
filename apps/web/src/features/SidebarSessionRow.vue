@@ -10,6 +10,7 @@ import Icon from "./Icon.vue";
 import SessionCommonActions from "./SessionCommonActions.vue";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import { isBrain } from "./orchestrator";
 
 const props = withDefaults(
   defineProps<{
@@ -350,28 +351,34 @@ function submitRename() {
         @dragstart="dragSession"
         @click="openRow"
       >
-        <span :class="['workspace-session-provider', session.provider]"
-          ><ProviderIcon :provider="session.provider" :size="14"
+        <span :class="['workspace-session-provider', session.provider, { brain: isBrain(session.id) }]"
+          ><Icon v-if="isBrain(session.id)" name="superAgent" :size="14" /><ProviderIcon
+            v-else
+            :provider="session.provider"
+            :size="14"
         /></span>
         <span class="workspace-session-text"
           ><strong class="workspace-session-title">{{ session.title }}</strong
           ><small v-if="session.preview" class="workspace-session-preview">{{ session.preview }}</small></span
         >
+        <!-- At rest a row says only what needs saying: a dot for running,
+             waiting on you or failed. When it was last active shows with the
+             row's actions, on hover. -->
         <small class="workspace-session-meta"
           ><Icon v-if="isSessionArchived(session)" name="archive" :size="11" :aria-label="t('Archived session')" /><span
             v-if="isEphemeralSession(session)"
             class="session-temporary-badge"
             >{{ t("Temporary") }}</span
-          ><span v-if="session.status === 'waiting'" class="session-waiting-badge">{{ t("Needs you") }}</span
+          ><span v-if="workspaceName" class="workspace-session-when">{{ workspaceName }}</span
           ><span
-            v-else-if="session.status !== 'stopped'"
+            v-if="session.status !== 'stopped'"
             :class="['state-dot', session.status]"
-            :title="t(session.status)"
-            :aria-label="t(session.status)"
-          /><span class="workspace-session-when">{{ workspaceName || lastActive }}</span></small
-        >
+            :title="t(session.status === 'waiting' ? 'Needs you' : session.status)"
+            :aria-label="t(session.status === 'waiting' ? 'Needs you' : session.status)"
+        /></small>
       </button>
       <div class="sidebar-session-actions">
+        <small class="session-last-active">{{ lastActive }}</small>
         <button
           v-if="archiveSupported"
           class="icon-button session-archive-quick"
@@ -485,19 +492,33 @@ function submitRename() {
 </template>
 
 <style scoped>
+/* A row's ground is one solid tone (--row-bg), so the actions that slide in
+   over its end on hover can fade into it without the title showing through. */
 .sidebar-session-row {
+  --row-bg: transparent;
+  --row-fade: var(--sunken);
   min-width: 0;
   list-style: none;
   scroll-margin-block: 14px;
   border-radius: var(--radius-sm);
 }
-.sidebar-session-main {
-  display: flex;
-  align-items: center;
-  min-width: 0;
+.sidebar-session-row:hover,
+.sidebar-session-row:focus-within {
+  --row-bg: var(--fill);
+  --row-fade: var(--fill);
+}
+.sidebar-session-row.selected {
+  --row-bg: var(--row-selected);
+  --row-fade: var(--row-selected);
 }
 .sidebar-session-main {
   position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  background: var(--row-bg);
+  transition: background var(--duration-fast);
 }
 .workspace-session {
   display: flex;
@@ -505,51 +526,46 @@ function submitRename() {
   gap: 8px;
   flex: 1;
   min-width: 0;
+  min-height: var(--sidebar-row);
   border: 0;
   border-radius: var(--radius-sm);
-  padding: 7px 8px;
-  margin: 1px 0;
+  padding: 0 8px;
+  margin: 0;
   background: none;
   text-align: left;
-}
-.workspace-session:hover {
-  background: var(--fill);
-}
-.workspace-session.active {
-  background: var(--selected);
 }
 .workspace-session-provider {
   display: grid;
   place-items: center;
   flex-shrink: 0;
   width: 16px;
-  color: var(--warn-ink);
-}
-.workspace-session-provider.codex {
-  color: var(--violet);
-}
-.workspace-session-provider.terminal {
   color: var(--muted);
+}
+.workspace-session-provider.brain {
+  color: var(--accent);
 }
 .workspace-session-title {
   flex: 1;
   min-width: 0;
   font-size: var(--text-sm);
   font-weight: 400;
-  color: var(--ink);
+  color: var(--ink-soft);
   line-height: 18px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.workspace-session:hover .workspace-session-title {
+  color: var(--ink);
+}
 .workspace-session.active .workspace-session-title {
   color: var(--ink);
-  font-weight: 600;
+  font-weight: 500;
 }
 .workspace-session-meta {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex: none;
   max-width: 45%;
   font-size: var(--text-xs);
@@ -557,30 +573,38 @@ function submitRename() {
   color: var(--faint);
   white-space: nowrap;
 }
+.workspace-session-meta:empty {
+  display: none;
+}
 .workspace-session-when {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .workspace-session-meta > svg {
   flex: none;
-  color: var(--muted);
+  color: var(--faint);
 }
 .workspace-session-meta > .state-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
+  margin: 0 1px;
+}
+.workspace-session-meta > .state-dot.waiting {
+  box-shadow: 0 0 0 2.5px var(--warn-soft);
 }
 .sidebar-session-actions {
   position: absolute;
-  right: 3px;
-  top: 50%;
-  transform: translateY(-50%);
+  right: 0;
+  top: 0;
+  bottom: 0;
   display: flex;
   align-items: center;
   gap: 1px;
+  padding: 0 3px 0 16px;
   opacity: 0;
   pointer-events: none;
-  border-radius: var(--radius-sm);
-  background: var(--fill);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: linear-gradient(90deg, transparent, var(--row-fade) 14px);
 }
 .sidebar-session-row:hover .sidebar-session-actions,
 .sidebar-session-main:focus-within .sidebar-session-actions,
@@ -592,13 +616,22 @@ function submitRename() {
 .sidebar-session-main:focus-within .workspace-session-meta {
   visibility: hidden;
 }
-.sidebar-session-row.selected .sidebar-session-actions {
-  background: var(--selected);
+.session-last-active {
+  margin-right: 3px;
+  font-size: var(--text-xs);
+  color: var(--faint);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .sidebar-session-actions > .icon-button {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   padding: 4px;
+  color: var(--muted);
+}
+.sidebar-session-actions > .icon-button:hover {
+  background: var(--fill-hover);
+  color: var(--ink);
 }
 .sidebar-session-check {
   display: grid;
@@ -618,15 +651,9 @@ function submitRename() {
 .sidebar-session-row.checked > .sidebar-session-main > .workspace-session {
   background: var(--accent-soft);
 }
-.session-more-button {
-  font-size: var(--text-xl);
-  line-height: 18px;
-  color: var(--muted);
-}
-.session-more-button:hover,
 .session-more-button.selected {
   color: var(--ink);
-  background: var(--fill);
+  background: var(--fill-hover);
 }
 .sidebar-session-menu {
   margin: 0 2px 6px 27px;
@@ -662,12 +689,8 @@ function submitRename() {
 }
 .session-temporary-badge {
   flex: none;
-  border-radius: var(--radius-xs);
-  padding: 0 4px;
-  background: var(--violet-soft);
-  color: var(--violet);
+  color: var(--faint);
   font-size: var(--text-xs);
-  line-height: 13px;
 }
 .session-keep-action > svg {
   color: var(--violet);
@@ -775,14 +798,22 @@ function submitRename() {
     transform: none;
     opacity: 1;
     pointer-events: auto;
+    padding: 0;
     background: none;
+  }
+  .sidebar-session-actions > .icon-button {
+    color: var(--faint);
+  }
+  /* No hover to reveal it on a touch screen, and the row has no room to keep it. */
+  .session-last-active {
+    display: none;
   }
   .sidebar-session-row:hover .workspace-session-meta,
   .sidebar-session-main:focus-within .workspace-session-meta {
     visibility: visible;
   }
   .workspace-session-title {
-    font-size: var(--text-lg);
+    font-size: var(--text-md);
   }
   .workspace-session-meta {
     font-size: var(--text-sm);
@@ -869,9 +900,11 @@ function submitRename() {
     align-items: flex-start;
     padding-block: 9px;
   }
+  /* Centred on the title's first line (22px), however many lines it takes. */
   .workspace-session-provider,
   .workspace-session-meta {
-    margin-top: 3px;
+    height: 22px;
+    margin-top: 0;
   }
   .sidebar-session-actions {
     align-self: flex-start;

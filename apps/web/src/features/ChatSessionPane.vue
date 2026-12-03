@@ -2278,7 +2278,12 @@ function keydown(event: KeyboardEvent) {
         <OrchestratorReports v-if="item.type === 'message' && reportBatch(item)" :text="item.text" />
         <article v-else-if="item.type === 'message'" :class="['chat-message', item.role]">
           <div class="chat-message-label">
-            <ProviderIcon v-if="item.role === 'assistant'" :provider="authorOf(item)" :size="15" /><span>{{
+            <Icon
+              v-if="item.role === 'assistant' && orchestrator"
+              class="chat-super-agent-mark"
+              name="superAgent"
+              :size="15"
+            /><ProviderIcon v-else-if="item.role === 'assistant'" :provider="authorOf(item)" :size="15" /><span>{{
               item.role === "user" ? t("You") : orchestrator ? t("Super agent") : providerLabel(authorOf(item))
             }}</span
             ><em
@@ -3003,6 +3008,10 @@ function keydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+/* In the super agent's pane the brain speaks as the super agent, under its mark. */
+.chat-super-agent-mark {
+  --icon-color: var(--accent);
+}
 .chat-pane {
   height: 100%;
   min-height: 0;

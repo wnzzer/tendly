@@ -533,7 +533,7 @@ async function setUp() {
     @keydown.capture="moveAttention"
   >
     <div v-if="!brainSessionId || !brain" class="orch-setup">
-      <span class="orch-star big">★</span>
+      <span class="orch-star big"><Icon name="superAgent" :size="32" /></span>
       <h3>{{ t("Super agent") }}</h3>
       <p>
         {{
@@ -1161,7 +1161,12 @@ async function setUp() {
   color: var(--accent);
 }
 .orch-star.big {
-  font-size: var(--text-3xl);
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--radius-lg);
+  background: var(--accent-soft);
 }
 .orch-btn {
   display: inline-flex;

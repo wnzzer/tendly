@@ -87,14 +87,23 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
 <template>
   <nav class="sa" :aria-label="t('Super agent')">
     <div :class="['sa-row', { open: menuOpen }]">
-      <button class="sa-h" @click="emit('open', brains[0]?.session.id)">
-        <span class="sa-star">★</span><span class="sa-name">{{ t("Super agent") }}</span>
-        <span v-if="waiting" class="badge wait" :title="t('Waiting for you')"
-          ><i class="sa-dot-wait" />{{ t("{count} waiting", { count: waiting }) }}</span
-        >
-        <span v-if="running" class="badge run" :title="t('Running')"
-          ><i class="sa-dot-run" />{{ t("{count} running", { count: running }) }}</span
-        >
+      <button
+        class="sa-h"
+        :title="
+          [
+            t('Super agent'),
+            waiting ? t('{count} waiting', { count: waiting }) : '',
+            running ? t('{count} running', { count: running }) : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        "
+        @click="emit('open', brains[0]?.session.id)"
+      >
+        <span class="sa-icon"><Icon name="superAgent" :size="16" /></span
+        ><span class="sa-name">{{ t("Super agent") }}</span
+        ><span v-if="waiting" class="sa-count wait"><i />{{ t("{count} waiting", { count: waiting }) }}</span
+        ><i v-else-if="running" class="sa-running" :aria-label="t('{count} running', { count: running })" />
       </button>
       <div v-if="brains.length" ref="menuRoot" class="sa-more">
         <button
@@ -124,26 +133,28 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
         </div>
       </div>
     </div>
-    <template v-for="brain in brains" :key="brain.session.id">
-      <button v-if="brains.length > 1" class="sa-brain" @click="emit('open', brain.session.id)">
-        <span class="sa-req-name">{{ nameOf(brain) }}</span>
-        <span class="sa-counts"
-          ><span v-if="brain.waiting" class="wait" :title="t('Waiting for you')">{{ brain.waiting }}</span
-          ><span v-if="brain.running" class="run" :title="t('Running')">{{ brain.running }}</span></span
-        >
+    <template v-if="brains.length > 1">
+      <button v-for="brain in brains" :key="brain.session.id" class="sa-brain" @click="emit('open', brain.session.id)">
+        <span class="sa-brain-name">{{ nameOf(brain) }}</span><span
+          v-if="brain.waiting"
+          class="sa-count wait"
+          :title="t('Waiting for you')"
+          ><i />{{ brain.waiting }}</span
+        ><i v-else-if="brain.running" class="sa-running" :title="t('Running')" />
       </button>
     </template>
   </nav>
 </template>
 
 <style scoped>
+/* One row in the sidebar's own language: the same height, icon slot and
+   hover as a session, its mark in the accent, and only what waits on the
+   person spelled out. */
 .sa {
   display: flex;
   flex-direction: column;
-  margin: 0 0 6px;
-  padding: 0;
-  border: 0;
-  background: transparent;
+  gap: 1px;
+  margin: 0 0 var(--space-2);
 }
 .sa button {
   border: 0;
@@ -158,51 +169,95 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   display: flex;
   align-items: center;
 }
-.sa-row > .sa-h {
+.sa-h {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: var(--sidebar-row);
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+  transition: background var(--duration-fast);
+}
+.sa-h:hover {
+  background: var(--fill);
+}
+.sa-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  color: var(--accent);
+}
+.sa-name {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-/* Room for the "⋯" only while it shows, so the name is not cut for a button
-   that is hidden most of the time. */
-.sa-row:hover > .sa-h,
-.sa-row:focus-within > .sa-h,
-.sa-row.open > .sa-h {
-  padding-right: 36px;
+.sa-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-@media (hover: none) {
-  .sa-row > .sa-h {
-    padding-right: 36px;
-  }
+.sa-count.wait {
+  color: var(--warn-ink);
 }
+.sa-count > i,
+.sa-running {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+.sa-running {
+  margin-right: 5px;
+  background: var(--accent);
+}
+/* The "⋯" takes the counts' place while the row is pointed at. */
 .sa-more {
   position: absolute;
   top: 50%;
-  right: 4px;
+  right: 2px;
   transform: translateY(-50%);
 }
 .sa .sa-more-button {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--radius-sm);
-  background: var(--fill);
   color: var(--muted);
   opacity: 0;
 }
-/* Shown on hover or focus; a touch screen has no hover, so it stays. */
 .sa-row:hover .sa-more-button,
 .sa-row:focus-within .sa-more-button,
 .sa-row.open .sa-more-button {
   opacity: 1;
 }
-@media (hover: none) {
-  .sa .sa-more-button {
-    opacity: 1;
-    background: transparent;
-  }
+.sa-row:hover .sa-h,
+.sa-row:focus-within .sa-h,
+.sa-row.open .sa-h {
+  background: var(--fill);
+}
+.sa-row:hover .sa-h > :is(.sa-count, .sa-running),
+.sa-row:focus-within .sa-h > :is(.sa-count, .sa-running),
+.sa-row.open .sa-h > :is(.sa-count, .sa-running) {
+  visibility: hidden;
 }
 .sa .sa-more-button:hover {
+  background: var(--fill-hover);
   color: var(--ink);
 }
 .sa-menu {
@@ -239,87 +294,35 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   width: 16px;
   color: var(--accent);
 }
-.sa-counts {
-  display: flex;
-  gap: 6px;
-  margin-left: auto;
-  font-size: var(--text-xs);
-  font-weight: 600;
-}
-.sa-counts .run {
-  color: var(--accent-ink);
-}
-.sa-counts .wait {
-  color: var(--warn-ink);
-}
-.sa-h {
+/* Several super agents: one quiet row each, its name where the title sits. */
+.sa-brain {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-height: 32px;
-  padding: 6px 8px;
-  border-radius: var(--radius-md);
-  font-size: var(--text-md);
-  font-weight: 600;
-  color: var(--ink);
+  gap: 8px;
+  height: var(--sidebar-row);
+  padding: 0 8px 0 32px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  color: var(--ink-soft) !important;
 }
-.sa-h:hover {
-  background: var(--fill);
+.sa-brain:hover {
+  background: var(--fill) !important;
+  color: var(--ink) !important;
 }
-.sa-star {
-  color: var(--accent);
-}
-.sa-name {
+.sa-brain-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.badge.run {
-  color: var(--accent-ink);
-}
-.badge.wait {
-  color: var(--warn-ink);
-}
-.sa-dot-run,
-.sa-dot-wait {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex: none;
-}
-.sa-dot-run {
-  background: var(--accent);
-}
-.sa-dot-wait {
-  background: var(--warn);
-}
-.sa-brain {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 8px 4px 22px;
-  border-radius: var(--radius-sm);
-  color: var(--ink-soft) !important;
-  font-size: var(--text-sm) !important;
-  white-space: nowrap;
-}
-.sa-brain:hover {
-  background: var(--fill) !important;
-  color: var(--ink) !important;
-}
-.sa-req-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+@media (hover: none) {
+  .sa .sa-more-button {
+    opacity: 1;
+    color: var(--faint);
+  }
+  .sa-h > :is(.sa-count, .sa-running) {
+    margin-right: 28px;
+  }
 }
 </style>
