@@ -247,7 +247,7 @@ function open(machine: MachineSessions, row: MachineRow) {
 .other-machine-header > strong {
   min-width: 0;
   font-size: var(--text-md);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.015em;
   overflow: hidden;
   text-overflow: ellipsis;

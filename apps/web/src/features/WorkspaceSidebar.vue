@@ -404,7 +404,7 @@ defineExpose({ revealSession });
             class="workspace-active-count"
             :title="t('{count} active sessions', { count: group.activeCount })"
             :aria-label="t('{count} active sessions', { count: group.activeCount })"
-            ><i class="state-dot running" />{{ group.activeCount }}</span
+            >{{ group.activeCount }}</span
           >
           <button
             class="icon-button workspace-new-action"
@@ -684,14 +684,7 @@ defineExpose({ revealSession });
   min-width: 0;
 }
 .workspace-group + .workspace-group {
-  border-top: 1px solid var(--fill-hover);
-  padding-top: 8px;
-  margin-top: 4px;
-}
-.workspace-session-list {
-  margin: 2px 0 4px 8px;
-  padding: 0 0 0 7px;
-  border-left: 1px solid var(--border);
+  margin-top: 6px;
 }
 .workspace-group-header {
   display: flex;
@@ -731,7 +724,7 @@ defineExpose({ revealSession });
 }
 .workspace-group-name > strong {
   font-size: var(--text-md);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.015em;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -747,24 +740,16 @@ defineExpose({ revealSession });
 .workspace-group-name:hover {
   color: var(--ink);
 }
-.workspace-group.selected .workspace-group-name::before {
-  content: "";
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  margin-right: 1px;
-  border-radius: 50%;
-  background: var(--accent);
-}
+/* A count is a number on a pale ground; only "waiting for you" takes a colour. */
 .workspace-active-count {
   display: flex;
   align-items: center;
   gap: 4px;
   font-size: var(--text-xs);
-  padding: 1px 6px;
+  padding: 0 6px;
   border-radius: var(--radius-sm);
-  background: var(--ok-soft);
-  color: var(--accent-ink);
+  background: var(--fill);
+  color: var(--muted);
 }
 .workspace-active-count > .state-dot {
   width: 6px;
@@ -823,7 +808,7 @@ defineExpose({ revealSession });
 .workspace-more-panel p {
   font-size: var(--text-xs);
   line-height: 14px;
-  color: #a18e67;
+  color: var(--warn-ink);
   padding: 1px 6px 6px;
 }
 .workspace-session-list {
@@ -962,12 +947,6 @@ defineExpose({ revealSession });
   overflow-wrap: anywhere;
   line-height: 1.35;
 }
-/* The selected dot sits beside the name's first line. Inside the clamped
-   name it would be a line of its own: a -webkit-box stacks its children. */
-.workspace-group.selected .workspace-group-name::before {
-  align-self: flex-start;
-  margin-top: calc(var(--text-md) * 1.35 / 2 - 3px);
-}
 .workspace-group-title :deep(.ws-branch.compact) {
   max-width: 100%;
   margin-left: -2px;
@@ -982,7 +961,7 @@ defineExpose({ revealSession });
   width: 24px;
   height: 24px;
   padding: 4px;
-  color: var(--teal);
+  color: var(--muted);
 }
 @media (pointer: coarse) {
   .workspace-group-header > .workspace-new-action {

@@ -739,3 +739,49 @@ async fn a_worker_can_show_only_files_and_views_inside_its_own_worktree() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn the_delivery_report_survives_later_progress_reports() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("delivery", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let worker = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Codex, "worker")
+        .unwrap();
+    let report = |state, summary| {
+        f.state
+            .store
+            .add_report(
+                worker.id,
+                tendly_persistence::NewReport {
+                    state,
+                    summary,
+                    detail: None,
+                    question: None,
+                },
+            )
+            .unwrap()
+    };
+    let none = f
+        .state
+        .store
+        .last_report_in_state(worker.id, ReportState::Ready)
+        .unwrap();
+    assert!(none.is_none());
+    report(ReportState::Ready, "Shipped the layout.");
+    report(ReportState::Progress, "Looking at the follow-up.");
+    let latest = f.state.store.reports(worker.id, 1).unwrap();
+    assert_eq!(latest[0].summary, "Looking at the follow-up.");
+    let delivery = f
+        .state
+        .store
+        .last_report_in_state(worker.id, ReportState::Ready)
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.summary, "Shipped the layout.");
+}

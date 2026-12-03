@@ -6,17 +6,17 @@ import {
   acceptanceSummary,
   attention,
   counts,
-<<<<<<< HEAD
   hasAutoChecks,
   hasFailedChecks,
   isAcceptanceRunning,
-=======
   requirementSummary,
->>>>>>> tendly/layout
   segments,
   since,
   superAgentSessionIds,
+  oneLine,
   ticketAttention,
+  ticketNote,
+  ticketStatus,
   ticketCheckout,
   ticketFileReference,
   ticketOrder,
@@ -83,7 +83,8 @@ test("what a ticket needs from the person follows its stage and its last report"
   });
   assert.equal(ticketAttention(ticket("A", "running", { activity: "waiting_for_approval" })).kind, "approval");
   assert.equal(ticketAttention(ticket("A", "running", { last_report: report("failed", "No") })).kind, "stuck");
-  assert.equal(ticketAttention(ticket("A", "running", { unreported: true })).kind, "unreported");
+  // A turn that ended without a report is not the person's to handle: Tendly reminds the worker.
+  assert.equal(ticketAttention(ticket("A", "running", { unreported: true })), undefined);
   assert.equal(ticketAttention(ticket("A", "running", { last_report: report("progress", "Going") })), undefined);
   assert.equal(ticketAttention(ticket("A", "delivered", { unreported: true })), undefined);
 });
@@ -148,7 +149,6 @@ test("the super agent's own sessions are its brains and their workers", () => {
   assert.deepEqual(superAgentSessionIds([brain("b1", ["w1", "w2"]), brain("b2", [])]), ["b1", "w1", "w2", "b2"]);
 });
 
-<<<<<<< HEAD
 test("relative file paths in worker reports and tickets resolve against the worker's worktree", () => {
   const sessions = [
     { id: "w1", checkout_path: "/work/app.worktrees/ticket-a" },
@@ -264,7 +264,8 @@ test("acceptance summary, unmet list, auto checks and detail helpers classify mi
   assert.equal(acceptanceDetail(conditions[0]), "cargo test");
   assert.equal(acceptanceDetail(conditions[1]), "docs/api.md");
   assert.equal(acceptanceDetail(conditions[3]), "");
-=======
+});
+
 const formatWith =
   (dict = {}) =>
   (key, values = {}) =>
@@ -339,5 +340,61 @@ test("requirementSummary covers 0, 1, and multiple open requirements including d
   assert.equal(draftsOnly.label, "2 个需求 · 2 草稿");
   assert.equal(draftsOnly.detail, "");
   assert.equal(draftsOnly.estimate, null);
->>>>>>> tendly/layout
+});
+
+test("work to accept shows the summary it was handed over with, not a later progress report", () => {
+  const handed = ticket("A", "review", {
+    delivery_report: report("ready", "Shipped the layout.\n\nAll five screenshots match."),
+    last_report: report("progress", "Looking at a follow-up"),
+  });
+  assert.deepEqual(ticketAttention(handed), {
+    kind: "ready",
+    text: "Shipped the layout.\n\nAll five screenshots match.",
+  });
+  assert.equal(ticketNote(handed), "Shipped the layout. All five screenshots match.");
+  // Older servers send no delivery report: the last one stands in.
+  assert.equal(ticketAttention(ticket("B", "review", { last_report: report("ready", "Done") })).text, "Done");
+});
+
+test("a ticket sent back to work after handing over reads as running, not as waiting for review", () => {
+  const back = ticket("A", "review", { activity: "working", delivery_report: report("ready", "Done") });
+  assert.equal(ticketAttention(back), undefined);
+  assert.deepEqual(ticketStatus(back), { tone: "run", label: "Running", waiting: false, running: true });
+  const views = [{ requirement: requirement("active"), tickets: [back], progress: progress({ review: 1 }, 1) }];
+  assert.equal(attention(views).length, 0);
+});
+
+test("ticket status: only what the person must act on waits; quiet states stay quiet", () => {
+  const status = (stage, extra) => {
+    const { tone, label, waiting, running } = ticketStatus(ticket("A", stage, extra));
+    return [tone, label, waiting, running];
+  };
+  assert.deepEqual(status("review", { activity: "idle" }), ["wait", "Waiting for your review", true, false]);
+  assert.deepEqual(status("queued", { start_error: "no endpoint" }), ["danger", "Could not start", true, false]);
+  assert.deepEqual(status("running", { last_report: report("waiting", "?", "Which?") }), [
+    "ask",
+    "Waiting for your answer",
+    true,
+    false,
+  ]);
+  assert.deepEqual(status("running", { last_report: report("blocked", "No key") }), ["danger", "Stuck", true, false]);
+  assert.deepEqual(status("running", { activity: "working" }), ["run", "Running", false, true]);
+  // Between turns without a report: idle and quiet, not amber, not in "for you".
+  assert.deepEqual(status("running", { unreported: true, activity: "idle" }), [
+    "idle",
+    "Idle, no report",
+    false,
+    false,
+  ]);
+  // Working again after a silent turn: running.
+  assert.deepEqual(status("running", { unreported: true, activity: "working" }), ["run", "Running", false, true]);
+  assert.deepEqual(status("queued"), ["idle", "Queued", false, false]);
+  assert.deepEqual(status("delivered"), ["ok", "Delivered", false, false]);
+});
+
+test("a summary folds to one line", () => {
+  assert.equal(oneLine("  a\n\n b\tc  "), "a b c");
+  assert.equal(oneLine(null), "");
+  assert.equal(ticketNote(ticket("A", "queued", { start_error: "no\nendpoint" })), "no endpoint");
+  assert.equal(ticketNote(ticket("A", "running", { last_report: report("progress", "Going\non") })), "Going on");
 });

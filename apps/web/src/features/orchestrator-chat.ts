@@ -49,9 +49,22 @@ export function parseReportBatch(text: string): BatchReport[] | undefined {
   return reports;
 }
 
-/** One line for a folded batch: how many, and who said what, shortest first. */
-export function batchSummary(reports: readonly BatchReport[]): string {
-  return reports.map(report => `${report.key} ${report.state}`).join(" · ");
+/** What each report state is called on screen (English, to translate). */
+export const REPORT_STATE_LABEL: Record<string, string> = {
+  progress: "Progress",
+  waiting: "Asks",
+  ready: "Ready",
+  blocked: "Blocked",
+  failed: "Failed",
+  no_action: "Nothing to do",
+};
+
+/** One line for a folded batch: who said what, shortest first. `label` names a state (translated on screen). */
+export function batchSummary(
+  reports: readonly BatchReport[],
+  label: (state: string) => string = state => state,
+): string {
+  return reports.map(report => `${report.key} ${label(report.state)}`).join(" · ");
 }
 
 /**

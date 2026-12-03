@@ -278,7 +278,7 @@ onBeforeUnmount(() => {
 }
 .client-card strong em {
   font-style: normal;
-  font-weight: 450;
+  font-weight: 400;
   font-size: var(--text-xs);
   color: var(--muted);
   margin-left: 4px;
@@ -382,7 +382,7 @@ onBeforeUnmount(() => {
 }
 .clients-unavailable h3 {
   font-size: var(--text-xl);
-  font-weight: 550;
+  font-weight: 600;
   margin: 15px 0 9px;
   color: var(--ink);
 }

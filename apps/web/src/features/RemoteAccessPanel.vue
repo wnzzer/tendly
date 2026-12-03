@@ -485,7 +485,7 @@ const checkedAt = computed(() =>
   border-radius: 999px;
   background: var(--fill);
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--muted);
 }
 .remote-dot {
@@ -603,7 +603,7 @@ const checkedAt = computed(() =>
   border-radius: 50%;
   border: 1.5px solid var(--line-strong);
   font-size: var(--text-xs);
-  font-weight: 700;
+  font-weight: 600;
   flex-shrink: 0;
 }
 .remote-step.done {
@@ -616,14 +616,14 @@ const checkedAt = computed(() =>
 }
 .remote-step.active {
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .remote-step.active .remote-step-mark {
   border-color: var(--accent);
 }
 .remote-step.failed {
   color: var(--danger-ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .remote-step.failed .remote-step-mark {
   border-color: var(--danger-ink);
@@ -632,7 +632,7 @@ const checkedAt = computed(() =>
 }
 .remote-step.warning {
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .remote-step.warning .remote-step-mark {
   border-color: var(--warn);
@@ -731,7 +731,7 @@ const checkedAt = computed(() =>
   overflow-wrap: anywhere;
   font-family: var(--mono);
   font-size: var(--text-md);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--accent);
   text-decoration: none;
 }
@@ -798,7 +798,7 @@ const checkedAt = computed(() =>
   color: var(--ink-soft);
   font: inherit;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   cursor: pointer;
 }
 .remote-qr-reveal:hover {
@@ -823,7 +823,7 @@ const checkedAt = computed(() =>
   background: none;
   font: inherit;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--muted);
   cursor: pointer;
 }

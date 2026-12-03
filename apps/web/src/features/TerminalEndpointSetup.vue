@@ -146,7 +146,7 @@ select {
 }
 .terminal-endpoint-pinned > strong {
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink-soft);
 }
 @media (pointer: coarse) {

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 // Colours, type sizes and radii come from the tokens in styles.css. These
 // counts are a ratchet: they may go down as the last literals move over, and
 // a new hard-coded value has to be a deliberate change here, not a drift.
-const LIMITS = { hex: 89, fontPx: 3, radiusPx: 0 };
+const LIMITS = { hex: 58, fontPx: 3, radiusPx: 0 };
 
 // fileURLToPath, not .pathname: on Windows the latter keeps a leading slash before the drive.
 const src = fileURLToPath(new URL("..", import.meta.url));
