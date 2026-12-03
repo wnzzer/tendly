@@ -1,90 +1,64 @@
 <script setup lang="ts">
 /**
- * Under an acceptance condition: who decided it (Tendly, the verifier or the
- * person), the equivalent command the verifier had Tendly run instead, and
- * what the verifier concluded, with a way to open its session.
+ * Opened under an acceptance condition: what the verifier concluded (its
+ * summary is the grey line above), what it found, the equivalent command it
+ * had Tendly run instead, who decided, and a way to open its session.
  */
 import { computed } from "vue";
 import { useI18n } from "../i18n";
-import { conditionJudge, type Acceptance, type Verdict } from "./orchestrator";
+import type { Acceptance, Verdict } from "./orchestrator";
 
-const props = defineProps<{ condition: Acceptance }>();
+const props = defineProps<{ condition: Acceptance; judged?: string }>();
 const emit = defineEmits<{ openVerifier: [sessionId: string] }>();
 const { t } = useI18n();
 
-const JUDGE = {
-  tendly: "Judged by Tendly",
-  verifier: "Judged by the verifier",
-  person: "Judged by you",
-} as const;
 const VERDICT: Record<Verdict, string> = {
   pass: "Verifier: no blocking issues",
   blocking: "Verifier: blocking issues",
   environment: "Verifier: environment problem",
   real_failure: "Verifier: real failure",
 };
-const judge = computed(() => conditionJudge(props.condition));
 const note = computed(() => props.condition.verifier ?? null);
 </script>
 
 <template>
-  <div v-if="judge || condition.run_as || note" class="acm">
-    <div v-if="judge || condition.run_as" class="acm-row">
-      <span v-if="judge" :class="['acm-judge', judge]">{{ t(JUDGE[judge]) }}</span>
-      <code v-if="condition.run_as" class="acm-run">{{
-        t("Run as {command} (proposed by the verifier, instead of {original})", {
-          command: condition.run_as,
-          original: condition.run ?? "",
-        })
-      }}</code>
-    </div>
-    <div v-if="note" :class="['acm-note', note.verdict]">
-      <b>{{ t(VERDICT[note.verdict]) }}</b>
-      <span class="acm-sum">{{ note.summary }}</span>
-      <span v-if="condition.reruns" class="acm-reruns"
-        >· {{ t("reran {count} time(s)", { count: condition.reruns }) }}</span
-      >
-      <button type="button" class="acm-open" @click="emit('openVerifier', note.session_id)">
+  <div class="acm">
+    <p v-if="note || judged" class="acm-line">
+      <span v-if="note">{{ t(VERDICT[note.verdict]) }}</span>
+      <span v-else>{{ judged }}</span>
+      <span v-if="condition.reruns"> · {{ t("reran {count} time(s)", { count: condition.reruns }) }}</span>
+      <button v-if="note" type="button" class="acm-open" @click="emit('openVerifier', note.session_id)">
         {{ t("Open verifier") }}
       </button>
-      <ul v-if="note.issues?.length" class="acm-issues">
-        <li v-for="(issue, index) in note.issues" :key="index">{{ issue }}</li>
-      </ul>
-    </div>
+    </p>
+    <ul v-if="note?.issues?.length" class="acm-issues">
+      <li v-for="(issue, index) in note.issues" :key="index">{{ issue }}</li>
+    </ul>
+    <code v-if="condition.run_as" class="acm-run">{{
+      t("Run as {command} (proposed by the verifier, instead of {original})", {
+        command: condition.run_as,
+        original: condition.run ?? "",
+      })
+    }}</code>
   </div>
 </template>
 
 <style scoped>
 .acm {
-  margin-left: 19px;
+  display: grid;
+  gap: var(--space-1);
   color: var(--muted);
   font-size: var(--text-xs);
+  line-height: 1.6;
 }
-.acm-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+.acm:empty {
+  display: none;
 }
-/* Who judged it is a quiet word, not a chip. */
-.acm-judge.verifier {
-  color: var(--ink-soft);
-}
-.acm-run {
-  overflow: hidden;
-  font-family: var(--mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.acm-note {
-  margin-top: 2px;
-  color: var(--ink-soft);
-}
-.acm-note b {
-  margin-right: 4px;
+.acm-line {
+  margin: 0;
 }
 .acm-open {
-  margin-left: 6px;
+  margin-left: var(--space-2);
   padding: 0;
   border: 0;
   background: transparent;
@@ -96,7 +70,12 @@ const note = computed(() => props.condition.verifier ?? null);
   text-decoration: underline;
 }
 .acm-issues {
-  margin: 2px 0 0;
-  padding-left: 16px;
+  margin: 0;
+  padding-left: 1.2em;
+  color: var(--ink-soft);
+}
+.acm-run {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
 }
 </style>

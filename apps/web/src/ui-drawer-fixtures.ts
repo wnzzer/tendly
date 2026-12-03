@@ -59,6 +59,11 @@ export const sessions: Session[] = [
   }),
   session("s-5", "T-5 worker"),
   session("s-10", "T-10 worker", { provider: "pi" }),
+  session("s-11", "T-11 worker", {
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-critical-path",
+    checkout_branch: "tendly/critical-path",
+  }),
+  session("s-12", "T-12 worker", { endpoint_profile_id: "ep-pro" }),
 ];
 
 const cond = (label: string, extra: Partial<Acceptance> = {}): Acceptance => ({
@@ -223,6 +228,7 @@ const usability: Ticket[] = [
       base: "main",
       checkout_path: "/home/dev/agentdock.worktrees/tendly-drawer",
       checkout_branch: "tendly/drawer",
+      last_progress_at: ago(4),
       acceptance: [cond("全套检查", { kind: "command", run: CHECK }), cond("工单抽屉排版清楚")],
       last_report: {
         id: 4,
@@ -263,6 +269,53 @@ const usability: Ticket[] = [
       created_at: ago(12),
     },
     acceptance: [cond("手机上能单手操作")],
+  }),
+  ticket("T-11", "需求头显示关键路径与预计完成度", "review", {
+    session_id: "s-11",
+    activity: "idle",
+    endpoint_id: "ep-max",
+    model: "claude-opus-4-6",
+    effort: "medium",
+    effective_model: "claude-opus-4-6",
+    effective_effort: "medium",
+    base: "main",
+    push_to: ["tendly/critical-path"],
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-critical-path",
+    checkout_branch: "tendly/critical-path",
+    reviewer: { session_id: "s-r11", provider: "codex", endpoint: "Codex 团队", model: "gpt-5.2-codex" },
+    acceptance: [
+      passed("全套检查", 18),
+      cond("Cross-review", {
+        kind: "review",
+        status: "failed",
+        checked_at: ago(9),
+        judged_by: "verifier",
+        verifier: {
+          session_id: "s-r11",
+          verdict: "blocking",
+          summary: "关键路径在有取消工单时算错，预计完成度会超过 100%。",
+          issues: ["apps/web/src/features/orchestrator.ts:512 没有跳过 cancelled 工单", "estimate 没有夹到 0–1 之间"],
+          at: ago(9),
+        },
+      }),
+    ],
+    last_report: {
+      id: 11,
+      state: "ready",
+      summary: "需求头加了关键路径和预计完成度，抽屉分组头同步显示。",
+      detail: "pnpm test 全过（214 项）；截图在 docs/assets/ui-refresh/critical-*.png。",
+      created_at: ago(19),
+    },
+  }),
+  ticket("T-12", "会话列表按最近活动排序", "running", {
+    session_id: "s-12",
+    activity: "working",
+    endpoint_id: "ep-pro",
+    effective_model: "claude-sonnet-4-6",
+    last_progress_at: ago(27),
+    watchdog_warning: "27 分钟无进展：一直在重跑 pnpm test，最后一次输出停在 orchestrator.test.mjs",
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+    last_report: { id: 12, state: "progress", summary: "排序已改，正在补测试。", created_at: ago(31) },
   }),
   ticket("T-6", "验收失败时的分诊输出在详情里可读", "queued", {
     endpoint_id: "ep-pro",
@@ -308,7 +361,11 @@ const mobile: Ticket[] = [
     effective_model: "claude-sonnet-4-6",
     last_report: { id: 22, state: "progress", summary: "左右滑动已能切换，正在调阻尼。", created_at: ago(2) },
   }),
-  ticket("M-3", "代码块横向滚动", "queued", { depends_on: ["t-M-2"], depends_on_keys: ["M-2"] }),
+  ticket("M-3", "代码块横向滚动", "queued", {
+    depends_on: ["t-M-2", "t-T-4"],
+    depends_on_keys: ["M-2", "T-4"],
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+  }),
 ];
 const plan: Ticket[] = [
   ticket("P-1", "用量数据：按端点、按天汇总请求数与 token，落到 usage_daily 表", "draft", {
@@ -346,6 +403,36 @@ const plan: Ticket[] = [
     depends_on_keys: ["P-4", "P-5"],
     isolated: false,
   }),
+];
+const search: Ticket[] = [
+  ticket("Q-1", "会话内容全文索引", "delivered", {
+    session_id: "s-q1",
+    acceptance: [passed("全套检查", 900)],
+    last_report: { id: 31, state: "ready", summary: "索引已建好。", created_at: ago(910) },
+  }),
+  ticket("Q-2", "搜索结果按工作区分组", "review", {
+    session_id: "s-q2",
+    activity: "idle",
+    endpoint_id: "ep-codex",
+    provider: "codex",
+    effective_model: "gpt-5.2-codex",
+    acceptance: [passed("全套检查", 30)],
+    last_report: { id: 32, state: "ready", summary: "分组已做。", created_at: ago(31) },
+  }),
+  ticket("Q-3", "搜索框快捷键与最近搜索", "running", {
+    session_id: "s-q3",
+    activity: "working",
+    endpoint_id: "ep-pro",
+    effective_model: "claude-sonnet-4-6",
+    last_report: { id: 33, state: "progress", summary: "快捷键已接。", created_at: ago(6) },
+  }),
+  ticket("Q-4", "搜索高亮在暗色下的对比度", "queued", {
+    endpoint_id: "ep-pi",
+    provider: "pi",
+    depends_on: ["t-Q-3"],
+    depends_on_keys: ["Q-3"],
+  }),
+  ticket("Q-5", "旧索引迁移", "cancelled", { last_report: null }),
 ];
 const shipped: Ticket[] = [
   ticket("S-1", "模型检查面板", "delivered", { acceptance: [passed("全套检查", 3000)] }),
@@ -403,7 +490,24 @@ export const requirements: RequirementView[] = [
     ["T-4", "T-7", "T-8"],
     [cond("人在工单抽屉/详情里就能验收"), cond("超级 agent 能重命名、归档、删除")],
   ),
-  view("r-mobile", "手机端体验打磨", "active", mobile, ["M-2", "M-3"]),
+  view(
+    "r-mobile",
+    "手机端体验打磨",
+    "active",
+    mobile,
+    ["M-2", "M-3"],
+    [
+      cond("三个主题下手机截图都清楚", {
+        kind: "command",
+        run: "pnpm shots:mobile",
+        status: "failed",
+        checked_at: ago(50),
+        output: "Error: page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:5173/\n    at shots.mjs:12:14",
+      }),
+      cond("单手能完成切换会话和验收"),
+    ],
+    "手机上的终端、会话切换和代码块都要顺手：终端浮层不遮挡输入框，左右滑动切换会话，代码块能横向滚动而不撑破页面。",
+  ),
   view(
     "r-usage",
     "端点用量看板",
@@ -413,12 +517,16 @@ export const requirements: RequirementView[] = [
     [cond("能看到每个端点每天用了多少")],
     "在设置里加一个用量看板：按端点、按天看请求数和 token 用量，低于保留线的端点一眼能看出来；桌面和手机都能用，不引入新的图表库。",
   ),
+  view("r-search", "会话全文搜索", "active", search, ["Q-3", "Q-4"], [cond("能按关键词找到半年前的会话")]),
   view("r-probe", "端点模型检查", "done", shipped, []),
   view("r-page", "工单独立页面（放弃）", "cancelled", [], []),
 ];
 
 const answers: [RegExp, unknown][] = [
-  [/^\/orchestrator\/requirements/, { requirements }],
+  [
+    /^\/orchestrator\/requirements/,
+    { requirements: new URLSearchParams(location.search).has("empty") ? [] : requirements },
+  ],
   [/^\/orchestrator\/endpoint-holds/, { holds: [] }],
   [/^\/orchestrator\/settings/, { slots: 4 }],
   [

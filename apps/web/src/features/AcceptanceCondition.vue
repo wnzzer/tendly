@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { useI18n } from "../i18n";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
+import Icon from "./Icon.vue";
 import { FileRefButton, InlineFileText } from "./MarkdownContent";
-import { acceptanceDetail, acceptanceStatus, since, type Acceptance } from "./orchestrator";
+import { acceptanceDetail, acceptanceStatus, conditionJudge, since, type Acceptance } from "./orchestrator";
 
-defineProps<{
+const props = defineProps<{
   condition: Acceptance;
   ticketKey?: string;
   editable: boolean;
@@ -15,31 +17,64 @@ defineProps<{
 }>();
 const emit = defineEmits<{ check: [checked: boolean]; recheck: []; openVerifier: [id: string] }>();
 const { t } = useI18n();
-function conditionBadge(condition: Acceptance): { tone: string; label: string } {
-  const status = acceptanceStatus(condition);
-  if (status === "running")
-    return { tone: "run", label: condition.kind === "review" ? t("Under review") : t("Checking…") };
-  if (status === "skipped") return { tone: "idle", label: t("Skipped: no eligible reviewer endpoint") };
-  if (status === "failed") return { tone: "danger", label: t("Failed") };
-  if (status === "passed") return { tone: "ok", label: condition.manual ? t("Manual") : t("Passed") };
-  if (condition.kind === "review") return { tone: "wait", label: t("Waiting for review") };
+const state = computed(() => acceptanceStatus(props.condition));
+/** The word beside it: none when the tick already says it passed. */
+const badge = computed((): { tone: string; label: string } | undefined => {
+  const condition = props.condition;
+  switch (state.value) {
+    case "running":
+      return { tone: "run", label: condition.kind === "review" ? t("Under review") : t("Checking…") };
+    case "skipped":
+      return { tone: "idle", label: t("Skipped: no eligible reviewer endpoint") };
+    case "failed":
+      return { tone: "danger", label: t("Failed") };
+    case "passed":
+      return condition.manual ? { tone: "idle", label: t("Manual") } : undefined;
+  }
+  if (condition.kind === "review") return { tone: "idle", label: t("Waiting for review") };
   if (condition.kind === "person") return { tone: "idle", label: t("Waiting for confirmation") };
   return { tone: "idle", label: t("Pending") };
-}
+});
+const JUDGE = { tendly: "Judged by Tendly", verifier: "Judged by the verifier", person: "Judged by you" } as const;
+const judged = computed(() => {
+  const judge = conditionJudge(props.condition);
+  return judge ? t(JUDGE[judge]) : "";
+});
+/** One grey line under a failure: the verifier's conclusion, else the line of the output that says what broke. */
+const conclusion = computed(() => {
+  const condition = props.condition;
+  if (condition.verifier?.summary) return condition.verifier.summary;
+  if (state.value !== "failed" || !condition.output) return "";
+  const lines = condition.output
+    .split("\n")
+    .map(line => line.trim())
+    .filter(Boolean);
+  const telling = [...lines].reverse().find(line => /\b(error|failed|panicked)\b/i.test(line));
+  const line = telling ?? lines.at(-1) ?? "";
+  return line.length > 160 ? `${line.slice(0, 159)}…` : line;
+});
+const output = computed(() => (props.condition.status !== "skipped" && props.condition.output) || "");
+const more = computed(() => !!(props.condition.verifier || props.condition.run_as || output.value));
 </script>
 
 <template>
-  <div class="ac-item">
-    <div class="ac-row">
-      <label :class="{ met: condition.met }" :title="acceptanceDetail(condition)">
-        <input
-          v-if="editable || condition.met"
-          type="checkbox"
-          :checked="condition.met"
-          :disabled="!!busy || !editable"
-          @change="emit('check', ($event.target as HTMLInputElement).checked)"
-        />
-        <span class="ac-label"
+  <div :class="['ac-item', state]">
+    <input
+      v-if="editable"
+      type="checkbox"
+      class="ac-mark ac-check"
+      :checked="condition.met"
+      :disabled="!!busy"
+      :aria-label="condition.label"
+      @change="emit('check', ($event.target as HTMLInputElement).checked)"
+    />
+    <span v-else :class="['ac-mark', state]" aria-hidden="true">
+      <Icon v-if="state === 'passed'" name="check" :size="14" />
+      <Icon v-else-if="state === 'failed'" name="close" :size="13" />
+    </span>
+    <div class="ac-main">
+      <div class="ac-line">
+        <span class="ac-label" :title="acceptanceDetail(condition)"
           ><InlineFileText
             :text="condition.label === 'Cross-review' ? t('Cross-review') : condition.label"
             :open-file="openFile"
@@ -47,103 +82,205 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
             <FileRefButton :path="condition.path" :open-file="openFile" /></template
           ><template v-if="ticketKey"> ({{ ticketKey }})</template></span
         >
-      </label>
-      <span :class="['st', conditionBadge(condition).tone]">{{ conditionBadge(condition).label }}</span>
-      <button
-        v-if="canRecheck"
-        type="button"
-        class="ac-recheck"
-        :disabled="!!busy"
-        :title="t('Recheck')"
-        @click="emit('recheck')"
-      >
-        ↻
-      </button>
-      <span v-if="condition.met_at || condition.checked_at" class="ac-time">{{
-        since(condition.met_at ?? condition.checked_at, now)
-      }}</span>
+        <span class="ac-side">
+          <span v-if="badge" :class="['ac-word', badge.tone]">{{ badge.label }}</span>
+          <span v-if="condition.met_at || condition.checked_at" class="ac-time" :title="judged">{{
+            since(condition.met_at ?? condition.checked_at, now)
+          }}</span>
+          <button
+            v-if="canRecheck"
+            type="button"
+            class="ac-recheck"
+            :disabled="!!busy"
+            :title="t('Recheck')"
+            :aria-label="t('Recheck')"
+            @click="emit('recheck')"
+          >
+            <Icon name="refresh" :size="13" />
+          </button>
+        </span>
+      </div>
+      <p v-if="conclusion" class="ac-why">{{ conclusion }}</p>
+      <details v-if="more" class="ac-more">
+        <summary>{{ t("Details") }}<Icon class="ac-chevron" name="chevron" :size="11" /></summary>
+        <AcceptanceMeta :condition="condition" :judged="judged" @open-verifier="emit('openVerifier', $event)" />
+        <pre v-if="output" class="ac-out">{{ output }}</pre>
+      </details>
     </div>
-    <AcceptanceMeta :condition="condition" @open-verifier="emit('openVerifier', $event)" />
-    <details v-if="condition.output && condition.status !== 'skipped'" class="ac-out-wrap">
-      <summary>{{ t("View output") }}</summary>
-      <pre class="ac-out">{{ condition.output }}</pre>
-    </details>
   </div>
 </template>
 
 <style scoped>
+/* A checklist row: a mark, one line of text, and only for a failure a grey line saying why. */
 .ac-item {
   display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 10px;
+  align-items: start;
+  line-height: 1.5;
+}
+.ac-mark {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 1.5em;
+  color: var(--faint);
+}
+/* Not yet decided: a hollow ring; running: the accent dot. */
+.ac-mark.pending::before,
+.ac-mark.skipped::before,
+.ac-mark.running::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 50%;
+}
+.ac-mark.running::before {
+  border-color: var(--accent);
+  border-top-color: transparent;
+  animation: ac-spin 0.9s linear infinite;
+}
+@keyframes ac-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.ac-mark.passed {
+  color: var(--ok);
+}
+.ac-mark.failed {
+  color: var(--danger);
+}
+.ac-check {
+  width: 14px;
+  height: 14px;
+  margin: calc((1.5em - 14px) / 2) 1px 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.ac-main {
+  display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 3px;
-}
-.ac-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  gap: 2px;
   min-width: 0;
-  flex-wrap: wrap;
 }
-.ac-item label {
+.ac-line {
   display: flex;
-  flex: 1;
+  align-items: baseline;
+  gap: var(--space-3);
   min-width: 0;
-  align-items: center;
-  gap: 7px;
-  color: var(--ink-soft);
 }
 .ac-label {
+  flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
-.ac-item input {
-  flex: none;
-  width: 12px;
-  height: 12px;
-  margin: 0;
-  accent-color: var(--accent);
+.ac-item.passed .ac-label {
+  color: var(--ink-soft);
 }
+/* A file in a condition is a quiet link, not a chip. */
 .ac-label :deep(.chat-file-ref) {
-  padding: 0 4px;
-  line-height: 1.25;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: var(--text-xs);
+  line-height: inherit;
+  text-underline-offset: 3px;
+}
+.ac-label :deep(.chat-file-ref:hover) {
+  background: transparent;
+  text-decoration: underline;
+}
+.ac-label :deep(.chat-file-ref svg) {
+  display: none;
+}
+.ac-label :deep(.chat-file-name) {
+  font-weight: 400;
+}
+.ac-side {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.ac-word {
+  color: var(--faint);
+  white-space: nowrap;
+}
+.ac-word.danger {
+  color: var(--danger-ink);
+}
+.ac-word.run {
+  color: var(--accent-ink);
 }
 .ac-time {
-  flex: none;
   color: var(--faint);
-  font-size: var(--text-xs);
 }
 .ac-recheck {
-  flex: none;
-  padding: 0 5px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--ink-soft);
-  font: inherit;
-  font-size: var(--text-xs);
+  display: grid;
+  align-self: center;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
   cursor: pointer;
 }
 .ac-recheck:hover:not(:disabled) {
-  border-color: var(--line-strong);
+  background: var(--fill);
   color: var(--ink);
 }
 .ac-recheck:disabled {
   opacity: 0.5;
   cursor: default;
 }
-.ac-out-wrap {
+.ac-why {
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.ac-more {
   min-width: 0;
-  margin-left: 19px;
   color: var(--muted);
   font-size: var(--text-xs);
 }
-.ac-out-wrap summary {
+.ac-more > summary {
+  width: fit-content;
   cursor: pointer;
+  list-style: none;
   user-select: none;
 }
-/* Opened, the output scrolls inside its own box: it never widens what holds it. */
+.ac-more > summary::-webkit-details-marker {
+  display: none;
+}
+.ac-more > summary {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.ac-chevron {
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+.ac-more[open] .ac-chevron {
+  transform: rotate(90deg);
+}
+.ac-more > summary:hover {
+  color: var(--ink);
+}
+.ac-more[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+/* Opened, the output is the page's one shaded block, and it scrolls inside itself. */
 .ac-out {
-  margin: 3px 0 0;
-  padding: 6px 8px;
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
   max-height: 240px;
   overflow: auto;
   border-radius: var(--radius-sm);
@@ -153,31 +290,5 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
   font-size: var(--text-xs);
   line-height: 1.6;
   white-space: pre;
-}
-.st {
-  flex: none;
-  color: var(--muted);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  white-space: nowrap;
-}
-.st.wait {
-  color: var(--warn-ink);
-}
-.st.ask {
-  color: var(--info-ink);
-}
-.st.run {
-  color: var(--accent-ink);
-}
-.st.ok {
-  color: var(--ok-ink);
-}
-.st.danger {
-  color: var(--danger-ink);
-}
-.st.idle {
-  color: var(--faint);
-  font-weight: 400;
 }
 </style>
