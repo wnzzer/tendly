@@ -35,8 +35,10 @@ const BRAIN_TOOLS: [&str; 7] = [
     "tendly_balance",
     "tendly_endpoint",
 ];
+/// The verifier judges and says so; it hands over nothing else.
+const VERIFIER_TOOLS: [&str; 2] = ["tendly_status", "tendly_verdict"];
 /// Tools only a role gets.
-const ROLE_TOOLS: [&str; 2] = ["tendly_report", "tendly_ticket"];
+const ROLE_TOOLS: [&str; 3] = ["tendly_report", "tendly_ticket", "tendly_verdict"];
 
 const SUMMARY_LIMIT: usize = 500;
 const DETAIL_LIMIT: usize = 20_000;
@@ -68,6 +70,16 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - Keep what you hold short: summaries and ids. Read details when you need them, not before.
 - Never ask the person to paste an API key into the conversation.";
 
+pub const VERIFIER_INSTRUCTIONS: &str = "\
+You are the verifier of work Tendly supervises: another session (the worker) did one piece of work in this directory, and you judge its acceptance where judgment is needed. Tendly sends you each job as a message.
+
+- A review: read what the branch changed against its base (the message gives the git command), the task and its conditions, and decide whether anything blocks acceptance. Call tendly_verdict with verdict `pass` when nothing blocks, or `blocking` with the problems in `issues` (one per item, with file and line where you can). Style preferences are not blocking.
+- A failed command: decide whether the environment made it fail (a tool not on PATH, dependencies not installed, a missing cache or build output) or the work itself fails. For the environment, you may prepare it here without touching the code: install dependencies, enable corepack, build what the command expects. Then call tendly_verdict with verdict `environment` and Tendly runs the command again and reads its exit code. If the command only works wrapped (for example `corepack pnpm test` for `pnpm test`), give that as `command`; it is recorded on the condition and shown to the person. For a real failure, call tendly_verdict with verdict `real_failure` and your analysis; the coordinating session decides what follows.
+- You never decide that a command passes: only its exit code, as Tendly runs it, does.
+- Do not edit tracked files, commit, switch branches or rewrite history. Tendly refuses a verdict when the code changed while you worked.
+- Keep `summary` to a sentence or two. Call tendly_verdict once per condition you were asked about, then end your turn.
+- Never ask the person to paste an API key into the conversation.";
+
 /// What a launch adds to the client's own system prompt, where it has a
 /// flag for that. Short: the MCP instructions carry the rest.
 pub fn preamble(role: AgentRole) -> &'static str {
@@ -78,18 +90,25 @@ pub fn preamble(role: AgentRole) -> &'static str {
         AgentRole::Brain => {
             "You are the coordinating session of work Tendly supervises: you plan the work and hand it to worker sessions rather than doing it yourself. Follow the instructions of Tendly's MCP server (tendly)."
         }
+        AgentRole::Verifier => {
+            "You are the verifier of work Tendly supervises: you review another session's work and triage its failed checks, and do not change its code. Follow the instructions of Tendly's MCP server (tendly), and give every conclusion with tendly_verdict."
+        }
     }
 }
 
 /// The built-in tools a brain keeps where the client can name them: enough
 /// to read the code it plans for, nothing that changes it.
 pub const BRAIN_READ_TOOLS: &str = "Read,Grep,Glob";
+/// The verifier reads, and keeps a shell to diff and to prepare the
+/// environment; no tool that edits files.
+pub const VERIFIER_TOOLS_BUILTIN: &str = "Read,Grep,Glob,Bash";
 
 pub fn allowed(role: Option<AgentRole>, name: &str) -> bool {
     match role {
         None => !ROLE_TOOLS.contains(&name),
         Some(AgentRole::Worker) => WORKER_TOOLS.contains(&name),
         Some(AgentRole::Brain) => BRAIN_TOOLS.contains(&name),
+        Some(AgentRole::Verifier) => VERIFIER_TOOLS.contains(&name),
     }
 }
 
@@ -97,6 +116,7 @@ pub fn allowed(role: Option<AgentRole>, name: &str) -> bool {
 pub fn tools_for(role: Option<AgentRole>, mut every: Vec<Value>) -> Vec<Value> {
     every.push(report_tool());
     every.push(crate::orchestrator::tool_definition());
+    every.push(crate::verifier::tool_definition());
     every.retain(|tool| {
         tool["name"]
             .as_str()
@@ -110,6 +130,7 @@ pub fn instructions_for(role: Option<AgentRole>) -> &'static str {
         None => crate::agent::INSTRUCTIONS,
         Some(AgentRole::Worker) => WORKER_INSTRUCTIONS,
         Some(AgentRole::Brain) => BRAIN_INSTRUCTIONS,
+        Some(AgentRole::Verifier) => VERIFIER_INSTRUCTIONS,
     }
 }
 
@@ -302,7 +323,7 @@ async fn get_role(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoleInput {
-    /// `worker` or `brain`, or `null` for an ordinary session.
+    /// `worker`, `brain` or `verifier`, or `null` for an ordinary session.
     role: Option<AgentRole>,
 }
 

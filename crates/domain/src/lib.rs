@@ -179,6 +179,9 @@ pub enum AgentRole {
     Worker,
     /// Plans the work and hands it out; does none of it itself.
     Brain,
+    /// Judges a ticket's acceptance where judgment is needed: reviews its
+    /// diff, and triages a failed command. Never decides a command passed.
+    Verifier,
 }
 
 impl AgentRole {
@@ -186,12 +189,14 @@ impl AgentRole {
         match self {
             AgentRole::Worker => "worker",
             AgentRole::Brain => "brain",
+            AgentRole::Verifier => "verifier",
         }
     }
     pub fn parse(name: &str) -> Option<AgentRole> {
         match name {
             "worker" => Some(AgentRole::Worker),
             "brain" => Some(AgentRole::Brain),
+            "verifier" => Some(AgentRole::Verifier),
             _ => None,
         }
     }

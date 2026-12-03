@@ -162,6 +162,24 @@ impl Store {
                 params![snapshot, id],
             )?;
         }
+        // Roles grew a verifier. Decided by the table's own definition rather
+        // than the version, so it holds whichever schema step lands first.
+        let roles: String = tx.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_roles'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !roles.contains("'verifier'") {
+            tx.execute_batch(
+                "CREATE TABLE session_roles_next (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL CHECK (role IN ('worker', 'brain', 'verifier'))
+                );
+                INSERT INTO session_roles_next (session_id, role) SELECT session_id, role FROM session_roles;
+                DROP TABLE session_roles;
+                ALTER TABLE session_roles_next RENAME TO session_roles;",
+            )?;
+        }
         tx.pragma_update(None, "user_version", 28)?;
         tx.commit()?;
         Ok(Self {

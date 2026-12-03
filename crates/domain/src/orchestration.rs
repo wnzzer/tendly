@@ -115,6 +115,81 @@ pub struct Acceptance {
     /// True when the person manually marked or overrode a non-person check.
     #[serde(default)]
     pub manual: bool,
+    /// Who decided its latest state: Tendly (an exit code, a file), the
+    /// verifier (a review), or the person. Absent on rows from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_by: Option<Judge>,
+    /// For a `command`: the equivalent command Tendly runs instead, as the
+    /// verifier proposed it (the original wrapped, e.g. `corepack pnpm test`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<String>,
+    /// What the verifier concluded about it last: a review's verdict, or its
+    /// triage of a failed command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<VerifierNote>,
+    /// Reruns the verifier asked for after fixing the environment, this round.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reruns: u8,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
+/// Who decided a condition's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Judge {
+    /// Tendly itself: a command's exit code, a file's presence.
+    Tendly,
+    /// The verifier session, for a `review` condition.
+    Verifier,
+    Person,
+}
+
+/// A verifier's conclusion about one condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Review: nothing blocking.
+    Pass,
+    /// Review: something must change first.
+    Blocking,
+    /// Command triage: the environment, not the work, made it fail.
+    Environment,
+    /// Command triage: the work itself fails.
+    RealFailure,
+}
+
+impl Verdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Verdict::Pass => "pass",
+            Verdict::Blocking => "blocking",
+            Verdict::Environment => "environment",
+            Verdict::RealFailure => "real_failure",
+        }
+    }
+    pub fn parse(name: &str) -> Option<Verdict> {
+        [
+            Verdict::Pass,
+            Verdict::Blocking,
+            Verdict::Environment,
+            Verdict::RealFailure,
+        ]
+        .into_iter()
+        .find(|verdict| verdict.as_str() == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierNote {
+    pub session_id: SessionId,
+    pub verdict: Verdict,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+    pub at: DateTime<Utc>,
 }
 
 impl Acceptance {
@@ -128,6 +203,10 @@ impl Acceptance {
             checked_at: None,
             output: None,
             manual: false,
+            judged_by: None,
+            run_as: None,
+            verifier: None,
+            reruns: 0,
         }
     }
     /// Status taking legacy rows into account (older rows may have `met: true`

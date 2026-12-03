@@ -1,0 +1,948 @@
+//! The verifier: a session that judges a ticket's acceptance where judgment
+//! is needed, and nowhere else (docs/super-agent.md).
+//!
+//! - A `review` condition: once the worker reports ready, the verifier reads
+//!   the branch's diff against its base, the task and its conditions, and
+//!   says `pass` or `blocking` with the problems. Only `pass` meets it.
+//! - A failed `command`: the verifier triages it. An environment problem it
+//!   may fix in the worktree without touching the code, then ask Tendly to
+//!   run the command again, at most [`MAX_RERUNS`] times a round, optionally
+//!   as an equivalent wrapped command recorded on the condition. A real
+//!   failure goes to the brain with its analysis.
+//!
+//! Whether a command passed is never the verifier's to say: Tendly runs it
+//! and reads its exit code, the first time and every rerun.
+//!
+//! The verifier runs on a client other than the worker's where one has an
+//! endpoint with room, works in the worker's checkout, and is the worker's
+//! child session, so it is found from the ticket and the ticket from it.
+//! When none can be started, the person and the brain are told why.
+
+use crate::agent::{Caller, text, tool};
+use crate::orchestrator::CHANGES;
+use crate::{ApiError, AppState, db};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use tendly_domain::{
+    AcceptanceCheck, AcceptanceStatus, AgentRole, Judge, ProviderKind, Session, SessionId, Ticket,
+    TicketId, TicketStage, Verdict, VerifierNote,
+};
+
+/// Reruns the verifier may ask for on one condition in one round.
+pub const MAX_RERUNS: u8 = 2;
+const SUMMARY_LIMIT: usize = 1_000;
+const ISSUES_LIMIT: usize = 50;
+const ISSUE_LIMIT: usize = 2_000;
+const COMMAND_LIMIT: usize = 2_000;
+const TASK_LIMIT: usize = 12_000;
+
+/// Messages for verifiers that were busy when the job came, sent when idle.
+static QUEUE: Mutex<Option<HashMap<SessionId, Vec<String>>>> = Mutex::new(None);
+/// What the checkout looked like when a job was handed out, by ticket and
+/// condition: a verdict on code that changed meanwhile is refused.
+static SNAPSHOTS: Mutex<Option<HashMap<(TicketId, usize), u64>>> = Mutex::new(None);
+
+fn queue<T>(use_it: impl FnOnce(&mut HashMap<SessionId, Vec<String>>) -> T) -> T {
+    use_it(
+        QUEUE
+            .lock()
+            .expect("verifier queue")
+            .get_or_insert_with(HashMap::new),
+    )
+}
+
+fn snapshots<T>(use_it: impl FnOnce(&mut HashMap<(TicketId, usize), u64>) -> T) -> T {
+    use_it(
+        SNAPSHOTS
+            .lock()
+            .expect("verifier snapshots")
+            .get_or_insert_with(HashMap::new),
+    )
+}
+
+pub fn tool_definition() -> Value {
+    tool(
+        "tendly_verdict",
+        "Give your conclusion on one acceptance condition of the ticket you verify: a review's pass or blocking, or a failed command's triage (environment, with a rerun Tendly performs, or real_failure). You cannot pass a command.",
+        json!({
+            "type": "object",
+            "properties": {
+                "condition": { "type": "integer", "minimum": 0, "description": "The condition's number, as the job message gives it." },
+                "verdict": { "type": "string", "enum": ["pass", "blocking", "environment", "real_failure"], "description": "pass or blocking for a review; environment or real_failure for a failed command." },
+                "summary": { "type": "string", "description": "A sentence or two: what you found." },
+                "issues": { "type": "array", "items": { "type": "string" }, "description": "With blocking: each problem, with file and line where you can." },
+                "rerun": { "type": "boolean", "description": "With environment: have Tendly run the command again (default true)." },
+                "command": { "type": "string", "description": "With environment: an equivalent command to run instead, the original with a wrapper before it (corepack, npx, env NAME=value, uv run, poetry run, bundle exec, mise exec --)." }
+            },
+            "required": ["condition", "verdict", "summary"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Choosing where the verifier runs.
+
+/// What is left on an endpoint, as far as Tendly knows: `None` when it is
+/// known to be empty; otherwise whether that is known, and how much.
+async fn room(
+    state: &AppState,
+    profile: &tendly_domain::EndpointProfile,
+    accounts: &[crate::accounts::AccountView],
+) -> Option<(bool, f64)> {
+    if let Some(limits) = accounts
+        .iter()
+        .find(|account| account.profile_id == profile.id)
+        .and_then(|account| account.limits.as_ref())
+    {
+        let used = [limits.primary.as_ref(), limits.secondary.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|window| window.used_percent)
+            .fold(None, |most: Option<f64>, used| {
+                Some(most.map_or(used, |most| most.max(used)))
+            });
+        if let Some(used) = used {
+            return (used < 100.0).then_some((true, 100.0 - used));
+        }
+    }
+    let balance = crate::balances::summary(state, profile.id)
+        .await
+        .unwrap_or(Value::Null);
+    if let Some(value) = balance["reading"]["value"]
+        .as_str()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+    {
+        return (value > 0.0).then_some((true, value));
+    }
+    Some((false, 0.0))
+}
+
+/// The client and endpoint a ticket's verifier runs on: another client than
+/// the worker's, the first in the interface's order with an endpoint that has
+/// room, the endpoint with the most left (the person's default among equals).
+async fn choose(
+    state: &AppState,
+    worker: ProviderKind,
+) -> Result<(ProviderKind, uuid::Uuid), String> {
+    let profiles = db(state, |store| store.list_endpoint_profiles())
+        .await
+        .map_err(|error| error.message)?;
+    let accounts = crate::accounts::list(axum::extract::State(state.clone()))
+        .await
+        .map(|axum::Json(accounts)| accounts)
+        .unwrap_or_default();
+    let preferences = crate::preferences::load(state).await.ok();
+    let mut empty = Vec::new();
+    for provider in ProviderKind::AGENTS.into_iter().filter(|p| *p != worker) {
+        let preferred = preferences
+            .as_ref()
+            .and_then(|preferences| preferences.for_provider(&provider))
+            .and_then(|preference| preference.endpoint_profile_id);
+        let mut best: Option<((bool, i64, bool), uuid::Uuid)> = None;
+        for profile in profiles.iter().filter(|p| p.provider == provider) {
+            let Some((known, left)) = room(state, profile, &accounts).await else {
+                empty.push(format!("{} ({})", profile.name, provider.label()));
+                continue;
+            };
+            // Known room first, then the most left, then the person's default.
+            let score = (known, (left * 1000.0) as i64, preferred == Some(profile.id));
+            if best.as_ref().is_none_or(|(top, _)| score > *top) {
+                best = Some((score, profile.id));
+            }
+        }
+        if let Some((_, id)) = best {
+            return Ok((provider, id));
+        }
+    }
+    Err(if empty.is_empty() {
+        format!(
+            "no client other than {} has an endpoint profile; add one in Settings → Endpoint profiles",
+            worker.label()
+        )
+    } else {
+        format!(
+            "every endpoint of a client other than {} is out of balance or quota: {}",
+            worker.label(),
+            empty.join(", ")
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The verifier session.
+
+/// A ticket's verifier, if it has one.
+pub async fn session_of(state: &AppState, ticket: &Ticket) -> Option<SessionId> {
+    let worker = ticket.session_id?;
+    let children = db(state, move |store| store.agent_children(worker))
+        .await
+        .ok()?;
+    for child in children.into_iter().rev() {
+        if db(state, move |store| store.session_role(child))
+            .await
+            .ok()?
+            == Some(AgentRole::Verifier)
+            && db(state, move |store| store.get_session(child))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|session| session.archived_at.is_none())
+        {
+            return Some(child);
+        }
+    }
+    None
+}
+
+async fn worker_of(state: &AppState, ticket: &Ticket) -> Result<Session, String> {
+    let id = ticket
+        .session_id
+        .ok_or("the ticket has no worker session to verify")?;
+    db(state, move |store| store.get_session(id))
+        .await
+        .map_err(|error| error.message)?
+        .ok_or_else(|| "the ticket's worker session is gone".to_owned())
+}
+
+/// Hand a job to the ticket's verifier, starting one when it has none.
+async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionId, String> {
+    if let Some(verifier) = session_of(state, ticket).await {
+        send(state, verifier, job).await;
+        return Ok(verifier);
+    }
+    let worker = worker_of(state, ticket).await?;
+    let (provider, endpoint) = choose(state, ticket.provider).await?;
+    let start = crate::agent_sessions::Start {
+        provider,
+        prompt: job,
+        title: format!("{} · verify", ticket.key),
+        isolated: false,
+        branch: None,
+        keep: true,
+        endpoint_id: Some(endpoint.to_string()),
+        model: None,
+    };
+    let who = json!({ "kind": "session", "session_id": worker.id, "title": worker.title, "provider": worker.provider });
+    let (worker_id, path, branch) = (
+        worker.id,
+        worker.checkout_path.clone(),
+        worker.checkout_branch.clone(),
+    );
+    let started = crate::agent_sessions::start_in(
+        state,
+        ticket.workspace_id,
+        start,
+        None,
+        who,
+        |session| async move {
+            // Before it launches: its role decides its tools, and it works
+            // where the worker does.
+            db(state, move |store| {
+                store.set_session_role(session, Some(AgentRole::Verifier))?;
+                store.set_agent_parent(session, worker_id)?;
+                if path.is_some() {
+                    let label = branch.clone().unwrap_or_else(|| "Detached HEAD".into());
+                    store.set_session_checkout(
+                        session,
+                        path.as_deref(),
+                        branch.as_deref(),
+                        None,
+                        &label,
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+        },
+    )
+    .await
+    .map_err(|error| error.message)?;
+    started["started"]["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| "a started verifier without an id".to_owned())
+}
+
+/// Send now when the verifier is idle; otherwise when it next is.
+async fn send(state: &AppState, verifier: SessionId, job: String) {
+    queue(|all| all.entry(verifier).or_default().push(job));
+    deliver_to(state, verifier).await;
+}
+
+async fn deliver_to(state: &AppState, verifier: SessionId) {
+    if !crate::agent::live(state, verifier)
+        && let Err(error) = crate::conversations::open(state, verifier).await
+    {
+        tracing::warn!(session = %verifier, "could not start the verifier: {}", error.message);
+        return;
+    }
+    if !state.chats.get(verifier).is_some_and(|chat| chat.idle()) {
+        return;
+    }
+    let Some(jobs) = queue(|all| all.remove(&verifier)) else {
+        return;
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let message = jobs.join("\n\n---\n\n");
+    if let Err(error) = crate::conversations::say(state, verifier, message).await {
+        if error.status != axum::http::StatusCode::CONFLICT {
+            tracing::warn!(session = %verifier, "could not hand the verifier its job: {}", error.message);
+        }
+        queue(|all| {
+            let pending = all.entry(verifier).or_default();
+            let mut jobs = jobs;
+            jobs.append(pending);
+            *pending = jobs;
+        });
+    }
+}
+
+/// From the scheduler's pass: jobs that waited for their verifier.
+pub async fn deliver(state: &AppState) {
+    let waiting: Vec<SessionId> = queue(|all| {
+        all.retain(|_, jobs| !jobs.is_empty());
+        all.keys().copied().collect()
+    });
+    for verifier in waiting {
+        deliver_to(state, verifier).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the checkout looked like.
+
+/// HEAD, tracked changes and untracked files of a checkout, hashed; `None`
+/// outside Git.
+fn snapshot_of(dir: &std::path::Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    git(&["rev-parse", "HEAD"])?.hash(&mut hasher);
+    git(&["diff", "HEAD", "--binary"])?.hash(&mut hasher);
+    git(&["ls-files", "--others", "--exclude-standard"])?.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+async fn snapshot(state: &AppState, ticket: &Ticket) -> Option<u64> {
+    let worker = worker_of(state, ticket).await.ok()?;
+    let dir = crate::checkouts::session_cwd(state, &worker).await.ok()?;
+    tokio::task::spawn_blocking(move || snapshot_of(&dir))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn remember(state: &AppState, ticket: &Ticket, indices: &[usize]) {
+    let Some(taken) = snapshot(state, ticket).await else {
+        return;
+    };
+    snapshots(|all| {
+        for index in indices {
+            all.insert((ticket.id, *index), taken);
+        }
+    });
+}
+
+/// Refuse a verdict when the code changed since the job was handed out.
+async fn unchanged(state: &AppState, ticket: &Ticket, index: usize) -> Result<(), ApiError> {
+    let Some(before) = snapshots(|all| all.get(&(ticket.id, index)).copied()) else {
+        return Ok(());
+    };
+    if snapshot(state, ticket)
+        .await
+        .is_some_and(|now| now != before)
+    {
+        return Err(ApiError::conflict(
+            "The code in the worktree changed since this job was handed out (a commit, a tracked file or a new untracked file). The verifier must not change it: undo your change, or if the worker changed it, wait for Tendly to send the job again.",
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Jobs.
+
+fn clip(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut cut = limit;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &text[..cut])
+}
+
+fn conditions_list(ticket: &Ticket) -> String {
+    let mut list = String::new();
+    for (index, condition) in ticket.acceptance.iter().enumerate() {
+        let how = match &condition.check {
+            AcceptanceCheck::Command { run } => format!("command `{run}` exits 0"),
+            AcceptanceCheck::File { path } => format!("file {path} exists"),
+            AcceptanceCheck::Person => "the person confirms".to_owned(),
+            AcceptanceCheck::Review => "review finds nothing blocking".to_owned(),
+        };
+        list.push_str(&format!("[{index}] {} ({how})\n", condition.label));
+    }
+    list
+}
+
+fn review_job(ticket: &Ticket, worker: &Session, indices: &[usize]) -> String {
+    let diff = match worker.checkout_base.as_deref() {
+        Some(base) => format!(
+            "The worker's branch {} started from {base}: review `git diff {base}...HEAD` (commits: `git log {base}..HEAD`), and `git status` for anything uncommitted.",
+            worker.checkout_branch.as_deref().unwrap_or("(this worktree)")
+        ),
+        None => "The worker works in the workspace directory itself: review its uncommitted changes (`git status`, `git diff HEAD`) and any commits it names in its report.".to_owned(),
+    };
+    let asked: Vec<String> = indices.iter().map(|i| format!("[{i}]")).collect();
+    format!(
+        "Review ticket {key}: {title}\n\n{diff}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nDecide review condition {asked}: does anything block accepting this work against the task and conditions? Call tendly_verdict for each with verdict pass, or blocking with the problems in issues. Read and run what you need; do not change the code.",
+        key = ticket.key,
+        title = ticket.title,
+        task = clip(ticket.task.trim(), TASK_LIMIT),
+        conditions = conditions_list(ticket),
+        asked = asked.join(", "),
+    )
+}
+
+fn triage_job(ticket: &Ticket, index: usize) -> String {
+    let condition = &ticket.acceptance[index];
+    let AcceptanceCheck::Command { run } = &condition.check else {
+        return String::new();
+    };
+    let ran = condition.run_as.as_deref().unwrap_or(run);
+    let left = MAX_RERUNS.saturating_sub(condition.reruns);
+    format!(
+        "Triage a failed command on ticket {key}: {title}\n\nCondition [{index}] {label}: Tendly ran `{ran}` in this directory, in the worker's environment, and it failed.\nWhat it printed last:\n{output}\n\nIs this the environment (a tool not on PATH, dependencies not installed, a missing cache or build output) or a real failure of the work? For the environment: prepare it here without changing the code or committing, then call tendly_verdict with condition {index}, verdict environment (and a wrapped equivalent as command if the original cannot work as written); Tendly runs it again and reads the exit code. Reruns left this round: {left}. For a real failure: tendly_verdict with verdict real_failure and your analysis.",
+        key = ticket.key,
+        title = ticket.title,
+        label = condition.label,
+        output = condition.output.as_deref().unwrap_or("(nothing)"),
+    )
+}
+
+async fn tell_person(state: &AppState, ticket: &Ticket, message: &str, values: Value) {
+    let who = json!({ "kind": "tendly" });
+    let open = ticket
+        .session_id
+        .map(|session| json!({ "session_id": session }));
+    let mut values = values;
+    values["key"] = json!(ticket.key);
+    state.activity.notify_with(who, message, values, None, open);
+}
+
+async fn tell_brain(
+    state: &AppState,
+    ticket: &Ticket,
+    failures: Vec<crate::scheduler::FailedCheckItem>,
+) {
+    let Ok((requirement, _)) = crate::orchestrator::load(state, ticket.requirement_id).await else {
+        return;
+    };
+    crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
+        id: 0,
+        brain_session_id: requirement.brain_session_id,
+        ticket_id: Some(ticket.id),
+        key: Some(ticket.key.clone()),
+        title: ticket.title.clone(),
+        provider: Some(ticket.provider),
+        failures,
+    });
+}
+
+/// The worker reported ready (or the person asked to check again): hand the
+/// ticket's unmet review conditions to its verifier.
+pub async fn review(state: &AppState, ticket_id: TicketId) {
+    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
+        return;
+    };
+    if ticket.stage != TicketStage::Review {
+        return;
+    }
+    let indices: Vec<usize> = ticket
+        .acceptance
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.check == AcceptanceCheck::Review && !c.met && !c.manual)
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+    let job = match worker_of(state, &ticket).await {
+        Ok(worker) => review_job(&ticket, &worker, &indices),
+        Err(reason) => return unavailable(state, &ticket, &indices, &reason).await,
+    };
+    remember(state, &ticket, &indices).await;
+    match hand(state, &ticket, job).await {
+        Ok(verifier) => {
+            let _change = CHANGES.lock().await;
+            if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await {
+                for index in &indices {
+                    if let Some(condition) = current.acceptance.get_mut(*index)
+                        && !condition.met
+                        && !condition.manual
+                    {
+                        condition.status = AcceptanceStatus::Running;
+                        condition.output =
+                            Some(format!("Under review by the verifier ({verifier})."));
+                    }
+                }
+                let _ = crate::orchestrator::save_ticket(state, current).await;
+            }
+        }
+        Err(reason) => unavailable(state, &ticket, &indices, &reason).await,
+    }
+}
+
+/// No verifier could take a job: the conditions say why, and the person and
+/// the brain are told. The person can still decide them.
+async fn unavailable(state: &AppState, ticket: &Ticket, indices: &[usize], reason: &str) {
+    let ticket_id = ticket.id;
+    let mut failures = Vec::new();
+    {
+        let _change = CHANGES.lock().await;
+        if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await {
+            for index in indices {
+                if let Some(condition) = current.acceptance.get_mut(*index)
+                    && !condition.met
+                    && !condition.manual
+                {
+                    if condition.check == AcceptanceCheck::Review {
+                        condition.status = AcceptanceStatus::Pending;
+                        condition.output =
+                            Some(format!("No verifier could review this: {reason}."));
+                    }
+                    let mut item = crate::orchestrator::failed_item(condition);
+                    item.analysis = Some(format!("No verifier could take this: {reason}."));
+                    failures.push(item);
+                }
+            }
+            let _ = crate::orchestrator::save_ticket(state, current).await;
+        }
+    }
+    tell_person(
+        state,
+        ticket,
+        "No verifier for ticket {key}: {reason}",
+        json!({ "reason": reason }),
+    )
+    .await;
+    tell_brain(state, ticket, failures).await;
+}
+
+/// Commands of a ticket failed: hand them to its verifier to triage. Returns
+/// what it could not take, for the caller to report as it stands.
+pub async fn triage(
+    state: &AppState,
+    ticket_id: TicketId,
+    indices: &[usize],
+) -> Vec<crate::scheduler::FailedCheckItem> {
+    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
+        return Vec::new();
+    };
+    let indices: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|index| {
+            ticket.acceptance.get(*index).is_some_and(|c| {
+                matches!(c.check, AcceptanceCheck::Command { .. })
+                    && !c.met
+                    && !c.manual
+                    && c.status == AcceptanceStatus::Failed
+            })
+        })
+        .collect();
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let job = indices
+        .iter()
+        .map(|index| triage_job(&ticket, *index))
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n");
+    remember(state, &ticket, &indices).await;
+    match hand(state, &ticket, job).await {
+        Ok(_) => Vec::new(),
+        Err(reason) => {
+            tell_person(
+                state,
+                &ticket,
+                "No verifier for ticket {key}: {reason}",
+                json!({ "reason": reason }),
+            )
+            .await;
+            indices
+                .iter()
+                .map(|index| {
+                    let mut item = crate::orchestrator::failed_item(&ticket.acceptance[*index]);
+                    item.analysis = Some(format!("No verifier could triage this: {reason}."));
+                    item
+                })
+                .collect()
+        }
+    }
+}
+
+/// A rerun the verifier asked for failed again: back to it while reruns are
+/// left, else to the brain with its analysis.
+pub async fn rerun_failed(state: &AppState, ticket_id: TicketId, index: usize) {
+    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
+        return;
+    };
+    let Some(condition) = ticket.acceptance.get(index) else {
+        return;
+    };
+    if condition.reruns < MAX_RERUNS {
+        remember(state, &ticket, &[index]).await;
+        let job = format!(
+            "The rerun you asked for failed again.\n\n{}",
+            triage_job(&ticket, index)
+        );
+        if hand(state, &ticket, job).await.is_ok() {
+            return;
+        }
+    }
+    let mut item = crate::orchestrator::failed_item(condition);
+    item.analysis = Some(format!(
+        "{} (failed again after {} rerun(s) the verifier asked for)",
+        item.analysis.unwrap_or_else(|| "environment".to_owned()),
+        condition.reruns
+    ));
+    tell_brain(state, &ticket, vec![item]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The tool.
+
+/// An equivalent command is the original with a wrapper before it, and
+/// nothing else: a wrapper that only changes how the command is found or
+/// with what variables, never whether its exit code counts.
+fn equivalent(original: &str, proposed: &str) -> Result<String, ApiError> {
+    let (original, proposed) = (original.trim(), proposed.trim());
+    let refuse = |why: &str| {
+        Err(ApiError::bad(format!(
+            "command must be `{original}` with a wrapper before it (corepack, npx, env NAME=value, uv run, poetry run, pipenv run, bundle exec, mise exec --): {why}"
+        )))
+    };
+    if proposed.len() > COMMAND_LIMIT {
+        return refuse("it is too long");
+    }
+    let Some(prefix) = proposed.strip_suffix(original) else {
+        return refuse("it does not end with the original command");
+    };
+    if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+        return refuse("the wrapper must be separated from the command by a space");
+    }
+    let mut words: Vec<&str> = prefix.split_whitespace().collect();
+    if words.is_empty() {
+        return refuse("there is no wrapper");
+    }
+    let safe = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-./:@=+,%".contains(c))
+    };
+    if !words.iter().all(|word| safe(word)) {
+        return refuse("the wrapper may hold no quotes, expansions or shell operators");
+    }
+    if words.first() == Some(&"env") {
+        words.remove(0);
+    }
+    while words.first().is_some_and(|word| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    }) {
+        words.remove(0);
+    }
+    let rest = words.join(" ");
+    let wrappers = [
+        "",
+        "corepack",
+        "npx",
+        "npx --yes",
+        "uv run",
+        "poetry run",
+        "pipenv run",
+        "bundle exec",
+        "mise exec --",
+    ];
+    if !wrappers.contains(&rest.as_str()) {
+        return refuse(&format!("`{rest}` is not a wrapper Tendly accepts"));
+    }
+    Ok(proposed.to_owned())
+}
+
+fn issues_of(arguments: &Value) -> Result<Vec<String>, ApiError> {
+    let Some(list) = arguments.get("issues") else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| ApiError::bad("issues is a list of strings"))?;
+    if list.len() > ISSUES_LIMIT {
+        return Err(ApiError::bad(format!("At most {ISSUES_LIMIT} issues")));
+    }
+    list.iter()
+        .map(|issue| {
+            issue
+                .as_str()
+                .map(|issue| clip(issue.trim(), ISSUE_LIMIT))
+                .filter(|issue| !issue.is_empty())
+                .ok_or_else(|| ApiError::bad("Each issue is a non-empty string"))
+        })
+        .collect()
+}
+
+pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result<Value, ApiError> {
+    let Caller::Session(me) = caller else {
+        return Err(ApiError::bad("Only a verifier session can give a verdict"));
+    };
+    if db(state, move |store| store.session_role(me)).await? != Some(AgentRole::Verifier) {
+        return Err(ApiError::bad("Only a verifier session can give a verdict"));
+    }
+    let worker = db(state, move |store| store.agent_parent(me))
+        .await?
+        .ok_or_else(|| ApiError::bad("This verifier has no ticket"))?;
+    let ticket = db(state, move |store| store.ticket_of_session(worker))
+        .await?
+        .ok_or_else(|| ApiError::bad("This verifier has no ticket"))?;
+    let index = arguments
+        .get("condition")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ApiError::bad("condition is the condition's number"))?
+        as usize;
+    let verdict = text(arguments, "verdict")
+        .and_then(Verdict::parse)
+        .ok_or_else(|| {
+            ApiError::bad("verdict must be pass, blocking, environment or real_failure")
+        })?;
+    let summary = text(arguments, "summary")
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+        .ok_or_else(|| ApiError::bad("summary is required"))?;
+    if summary.chars().count() > SUMMARY_LIMIT {
+        return Err(ApiError::bad(format!(
+            "summary is longer than {SUMMARY_LIMIT} characters"
+        )));
+    }
+    let issues = issues_of(arguments)?;
+    let rerun = arguments
+        .get("rerun")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let command = text(arguments, "command");
+
+    let condition = ticket
+        .acceptance
+        .get(index)
+        .ok_or_else(|| ApiError::missing("Condition"))?;
+    match (&condition.check, verdict) {
+        (AcceptanceCheck::Review, Verdict::Pass | Verdict::Blocking) => {}
+        (AcceptanceCheck::Review, _) => {
+            return Err(ApiError::bad("A review's verdict is pass or blocking"));
+        }
+        (AcceptanceCheck::Command { .. }, Verdict::Pass | Verdict::Blocking) => {
+            return Err(ApiError::bad(
+                "Only Tendly decides whether a command passes: it runs the command and reads its exit code. Give environment (Tendly runs it again) or real_failure.",
+            ));
+        }
+        (AcceptanceCheck::Command { .. }, _) => {}
+        _ => {
+            return Err(ApiError::bad(
+                "Only review and failed command conditions are yours to judge",
+            ));
+        }
+    }
+    if verdict == Verdict::Blocking && issues.is_empty() {
+        return Err(ApiError::bad("A blocking verdict lists its issues"));
+    }
+    if command.is_some() && verdict != Verdict::Environment {
+        return Err(ApiError::bad("command goes with verdict environment"));
+    }
+    if matches!(verdict, Verdict::Pass | Verdict::Environment) {
+        unchanged(state, &ticket, index).await?;
+    }
+
+    let note = VerifierNote {
+        session_id: me,
+        verdict,
+        summary: summary.to_owned(),
+        issues,
+        at: Utc::now(),
+    };
+    let ticket_id = ticket.id;
+    let (saved, rerun_now) = {
+        let _change = CHANGES.lock().await;
+        let mut current = crate::orchestrator::ticket_record(state, ticket_id).await?;
+        if current.stage != TicketStage::Review {
+            return Err(ApiError::conflict(format!(
+                "Ticket {} is no longer waiting for acceptance",
+                current.key
+            )));
+        }
+        let condition = current
+            .acceptance
+            .get_mut(index)
+            .ok_or_else(|| ApiError::missing("Condition"))?;
+        if condition.manual {
+            return Err(ApiError::conflict(
+                "The person already decided this condition",
+            ));
+        }
+        let now = Utc::now();
+        let mut rerun_now = false;
+        match verdict {
+            Verdict::Pass => {
+                condition.met = true;
+                condition.met_at = Some(now);
+                condition.status = AcceptanceStatus::Passed;
+                condition.judged_by = Some(Judge::Verifier);
+                condition.output = None;
+            }
+            Verdict::Blocking => {
+                condition.met = false;
+                condition.met_at = None;
+                condition.status = AcceptanceStatus::Failed;
+                condition.judged_by = Some(Judge::Verifier);
+                let mut output = summary.to_owned();
+                for issue in &note.issues {
+                    output.push_str(&format!("\n- {issue}"));
+                }
+                condition.output = Some(output);
+            }
+            Verdict::Environment | Verdict::RealFailure => {
+                if condition.met || condition.status != AcceptanceStatus::Failed {
+                    return Err(ApiError::conflict(
+                        "Tendly has not seen this command fail; there is nothing to triage",
+                    ));
+                }
+                if verdict == Verdict::Environment && rerun {
+                    if condition.reruns >= MAX_RERUNS {
+                        return Err(ApiError::conflict(format!(
+                            "No reruns left this round ({MAX_RERUNS}); give real_failure, or rerun false to leave it to the person"
+                        )));
+                    }
+                    if let (Some(proposed), AcceptanceCheck::Command { run }) =
+                        (command, &condition.check)
+                    {
+                        condition.run_as = Some(equivalent(run, proposed)?);
+                    }
+                    condition.reruns += 1;
+                    rerun_now = true;
+                } else if let (Some(proposed), AcceptanceCheck::Command { run }) =
+                    (command, &condition.check)
+                {
+                    condition.run_as = Some(equivalent(run, proposed)?);
+                }
+            }
+        }
+        condition.checked_at = Some(now);
+        condition.verifier = Some(note);
+        let saved = crate::orchestrator::save_ticket(state, current).await?;
+        (saved, rerun_now)
+    };
+    let condition = &saved.acceptance[index];
+    let answer = match verdict {
+        Verdict::Pass => {
+            snapshots(|all| all.remove(&(ticket_id, index)));
+            crate::orchestrator::condition_met(state, saved.clone()).await?;
+            json!({ "recorded": "pass", "next": "Recorded. Nothing more is needed for this condition." })
+        }
+        Verdict::Blocking => {
+            snapshots(|all| all.remove(&(ticket_id, index)));
+            tell_person(
+                state,
+                &saved,
+                "The verifier found blocking issues in ticket {key}",
+                json!({}),
+            )
+            .await;
+            tell_brain(
+                state,
+                &saved,
+                vec![crate::orchestrator::failed_item(condition)],
+            )
+            .await;
+            json!({ "recorded": "blocking", "next": "Recorded; the coordinating session and the person are told." })
+        }
+        Verdict::Environment if rerun_now => {
+            if let Err(error) = crate::orchestrator::rerun_command(state, ticket_id, index).await {
+                let _change = CHANGES.lock().await;
+                if let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await
+                    && let Some(condition) = current.acceptance.get_mut(index)
+                {
+                    condition.reruns = condition.reruns.saturating_sub(1);
+                    let _ = crate::orchestrator::save_ticket(state, current).await;
+                }
+                return Err(error);
+            }
+            json!({
+                "recorded": "environment",
+                "rerun": true,
+                "run": condition.run_as.clone().or_else(|| match &condition.check {
+                    AcceptanceCheck::Command { run } => Some(run.clone()),
+                    _ => None,
+                }),
+                "reruns_left": MAX_RERUNS - condition.reruns,
+                "next": "Tendly runs it again and reads its exit code. You hear back only if it fails again; end your turn.",
+            })
+        }
+        Verdict::Environment | Verdict::RealFailure => {
+            snapshots(|all| all.remove(&(ticket_id, index)));
+            tell_brain(
+                state,
+                &saved,
+                vec![crate::orchestrator::failed_item(condition)],
+            )
+            .await;
+            json!({ "recorded": verdict.as_str(), "next": "Recorded; the coordinating session is told with your analysis." })
+        }
+    };
+    crate::scheduler::wake();
+    Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_equivalent_command_only_wraps_the_original() {
+        assert!(equivalent("pnpm test", "corepack pnpm test").is_ok());
+        assert!(equivalent("pnpm test", "env CI=1 corepack pnpm test").is_ok());
+        assert!(
+            equivalent(
+                "pnpm test",
+                "COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm test"
+            )
+            .is_ok()
+        );
+        assert!(equivalent("pytest -q", "uv run pytest -q").is_ok());
+        assert!(equivalent("pnpm test", "pnpm test").is_err(), "no wrapper");
+        assert!(equivalent("pnpm test", "echo pnpm test").is_err());
+        assert!(equivalent("pnpm test", "true; pnpm test").is_err());
+        assert!(equivalent("pnpm test", "true || pnpm test").is_err());
+        assert!(equivalent("pnpm test", "corepack pnpm test || true").is_err());
+        assert!(equivalent("pnpm test", "X=$(true) pnpm test").is_err());
+        assert!(equivalent("pnpm test", "corepackpnpm test").is_err());
+    }
+}

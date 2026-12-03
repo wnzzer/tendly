@@ -187,11 +187,13 @@ impl ClientAdapter for ClaudeCode {
             "--append-system-prompt".to_owned(),
             crate::agent_roles::preamble(role).to_owned(),
         ]);
-        if role == tendly_domain::AgentRole::Brain {
-            args.extend([
-                "--tools".to_owned(),
-                crate::agent_roles::BRAIN_READ_TOOLS.to_owned(),
-            ]);
+        let builtin = match role {
+            tendly_domain::AgentRole::Brain => Some(crate::agent_roles::BRAIN_READ_TOOLS),
+            tendly_domain::AgentRole::Verifier => Some(crate::agent_roles::VERIFIER_TOOLS_BUILTIN),
+            tendly_domain::AgentRole::Worker => None,
+        };
+        if let Some(builtin) = builtin {
+            args.extend(["--tools".to_owned(), builtin.to_owned()]);
         }
     }
     fn takes_role_prompt(&self) -> bool {
