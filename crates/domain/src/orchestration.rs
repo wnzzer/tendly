@@ -95,6 +95,8 @@ pub enum AcceptanceStatus {
     Passed,
     /// Failed (non-zero exit, timeout, missing/escaping file, etc.).
     Failed,
+    /// No eligible cross-review endpoint was available.
+    Skipped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +272,11 @@ pub struct Ticket {
     pub base: Option<String>,
     #[serde(default)]
     pub push_to: Vec<String>,
+    /// The worker's starting commit, preserved when the worker is restarted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
     /// Paths it expects to change, to warn when two running tickets overlap.
     pub scope: Vec<String>,
     pub depends_on: Vec<TicketId>,

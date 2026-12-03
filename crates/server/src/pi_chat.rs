@@ -43,6 +43,9 @@ pub fn pi_launch(init: &ChatInit) -> Result<Vec<String>, String> {
             _ => return Err("Unsupported Pi launch option in structured mode.".into()),
         }
     }
+    if init.read_only_review {
+        args.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
+    }
     if let Some(resume) = resume {
         args.extend(["--session".to_owned(), resume]);
     }
@@ -930,6 +933,7 @@ mod tests {
 
     fn init(args: &[&str]) -> ChatInit {
         ChatInit {
+            read_only_review: false,
             trusted_worktree: false,
             provider: "pi".into(),
             program: "pi".into(),

@@ -1,9 +1,9 @@
 //! The verifier: a session that judges a ticket's acceptance where judgment
 //! is needed, and nowhere else (docs/super-agent.md).
 //!
-//! - A `review` condition: once the worker reports ready, the verifier reads
+//! - A `review` condition: once the worker reports ready, the read-only reviewer reads
 //!   the branch's diff against its base, the task and its conditions, and
-//!   says `pass` or `blocking` with the problems. Only `pass` meets it.
+//!   says `pass` or `blocking` with the problems. No eligible endpoint skips it.
 //! - A failed `command`: the verifier triages it. An environment problem it
 //!   may fix in the worktree without touching the code, then ask Tendly to
 //!   run the command again, at most [`MAX_RERUNS`] times a round, optionally
@@ -16,15 +16,15 @@
 //! The verifier runs on a client other than the worker's where one has an
 //! endpoint with room, works in the worker's checkout, and is the worker's
 //! child session, so it is found from the ticket and the ticket from it.
-//! When none can be started, the person and the brain are told why.
+//! Failed command triage uses a separate session that can prepare the environment.
 
 use crate::agent::{Caller, text, tool};
 use crate::orchestrator::CHANGES;
 use crate::{ApiError, AppState, db};
 use chrono::Utc;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 use tendly_domain::{
     AcceptanceCheck, AcceptanceStatus, AgentRole, Judge, ProviderKind, Session, SessionId, Ticket,
     TicketId, TicketStage, Verdict, VerifierNote,
@@ -36,7 +36,6 @@ const SUMMARY_LIMIT: usize = 1_000;
 const ISSUES_LIMIT: usize = 50;
 const ISSUE_LIMIT: usize = 2_000;
 const COMMAND_LIMIT: usize = 2_000;
-const TASK_LIMIT: usize = 12_000;
 
 /// Messages for verifiers that were busy when the job came, sent when idle.
 static QUEUE: Mutex<Option<HashMap<SessionId, Vec<String>>>> = Mutex::new(None);
@@ -126,6 +125,7 @@ async fn room(
 async fn choose(
     state: &AppState,
     worker: ProviderKind,
+    review: bool,
 ) -> Result<(ProviderKind, uuid::Uuid), String> {
     let profiles = db(state, |store| store.list_endpoint_profiles())
         .await
@@ -135,6 +135,7 @@ async fn choose(
         .map(|axum::Json(accounts)| accounts)
         .unwrap_or_default();
     let preferences = crate::preferences::load(state).await.ok();
+    let settings = crate::scheduler::settings(state);
     let mut empty = Vec::new();
     for provider in ProviderKind::AGENTS.into_iter().filter(|p| *p != worker) {
         let preferred = preferences
@@ -152,6 +153,13 @@ async fn choose(
                 .is_ok_and(crate::endpoint_usability::Usability::usable)
             {
                 empty.push(format!("{} ({})", profile.name, provider.label()));
+                continue;
+            }
+            if review
+                && !crate::quota_reserve::assess(state, profile, &settings, true)
+                    .await
+                    .is_ok_and(|reserve| reserve.above_reserve())
+            {
                 continue;
             }
             let Some((known, left)) = room(state, profile, &accounts).await else {
@@ -186,7 +194,7 @@ async fn choose(
 // The verifier session.
 
 /// A ticket's verifier, if it has one.
-pub async fn session_of(state: &AppState, ticket: &Ticket) -> Option<SessionId> {
+pub async fn session_of(state: &AppState, ticket: &Ticket, role: AgentRole) -> Option<SessionId> {
     let worker = ticket.session_id?;
     let children = db(state, move |store| store.agent_children(worker))
         .await
@@ -195,7 +203,7 @@ pub async fn session_of(state: &AppState, ticket: &Ticket) -> Option<SessionId> 
         if db(state, move |store| store.session_role(child))
             .await
             .ok()?
-            == Some(AgentRole::Verifier)
+            == Some(role)
             && db(state, move |store| store.get_session(child))
                 .await
                 .ok()
@@ -220,22 +228,43 @@ async fn worker_of(state: &AppState, ticket: &Ticket) -> Result<Session, String>
 
 /// Hand a job to the ticket's verifier, starting one when it has none.
 async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionId, String> {
-    if let Some(verifier) = session_of(state, ticket).await {
+    if let Some(verifier) = session_of(state, ticket, AgentRole::Verifier).await {
         send(state, verifier, job).await;
         return Ok(verifier);
     }
     let worker = worker_of(state, ticket).await?;
-    let (provider, endpoint) = choose(state, ticket.provider).await?;
+    let endpoint = choose(state, worker.provider, false).await?;
+    launch(
+        state,
+        ticket,
+        &worker,
+        endpoint,
+        AgentRole::Verifier,
+        job,
+        None,
+    )
+    .await
+}
+
+async fn launch(
+    state: &AppState,
+    ticket: &Ticket,
+    worker: &Session,
+    (provider, endpoint): (ProviderKind, uuid::Uuid),
+    role: AgentRole,
+    job: String,
+    effort: Option<String>,
+) -> Result<SessionId, String> {
     let start = crate::agent_sessions::Start {
         provider,
         prompt: job,
-        title: format!("{} · verify", ticket.key),
+        title: format!("{} · {}", ticket.key, role.as_str()),
         isolated: false,
         branch: None,
         keep: true,
         endpoint_id: Some(endpoint.to_string()),
         model: None,
-        effort: None,
+        effort,
         checkout: None,
         ticket_git: None,
     };
@@ -254,7 +283,7 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
             // Before it launches: its role decides its tools, and it works
             // where the worker does.
             db(state, move |store| {
-                store.set_session_role(session, Some(AgentRole::Verifier))?;
+                store.set_session_role(session, Some(role))?;
                 store.set_agent_parent(session, worker_id)?;
                 if path.is_some() {
                     let label = branch.clone().unwrap_or_else(|| "Detached HEAD".into());
@@ -415,22 +444,161 @@ fn conditions_list(ticket: &Ticket) -> String {
     list
 }
 
-fn review_job(ticket: &Ticket, worker: &Session, indices: &[usize]) -> String {
-    let diff = match worker.checkout_base.as_deref() {
-        Some(base) => format!(
-            "The worker's branch {} started from {base}: review `git diff {base}...HEAD` (commits: `git log {base}..HEAD`), and `git status` for anything uncommitted.",
-            worker.checkout_branch.as_deref().unwrap_or("(this worktree)")
+pub async fn pin_baseline(state: &AppState, id: SessionId) -> Result<(), ApiError> {
+    let Some(ticket) = db(state, move |store| store.ticket_of_session(id)).await? else {
+        return Ok(());
+    };
+    if ticket.review_base.is_some()
+        || !ticket
+            .acceptance
+            .iter()
+            .any(|c| c.check == AcceptanceCheck::Review)
+    {
+        return Ok(());
+    }
+    let worker = crate::session_record(state, id).await?;
+    let dir = crate::checkouts::session_cwd(state, &worker).await?;
+    if let Ok(base) = crate::workspace_io::valid_rev(&dir, "HEAD").await {
+        let _change = CHANGES.lock().await;
+        if let Some(mut current) = db(state, move |store| store.ticket_of_session(id)).await?
+            && current.review_base.is_none()
+        {
+            current.review_base = Some(base);
+            crate::orchestrator::save_ticket(state, current).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn worker_diff(
+    state: &AppState,
+    worker: &Session,
+    ticket: &Ticket,
+) -> Result<String, ApiError> {
+    use crate::workspace_io::{COMMIT_TIMEOUT, run_git, valid_rev};
+
+    let dir = crate::checkouts::session_cwd(state, worker).await?;
+    let base = if let Some(base) = &ticket.review_base {
+        base.clone()
+    } else if let Some(base) = worker.checkout_base.as_deref() {
+        let base = valid_rev(&dir, base).await?;
+        let (out, _, ok) = run_git(
+            &dir,
+            vec!["merge-base".into(), base, "HEAD".into()],
+            COMMIT_TIMEOUT,
+        )
+        .await?;
+        if !ok {
+            return Err(ApiError::conflict(
+                "Could not find the worker branch's merge base",
+            ));
+        }
+        String::from_utf8_lossy(&out).trim().to_owned()
+    } else {
+        "HEAD".to_owned()
+    };
+    let (out, _, ok) = run_git(
+        &dir,
+        vec![
+            "diff".into(),
+            "--no-ext-diff".into(),
+            "--no-textconv".into(),
+            base,
+            "--".into(),
+        ],
+        COMMIT_TIMEOUT,
+    )
+    .await?;
+    if !ok {
+        return Err(ApiError::conflict("Could not read the worker's diff"));
+    }
+    let (untracked, _, ok) = run_git(
+        &dir,
+        vec![
+            "ls-files".into(),
+            "--others".into(),
+            "--exclude-standard".into(),
+        ],
+        COMMIT_TIMEOUT,
+    )
+    .await?;
+    let mut patch = String::from_utf8_lossy(&out).into_owned();
+    if ok && !untracked.is_empty() {
+        patch.push_str("\nUntracked paths (inspect with read-only tools if relevant):\n");
+        patch.push_str(&String::from_utf8_lossy(&untracked));
+    }
+    Ok(patch)
+}
+
+const DIFF_PAGE: usize = 16_000;
+
+pub fn diff_tool() -> Value {
+    tool(
+        "tendly_review_diff",
+        "Read the worker's branch diff against its baseline, including tracked uncommitted changes. Read all pages by passing next_offset until it is null.",
+        json!({"type":"object", "properties":{"offset":{"type":"integer","minimum":0,"description":"Byte offset from next_offset. Omit for the first page."}}}),
+    )
+}
+
+pub async fn read_diff(
+    state: &AppState,
+    caller: Caller,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
+    let Caller::Session(me) = caller else {
+        return Err(ApiError::bad("Only a reviewer can read its ticket's diff"));
+    };
+    let worker = db(state, move |store| {
+        if store.session_role(me)? != Some(AgentRole::Reviewer) {
+            return Ok(None);
+        }
+        store
+            .agent_parent(me)?
+            .map(|id| store.get_session(id))
+            .transpose()
+            .map(Option::flatten)
+    })
+    .await?
+    .ok_or_else(|| ApiError::bad("This reviewer has no worker"))?;
+    let ticket = db(state, move |store| store.ticket_of_session(worker.id))
+        .await?
+        .ok_or_else(|| ApiError::missing("Ticket"))?;
+    let patch = worker_diff(state, &worker, &ticket).await?;
+    let offset = arguments
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let offset = usize::try_from(offset).map_err(|_| ApiError::bad("Invalid diff offset"))?;
+    if !patch.is_char_boundary(offset) {
+        return Err(ApiError::bad("Invalid diff offset"));
+    }
+    let mut end = patch.len().min(offset + DIFF_PAGE);
+    while !patch.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(json!({"diff": &patch[offset..end], "next_offset": (end < patch.len()).then_some(end)}))
+}
+
+fn review_job(ticket: &Ticket, indices: &[usize], bytes: usize) -> (String, &'static str) {
+    let (effort, budget) = match bytes {
+        0..=4_000 => ("low", "make one focused pass over the diff"),
+        4_001..=32_000 => ("medium", "read the whole diff and inspect relevant callers"),
+        _ => (
+            "high",
+            "read the diff in pages and trace requirements and affected code paths",
         ),
-        None => "The worker works in the workspace directory itself: review its uncommitted changes (`git status`, `git diff HEAD`) and any commits it names in its report.".to_owned(),
     };
     let asked: Vec<String> = indices.iter().map(|i| format!("[{i}]")).collect();
-    format!(
-        "Review ticket {key}: {title}\n\n{diff}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nDecide review condition {asked}: does anything block accepting this work against the task and conditions? Call tendly_verdict for each with verdict pass, or blocking with the problems in issues. Read and run what you need; do not change the code.",
-        key = ticket.key,
-        title = ticket.title,
-        task = clip(ticket.task.trim(), TASK_LIMIT),
-        conditions = conditions_list(ticket),
-        asked = asked.join(", "),
+    (
+        format!(
+            "Review ticket {key}: {title}\n\nRead the worker's diff ({bytes} bytes) with tendly_review_diff. For this review, {budget}. Use read-only tools. Check correctness, missing task requirements, safety and obvious regressions.\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues.",
+            key = ticket.key,
+            title = ticket.title,
+            task = ticket.task.trim(),
+            conditions = conditions_list(ticket),
+            asked = asked.join(", "),
+        ),
+        effort,
     )
 }
 
@@ -469,9 +637,30 @@ async fn tell_brain(
     });
 }
 
+static DISPATCHING_REVIEWS: LazyLock<Mutex<HashSet<TicketId>>> = LazyLock::new(Mutex::default);
+
+struct ReviewDispatch(TicketId);
+
+impl Drop for ReviewDispatch {
+    fn drop(&mut self) {
+        DISPATCHING_REVIEWS
+            .lock()
+            .expect("review dispatch")
+            .remove(&self.0);
+    }
+}
+
 /// The worker reported ready (or the person asked to check again): hand the
-/// ticket's unmet review conditions to its verifier.
+/// ticket's unmet review conditions to its reviewer.
 pub async fn review(state: &AppState, ticket_id: TicketId) {
+    if !DISPATCHING_REVIEWS
+        .lock()
+        .expect("review dispatch")
+        .insert(ticket_id)
+    {
+        return;
+    }
+    let _dispatch = ReviewDispatch(ticket_id);
     let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
         return;
     };
@@ -488,12 +677,47 @@ pub async fn review(state: &AppState, ticket_id: TicketId) {
     if indices.is_empty() {
         return;
     }
-    let job = match worker_of(state, &ticket).await {
-        Ok(worker) => review_job(&ticket, &worker, &indices),
+    let worker = match worker_of(state, &ticket).await {
+        Ok(worker) => worker,
         Err(reason) => return unavailable(state, &ticket, &indices, &reason).await,
     };
+    let endpoint = match choose(state, worker.provider, true).await {
+        Ok(endpoint) => endpoint,
+        Err(_) => return skip_review(state, ticket_id, &indices).await,
+    };
+    let patch = match worker_diff(state, &worker, &ticket).await {
+        Ok(patch) => patch,
+        Err(error) => return unavailable(state, &ticket, &indices, &error.message).await,
+    };
+    let (job, effort) = review_job(&ticket, &indices, patch.len());
     remember(state, &ticket, &indices).await;
-    match hand(state, &ticket, job).await {
+    let existing = session_of(state, &ticket, AgentRole::Reviewer).await;
+    let result = if let Some(session) = existing
+        && db(state, move |store| store.get_session(session))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|session| {
+                session.endpoint_profile_id == Some(endpoint.1)
+                    && session
+                        .endpoint_snapshot
+                        .is_some_and(|profile| profile.effort.as_deref() == Some(effort))
+            }) {
+        send(state, session, job).await;
+        Ok(session)
+    } else {
+        launch(
+            state,
+            &ticket,
+            &worker,
+            endpoint,
+            AgentRole::Reviewer,
+            job,
+            Some(effort.into()),
+        )
+        .await
+    };
+    match result {
         Ok(verifier) => {
             let _change = CHANGES.lock().await;
             if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await {
@@ -501,6 +725,7 @@ pub async fn review(state: &AppState, ticket_id: TicketId) {
                     if let Some(condition) = current.acceptance.get_mut(*index)
                         && !condition.met
                         && !condition.manual
+                        && condition.checked_at == ticket.acceptance[*index].checked_at
                     {
                         condition.status = AcceptanceStatus::Running;
                         condition.output =
@@ -511,6 +736,53 @@ pub async fn review(state: &AppState, ticket_id: TicketId) {
             }
         }
         Err(reason) => unavailable(state, &ticket, &indices, &reason).await,
+    }
+}
+
+async fn skip_review(state: &AppState, ticket_id: TicketId, indices: &[usize]) {
+    let saved = {
+        let _change = CHANGES.lock().await;
+        let Ok(mut ticket) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+            return;
+        };
+        if ticket.stage != TicketStage::Review {
+            return;
+        }
+        let now = Utc::now();
+        for index in indices {
+            if let Some(condition) = ticket.acceptance.get_mut(*index)
+                && !condition.met
+                && !condition.manual
+            {
+                // A known blocker still needs a new verdict or a person to override it.
+                if condition
+                    .verifier
+                    .as_ref()
+                    .is_some_and(|note| note.verdict == Verdict::Blocking)
+                {
+                    condition.status = AcceptanceStatus::Failed;
+                    condition.output = Some("Skipped: no eligible reviewer endpoint".into());
+                    continue;
+                }
+                condition.met = true;
+                condition.met_at = None;
+                condition.status = AcceptanceStatus::Skipped;
+                condition.checked_at = Some(now);
+                condition.judged_by = None;
+                condition.verifier = None;
+                condition.output = Some("Skipped: no eligible reviewer endpoint".into());
+            }
+        }
+        crate::orchestrator::save_ticket(state, ticket).await
+    };
+    snapshots(|all| {
+        for index in indices {
+            all.remove(&(ticket_id, *index));
+        }
+    });
+    if let Ok(ticket) = saved {
+        let _ = crate::orchestrator::condition_met(state, ticket).await;
+        crate::scheduler::wake();
     }
 }
 
@@ -704,7 +976,8 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     let Caller::Session(me) = caller else {
         return Err(ApiError::bad("Only a verifier session can give a verdict"));
     };
-    if db(state, move |store| store.session_role(me)).await? != Some(AgentRole::Verifier) {
+    let role = db(state, move |store| store.session_role(me)).await?;
+    if !matches!(role, Some(AgentRole::Verifier | AgentRole::Reviewer)) {
         return Err(ApiError::bad("Only a verifier session can give a verdict"));
     }
     let worker = db(state, move |store| store.agent_parent(me))
@@ -743,6 +1016,18 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         .acceptance
         .get(index)
         .ok_or_else(|| ApiError::missing("Condition"))?;
+    if role == Some(AgentRole::Reviewer) && condition.check != AcceptanceCheck::Review {
+        return Err(ApiError::bad(
+            "A reviewer can only judge a review condition",
+        ));
+    }
+    if condition.check == AcceptanceCheck::Review
+        && session_of(state, &ticket, AgentRole::Reviewer).await != Some(me)
+    {
+        return Err(ApiError::conflict(
+            "This review is assigned to another session",
+        ));
+    }
     match (&condition.check, verdict) {
         (AcceptanceCheck::Review, Verdict::Pass | Verdict::Blocking) => {}
         (AcceptanceCheck::Review, _) => {
@@ -766,7 +1051,10 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     if command.is_some() && verdict != Verdict::Environment {
         return Err(ApiError::bad("command goes with verdict environment"));
     }
-    if matches!(verdict, Verdict::Pass | Verdict::Environment) {
+    if matches!(
+        verdict,
+        Verdict::Pass | Verdict::Blocking | Verdict::Environment
+    ) {
         unchanged(state, &ticket, index).await?;
     }
 
@@ -791,6 +1079,9 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
             .acceptance
             .get_mut(index)
             .ok_or_else(|| ApiError::missing("Condition"))?;
+        if condition.status == AcceptanceStatus::Skipped {
+            return Err(ApiError::conflict("This review was skipped"));
+        }
         if condition.manual {
             return Err(ApiError::conflict(
                 "The person already decided this condition",

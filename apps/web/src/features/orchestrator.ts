@@ -15,7 +15,7 @@ export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
 export type Deliverable = "code" | "file" | "conclusion" | "external";
 export type ReportState = "progress" | "waiting" | "ready" | "blocked" | "failed" | "no_action";
 
-export type AcceptanceStatus = "pending" | "running" | "passed" | "failed";
+export type AcceptanceStatus = "pending" | "running" | "passed" | "failed" | "skipped";
 
 /** Who decided a condition's state: Tendly (exit code, file), the verifier (a review), or the person. */
 export type Judge = "tendly" | "verifier" | "person";
@@ -157,6 +157,7 @@ export interface Ticket {
   held_endpoint?: EndpointHold | null;
   /** Its verifier session, once one reviewed or triaged it. */
   verifier_session_id?: string | null;
+  reviewer?: { session_id: string; provider: Ticket["provider"]; endpoint?: string | null; model?: string | null };
   verifier_activity?: string;
 }
 
@@ -589,7 +590,7 @@ export function ticketFileReference(
 
 /** Normalize an acceptance condition's evaluation status, including legacy rows. */
 export function acceptanceStatus(condition: Acceptance): AcceptanceStatus {
-  if (condition.status === "running") return "running";
+  if (condition.status === "running" || condition.status === "skipped") return condition.status;
   if (condition.met || condition.status === "passed") return "passed";
   if (condition.status === "failed") return "failed";
   return "pending";

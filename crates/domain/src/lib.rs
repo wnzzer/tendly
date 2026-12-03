@@ -182,6 +182,8 @@ pub enum AgentRole {
     /// Judges a ticket's acceptance where judgment is needed: reviews its
     /// diff, and triages a failed command. Never decides a command passed.
     Verifier,
+    /// Reviews a ticket with read-only tools.
+    Reviewer,
 }
 
 impl AgentRole {
@@ -190,6 +192,7 @@ impl AgentRole {
             AgentRole::Worker => "worker",
             AgentRole::Brain => "brain",
             AgentRole::Verifier => "verifier",
+            AgentRole::Reviewer => "reviewer",
         }
     }
     pub fn parse(name: &str) -> Option<AgentRole> {
@@ -197,6 +200,7 @@ impl AgentRole {
             "worker" => Some(AgentRole::Worker),
             "brain" => Some(AgentRole::Brain),
             "verifier" => Some(AgentRole::Verifier),
+            "reviewer" => Some(AgentRole::Reviewer),
             _ => None,
         }
     }

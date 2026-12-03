@@ -21,9 +21,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, AcceptanceStatus, Deliverable, Judge, ProviderKind, ReportState,
-    Requirement, RequirementId, RequirementStatus, Session, SessionId, Ticket, TicketId,
-    TicketStage,
+    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentRole, Deliverable, Judge, ProviderKind,
+    ReportState, Requirement, RequirementId, RequirementStatus, Session, SessionId, Ticket,
+    TicketId, TicketStage,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -82,13 +82,14 @@ pub fn tool_definition() -> Value {
             "base": { "type": "string", "description": "Isolated ticket starting Git ref, such as origin/test, a local branch or a tag. Fetches before resolving. Omit to use the workspace's current branch." },
             "push_to": { "type": "array", "items": { "type": "string" }, "description": "Existing branch names on origin this isolated worker may update by fast-forward only. Default empty. Never use force, force-with-lease or delete." },
             "scope": { "type": "array", "items": { "type": "string" }, "description": "Paths it expects to change." },
+            "review": { "type": "boolean", "description": "Code tickets get a cross-review condition by default unless disabled in Preferences. Set false to omit cross-review on this ticket." },
             "acceptance": acceptance
         },
         "required": ["key", "title", "task", "provider", "endpoint_id"]
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets. Code tickets automatically get cross-review by another client unless disabled in Preferences or with review: false on the ticket. Without an eligible reviewer endpoint the check is skipped. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
         json!({
             "type": "object",
             "properties": {
@@ -170,6 +171,7 @@ struct TicketInput {
     #[serde(default)]
     scope: Vec<String>,
     acceptance: Option<Vec<Acceptance>>,
+    review: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -189,6 +191,7 @@ struct Changes {
     push_to: Option<Vec<String>>,
     scope: Option<Vec<String>>,
     acceptance: Option<Vec<Acceptance>>,
+    review: Option<bool>,
 }
 
 fn bounded(name: &str, value: &str, limit: usize) -> Result<(), ApiError> {
@@ -232,6 +235,10 @@ fn conditions(
             condition.checked_at = None;
             condition.output = None;
             condition.manual = false;
+            condition.judged_by = None;
+            condition.run_as = None;
+            condition.verifier = None;
+            condition.reruns = 0;
             Ok(condition)
         })
         .collect()
@@ -359,6 +366,29 @@ async fn validate_branches(
     Ok(())
 }
 
+async fn configure_review(
+    state: &AppState,
+    acceptance: &mut Vec<Acceptance>,
+    deliverable: Deliverable,
+    review: Option<bool>,
+) -> Result<(), ApiError> {
+    if review == Some(false) {
+        acceptance.retain(|condition| condition.check != AcceptanceCheck::Review);
+    } else if deliverable == Deliverable::Code
+        && !acceptance
+            .iter()
+            .any(|condition| condition.check == AcceptanceCheck::Review)
+        && (review == Some(true)
+            || crate::preferences::load(state).await?.cross_review != Some(false))
+    {
+        acceptance.push(Acceptance {
+            check: AcceptanceCheck::Review,
+            ..Acceptance::person("Cross-review")
+        });
+    }
+    Ok(())
+}
+
 /// A new ticket from what the plan says, its dependencies already resolved.
 async fn new_ticket(
     state: &AppState,
@@ -381,6 +411,8 @@ async fn new_ticket(
     let base = ticket_base(input.base)?;
     let push_to = input.push_to.unwrap_or_default();
     validate_branches(state, workspace, isolated, base.as_deref(), &push_to).await?;
+    let mut acceptance = conditions(input.acceptance, Acceptance::defaults(deliverable))?;
+    configure_review(state, &mut acceptance, deliverable, input.review).await?;
     let now = Utc::now();
     Ok(Ticket {
         id: Uuid::new_v4(),
@@ -402,9 +434,11 @@ async fn new_ticket(
         isolated,
         base,
         push_to,
+        review_base: None,
+        review: input.review,
         scope: input.scope,
         depends_on,
-        acceptance: conditions(input.acceptance, Acceptance::defaults(deliverable))?,
+        acceptance,
         session_id: None,
         created_by: created_by.to_owned(),
         stall: None,
@@ -692,7 +726,46 @@ async fn person_view(
         entry["checkout_path"] = json!(worker.as_ref().and_then(|s| s.checkout_path.as_deref()));
         entry["checkout_branch"] =
             json!(worker.as_ref().and_then(|s| s.checkout_branch.as_deref()));
-        if let Some(verifier) = crate::verifier::session_of(state, ticket).await {
+        let reviewer = crate::verifier::session_of(state, ticket, AgentRole::Reviewer).await;
+        let last_reviewer = reviewer.or_else(|| {
+            ticket
+                .acceptance
+                .iter()
+                .filter(|condition| condition.check == AcceptanceCheck::Review)
+                .filter_map(|condition| condition.verifier.as_ref())
+                .max_by_key(|note| note.at)
+                .map(|note| note.session_id)
+        });
+        if let Some(reviewer) = last_reviewer
+            && let Some(session) = db(state, move |store| store.get_session(reviewer)).await?
+        {
+            let profile = session.endpoint_snapshot.as_ref();
+            let model = match profile.and_then(crate::providers::resolve_model) {
+                Some(model) => Some(model),
+                None => {
+                    db(state, move |store| {
+                        Ok(store
+                            .conversation_page(reviewer, None, 1)?
+                            .events
+                            .iter()
+                            .rev()
+                            .filter(|event| event["type"] == "settings")
+                            .find_map(|event| event["model"].as_str().map(str::to_owned)))
+                    })
+                    .await?
+                }
+            };
+            entry["reviewer"] = json!({
+                "session_id": reviewer,
+                "provider": session.provider,
+                "endpoint": profile.map(|profile| &profile.name),
+                "model": model,
+            });
+        }
+        let verifier = crate::verifier::session_of(state, ticket, AgentRole::Verifier)
+            .await
+            .or(reviewer);
+        if let Some(verifier) = verifier {
             entry["verifier_session_id"] = json!(verifier);
             entry["verifier_activity"] = json!(crate::agent_sessions::activity(state, verifier));
         }
@@ -768,7 +841,7 @@ async fn ticket_permissions(state: &AppState, ticket: &Ticket) -> Vec<Value> {
         .session_id
         .map(|id| crate::conversations::pending_permissions(state, id))
         .unwrap_or_default();
-    if let Some(verifier) = crate::verifier::session_of(state, ticket).await {
+    if let Some(verifier) = crate::verifier::session_of(state, ticket, AgentRole::Verifier).await {
         requests.extend(crate::conversations::pending_permissions(state, verifier));
     }
     requests
@@ -1162,6 +1235,9 @@ async fn update(
         )
         .await?;
     }
+    let deliverable_changed = changes
+        .deliverable
+        .is_some_and(|value| value != ticket.deliverable);
     if let Some(deliverable) = changes.deliverable {
         if changes.acceptance.is_none() && deliverable != ticket.deliverable {
             ticket.acceptance = Acceptance::defaults(deliverable);
@@ -1188,8 +1264,21 @@ async fn update(
     if let Some(scope) = changes.scope {
         ticket.scope = scope;
     }
+    let acceptance_changed = changes.acceptance.is_some();
     if let Some(acceptance) = changes.acceptance {
         ticket.acceptance = conditions(Some(acceptance), Vec::new())?;
+    }
+    if changes.review.is_some() {
+        ticket.review = changes.review;
+    }
+    if changes.review.is_some() || deliverable_changed || acceptance_changed {
+        configure_review(
+            state,
+            &mut ticket.acceptance,
+            ticket.deliverable,
+            ticket.review,
+        )
+        .await?;
     }
     if let Some(keys) = changes.depends_on {
         let known: HashMap<String, TicketId> =
@@ -3233,7 +3322,9 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
     })
     .await?;
     let mut managed_sessions = db(&state, |store| {
-        store.sessions_with_role(tendly_domain::AgentRole::Verifier, false)
+        let mut managed = store.sessions_with_role(AgentRole::Verifier, false)?;
+        managed.extend(store.sessions_with_role(AgentRole::Reviewer, false)?);
+        Ok(managed)
     })
     .await?;
     let mut brains = Vec::new();

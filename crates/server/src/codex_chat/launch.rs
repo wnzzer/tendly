@@ -64,7 +64,16 @@ pub fn codex_launch(init: &ChatInit) -> Result<Launch, String> {
             _ => return Err("Unsupported Codex launch option in structured mode.".into()),
         }
     }
-    if init.trusted_worktree {
+    if init.read_only_review {
+        args.extend([
+            "-c".into(),
+            "approval_policy=\"never\"".into(),
+            "-c".into(),
+            "sandbox_mode=\"read-only\"".into(),
+        ]);
+        thread.insert("approvalPolicy".into(), json!("never"));
+        thread.insert("sandbox".into(), json!("read-only"));
+    } else if init.trusted_worktree {
         args.extend([
             "-c".into(),
             "approval_policy=\"never\"".into(),

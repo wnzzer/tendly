@@ -373,6 +373,7 @@ async fn call_tool(
         "tendly_canvas" => crate::agent_canvas::canvas(&state, caller, &arguments).await,
         "tendly_report" => crate::agent_roles::report(&state, caller, &arguments).await,
         "tendly_ticket" => crate::orchestrator::call(&state, caller, &arguments).await,
+        "tendly_review_diff" => crate::verifier::read_diff(&state, caller, &arguments).await,
         "tendly_verdict" => crate::verifier::call(&state, caller, &arguments).await,
         other => Err(ApiError::bad(format!("Unknown Tendly tool {other:?}"))),
     })

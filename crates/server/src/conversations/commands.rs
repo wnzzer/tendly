@@ -347,6 +347,13 @@ async fn select_permission(
 ) -> Result<CommandAck> {
     let _guard = state.operations.lock().await;
     session_record(&state, id).await?;
+    if db(&state, move |store| store.session_role(id)).await?
+        == Some(tendly_domain::AgentRole::Reviewer)
+    {
+        return Err(ApiError::bad(
+            "Cross-review sessions use read-only permissions",
+        ));
+    }
     if !PERMISSION_MODES.contains(&input.mode.as_str()) {
         return Err(ApiError::bad("Unsupported permission mode."));
     }

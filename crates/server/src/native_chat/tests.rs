@@ -105,6 +105,7 @@ fn launch_arguments_are_walked_like_a_command_line() {
 #[test]
 fn a_launch_is_valid_only_with_a_program_an_absolute_directory_and_sane_arguments() {
     let base = ChatInit {
+        read_only_review: false,
         trusted_worktree: false,
         provider: "codex".into(),
         program: "codex".into(),

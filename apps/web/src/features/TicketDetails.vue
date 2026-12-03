@@ -211,6 +211,11 @@ onMounted(() => dialog.value?.showModal());
         <h3>
           {{ t("Acceptance conditions") }}<span>{{ conditions.met }}/{{ conditions.total }}</span>
         </h3>
+        <p v-if="ticket.reviewer" class="td-note">
+          {{ t("Reviewer") }} · {{ providerLabel(ticket.reviewer.provider) }}
+          <template v-if="ticket.reviewer.endpoint"> · {{ ticket.reviewer.endpoint }}</template>
+          · {{ ticket.reviewer.model ?? t("Client default") }}
+        </p>
         <div class="td-conditions"><slot name="acceptance" /></div>
       </section>
 

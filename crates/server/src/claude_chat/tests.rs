@@ -47,6 +47,7 @@ fn claude_reads_flags_inline_or_separate_and_accepts_empty_values() {
 
 fn init(args: &[&str]) -> ChatInit {
     ChatInit {
+        read_only_review: false,
         trusted_worktree: false,
         provider: "claude_code".into(),
         program: "claude".into(),

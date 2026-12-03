@@ -19,6 +19,7 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
   const status = acceptanceStatus(condition);
   if (status === "running")
     return { tone: "run", label: condition.kind === "review" ? t("Under review") : t("Checking…") };
+  if (status === "skipped") return { tone: "idle", label: t("Skipped: no eligible reviewer endpoint") };
   if (status === "failed") return { tone: "danger", label: t("Failed") };
   if (status === "passed") return { tone: "ok", label: condition.manual ? t("Manual") : t("Passed") };
   if (condition.kind === "review") return { tone: "wait", label: t("Waiting for review") };
@@ -39,9 +40,10 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
           @change="emit('check', ($event.target as HTMLInputElement).checked)"
         />
         <span class="ac-label"
-          ><InlineFileText :text="condition.label" :open-file="openFile" /><template
-            v-if="condition.kind === 'file' && condition.path && !condition.label.includes(condition.path)"
-          >
+          ><InlineFileText
+            :text="condition.label === 'Cross-review' ? t('Cross-review') : condition.label"
+            :open-file="openFile"
+          /><template v-if="condition.kind === 'file' && condition.path && !condition.label.includes(condition.path)">
             <FileRefButton :path="condition.path" :open-file="openFile" /></template
           ><template v-if="ticketKey"> ({{ ticketKey }})</template></span
         >
@@ -62,7 +64,7 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
       }}</span>
     </div>
     <AcceptanceMeta :condition="condition" @open-verifier="emit('openVerifier', $event)" />
-    <details v-if="condition.output" class="ac-out-wrap">
+    <details v-if="condition.output && condition.status !== 'skipped'" class="ac-out-wrap">
       <summary>{{ t("View output") }}</summary>
       <pre class="ac-out">{{ condition.output }}</pre>
     </details>

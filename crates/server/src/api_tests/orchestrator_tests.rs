@@ -47,6 +47,16 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let (brain, token) = brain_with_token(&f).await;
 
+    // This ledger test moves tickets straight to Review without launching a worker.
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/preferences",
+        json!({"cross_review": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     // Refused: a cycle, a key named twice, an unknown dependency, no tickets.
     for tickets in [
         json!([
@@ -1234,19 +1244,8 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "passed");
     assert_eq!(view["tickets"][0]["acceptance"][1]["met"], true);
     assert_eq!(view["tickets"][0]["acceptance"][1]["status"], "passed");
-    // Still waiting for the review check.
-    assert_eq!(view["tickets"][0]["stage"], "review");
-
-    // Human manually marks the review check met -> ticket A delivers immediately and B starts.
-    let (code, view) = call(
-        f.app(),
-        "POST",
-        &format!("/api/orchestrator/tickets/{ticket_a}/acceptance/2"),
-        json!({ "met": true }),
-    )
-    .await;
-    assert_eq!(code, StatusCode::OK, "{view}");
-    assert_eq!(view["tickets"][0]["acceptance"][2]["manual"], true);
+    // With no alternate reviewer endpoint, the skipped review never blocks delivery.
+    assert_eq!(view["tickets"][0]["acceptance"][2]["status"], "skipped");
     assert_eq!(view["tickets"][0]["stage"], "delivered");
 
     crate::scheduler::pass(&f.state).await;
@@ -2543,7 +2542,7 @@ async fn ticket_model_and_effort_follow_the_endpoint_through_dispatch_and_restar
     catalog.abort();
 }
 
-fn reserve_balance(f: &Fixture, id: Uuid, remaining: f64, age_seconds: i64) {
+pub(super) fn reserve_balance(f: &Fixture, id: Uuid, remaining: f64, age_seconds: i64) {
     let checked_at = chrono::Utc::now() - chrono::Duration::seconds(age_seconds);
     let balance = json!({
         "config": {
