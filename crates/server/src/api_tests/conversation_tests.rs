@@ -1676,6 +1676,19 @@ async fn unsupported_agent_steer_is_delivered_after_reopening_state() {
     assert_eq!(result["reason"], "This client does not support steering");
 
     fixture.state.chats.stop(id).await.unwrap();
+    // The supervisor persists the final session status after the client exits.
+    // Wait for that write before reopening the database as a new process would.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let session = fixture.state.store.get_session(id).unwrap().unwrap();
+            if matches!(session.status, tendly_domain::SessionStatus::Stopped) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fixture session did not stop");
     fixture.state.chats = conversations::ChatManager::default();
     fixture.state.store = Arc::new(Store::open(&database).unwrap());
     crate::scheduler::pass(&fixture.state).await;
