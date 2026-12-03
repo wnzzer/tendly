@@ -18,6 +18,7 @@ pub(super) struct AppState {
     pub(super) chat_fixture: Option<PathBuf>,
     pub(super) chats: conversations::ChatManager,
     pub(super) watches: file_watch::FileWatches,
+    pub(super) reserve_notices: crate::quota_reserve::Notices,
     pub(super) accounts: accounts::AccountManager,
     pub(super) security: security::Security,
     /// Publishing to a tailnet (`tailscale.rs`).

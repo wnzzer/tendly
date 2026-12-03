@@ -97,6 +97,12 @@ export interface EndpointHold {
   until: string;
 }
 
+export interface QuotaReserve {
+  below_reserve: boolean;
+  unknown: boolean;
+  message?: string | null;
+}
+
 export interface Ticket {
   approvals?: PermissionRequest[];
   permission_mode?: string;
@@ -147,6 +153,7 @@ export interface Ticket {
   /** Each time it moved to a new worker session, oldest first. */
   restarts?: TicketRestart[];
   /** A queued ticket whose endpoint is held: it starts when the hold ends. */
+  quota_reserve?: QuotaReserve | null;
   held_endpoint?: EndpointHold | null;
   /** Its verifier session, once one reviewed or triaged it. */
   verifier_session_id?: string | null;
@@ -238,6 +245,9 @@ export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;
   per_endpoint?: Record<string, number>;
+  quota_reserve_percent?: number;
+  endpoint_reserve_percent?: Record<string, number>;
+  endpoint_reserve_amount?: Record<string, number>;
   /** Start nothing new; running workers go on. */
   paused?: boolean;
   /** Maximum seconds an acceptance command check may run (default 900). */
@@ -330,10 +340,11 @@ export const checkTicket = (id: string, index: number, met: boolean) =>
  * plan, work to accept, a stuck worker. A worker whose turn ended without a
  * report is not one: Tendly reminds it and the brain follows it up.
  */
-export type AttentionKind = "start_failed" | "held" | "question" | "approval" | "plan" | "ready" | "stuck";
+export type AttentionKind = "start_failed" | "held" | "reserve" | "question" | "approval" | "plan" | "ready" | "stuck";
 const ATTENTION_ORDER: readonly AttentionKind[] = [
   "start_failed",
   "held",
+  "reserve",
   "question",
   "approval",
   "plan",
@@ -359,6 +370,11 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   const approval = ticket.approvals?.[0];
   if (approval) return { kind: "approval", text: permissionTarget(approval) || approval.title };
   const report = ticket.last_report;
+  if (
+    ticket.quota_reserve?.below_reserve &&
+    (ticket.stage === "queued" || (ticket.stage === "running" && !ticket.stall && ticket.activity !== "stopped"))
+  )
+    return { kind: "reserve", text: ticket.quota_reserve.message ?? "" };
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
   if (ticket.stage === "queued" && ticket.blocked) return { kind: "held", text: ticket.blocked };
   // Handed over, but the brain sent it back to work: nothing to accept until it hands over again.
@@ -387,6 +403,7 @@ export interface TicketStatus {
 const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string }> = {
   start_failed: { tone: "danger", label: "Could not start" },
   held: { tone: "danger", label: "Endpoint unavailable" },
+  reserve: { tone: "wait", label: "Below quota reserve" },
   question: { tone: "ask", label: "Waiting for your answer" },
   approval: { tone: "wait", label: "Waits for approval" },
   plan: { tone: "wait", label: "Plan to approve" },
@@ -398,7 +415,7 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   if (need) {
     const status = ATTENTION_STATUS[need.kind];
     const label = need.kind === "held" && ticket.base_error ? "Base unavailable" : status.label;
-    return { ...status, label, waiting: true, running: false };
+    return { ...status, label, waiting: true, running: need.kind === "reserve" && ticket.stage === "running" };
   }
   const quiet = (label: string, tone: TicketTone = "idle") => ({ tone, label, waiting: false, running: false });
   switch (ticket.stage) {

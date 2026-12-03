@@ -12,30 +12,40 @@ import {
 } from "./orchestrator";
 import { showToast } from "./toasts";
 
+const props = defineProps<{ reserve?: boolean }>();
 const { t } = useI18n();
+const value = computed(() =>
+  props.reserve ? (schedulerSettings.value.quota_reserve_percent ?? 20) : schedulerSettings.value.slots,
+);
+const min = computed(() => (props.reserve ? 0 : 1));
+const max = computed(() => (props.reserve ? 50 : MAX_WORKER_SLOTS));
 const disabled = computed(() => !schedulerReady.value || schedulerSaving.value);
 function step(delta: number) {
-  void updateSchedulerSettings(current => ({ slots: stepSlots(current.slots, delta) })).catch(() =>
-    showToast(t("Could not save worker slots"), { tone: "error" }),
+  void updateSchedulerSettings(current =>
+    props.reserve
+      ? { quota_reserve_percent: Math.max(0, Math.min(50, (current.quota_reserve_percent ?? 20) + delta)) }
+      : { slots: stepSlots(current.slots, delta) },
+  ).catch(() =>
+    showToast(t(props.reserve ? "Could not save quota reserve" : "Could not save worker slots"), { tone: "error" }),
   );
 }
 </script>
 
 <template>
-  <div class="slot-stepper" role="group" :aria-label="t('Concurrent workers')">
+  <div class="slot-stepper" role="group" :aria-label="t(reserve ? 'Quota reserve' : 'Concurrent workers')">
     <button
       type="button"
-      :aria-label="t('Decrease worker slots')"
-      :disabled="disabled || schedulerSettings.slots <= 1"
+      :aria-label="t(reserve ? 'Decrease quota reserve' : 'Decrease worker slots')"
+      :disabled="disabled || value <= min"
       @click="step(-1)"
     >
       <Icon name="minus" :size="18" />
     </button>
-    <output>{{ schedulerReady ? schedulerSettings.slots : "–" }}</output>
+    <output>{{ schedulerReady ? (reserve ? `${value}%` : value) : "–" }}</output>
     <button
       type="button"
-      :aria-label="t('Increase worker slots')"
-      :disabled="disabled || schedulerSettings.slots >= MAX_WORKER_SLOTS"
+      :aria-label="t(reserve ? 'Increase quota reserve' : 'Increase worker slots')"
+      :disabled="disabled || value >= max"
       @click="step(1)"
     >
       <Icon name="plus" :size="18" />

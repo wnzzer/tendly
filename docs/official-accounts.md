@@ -66,7 +66,7 @@ agy 自己管理 Google 登录；Tendly 只读 `antigravity-cli/antigravity-oaut
 
 **现在。** 服务端自己查（`crates/server/src/accounts/refresh.rs`），不需要打开页面：
 
-- 只查用户在账号页打开了「自动查询剩余额度」的账号（偏好 `auto_refresh_accounts`，旧的 `official_auto_refresh:true` 仍表示全部）。间隔：agy 和 Codex（免费的账号读取）5 分钟，Claude（官方 usage 接口限频）15 分钟。重启后若缓存读数比一个间隔还新，不会立刻再查。
+- 后台定时查询只覆盖用户在账号页打开了「自动查询剩余额度」的账号（偏好 `auto_refresh_accounts`，旧的 `official_auto_refresh:true` 仍表示全部）。间隔：agy 和 Codex（免费的账号读取）5 分钟，Claude（官方 usage 接口限频）15 分钟。重启后若缓存读数比一个间隔还新，不会立刻再查。
 - 失败退避：连续第 n 次失败后等「间隔 × 2^(n−1)」，最长 2 小时；接口给了 `retry_after` 时不少于它。成功后恢复正常间隔。手动点「查询用量」也计入同一套记录。
 - 会话收到额度/限流错误（如 agy 的 `Individual quota reached … Resets in 3h51m`、Codex 的 `usage limit … try again in …`、Claude 的 `usage limit reached|<epoch>`）时：额度类错误把账号标为**已用尽**，带上从错误里读出的重置时间；对开启了自动查询的账号立刻查一次（同一账号一分钟内最多一次）。带重置时间的标记持续到该时间（被拒的可能是界面不显示的模型组）；没带时间的，下次成功读数显示还有余量就解除。读数里某个窗口用到 100% 且未到重置时间，同样算已用尽。
 - 账号视图新增 `quota_refresh`：`automatic`、`figures_checked_at`（读数实际读取时间）、`stale`（读数超过 3 个间隔、或沿用的是旧读数、或最近一次查询失败）、`last_attempt_at`、`last_success_at`、`next_check_at`、`last_error`、`failures`；以及 `exhausted: {resets_at, reason, noted_at}`。账号页在过旧时显示「数据已过旧：上次成功查询是 …」和失败原因，用尽时显示「额度已用尽，… 恢复」；端点徽标过旧时变灰，用尽时显示 0%。
@@ -87,3 +87,7 @@ agy 自己管理 Google 登录；Tendly 只读 `antigravity-cli/antigravity-oaut
 - [Codex Authentication：登录与凭证存储](https://developers.openai.com/codex/auth/)
 - [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
 - [Claude Agent SDK overview：第三方登录限制](https://code.claude.com/docs/en/agent-sdk/overview)
+
+### 工单额度保留
+
+超级 agent 默认保留每个官方账号窗口的 20%。任何一个窗口低于保留线都会暂停向该端点派新工单，窗口重置后自动恢复。派工发现额度数据超过两倍刷新间隔时，会先尝试查询一次，并遵守账号查询的失败退避。取不到当前额度时显示「额度未知」。已经在运行的 worker 继续执行。

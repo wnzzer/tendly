@@ -35,7 +35,11 @@ fn default_check_timeout_secs() -> u64 {
     DEFAULT_CHECK_TIMEOUT_SECS
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_reserve() -> u8 {
+    20
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Worker sessions running at once, across every requirement.
@@ -46,6 +50,12 @@ pub struct Settings {
     /// Endpoint profiles that allow fewer at once than `slots`.
     #[serde(default)]
     pub per_endpoint: HashMap<uuid::Uuid, usize>,
+    #[serde(default = "default_reserve")]
+    pub quota_reserve_percent: u8,
+    #[serde(default)]
+    pub endpoint_reserve_percent: HashMap<uuid::Uuid, u8>,
+    #[serde(default)]
+    pub endpoint_reserve_amount: HashMap<uuid::Uuid, f64>,
     /// Start nothing new. Running workers go on, and their reports still
     /// reach the brain; tickets stay queued until dispatch resumes.
     #[serde(default)]
@@ -61,6 +71,9 @@ impl Default for Settings {
             slots: 4,
             per_requirement: None,
             per_endpoint: HashMap::new(),
+            quota_reserve_percent: default_reserve(),
+            endpoint_reserve_percent: HashMap::new(),
+            endpoint_reserve_amount: HashMap::new(),
             paused: false,
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
         }
@@ -90,11 +103,15 @@ pub fn check_timeout(state: &AppState) -> Duration {
 
 pub async fn configured_settings(state: &AppState) -> Result<Settings, ApiError> {
     let mut current = settings(state);
-    if !current.per_endpoint.is_empty() {
+    if !current.per_endpoint.is_empty()
+        || !current.endpoint_reserve_percent.is_empty()
+        || !current.endpoint_reserve_amount.is_empty()
+    {
         let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
-        current
-            .per_endpoint
-            .retain(|id, _| profiles.iter().any(|profile| profile.id == *id));
+        let exists = |id: &uuid::Uuid| profiles.iter().any(|profile| profile.id == *id);
+        current.per_endpoint.retain(|id, _| exists(id));
+        current.endpoint_reserve_percent.retain(|id, _| exists(id));
+        current.endpoint_reserve_amount.retain(|id, _| exists(id));
     }
     Ok(current)
 }
@@ -116,10 +133,29 @@ pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), 
             "check_timeout_secs must be between 1 and {MAX_CHECK_TIMEOUT_SECS}"
         )));
     }
-    if !settings.per_endpoint.is_empty() {
+    if settings.quota_reserve_percent > 50
+        || settings.endpoint_reserve_percent.values().any(|n| *n > 50)
+    {
+        return Err(ApiError::bad("Quota reserve is between 0 and 50 percent"));
+    }
+    if settings
+        .endpoint_reserve_amount
+        .values()
+        .any(|n| !n.is_finite() || *n < 0.0)
+    {
+        return Err(ApiError::bad("Money reserve must be a nonnegative amount"));
+    }
+    let endpoints: Vec<_> = settings
+        .per_endpoint
+        .keys()
+        .chain(settings.endpoint_reserve_percent.keys())
+        .chain(settings.endpoint_reserve_amount.keys())
+        .copied()
+        .collect();
+    if !endpoints.is_empty() {
         let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
-        for id in settings.per_endpoint.keys() {
-            if !profiles.iter().any(|profile| profile.id == *id) {
+        for id in endpoints {
+            if !profiles.iter().any(|profile| profile.id == id) {
                 return Err(ApiError::bad(format!("Unknown endpoint profile {id}")));
             }
         }
@@ -248,6 +284,12 @@ pub async fn pass(state: &AppState) {
             error.message
         );
     }
+    if let Err(error) = crate::quota_reserve::notify_running(state).await {
+        tracing::warn!(
+            "scheduler could not check running workers' reserves: {}",
+            error.message
+        );
+    }
     if let Err(error) = start_ready(state).await {
         tracing::warn!("scheduler could not start tickets: {}", error.message);
     }
@@ -304,6 +346,11 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
                 continue;
             }
             // Never started on an endpoint that cannot run it: held, saying why.
+            let reserve = crate::quota_reserve::for_ticket(state, ticket, &limits, true).await?;
+            if reserve.is_some_and(|reserve| reserve.below_reserve) {
+                blocked_map(|all| all.remove(&ticket.id));
+                continue;
+            }
             if let Some(reason) = endpoint_block(state, ticket).await? {
                 tracing::info!(ticket = %ticket.id, "held: {reason}");
                 blocked_map(|all| all.insert(ticket.id, reason));
@@ -313,7 +360,7 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             if endpoint_held(ticket).is_some() {
                 continue;
             }
-            if start(state, &requirement, ticket.id).await? {
+            if start(state, &requirement, ticket.id, ticket.endpoint_id).await? {
                 total += 1;
                 *by_requirement.entry(id).or_default() += 1;
                 if let Some(endpoint) = ticket.endpoint_id {
@@ -336,6 +383,7 @@ async fn start(
     state: &AppState,
     requirement: &Requirement,
     id: TicketId,
+    assessed_endpoint: Option<uuid::Uuid>,
 ) -> Result<bool, ApiError> {
     // Claimed under the ledger's lock, so a cancel or an edit in between
     // either comes first or sees it running.
@@ -344,7 +392,7 @@ async fn start(
         let Some(mut ticket) = db(state, move |store| store.ticket(id)).await? else {
             return Ok(false);
         };
-        if ticket.stage != TicketStage::Queued {
+        if ticket.stage != TicketStage::Queued || ticket.endpoint_id != assessed_endpoint {
             return Ok(false);
         }
         if !ticket.depends_on.is_empty() {
@@ -363,11 +411,16 @@ async fn start(
         db(state, move |store| store.update_ticket(&claimed)).await?;
         ticket
     };
-    let git = crate::ticket_git::prepare(state, &ticket).await;
-    let blocked = git.is_err();
-    let started = match git {
-        Ok(git) => launch(state, requirement, &ticket, git).await,
-        Err(error) => Err(error),
+    let (started, blocked) = if ticket.session_id.is_some() {
+        (
+            crate::orchestrator::resume_restart(state, &ticket).await,
+            false,
+        )
+    } else {
+        match crate::ticket_git::prepare(state, &ticket).await {
+            Ok(git) => (launch(state, requirement, &ticket, git).await, false),
+            Err(error) => (Err(error), true),
+        }
     };
     match started {
         Ok(session) => {
@@ -382,7 +435,7 @@ async fn start(
                     && current.stage == TicketStage::Running
                 {
                     current.stage = TicketStage::Queued;
-                    current.session_id = None;
+                    current.session_id = ticket.session_id;
                     current.updated_at = Utc::now();
                     db(state, move |store| store.update_ticket(&current)).await?;
                 }
@@ -648,7 +701,10 @@ async fn deliver(state: &AppState) -> Result<(), ApiError> {
             .map(|(brain, _)| *brain)
             .collect()
     });
-    for brain in notice_brains {
+    for brain in notice_brains
+        .into_iter()
+        .chain(crate::quota_reserve::pending_brains(state))
+    {
         if !brains.contains(&brain) {
             brains.push(brain);
         }
@@ -661,14 +717,23 @@ async fn deliver(state: &AppState) -> Result<(), ApiError> {
         }
         let pending = db(state, move |store| store.pending_reports(brain, BATCH)).await?;
         let notices = check_failures(|all| all.get(&brain).cloned().unwrap_or_default());
-        if pending.is_empty() && notices.is_empty() {
+        let quota = crate::quota_reserve::pending(state, brain);
+        if pending.is_empty() && notices.is_empty() && quota.is_empty() {
             continue;
         }
         let last = pending.last().map(|pending| pending.report.id);
         let delivered_notice_ids: Vec<u64> = notices.iter().map(|n| n.id).collect();
-        let message = reports_message_with_failures(&pending, &notices);
+        let mut message = if pending.is_empty() && notices.is_empty() {
+            String::from("Tendly: workers nearing their quota limits.\n")
+        } else {
+            reports_message_with_failures(&pending, &notices)
+        };
+        for (_, notice) in &quota {
+            message.push_str(notice);
+        }
         match crate::conversations::say(state, brain, message).await {
             Ok(()) => {
+                crate::quota_reserve::delivered(state, &quota);
                 if let Some(last) = last {
                     db(state, move |store| {
                         store.mark_reports_delivered(brain, last)

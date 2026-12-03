@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use tendly_domain::EndpointProfile;
 use uuid::Uuid;
 
+pub(crate) const REFRESH_INTERVAL_SECS: i64 = 5 * 60;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Unit {
@@ -133,7 +135,7 @@ impl From<Document> for View {
             || document
                 .reading
                 .as_ref()
-                .is_some_and(|r| (Utc::now() - r.checked_at).num_seconds() > 300);
+                .is_some_and(|r| (Utc::now() - r.checked_at).num_seconds() > REFRESH_INTERVAL_SECS);
         Self { document, stale }
     }
 }
@@ -166,7 +168,10 @@ async fn profile(state: &AppState, id: Uuid) -> Result<EndpointProfile, ApiError
         .await?
         .ok_or_else(|| ApiError::missing("Profile"))
 }
-async fn load(state: &AppState, id: Uuid) -> Result<(Document, Option<String>), ApiError> {
+pub(crate) async fn load(
+    state: &AppState,
+    id: Uuid,
+) -> Result<(Document, Option<String>), ApiError> {
     let raw = db(state, move |s| s.endpoint_balance(id)).await?;
     let document = match &raw {
         Some(raw) => serde_json::from_str(raw).map_err(ApiError::internal)?,
@@ -181,6 +186,10 @@ pub(crate) async fn last_value(state: &AppState, id: Uuid) -> Result<Option<f64>
     Ok(document
         .config
         .and(document.reading)
+        .filter(|reading| {
+            document.error.is_none()
+                && (Utc::now() - reading.checked_at).num_seconds() <= 2 * REFRESH_INTERVAL_SECS
+        })
         .and_then(|reading| reading.value.trim().parse::<f64>().ok()))
 }
 /// An endpoint's last balance, for comparing endpoints: the reading and
@@ -266,7 +275,7 @@ impl Drop for QueryGuard {
         QUERYING.lock().unwrap().remove(&self.0);
     }
 }
-async fn query(state: &AppState, id: Uuid) -> Result<View, ApiError> {
+pub(crate) async fn query(state: &AppState, id: Uuid) -> Result<View, ApiError> {
     if !QUERYING.lock().unwrap().insert(id) {
         return Err(ApiError::conflict(
             "A balance query is already running for this endpoint",

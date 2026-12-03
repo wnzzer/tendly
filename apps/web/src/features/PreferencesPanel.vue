@@ -19,6 +19,18 @@ function saveEndpointLimit(id: string, event: Event) {
   );
 }
 
+function saveEndpointReserve(id: string, key: "endpoint_reserve_percent" | "endpoint_reserve_amount", event: Event) {
+  const field = event.target as HTMLInputElement | HTMLSelectElement;
+  const next = field.value;
+  field.value = String(schedulerSettings.value[key]?.[id] ?? "");
+  void updateSchedulerSettings(current => {
+    const overrides = { ...current[key] };
+    if (next === "") delete overrides[id];
+    else overrides[id] = Number(next);
+    return { [key]: overrides };
+  }).catch(() => showToast(t("Could not save quota reserve"), { tone: "error" }));
+}
+
 import { computed, onMounted, ref, watch } from "vue";
 import {
   setTerminalThemePreference,
@@ -263,6 +275,13 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         </span>
         <SlotStepper />
       </div>
+      <div class="preference-row">
+        <span>
+          <strong>{{ t("Quota reserve") }}</strong>
+          <small>{{ t("New workers wait when quota falls below this reserve.") }}</small>
+        </span>
+        <SlotStepper reserve />
+      </div>
       <details>
         <summary class="preference-row">
           <span
@@ -273,25 +292,52 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           >
           <Icon name="chevron" :size="14" />
         </summary>
-        <label v-for="profile in profiles" :key="profile.id" class="preference-row">
-          <span
-            ><strong><ProviderIcon :provider="profile.provider" :size="15" /> {{ profile.name }}</strong></span
-          >
-          <select
-            :value="schedulerSettings.per_endpoint?.[profile.id] ?? ''"
-            :disabled="!schedulerReady || schedulerSaving"
-            @change="saveEndpointLimit(profile.id, $event)"
-          >
-            <option value="">{{ t("Unlimited") }}</option>
-            <option
-              v-if="(schedulerSettings.per_endpoint?.[profile.id] ?? 0) > MAX_WORKER_SLOTS"
-              :value="schedulerSettings.per_endpoint?.[profile.id]"
+        <div v-for="profile in profiles" :key="profile.id">
+          <label class="preference-row">
+            <span
+              ><strong><ProviderIcon :provider="profile.provider" :size="15" /> {{ profile.name }}</strong></span
             >
-              {{ schedulerSettings.per_endpoint?.[profile.id] }}
-            </option>
-            <option v-for="n in MAX_WORKER_SLOTS" :key="n" :value="n">{{ n }}</option>
-          </select>
-        </label>
+            <select
+              :value="schedulerSettings.per_endpoint?.[profile.id] ?? ''"
+              :disabled="!schedulerReady || schedulerSaving"
+              @change="saveEndpointLimit(profile.id, $event)"
+            >
+              <option value="">{{ t("Unlimited") }}</option>
+              <option
+                v-if="(schedulerSettings.per_endpoint?.[profile.id] ?? 0) > MAX_WORKER_SLOTS"
+                :value="schedulerSettings.per_endpoint?.[profile.id]"
+              >
+                {{ schedulerSettings.per_endpoint?.[profile.id] }}
+              </option>
+              <option v-for="n in MAX_WORKER_SLOTS" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </label>
+          <label class="preference-row">
+            <span>{{ t("Quota reserve") }}</span>
+            <select
+              :value="schedulerSettings.endpoint_reserve_percent?.[profile.id] ?? ''"
+              :disabled="!schedulerReady || schedulerSaving"
+              @change="saveEndpointReserve(profile.id, 'endpoint_reserve_percent', $event)"
+            >
+              <option value="">
+                {{ t("Use global reserve") }} ({{ schedulerSettings.quota_reserve_percent ?? 20 }}%)
+              </option>
+              <option v-for="n in 51" :key="n" :value="n - 1">{{ n - 1 }}%</option>
+            </select>
+          </label>
+          <label class="preference-row">
+            <span>{{ t("Money reserve") }}</span>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              :placeholder="t('Off')"
+              :value="schedulerSettings.endpoint_reserve_amount?.[profile.id] ?? ''"
+              :disabled="!schedulerReady || schedulerSaving"
+              @change="saveEndpointReserve(profile.id, 'endpoint_reserve_amount', $event)"
+            />
+          </label>
+        </div>
         <p v-if="!profiles.length" class="preference-row">{{ t("No endpoint profiles") }}</p>
       </details>
     </article>
@@ -766,7 +812,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   line-height: 1.5;
   color: var(--muted);
 }
-.preference-row select {
+.preference-row :is(select, input[type="number"]) {
   width: 190px;
   flex-shrink: 0;
   height: 32px;
@@ -797,7 +843,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
     align-items: stretch;
     gap: 6px;
   }
-  .preference-row select {
+  .preference-row :is(select, input[type="number"]) {
     width: 100%;
     height: 40px;
   }

@@ -9,6 +9,7 @@
 import { computed } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import BalanceBadge from "./BalanceBadge.vue";
+import type { QuotaReserve } from "./orchestrator";
 import { profileUsable, unusableReason } from "./profile-preferences";
 import { useI18n } from "../i18n";
 
@@ -27,6 +28,8 @@ const { t } = useI18n();
 const usable = computed(() => props.profiles.filter(profileUsable));
 function note(profile: EndpointProfile): string {
   if (!profileUsable(profile)) return t(unusableReason(profile));
+  const reserve = (profile as EndpointProfile & { quota_reserve?: QuotaReserve }).quota_reserve;
+  if (reserve?.message) return reserve.message;
   if (profile.native_config) return t("Host configuration · shared sign-in");
   return [profile.endpoint_url || t("Official endpoint"), profile.model || t("default model")].join(" · ");
 }
