@@ -1713,6 +1713,12 @@ async fn restart(
     by: &str,
     dispatching: bool,
 ) -> Result<Ticket, ApiError> {
+    // The scheduler already holds PASS while resuming a queued worker.
+    let _pass = if dispatching {
+        None
+    } else {
+        Some(crate::scheduler::PASS.lock().await)
+    };
     let _claim = {
         let mut all = RESTARTING.lock().expect("restarting");
         if !all.get_or_insert_with(HashSet::new).insert(id) {
@@ -1720,7 +1726,6 @@ async fn restart(
         }
         RestartClaim(id)
     };
-    let _pass = crate::scheduler::PASS.lock().await;
     let ticket = ticket_record(state, id).await?;
     if ticket.stage != TicketStage::Running {
         return Err(ApiError::conflict(format!(
