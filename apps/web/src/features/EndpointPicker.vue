@@ -152,6 +152,7 @@ function note(profile: EndpointProfile): string {
 .endpoint-picker-hint {
   margin: 0;
   font-size: var(--text-xs);
+  font-weight: 400;
   color: var(--muted);
 }
 .endpoint-picker-none {
