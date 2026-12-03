@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, watch } from "vue";
 import { closeLightbox, lightbox } from "./image-lightbox";
+import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 
 /** Any image clicked in a message or a rendered file, at full size. */
@@ -43,10 +44,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey, true));
         <div class="lightbox-actions">
           <a :href="lightbox.src" target="_blank" rel="noopener">{{ t("Open original") }}</a><button
             type="button"
+            class="mobile-surface-button"
             :aria-label="t('Close')"
             @click="closeLightbox"
           >
-            ×
+            <Icon name="close" :size="18" />
           </button>
         </div>
       </div>
@@ -90,7 +92,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey, true));
 }
 .lightbox-actions {
   position: absolute;
-  top: 14px;
+  top: max(14px, env(safe-area-inset-top));
   right: 16px;
   display: flex;
   align-items: center;
@@ -114,6 +116,26 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey, true));
   font-size: var(--text-2xl);
   line-height: 1;
   cursor: pointer;
+}
+.lightbox-actions button::before {
+  display: none;
+}
+@media (max-width: 760px) {
+  .lightbox-actions button {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    background: transparent;
+    color: var(--ink);
+  }
+  .lightbox-actions button::before {
+    display: block;
+  }
+  .lightbox-actions a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
 }
 .lightbox-enter-active,
 .lightbox-leave-active {

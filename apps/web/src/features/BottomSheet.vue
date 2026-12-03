@@ -125,7 +125,7 @@ defineExpose({ close });
   max-height: min(82dvh, calc(var(--app-height, 100dvh) - 40px));
   background: var(--surface);
   border-radius: var(--radius-xl) var(--radius-xl) 0 0;
-  box-shadow: 0 -8px 40px #1b2a3624;
+  box-shadow: var(--shadow-lg);
   padding-bottom: env(safe-area-inset-bottom);
   outline: 0;
   transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -133,17 +133,18 @@ defineExpose({ close });
 .sheet-grip {
   display: flex;
   justify-content: center;
-  padding: 9px 0 6px;
+  align-items: center;
+  min-height: 44px;
   flex: none;
   touch-action: none;
   cursor: grab;
 }
 .sheet-grip > i {
   display: block;
-  width: 38px;
-  height: 5px;
+  width: 36px;
+  height: 4px;
   border-radius: var(--radius-xs);
-  background: var(--line);
+  background: var(--line-strong);
 }
 .sheet-header {
   flex: none;

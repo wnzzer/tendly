@@ -120,7 +120,7 @@ test("the terminal surface exposes the controls and keeps them out of the scroll
   const styles = readFileSync(new URL("./workflows.css", import.meta.url), "utf8");
   // Floating, not a row of the terminal: a full-screen program has been told
   // how tall the screen is, and taking a row back would misalign its redraws.
-  assert.match(styles, /\.terminal-keys \{[^}]*position: absolute/);
+  assert.match(styles, /\.terminal-controls\.is-touch \{[^}]*position: absolute/);
   assert.match(styles, /\.native-terminal \{[^}]*position: relative/);
 });
 
