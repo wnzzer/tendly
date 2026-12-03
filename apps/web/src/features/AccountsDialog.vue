@@ -1335,7 +1335,7 @@ onBeforeUnmount(() => {
 }
 .accounts-intro strong {
   font-size: var(--text-lg);
-  font-weight: 550;
+  font-weight: 600;
 }
 .accounts-intro p {
   font-size: var(--text-sm);
@@ -1417,7 +1417,7 @@ onBeforeUnmount(() => {
 .account-choice strong {
   display: block;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .account-choice small {
@@ -1475,7 +1475,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .account-detail-header h3 {
-  font-weight: 550;
+  font-weight: 600;
   font-size: var(--text-xl);
   overflow-wrap: anywhere;
   margin: 0;
@@ -1724,7 +1724,7 @@ onBeforeUnmount(() => {
   margin-bottom: 11px;
 }
 .account-limit strong {
-  font-weight: 500;
+  font-weight: 400;
   color: var(--teal);
 }
 .account-limit small {
@@ -1777,7 +1777,7 @@ onBeforeUnmount(() => {
   margin-top: 12px;
 }
 .account-reset strong {
-  font-weight: 500;
+  font-weight: 400;
 }
 .account-reset p {
   font-size: var(--text-xs);
@@ -1815,7 +1815,7 @@ onBeforeUnmount(() => {
 }
 .account-create h3 {
   font-size: var(--text-xl);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .account-create p {
@@ -1879,7 +1879,7 @@ onBeforeUnmount(() => {
 }
 .accounts-unavailable h3 {
   font-size: var(--text-xl);
-  font-weight: 550;
+  font-weight: 600;
   margin: 17px 0 10px;
 }
 .accounts-unavailable p {
@@ -2222,7 +2222,7 @@ onBeforeUnmount(() => {
   background: var(--violet-soft);
   color: var(--violet);
   font-size: var(--text-xl);
-  font-weight: 650;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .account-reset {
@@ -2253,7 +2253,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   min-height: 32px;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink-soft);
   cursor: pointer;
   list-style: none;
@@ -2295,7 +2295,7 @@ onBeforeUnmount(() => {
 }
 .account-credit-list li strong {
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
   white-space: normal;
 }

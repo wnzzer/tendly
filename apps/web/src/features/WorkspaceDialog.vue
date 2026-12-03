@@ -427,7 +427,7 @@ onUnmounted(() => {
 }
 .recent-workspace-list strong {
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink-soft);
 }
 .recent-workspace-list small {
@@ -502,7 +502,7 @@ onUnmounted(() => {
 }
 .folder-breadcrumbs > button:last-child {
   color: var(--accent);
-  font-weight: 550;
+  font-weight: 600;
 }
 .folder-breadcrumbs > span {
   font-size: var(--text-xs);
@@ -645,7 +645,7 @@ onUnmounted(() => {
   display: block;
   margin-top: 3px;
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--accent-ink);
   overflow-wrap: anywhere;
 }

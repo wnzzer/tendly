@@ -155,7 +155,7 @@ defineExpose({
   background: var(--surface);
   color: var(--accent-ink);
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   cursor: pointer;
 }
 .chat-branch-review:hover {

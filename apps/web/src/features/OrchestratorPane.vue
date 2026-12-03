@@ -1217,7 +1217,7 @@ async function setUp() {
 .att-toggle-count {
   flex: none;
   color: var(--warn-ink);
-  font-weight: 650;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .att-peek {
@@ -1365,7 +1365,7 @@ async function setUp() {
   height: 18px;
   border-radius: 50%;
   font-size: var(--text-xs);
-  font-weight: 700;
+  font-weight: 600;
 }
 .att-mark.wait {
   background: var(--warn-soft);
@@ -1384,7 +1384,7 @@ async function setUp() {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-weight: 560;
+  font-weight: 600;
   white-space: nowrap;
 }
 .att-who-text {
@@ -1400,7 +1400,7 @@ async function setUp() {
   text-overflow: ellipsis;
 }
 .att-state {
-  font-weight: 550;
+  font-weight: 600;
 }
 .att-actions {
   display: flex;
@@ -1516,7 +1516,7 @@ async function setUp() {
 }
 .orch-chat :deep(.chat-tool-run > summary strong),
 .orch-chat :deep(.chat-tool-solo strong) {
-  font-weight: 500;
+  font-weight: 400;
 }
 .orch-chat :deep(.chat-tool-run > summary small) {
   color: var(--faint);
@@ -1618,7 +1618,7 @@ async function setUp() {
   background: var(--elevated);
   box-shadow: var(--shadow-sm);
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .dh-close {
   display: grid;
@@ -1657,7 +1657,7 @@ async function setUp() {
   gap: 8px;
   min-width: 0;
   font-size: var(--text-sm);
-  font-weight: 650;
+  font-weight: 600;
 }
 .ov-close {
   display: grid;
@@ -1686,7 +1686,7 @@ async function setUp() {
   margin-left: auto;
   color: var(--muted);
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: 400;
   white-space: nowrap;
 }
 .ov .seg5 {
@@ -1837,7 +1837,7 @@ async function setUp() {
 }
 .att-checks-msg {
   color: var(--danger-ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .att-checks-act {
   display: flex;
@@ -1857,7 +1857,7 @@ async function setUp() {
 }
 .att-check-label {
   color: var(--ink);
-  font-weight: 520;
+  font-weight: 600;
   white-space: nowrap;
 }
 .ov-f {
@@ -1941,7 +1941,7 @@ async function setUp() {
   color: var(--ink);
   font: inherit;
   font-size: var(--text-sm);
-  font-weight: 620;
+  font-weight: 600;
   text-align: left;
   cursor: pointer;
   list-style: none;
@@ -1967,7 +1967,7 @@ async function setUp() {
   min-width: 30px;
   color: var(--muted);
   font-size: var(--text-xs);
-  font-weight: 450;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
@@ -2166,7 +2166,7 @@ async function setUp() {
   flex: none;
   color: var(--muted);
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   white-space: nowrap;
 }
 .st.wait {
@@ -2186,14 +2186,14 @@ async function setUp() {
 }
 .st.idle {
   color: var(--faint);
-  font-weight: 450;
+  font-weight: 400;
 }
 .grp.closed summary::-webkit-details-marker {
   display: none;
 }
 .grp.closed .gh {
   color: var(--muted);
-  font-weight: 560;
+  font-weight: 600;
 }
 .grp.closed summary {
   list-style: none;

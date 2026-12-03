@@ -562,6 +562,7 @@ defineExpose({ reveal });
   <section class="file-explorer">
     <header class="section-header">
       <span
+        :title="`${t('{count} loaded items · host filesystem', { count: loadedCount })}\n${t('Click to open · drag into a pane')}`"
         ><Icon name="folder" /><strong>{{ t("Explorer") }}</strong></span
       ><span
         ><!-- Finding the open file belongs to the tree, as in an editor's
@@ -846,10 +847,6 @@ defineExpose({ reveal });
         </button></template
       ></ContextMenu
     >
-    <footer class="explorer-footer">
-      {{ t("{count} loaded items · host filesystem", { count: loadedCount })
-      }}<span>{{ t("Click to open · drag into a pane") }}</span>
-    </footer>
   </section>
 </template>
 <style scoped>
@@ -989,7 +986,7 @@ defineExpose({ reveal });
 }
 .tree-row.is-selected {
   background: var(--accent-soft);
-  box-shadow: inset 2px 0 #45a18c;
+  box-shadow: inset 2px 0 var(--accent);
 }
 .tree-row.is-selected > span {
   color: var(--accent-hover);

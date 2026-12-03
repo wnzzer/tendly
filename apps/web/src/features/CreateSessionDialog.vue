@@ -570,7 +570,7 @@ const dirty = computed(
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .session-kinds label:has(:focus-visible) {
   box-shadow: 0 0 0 2px var(--focus);
@@ -589,7 +589,7 @@ const dirty = computed(
   font-size: var(--text-sm);
 }
 .session-place > span {
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink-soft);
 }
 .session-place-options {
@@ -675,7 +675,7 @@ const dirty = computed(
 .session-ephemeral-choice strong {
   display: block;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: #6f5c93;
 }
 .session-ephemeral-choice small {
@@ -710,7 +710,7 @@ label > small.form-help {
   width: max-content;
   list-style: none;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink-soft);
   cursor: pointer;
 }

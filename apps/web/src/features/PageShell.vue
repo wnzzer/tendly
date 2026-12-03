@@ -122,7 +122,7 @@ onBeforeUnmount(() => {
 }
 .page-heading h1 {
   font-size: var(--text-2xl);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.3px;
   color: var(--ink);
 }
@@ -160,7 +160,7 @@ onBeforeUnmount(() => {
 }
 .page-shell.is-embedded .page-heading h2 {
   font-size: var(--text-xl);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.2px;
   color: var(--ink);
 }

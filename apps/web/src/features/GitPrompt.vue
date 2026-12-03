@@ -102,7 +102,7 @@ function submit() {
   flex-direction: row;
   align-items: flex-start;
   gap: 8px;
-  font-weight: 450;
+  font-weight: 400;
 }
 .form-stack .git-prompt-check input[type="checkbox"] {
   display: inline-block;
