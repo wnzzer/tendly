@@ -1381,6 +1381,8 @@ async function setUp() {
                         since(ticket.last_report?.created_at ?? ticket.updated_at, now)
                       }}</span></span
                     >
+                    <TicketExecutor class="sub" :ticket="ticket" :profiles="profiles" />
+                    <span v-if="ticketBranches(ticket, t)" class="sub">{{ ticketBranches(ticket, t) }}</span>
                     <span v-if="drawerNote(ticket) || afterOf(ticket)" class="sub"
                       ><template v-if="afterOf(ticket)"
                         >{{ afterOf(ticket) }}<template v-if="drawerNote(ticket)"> · </template></template
