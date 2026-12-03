@@ -258,9 +258,9 @@ store conventions for one registered repository. A note contains a one-line
 decision, its reason, its source and the time it was last edited. The brain
 records explicit preferences or decisions and inferences the person confirms.
 
-Open **Preferences → Super agent → Remembered preferences** to review, edit
-or delete global notes. Open **Workspace settings** from a workspace's menu
-to manage its notes.
+Tell the super agent in chat what to remember, change or forget. Specify the
+workspace when the decision applies to one repository. The brain makes the
+change with `tendly_note`.
 
 At launch, the brain receives global notes and notes for workspaces already
 associated with its ledger as part of its system instructions. If the records

@@ -821,19 +821,19 @@ async fn brain_notes_are_scoped_editable_and_injected_at_launch() {
         "action":"add","content":"Prefer warm colors","reason":"Consistent appearance","source":"person"
     })).await;
     assert_eq!(result["isError"], false, "{result}");
-    let created: Value =
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-    let (_, scoped) = call(
-        f.app(),
-        "POST",
-        "/api/notes",
+    let created = tool_text(&result);
+    let scoped = agent_call(
+        &f,
+        &token,
+        "tendly_note",
         json!({
             "action":"add","workspace_id":workspace.id,"content":"Release from main",
             "reason":"Release automation","source":"confirmed_inference"
         }),
     )
     .await;
-    assert!(scoped["id"].is_string(), "{scoped}");
+    assert_eq!(scoped["isError"], false, "{scoped}");
+    let scoped = tool_text(&scoped);
     let scoped_list = agent_call(
         &f,
         &token,
@@ -871,39 +871,36 @@ async fn brain_notes_are_scoped_editable_and_injected_at_launch() {
     assert!(prompt.contains("Prefer warm colors"));
     assert!(!prompt.contains("Release from main"));
 
-    let (_, notes) = call(f.app(), "GET", "/api/notes", Value::Null).await;
-    assert_eq!(notes, json!([created]));
-    let (code, _) = call(
-        f.app(),
-        "POST",
-        "/api/notes",
-        json!({
-            "action":"remove","id":scoped["id"]
-        }),
+    let token = brain_spec.env["TENDLY_AGENT_TOKEN"].as_str();
+    let notes = agent_call(&f, token, "tendly_note", json!({"action":"list"})).await;
+    assert_eq!(tool_text(&notes), json!([created]));
+    let wrong_scope = agent_call(
+        &f,
+        token,
+        "tendly_note",
+        json!({"action":"remove","id":scoped["id"]}),
     )
     .await;
-    assert_eq!(code, StatusCode::NOT_FOUND);
-    let (_, updated) = call(
-        f.app(),
-        "POST",
-        "/api/notes",
+    assert_eq!(wrong_scope["isError"], true);
+    let updated = agent_call(
+        &f,
+        token,
+        "tendly_note",
         json!({
             "action":"update","id":created["id"],"content":"Keep the dock palette",
             "reason":"Personal preference","source":"person"
         }),
     )
     .await;
-    assert_eq!(updated["content"], "Keep the dock palette");
-    let (code, _) = call(
-        f.app(),
-        "POST",
-        "/api/notes",
-        json!({
-            "action":"remove","id":created["id"]
-        }),
+    assert_eq!(tool_text(&updated)["content"], "Keep the dock palette");
+    let removed = agent_call(
+        &f,
+        token,
+        "tendly_note",
+        json!({"action":"remove","id":created["id"]}),
     )
     .await;
-    assert_eq!(code, StatusCode::OK);
-    let (_, notes) = call(f.app(), "GET", "/api/notes", Value::Null).await;
-    assert_eq!(notes, json!([]));
+    assert_eq!(removed["isError"], false, "{removed}");
+    let notes = agent_call(&f, token, "tendly_note", json!({"action":"list"})).await;
+    assert_eq!(tool_text(&notes), json!([]));
 }

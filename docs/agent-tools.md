@@ -137,4 +137,5 @@ for repository conventions.
 | `update` | The note `id` and the same fields as `add`. |
 | `remove` | The note `id`. |
 
-Use `list` for current values, including after a client compacts its history.
+The person asks the super agent in chat to remember, change or forget a
+note. Use `list` for current values, including after context compaction.

@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import RememberedNotes from "./RememberedNotes.vue";
-import ModalDialog from "./ModalDialog.vue";
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
 import { isBrain } from "./orchestrator";
 import SuperAgentNav from "./SuperAgentNav.vue";
@@ -91,7 +89,6 @@ const query = ref("");
 const preferences = ref(emptyWorkspaceGroupPreferences());
 const searchExpanded = ref<Record<string, boolean>>({});
 const openMenuId = ref<string>();
-const settingsWorkspace = ref<Workspace>();
 const menuButtons = new Map<string, HTMLElement>();
 const sidebarElement = ref<HTMLElement>();
 const archiveBusySet = computed(() => new Set(props.archiveBusyIds));
@@ -290,13 +287,6 @@ defineExpose({ revealSession });
 </script>
 
 <template>
-  <ModalDialog
-    v-if="settingsWorkspace"
-    :title="t('Workspace settings for {workspace}', { workspace: settingsWorkspace.name })"
-    @close="settingsWorkspace = undefined"
-  >
-    <RememberedNotes :key="settingsWorkspace.id" :workspace-id="settingsWorkspace.id" />
-  </ModalDialog>
   <div ref="sidebarElement" class="workspace-sidebar" @keydown="escapeMenu">
     <SuperAgentNav
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
@@ -519,14 +509,6 @@ defineExpose({ revealSession });
           >
           <p v-if="!historySupported">{{ t("Upgrade the backend to load native session history.") }}</p>
           <div class="workspace-menu-label">{{ t("Workspace") }}</div>
-          <button
-            @click="
-              settingsWorkspace = group.workspace;
-              openMenuId = undefined;
-            "
-          >
-            {{ t("Workspace settings") }}
-          </button>
           <button @click="togglePin(group)">
             <Icon name="check" :size="13" />{{ t(group.pinned ? "Unpin workspace" : "Pin workspace") }}
           </button>

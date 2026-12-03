@@ -8,16 +8,6 @@ export const DEFAULT_LOCALE: Locale = "zh-CN";
 /** Only application-owned copy is translated. File names, session titles,
  * commands, provider messages, model IDs and API diagnostics remain untouched. */
 export const zhCN: Readonly<Record<string, string>> = {
-  "Remembered preferences": "记住的偏好",
-  "No remembered preferences yet.": "还没有记住的偏好。",
-  "Preference or decision": "偏好或决定",
-  Reason: "原因",
-  "Note source": "来源",
-  "Stated by the person": "用户明确表达",
-  "Inference confirmed by the person": "大脑推断，经用户确认",
-  "Delete this preference?": "删除这条偏好？",
-  "Workspace settings": "工作区设置",
-  "Workspace settings for {workspace}": "{workspace} 的工作区设置",
   "Quota reserve": "额度保留",
   "Below quota reserve": "低于保留线",
   "Decrease quota reserve": "降低额度保留",

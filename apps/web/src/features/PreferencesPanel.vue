@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import RememberedNotes from "./RememberedNotes.vue";
 import SlotStepper from "./SlotStepper.vue";
 import {
   endpointLimits,
@@ -341,7 +340,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         </div>
         <p v-if="!profiles.length" class="preference-row">{{ t("No endpoint profiles") }}</p>
       </details>
-      <RememberedNotes />
     </article>
     <!-- The interface language belongs to this browser, not the server: it is
          a per-viewer choice, and a phone and a laptop may well differ. The

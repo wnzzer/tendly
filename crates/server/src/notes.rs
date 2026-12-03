@@ -1,11 +1,6 @@
 //! The brain's durable preferences and workspace decisions.
 
 use crate::{ApiError, AppState, db};
-use axum::{
-    Json, Router,
-    extract::{Query, State},
-    routing::get,
-};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tendly_domain::{SessionId, WorkspaceId};
@@ -13,11 +8,6 @@ use tendly_persistence::{Note, NoteInput, Store};
 use uuid::Uuid;
 
 const BUDGET: usize = 4096;
-
-#[derive(Deserialize)]
-struct Scope {
-    workspace_id: Option<WorkspaceId>,
-}
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -44,32 +34,6 @@ struct Request {
     action: Action,
 }
 
-pub(crate) fn routes() -> Router<AppState> {
-    Router::new().route("/api/notes", get(list).post(mutate))
-}
-
-async fn list(
-    State(state): State<AppState>,
-    Query(scope): Query<Scope>,
-) -> Result<Json<Value>, ApiError> {
-    execute(
-        &state,
-        Request {
-            workspace_id: scope.workspace_id,
-            action: Action::List,
-        },
-    )
-    .await
-    .map(Json)
-}
-
-async fn mutate(
-    State(state): State<AppState>,
-    Json(request): Json<Request>,
-) -> Result<Json<Value>, ApiError> {
-    execute(&state, request).await.map(Json)
-}
-
 pub(crate) fn tool_definition() -> Value {
     crate::agent::tool(
         "tendly_note",
@@ -91,14 +55,8 @@ pub(crate) fn tool_definition() -> Value {
 }
 
 pub(crate) async fn call(state: &AppState, arguments: Value) -> Result<Value, ApiError> {
-    execute(
-        state,
-        serde_json::from_value(arguments).map_err(|error| ApiError::bad(error.to_string()))?,
-    )
-    .await
-}
-
-async fn execute(state: &AppState, request: Request) -> Result<Value, ApiError> {
+    let request: Request =
+        serde_json::from_value(arguments).map_err(|error| ApiError::bad(error.to_string()))?;
     let workspace = request.workspace_id;
     if let Some(id) = workspace
         && !db(state, move |store| {

@@ -487,7 +487,6 @@ fn router(state: AppState) -> Router {
         .merge(agent::routes())
         .merge(agent_roles::routes())
         .merge(orchestrator::routes())
-        .merge(notes::routes())
         .merge(activity::routes())
         .merge(conversations::routes())
         .merge(file_watch::routes())
