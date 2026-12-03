@@ -760,6 +760,11 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
     let repo = f.path.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("present.txt"), "hello").unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"packageManager":"pnpm@10.30.3"}"#,
+    )
+    .unwrap();
     let outside = f.path.join("outside-secret.txt");
     std::fs::write(&outside, "secret").unwrap();
     #[cfg(unix)]
@@ -794,6 +799,14 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
         json!({ "label": "Cmd timeout", "kind": "command", "run": "sleep 5" }),
         #[cfg(unix)]
         json!({ "label": "File symlink escape", "kind": "file", "path": "escape-link.txt" }),
+        #[cfg(unix)]
+        json!({ "label": "Cmd not found", "kind": "command", "run": "tendly-no-such-command-xyz" }),
+        #[cfg(unix)]
+        json!({
+            "label": "Corepack shim",
+            "kind": "command",
+            "run": "case \":$PATH:\" in *corepack-shims:*) echo shim-on-path;; *) exit 1;; esac",
+        }),
     ];
 
     let planned = tool_text(
@@ -932,6 +945,19 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
                 .is_some_and(|out| out.contains("escapes checkout")),
             "{ac:?}"
         );
+        // 8: a missing command says the environment may lack it.
+        assert_eq!(ac[8]["status"], "failed");
+        assert!(
+            ac[8]["output"]
+                .as_str()
+                .is_some_and(|out| out.contains("code 127")
+                    && out.contains("Accept anyway")
+                    && !out.contains("no job control")),
+            "{ac:?}"
+        );
+        // 9: a project pinning pnpm through corepack finds the shim on PATH.
+        assert_eq!(ac[9]["status"], "passed", "{ac:?}");
+        assert_eq!(ac[9]["output"], "shim-on-path", "{ac:?}");
     }
 
     // Manual tick on a failed command records manual = true; unticking clears it.

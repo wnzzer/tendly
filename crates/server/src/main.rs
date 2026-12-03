@@ -70,6 +70,7 @@ mod tailscale;
 mod tasks;
 mod update;
 mod usage;
+mod user_shell;
 mod watchdog;
 mod workspace_io;
 mod workspace_routes;

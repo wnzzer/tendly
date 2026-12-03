@@ -318,24 +318,8 @@ async fn run_command(
     branch: &str,
     log: Arc<Mutex<Log>>,
 ) -> std::result::Result<bool, String> {
-    let shell = std::env::var("TENDLY_SHELL")
-        .ok()
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(tendly_runtime::default_shell);
-    let mut process = Command::new(&shell);
-    if cfg!(windows) {
-        process.args(["-Command", command]);
-    } else {
-        let name = Path::new(&shell)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if matches!(name.as_str(), "zsh" | "bash" | "fish") {
-            process.args(["-l", "-i", "-c", command]);
-        } else {
-            process.args(["-c", command]);
-        }
-    }
+    let shell = crate::user_shell::shell();
+    let mut process = Command::from(crate::user_shell::command(&shell, command));
     for key in crate::bridge::tendly_secrets()
         .chain(crate::bridge::host_client_session())
         .chain(
