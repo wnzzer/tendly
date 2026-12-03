@@ -156,6 +156,44 @@ export interface SchedulerSettings {
   /** Maximum seconds an acceptance command check may run (default 900). */
   check_timeout_secs?: number;
 }
+export const MAX_WORKER_SLOTS = 16;
+export const schedulerSettings = ref<SchedulerSettings>({ slots: 4 });
+export const schedulerReady = ref(false);
+export const schedulerSaving = ref(false);
+let settingsRevision = 0;
+
+export function stepSlots(slots: number, delta: number) {
+  return Math.max(1, Math.min(MAX_WORKER_SLOTS, slots + delta));
+}
+
+export function endpointLimits(settings: SchedulerSettings, id: string, limit: number | null) {
+  const limits = { ...settings.per_endpoint };
+  if (limit === null) delete limits[id];
+  else limits[id] = limit;
+  return limits;
+}
+
+export async function refreshSchedulerSettings() {
+  if (schedulerSaving.value) return;
+  const revision = ++settingsRevision;
+  const settings = await getSettings();
+  if (revision !== settingsRevision) return;
+  schedulerSettings.value = settings;
+  schedulerReady.value = true;
+}
+
+export async function updateSchedulerSettings(update: (current: SchedulerSettings) => Partial<SchedulerSettings>) {
+  if (!schedulerReady.value || schedulerSaving.value) return;
+  schedulerSaving.value = true;
+  ++settingsRevision;
+  try {
+    const current = await getSettings();
+    schedulerSettings.value = await saveSettings({ ...current, ...update(current) });
+  } finally {
+    schedulerSaving.value = false;
+  }
+}
+
 export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
 export const saveSettings = (settings: SchedulerSettings) =>
   request<SchedulerSettings>(`${base}/settings`, json("PUT", settings));

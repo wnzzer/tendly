@@ -1,4 +1,24 @@
 <script setup lang="ts">
+import SlotStepper from "./SlotStepper.vue";
+import {
+  endpointLimits,
+  MAX_WORKER_SLOTS,
+  refreshSchedulerSettings,
+  schedulerReady,
+  schedulerSaving,
+  schedulerSettings,
+  updateSchedulerSettings,
+} from "./orchestrator";
+
+function saveEndpointLimit(id: string, event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const limit = select.value ? Number(select.value) : null;
+  select.value = String(schedulerSettings.value.per_endpoint?.[id] ?? "");
+  void updateSchedulerSettings(current => ({ per_endpoint: endpointLimits(current, id, limit) })).catch(() =>
+    showToast(t("Could not save worker slots"), { tone: "error" }),
+  );
+}
+
 import { computed, onMounted, ref, watch } from "vue";
 import {
   setTerminalThemePreference,
@@ -107,6 +127,7 @@ const staleProfile = computed(() =>
 );
 
 onMounted(async () => {
+  void refreshSchedulerSettings().catch(() => showToast(t("Could not load worker slots"), { tone: "error" }));
   await loadPreferences(true);
   loaded.value = true;
 });
@@ -245,6 +266,50 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         }}
       </p>
     </div>
+    <article id="super-agent" class="preference-card">
+      <header>
+        <span class="preference-mark general"><Icon name="spark" :size="17" /></span>
+        <strong>{{ t("Super agent") }}</strong>
+      </header>
+      <div class="preference-row">
+        <span>
+          <strong>{{ t("Concurrent workers") }}</strong>
+          <small>{{ t("Reducing the limit lets running workers finish.") }}</small>
+        </span>
+        <SlotStepper />
+      </div>
+      <details>
+        <summary class="preference-row">
+          <span
+            ><strong>{{ t("Maximum per endpoint") }}</strong>
+            <small>{{
+              t("Limit concurrent workers on accounts with less quota to avoid using it all at once.")
+            }}</small></span
+          >
+          <Icon name="chevron" :size="14" />
+        </summary>
+        <label v-for="profile in profiles" :key="profile.id" class="preference-row">
+          <span
+            ><strong><ProviderIcon :provider="profile.provider" :size="15" /> {{ profile.name }}</strong></span
+          >
+          <select
+            :value="schedulerSettings.per_endpoint?.[profile.id] ?? ''"
+            :disabled="!schedulerReady || schedulerSaving"
+            @change="saveEndpointLimit(profile.id, $event)"
+          >
+            <option value="">{{ t("Unlimited") }}</option>
+            <option
+              v-if="(schedulerSettings.per_endpoint?.[profile.id] ?? 0) > MAX_WORKER_SLOTS"
+              :value="schedulerSettings.per_endpoint?.[profile.id]"
+            >
+              {{ schedulerSettings.per_endpoint?.[profile.id] }}
+            </option>
+            <option v-for="n in MAX_WORKER_SLOTS" :key="n" :value="n">{{ n }}</option>
+          </select>
+        </label>
+        <p v-if="!profiles.length" class="preference-row">{{ t("No endpoint profiles") }}</p>
+      </details>
+    </article>
     <!-- The interface language belongs to this browser, not the server: it is
          a per-viewer choice, and a phone and a laptop may well differ. The
          appearance is kept by the server, like the rest of the preferences. -->
@@ -612,6 +677,13 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
 </template>
 
 <style scoped>
+#super-agent summary {
+  cursor: pointer;
+}
+#super-agent details[open] summary > svg {
+  transform: rotate(90deg);
+}
+
 .preferences-page {
   min-width: 0;
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SlotStepper from "./SlotStepper.vue";
 /**
  * The super agent (docs/super-agent.md, prototype in
  * docs/assets/super-agent-prototype.html): the brain's conversation, what
@@ -27,8 +28,11 @@ import {
   oneLine,
   recheckRequirement,
   recheckTicket,
-  getSettings,
-  saveSettings,
+  refreshSchedulerSettings,
+  schedulerSettings as settings,
+  schedulerReady,
+  schedulerSaving,
+  updateSchedulerSettings,
   setExecutor,
   listRequirements,
   requirementSummary,
@@ -44,7 +48,6 @@ import {
   type AttentionItem,
   type Deliverable,
   type RequirementView,
-  type SchedulerSettings,
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
@@ -79,13 +82,13 @@ const { t } = useI18n();
 
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
 const views = ref<RequirementView[]>([]);
-const settings = ref<SchedulerSettings>({ slots: 4 });
+
 const slots = computed(() => settings.value.slots);
+const slotMarkers = computed(() => Math.min(slots.value, 8));
 const paused = computed(() => !!settings.value.paused);
 /** Stop starting new workers, or start again; running ones are left alone. */
 function togglePause() {
-  const next = { ...settings.value, paused: !paused.value };
-  void act("pause", async () => (settings.value = await saveSettings(next)));
+  void act("pause", () => updateSchedulerSettings(current => ({ paused: !current.paused })));
 }
 const loadError = ref("");
 const busy = ref("");
@@ -123,9 +126,7 @@ async function refresh() {
     views.value = await listRequirements(props.brainSessionId);
     loadError.value = "";
     // Another window may pause or resize the slots.
-    void getSettings()
-      .then(value => (settings.value = value))
-      .catch(() => undefined);
+    void refreshSchedulerSettings().catch(() => undefined);
   } catch (error) {
     loadError.value = errorMessage(error);
   }
@@ -832,14 +833,25 @@ async function setUp() {
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
           </p>
           <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
-            <span>{{ t("Slots") }}</span><span class="slot-bar"
-              ><i v-for="n in slots" :key="n" :class="['slot', { used: n <= running }]" /></span
-            ><span class="slot-num">{{ running }}/{{ slots }}</span>
+            <details class="slot-control" @keydown.esc.stop="($event.currentTarget as HTMLDetailsElement).open = false">
+              <summary>
+                <span>{{ t("Slots") }}</span><span class="slot-bar" aria-hidden="true"
+                  ><i
+                    v-for="n in slotMarkers"
+                    :key="n"
+                    :class="['slot', { used: n <= Math.ceil((running * slotMarkers) / slots) }]" /></span
+                ><span class="slot-num">{{ running }}/{{ slots }}</span>
+              </summary>
+              <div class="slot-popover">
+                <SlotStepper />
+                <RouterLink to="/settings/preferences#super-agent">{{ t("More settings →") }}</RouterLink>
+              </div>
+            </details>
             <b v-if="paused" class="slots-paused">{{ t("Dispatch paused") }}</b>
             <button
               type="button"
               :class="['slots-pause', { paused }]"
-              :disabled="busy === 'pause'"
+              :disabled="busy === 'pause' || schedulerSaving || !schedulerReady"
               :aria-pressed="paused"
               :title="
                 paused
@@ -1904,6 +1916,40 @@ async function setUp() {
   color: var(--muted);
   font-size: var(--text-xs);
   white-space: nowrap;
+}
+.slot-control {
+  position: relative;
+}
+.slot-control summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+}
+.slot-control summary:hover,
+.slot-control[open] summary {
+  color: var(--ink);
+}
+.slot-control summary::-webkit-details-marker {
+  display: none;
+}
+.slot-popover {
+  position: absolute;
+  z-index: 2;
+  inset-inline-start: 0;
+  top: calc(100% + 6px);
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+}
+.slot-popover a {
+  color: var(--accent);
 }
 .slot-bar {
   display: inline-flex;

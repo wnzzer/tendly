@@ -89,7 +89,18 @@ pub fn check_timeout(state: &AppState) -> Duration {
     )
 }
 
-pub fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiError> {
+pub async fn configured_settings(state: &AppState) -> Result<Settings, ApiError> {
+    let mut current = settings(state);
+    if !current.per_endpoint.is_empty() {
+        let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
+        current
+            .per_endpoint
+            .retain(|id, _| profiles.iter().any(|profile| profile.id == *id));
+    }
+    Ok(current)
+}
+
+pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiError> {
     let limits = [Some(settings.slots), settings.per_requirement]
         .into_iter()
         .flatten()
@@ -105,6 +116,14 @@ pub fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiErr
         return Err(ApiError::bad(format!(
             "check_timeout_secs must be between 1 and {MAX_CHECK_TIMEOUT_SECS}"
         )));
+    }
+    if !settings.per_endpoint.is_empty() {
+        let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
+        for id in settings.per_endpoint.keys() {
+            if !profiles.iter().any(|profile| profile.id == *id) {
+                return Err(ApiError::bad(format!("Unknown endpoint profile {id}")));
+            }
+        }
     }
     let text = serde_json::to_vec_pretty(settings).map_err(ApiError::internal)?;
     let target = settings_path(state);

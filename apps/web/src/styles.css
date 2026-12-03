@@ -36,7 +36,7 @@
  *   Type       --text-* scale with --text-scale (Settings → Appearance);
  *              --font-ui for the chrome, --font-chat for conversation prose.
  *
- * Palettes: `dock` (default, cool grey and teal), `slate` (the same cool grey
+ * Palettes: `dock` (default, warm paper and teal), `slate` (cool grey
  * with one blue accent), `ember` (charcoal and coral). Each has a light and a dark block;
  * html[data-palette] picks the family, data-theme / prefers-color-scheme the
  * mode. The older names (--teal, --teal-soft, --teal-deep, --teal-line,
@@ -58,16 +58,16 @@
   --font-chat: var(--font-body);
   --mono: "JetBrains Mono Variable", ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
 
-  --bg: #dde2ea;
-  --bg-accent: #d2d8e1;
-  --surface: #ffffff;
+  --bg: #e7e2d8;
+  --bg-accent: #dcd6ca;
+  --surface: #fdfcfa;
   --elevated: #ffffff;
-  --sunken: #f3f5f8;
-  --fill: #e9ecf1;
-  --fill-hover: #dfe3ea;
-  --overlay: #141c2640;
+  --sunken: #f5f2ec;
+  --fill: #ede8df;
+  --fill-hover: #e2dcd0;
+  --overlay: #1c181440;
   /* The dark that dims behind sheets and lightboxes, in either theme. */
-  --shade: #141c26;
+  --shade: #1c1814;
   --card-highlight: #ffffffcc;
   --selected: color-mix(in srgb, var(--ink) 8%, transparent);
   --glass: color-mix(in srgb, var(--bg) 72%, transparent);
@@ -76,15 +76,15 @@
   --glass-blur: blur(16px) saturate(1.6);
   --glass-edge: color-mix(in srgb, var(--line) 80%, transparent);
 
-  --ink: #1b212b;
-  --ink-soft: #5d6878;
-  --muted: #5d6878;
-  --faint: #98a1ae;
+  --ink: #221f1b;
+  --ink-soft: #5c574f;
+  --muted: #767067;
+  --faint: #9e978d;
   --on-accent: #ffffff;
 
-  --border: #eef0f3;
-  --line: #e8ebef;
-  --line-strong: #d5dae2;
+  --border: #eae5dc;
+  --line: #e0dad0;
+  --line-strong: #cbc4b7;
 
   --accent: #0f7f70;
   --accent-hover: #0a6a5e;
@@ -128,7 +128,7 @@
   --syn-deletion: #82071e;
   --syn-deletion-bg: #ffebe9;
   --code-gutter: #8c959f;
-  --code-line: #f1f3f6;
+  --code-line: #f5f3ef;
   --code-selection: #3b8fd940;
   /* A dark terminal, in either theme; its chrome has its own shades. */
   --term-bg: #131517;
@@ -193,13 +193,13 @@
   --radius-full: 999px;
   --radius: var(--radius-md);
 
-  /* Shadows are tinted with the cool ink, not black. sm: small raised bits. md: elevated
+  /* Shadows are tinted with the warm ink, not black. sm: small raised bits. md: elevated
      blocks (attention list, overview card, composer). card: the main canvas card only. */
-  --shadow-sm: 0 0 0 1px #141c260a, 0 1px 2px #141c2612;
-  --shadow-md: 0 0 0 1px #141c260d, 0 1px 2px #141c260f, 0 6px 18px #141c261a;
-  --shadow-lg: 0 12px 32px #141c2624;
-  --shadow-xl: 0 8px 16px #141c2614, 0 28px 64px #141c2633;
-  --shadow-card: 0 0 0 1px #141c260a, 0 1px 3px #141c2612, 0 8px 24px #141c260f;
+  --shadow-sm: 0 0 0 1px #3c2a180c, 0 1px 2px #3c2a1814;
+  --shadow-md: 0 0 0 1px #3c2a180f, 0 1px 2px #3c2a1812, 0 6px 18px #3c2a181a;
+  --shadow-lg: 0 12px 32px #3c2a1824;
+  --shadow-xl: 0 8px 16px #3c2a1814, 0 28px 64px #3c2a1830;
+  --shadow-card: 0 0 0 1px #3c2a180e, 0 1px 3px #3c2a1812, 0 8px 24px #3c2a1810;
   --shadow-glow: 0 2px 12px var(--accent-glow);
 
   --topbar-height: 44px;
@@ -396,12 +396,30 @@
   color-scheme: dark;
 }
 
-/* Slate: the default's cool grey tiers with a single blue accent. */
+/* Slate: cool grey tiers with a single blue accent. */
 :root[data-palette="slate"] {
-  /* The UI refresh prototype (docs/assets/ui-refresh-prototype.html): the
-     default's cool grey tiers with one blue accent. Status is three colours:
-     running = accent, waiting for you = --warn, failed = --danger; --ok,
-     --info and --violet fold into the accent. */
+  /* Running uses the accent, waiting uses --warn, and failures use --danger. */
+  --bg: #dde2ea;
+  --bg-accent: #d2d8e1;
+  --surface: #ffffff;
+  --elevated: #ffffff;
+  --sunken: #f3f5f8;
+  --fill: #e9ecf1;
+  --fill-hover: #dfe3ea;
+  --overlay: #141c2640;
+  --shade: #141c26;
+  --ink: #1b212b;
+  --ink-soft: #5d6878;
+  --muted: #5d6878;
+  --faint: #98a1ae;
+  --border: #eef0f3;
+  --line: #e8ebef;
+  --line-strong: #d5dae2;
+  --code-line: #f1f3f6;
+  --shadow-sm: 0 0 0 1px #141c260a, 0 1px 2px #141c2612;
+  --shadow-md: 0 0 0 1px #141c260d, 0 1px 2px #141c260f, 0 6px 18px #141c261a;
+  --shadow-xl: 0 8px 16px #141c2614, 0 28px 64px #141c2633;
+  --shadow-card: 0 0 0 1px #141c260a, 0 1px 3px #141c2612, 0 8px 24px #141c260f;
   --accent: #2f6bea;
   --accent-hover: #2459cf;
   --accent-soft: #eaf0fd;
@@ -439,6 +457,9 @@
 @media (prefers-color-scheme: dark) {
   :root[data-palette="slate"]:not([data-theme="light"]) {
     --bg: #0e1116;
+    --overlay: #000000a0;
+    --shade: #000000;
+    --code-line: #1e2226;
     --bg-accent: #12161c;
     --surface: #171c23;
     --elevated: #1d232b;
@@ -488,6 +509,9 @@
 }
 :root[data-palette="slate"][data-theme="dark"] {
   --bg: #0e1116;
+  --overlay: #000000a0;
+  --shade: #000000;
+  --code-line: #1e2226;
   --bg-accent: #12161c;
   --surface: #171c23;
   --elevated: #1d232b;
@@ -1190,7 +1214,7 @@ svg {
   color: var(--accent);
 }
 .nav-item.changes-nav > svg {
-  color: #b28b3d;
+  color: var(--warn-ink);
 }
 .count-badge {
   display: inline-flex;
@@ -1251,7 +1275,7 @@ svg {
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
   font-weight: 600;
-  color: #a47852;
+  color: var(--warn-ink);
   background: var(--warn-soft);
   border: 1px solid var(--warn-soft);
   flex-shrink: 0;
@@ -1330,7 +1354,7 @@ svg {
   padding: 25px 10px;
 }
 .sidebar-empty > svg {
-  color: #ab9ac9;
+  color: var(--faint);
 }
 .sidebar-empty p {
   font-size: var(--text-xs);

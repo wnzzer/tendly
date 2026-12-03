@@ -1211,3 +1211,37 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
 
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (code, profile) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({ "name": "Small quota", "provider": "claude_code" }),
+    )
+    .await;
+    assert!(code.is_success(), "{profile}");
+    let id = profile["id"].as_str().unwrap();
+    let unknown = uuid::Uuid::new_v4().to_string();
+    for settings in [
+        json!({"slots": 0}),
+        json!({"slots": 33}),
+        json!({"slots": 4, "per_endpoint": { (id): 0 }}),
+        json!({"slots": 4, "per_endpoint": { (id): 33 }}),
+        json!({"slots": 4, "per_endpoint": { (unknown): 1 }}),
+    ] {
+        let (code, _) = call(f.app(), "PUT", "/api/orchestrator/settings", settings).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+    let settings = json!({"slots": 6, "per_endpoint": { (id): 2 }});
+    let (code, _) = call(f.app(), "PUT", "/api/orchestrator/settings", settings).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, token) = brain_with_token(&f).await;
+    let status = agent_call(&f, &token, "tendly_status", json!({})).await;
+    let status: Value =
+        serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(status["scheduler"]["slots"], 6);
+    assert_eq!(status["scheduler"]["per_endpoint"][id], 2);
+}
