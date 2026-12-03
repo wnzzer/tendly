@@ -15,6 +15,7 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         provider: ProviderKind::Codex,
         endpoint_id: None,
         model: None,
+        effort: None,
         workspace_id: workspace,
         isolated: true,
         base: None,

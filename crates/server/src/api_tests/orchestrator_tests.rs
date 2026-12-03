@@ -2296,3 +2296,249 @@ async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_work
     assert_ne!(view["tickets"][0]["activity"], "waiting_for_approval");
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn ticket_model_and_effort_follow_the_endpoint_through_dispatch_and_restart() {
+    let (f, _, token, first, second) = stall_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_url = format!("http://{}", listener.local_addr().unwrap());
+    let catalog = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "data": [
+                    { "id": "fast", "supportedReasoningEfforts": ["low"] },
+                    { "id": "plain", "supportedReasoningEfforts": [] },
+                    { "id": "strong", "supportedReasoningEfforts": ["low", "high"] },
+                ] }))
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let configure = |id| {
+        let mut profile = f.state.store.get_endpoint_profile(id).unwrap().unwrap();
+        profile.endpoint_url = Some(endpoint_url.clone());
+        profile.model = Some("fast".into());
+        profile.effort = Some("low".into());
+        f.state.store.update_endpoint_profile(&profile).unwrap();
+    };
+    let spare: Uuid = second["id"].as_str().unwrap().parse().unwrap();
+    configure(spare);
+    let first: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    configure(first);
+    let clients = [
+        (
+            "codex",
+            first,
+            "strong",
+            "model_reasoning_effort=\"high\"",
+            None,
+        ),
+        (
+            "claude_code",
+            f.endpoint("claude_code"),
+            "strong",
+            "--effort",
+            Some("high"),
+        ),
+        (
+            "gemini",
+            f.endpoint("gemini"),
+            "strong",
+            "--effort",
+            Some("high"),
+        ),
+        (
+            "pi",
+            f.endpoint("pi"),
+            "tendly/strong",
+            "--thinking",
+            Some("high"),
+        ),
+    ];
+    let mut tickets = Vec::new();
+    for (provider, id, ..) in clients {
+        configure(id);
+        tickets.push(json!({
+            "key": provider, "title": provider, "task": "Do it", "provider": provider,
+            "endpoint_id": id, "deliverable": "conclusion", "model": "strong", "effort": "high",
+        }));
+    }
+    let mut invalid = tickets[0].clone();
+    invalid["model"] = json!("missing");
+    let rejected = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "plan", "title": "Invalid model", "tickets": [invalid],
+        }),
+    )
+    .await;
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    let error = rejected.to_string();
+    assert!(
+        error.contains("Available models: fast, plain, strong"),
+        "{error}"
+    );
+
+    let (requirement, ids) = approved(&f, &token, json!(tickets)).await;
+    let codex = &ids["codex"];
+    let update = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "update", "ticket_id": codex, "changes": { "model": "fast", "effort": "low" },
+        }),
+    )
+    .await;
+    assert_eq!(update["isError"], false, "{update}");
+    let invalid = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "update", "ticket_id": codex, "changes": { "model": "missing" },
+        }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true, "{invalid}");
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/tickets/{codex}/executor"),
+        json!({
+            "provider": "codex", "endpoint_id": first, "model": "strong", "effort": "high",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "add", "requirement_id": requirement, "ticket": {
+                "key": "defaults", "title": "Defaults", "task": "Do it", "provider": "codex",
+                "endpoint_id": spare, "deliverable": "conclusion",
+            }
+        }),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+
+    // Supply catalogs on loopback for any other profiles listed by the brain.
+    for profile in f.state.store.list_endpoint_profiles().unwrap() {
+        if profile.endpoint_url.is_none() {
+            configure(profile.id);
+        }
+    }
+    let listed = agent_call(&f, &token, "tendly_list", json!({"what": "endpoints"})).await;
+    assert_eq!(listed["isError"], false, "{listed}");
+    let listed = tool_text(&listed);
+    let entry = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == first.to_string())
+        .unwrap();
+    assert!(entry["models_fetched_at"].is_string());
+    assert_eq!(entry["models"][2]["efforts"], json!(["low", "high"]));
+    assert_eq!(entry["efforts"], json!(["low", "high"]));
+
+    // Free a slot after inspecting each non-Codex worker.
+    for (provider, _, model, effort_flag, effort_value) in clients {
+        crate::scheduler::pass(&f.state).await;
+        let ticket = f
+            .state
+            .store
+            .ticket(ids[provider].parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let session = f
+            .state
+            .store
+            .get_session(ticket.session_id.unwrap())
+            .unwrap()
+            .unwrap();
+        let args = crate::launch::prepare(&f.state, &session)
+            .await
+            .unwrap()
+            .args;
+        assert!(
+            args.windows(2).any(|pair| pair == ["--model", model]),
+            "{args:?}"
+        );
+        if let Some(value) = effort_value {
+            assert!(
+                args.windows(2).any(|pair| pair == [effort_flag, value]),
+                "{args:?}"
+            );
+        } else {
+            assert!(args.iter().any(|arg| arg == effort_flag), "{args:?}");
+        }
+        if provider != "codex" {
+            set_stage(&f, &json!(ticket.id), TicketStage::Delivered);
+        }
+    }
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let defaults = view["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "defaults")
+        .unwrap();
+    assert_eq!(defaults["model"], Value::Null);
+    assert_eq!(defaults["effort"], Value::Null);
+    assert_eq!(defaults["effective_model"], "fast");
+    assert_eq!(defaults["effective_effort"], "low");
+
+    let (status, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{codex}/restart"),
+        json!({
+            "endpoint_id": spare, "model": "fast", "effort": "low",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let restarted = &view["tickets"][0];
+    assert_eq!(restarted["model"], "fast");
+    assert_eq!(restarted["effort"], "low");
+    assert_eq!(restarted["effective_model"], "fast");
+    assert_eq!(restarted["effective_effort"], "low");
+    let restarted = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "restart", "ticket_id": codex, "model": "plain", "effort": "high" }),
+    )
+    .await;
+    assert_eq!(restarted["isError"], false, "{restarted}");
+    let view = view_of(&f, &requirement).await;
+    let plain = &view["tickets"][0];
+    assert_eq!(plain["model"], "plain");
+    assert_eq!(plain["effort"], "high");
+    assert_eq!(plain["effort_ignored"], true);
+    assert_eq!(plain["effective_effort"], "low");
+
+    let (status, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{codex}/restart"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let defaults = &view["tickets"][0];
+    assert_eq!(defaults["model"], Value::Null);
+    assert_eq!(defaults["effort"], Value::Null);
+    assert_eq!(defaults["effective_model"], "fast");
+    assert_eq!(defaults["effective_effort"], "low");
+    f.state.chats.shutdown().await;
+    catalog.abort();
+}

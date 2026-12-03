@@ -418,6 +418,22 @@ async fn launch(
     let endpoint = ticket
         .endpoint_id
         .ok_or_else(|| ApiError::bad("Choose a usable endpoint for this ticket"))?;
+    let profile =
+        crate::endpoint_usability::require(state, Some(endpoint), ticket.provider).await?;
+    crate::ticket_models::validate(
+        state,
+        &profile,
+        ticket.model.as_deref(),
+        ticket.effort.as_deref(),
+    )
+    .await?;
+    let effort = crate::ticket_models::launch_effort(
+        state,
+        &profile,
+        ticket.model.as_deref(),
+        ticket.effort.clone(),
+    )
+    .await;
     let start = crate::agent_sessions::Start {
         provider: ticket.provider,
         prompt: task_message(requirement, ticket),
@@ -427,6 +443,7 @@ async fn launch(
         keep: true,
         endpoint_id: Some(endpoint.to_string()),
         model: ticket.model.clone(),
+        effort: Some(effort.unwrap_or_default()),
         checkout: None,
         ticket_git,
     };

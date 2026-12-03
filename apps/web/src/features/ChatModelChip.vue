@@ -20,7 +20,9 @@ import { useMobile } from "./mobile";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{
-  session: Session;
+  session: Pick<Session, "provider">;
+  /** Ticket dispatch accepts only the endpoint's offered model IDs. */
+  listedOnly?: boolean;
   /** What the client and the endpoint offer, merged. */
   models: NativeModel[];
   /** The model in use, or the one the session will start with. */
@@ -92,6 +94,7 @@ function pickCustomModel() {
   <ChipMenu
     ref="menu"
     class="chat-model"
+    :inline-panel="listedOnly"
     :caption="t('Model')"
     :label="tunable ? modelName : endpointName"
     :active="tunable && !modelDefault"
@@ -103,12 +106,21 @@ function pickCustomModel() {
         name="spark"
         :size="12" /></template
     ><template v-if="tunable"
-      ><p v-if="mobile" class="chat-card-group">
+      ><p v-if="mobile && !listedOnly" class="chat-card-group">
         <span>{{ endpointName }}</span><em>{{ t("Current endpoint") }}</em>
       </p>
       <p v-if="mobile && !pickable" class="chat-menu-note">
         {{ t("Wait for the current turn and approvals to finish before changing this.") }}
       </p>
+      <div v-if="listedOnly && models.length > 8" class="chat-model-custom">
+        <input
+          v-model="customModel"
+          type="search"
+          autocomplete="off"
+          :placeholder="t('Filter by name or ID')"
+          :aria-label="t('Filter by name or ID')"
+        />
+      </div>
       <nav :aria-label="t('Model')">
         <button
           v-for="entry in visibleModels"
@@ -124,7 +136,7 @@ function pickCustomModel() {
             >{{ entry.id }}</code
           ><small v-if="entry.description">{{ describeModel(entry.description, t) }}</small></button
         ><button
-          v-if="customPicked && !models.some(entry => entry.id === customPicked)"
+          v-if="!listedOnly && customPicked && !models.some(entry => entry.id === customPicked)"
           type="button"
           :class="{ selected: customPicked === current }"
           @click="emit('pick', customPicked)"
@@ -132,7 +144,7 @@ function pickCustomModel() {
           <strong>{{ customPicked }}</strong><small>{{ t("Entered by hand") }}</small>
         </button>
       </nav>
-      <div class="chat-model-custom">
+      <div v-if="!listedOnly" class="chat-model-custom">
         <input
           v-model="customModel"
           type="text"
@@ -144,7 +156,7 @@ function pickCustomModel() {
           @keydown.enter.prevent.stop="pickCustomModel"
         /><button type="button" :disabled="!customModel.trim()" @click="pickCustomModel">{{ t("Use") }}</button>
       </div>
-      <p class="chat-model-hint">
+      <p v-if="!listedOnly" class="chat-model-hint">
         {{
           t(
             fromEndpoint

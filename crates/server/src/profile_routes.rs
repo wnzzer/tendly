@@ -115,6 +115,17 @@ pub(super) async fn discover_profile_models(
         .map(Json)
 }
 
+async fn ticket_model_options(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<crate::ticket_models::Options>> {
+    let profile = db(&state, move |s| s.get_endpoint_profile(id))
+        .await?
+        .ok_or_else(|| ApiError::missing("Profile"))?;
+    let profile = crate::endpoint_usability::require(&state, Some(id), profile.provider).await?;
+    Ok(Json(crate::ticket_models::options(&state, &profile).await))
+}
+
 /// Every profile, each with whether it can start a session now (`usable`)
 /// and why not (`reason`, `reason_text`): endpoint_usability.rs.
 pub(super) async fn list_profiles(State(state): State<AppState>) -> Result<Json<Vec<Value>>> {
@@ -316,6 +327,10 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/endpoint-profiles/probe-models", post(probe_models))
         .route("/api/endpoint-profiles/probe-plan", post(probe_plan))
+        .route(
+            "/api/endpoint-profiles/{id}/ticket-options",
+            get(ticket_model_options),
+        )
         .route(
             "/api/endpoint-profiles/{id}/models",
             get(discover_profile_models),

@@ -61,12 +61,9 @@ const openFile = (ticketId: string) =>
             >
           </td>
           <td>
-            <TicketExecutor
-              :ticket="ticket"
-              :profiles="profiles"
-              :disabled="!!chat?.busy.value"
-              @change="(provider, endpoint) => chat?.setExecutor(ticket.id, provider, endpoint)"
-            />
+            <button type="button" class="text-button" @click="chat?.showTicket(ticket.id)">
+              <TicketExecutor :ticket="ticket" :profiles="profiles" />
+            </button>
           </td>
           <template v-if="!compact">
             <td>{{ ticket.depends_on_keys.join(", ") || "—" }}</td>
@@ -140,6 +137,12 @@ td.ticket {
 }
 .compact td.ticket {
   width: 55%;
+}
+td .text-button {
+  color: inherit;
+  font-weight: inherit;
+  text-align: left;
+  white-space: normal;
 }
 td small {
   color: var(--faint);

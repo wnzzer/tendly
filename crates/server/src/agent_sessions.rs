@@ -191,6 +191,7 @@ pub(crate) struct Start {
     pub(crate) keep: bool,
     pub(crate) endpoint_id: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
     /// Work in this checkout another session made, rather than the
     /// workspace or a new worktree: a ticket restarted on a new worker.
     pub(crate) checkout: Option<Reused>,
@@ -244,6 +245,7 @@ pub(crate) fn start_of(arguments: &Value, keep: bool) -> Result<Start, ApiError>
             .unwrap_or(keep),
         endpoint_id: text(arguments, "endpoint_id").map(str::to_owned),
         model: text(arguments, "model").map(str::to_owned),
+        effort: None,
         checkout: None,
         ticket_git: None,
     })
@@ -379,6 +381,7 @@ where
         keep,
         endpoint_id,
         model,
+        effort,
         checkout: reused,
         ticket_git,
     } = start;
@@ -392,6 +395,7 @@ where
         "title": title,
         "endpoint_profile_id": endpoint_id,
         "model": model,
+        "effort": effort,
         "ephemeral": !keep,
     }))
     .map_err(|error| ApiError::bad(error.to_string()))?;
