@@ -347,7 +347,11 @@ pub(super) async fn handle_event(
         _ => {}
     }
     let is_ready = event["type"] == "ready";
+    let ended = event["type"] == "turn" && event["status"] != "running";
     persist(state, id, event).await?;
+    if ended && super::agent_queue::has_pending(state, id) {
+        crate::scheduler::wake();
+    }
     if is_ready {
         runtime.ready.store(true, Ordering::Release);
         runtime.changed.notify_waiters();

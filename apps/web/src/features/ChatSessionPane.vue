@@ -1431,6 +1431,34 @@ async function wake() {
  * cannot take is queued rather than lost. See message-queue.ts for the queue.
  */
 const queued = computed(() => messageQueue.get(props.session.id));
+const agentQueued = ref<{ id: string; text: string } | null>(null);
+watch(
+  () => [props.session.id, mode.value, isPreview.value] as const,
+  ([id, currentMode, preview], _, onCleanup) => {
+    agentQueued.value = null;
+    if (currentMode !== "structured" || preview) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const pending = await request<{ id: string; text: string } | null>(
+          `${sessionPath(id)}/conversation/agent-queue`,
+        );
+        if (active) agentQueued.value = pending;
+      } catch {
+        // The next read can recover from a disconnected server.
+      } finally {
+        if (active) timer = setTimeout(refresh, 2000);
+      }
+    }
+    void refresh();
+    onCleanup(() => {
+      active = false;
+      clearTimeout(timer);
+    });
+  },
+  { immediate: true },
+);
 const canQueue = computed(
   () =>
     !isPreview.value &&
@@ -2783,7 +2811,11 @@ function keydown(event: KeyboardEvent) {
             /{{ command }}</button
           ><small>{{ t("From this client · Enter or Tab to complete") }}</small>
         </div>
-        <div v-if="queued.length" class="chat-queue" role="list" :aria-label="t('Queued messages')">
+        <div v-if="queued.length || agentQueued" class="chat-queue" role="list" :aria-label="t('Queued messages')">
+          <div v-if="agentQueued" class="chat-queued" role="listitem">
+            <span class="chat-queued-mark">{{ t("Queued by Super Agent") }}</span>
+            <p :title="agentQueued.text">{{ agentQueued.text }}</p>
+          </div>
           <div v-for="(item, index) in queued" :key="item.id" class="chat-queued" role="listitem">
             <span class="chat-queued-mark">{{ index === 0 ? t("Next") : index + 1 }}</span>
             <p :title="item.text">

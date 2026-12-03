@@ -56,6 +56,7 @@ pub fn tools() -> Vec<Value> {
                     "id": { "type": "string", "description": "A session you started, for result, wait and message." },
                     "seconds": { "type": "integer", "minimum": 1, "maximum": LONGEST_WAIT, "description": "For wait. Default 60." },
                     "text": { "type": "string", "description": "For message." },
+                    "mode": { "type": "string", "enum": ["queue", "steer"], "default": "queue", "description": "For message. Queue while busy, or steer the active turn where supported." },
                     "title": { "type": "string", "description": "For rename: your own session's new title." }
                 }),
                 &["action"],
@@ -560,8 +561,12 @@ pub(crate) async fn follow(
         }
         "message" => {
             let body = text(arguments, "text").ok_or_else(|| ApiError::bad("text is required"))?;
-            crate::conversations::say(state, target.id, body.to_owned()).await?;
-            Ok(json!({ "sent": true, "id": target.id }))
+            let mode = match arguments.get("mode") {
+                None => "queue",
+                Some(Value::String(mode)) if matches!(mode.as_str(), "queue" | "steer") => mode,
+                _ => return Err(ApiError::bad("mode must be queue or steer")),
+            };
+            crate::conversations::agent_message(state, target.id, body.to_owned(), mode).await
         }
         _ => Err(ApiError::bad(
             "action must be list, result, wait or message",

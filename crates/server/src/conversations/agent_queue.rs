@@ -1,0 +1,164 @@
+//! Durable next-turn messages from supervising agents.
+use super::*;
+use commands::{MessageInput, send_locked, steer_locked, validate_message};
+use std::{fs, io::ErrorKind, path::PathBuf};
+
+#[derive(Deserialize, serde::Serialize)]
+struct Pending {
+    id: uuid::Uuid,
+    text: String,
+}
+
+impl Pending {
+    fn input(&self) -> MessageInput {
+        MessageInput {
+            id: self.id.to_string(),
+            content: self.text.clone(),
+            configuration_revision: None,
+        }
+    }
+}
+
+fn directory(state: &AppState) -> PathBuf {
+    state.state_dir.join("agent-message-queue")
+}
+
+pub(super) fn has_pending(state: &AppState, id: SessionId) -> bool {
+    directory(state).join(id.to_string()).is_file()
+}
+
+fn load(state: &AppState, id: SessionId) -> Result<Option<Pending>> {
+    match fs::read(directory(state).join(id.to_string())) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(ApiError::internal),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ApiError::internal(error)),
+    }
+}
+
+fn save(state: &AppState, id: SessionId, pending: &Pending) -> Result<()> {
+    let dir = directory(state);
+    fs::create_dir_all(&dir).map_err(ApiError::internal)?;
+    let path = dir.join(id.to_string());
+    let staging = path.with_extension("tmp");
+    let bytes = serde_json::to_vec(pending).map_err(ApiError::internal)?;
+    fs::write(&staging, bytes).map_err(ApiError::internal)?;
+    fs::rename(staging, path).map_err(ApiError::internal)
+}
+
+fn remove(state: &AppState, id: SessionId) -> Result<()> {
+    fs::remove_file(directory(state).join(id.to_string())).map_err(ApiError::internal)
+}
+
+pub(crate) async fn agent_message(
+    state: &AppState,
+    id: SessionId,
+    text: String,
+    mode: &str,
+) -> Result<Value> {
+    let mut pending = Pending {
+        id: uuid::Uuid::new_v4(),
+        text,
+    };
+    validate_message(&pending.input())?;
+    crate::worktree_setup::ready_for(state, id).await;
+    let _guard = state.operations.lock().await;
+    let session = session_record(state, id).await?;
+    let running = state.chats.get(id).filter(|r| r.running());
+    let busy = running.as_ref().is_some_and(|r| !r.idle());
+    let supports_steer = crate::adapters::capabilities(session.provider).is_some_and(|c| c.steer);
+    if mode == "steer"
+        && supports_steer
+        && let Some(runtime) = running.filter(|r| r.busy.load(Ordering::Acquire))
+    {
+        let _ = steer_locked(state, id, &runtime, pending.input()).await?;
+        return Ok(json!({"id":id,"sent":true,"delivery":"steered"}));
+    }
+
+    let mut already_queued = false;
+    if let Some(previous) = load(state, id)? {
+        // A restart can happen after submission and before queue removal.
+        let mid = previous.id.to_string();
+        let content = previous.text.clone();
+        if db(state, move |s| s.chat_submission(id, &mid, &content))
+            .await?
+            .is_some()
+        {
+            remove(state, id)?;
+        } else {
+            pending.text = format!("{}\n\n{}", previous.text, pending.text);
+            // Only one client turn will be sent, so apply its existing size limit.
+            validate_message(&pending.input())?;
+            already_queued = true;
+        }
+    }
+    if busy || already_queued {
+        save(state, id, &pending)?;
+        crate::scheduler::wake();
+        let mut result = json!({"id":id,"sent":false,"delivery":"queued"});
+        if mode == "steer" {
+            result["reason"] = json!(if supports_steer {
+                "There is no active turn available to steer"
+            } else {
+                "This client does not support steering"
+            });
+        }
+        return Ok(result);
+    }
+    let _ = send_locked(state, &session, pending.input(), true).await?;
+    Ok(json!({"id":id,"sent":true,"delivery":"delivered"}))
+}
+
+pub(super) async fn view(
+    State(state): State<AppState>,
+    Path(id): Path<SessionId>,
+) -> Result<Json<Value>> {
+    session_record(&state, id).await?;
+    Ok(Json(json!(load(&state, id)?)))
+}
+
+pub(crate) async fn drain_agent_queue(state: &AppState) {
+    let entries = match fs::read_dir(directory(state)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(%error, "could not read agent message queue");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<SessionId>().ok())
+        else {
+            continue;
+        };
+        if let Err(error) = deliver(state, id).await {
+            tracing::warn!(%id, error = %error.message, "could not deliver queued agent message");
+        }
+    }
+}
+
+async fn deliver(state: &AppState, id: SessionId) -> Result<()> {
+    crate::worktree_setup::ready_for(state, id).await;
+    let _guard = state.operations.lock().await;
+    let Some(pending) = load(state, id)? else {
+        return Ok(());
+    };
+    let session = match session_record(state, id).await {
+        Ok(session) => session,
+        Err(error) if error.status == StatusCode::NOT_FOUND => return remove(state, id),
+        Err(error) => return Err(error),
+    };
+    if state
+        .chats
+        .get(id)
+        .is_some_and(|r| r.running() && !r.idle())
+    {
+        return Ok(());
+    }
+    let _ = send_locked(state, &session, pending.input(), true).await?;
+    remove(state, id)
+}
