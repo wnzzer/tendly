@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { suggestionKey } from "./chat-keyboard.ts";
 import { markupOf, styleOf } from "../source-text.mjs";
 
-test("the composer contract documents the outer focus ring and compact desktop typography", async () => {
+test("the composer marks focus with a firmer neutral edge, not an accent ring, and keeps compact typography", async () => {
   const source = styleOf(new URL("./ChatSessionPane.vue", import.meta.url));
-  assert.match(source, /\.chat-composer:focus-within\{border-color:var\(--focus\)/);
+  assert.match(source, /\.chat-composer:focus-within\{border-color:var\(--line-strong\)\}/);
   assert.match(source, /\.chat-composer>textarea:focus-visible\{outline:0/);
   assert.match(source, /\.chat-message :deep\(\.chat-markdown\)\{font-size:var\(--text-md\);line-height:1\.7\}/);
 });

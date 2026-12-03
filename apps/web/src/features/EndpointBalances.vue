@@ -150,7 +150,7 @@ function checked(row: EndpointBalance): string {
   }
 }
 .balance-figure {
-  font: 650 var(--text-2xl)/1.15 var(--mono);
+  font: 600 var(--text-2xl)/1.15 var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--ink);
   overflow: hidden;

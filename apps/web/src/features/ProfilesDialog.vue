@@ -1509,7 +1509,7 @@ onBeforeUnmount(() => {
 }
 .model-slot > span {
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .model-slot code {
@@ -1574,7 +1574,7 @@ onBeforeUnmount(() => {
 }
 .profile-advanced :deep(.environment-editor > summary) {
   color: var(--ink-soft);
-  font-weight: 500;
+  font-weight: 400;
 }
 .api-badge {
   padding: 0 7px;
@@ -1582,7 +1582,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-full);
   background: var(--sunken);
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: 400;
   line-height: 18px;
   color: var(--muted);
   white-space: nowrap;
@@ -1721,7 +1721,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 7px;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--accent-ink);
 }
 .shared-config-panel > code {
@@ -1794,7 +1794,7 @@ onBeforeUnmount(() => {
   font-size: var(--text-md);
   line-height: 18px;
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

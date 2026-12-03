@@ -739,7 +739,7 @@ const tabs = computed(() => [
   background: none;
   color: var(--muted);
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   cursor: pointer;
 }
 .git-tabs > button:hover {

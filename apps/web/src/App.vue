@@ -217,6 +217,8 @@ const page = computed(() =>
     ? route.name
     : undefined,
 );
+/** The file panel belongs to the canvas: Settings (and Usage inside it) take the room, and the canvas gets it back. */
+const explorerShown = computed(() => explorerOpen.value && !!explorerWorkspace.value && page.value !== "settings");
 const settingsRouteSection = computed(() => String(route.params.section ?? "preferences") as SettingsSection);
 // Session menus are teleported out of their tabs to the body, so a page over
 // the canvas cannot cover them; the body says a page is open and they step aside.
@@ -1239,6 +1241,20 @@ const allPaletteItems = computed(() =>
           hint: hint(command.id),
           run: () => runCommand(command.id),
         })),
+    // A layout kept in this browser after the server's replaced it: restored from here, not a banner.
+    localRecovery.value
+      ? [
+          {
+            id: "restore-local-layout",
+            title: t("Restore local layout"),
+            subtitle: t("A local recovery layout is available."),
+            group: t("Pane actions"),
+            icon: "layout",
+            suggested: true,
+            run: () => void restoreLocalRecovery(),
+          },
+        ]
+      : [],
   ),
 );
 const paletteItems = computed(() =>
@@ -1596,7 +1612,7 @@ onUnmounted(() => {
     :class="[
       'app-shell',
       {
-        'explorer-hidden': !explorerOpen || !explorerWorkspace,
+        'explorer-hidden': !explorerShown,
         'sidebar-collapsed': sidebarCollapsed,
         'is-mobile': mobile,
       },
@@ -1803,7 +1819,7 @@ onUnmounted(() => {
           <Icon name="settings" />
         </button>
         <button
-          v-if="workspaces.length"
+          v-if="workspaces.length && page !== 'settings'"
           :class="['icon-button', { selected: explorerOpen }]"
           :aria-pressed="explorerOpen"
           :aria-label="t(explorerOpen ? 'Collapse file panel' : 'Expand file panel')"
@@ -1983,16 +1999,6 @@ onUnmounted(() => {
             {{ t("Save my current layout instead") }}
           </button>
         </div>
-        <div v-if="localRecovery" class="canvas-compat-notice">
-          <span>{{ t("A local recovery layout is available.") }}</span><button
-            class="text-button"
-            @click="restoreLocalRecovery"
-          >
-            {{ t("Restore local layout") }}</button
-          ><button class="icon-button" :aria-label="t('Dismiss error')" @click="localRecovery = undefined">
-            <Icon name="close" :size="13" />
-          </button>
-        </div>
         <template v-if="workspaces.length">
           <Canvas
             v-if="canvasReady"
@@ -2129,12 +2135,12 @@ onUnmounted(() => {
         />
       </main>
       <button
-        v-if="explorerOpen && explorerWorkspace"
+        v-if="explorerShown && explorerWorkspace"
         class="drawer-overlay explorer-overlay"
         :aria-label="t('Close file explorer')"
         @click="explorerOpen = false"
       />
-      <aside v-if="explorerOpen && explorerWorkspace" class="explorer-panel">
+      <aside v-if="explorerShown && explorerWorkspace" class="explorer-panel">
         <div class="explorer-workspace-control">
           <label
             ><span>{{ t("Explorer workspace") }}</span
@@ -2153,7 +2159,6 @@ onUnmounted(() => {
             </select></label
           ><button
             class="small-button"
-            :class="{ primary: explorerPinned }"
             :aria-pressed="explorerPinned"
             :title="t(explorerPinned ? 'Unpin explorer and follow the focused pane' : 'Pin explorer to this workspace')"
             @click="
@@ -2246,8 +2251,11 @@ onUnmounted(() => {
       ><span class="flex-spacer" /><span v-if="canvasReady" :class="{ 'danger-text': layoutTrouble }">{{
         t("Layout {status}", { status: t(layoutStatus) })
       }}</span
-      ><HostUsage v-if="signedIn && !showAuth" :sessions="sessions" @open="openSettings('system')" /><span
-        class="status-agent-count"
+      ><span id="statusbar-layout" class="status-layout" /><HostUsage
+        v-if="signedIn && !showAuth"
+        :sessions="sessions"
+        @open="openSettings('system')"
+      /><span class="status-agent-count"
         ><i :class="['state-dot', activeSessions.length ? 'running' : 'stopped']" />{{
           t("{count} active sessions", { count: activeSessions.length })
         }}</span
@@ -2530,7 +2538,7 @@ onUnmounted(() => {
   border-bottom-width: 2px;
   border-radius: var(--radius-xs);
   background: var(--sunken);
-  font: 500 var(--text-xs) var(--font-mono);
+  font: 400 var(--text-xs) var(--font-mono);
   color: var(--ink-soft);
 }
 .prefix-row.off > * {

@@ -281,13 +281,10 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
   font-size: var(--text-xs);
   color: var(--muted);
 }
-.task-review b.add {
-  color: var(--ok-ink);
-  font-weight: 500;
-}
+.task-review b.add,
 .task-review b.del {
-  color: var(--danger-ink);
-  font-weight: 500;
+  color: var(--muted);
+  font-weight: 400;
 }
 .task-review-body {
   display: grid;

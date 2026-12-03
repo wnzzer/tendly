@@ -718,7 +718,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
 .preference-row strong {
   display: block;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .preference-row small {
@@ -828,7 +828,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   color: var(--ink);
 }
 .palette-name {
-  font-weight: 550;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

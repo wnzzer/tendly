@@ -249,7 +249,6 @@
     --overlay: #000000a0;
     --shade: #000000;
     --card-highlight: #ffffff0c;
-    --grain-opacity: 0.05;
     --backdrop-glow:
       radial-gradient(1200px 680px at -6% -10%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 60%),
       radial-gradient(1000px 600px at 106% 110%, color-mix(in srgb, var(--violet) 8%, transparent), transparent 58%),
@@ -321,7 +320,6 @@
     --shadow-lg: 0 12px 32px #00000080;
     --shadow-xl: 0 24px 56px #00000099;
     --shadow-card: 0 0 0 1px #ffffff10, 0 2px 8px #00000066;
-    --backdrop-art-opacity: 0.55;
     color-scheme: dark;
   }
 }
@@ -336,7 +334,6 @@
   --overlay: #000000a0;
   --shade: #000000;
   --card-highlight: #ffffff0c;
-  --grain-opacity: 0.05;
   --backdrop-glow:
     radial-gradient(1200px 680px at -6% -10%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 60%),
     radial-gradient(1000px 600px at 106% 110%, color-mix(in srgb, var(--violet) 8%, transparent), transparent 58%),
@@ -408,7 +405,6 @@
   --shadow-lg: 0 12px 32px #00000080;
   --shadow-xl: 0 24px 56px #00000099;
   --shadow-card: 0 0 0 1px #ffffff10, 0 2px 8px #00000066;
-  --backdrop-art-opacity: 0.55;
   color-scheme: dark;
 }
 
@@ -728,6 +724,18 @@ h2,
 h3 {
   letter-spacing: -0.02em;
 }
+/* Two weights only, 400 and 600; the browser's bold (700) is one too many. */
+b,
+strong,
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+th {
+  font-weight: 600;
+}
 code,
 kbd,
 pre,
@@ -769,25 +777,6 @@ textarea:focus-visible,
   background-color: var(--bg);
   background-image: var(--backdrop-glow);
   background-repeat: no-repeat;
-}
-.app-shell::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  background: var(--backdrop-art) center bottom / max(100%, 1400px) auto no-repeat;
-  opacity: var(--backdrop-art-opacity);
-}
-.app-shell::after {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: var(--grain-opacity);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .2 0 0 0 0 .17 0 0 0 0 .13 0 0 0 .6 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
-  background-size: 160px 160px;
 }
 .app-shell > * {
   position: relative;
@@ -894,7 +883,7 @@ svg {
 }
 .brand-home > strong {
   font-size: var(--text-md);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.02em;
 }
 .brand-mark {
@@ -1019,15 +1008,13 @@ svg {
   min-height: 34px;
   padding: 0 14px;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.3;
   text-decoration: none;
   transition:
     background var(--duration-fast) var(--ease-out),
-    border-color var(--duration-fast) var(--ease-out),
     color var(--duration-fast) var(--ease-out),
-    box-shadow var(--duration-fast) var(--ease-out),
     transform var(--duration-fast) var(--ease-out);
 }
 .primary-button:active:not(:disabled),
@@ -1035,64 +1022,50 @@ svg {
 .small-button:active:not(:disabled) {
   transform: translateY(0.5px) scale(0.985);
 }
+/* One loud button: the accent fill is for the action a view is about. */
 .primary-button,
 .small-button.primary {
   background: var(--accent);
   color: var(--on-accent);
-  border-color: var(--accent);
-  box-shadow:
-    0 1px 2px var(--accent-glow),
-    inset 0 1px 0 #ffffff33;
 }
 .primary-button:hover:not(:disabled),
 .small-button.primary:hover:not(:disabled) {
   background: var(--accent-hover);
-  border-color: var(--accent-hover);
-  box-shadow:
-    var(--shadow-glow),
-    inset 0 1px 0 #ffffff33;
 }
+/* Everything else is quiet: no ground and no edge until the pointer is on it. */
 .secondary-button,
 .small-button {
-  background: linear-gradient(180deg, var(--elevated), var(--surface));
-  color: var(--ink);
-  border-color: var(--line);
-  box-shadow:
-    var(--shadow-sm),
-    inset 0 1px 0 var(--card-highlight);
+  background: transparent;
+  color: var(--ink-soft);
 }
 .secondary-button:hover:not(:disabled),
-.small-button:hover:not(:disabled) {
-  border-color: var(--line-strong);
-  background: linear-gradient(180deg, var(--elevated), var(--sunken));
+.small-button:hover:not(:disabled),
+.secondary-button[aria-pressed="true"],
+.small-button[aria-pressed="true"] {
+  background: var(--fill);
+  color: var(--ink);
 }
 .small-button {
   min-height: 28px;
-  padding: 0 10px;
+  padding: 0 8px;
   font-size: var(--text-xs);
   border-radius: var(--radius-sm);
 }
 .primary-button.danger {
   background: var(--danger);
-  border-color: var(--danger);
   color: var(--on-accent);
-  box-shadow: none;
 }
 .primary-button.danger:hover:not(:disabled) {
   background: var(--danger-ink);
-  border-color: var(--danger-ink);
-  box-shadow: none;
 }
 .small-button.danger,
 .secondary-button.danger {
   color: var(--danger-ink);
-  background: var(--surface);
-  border-color: var(--danger-line);
+  background: transparent;
 }
 .small-button.danger:hover:not(:disabled),
 .secondary-button.danger:hover:not(:disabled) {
   background: var(--danger-soft);
-  border-color: var(--danger-line);
 }
 .text-button {
   display: inline-flex;
@@ -1103,7 +1076,7 @@ svg {
   color: var(--accent-ink);
   padding: 3px 0;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   line-height: 16px;
 }
 .text-button:hover:not(:disabled) {
@@ -1205,7 +1178,7 @@ svg {
   color: var(--accent);
   border-radius: var(--radius-sm);
   font-size: var(--text-sm);
-  font-weight: 650;
+  font-weight: 600;
 }
 .workspace-card select {
   border: 0;
@@ -1330,7 +1303,7 @@ svg {
   height: 28px;
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
-  font-weight: 650;
+  font-weight: 600;
   color: #a47852;
   background: var(--warn-soft);
   border: 1px solid var(--warn-soft);
@@ -1358,7 +1331,7 @@ svg {
   color: var(--ink-soft);
   font-size: var(--text-xs);
   line-height: 16px;
-  font-weight: 550;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
@@ -1459,7 +1432,6 @@ svg {
   gap: 9px;
   width: calc(100% + var(--space-4));
   border: 0;
-  border-top: 1px solid var(--border);
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   margin: 0 calc(var(--space-2) * -1);
   padding: 10px 12px;
@@ -1479,8 +1451,8 @@ svg {
   display: grid;
   place-items: center;
   border-radius: var(--radius-md);
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--muted);
+  background: var(--fill);
 }
 .host-card > .host-card-text {
   flex: 1;
@@ -1489,7 +1461,7 @@ svg {
 .host-card strong {
   font-size: var(--text-sm);
   color: var(--ink);
-  font-weight: 500;
+  font-weight: 400;
 }
 .host-card small {
   display: block;
@@ -1516,9 +1488,9 @@ svg {
   border-radius: 50%;
   background: var(--muted);
 }
+/* Healthy is the quiet case: only a slow or lost host gets a dot. */
 .host-latency.online .host-dot {
-  background: var(--ok);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent);
+  display: none;
 }
 .host-latency.slow {
   color: var(--warn-ink);
@@ -1654,17 +1626,22 @@ svg {
   padding: 0;
   background: none;
   border: 0;
-  color: var(--warn-ink);
+  color: var(--muted);
   font-size: var(--text-xs);
-}
-.statusbar > button {
   cursor: pointer;
 }
 .statusbar > button:hover {
+  color: var(--ink-soft);
   text-decoration: underline;
 }
-.statusbar > button.git-count:not(.due) {
-  color: var(--muted);
+.statusbar > button.git-count.due {
+  color: var(--ink-soft);
+}
+.statusbar > .status-layout {
+  margin-left: -10px;
+}
+.statusbar > .status-layout:empty {
+  display: none;
 }
 .status-agent-count {
   color: var(--muted);
@@ -1811,7 +1788,7 @@ svg {
   min-width: 0;
 }
 .content-toolbar strong {
-  font-weight: 550;
+  font-weight: 600;
 }
 .toolbar-buttons {
   display: flex;
@@ -2347,9 +2324,9 @@ svg {
   max-width: 22vw;
   height: 30px;
   padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-full);
-  background: var(--surface);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
   color: var(--ink-soft);
   font: inherit;
   font-size: var(--text-sm);
@@ -2366,7 +2343,6 @@ svg {
 }
 .app-shell.is-mobile .mobile-branch.worktree {
   color: var(--accent-ink);
-  border-color: var(--accent-line);
 }
 .app-shell.is-mobile .mobile-branch:disabled {
   opacity: 0.55;

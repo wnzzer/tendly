@@ -1134,7 +1134,7 @@ async function setUp() {
   color: inherit;
   font: inherit;
   font-size: var(--text-md);
-  font-weight: 650;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1257,7 +1257,7 @@ async function setUp() {
   height: 18px;
   border-radius: 50%;
   font-size: var(--text-xs);
-  font-weight: 700;
+  font-weight: 600;
 }
 .att-mark.w {
   border: 1px solid var(--warn-line);
@@ -1281,7 +1281,7 @@ async function setUp() {
   align-items: center;
   gap: 6px;
   overflow: hidden;
-  font-weight: 560;
+  font-weight: 600;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -1544,7 +1544,7 @@ async function setUp() {
   background: var(--elevated);
   box-shadow: var(--shadow-sm);
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .dh-close {
   border: 0;
@@ -1571,7 +1571,7 @@ async function setUp() {
   align-items: baseline;
   gap: 8px;
   font-size: var(--text-md);
-  font-weight: 650;
+  font-weight: 600;
 }
 .ov-title {
   min-width: 0;
@@ -1583,7 +1583,7 @@ async function setUp() {
   flex: none;
   color: var(--muted);
   font-size: var(--text-xs);
-  font-weight: 450;
+  font-weight: 400;
 }
 .ov-pct {
   margin-left: auto;
@@ -1758,7 +1758,7 @@ async function setUp() {
 }
 .att-checks-msg {
   color: var(--danger-ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .att-checks-act {
   display: flex;
@@ -1832,7 +1832,7 @@ async function setUp() {
   color: var(--ink);
   font: inherit;
   font-size: var(--text-sm);
-  font-weight: 620;
+  font-weight: 600;
   text-align: left;
   cursor: pointer;
   list-style: none;
@@ -1843,7 +1843,7 @@ async function setUp() {
   margin-left: auto;
   color: var(--muted);
   font-size: var(--text-xs);
-  font-weight: 450;
+  font-weight: 400;
 }
 .gh-c .w {
   color: var(--warn-ink);
@@ -1999,34 +1999,35 @@ async function setUp() {
 .dt.q {
   background: var(--info);
 }
+/* A status is coloured text beside the row's dot, not a filled pill:
+   running = accent, waiting on you = warn, failed = danger. */
 .pill {
-  padding: 0 5px;
-  border-radius: var(--radius-sm);
+  padding: 0;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
 }
-.pill.w {
-  background: var(--warn-soft);
+.pill.w,
+.pill.q {
   color: var(--warn-ink);
 }
 .pill.r {
-  background: var(--ok-soft);
   color: var(--ok-ink);
 }
 .pill.run {
-  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .pill.i {
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
   background: var(--fill);
   color: var(--muted);
+  font-weight: 400;
 }
-.pill.q {
-  background: var(--info-soft);
-  color: var(--info-ink);
+.meta > .pill.i {
+  padding: 0;
+  background: none;
 }
 .pill.d {
-  background: var(--danger-soft);
   color: var(--danger-ink);
 }
 .grp.closed summary::-webkit-details-marker {
@@ -2034,7 +2035,7 @@ async function setUp() {
 }
 .grp.closed .gh {
   color: var(--muted);
-  font-weight: 560;
+  font-weight: 600;
 }
 .drawer-empty {
   padding: 16px 14px;

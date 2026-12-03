@@ -161,13 +161,13 @@ const dash = computed(() =>
 .quota-figure em {
   font-style: normal;
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--muted);
   margin-top: 3px;
 }
 .quota-figure strong {
   font-size: var(--text-xl);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.4px;
   font-variant-numeric: tabular-nums;
 }

@@ -523,7 +523,7 @@ function submitRename() {
   place-items: center;
   flex-shrink: 0;
   width: 16px;
-  color: #c0835a;
+  color: var(--warn-ink);
 }
 .workspace-session-provider.codex {
   color: var(--violet);
@@ -535,7 +535,7 @@ function submitRename() {
   flex: 1;
   min-width: 0;
   font-size: var(--text-sm);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink);
   line-height: 18px;
   white-space: nowrap;
@@ -563,7 +563,7 @@ function submitRename() {
 }
 .workspace-session-meta > svg {
   flex: none;
-  color: #ad8d60;
+  color: var(--muted);
 }
 .workspace-session-meta > .state-dot {
   width: 7px;
@@ -676,7 +676,7 @@ function submitRename() {
   color: var(--info);
 }
 .session-archive-action > svg {
-  color: #ad8d60;
+  color: var(--muted);
 }
 .archived .session-archive-action > svg {
   color: var(--ok-ink);
@@ -706,7 +706,7 @@ function submitRename() {
   padding: 2px 5px;
   font-size: var(--text-xs);
   line-height: 14px;
-  color: #9c875f;
+  color: var(--muted);
 }
 .session-rename-action > svg {
   color: var(--info);
@@ -809,7 +809,7 @@ function submitRename() {
   text-overflow: ellipsis;
 }
 .session-archive-quick > svg {
-  color: #ad8d60;
+  color: var(--muted);
 }
 .sidebar-session-row {
   position: relative;

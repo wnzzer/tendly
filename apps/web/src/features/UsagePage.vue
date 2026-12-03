@@ -870,7 +870,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 }
 .quota-amount strong {
   font-size: var(--text-base);
-  font-weight: 650;
+  font-weight: 600;
   color: var(--ink);
 }
 .quota-amount em {
@@ -975,13 +975,18 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   box-shadow: var(--shadow-card);
   min-width: 0;
 }
+/* A label keeps to one line ("预估费用", not "预估费/用"); the change moves under it when the tile is narrow. */
 .tile header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
-  gap: 8px;
+  gap: 2px 8px;
   font-size: var(--text-xs);
   color: var(--muted);
+}
+.tile header span {
+  white-space: nowrap;
 }
 .tile header small {
   font-size: var(--text-xs);
@@ -990,18 +995,12 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 }
 .tile strong {
   font-size: var(--text-2xl);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.4px;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.tile.cost strong {
-  color: var(--ok);
-}
-.tile.time strong {
-  color: var(--info);
 }
 .tile.quiet strong {
   color: var(--muted);
@@ -1211,7 +1210,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 }
 .table th {
   text-align: left;
-  font-weight: 500;
+  font-weight: 400;
   font-size: var(--text-xs);
   color: var(--muted);
   padding: 0 8px 6px;
@@ -1327,7 +1326,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   color: inherit;
 }
 .projects strong {
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;

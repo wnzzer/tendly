@@ -643,6 +643,21 @@ watch(
   },
   { immediate: true },
 );
+/** How the keys work here, as the message box's tooltip rather than a line under it. */
+const keyHint = computed(() =>
+  [
+    t(
+      view.value.turn === "running"
+        ? steers.value
+          ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
+          : "Enter sends after this turn · Shift+Enter for a new line"
+        : "Enter to send · Shift+Enter for a new line · Esc to dismiss or cancel",
+    ),
+    t(
+      "Ctrl / ⌘ Enter also sends. Esc closes menus first; in the message box it cancels the active reply, not the session.",
+    ),
+  ].join("\n"),
+);
 const ringUsage = computed(() => measuredUsage(view.value.usage, modelContext.value));
 const currentModelEntry = computed(() => models.value.find(entry => entry.id === currentModel.value));
 const canPickModel = computed(
@@ -2795,6 +2810,7 @@ function keydown(event: KeyboardEvent) {
           :enterkeyhint="touchFirst ? 'enter' : undefined"
           v-model="draft.text"
           :aria-label="t('Message your agent')"
+          :title="keyHint"
           :placeholder="
             booting
               ? t('{provider} is starting — you can already type…', { provider: providerLabel(session.provider) })
@@ -2945,7 +2961,14 @@ function keydown(event: KeyboardEvent) {
               @pick="pickPermission"
             />
           </div>
-          <template v-if="view.turn === 'running' && canQueue"
+          <span class="chat-usage"
+            ><ContextRing :usage="ringUsage" /><span
+              v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined"
+              >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
+            ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
+              t("{count} input tokens", { count: view.usage.input_tokens })
+            }}</span></span
+          ><template v-if="view.turn === 'running' && canQueue"
             ><button
               type="button"
               class="chat-send chat-steer-send"
@@ -2997,30 +3020,6 @@ function keydown(event: KeyboardEvent) {
             ↑
           </button>
         </div>
-        <footer>
-          <span
-            :title="
-              t(
-                'Ctrl / ⌘ Enter also sends. Esc closes menus first; in the message box it cancels the active reply, not the session.',
-              )
-            "
-            >{{
-              t(
-                view.turn === "running"
-                  ? steers
-                    ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
-                    : "Enter sends after this turn · Shift+Enter for a new line"
-                  : "Enter to send · Shift+Enter for a new line · Esc to dismiss or cancel",
-              )
-            }}</span><span class="chat-usage"
-            ><ContextRing :usage="ringUsage" /><span
-              v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined"
-              >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
-            ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
-              t("{count} input tokens", { count: view.usage.input_tokens })
-            }}</span></span
-          >
-        </footer>
       </form>
     </div>
     <TaskReviewDialog v-if="reviewing" :session="session" @close="reviewing = false" @done="taskDone" />
@@ -3161,7 +3160,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-welcome h3 {
   font-size: var(--text-2xl);
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: -0.6px;
   margin: 0 0 10px;
 }
@@ -3247,7 +3246,7 @@ function keydown(event: KeyboardEvent) {
   display: none;
 }
 .chat-tool strong {
-  font: 500 var(--text-xs)/1.4 var(--mono);
+  font: 400 var(--text-xs)/1.4 var(--mono);
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -3639,15 +3638,6 @@ function keydown(event: KeyboardEvent) {
   background: var(--danger);
   font-size: var(--text-xl);
 }
-.chat-composer footer {
-  display: flex;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: var(--text-xs);
-  color: var(--muted);
-  margin: 7px 4px 0;
-}
 .chat-endpoint-confirm {
   padding: 12px;
   border: 1px solid var(--warn-line);
@@ -3707,9 +3697,6 @@ function keydown(event: KeyboardEvent) {
   .chat-endpoint {
     max-width: 52%;
   }
-  .chat-composer footer {
-    font-size: var(--text-xs);
-  }
   .chat-message :deep(.chat-markdown) {
     font-size: var(--text-base);
   }
@@ -3739,7 +3726,6 @@ function keydown(event: KeyboardEvent) {
   margin-top: 16px;
   line-height: 1.8;
 }
-.chat-composer footer,
 .chat-tool small,
 .chat-history-notice,
 .chat-heading small {
@@ -3750,6 +3736,16 @@ function keydown(event: KeyboardEvent) {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.chat-composer-controls > .chat-usage:has(*) ~ .chat-send {
+  margin-left: 0;
+}
+.chat-composer.is-phone .chat-usage {
+  display: none;
 }
 .chat-commands {
   display: flex;
@@ -3791,20 +3787,18 @@ function keydown(event: KeyboardEvent) {
   height: 40px;
   display: grid;
   place-items: center;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--radius-full);
-  background: var(--surface);
+  background: transparent;
   color: var(--ink-soft);
   cursor: pointer;
   transition:
     background var(--duration-fast),
-    color var(--duration-fast),
-    border-color var(--duration-fast);
+    color var(--duration-fast);
 }
 .chat-attach:hover:not(:disabled) {
   background: var(--fill);
   color: var(--ink);
-  border-color: var(--line-strong);
 }
 .chat-attachments {
   list-style: none;
@@ -3890,7 +3884,7 @@ function keydown(event: KeyboardEvent) {
   gap: 8px;
 }
 .chat-mentions strong {
-  font-weight: 550;
+  font-weight: 600;
   flex-shrink: 0;
 }
 .chat-mentions small {
@@ -4240,12 +4234,9 @@ function keydown(event: KeyboardEvent) {
   line-height: 1.7;
 }
 
+/* Focus is a slightly firmer edge, not an accent ring: the caret already says where typing goes. */
 .chat-composer:focus-within {
-  border-color: var(--focus);
-  box-shadow:
-    0 0 0 3px var(--accent-soft),
-    var(--shadow-lg),
-    inset 0 1px 0 var(--card-highlight);
+  border-color: var(--line-strong);
 }
 .chat-composer > textarea {
   font-size: var(--text-md);
@@ -4400,11 +4391,6 @@ function keydown(event: KeyboardEvent) {
 .chat-stop {
   font-size: var(--text-md);
 }
-.chat-composer footer {
-  margin: 3px 2px 0;
-  font-size: var(--text-xs);
-  line-height: 1.25;
-}
 
 /* Width controls layout; it does not decide how the controls are pointed at. A
    narrow pane on a desktop is still a mouse, so only spacing changes here. */
@@ -4423,11 +4409,6 @@ function keydown(event: KeyboardEvent) {
 
   .chat-endpoint {
     max-width: 52%;
-  }
-  .chat-composer footer {
-    margin-top: 5px;
-    font-size: var(--text-xs);
-    line-height: 1.4;
   }
 }
 
@@ -4621,7 +4602,7 @@ function keydown(event: KeyboardEvent) {
   position: relative;
   background: linear-gradient(140deg, var(--surface) 0%, var(--accent-soft) 55%, var(--violet-soft) 100%);
   box-shadow:
-    0 10px 30px #0c837622,
+    0 10px 30px var(--accent-glow),
     inset 0 0 0 1px #ffffffb0;
   animation: chat-float 6s ease-in-out infinite;
 }
@@ -4662,31 +4643,25 @@ function keydown(event: KeyboardEvent) {
   margin: 24px auto 0;
   text-align: left;
 }
+/* Starters sit on a tier of their own, no edge or lift: a fill says "pick me". */
 .chat-starters button {
   display: flex;
   align-items: flex-start;
   gap: 11px;
   padding: 12px 13px;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
-  backdrop-filter: blur(4px);
+  background: var(--sunken);
   color: var(--ink);
   cursor: pointer;
   font: inherit;
   text-align: left;
-  box-shadow: var(--shadow-sm);
-  transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease,
-    border-color 0.18s ease;
+  transition: background 0.18s ease;
   animation: chat-starter-in 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
   animation-delay: var(--starter-delay);
 }
 .chat-starters button:hover {
-  transform: translateY(-2px);
-  border-color: var(--teal-line);
-  box-shadow: var(--shadow-lg);
+  background: var(--fill);
 }
 .chat-starters strong {
   display: block;
@@ -4752,7 +4727,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-endpoint-target {
   margin-left: 8px;
-  font-weight: 500;
+  font-weight: 400;
 }
 .chat-endpoint-target > .balance-badge {
   margin-left: 6px;
@@ -5085,7 +5060,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-steer-more nav strong {
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .chat-steer-more nav small {
@@ -5144,9 +5119,6 @@ function keydown(event: KeyboardEvent) {
   .chat-chip-strip > .chat-endpoint:has(.balance-badge) {
     max-width: 230px !important;
   }
-  .chat-composer footer {
-    display: none;
-  }
   .chat-composer-controls > .chat-send {
     margin-left: 0;
   }
@@ -5192,9 +5164,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer.is-phone .chat-composer-controls {
   gap: 4px;
   align-items: center;
-}
-.chat-composer.is-phone footer {
-  display: none;
 }
 .chat-composer.is-phone .chat-attach {
   width: 40px;
@@ -5356,7 +5325,7 @@ function keydown(event: KeyboardEvent) {
 .chat-pane.is-phone .chat-tool > summary strong,
 .chat-pane.is-phone .chat-tool-run > summary strong {
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink-soft);
   white-space: nowrap;
   overflow: hidden;
@@ -5462,7 +5431,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-pane:not(.is-phone) .chat-tool-run > summary strong {
   font-size: var(--text-sm);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink-soft);
 }
 .chat-pane:not(.is-phone) .chat-tool[open],
@@ -5490,13 +5459,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer:not(.is-phone) {
   margin-inline: max(16px, calc((100% - 860px) / 2));
 }
-.chat-composer:not(.is-phone) footer > span:first-child {
-  opacity: 0;
-  transition: opacity var(--duration-normal);
-}
-.chat-composer:not(.is-phone):focus-within footer > span:first-child {
-  opacity: 1;
-}
 .chat-native-note {
   display: flex;
   flex-wrap: wrap;
@@ -5518,7 +5480,7 @@ function keydown(event: KeyboardEvent) {
   min-height: 36px;
   padding: 0 16px;
   border-radius: var(--radius-md);
-  font-weight: 550;
+  font-weight: 600;
 }
 .chat-approval-record {
   display: flex;

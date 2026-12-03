@@ -179,7 +179,7 @@ function select(next: SettingsSection) {
 }
 .settings-nav-item strong {
   font-size: var(--text-md);
-  font-weight: 550;
+  font-weight: 600;
   color: inherit;
 }
 .settings-nav-item:focus-visible {
