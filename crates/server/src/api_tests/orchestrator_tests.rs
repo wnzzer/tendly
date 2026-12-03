@@ -356,7 +356,7 @@ async fn cancelling_leaves_delivered_work_and_closes_the_rest() {
     assert_eq!(view["tickets"][1]["stage"], "cancelled");
 }
 
-fn git(repo: &std::path::Path, args: &[&str]) {
+pub(super) fn git(repo: &std::path::Path, args: &[&str]) {
     assert!(
         Command::new("git")
             .args(args)
@@ -367,7 +367,7 @@ fn git(repo: &std::path::Path, args: &[&str]) {
     );
 }
 
-fn token_of(f: &Fixture, id: Uuid) -> String {
+pub(super) fn token_of(f: &Fixture, id: Uuid) -> String {
     let session = f.state.store.get_session(id).unwrap().unwrap();
     let cwd = session
         .checkout_path
@@ -377,7 +377,7 @@ fn token_of(f: &Fixture, id: Uuid) -> String {
     launch::build(&f.state, &session, cwd).unwrap().env["TENDLY_AGENT_TOKEN"].clone()
 }
 
-async fn view_of(f: &Fixture, requirement: &str) -> Value {
+pub(super) async fn view_of(f: &Fixture, requirement: &str) -> Value {
     call(
         f.app(),
         "GET",
@@ -812,9 +812,9 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
         json!({ "label": "Cmd not found", "kind": "command", "run": "unset -f command_not_found_handle 2>/dev/null; tendly-no-such-command-xyz" }),
         #[cfg(unix)]
         json!({
-            "label": "Corepack shim",
+            "label": "No corepack shim",
             "kind": "command",
-            "run": "case \":$PATH:\" in *corepack-shims:*) echo shim-on-path;; *) exit 1;; esac",
+            "run": "case \":$PATH:\" in *corepack-shims:*) exit 1;; *) echo no-shim;; esac",
         }),
     ];
 
@@ -964,9 +964,12 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
                     && !out.contains("no job control")),
             "{ac:?}"
         );
-        // 9: a project pinning pnpm through corepack finds the shim on PATH.
+        // 9: no tool-specific PATH patch: a pinned pnpm gets no corepack
+        // shim; a missing tool is the verifier's to triage.
         assert_eq!(ac[9]["status"], "passed", "{ac:?}");
-        assert_eq!(ac[9]["output"], "shim-on-path", "{ac:?}");
+        assert_eq!(ac[9]["output"], "no-shim", "{ac:?}");
+        // Tendly decided each of them, by exit code or file.
+        assert!(ac.iter().all(|c| c["judged_by"] == "tendly"), "{ac:?}");
     }
 
     // Manual tick on a failed command records manual = true; unticking clears it.
@@ -981,6 +984,7 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
     assert_eq!(ticked["tickets"][0]["acceptance"][1]["met"], true);
     assert_eq!(ticked["tickets"][0]["acceptance"][1]["manual"], true);
     assert_eq!(ticked["tickets"][0]["acceptance"][1]["status"], "passed");
+    assert_eq!(ticked["tickets"][0]["acceptance"][1]["judged_by"], "person");
 
     // Force-accept overrides all remaining unmet checks as manual and delivers the ticket.
     let (code, forced) = call(

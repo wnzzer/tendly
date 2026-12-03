@@ -15,6 +15,18 @@ export type ReportState = "progress" | "waiting" | "ready" | "blocked" | "failed
 
 export type AcceptanceStatus = "pending" | "running" | "passed" | "failed";
 
+/** Who decided a condition's state: Tendly (exit code, file), the verifier (a review), or the person. */
+export type Judge = "tendly" | "verifier" | "person";
+export type Verdict = "pass" | "blocking" | "environment" | "real_failure";
+
+export interface VerifierNote {
+  session_id: string;
+  verdict: Verdict;
+  summary: string;
+  issues?: string[];
+  at: string;
+}
+
 export interface Acceptance {
   label: string;
   kind: "command" | "file" | "person" | "review";
@@ -26,6 +38,11 @@ export interface Acceptance {
   checked_at?: string | null;
   output?: string | null;
   manual?: boolean;
+  judged_by?: Judge | null;
+  /** The equivalent command Tendly runs instead, as the verifier proposed it. */
+  run_as?: string | null;
+  verifier?: VerifierNote | null;
+  reruns?: number;
 }
 
 export interface Report {
@@ -115,6 +132,9 @@ export interface Ticket {
   restarts?: TicketRestart[];
   /** A queued ticket whose endpoint is held: it starts when the hold ends. */
   held_endpoint?: EndpointHold | null;
+  /** Its verifier session, once one reviewed or triaged it. */
+  verifier_session_id?: string | null;
+  verifier_activity?: string;
 }
 
 export interface Requirement {
@@ -511,9 +531,22 @@ export function acceptanceSummary(conditions: readonly Acceptance[]) {
   return { met, total: conditions.length, running, failed, pending, blocking };
 }
 
+/**
+ * Who decided a condition's current state. Rows from before the server said
+ * so: a manual override or a person condition is the person's, a met command
+ * or file Tendly's; an undecided condition has no judge.
+ */
+export function conditionJudge(condition: Acceptance): Judge | null {
+  if (condition.judged_by) return condition.judged_by;
+  if (condition.manual || (condition.kind === "person" && condition.met)) return "person";
+  if ((condition.kind === "command" || condition.kind === "file") && acceptanceStatus(condition) !== "pending")
+    return acceptanceStatus(condition) === "running" ? null : "tendly";
+  return null;
+}
+
 /** Short command or path detail for an automated acceptance condition. */
 export function acceptanceDetail(condition: Acceptance): string {
-  if (condition.kind === "command") return condition.run ?? "";
+  if (condition.kind === "command") return condition.run_as ?? condition.run ?? "";
   if (condition.kind === "file") return condition.path ?? "";
   return "";
 }

@@ -175,6 +175,7 @@ pub async fn pass(state: &AppState) {
     if let Err(error) = deliver(state).await {
         tracing::warn!("scheduler could not deliver reports: {}", error.message);
     }
+    crate::verifier::deliver(state).await;
 }
 
 /// What still holds a ticket back from starting, if anything.
@@ -436,7 +437,10 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
                 AcceptanceCheck::Command { run } => format!(" (`{run}` exits 0)"),
                 AcceptanceCheck::File { path } => format!(" ({path} exists)"),
                 AcceptanceCheck::Person => " (the person confirms)".to_owned(),
-                AcceptanceCheck::Review => " (a review finds nothing blocking)".to_owned(),
+                AcceptanceCheck::Review => {
+                    " (a verifier on another client reviews your diff and finds nothing blocking)"
+                        .to_owned()
+                }
             };
             message.push_str(&format!("- {}{how}\n", condition.label));
         }
@@ -453,6 +457,8 @@ pub struct FailedCheckItem {
     pub label: String,
     pub detail: String,
     pub output: Option<String>,
+    /// What the verifier concluded about it, when it triaged or reviewed it.
+    pub analysis: Option<String>,
 }
 
 /// Failed acceptance checks for a ticket or requirement, waiting for the brain's
@@ -484,7 +490,8 @@ fn check_failures<T>(
 }
 
 /// Queue a check-failure notice for `brain_session_id` and wake the scheduler.
-/// Replaces any earlier undelivered notice for the same ticket or requirement.
+/// Merges into any earlier undelivered notice for the same ticket or
+/// requirement, a condition's newer failure replacing its older one.
 pub fn notify_check_failures(mut notice: CheckFailureNotice) {
     if notice.failures.is_empty() {
         return;
@@ -492,9 +499,20 @@ pub fn notify_check_failures(mut notice: CheckFailureNotice) {
     notice.id = NEXT_NOTICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     check_failures(|all| {
         let entry = all.entry(notice.brain_session_id).or_default();
-        entry.retain(|existing| {
-            !(existing.ticket_id == notice.ticket_id && existing.title == notice.title)
-        });
+        // One notice per ticket or requirement: a newer word on a condition
+        // replaces the older, other conditions' failures stay.
+        if let Some(position) = entry.iter().position(|existing| {
+            existing.ticket_id == notice.ticket_id && existing.title == notice.title
+        }) {
+            let earlier = entry.remove(position);
+            let mut failures: Vec<FailedCheckItem> = earlier
+                .failures
+                .into_iter()
+                .filter(|old| !notice.failures.iter().any(|new| new.label == old.label))
+                .collect();
+            failures.append(&mut notice.failures);
+            notice.failures = failures;
+        }
         entry.push(notice);
     });
     wake();
@@ -514,8 +532,10 @@ pub async fn reported(
     if report == ReportState::Ready {
         let _change = CHANGES.lock().await;
         if let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
-            && ticket.stage == TicketStage::Running
+            && matches!(ticket.stage, TicketStage::Running | TicketStage::Review)
         {
+            // Ready again while it waits: the work changed, so its unmet
+            // conditions are checked again.
             ticket.stage = TicketStage::Review;
             ticket.updated_at = Utc::now();
             let id = ticket.id;
@@ -525,6 +545,7 @@ pub async fn reported(
     }
     if let Some(ticket_id) = ready_ticket {
         crate::orchestrator::evaluate_ticket(state, ticket_id, false).await?;
+        crate::verifier::review(state, ticket_id).await;
     }
     wake();
     Ok(())
@@ -613,6 +634,15 @@ fn format_failed_item(item: &FailedCheckItem) -> String {
         };
         line.push_str(":\n    ");
         line.push_str(&tail.replace('\n', "\n    "));
+    }
+    if let Some(analysis) = item
+        .analysis
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        line.push_str("\n  Verifier: ");
+        line.push_str(&analysis.replace('\n', "\n    "));
     }
     line
 }

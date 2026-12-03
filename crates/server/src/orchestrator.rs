@@ -21,7 +21,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, AcceptanceStatus, Deliverable, ProviderKind, ReportState,
+    Acceptance, AcceptanceCheck, AcceptanceStatus, Deliverable, Judge, ProviderKind, ReportState,
     Requirement, RequirementId, RequirementStatus, Session, SessionId, Ticket, TicketId,
     TicketStage,
 };
@@ -42,7 +42,7 @@ const CHECK_OUTPUT_TAIL: usize = 4_096;
 const COMMAND_NOT_FOUND: i32 = 127;
 const COMMAND_NOT_FOUND_HINT: &str = "Exit code 127 means the shell could not find a command. \
 That is usually the environment the check runs in (Tendly's shell and PATH), not the code: \
-make the command available there, or use Accept anyway if the work is otherwise done.";
+the verifier triages it, and Accept anyway stays open if the work is otherwise done.";
 
 /// One change to the ledger at a time: each reads a requirement, decides and
 /// writes it back, and the brain and the person may act at once.
@@ -448,7 +448,12 @@ fn critical_path(tickets: &[Ticket]) -> (Vec<String>, Vec<String>) {
 fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
     let running = is_check_running(target);
     for condition in conditions {
-        if condition.status == AcceptanceStatus::Running && !running {
+        // A review stays running while its verifier works on it; a command
+        // or file whose runner is gone (a restart) did not finish.
+        if condition.status == AcceptanceStatus::Running
+            && !running
+            && condition.check != AcceptanceCheck::Review
+        {
             condition.status = if condition.met {
                 AcceptanceStatus::Passed
             } else {
@@ -526,6 +531,10 @@ async fn person_view(
         entry["checkout_path"] = json!(worker.as_ref().and_then(|s| s.checkout_path.as_deref()));
         entry["checkout_branch"] =
             json!(worker.as_ref().and_then(|s| s.checkout_branch.as_deref()));
+        if let Some(verifier) = crate::verifier::session_of(state, ticket).await {
+            entry["verifier_session_id"] = json!(verifier);
+            entry["verifier_activity"] = json!(crate::agent_sessions::activity(state, verifier));
+        }
     }
     Ok(view)
 }
@@ -545,7 +554,10 @@ fn summary_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     })
 }
 
-async fn load(state: &AppState, id: RequirementId) -> Result<(Requirement, Vec<Ticket>), ApiError> {
+pub(crate) async fn load(
+    state: &AppState,
+    id: RequirementId,
+) -> Result<(Requirement, Vec<Ticket>), ApiError> {
     let requirement = db(state, move |store| store.requirement(id))
         .await?
         .ok_or_else(|| ApiError::missing("Requirement"))?;
@@ -566,13 +578,13 @@ async fn owned(
     Ok((requirement, tickets))
 }
 
-async fn ticket_record(state: &AppState, id: TicketId) -> Result<Ticket, ApiError> {
+pub(crate) async fn ticket_record(state: &AppState, id: TicketId) -> Result<Ticket, ApiError> {
     db(state, move |store| store.ticket(id))
         .await?
         .ok_or_else(|| ApiError::missing("Ticket"))
 }
 
-async fn save_ticket(state: &AppState, mut ticket: Ticket) -> Result<Ticket, ApiError> {
+pub(crate) async fn save_ticket(state: &AppState, mut ticket: Ticket) -> Result<Ticket, ApiError> {
     ticket.updated_at = Utc::now();
     let saved = ticket.clone();
     db(state, move |store| store.update_ticket(&ticket)).await?;
@@ -1432,6 +1444,7 @@ fn tick(conditions: &mut [Acceptance], index: usize, met: bool) -> Result<(), Ap
         AcceptanceStatus::Pending
     };
     condition.manual = met && condition.check != AcceptanceCheck::Person;
+    condition.judged_by = met.then_some(Judge::Person);
     if met {
         condition.checked_at = Some(now);
     }
@@ -1507,6 +1520,7 @@ async fn accept(
                 condition.met_at = Some(now);
                 condition.status = AcceptanceStatus::Passed;
                 condition.checked_at = Some(now);
+                condition.judged_by = Some(Judge::Person);
                 if condition.check != AcceptanceCheck::Person {
                     condition.manual = true;
                 }
@@ -1564,6 +1578,7 @@ async fn recheck_ticket(
         ticket.requirement_id
     };
     evaluate_ticket(&state, id, true).await?;
+    crate::verifier::review(&state, id).await;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement_id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
@@ -1586,6 +1601,25 @@ async fn recheck_requirement(
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// A condition was met outside a check run (the verifier's review): deliver
+/// the ticket if that was the last, and what follows from it.
+pub(crate) async fn condition_met(state: &AppState, ticket: Ticket) -> Result<(), ApiError> {
+    let requirement = ticket.requirement_id;
+    let delivered = {
+        let _change = CHANGES.lock().await;
+        let current = ticket_record(state, ticket.id).await?;
+        let delivered = deliver_if_met(state, current).await?;
+        if delivered {
+            settle(state, requirement).await?;
+        }
+        delivered
+    };
+    if delivered {
+        maybe_evaluate_requirement(state, requirement).await?;
+    }
+    Ok(())
 }
 
 async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, ApiError> {
@@ -1640,8 +1674,6 @@ struct CheckContext {
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     env_remove: Vec<String>,
-    /// Directories added to the end of `PATH` once the shell's profile ran.
-    path_append: Vec<PathBuf>,
 }
 
 fn build_check_env(
@@ -1703,33 +1735,16 @@ fn build_check_env(
         )?;
         spec.env_remove.retain(|key| !spec.env.contains_key(key));
         return Ok(CheckContext {
-            path_append: corepack_path(state, &spec.cwd),
             cwd: spec.cwd,
             env: spec.env,
             env_remove: spec.env_remove,
         });
     }
     Ok(CheckContext {
-        path_append: corepack_path(state, cwd),
         cwd: cwd.to_path_buf(),
         env,
         env_remove,
     })
-}
-
-/// A project pinning pnpm or yarn through corepack runs it as `corepack pnpm`
-/// where nobody ran `corepack enable`, as the person's agents do; a check
-/// written as plain `pnpm` finds it through a shim at the end of `PATH`.
-fn corepack_path(state: &AppState, cwd: &FsPath) -> Vec<PathBuf> {
-    #[cfg(unix)]
-    if let Some(name) = crate::user_shell::pinned_package_manager(cwd) {
-        match crate::user_shell::corepack_shims(&state.state_dir, name) {
-            Ok(dir) => return vec![dir],
-            Err(error) => tracing::warn!(%error, "could not write the corepack shim"),
-        }
-    }
-    let _ = (state, cwd);
-    Vec::new()
 }
 
 async fn ticket_check_context(state: &AppState, ticket: &Ticket) -> Result<CheckContext, ApiError> {
@@ -1864,11 +1879,7 @@ async fn run_shell_check(
     timeout: Duration,
 ) -> (bool, Option<String>) {
     let shell = crate::user_shell::shell();
-    let run = format!(
-        "{}{run}",
-        crate::user_shell::append_path(&shell, &ctx.path_append)
-    );
-    let mut std_cmd = crate::user_shell::command(&shell, &run);
+    let mut std_cmd = crate::user_shell::command(&shell, run);
     tendly_runtime::process::own_group(&mut std_cmd);
     let mut process = tokio::process::Command::from(std_cmd);
     for key in &ctx.env_remove {
@@ -1996,7 +2007,10 @@ pub async fn evaluate_ticket(
             }
             match &condition.check {
                 AcceptanceCheck::File { path } => files.push((index, path.clone())),
-                AcceptanceCheck::Command { run } => cmds.push((index, run.clone())),
+                AcceptanceCheck::Command { run } => cmds.push((
+                    index,
+                    condition.run_as.clone().unwrap_or_else(|| run.clone()),
+                )),
                 AcceptanceCheck::Person | AcceptanceCheck::Review => {}
             }
         }
@@ -2036,11 +2050,13 @@ pub async fn evaluate_ticket(
                         cond.met_at = None;
                         cond.status = AcceptanceStatus::Failed;
                         cond.checked_at = Some(now);
+                        cond.judged_by = Some(Judge::Tendly);
                         cond.output = Some(reason.clone());
                         failed.push(crate::scheduler::FailedCheckItem {
                             label: cond.label.clone(),
                             detail: check_detail(&cond.check),
                             output: cond.output.clone(),
+                            analysis: None,
                         });
                     }
                 }
@@ -2104,12 +2120,14 @@ pub async fn evaluate_ticket(
                     AcceptanceStatus::Failed
                 };
                 cond.checked_at = Some(now);
+                cond.judged_by = Some(Judge::Tendly);
                 cond.output = output;
                 if !passed {
                     failed_files.push(crate::scheduler::FailedCheckItem {
                         label: cond.label.clone(),
                         detail: check_detail(&cond.check),
                         output: cond.output.clone(),
+                        analysis: None,
                     });
                 }
             }
@@ -2124,6 +2142,8 @@ pub async fn evaluate_ticket(
                         cond.met = false;
                         cond.met_at = None;
                     }
+                    // A new round: the verifier may ask for reruns again.
+                    cond.reruns = 0;
                     cond.status = AcceptanceStatus::Running;
                     to_spawn.push((index, run));
                 }
@@ -2171,52 +2191,16 @@ pub async fn evaluate_ticket(
         let ticket_title = ticket.title.clone();
         let ticket_provider = ticket.provider;
         tokio::spawn(async move {
-            let _guard = CheckGuard(CheckTarget::Ticket(ticket_id));
-            let mut failed_items = file_failures;
+            let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
+            let mut failed_commands = Vec::new();
             for (index, run) in spawn_commands {
-                let timeout = crate::scheduler::check_timeout(&state);
-                let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
-                let keep_going = {
-                    let _change = CHANGES.lock().await;
-                    let Ok(Some(mut current)) =
-                        db(&state, move |store| store.ticket(ticket_id)).await
-                    else {
-                        return;
-                    };
-                    if matches!(
-                        current.stage,
-                        TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
-                    ) {
-                        return;
-                    }
-                    let now = Utc::now();
-                    if let Some(cond) = current.acceptance.get_mut(index)
-                        && !cond.manual
-                    {
-                        cond.met = passed;
-                        cond.met_at = passed.then_some(now);
-                        cond.status = if passed {
-                            AcceptanceStatus::Passed
-                        } else {
-                            AcceptanceStatus::Failed
-                        };
-                        cond.checked_at = Some(now);
-                        cond.output = output;
-                        if !passed {
-                            failed_items.push(crate::scheduler::FailedCheckItem {
-                                label: cond.label.clone(),
-                                detail: check_detail(&cond.check),
-                                output: cond.output.clone(),
-                            });
-                        }
-                    }
-                    let _ = save_ticket(&state, current).await;
-                    true
-                };
-                if !keep_going {
-                    return;
+                match run_and_record(&state, ticket_id, &ctx, index, &run).await {
+                    None => return,
+                    Some(false) => failed_commands.push(index),
+                    Some(true) => {}
                 }
             }
+            drop(guard);
             let delivered = {
                 let _change = CHANGES.lock().await;
                 let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
@@ -2231,21 +2215,153 @@ pub async fn evaluate_ticket(
             };
             if delivered {
                 let _ = maybe_evaluate_requirement(&state, requirement_id).await;
-            } else if !failed_items.is_empty() {
-                crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
-                    id: 0,
-                    brain_session_id: brain_id,
-                    ticket_id: Some(ticket_id),
-                    key: Some(ticket_key),
-                    title: ticket_title,
-                    provider: Some(ticket_provider),
-                    failures: failed_items,
-                });
+            } else if !file_failures.is_empty() || !failed_commands.is_empty() {
+                // A failed command goes to the verifier to triage first; what
+                // it cannot take reaches the brain now.
+                let untriaged = crate::verifier::triage(&state, ticket_id, &failed_commands).await;
+                let mut failures = file_failures;
+                failures.extend(untriaged);
+                if !failures.is_empty() {
+                    crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
+                        id: 0,
+                        brain_session_id: brain_id,
+                        ticket_id: Some(ticket_id),
+                        key: Some(ticket_key),
+                        title: ticket_title,
+                        provider: Some(ticket_provider),
+                        failures,
+                    });
+                }
             }
             crate::scheduler::wake();
         });
     }
 
+    Ok(())
+}
+
+/// Run one command condition of a ticket and record what its exit code says,
+/// as Tendly decided it. `None` when the ticket closed meanwhile; the
+/// person's own decision on the condition stands over the result.
+async fn run_and_record(
+    state: &AppState,
+    ticket_id: TicketId,
+    ctx: &CheckContext,
+    index: usize,
+    run: &str,
+) -> Option<bool> {
+    let timeout = crate::scheduler::check_timeout(state);
+    let (passed, output) = run_shell_check(run, ctx, timeout).await;
+    let _change = CHANGES.lock().await;
+    let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await else {
+        return None;
+    };
+    if matches!(
+        current.stage,
+        TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
+    ) {
+        return None;
+    }
+    let now = Utc::now();
+    let cond = current.acceptance.get_mut(index)?;
+    if cond.manual {
+        return Some(cond.met);
+    }
+    cond.met = passed;
+    cond.met_at = passed.then_some(now);
+    cond.status = if passed {
+        AcceptanceStatus::Passed
+    } else {
+        AcceptanceStatus::Failed
+    };
+    cond.checked_at = Some(now);
+    cond.judged_by = Some(Judge::Tendly);
+    cond.output = output;
+    let _ = save_ticket(state, current).await;
+    Some(passed)
+}
+
+/// The item a failed condition is reported to the brain as, with what the
+/// verifier concluded about it.
+pub(crate) fn failed_item(condition: &Acceptance) -> crate::scheduler::FailedCheckItem {
+    let mut detail = check_detail(&condition.check);
+    if let Some(run_as) = &condition.run_as {
+        detail.push_str(&format!(", run as `{run_as}`"));
+    }
+    crate::scheduler::FailedCheckItem {
+        label: condition.label.clone(),
+        detail,
+        output: condition.output.clone(),
+        analysis: condition.verifier.as_ref().map(|note| {
+            let mut text = format!("{}: {}", note.verdict.as_str(), note.summary);
+            for issue in &note.issues {
+                text.push_str(&format!("\n- {issue}"));
+            }
+            text
+        }),
+    }
+}
+
+/// Run one failed command condition again, as the verifier asked after
+/// preparing the environment. Tendly runs it and reads the exit code exactly
+/// as the first time; the verifier hears back only when it fails again.
+pub(crate) async fn rerun_command(
+    state: &AppState,
+    ticket_id: TicketId,
+    index: usize,
+) -> Result<(), ApiError> {
+    let ticket = ticket_record(state, ticket_id).await?;
+    let run = match ticket.acceptance.get(index) {
+        Some(Acceptance {
+            check: AcceptanceCheck::Command { run },
+            run_as,
+            ..
+        }) => run_as.clone().unwrap_or_else(|| run.clone()),
+        _ => return Err(ApiError::bad("That condition is not a command")),
+    };
+    let ctx = ticket_check_context(state, &ticket).await?;
+    if !try_claim_check(CheckTarget::Ticket(ticket_id)) {
+        return Err(ApiError::conflict(
+            "This ticket's checks are running now; call again when they finish",
+        ));
+    }
+    let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
+    {
+        let _change = CHANGES.lock().await;
+        let mut current = ticket_record(state, ticket_id).await?;
+        if let Some(cond) = current.acceptance.get_mut(index) {
+            cond.status = AcceptanceStatus::Running;
+        }
+        save_ticket(state, current).await?;
+    }
+    let state = state.clone();
+    let requirement_id = ticket.requirement_id;
+    tokio::spawn(async move {
+        let result = run_and_record(&state, ticket_id, &ctx, index, &run).await;
+        drop(guard);
+        match result {
+            None => {}
+            Some(true) => {
+                let delivered = {
+                    let _change = CHANGES.lock().await;
+                    let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
+                    else {
+                        return;
+                    };
+                    let delivered = deliver_if_met(&state, current).await.unwrap_or(false);
+                    if delivered {
+                        let _ = settle(&state, requirement_id).await;
+                    }
+                    delivered
+                };
+                if delivered {
+                    let _ = maybe_evaluate_requirement(&state, requirement_id).await;
+                }
+            }
+            Some(false) => crate::verifier::rerun_failed(&state, ticket_id, index).await,
+        }
+        crate::scheduler::wake();
+    });
     Ok(())
 }
 
@@ -2336,11 +2452,13 @@ pub async fn evaluate_requirement(
                         cond.met_at = None;
                         cond.status = AcceptanceStatus::Failed;
                         cond.checked_at = Some(now);
+                        cond.judged_by = Some(Judge::Tendly);
                         cond.output = Some(reason.clone());
                         failed.push(crate::scheduler::FailedCheckItem {
                             label: cond.label.clone(),
                             detail: check_detail(&cond.check),
                             output: cond.output.clone(),
+                            analysis: None,
                         });
                     }
                 }
@@ -2399,12 +2517,14 @@ pub async fn evaluate_requirement(
                     AcceptanceStatus::Failed
                 };
                 cond.checked_at = Some(now);
+                cond.judged_by = Some(Judge::Tendly);
                 cond.output = output;
                 if !passed {
                     failed_files.push(crate::scheduler::FailedCheckItem {
                         label: cond.label.clone(),
                         detail: check_detail(&cond.check),
                         output: cond.output.clone(),
+                        analysis: None,
                     });
                 }
             }
@@ -2481,6 +2601,7 @@ pub async fn evaluate_requirement(
                             label: cond.label.clone(),
                             detail: check_detail(&cond.check),
                             output: cond.output.clone(),
+                            analysis: None,
                         });
                     }
                 }
@@ -2531,3 +2652,159 @@ async fn needs_person(state: &AppState, ticket: &Ticket) -> Result<bool, ApiErro
     match ticket.stage {
         TicketStage::Queued => return Ok(crate::scheduler::start_error(ticket.id).is_some()),
         TicketStage::Running if ticket.stall.is_some() => return Ok(true),
+        TicketStage::Review | TicketStage::Running => {}
+        _ => return Ok(false),
+    }
+    let Some(session) = ticket.session_id else {
+        return Ok(ticket.stage == TicketStage::Review);
+    };
+    let activity = crate::agent_sessions::activity(state, session);
+    if ticket.stage == TicketStage::Review {
+        return Ok(!matches!(activity, "working" | "starting"));
+    }
+    if activity == "waiting_for_approval" {
+        return Ok(true);
+    }
+    let report = db(state, move |store| store.reports(session, 1))
+        .await?
+        .pop();
+    Ok(report.is_some_and(|report| {
+        matches!(
+            report.state,
+            ReportState::Waiting | ReportState::Blocked | ReportState::Failed
+        )
+    }))
+}
+
+/// Whether a ticket that does not wait for the person counts as running, as
+/// the drawer's "Running" filter has it: a worker in a turn or between turns
+/// having reported, or handed-over work sent back and being worked on. Not a
+/// worker idle after a turn without a report.
+async fn reads_running(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
+    let working = |session| {
+        matches!(
+            crate::agent_sessions::activity(state, session),
+            "working" | "starting"
+        )
+    };
+    match (ticket.stage, ticket.session_id) {
+        (TicketStage::Review, Some(session)) => Ok(working(session)),
+        (TicketStage::Running, None) => Ok(true),
+        (TicketStage::Running, Some(session)) => {
+            if working(session) {
+                return Ok(true);
+            }
+            Ok(!db(state, move |store| store.last_worker_turn(session))
+                .await?
+                .is_some_and(|turn| !turn.reported))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Every brain, with how much it has running and how much waits for the
+/// person, for the sidebar's entry; and the sessions it owns, which the
+/// workspace lists leave out.
+async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let ids = db(&state, |store| {
+        store.sessions_with_role(tendly_domain::AgentRole::Brain)
+    })
+    .await?;
+    let mut brains = Vec::new();
+    for id in ids {
+        let Some(session) = db(&state, move |store| store.get_session(id)).await? else {
+            continue;
+        };
+        let requirements = db(&state, move |store| store.requirements_of(id)).await?;
+        let (mut running, mut waiting) = (0, 0);
+        let mut open = Vec::new();
+        let mut workers = Vec::new();
+        for requirement in requirements {
+            let rid = requirement.id;
+            let tickets = db(&state, move |store| store.tickets_of(rid)).await?;
+            workers.extend(tickets.iter().filter_map(|ticket| ticket.session_id));
+            let mut here = 0;
+            match requirement.status {
+                RequirementStatus::Draft => here += 1,
+                RequirementStatus::Active => {
+                    for ticket in &tickets {
+                        if needs_person(&state, ticket).await? {
+                            here += 1;
+                        } else if reads_running(&state, ticket).await? {
+                            running += 1;
+                        }
+                    }
+                }
+                RequirementStatus::Done | RequirementStatus::Cancelled => continue,
+            }
+            waiting += here;
+            open.push(json!({
+                "id": requirement.id, "title": requirement.title, "status": requirement.status,
+                "progress": progress(&requirement, &tickets), "waiting": here,
+            }));
+        }
+        workers.sort();
+        workers.dedup();
+        brains.push(json!({
+            "session": session, "running": running, "waiting": waiting,
+            "requirements": open, "worker_session_ids": workers,
+        }));
+    }
+    Ok(Json(json!({ "brains": brains })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrainInput {
+    workspace_id: tendly_domain::WorkspaceId,
+    #[serde(default = "default_brain")]
+    provider: ProviderKind,
+    endpoint_profile_id: Option<Uuid>,
+    /** What the person calls it, when there are several. */
+    #[serde(default)]
+    title: Option<String>,
+}
+fn default_brain() -> ProviderKind {
+    ProviderKind::ClaudeCode
+}
+
+/// A new brain: a structured session of a client that can coordinate,
+/// kept, with the role given before it ever starts.
+async fn create_brain(
+    State(state): State<AppState>,
+    Json(input): Json<BrainInput>,
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
+    if !crate::adapters::adapter(input.provider).is_some_and(|client| client.can_coordinate()) {
+        return Err(ApiError::bad(format!(
+            "{} cannot be the brain. Use Claude Code or Codex.",
+            input.provider.label()
+        )));
+    }
+    let endpoint = match input.endpoint_profile_id {
+        Some(id) => id,
+        None => crate::agent_sessions::default_endpoint(&state, input.provider).await?,
+    };
+    let title = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("Super agent")
+        .to_owned();
+    let create: crate::CreateSession = serde_json::from_value(json!({
+        "interaction_mode": "structured",
+        "provider": input.provider,
+        "title": title,
+        "endpoint_profile_id": endpoint,
+        "ephemeral": false,
+    }))
+    .map_err(|error| ApiError::bad(error.to_string()))?;
+    let (_, Json(session)) =
+        crate::create_session(State(state.clone()), Path(input.workspace_id), Json(create)).await?;
+    let id = session.id;
+    db(&state, move |store| {
+        store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))
+    })
+    .await?;
+    Ok((axum::http::StatusCode::CREATED, Json(json!(session))))
+}

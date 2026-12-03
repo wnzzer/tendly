@@ -203,9 +203,13 @@ pub async fn initial_permission(state: &AppState, session: &Session) -> Result<O
     // it does there is reviewed before it is merged (docs/super-agent.md).
     if session.checkout_path.is_some() && permission_modes(&session.provider).contains(&"danger") {
         let id = session.id;
-        if db(state, move |store| store.session_role(id)).await?
-            == Some(tendly_domain::AgentRole::Worker)
-        {
+        // The verifier shares the worker's worktree: it diffs, installs
+        // dependencies and reruns there, and Tendly refuses its verdicts if
+        // the code changed meanwhile.
+        if matches!(
+            db(state, move |store| store.session_role(id)).await?,
+            Some(tendly_domain::AgentRole::Worker | tendly_domain::AgentRole::Verifier)
+        ) {
             return Ok(Some("danger".to_owned()));
         }
     }
