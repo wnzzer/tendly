@@ -61,7 +61,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   danger: "Never ask",
 };
 const PALETTE_LABELS: Record<Palette, string> = {
-  dock: "Dock · cool grey, teal",
+  dock: "Dock · warm paper, teal",
   slate: "Slate · cool grey, blue",
   ember: "Ember · charcoal, coral",
 };
@@ -840,13 +840,15 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   height: 44px;
   border-radius: var(--radius-sm);
   overflow: hidden;
-  --sw-bg: #dde2ea;
-  --sw-surface: #fff;
+  --sw-bg: #e7e2d8;
+  --sw-surface: #fdfcfa;
   --sw-accent: #0f7f70;
-  --sw-side: #f3f5f8;
+  --sw-side: #f5f2ec;
 }
-/* Slate shares the default's cool grey tiers; only the accent differs. */
 .palette-choice[data-palette="slate"] .palette-swatch {
+  --sw-bg: #dde2ea;
+  --sw-side: #f3f5f8;
+  --sw-surface: #fff;
   --sw-accent: #2f6bea;
 }
 .palette-choice[data-palette="ember"] .palette-swatch {

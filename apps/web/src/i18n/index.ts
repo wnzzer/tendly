@@ -1769,7 +1769,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Interface font": "界面字体",
   "Ember · charcoal, coral": "Ember · 炭黑 · 珊瑚红",
   "Slate · cool grey, blue": "Slate · 冷灰 · 蓝",
-  "Dock · cool grey, teal": "Dock · 冷灰 · 青",
+  "Dock · warm paper, teal": "Dock · 暖纸色 · 青",
   Palette: "配色",
   "Interface text": "界面文字",
   "Light or dark": "明暗模式",
