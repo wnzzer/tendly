@@ -29,12 +29,7 @@ function finishSwipe(event: TouchEvent) {
 
 <template>
   <Teleport :to="target ?? 'body'">
-    <div
-      class="ticket-toast-host"
-      :class="{ pane: target, mobile, permission: approval }"
-      role="region"
-      :aria-label="t('Notifications')"
-    >
+    <div class="ticket-toast-host" :class="{ pane: target, mobile }" role="region" :aria-label="t('Notifications')">
       <Transition name="ticket-toast-slide">
         <div
           v-if="updates.length"
@@ -82,10 +77,6 @@ function finishSwipe(event: TouchEvent) {
   position: absolute;
   inset-block-start: var(--space-2);
   z-index: 6;
-}
-.ticket-toast-host.permission {
-  inset-block-start: auto;
-  inset-block-end: calc(var(--space-3) + env(safe-area-inset-bottom));
 }
 .ticket-toast {
   --toast-tone: var(--info-ink);
@@ -184,6 +175,12 @@ function finishSwipe(event: TouchEvent) {
   line-height: 1.25;
   box-shadow: none;
   touch-action: pan-x;
+}
+.mobile .ticket-toast.permission {
+  flex-wrap: nowrap;
+}
+.mobile .ticket-toast-permission {
+  flex-basis: auto;
 }
 .mobile .ticket-toast button {
   min-height: 40px;

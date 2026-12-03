@@ -129,13 +129,17 @@ export function isTicketToastDismissSwipe(start: { x: number; y: number }, end: 
   return rise >= 28 && rise > Math.abs(end.x - start.x);
 }
 
+export function ticketUpdatesOutsideBrain(updates: readonly TicketUpdate[], watchedBrain?: string) {
+  return updates.filter(update => update.brainId !== watchedBrain);
+}
+
 export function newTicketUpdates(
   before: readonly TicketUpdate[],
   after: readonly TicketUpdate[],
   watchedBrain?: string,
 ): TicketUpdate[] {
   const previous = new Map(before.map(update => [update.id, update.kind]));
-  return after.filter(update => update.brainId !== watchedBrain && previous.get(update.id) !== update.kind);
+  return ticketUpdatesOutsideBrain(after, watchedBrain).filter(update => previous.get(update.id) !== update.kind);
 }
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;

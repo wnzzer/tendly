@@ -54,6 +54,7 @@ import {
   ticketNotificationContext,
   ticketToastTarget,
   ticketUpdates,
+  ticketUpdatesOutsideBrain,
   type TicketUpdate,
 } from "./features/ticket-notifications";
 import CommandPalette from "./features/CommandPalette.vue";
@@ -1456,12 +1457,14 @@ onMounted(() => window.addEventListener("keydown", onGlobalKey));
 const ticketLayer = shallowRef<HTMLElement>();
 provide(ticketToastTarget, ticketLayer);
 const ticketQueue = createTicketNoticeQueue();
-const pendingTicketUpdates = ticketQueue.pending;
 const activeBrain = computed(() =>
   route.name === "canvas" && focusedPane.value?.kind === "orchestrator"
     ? paneString(focusedPane.value, "brain_session_id")
     : undefined,
 );
+// Exclude requests already visible in the focused panel, even on the render
+// that switches panes before the queue is reconciled.
+const pendingTicketUpdates = computed(() => ticketUpdatesOutsideBrain(ticketQueue.pending.value, activeBrain.value));
 let lastTicketUpdates: TicketUpdate[] | undefined;
 function openTicketUpdate(update: TicketUpdate) {
   ticketQueue.remove(update.id);

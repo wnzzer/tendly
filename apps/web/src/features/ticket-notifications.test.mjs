@@ -9,6 +9,7 @@ import {
   ticketNoticeCopy,
   ticketNotificationContext,
   ticketUpdates,
+  ticketUpdatesOutsideBrain,
 } from "./ticket-notifications.ts";
 
 const t = (key, values) => translate(key, "zh-CN", values);
@@ -148,4 +149,26 @@ test("approval copy names the native command and requirement instead of the brai
 
   const [main] = ticketUpdates([{ ...brain([]), approvals: [approval] }]);
   assert.equal(ticketNoticeCopy(main, t).title, "超级 agent 等你审批：git push origin feat/x");
+});
+
+test("a worker approval is shown in ordinary chat and hidden when its super agent is in view", () => {
+  const updates = states({
+    approvals: [
+      {
+        session_id: "worker",
+        id: "native-2",
+        title: "Approve native command",
+        text: "git push origin feat/x",
+        choices: ["accept", "decline"],
+      },
+    ],
+  });
+  const queue = createTicketNoticeQueue();
+  queue.add(newTicketUpdates([], updates, undefined));
+  assert.deepEqual(ticketUpdatesOutsideBrain(queue.pending.value), updates);
+  assert.deepEqual(ticketUpdatesOutsideBrain(queue.pending.value, "another"), updates);
+  assert.deepEqual(ticketUpdatesOutsideBrain(queue.pending.value, "brain"), []);
+  assert.deepEqual(newTicketUpdates([], updates, "brain"), []);
+  queue.reconcile(updates, "brain");
+  assert.deepEqual(queue.pending.value, []);
 });
