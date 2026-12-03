@@ -30,6 +30,14 @@ const executorLine = (ticket: Ticket) =>
   [...Object.values(ticketExecutor(ticket, profiles.value, t)), chat?.workspaceLabel(ticket.workspace_id)]
     .filter(Boolean)
     .join(" · ");
+/** In the drawer a row is one line: who runs it and what it waits for are its hover. */
+const rowTip = (ticket: Ticket) =>
+  [
+    executorLine(ticket),
+    ticket.depends_on_keys.length ? t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
 const openFile = (ticketId: string) =>
   chat ? (reference: { path: string; line?: number }) => chat.openTicketFile(ticketId, reference) : undefined;
 /** A row opens its ticket; a file named in its title opens the file instead. */
@@ -66,6 +74,7 @@ function open(event: Event, ticketId: string) {
           role="button"
           tabindex="0"
           class="plan-row"
+          :title="compact ? rowTip(ticket) : undefined"
           @click="open($event, ticket.id)"
           @keydown.enter.self="chat?.showTicket(ticket.id)"
           @keydown.space.self.prevent="chat?.showTicket(ticket.id)"
@@ -165,7 +174,7 @@ function open(event: Event, ticketId: string) {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.plan-row:hover {
+.orch-plan:not(.compact) .plan-row:hover {
   background: var(--accent-soft);
 }
 .nm {
@@ -231,5 +240,32 @@ function open(event: Event, ticketId: string) {
 .nm :deep(.chat-file-ref) {
   padding: 0 4px;
   line-height: 1.25;
+}
+/* In the drawer a planned ticket is one line, like any other row; who runs it is on hover. */
+.compact .plan-rows {
+  padding: 0;
+}
+.compact .orch-plan-head,
+.compact .sub {
+  display: none;
+}
+.compact .plan-row {
+  grid-template-columns: 8px minmax(0, 1fr);
+  align-items: center;
+  column-gap: 10px;
+  min-height: 32px;
+  padding: 0 var(--space-2);
+}
+@media (hover: hover) {
+  .compact .plan-row:hover {
+    background: var(--fill);
+  }
+}
+.compact .dt {
+  width: 8px;
+  height: 8px;
+}
+.compact .plan-key {
+  color: var(--faint);
 }
 </style>

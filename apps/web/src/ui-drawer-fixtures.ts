@@ -404,6 +404,36 @@ const plan: Ticket[] = [
     isolated: false,
   }),
 ];
+const search: Ticket[] = [
+  ticket("Q-1", "会话内容全文索引", "delivered", {
+    session_id: "s-q1",
+    acceptance: [passed("全套检查", 900)],
+    last_report: { id: 31, state: "ready", summary: "索引已建好。", created_at: ago(910) },
+  }),
+  ticket("Q-2", "搜索结果按工作区分组", "review", {
+    session_id: "s-q2",
+    activity: "idle",
+    endpoint_id: "ep-codex",
+    provider: "codex",
+    effective_model: "gpt-5.2-codex",
+    acceptance: [passed("全套检查", 30)],
+    last_report: { id: 32, state: "ready", summary: "分组已做。", created_at: ago(31) },
+  }),
+  ticket("Q-3", "搜索框快捷键与最近搜索", "running", {
+    session_id: "s-q3",
+    activity: "working",
+    endpoint_id: "ep-pro",
+    effective_model: "claude-sonnet-4-6",
+    last_report: { id: 33, state: "progress", summary: "快捷键已接。", created_at: ago(6) },
+  }),
+  ticket("Q-4", "搜索高亮在暗色下的对比度", "queued", {
+    endpoint_id: "ep-pi",
+    provider: "pi",
+    depends_on: ["t-Q-3"],
+    depends_on_keys: ["Q-3"],
+  }),
+  ticket("Q-5", "旧索引迁移", "cancelled", { last_report: null }),
+];
 const shipped: Ticket[] = [
   ticket("S-1", "模型检查面板", "delivered", { acceptance: [passed("全套检查", 3000)] }),
   ticket("S-2", "模型检查的并发与超时", "delivered", { acceptance: [passed("全套检查", 2900)] }),
@@ -487,12 +517,16 @@ export const requirements: RequirementView[] = [
     [cond("能看到每个端点每天用了多少")],
     "在设置里加一个用量看板：按端点、按天看请求数和 token 用量，低于保留线的端点一眼能看出来；桌面和手机都能用，不引入新的图表库。",
   ),
+  view("r-search", "会话全文搜索", "active", search, ["Q-3", "Q-4"], [cond("能按关键词找到半年前的会话")]),
   view("r-probe", "端点模型检查", "done", shipped, []),
   view("r-page", "工单独立页面（放弃）", "cancelled", [], []),
 ];
 
 const answers: [RegExp, unknown][] = [
-  [/^\/orchestrator\/requirements/, { requirements }],
+  [
+    /^\/orchestrator\/requirements/,
+    { requirements: new URLSearchParams(location.search).has("empty") ? [] : requirements },
+  ],
   [/^\/orchestrator\/endpoint-holds/, { holds: [] }],
   [/^\/orchestrator\/settings/, { slots: 4 }],
   [

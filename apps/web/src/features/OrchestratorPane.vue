@@ -434,6 +434,10 @@ function afterOf(ticket: Ticket) {
 /** A row's hover: its task, what it delivers and where it works; none of it needs a column. */
 const ticketTip = (ticket: Ticket) =>
   [
+    `${ticket.key} ${ticket.title}`,
+    executorLine(ticket),
+    rowHint(ticket),
+    "",
     ticket.task,
     `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`,
     branchOf(ticket),
@@ -523,6 +527,28 @@ function toggleGroup(id: string) {
 const root = ref<HTMLElement>();
 const narrow = ref(false);
 const drawerOpen = ref(true);
+// The drawer's one menu: what it shows, how many run at once, and pausing dispatch.
+const drawerMenu = ref<HTMLElement>();
+const drawerMenuOpen = ref(false);
+function closeDrawerMenu(event: PointerEvent) {
+  if (drawerMenuOpen.value && !drawerMenu.value?.contains(event.target as Node)) drawerMenuOpen.value = false;
+}
+onMounted(() => document.addEventListener("pointerdown", closeDrawerMenu, true));
+onBeforeUnmount(() => document.removeEventListener("pointerdown", closeDrawerMenu, true));
+const filters = computed((): { value: Filter; label: string; count: number }[] => [
+  { value: "all", label: t("All"), count: ticketCount.value },
+  { value: "waiting", label: t("For you"), count: waiting.value.length },
+  { value: "running", label: t("Running"), count: runningCount.value },
+]);
+/** What the list is narrowed to, beside the title: nothing when it shows everything. */
+const drawerScope = computed(() =>
+  [
+    filter.value === "all" ? "" : filters.value.find(choice => choice.value === filter.value)?.label,
+    workspaceFilter.value ? workspaceName(workspaceFilter.value) : "",
+  ]
+    .filter(Boolean)
+    .join(" · "),
+);
 const slotEditor = ref<HTMLElement>();
 const slotToggle = ref<HTMLButtonElement>();
 const slotEditorOpen = ref(false);
@@ -1050,36 +1076,85 @@ async function setUp() {
         @keydown.esc="narrow && (drawerOpen = false)"
         :aria-label="t('Tickets')"
       >
+        <!-- One line: the title, what it is narrowed to, and one menu for the rest. -->
         <header class="dh" @touchstart.passive="onSheetTouchStart" @touchend.passive="onSheetTouchEnd($event, false)">
-          <b>{{ t("Tickets") }}</b><span class="dh-count">{{ ticketCount }}</span>
-          <div class="orch-seg small" role="tablist">
+          <b class="dh-title">{{ t("Tickets") }}</b>
+          <span v-if="filter !== 'all' || workspaceFilter" class="dh-scope">{{ drawerScope }}</span>
+          <span v-if="paused" class="dh-paused">{{ t("Dispatch paused") }}</span>
+          <span ref="drawerMenu" class="dh-menu">
             <button
-              role="tab"
-              :aria-selected="filter === 'all'"
-              :class="{ on: filter === 'all' }"
-              @click="filter = 'all'"
+              type="button"
+              class="dh-icon"
+              :title="t('More actions')"
+              :aria-label="t('More actions')"
+              aria-haspopup="menu"
+              :aria-expanded="drawerMenuOpen"
+              @click="drawerMenuOpen = !drawerMenuOpen"
             >
-              {{ t("All") }}
+              <Icon name="more" :size="15" />
             </button>
-            <button
-              role="tab"
-              :aria-selected="filter === 'waiting'"
-              :class="{ on: filter === 'waiting' }"
-              @click="filter = 'waiting'"
-            >
-              {{ t("For you") }} {{ waiting.length }}
-            </button>
-            <button
-              role="tab"
-              :aria-selected="filter === 'running'"
-              :class="{ on: filter === 'running' }"
-              @click="filter = 'running'"
-            >
-              {{ t("Running") }} {{ runningCount }}
-            </button>
-          </div>
+            <div v-show="drawerMenuOpen" class="dh-menu-list" role="menu" @keydown.esc.stop="drawerMenuOpen = false">
+              <button
+                v-for="choice in filters"
+                :key="choice.value"
+                type="button"
+                role="menuitemradio"
+                :aria-checked="filter === choice.value"
+                @click="((filter = choice.value), (drawerMenuOpen = false))"
+              >
+                <Icon class="dh-check" name="check" :size="13" />{{ choice.label
+                }}<span class="dh-n">{{ choice.count }}</span>
+              </button>
+              <template v-if="ticketWorkspaces.length > 1">
+                <span class="dh-gap" />
+                <button
+                  v-for="id in ['', ...ticketWorkspaces]"
+                  :key="id || 'all'"
+                  type="button"
+                  role="menuitemradio"
+                  :aria-checked="workspaceFilter === id"
+                  @click="((workspaceFilter = id), (drawerMenuOpen = false))"
+                >
+                  <Icon class="dh-check" name="check" :size="13" />{{ id ? workspaceName(id) : t("All workspaces") }}
+                </button>
+              </template>
+              <span class="dh-gap" />
+              <button
+                ref="slotToggle"
+                type="button"
+                role="menuitem"
+                class="slot-toggle"
+                :title="t('Worker sessions running at once; your own sessions do not count')"
+                :aria-expanded="slotEditorOpen"
+                @click="slotEditorOpen = !slotEditorOpen"
+                @keydown.esc.stop="closeSlotEditor"
+              >
+                <span class="dh-check" />{{ t("Running at once") }}<span class="dh-n">{{ running }}/{{ slots }}</span>
+              </button>
+              <div v-if="slotEditorOpen" ref="slotEditor" class="slot-inline" @keydown.esc.stop="closeSlotEditor">
+                <SlotStepper />
+                <RouterLink class="slot-more" to="/settings/preferences#super-agent" :aria-label="t('More settings')">
+                  {{ t("More options") }} <Icon name="chevron" :size="12" />
+                </RouterLink>
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                :disabled="busy === 'pause' || schedulerSaving || !schedulerReady"
+                :aria-pressed="paused"
+                :title="
+                  paused
+                    ? t('Queued tickets start again as slots allow')
+                    : t('Start no new workers; those running go on and still report')
+                "
+                @click="((drawerMenuOpen = false), togglePause())"
+              >
+                <span class="dh-check" />{{ paused ? t("Resume dispatch") : t("Pause dispatch") }}
+              </button>
+            </div>
+          </span>
           <button
-            :class="['dh-close', { 'mobile-surface-button': narrow }]"
+            :class="['dh-icon', 'dh-close', { 'mobile-surface-button': narrow }]"
             :aria-label="t('Hide tickets')"
             :title="t('Hide tickets')"
             @click="drawerOpen = false"
@@ -1089,72 +1164,17 @@ async function setUp() {
         </header>
 
         <div ref="drawerScroll" class="drawer-scroll">
-          <select
-            v-if="ticketWorkspaces.length > 1"
-            v-model="workspaceFilter"
-            class="orch-btn orch-workspace-filter"
-            :aria-label="t('Workspace')"
-          >
-            <option value="">{{ t("All workspaces") }}</option>
-            <option v-for="id in ticketWorkspaces" :key="id" :value="id">{{ workspaceName(id) }}</option>
-          </select>
           <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
           </p>
-          <div>
-            <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
-              <button
-                ref="slotToggle"
-                type="button"
-                class="slot-toggle"
-                :aria-expanded="slotEditorOpen"
-                @click="slotEditorOpen = !slotEditorOpen"
-                @keydown.esc.stop="closeSlotEditor"
-              >
-                <span>{{ t("Slots") }}</span>
-                <span class="slot-bar" aria-hidden="true">
-                  <i
-                    v-for="n in slotMarkers"
-                    :key="n"
-                    :class="['slot', { used: n <= Math.ceil((running * slotMarkers) / slots) }]"
-                  />
-                </span>
-                <span class="slot-num">{{ running }}/{{ slots }}</span>
-                <Icon class="slot-chevron" name="chevron" :size="12" />
-              </button>
-              <b v-if="paused" class="slots-paused">{{ t("Dispatch paused") }}</b>
-              <button
-                type="button"
-                :class="['slots-pause', { paused }]"
-                :disabled="busy === 'pause' || schedulerSaving || !schedulerReady"
-                :aria-pressed="paused"
-                :title="
-                  paused
-                    ? t('Queued tickets start again as slots allow')
-                    : t('Start no new workers; those running go on and still report')
-                "
-                @click="togglePause"
-              >
-                <Icon :name="paused ? 'play' : 'stop'" :size="12" />{{
-                  paused ? t("Resume dispatch") : t("Pause dispatch")
-                }}
-              </button>
-            </div>
-            <div v-if="slotEditorOpen" ref="slotEditor" class="slot-inline" @keydown.esc.stop="closeSlotEditor">
-              <span>{{ t("Running at once") }}</span>
-              <SlotStepper />
-              <RouterLink class="slot-more" to="/settings/preferences#super-agent" :aria-label="t('More settings')">
-                {{ t("More options") }} <Icon name="chevron" :size="12" />
-              </RouterLink>
-            </div>
-          </div>
 
           <section
             v-for="view in open.filter(groupVisible)"
             :key="view.requirement.id"
-            class="grp"
+            :class="['grp', { folded: collapsed.has(view.requirement.id) }]"
             :data-requirement="view.requirement.id"
           >
+            <!-- A requirement is one line: its title, how far it is, and its page behind the icon. -->
             <div class="gh-row">
               <button
                 class="gh"
@@ -1162,55 +1182,46 @@ async function setUp() {
                 :title="view.requirement.title"
                 @click="toggleGroup(view.requirement.id)"
               >
-                <Icon
-                  :class="['gh-chevron', { open: !collapsed.has(view.requirement.id) }]"
-                  name="chevron"
-                  :size="12"
-                />
                 <span class="gh-title">{{ view.requirement.title }}</span>
-                <span v-if="view.requirement.status === 'draft'" class="st idle"
-                  >{{ t("Draft") }} · {{ t("{count} tickets", { count: view.progress.tickets }) }}</span
+                <span v-if="view.requirement.status === 'draft'" class="gh-pct">{{ t("Draft") }}</span>
+                <span
+                  v-else
+                  class="gh-pct"
+                  :title="
+                    t('{done} of {total} tickets delivered', {
+                      done: view.progress.delivered,
+                      total: view.progress.tickets,
+                    })
+                  "
+                  >{{ view.progress.delivered }}/{{ view.progress.tickets }}</span
                 >
-                <template v-else>
-                  <span class="seg5 mini"
-                    ><i
-                      v-for="segment in barSegments(view)"
-                      :key="segment.stage"
-                      :class="segment.stage"
-                      :style="{ width: `${segment.share * 100}%` }"
-                  /></span>
-                  <span
-                    class="gh-pct"
-                    :title="
-                      t('{done} of {total} tickets delivered', {
-                        done: view.progress.delivered,
-                        total: view.progress.tickets,
-                      })
-                    "
-                    >{{ view.progress.delivered }}/{{ view.progress.tickets }}</span
-                  >
-                </template>
               </button>
               <button
-                v-if="view.requirement.status === 'draft'"
-                class="orch-btn"
+                v-if="view.requirement.status !== 'draft'"
+                type="button"
+                :class="['gh-info', { on: detailId === view.requirement.id }]"
+                :title="t('Requirement')"
+                :aria-label="t('Requirement')"
+                @click="toggleDetail(view.requirement.id)"
+              >
+                <Icon name="info" :size="14" />
+              </button>
+              <button
+                v-else
+                class="small-button primary gh-approve"
                 :disabled="!!busy"
                 @click="act(`approve:${view.requirement.id}`, () => approveRequirement(view.requirement.id))"
               >
                 {{ t("Approve start") }}
               </button>
             </div>
-            <button
-              v-if="view.requirement.status !== 'draft'"
-              type="button"
-              :class="['gh-sub', { on: detailId === view.requirement.id }]"
-              @click="toggleDetail(view.requirement.id)"
-            >
-              {{ t("Acceptance") }} {{ view.progress.acceptance.met }}/{{ view.progress.acceptance.total
-              }}<template v-if="view.progress.critical_path.length">
-                · {{ t("Still to go") }} {{ view.progress.critical_path.join(" → ") }}</template
-              >
-            </button>
+            <span v-if="view.requirement.status !== 'draft'" class="gh-line" aria-hidden="true"
+              ><i
+                v-for="segment in barSegments(view)"
+                :key="segment.stage"
+                :class="segment.stage"
+                :style="{ width: `${segment.share * 100}%` }"
+            /></span>
             <!-- A plan to approve shows its tickets, and who will run each can be changed first. -->
             <OrchestratorPlan
               v-if="view.requirement.status === 'draft' && !collapsed.has(view.requirement.id)"
@@ -1219,24 +1230,16 @@ async function setUp() {
             />
             <template v-if="view.requirement.status !== 'draft' && !collapsed.has(view.requirement.id)">
               <template v-for="ticket in rows(view)" :key="ticket.id">
+                <!-- A ticket is one line: its state's dot, its title, and a word or its one action. -->
                 <div
                   :class="[
                     'tr-line',
                     {
                       faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
-                      acts: !!ticketAcceptanceActions(ticket),
+                      picking: pickedTickets.length > 0,
                     },
                   ]"
                 >
-                  <input
-                    v-if="reachable(ticket)"
-                    type="checkbox"
-                    class="tr-pick"
-                    :checked="picked.has(ticket.id)"
-                    :aria-label="t('Select {key}', { key: ticket.key })"
-                    @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
-                  /><span v-else class="tr-pick" />
-                  <!-- One skeleton for every ticket: state and title, who runs it, and at most one hint. -->
                   <div
                     role="button"
                     tabindex="0"
@@ -1251,15 +1254,18 @@ async function setUp() {
                       ><span class="tr-key">{{ ticket.key }}</span
                       >{{ ticket.title }}</span
                     >
-                    <span class="sub"
-                      ><span :class="['st', ticketStatus(ticket).tone]">{{ ticketStatusText(ticket, t, now) }}</span> ·
-                      {{ executorLine(ticket) }}</span
-                    >
-                    <span class="ago">{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span>
-                    <span v-if="rowHint(ticket)" class="sub hint"
-                      ><InlineFileText :text="rowHint(ticket)" :open-file="refFor(ticket)"
-                    /></span>
+                    <span v-if="!ticketAcceptanceActions(ticket)" class="tr-st">{{
+                      ticketStatusText(ticket, t, now)
+                    }}</span>
                   </div>
+                  <input
+                    v-if="reachable(ticket)"
+                    type="checkbox"
+                    class="tr-pick"
+                    :checked="picked.has(ticket.id)"
+                    :aria-label="t('Select {key}', { key: ticket.key })"
+                    @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
+                  />
                   <TicketAcceptanceButton
                     class="tr-accept"
                     :ticket="ticket"
@@ -1291,25 +1297,20 @@ async function setUp() {
               </button>
             </template>
           </section>
-          <p v-if="filter !== 'all' && !open.some(groupVisible)" class="drawer-empty">
+          <p v-if="filter !== 'all' && views.length && !open.some(groupVisible)" class="drawer-empty">
             {{ filter === "waiting" ? t("Nothing waits for you") : t("Nothing is running") }}
           </p>
           <details v-if="closed.length && filter === 'all'" class="grp closed">
             <summary class="gh">
-              <Icon class="gh-chevron" name="chevron" :size="12" />{{ t("Finished") }} {{ closed.length }}
+              <span class="gh-title">{{ t("Finished") }}</span><span class="gh-pct">{{ closed.length }}</span>
             </summary>
-            <button
-              v-for="view in closed.filter(groupVisible)"
-              :key="view.requirement.id"
-              class="tr openable"
-              @click="showDetail(view.requirement.id)"
-            >
-              <span :class="['dt', view.requirement.status === 'done' ? 'ok' : 'idle']" />
-              <span class="nm solo">{{ view.requirement.title }}</span>
-              <span :class="['st', view.requirement.status === 'done' ? 'ok' : 'idle']">{{
-                view.requirement.status === "done" ? t("Done") : t("Cancelled")
-              }}</span>
-            </button>
+            <div v-for="view in closed.filter(groupVisible)" :key="view.requirement.id" class="tr-line faded">
+              <button type="button" class="tr openable" @click="showDetail(view.requirement.id)">
+                <span :class="['dt', view.requirement.status === 'done' ? 'ok' : 'idle']" />
+                <span class="nm">{{ view.requirement.title }}</span>
+                <span class="tr-st">{{ view.requirement.status === "done" ? t("Done") : t("Cancelled") }}</span>
+              </button>
+            </div>
           </details>
           <p v-if="!views.length" class="drawer-empty">
             {{ t("No requirements yet. Tell the super agent what you want done.") }}
@@ -1840,32 +1841,6 @@ async function setUp() {
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
-.seg5 {
-  display: flex;
-  flex: none;
-  height: 6px;
-  overflow: hidden;
-  border-radius: var(--radius-xs);
-  background: var(--fill);
-}
-.seg5.mini {
-  width: 48px;
-  height: 5px;
-}
-.seg5 i {
-  display: block;
-  height: 100%;
-}
-.seg5 .delivered {
-  background: var(--seg-delivered);
-}
-.seg5 .review {
-  background: var(--seg-review);
-}
-.seg5 .running {
-  background: var(--seg-running);
-}
-/* chat: in the super agent, per-reply token counts and tool rows stay quiet */
 .orch-chat :deep(.chat-turn-usage) {
   opacity: 0;
   transition: opacity var(--duration-fast, 0.12s);
@@ -1956,21 +1931,11 @@ async function setUp() {
   min-width: 0;
   padding: 6px 8px 6px 14px;
 }
-.dh b {
-  font-size: var(--text-md);
-}
-.dh-count {
-  color: var(--muted);
-  font-size: var(--text-xs);
-}
 .orch-seg {
   display: flex;
   padding: 2px;
   border-radius: var(--radius-sm);
   background: var(--fill);
-}
-.orch-seg.small {
-  margin-left: auto;
 }
 .orch-seg button {
   display: inline-flex;
@@ -1984,10 +1949,6 @@ async function setUp() {
   font: inherit;
   font-size: var(--text-xs);
   cursor: pointer;
-}
-.orch-seg.small button {
-  padding: 2px 8px;
-  font-size: var(--text-xs);
 }
 .orch-seg button.on {
   background: var(--elevated);
@@ -2018,19 +1979,11 @@ async function setUp() {
   background: transparent;
   color: var(--ink);
 }
-.orch-workspace-filter {
-  margin: 6px 8px;
-  max-width: calc(100% - 16px);
-}
 .drawer-scroll {
   flex: 1;
   min-height: 0;
   overflow: auto;
   padding-bottom: 10px;
-}
-.sub :deep(.chat-file-ref) {
-  padding: 0 4px;
-  line-height: 1.25;
 }
 .ac-dismiss {
   border: 0;
@@ -2082,114 +2035,6 @@ async function setUp() {
 .narrow .orch-link {
   height: 36px;
 }
-.slots-paused {
-  color: var(--warn-ink);
-  font-weight: 600;
-}
-.slots {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 2px 8px 2px 14px;
-  color: var(--muted);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-}
-.slot-toggle,
-.slot-more {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 36px;
-  padding-inline: 8px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  cursor: pointer;
-  text-decoration: none;
-}
-.slot-toggle {
-  margin-inline-start: -8px;
-}
-.slot-toggle:hover,
-.slot-toggle[aria-expanded="true"],
-.slot-more:hover {
-  background: var(--fill);
-  color: var(--ink);
-}
-.slot-chevron {
-  transform: rotate(90deg);
-}
-.slot-toggle[aria-expanded="true"] .slot-chevron {
-  transform: rotate(-90deg);
-}
-.slot-inline {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 8px;
-  margin: 2px 10px 8px;
-  padding: 6px;
-  padding-inline-start: 10px;
-  background: var(--surface);
-  border-radius: var(--radius-md);
-  color: var(--ink);
-  font-size: var(--text-sm);
-}
-.slot-inline > span {
-  font-weight: 600;
-}
-.slot-more {
-  gap: 3px;
-  white-space: nowrap;
-}
-.narrow .slot-toggle,
-.narrow .slot-more {
-  min-height: 44px;
-}
-.slot-bar {
-  display: inline-flex;
-  gap: 3px;
-}
-.slot-num {
-  font-variant-numeric: tabular-nums;
-}
-.slots-pause {
-  --icon-color: currentColor;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  margin-left: auto;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  cursor: pointer;
-}
-.slots-pause:hover:not(:disabled) {
-  background: var(--fill);
-  color: var(--ink);
-}
-.slots-pause.paused {
-  color: var(--warn-ink);
-  font-weight: 600;
-}
-.slot {
-  width: 12px;
-  height: 6px;
-  border-radius: var(--radius-xs);
-  background: var(--line);
-}
-.slot.used {
-  background: var(--accent);
-}
 .grp {
   padding: 8px 10px 2px;
 }
@@ -2216,15 +2061,6 @@ async function setUp() {
   cursor: pointer;
   list-style: none;
 }
-.gh-chevron {
-  flex: none;
-  color: var(--faint);
-  transition: transform var(--duration-fast, 0.12s);
-}
-.gh-chevron.open,
-.grp.closed[open] .gh-chevron {
-  transform: rotate(90deg);
-}
 .gh-title {
   flex: 1;
   min-width: 0;
@@ -2242,29 +2078,6 @@ async function setUp() {
   text-align: right;
   white-space: nowrap;
 }
-.gh-sub {
-  display: block;
-  max-width: 100%;
-  margin: 0 0 2px 23px;
-  padding: 1px 4px;
-  overflow: hidden;
-  border: 0;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--faint);
-  font: inherit;
-  font-size: var(--text-xs);
-  text-align: left;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  cursor: pointer;
-}
-.gh-sub:hover,
-.gh-sub.on {
-  background: var(--fill);
-  color: var(--ink-soft);
-}
-/* A ticket row: state dot and title, then who runs it and when, then one hint if it needs one. */
 .tr {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) auto;
@@ -2307,9 +2120,6 @@ async function setUp() {
 }
 .tr-line .tr-accept.primary:hover:not(:disabled) {
   background: var(--fill);
-}
-.tr-line.acts .nm {
-  padding-right: 56px;
 }
 .tr-pick {
   flex: none;
@@ -2409,17 +2219,11 @@ async function setUp() {
 .tr.openable {
   cursor: pointer;
 }
-.tr.openable:hover {
-  background: var(--accent-soft);
-}
 .tr-line.faded {
   opacity: 0.6;
 }
 .narrow .tr {
   min-height: 40px;
-}
-.narrow .tr-pick {
-  margin-top: 12px;
 }
 .nm {
   grid-column: 2 / 4;
@@ -2427,36 +2231,10 @@ async function setUp() {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.nm.solo {
-  grid-column: 2;
-}
 .tr-key {
   margin-right: 6px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-}
-.ago {
-  min-width: 22px;
-  color: var(--faint);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-  white-space: nowrap;
-}
-.sub {
-  grid-column: 2;
-  overflow: hidden;
-  color: var(--faint);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.sub .st {
-  font-weight: 400;
-}
-.sub.hint {
-  grid-column: 2 / 4;
-  color: var(--muted);
 }
 .dt {
   display: inline-block;
@@ -2511,10 +2289,6 @@ async function setUp() {
 }
 .grp.closed summary::-webkit-details-marker {
   display: none;
-}
-.grp.closed .gh {
-  color: var(--muted);
-  font-weight: 600;
 }
 .grp.closed summary {
   list-style: none;
@@ -2594,5 +2368,315 @@ async function setUp() {
   margin: 4px 16px;
   color: var(--danger-ink);
   font-size: var(--text-xs);
+}
+/*
+ * The drawer, quiet: one header line, a requirement per line with a 2px
+ * progress line under it, a ticket per line. Groups part by space; color is
+ * only on state dots and a main button. Titles share one left edge (26px).
+ */
+.dh {
+  min-height: 44px;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-5);
+}
+.dh-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.dh-scope {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.dh-scope::before {
+  content: "·";
+  margin-right: var(--space-2);
+  color: var(--faint);
+}
+.dh-paused {
+  flex: none;
+  color: var(--warn-ink);
+  font-size: var(--text-xs);
+}
+.dh-menu {
+  position: relative;
+  margin-left: auto;
+}
+.dh-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.dh-icon:hover,
+.dh-icon[aria-expanded="true"] {
+  background: var(--fill);
+  color: var(--ink);
+}
+.dh-menu-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 6;
+  display: grid;
+  min-width: 220px;
+  padding: var(--space-1);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+.dh-menu-list > button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 32px;
+  padding: 0 var(--space-3) 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dh-menu-list > button:hover:not(:disabled),
+.dh-menu-list > button[aria-expanded="true"] {
+  background: var(--fill);
+}
+.dh-menu-list > button:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+.dh-check {
+  flex: none;
+  width: 13px;
+  visibility: hidden;
+}
+[aria-checked="true"] > .dh-check {
+  visibility: visible;
+}
+.dh-n {
+  margin-left: auto;
+  padding-left: var(--space-4);
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+.dh-gap {
+  height: 1px;
+  margin: var(--space-1) var(--space-2);
+  background: var(--line);
+}
+.slot-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-2) 29px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.slot-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  color: var(--muted);
+  text-decoration: none;
+}
+.slot-more:hover {
+  color: var(--ink);
+}
+.drawer-scroll {
+  padding: var(--space-1) var(--space-3) var(--space-5);
+}
+.grp {
+  padding: 0;
+}
+.grp + .grp {
+  margin-top: var(--space-5);
+}
+.gh-row {
+  gap: 2px;
+  min-height: 32px;
+}
+.gh {
+  gap: var(--space-2);
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+}
+@media (hover: hover) {
+  .gh:hover {
+    background: var(--fill);
+  }
+}
+.grp.folded .gh,
+.grp.closed:not([open]) .gh {
+  color: var(--muted);
+}
+.gh-pct {
+  min-width: 0;
+  color: var(--faint);
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+/* The requirement's page: there when the pointer is, always on a touch screen. */
+.gh-info {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--faint);
+  opacity: 0;
+  cursor: pointer;
+}
+.gh-row:hover .gh-info,
+.gh-info:focus-visible,
+.gh-info.on {
+  opacity: 1;
+}
+.gh-info:hover {
+  background: var(--fill);
+  color: var(--ink);
+}
+@media (hover: none) {
+  .gh-info {
+    opacity: 1;
+  }
+}
+.gh-approve {
+  margin-right: var(--space-1);
+  min-height: 26px;
+  padding: 0 var(--space-3);
+  font-size: var(--text-xs);
+}
+.gh-line {
+  display: flex;
+  height: 2px;
+  margin: 0 var(--space-2) var(--space-1);
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background: var(--line);
+}
+.gh-line i {
+  display: block;
+  height: 100%;
+}
+.gh-line .delivered {
+  background: var(--ok);
+}
+.gh-line .review {
+  background: color-mix(in srgb, var(--ok) 45%, var(--line));
+}
+.gh-line .running {
+  background: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.tr-line {
+  align-items: center;
+  gap: 0;
+}
+.tr {
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0 10px;
+  min-height: 32px;
+  padding: 0 var(--space-2);
+}
+@media (hover: hover) {
+  .tr.openable:hover {
+    background: var(--fill);
+  }
+}
+.tr .dt {
+  width: 8px;
+  height: 8px;
+}
+.tr .nm {
+  grid-column: 2;
+}
+.tr-key {
+  color: var(--faint);
+}
+.tr-st {
+  max-width: 10em;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tr-line.faded {
+  opacity: 0.55;
+}
+.tr-line:has(.tr-accept) .tr {
+  padding-right: 64px;
+}
+.tr-accept {
+  top: 50%;
+  right: var(--space-1);
+  transform: translateY(-50%);
+}
+/* Picking sits where the dot is: shown on the pointer, or once anything is picked. */
+.tr-pick {
+  position: absolute;
+  top: 50%;
+  left: 5px;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  transform: translateY(-50%);
+  opacity: 0;
+}
+.tr-line.picking .tr-pick,
+.tr-pick:checked,
+.tr-pick:focus-visible {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .tr-line:hover .tr-pick {
+    opacity: 1;
+  }
+  .tr-line:hover:has(.tr-pick) .dt {
+    visibility: hidden;
+  }
+}
+.tr-line.picking:has(.tr-pick) .dt,
+.tr-line:has(.tr-pick:checked) .dt,
+.tr-line:has(.tr-pick:focus-visible) .dt {
+  visibility: hidden;
+}
+.narrow .tr {
+  min-height: 40px;
+}
+.gh-more {
+  margin: 2px 0 0 26px;
+}
+.grp.closed .tr-line {
+  opacity: 1;
+}
+.grp.closed .tr {
+  color: var(--muted);
+}
+.drawer-empty {
+  padding: var(--space-8) var(--space-5);
+  color: var(--faint);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  text-align: center;
 }
 </style>
