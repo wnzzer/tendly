@@ -834,6 +834,18 @@ async fn brain_notes_are_scoped_editable_and_injected_at_launch() {
     )
     .await;
     assert!(scoped["id"].is_string(), "{scoped}");
+    let scoped_list = agent_call(
+        &f,
+        &token,
+        "tendly_note",
+        json!({
+            "action":"list", "workspace_id": workspace.id
+        }),
+    )
+    .await;
+    assert_eq!(scoped_list["isError"], false, "{scoped_list}");
+    assert_eq!(tool_text(&scoped_list), json!([scoped]));
+
     let brain_spec = launch::build(&f.state, &brain, f.path.join("repo")).unwrap();
     let worker_spec = launch::build(&f.state, &worker, f.path.join("repo")).unwrap();
     for phrase in ["Prefer warm colors", "Release from main"] {
@@ -858,17 +870,6 @@ async fn brain_notes_are_scoped_editable_and_injected_at_launch() {
         .unwrap();
     assert!(prompt.contains("Prefer warm colors"));
     assert!(!prompt.contains("Release from main"));
-
-    let scoped_list = agent_call(
-        &f,
-        &token,
-        "tendly_note",
-        json!({
-            "action":"list", "workspace_id": workspace.id
-        }),
-    )
-    .await;
-    assert_eq!(tool_text(&scoped_list), json!([scoped]));
 
     let (_, notes) = call(f.app(), "GET", "/api/notes", Value::Null).await;
     assert_eq!(notes, json!([created]));
