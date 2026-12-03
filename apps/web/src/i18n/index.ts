@@ -2876,6 +2876,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "In review": "待验收",
   Delivered: "已交付",
   Cancelled: "已取消",
+  "Cancelled; its worker is still stopping": "已取消，worker 正在停止",
+  "Worker stopped; its work directory is kept at {path}": "worker 已停止，工作目录保留在 {path}",
+  "Worker stopped; its work stays in the workspace directory": "worker 已停止，工作保留在工作区目录",
   "Under way": "进行中",
   Done: "已完成",
   "A coordinating session plans your requirements into tickets and hands them to Claude Code, Codex, Pi and Gemini sessions. You approve each plan before anything starts.":

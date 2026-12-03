@@ -336,7 +336,16 @@ function dot(ticket: Ticket) {
   if (need) return "w";
   return ({ running: "run", delivered: "ok", review: "ok" } as Record<string, string>)[ticket.stage] ?? "i";
 }
-const noteOf = (ticket: Ticket) => ticket.start_error ?? ticket.last_report?.summary ?? "";
+/** A cancelled ticket's worker is stopped; where the work it left stays. */
+function cancelledNote(ticket: Ticket) {
+  if (ticket.stage !== "cancelled" || !ticket.session_id) return "";
+  if (ticket.activity && ticket.activity !== "stopped") return t("Cancelled; its worker is still stopping");
+  const path = sessionOf(ticket)?.checkout_path ?? ticket.checkout_path;
+  return path
+    ? t("Worker stopped; its work directory is kept at {path}", { path })
+    : t("Worker stopped; its work stays in the workspace directory");
+}
+const noteOf = (ticket: Ticket) => cancelledNote(ticket) || (ticket.start_error ?? ticket.last_report?.summary ?? "");
 const branchOf = (ticket: Ticket) => sessionOf(ticket)?.checkout_branch ?? ticket.checkout_branch ?? "";
 /** What a requirement's line says after its bar: what it waits on, or how far it is from done. */
 function lineNote(view: RequirementView) {

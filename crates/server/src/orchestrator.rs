@@ -83,7 +83,7 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets.",
         json!({
             "type": "object",
             "properties": {
@@ -640,6 +640,25 @@ async fn brain_call(
             "provider": restarted.provider, "endpoint_id": restarted.endpoint_id,
         }));
     }
+    // Stopping a worker waits on its client, which may take the lock as it ends.
+    if let Call::Cancel {
+        ticket_id,
+        requirement_id,
+    } = call
+    {
+        return match (ticket_id, requirement_id) {
+            (Some(ticket_id), None) => {
+                let ticket = ticket_record(state, ticket_id).await?;
+                owned(state, brain, ticket.requirement_id).await?;
+                cancel_one(state, ticket).await
+            }
+            (None, Some(requirement_id)) => {
+                owned(state, brain, requirement_id).await?;
+                cancel_all(state, requirement_id).await
+            }
+            _ => Err(ApiError::bad("cancel takes ticket_id or requirement_id")),
+        };
+    }
     let _change = CHANGES.lock().await;
     match call {
         Call::Plan {
@@ -691,21 +710,7 @@ async fn brain_call(
             let updated = update(state, ticket, &tickets, changes).await?;
             Ok(json!({ "updated": updated.id, "stage": updated.stage }))
         }
-        Call::Cancel {
-            ticket_id,
-            requirement_id,
-        } => match (ticket_id, requirement_id) {
-            (Some(ticket_id), None) => {
-                let ticket = ticket_record(state, ticket_id).await?;
-                owned(state, brain, ticket.requirement_id).await?;
-                cancel_ticket(state, ticket).await
-            }
-            (None, Some(requirement_id)) => {
-                owned(state, brain, requirement_id).await?;
-                cancel_requirement(state, requirement_id).await
-            }
-            _ => Err(ApiError::bad("cancel takes ticket_id or requirement_id")),
-        },
+        Call::Cancel { .. } => Err(ApiError::internal("cancel is handled before the lock")),
         Call::List => {
             let requirements = db(state, move |store| store.requirements_of(brain)).await?;
             let mut views = Vec::new();
@@ -881,38 +886,122 @@ async fn update(
     save_ticket(state, ticket).await
 }
 
-async fn cancel_ticket(state: &AppState, mut ticket: Ticket) -> Result<Value, ApiError> {
+/// Mark a ticket cancelled in the ledger; the caller holds [`CHANGES`] and,
+/// once it lets go, stops the worker with [`stop_workers`].
+async fn cancel_ticket(state: &AppState, mut ticket: Ticket) -> Result<Ticket, ApiError> {
     if ticket.stage == TicketStage::Delivered {
         return Err(ApiError::conflict(format!(
             "Ticket {} is already delivered",
             ticket.key
         )));
     }
-    // Its worker, if any, is left as it is: the person may still want it.
-    ticket.stage = TicketStage::Cancelled;
-    let requirement = ticket.requirement_id;
-    let saved = save_ticket(state, ticket).await?;
-    settle(state, requirement).await?;
-    Ok(json!({ "cancelled": saved.id, "key": saved.key }))
+    // Cancelled again: its worker is stopped again, should it still run.
+    if ticket.stage != TicketStage::Cancelled {
+        ticket.stage = TicketStage::Cancelled;
+        ticket.stall = None;
+        ticket = save_ticket(state, ticket).await?;
+    }
+    settle(state, ticket.requirement_id).await?;
+    Ok(ticket)
 }
 
-async fn cancel_requirement(state: &AppState, id: RequirementId) -> Result<Value, ApiError> {
+/// Mark a requirement and its open tickets cancelled; the caller holds
+/// [`CHANGES`]. The tickets cancelled now, for [`stop_workers`].
+async fn cancel_requirement(state: &AppState, id: RequirementId) -> Result<Vec<Ticket>, ApiError> {
     let (mut requirement, tickets) = load(state, id).await?;
     if requirement.status == RequirementStatus::Done {
         return Err(ApiError::conflict("That requirement is done"));
     }
+    let mut cancelled = Vec::new();
     for mut ticket in tickets {
-        if !matches!(
-            ticket.stage,
-            TicketStage::Delivered | TicketStage::Cancelled
-        ) {
-            ticket.stage = TicketStage::Cancelled;
-            save_ticket(state, ticket).await?;
+        match ticket.stage {
+            TicketStage::Delivered => {}
+            // Cancelled before: its worker is stopped again, should it still run.
+            TicketStage::Cancelled => cancelled.push(ticket),
+            _ => {
+                ticket.stage = TicketStage::Cancelled;
+                ticket.stall = None;
+                cancelled.push(save_ticket(state, ticket).await?);
+            }
         }
     }
     requirement.status = RequirementStatus::Cancelled;
     save_requirement(state, requirement).await?;
-    Ok(json!({ "cancelled": id }))
+    Ok(cancelled)
+}
+
+/// Stop the workers of cancelled tickets that still run: the turn under way is
+/// interrupted, approvals it waits on are withdrawn, and its client ends, so it
+/// spends no more quota. Its session, worktree and branch stay, with any work
+/// not yet committed, for the person to read or pick up. Called without
+/// [`CHANGES`] held: a client that ends by itself takes it (crate::stall).
+async fn stop_workers(state: &AppState, tickets: &[Ticket]) -> Result<Vec<Value>, ApiError> {
+    let mut workers = Vec::new();
+    let mut failed = Vec::new();
+    for ticket in tickets {
+        let Some(session) = ticket.session_id else {
+            continue;
+        };
+        let Some(record) = db(state, move |store| store.get_session(session)).await? else {
+            continue;
+        };
+        let was_running = crate::agent::live(state, session);
+        if was_running {
+            let _guard = state.operations.lock().await;
+            if let Err(error) = crate::session_routes::stop_session_locked(state, session).await {
+                tracing::warn!(%session, ticket = %ticket.key, "could not stop a cancelled ticket's worker: {}", error.message);
+                failed.push(ticket.key.clone());
+                continue;
+            }
+        }
+        let checkout = record.checkout_path.clone();
+        workers.push(json!({
+            "key": ticket.key,
+            "session_id": session,
+            "was_running": was_running,
+            "checkout_path": checkout,
+            "checkout_branch": record.checkout_branch,
+            "note": stopped_note(checkout.as_deref()),
+        }));
+    }
+    if !failed.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "Cancelled, but the worker of {} is still shutting down; cancel again to stop it",
+            failed.join(", ")
+        )));
+    }
+    Ok(workers)
+}
+
+fn stopped_note(checkout: Option<&str>) -> String {
+    match checkout {
+        Some(path) => format!("Worker stopped; its work directory is kept at {path}"),
+        None => "Worker stopped; its work stays in the workspace directory".to_owned(),
+    }
+}
+
+/// Cancel a ticket and stop its worker.
+async fn cancel_one(state: &AppState, ticket: Ticket) -> Result<Value, ApiError> {
+    let cancelled = {
+        let _change = CHANGES.lock().await;
+        cancel_ticket(state, ticket).await?
+    };
+    let workers = stop_workers(state, std::slice::from_ref(&cancelled)).await?;
+    let mut out = json!({ "cancelled": cancelled.id, "key": cancelled.key });
+    if let Some(worker) = workers.into_iter().next() {
+        out["worker"] = worker;
+    }
+    Ok(out)
+}
+
+/// Cancel a requirement and stop the workers of its open tickets.
+async fn cancel_all(state: &AppState, id: RequirementId) -> Result<Value, ApiError> {
+    let cancelled = {
+        let _change = CHANGES.lock().await;
+        cancel_requirement(state, id).await?
+    };
+    let workers = stop_workers(state, &cancelled).await?;
+    Ok(json!({ "cancelled": id, "workers": workers }))
 }
 
 // The person's side, outside /api/agent/: a session's token cannot approve
@@ -1025,8 +1114,7 @@ async fn cancel_requirement_route(
     State(state): State<AppState>,
     Path(id): Path<RequirementId>,
 ) -> Result<Json<Value>, ApiError> {
-    let _change = CHANGES.lock().await;
-    cancel_requirement(&state, id).await?;
+    cancel_all(&state, id).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
@@ -1036,13 +1124,11 @@ async fn cancel_ticket_route(
     State(state): State<AppState>,
     Path(id): Path<TicketId>,
 ) -> Result<Json<Value>, ApiError> {
-    let requirement = {
-        let _change = CHANGES.lock().await;
-        let ticket = ticket_record(&state, id).await?;
-        let requirement = ticket.requirement_id;
-        cancel_ticket(&state, ticket).await?;
-        requirement
-    };
+    let ticket = ticket_record(&state, id).await?;
+    let requirement = ticket.requirement_id;
+    let stopped = cancel_one(&state, ticket).await;
+    crate::scheduler::wake();
+    stopped?;
     maybe_evaluate_requirement(&state, requirement).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;

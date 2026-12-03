@@ -1603,3 +1603,137 @@ async fn a_failed_turn_or_a_client_that_exits_holds_up_the_ticket_but_not_the_en
     assert_eq!(view["tickets"][1]["stall"], Value::Null);
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancelling_stops_the_worker_frees_its_slot_and_keeps_its_worktree() {
+    use super::conversation_tests::wait_event;
+    let (f, _brain, token, _, _) = stall_fixture().await;
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 1 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([ticket("A", &[], "code"), ticket("B", &[], "conclusion")]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "running", "{view}");
+    assert_eq!(view["tickets"][1]["stage"], "queued", "one slot: B waits");
+    let a: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let worktree = f.state.store.get_session(a).unwrap().unwrap();
+    let path = std::path::PathBuf::from(worktree.checkout_path.clone().expect("a worktree"));
+    let branch = worktree.checkout_branch.clone().expect("a branch");
+    // Work not yet committed, that the cancel must not lose.
+    std::fs::write(path.join("half-done.txt"), "draft").unwrap();
+
+    // A is mid-turn, waiting on an approval, when it is cancelled.
+    wait_event(&f, a, "turn", Some("completed")).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (code, _) = call(
+                f.app(),
+                "POST",
+                &format!("/api/sessions/{a}/conversation/message"),
+                json!({ "id": Uuid::new_v4(), "content": "APPROVAL" }),
+            )
+            .await;
+            if code == StatusCode::ACCEPTED {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker takes another message");
+    wait_event(&f, a, "approval", None).await;
+    assert_eq!(
+        crate::agent_sessions::activity(&f.state, a),
+        "waiting_for_approval"
+    );
+
+    let cancelled = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "cancel", "ticket_id": ids["A"] }),
+    )
+    .await;
+    assert_eq!(cancelled["isError"], false, "{cancelled}");
+    let cancelled = tool_text(&cancelled);
+    let worker = &cancelled["worker"];
+    assert_eq!(worker["was_running"], true, "{cancelled}");
+    assert_eq!(worker["checkout_path"], path.to_str().unwrap());
+    assert!(
+        worker["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Worker stopped") && n.contains(path.to_str().unwrap())),
+        "{worker}"
+    );
+
+    // The worker is stopped, its approval withdrawn, its session kept.
+    assert!(!crate::agent::live(&f.state, a));
+    assert_eq!(crate::agent_sessions::activity(&f.state, a), "stopped");
+    let record = f.state.store.get_session(a).unwrap().expect("session kept");
+    assert!(matches!(
+        record.status,
+        tendly_domain::SessionStatus::Stopped
+    ));
+    let events = f.state.store.conversation(a).unwrap().events;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "approval_resolved" && e["id"] == "fixture-approval"),
+        "the approval is withdrawn"
+    );
+    // Its worktree, branch and uncommitted work stay.
+    assert!(path.join("half-done.txt").is_file());
+    let branches = std::process::Command::new("git")
+        .args(["branch", "--list", &branch])
+        .current_dir(f.path.join("repo"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&branches.stdout).contains(&branch));
+
+    // Its slot is free: B starts.
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "cancelled", "{view}");
+    assert_eq!(view["tickets"][0]["activity"], "stopped");
+    assert_eq!(view["tickets"][0]["checkout_path"], path.to_str().unwrap());
+    assert_eq!(view["tickets"][1]["stage"], "running", "{view}");
+    let b: Uuid = view["tickets"][1]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(crate::agent::live(&f.state, b));
+
+    // The person cancels the whole requirement: B's worker stops too.
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/cancel"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert!(!crate::agent::live(&f.state, b));
+    assert_eq!(view["tickets"][1]["stage"], "cancelled");
+    assert_eq!(view["tickets"][1]["activity"], "stopped");
+    assert!(matches!(
+        f.state.store.get_session(b).unwrap().unwrap().status,
+        tendly_domain::SessionStatus::Stopped
+    ));
+    f.state.chats.shutdown().await;
+}
