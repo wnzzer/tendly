@@ -19,8 +19,8 @@ export interface QueuedMessage {
 }
 
 /** What goes on the wire for a waiting message: its words, with its files named. */
-export function queuedContent(message: QueuedMessage) {
-  return composeMessage(message.text, message.attachments ?? []);
+export function queuedContent(message: QueuedMessage, inSessionDirectory = false) {
+  return composeMessage(message.text, message.attachments ?? [], inSessionDirectory);
 }
 
 const queues = reactive(new Map<string, QueuedMessage[]>());

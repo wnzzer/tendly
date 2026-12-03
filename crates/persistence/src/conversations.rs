@@ -12,7 +12,9 @@ fn content_hash(content: &str) -> String {
 fn without_attachment_header(text: &str) -> impl Iterator<Item = &str> {
     let mut lines = text.lines().peekable();
     if lines.peek().is_some_and(|line| {
-        line.starts_with("Attached file") && line.ends_with("in this workspace:")
+        line.starts_with("Attached file")
+            && (line.ends_with("in this workspace:")
+                || line.ends_with("in this working directory:"))
     }) {
         lines.next();
         while lines
@@ -994,6 +996,12 @@ mod tests {
         assert_eq!(
             preview_line("Attached file in this workspace:\n- a.png"),
             None
+        );
+        assert_eq!(
+            preview_line(
+                "Attached file in this working directory:\n- .tendly-files/shot.png\n\nLook here"
+            ),
+            Some("Look here".into())
         );
         assert_eq!(preview_line(&"字".repeat(90)).unwrap().chars().count(), 81);
     }

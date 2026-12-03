@@ -302,6 +302,42 @@ impl Claude {
     }
 
     fn user_frame(&self, id: &str, content: &str) -> Value {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::io::Read;
+
+        // Bound the JSON line and Claude's per-image payload. The text always
+        // carries paths, so larger images are still available via Read.
+        const MAX_IMAGE_BYTES: u64 = 3_750_000;
+        let mut remaining = 3 * MAX_IMAGE_BYTES;
+        let mut blocks = vec![json!({"type":"text","text":content})];
+        for (path, mime) in crate::workspace_io::session_message_images(
+            std::path::Path::new(&self.core.cwd),
+            content,
+        ) {
+            let limit = remaining.min(MAX_IMAGE_BYTES);
+            let Ok(file) = std::fs::File::open(path) else {
+                continue;
+            };
+            if !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() <= limit)
+            {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file.take(limit + 1).read_to_end(&mut bytes).is_ok() && bytes.len() as u64 <= limit {
+                remaining -= bytes.len() as u64;
+                blocks.push(json!({
+                    "type":"image",
+                    "source":{"type":"base64","media_type":mime,"data":STANDARD.encode(bytes)},
+                }));
+            }
+        }
+        let content = if blocks.len() == 1 {
+            json!(content)
+        } else {
+            json!(blocks)
+        };
         json!({
             "type": "user",
             "uuid": wire_id(id),

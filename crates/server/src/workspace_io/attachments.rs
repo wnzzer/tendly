@@ -94,6 +94,49 @@ pub async fn write_attachment(
     store_attachment(root, "", name, bytes).await
 }
 
+/// Only serve files inside the attachment directory, with the same symlink
+/// restriction as writes. The rest of the session directory is private here.
+pub fn attachment_asset_path(root: &Path, path: &str) -> Result<PathBuf, IoError> {
+    let rel = safe_relative(path)?;
+    if !rel.starts_with(ATTACHMENT_DIR) || has_symlink_component(root, &rel)? {
+        return Err(IoError::new(403, "path is outside chat attachments"));
+    }
+    asset_path(root, path)
+}
+
+/// Resolve images named by the super agent composer. Only files inside the
+/// current client's attachment directory can become native image input.
+pub fn session_message_images<'a>(
+    root: &'a Path,
+    content: &'a str,
+) -> impl Iterator<Item = (PathBuf, &'static str)> + 'a {
+    let mut lines = content.lines();
+    let names_files = matches!(
+        lines.next(),
+        Some(
+            "Attached file in this working directory:"
+                | "Attached files in this working directory:"
+        )
+    );
+    lines
+        .take(if names_files { 10 } else { 0 })
+        .map_while(|line| line.strip_prefix("- "))
+        .filter_map(|name| {
+            use std::io::Read;
+            let path = attachment_asset_path(root, name).ok()?;
+            let mut header = [0; 16];
+            fs::File::open(&path).ok()?.read_exact(&mut header).ok()?;
+            let mime = match image::guess_format(&header).ok()? {
+                image::ImageFormat::Png => "image/png",
+                image::ImageFormat::Jpeg => "image/jpeg",
+                image::ImageFormat::Gif => "image/gif",
+                image::ImageFormat::WebP => "image/webp",
+                _ => return None,
+            };
+            Some((path, mime))
+        })
+}
+
 /// Store a file pasted into a terminal, and clear pastes older than a week.
 pub async fn write_paste(root: &Path, name: &str, bytes: &[u8]) -> Result<Attachment, IoError> {
     let stored = store_attachment(root, PASTE_DIR, name, bytes).await?;

@@ -386,6 +386,10 @@ onBeforeUnmount(() => widthObserver?.disconnect());
 /** Images load from this session's workspace, through the server, and nowhere else. */
 /** A path the conversation names is the session's: in its worktree, if it works in one. */
 const workspaceImage = (path: string) => assetUrl(props.session.workspace_id, path, props.session.checkout_path);
+const attachmentImage = (path: string) =>
+  orchestrator
+    ? routedUrl(`/api${sessionPath(props.session.id)}/attachments?${new URLSearchParams({ path })}`)
+    : workspaceImage(path);
 const hostImage = (path: string) =>
   `/api${onMachineOf(props.session.id, `/host/raw?${new URLSearchParams({ path, session: props.session.id })}`)}`;
 /** A file a message points at opens in the file pane; the shell resolves where. One
@@ -1506,7 +1510,7 @@ async function steerDraft() {
   if (!canQueue.value) return;
   const item = takeDraft();
   // Refused -- the connection dropped, say -- it waits in the queue instead of vanishing.
-  if (!(await steerText(queuedContent(item)))) messageQueue.push(props.session.id, item);
+  if (!(await steerText(queuedContent(item, !!orchestrator)))) messageQueue.push(props.session.id, item);
 }
 function interruptWithDraft() {
   if (!canQueue.value) return;
@@ -1516,7 +1520,7 @@ function interruptWithDraft() {
 }
 async function steerQueued(id: string) {
   const item = messageQueue.remove(props.session.id, id);
-  if (item && !(await steerText(queuedContent(item)))) messageQueue.get(props.session.id).unshift(item);
+  if (item && !(await steerText(queuedContent(item, !!orchestrator)))) messageQueue.get(props.session.id).unshift(item);
 }
 const steerMenu = ref<InstanceType<typeof ChipMenu>>();
 function editQueued(id: string) {
@@ -1544,7 +1548,7 @@ watch(
     const id = props.session.id,
       target = draft.value,
       messageId = randomId();
-    target.pending = pendingMessage(messageId, queuedContent(next), target.text, props.session);
+    target.pending = pendingMessage(messageId, queuedContent(next, !!orchestrator), target.text, props.session);
     target.notice = undefined;
     error.value = "";
     void deliver(id, target, () => messageQueue.get(id).unshift(next));
@@ -1594,7 +1598,7 @@ async function send(queue = false) {
     messageId = randomId();
   // Attachment paths travel with the text, so an accepted receipt covers both.
   const typed = target.text;
-  const content = composeMessage(typed, target.attachments ?? []);
+  const content = composeMessage(typed, target.attachments ?? [], !!orchestrator);
   target.attachments = [];
   target.pending = pendingMessage(messageId, content, typed, props.session);
   target.notice = undefined;
@@ -1616,7 +1620,7 @@ async function pickAttachments(event: Event) {
  */
 async function pasteFiles(event: ClipboardEvent) {
   const files = [...(event.clipboardData?.files ?? [])];
-  if (orchestrator || isPreview.value || !files.length) return;
+  if (isPreview.value || !files.length) return;
   // Preserve native insertion (including the caret/selection and undo) for mixed
   // text + image clipboards; suppress only a file-only paste.
   if (!event.clipboardData?.getData("text/plain")) event.preventDefault();
@@ -1624,16 +1628,17 @@ async function pasteFiles(event: ClipboardEvent) {
 }
 async function dropFiles(event: DragEvent) {
   const files = [...(event.dataTransfer?.files ?? [])];
-  if (orchestrator || isPreview.value || !files.length) return;
+  if (isPreview.value || !files.length) return;
   event.preventDefault();
   await uploadFiles(files);
 }
 async function uploadFiles(files: File[]) {
-  if (orchestrator || isPreview.value || !files.length) return;
+  if (isPreview.value || uploading.value || !supported.value || !files.length) return;
   uploading.value = true;
   error.value = "";
   // An upload that finishes after a tab switch still lands on its own session's draft.
   const target = draft.value;
+  const session = props.session;
   try {
     for (const file of files) {
       const reason = attachmentError(file, target.attachments?.length ?? 0);
@@ -1642,10 +1647,12 @@ async function uploadFiles(files: File[]) {
         break;
       }
       const saved = await request<Attachment>(
-        inCheckout(
-          `${workspacePath(props.session.workspace_id)}/attachments?name=${encodeURIComponent(file.name)}`,
-          props.session.checkout_path,
-        ),
+        orchestrator
+          ? `${sessionPath(session.id)}/attachments?${new URLSearchParams({ name: file.name })}`
+          : inCheckout(
+              `${workspacePath(session.workspace_id)}/attachments?name=${encodeURIComponent(file.name)}`,
+              session.checkout_path,
+            ),
         {
           method: "POST",
           headers: { "Content-Type": "application/octet-stream", "X-Tendly-Client": "web" },
@@ -2358,11 +2365,11 @@ function keydown(event: KeyboardEvent) {
             <img
               v-for="path in attachedImagePaths(item.text)"
               :key="path"
-              :src="workspaceImage(path)"
+              :src="attachmentImage(path)"
               :alt="path"
               :title="path"
               loading="lazy"
-              @click="openLightbox(workspaceImage(path), path)"
+              @click="openLightbox(attachmentImage(path), path)"
             />
           </div>
           <MarkdownContent
@@ -2926,10 +2933,9 @@ function keydown(event: KeyboardEvent) {
             @change="pickAttachments"
           /><button
             type="button"
-            v-if="!orchestrator"
             class="chat-attach"
             :aria-label="t(uploading ? 'Uploading…' : 'Attach files')"
-            :title="t('Attach files to this workspace')"
+            :title="t(orchestrator ? 'Attach files' : 'Attach files to this workspace')"
             :disabled="isPreview || uploading || !supported"
             @click="fileInput?.click()"
           >

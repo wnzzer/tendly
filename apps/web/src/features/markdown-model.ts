@@ -289,7 +289,7 @@ export function isLocalImageReference(src: string): boolean {
 }
 /** Image files a message says it attached, from composeMessage's header. */
 export function attachedImagePaths(text: string): string[] {
-  const match = text.match(/^Attached files? in this workspace:\n((?:- .+\n?)+)/);
+  const match = text.match(/^Attached files? in this (?:workspace|working directory):\n((?:- .+\n?)+)/);
   if (!match) return [];
   return match[1]
     .split("\n")

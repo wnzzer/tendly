@@ -3302,3 +3302,97 @@ async fn watchdog_reports_stale_progress_and_scope_drift_but_accepts_normal_prog
     wait_told(&f, brain, "outside.txt").await;
     assert!(crate::agent::live(&f.state, worker));
 }
+
+#[tokio::test]
+async fn brain_attachment_is_stored_previewed_and_sent_from_the_client_directory() {
+    use super::conversation_tests::{chat_fixture, wait_event};
+
+    let f = chat_fixture();
+    let (status, brain) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({"provider":"codex", "endpoint_profile_id":f.endpoint("codex")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{brain}");
+    let id: Uuid = brain["id"].as_str().unwrap().parse().unwrap();
+    let route = format!("/api/sessions/{id}/attachments");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let attachment_request = |method: &str, query: &str, bytes: Vec<u8>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{route}?{query}"))
+            .header("host", "127.0.0.1:8787")
+            .header("x-tendly-client", "web")
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(bytes))
+            .unwrap();
+        f.app().oneshot(request)
+    };
+    let response = attachment_request("POST", "name=screenshot.png", png.clone())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    let relative = saved["path"].as_str().unwrap();
+    let session = f.state.store.get_session(id).unwrap().unwrap();
+    let cwd = crate::launch::prepare(&f.state, &session)
+        .await
+        .unwrap()
+        .cwd;
+    let absolute = cwd.join(relative);
+    assert_eq!(
+        cwd.parent(),
+        Some(
+            dunce::canonicalize(f.state.state_dir.join("brains"))
+                .unwrap()
+                .as_path()
+        )
+    );
+    assert_eq!(saved["absolute"], json!(absolute));
+    assert_eq!(fs::read(&absolute).unwrap(), png);
+
+    let response = attachment_request("GET", &format!("path={}", urlencoding(relative)), vec![])
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+        png
+    );
+
+    fs::write(cwd.join("private.png"), &png).unwrap();
+    for path in ["private.png", ".tendly-files/../private.png"] {
+        let response = attachment_request("GET", &format!("path={}", urlencoding(path)), vec![])
+            .await
+            .unwrap();
+        assert!(response.status().is_client_error());
+    }
+    let content = format!("Attached file in this working directory:\n- {relative}");
+    assert_eq!(
+        crate::workspace_io::session_message_images(&cwd, &content).collect::<Vec<_>>(),
+        vec![(absolute, "image/png")]
+    );
+    let (status, receipt) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/message"),
+        json!({"id":Uuid::new_v4(), "content":content}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    let events = wait_event(&f, id, "turn", Some("completed")).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["role"] == "user" && event["text"] == content)
+    );
+    f.state.chats.shutdown().await;
+}

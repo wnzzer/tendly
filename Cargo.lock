@@ -2178,6 +2178,7 @@ name = "tendly-server"
 version = "0.1.143"
 dependencies = [
  "axum",
+ "base64",
  "chrono",
  "dunce",
  "futures-util",
