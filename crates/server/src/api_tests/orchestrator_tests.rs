@@ -740,6 +740,19 @@ async fn wait_checks_settled(f: &Fixture, requirement: &str, ticket_index: usize
     .expect("ticket acceptance checks settled")
 }
 
+// Command checks run in the platform shell: PowerShell on Windows, sh elsewhere.
+/// Writes `cmd-failed-tail` to stderr and exits 3.
+#[cfg(not(windows))]
+const FAILING_CHECK: &str = "echo cmd-failed-tail >&2; exit 3";
+#[cfg(windows)]
+const FAILING_CHECK: &str = "[Console]::Error.WriteLine('cmd-failed-tail'); exit 3";
+/// Passes once `wt-done.txt` exists in the check's directory.
+#[cfg(not(windows))]
+const WT_DONE_CHECK: &str =
+    "test -f wt-done.txt && echo wt-ok || (echo missing-wt-done >&2; exit 1)";
+#[cfg(windows)]
+const WT_DONE_CHECK: &str = "if (Test-Path wt-done.txt) { 'wt-ok' } else { [Console]::Error.WriteLine('missing-wt-done'); exit 1 }";
+
 #[tokio::test]
 async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
@@ -773,7 +786,7 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
 
     let checks = vec![
         json!({ "label": "Cmd ok", "kind": "command", "run": "echo cmd-passed-tail" }),
-        json!({ "label": "Cmd fail", "kind": "command", "run": "echo cmd-failed-tail >&2; exit 3" }),
+        json!({ "label": "Cmd fail", "kind": "command", "run": FAILING_CHECK }),
         json!({ "label": "File ok", "kind": "file", "path": "present.txt" }),
         json!({ "label": "File missing", "kind": "file", "path": "missing.txt" }),
         json!({ "label": "File traversal", "kind": "file", "path": "../outside-secret.txt" }),
@@ -1000,7 +1013,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
                         "provider": "codex",
                         "deliverable": "code",
                         "acceptance": [
-                            { "label": "Artifact cmd", "kind": "command", "run": "test -f wt-done.txt && echo wt-ok || (echo missing-wt-done >&2; exit 1)" },
+                            { "label": "Artifact cmd", "kind": "command", "run": WT_DONE_CHECK },
                             { "label": "Artifact file", "kind": "file", "path": "wt-done.txt" },
                             { "label": "Peer review", "kind": "review" },
                             { "label": "Person signoff", "kind": "person" },
