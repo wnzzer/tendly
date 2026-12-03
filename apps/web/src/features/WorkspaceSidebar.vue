@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
+import { isBrain } from "./orchestrator";
 import SuperAgentNav from "./SuperAgentNav.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ComponentPublicInstance } from "vue";
@@ -100,11 +101,10 @@ const persistenceKey = computed(() =>
 /** The super agent's own sessions, listed under it rather than here; the focused one stays findable. */
 const superAgentHidden = ref<Set<string>>(new Set());
 const listedSessions = computed(() =>
-  superAgentHidden.value.size
-    ? props.sessions.filter(
-        session => !superAgentHidden.value.has(session.id) || session.id === props.selectedSessionId,
-      )
-    : props.sessions,
+  props.sessions.filter(
+    session =>
+      !isBrain(session.id) && (!superAgentHidden.value.has(session.id) || session.id === props.selectedSessionId),
+  ),
 );
 const groups = computed(() =>
   groupWorkspaces(props.workspaces, listedSessions.value, {
@@ -289,7 +289,6 @@ defineExpose({ revealSession });
 <template>
   <div ref="sidebarElement" class="workspace-sidebar" @keydown="escapeMenu">
     <SuperAgentNav
-      :workspaces="workspaces"
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
       @hidden="ids => (superAgentHidden = new Set(ids))"
     />

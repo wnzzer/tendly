@@ -318,7 +318,7 @@ const {
   storageKey,
   report,
   onReady: preferred => {
-    explorerWorkspaceId.value = contextWorkspace.value?.id ?? preferred.id;
+    explorerWorkspaceId.value = contextWorkspace.value?.id ?? preferred?.id ?? "";
     explorerCheckout.value = contextWorkspace.value ? contextCheckout.value : null;
   },
 });
@@ -693,23 +693,24 @@ function fileMoved(id: string, checkout: string | null, from: string, to: string
  * the file pane to show.
  */
 async function openReference(
-  id: string,
+  id: string | undefined,
   reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string; exact?: boolean },
 ) {
   const workspace = workspaces.value.find(item => item.id === id);
-  if (!workspace) return;
+  if (id && !workspace) return;
   const knownCheckouts = sessions.value.flatMap(session =>
     session.checkout_path ? [{ workspaceId: session.workspace_id, checkout: session.checkout_path }] : [],
   );
   const cwdResolved = reference.exact
     ? { path: reference.path, fallbackPath: undefined }
-    : resolveWithTerminalCwd(reference.path, reference.cwd, reference.checkout ?? workspace.root_path);
+    : resolveWithTerminalCwd(reference.path, reference.cwd, reference.checkout ?? workspace?.root_path);
   let target = resolveReference(
     { path: cwdResolved.path, checkout: reference.checkout, exact: reference.exact },
     workspace,
     workspaces.value,
     knownCheckouts,
   );
+  if (!target) return;
   if (cwdResolved.fallbackPath && target.kind === "workspace") {
     const primaryPath = target.path;
     const baseName = primaryPath.split("/").pop() ?? primaryPath;
@@ -729,8 +730,8 @@ async function openReference(
           knownCheckouts,
         );
         if (
-          alt.kind === "search" ||
-          (alt.kind === "workspace" && found.files.some(hit => hit.kind === "file" && hit.path === alt.path))
+          alt?.kind === "search" ||
+          (alt?.kind === "workspace" && found.files.some(hit => hit.kind === "file" && hit.path === alt.path))
         ) {
           target = alt;
         }
@@ -745,7 +746,7 @@ async function openReference(
   }
   let path: string;
   if (target.kind === "search") {
-    const searchPlace = placeKey(id, target.checkout);
+    const searchPlace = placeKey(target.workspaceId, target.checkout);
     try {
       const found = await request<{ files: { path: string; name: string; kind: string }[]; available?: boolean }>(
         placeUrl(searchPlace, `/files/search?${new URLSearchParams({ q: target.name, limit: "20" })}`),
@@ -843,14 +844,16 @@ async function newSessionCreated(session: Session) {
   canvas.value?.focusSelected();
 }
 /** The super agent's pane, opened or focused; on one requirement when named. */
-function openOrchestrator(brainId?: string | null, requirementId?: string) {
-  if (route.name !== "canvas") void router.push({ name: "canvas" });
-  sidebarOpen.value = false;
+async function openOrchestrator(brainId?: string | null, requirementId?: string) {
+  if (route.name !== "canvas") await router.push({ name: "canvas" });
   const existing = flattenPanes(layout.value.root).find(pane => pane.id === ORCHESTRATOR_PANE_ID);
   // `null` asks for a new one: the pane shows its setup.
   const brain =
     brainId === null ? undefined : (brainId ?? (existing ? paneString(existing, "brain_session_id") : undefined));
-  canvas.value?.openPane(orchestratorPane(brain, requirementId));
+  const pane = orchestratorPane(brain, requirementId);
+  if (!canvasReady.value) await initializeCanvas(selectedWorkspace.value, pane);
+  sidebarOpen.value = false;
+  canvas.value?.openPane(pane);
 }
 /** A super agent just made from its pane: the pane shows it from now on. */
 function brainCreated(_paneId: string, session: Session) {
@@ -1696,11 +1699,16 @@ onUnmounted(() => {
         :id="`session-actions-${focusedPane.id}`"
       />
       <div class="top-crumb">
-        <button type="button" class="top-crumb-workspace" @click="openCanvas">
+        <button
+          v-if="page || focusedPane?.kind !== 'orchestrator'"
+          type="button"
+          class="top-crumb-workspace"
+          @click="openCanvas"
+        >
           {{ contextWorkspace?.name || t("Your next workspace") }}
         </button>
         <template v-if="topCrumbTail"
-          ><span class="top-crumb-sep" aria-hidden="true">/</span
+          ><span v-if="page || focusedPane?.kind !== 'orchestrator'" class="top-crumb-sep" aria-hidden="true">/</span
           ><span class="top-crumb-tail">{{ topCrumbTail }}</span></template
         >
       </div>
@@ -1970,7 +1978,7 @@ onUnmounted(() => {
             {{ t("Save my current layout instead") }}
           </button>
         </div>
-        <template v-if="workspaces.length">
+        <template v-if="canvasReady || workspaces.length">
           <Canvas
             v-if="canvasReady"
             ref="canvas"
@@ -2169,7 +2177,7 @@ onUnmounted(() => {
       </aside>
     </div>
     <footer v-if="!mobile" class="statusbar">
-      <span :title="contextCheckout ?? contextWorkspace?.root_path"
+      <span v-if="page || focusedPane?.kind !== 'orchestrator'" :title="contextCheckout ?? contextWorkspace?.root_path"
         ><Icon name="git" :size="13" />{{ contextWorkspace?.name || t("No workspace") }} ·
         <span
           v-if="contextCheckout"
@@ -2195,7 +2203,7 @@ onUnmounted(() => {
           @switched="branchSwitched(contextWorkspace.id)"
           @changed="branchSwitched(contextWorkspace.id)"
         /><template v-else-if="currentGitKnown">{{ t("Git unavailable") }}</template></span
-      ><button v-if="contextWorkspace" @click="openChanges()">
+      ><button v-if="(page || focusedPane?.kind !== 'orchestrator') && contextWorkspace" @click="openChanges()">
         {{
           currentGitAvailable
             ? t(currentGit.files.length === 1 ? "{count} change" : "{count} changes", {
@@ -2204,7 +2212,7 @@ onUnmounted(() => {
             : t("Changes")
         }}</button
       ><button
-        v-if="contextWorkspace && currentGit.ahead !== undefined"
+        v-if="(page || focusedPane?.kind !== 'orchestrator') && contextWorkspace && currentGit.ahead !== undefined"
         type="button"
         :class="['git-count', { due: currentGit.ahead }]"
         :title="t('{count} commits to push · open Changes', { count: currentGit.ahead })"
@@ -2212,7 +2220,7 @@ onUnmounted(() => {
       >
         ↑ {{ currentGit.ahead }}</button
       ><button
-        v-if="contextWorkspace && currentGit.behind !== undefined"
+        v-if="(page || focusedPane?.kind !== 'orchestrator') && contextWorkspace && currentGit.behind !== undefined"
         type="button"
         :class="['git-count', { due: currentGit.behind }]"
         :title="t('{count} commits to pull · open Changes', { count: currentGit.behind })"

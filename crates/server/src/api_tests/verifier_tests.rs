@@ -22,7 +22,7 @@ async fn claude_profile(f: &Fixture) {
         f.app(),
         "POST",
         "/api/endpoint-profiles",
-        json!({ "name": "Claude", "provider": "claude_code" }),
+        json!({ "name": "Claude", "provider": "claude_code", "environment": {"FIXTURE_AUTH": {"kind": "literal", "value": "test"}} }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{profile}");
@@ -64,7 +64,7 @@ async fn started(f: &Fixture, acceptance: Value) -> (Uuid, String, String, Uuid,
             json!({
                 "action": "plan", "title": "Verified", "goal": "Checked by a verifier",
                 "tickets": [{ "key": "A", "title": "Change", "task": "Add feature.txt", "provider": "codex",
-                              "deliverable": "code", "acceptance": acceptance }],
+                              "endpoint_id": f.endpoint("codex"), "deliverable": "code", "acceptance": acceptance }],
             }),
         )
         .await,
@@ -570,7 +570,7 @@ async fn with_no_other_client_the_person_and_brain_are_told() {
             "tendly_ticket",
             json!({ "action": "plan", "title": "Solo",
                     "tickets": [{ "key": "A", "title": "Change", "task": "Do", "provider": "codex",
-                                  "deliverable": "code", "acceptance": [{ "label": "Peer review", "kind": "review" }] }] }),
+                                  "endpoint_id": f.endpoint("codex"), "deliverable": "code", "acceptance": [{ "label": "Peer review", "kind": "review" }] }] }),
         )
         .await,
     );

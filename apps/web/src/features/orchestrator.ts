@@ -28,6 +28,7 @@ export interface VerifierNote {
 }
 
 export interface Acceptance {
+  workspace?: string;
   label: string;
   kind: "command" | "file" | "person" | "review";
   run?: string;
@@ -97,6 +98,7 @@ export interface EndpointHold {
 export interface Ticket {
   id: string;
   requirement_id: string;
+  workspace_id: string;
   key: string;
   title: string;
   task: string;
@@ -187,20 +189,15 @@ export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] 
 const base = "/orchestrator";
 export const listBrains = () => request<{ brains: BrainSummary[] }>(`${base}/brains`).then(body => body.brains);
 /** A new super agent, always on an endpoint named for it: there is no default. */
-export const createBrain = (workspaceId: string, provider: ProviderKind, endpointId: string, title?: string) =>
+export const createBrain = (provider: ProviderKind, endpointId: string, title?: string) =>
   request<Session>(
     `${base}/brains`,
     json("POST", {
-      workspace_id: workspaceId,
       provider,
       endpoint_profile_id: endpointId,
       ...(title?.trim() && { title: title.trim() }),
     }),
   );
-/** A super agent's name: the one the person gave it, else its workspace's. */
-export function superAgentName(session: Session, workspaceName: string): string {
-  return session.title && session.title !== "Super agent" ? session.title : workspaceName;
-}
 /**
  * The brains as last read, shared: the sidebar keeps it fresh, and opening a
  * session asks it whether that session is a brain, which opens in the super

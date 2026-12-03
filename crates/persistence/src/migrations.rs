@@ -10,7 +10,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 29 {
+        if version > 30 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = connection.transaction()?;
@@ -190,7 +190,16 @@ impl Store {
                 ALTER TABLE session_roles_next RENAME TO session_roles;",
             )?;
         }
-        tx.pragma_update(None, "user_version", 29)?;
+        if version < 30
+            && !tx
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='internal_brain'",
+                )?
+                .exists([])?
+        {
+            tx.execute_batch(include_str!("../../../migrations/0030_global_brains.sql"))?;
+        }
+        tx.pragma_update(None, "user_version", 30)?;
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),

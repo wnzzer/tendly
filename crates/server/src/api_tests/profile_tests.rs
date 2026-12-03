@@ -102,8 +102,8 @@ async fn the_list_marks_unusable_endpoints_and_creating_on_one_is_refused() {
     assert_eq!(status, StatusCode::CREATED);
     // A super agent the same way.
     for body in [
-        json!({"workspace_id":workspace,"provider":"codex"}),
-        json!({"workspace_id":workspace,"provider":"codex","endpoint_profile_id":blank["id"]}),
+        json!({"provider":"codex"}),
+        json!({"provider":"codex","endpoint_profile_id":blank["id"]}),
     ] {
         let (status, error) = call(f.app(), "POST", "/api/orchestrator/brains", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {error}");
@@ -112,7 +112,7 @@ async fn the_list_marks_unusable_endpoints_and_creating_on_one_is_refused() {
         f.app(),
         "POST",
         "/api/orchestrator/brains",
-        json!({"workspace_id":workspace,"provider":"codex","endpoint_profile_id":usable}),
+        json!({"provider":"codex","endpoint_profile_id":usable}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{brain}");

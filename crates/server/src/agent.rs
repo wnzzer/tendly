@@ -479,6 +479,22 @@ async fn status(state: &AppState, caller: Caller) -> Result<Value, ApiError> {
         None => {
             json!({ "kind": "external", "note": "Not a session Tendly launched; session-specific tools are unavailable." })
         }
+        Some(session)
+            if crate::agent_roles::role_of(state, caller).await?
+                == Some(tendly_domain::AgentRole::Brain) =>
+        {
+            let mut view = session_view(session);
+            if let Some(fields) = view.as_object_mut() {
+                fields.remove("workspace_id");
+                fields.remove("branch");
+            }
+            json!({
+                "kind": "session",
+                "session": view,
+                "working_directory": crate::checkouts::session_cwd(state, session).await?,
+                "endpoint": session.endpoint_snapshot.as_ref().map(|profile| endpoint_view(&state.state_dir, profile)),
+            })
+        }
         Some(session) => {
             let workspace_id = session.workspace_id;
             let workspace = db(state, move |store| store.get_workspace(workspace_id)).await?;

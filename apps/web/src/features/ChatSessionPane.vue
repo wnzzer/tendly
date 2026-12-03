@@ -960,6 +960,7 @@ const repoState = ref<{ current?: string | null; branches: string[] }>();
 const branchMenu = ref<InstanceType<typeof ChatBranchChip>>(),
   branchConfirm = ref("");
 async function loadRepo() {
+  if (orchestrator) return;
   try {
     repoState.value = await request(`${workspacePath(props.session.workspace_id)}/git/branches`);
   } catch {
@@ -1571,7 +1572,7 @@ async function pickAttachments(event: Event) {
  */
 async function pasteFiles(event: ClipboardEvent) {
   const files = [...(event.clipboardData?.files ?? [])];
-  if (isPreview.value || !files.length) return;
+  if (orchestrator || isPreview.value || !files.length) return;
   // Preserve native insertion (including the caret/selection and undo) for mixed
   // text + image clipboards; suppress only a file-only paste.
   if (!event.clipboardData?.getData("text/plain")) event.preventDefault();
@@ -1579,12 +1580,12 @@ async function pasteFiles(event: ClipboardEvent) {
 }
 async function dropFiles(event: DragEvent) {
   const files = [...(event.dataTransfer?.files ?? [])];
-  if (isPreview.value || !files.length) return;
+  if (orchestrator || isPreview.value || !files.length) return;
   event.preventDefault();
   await uploadFiles(files);
 }
 async function uploadFiles(files: File[]) {
-  if (isPreview.value || !files.length) return;
+  if (orchestrator || isPreview.value || !files.length) return;
   uploading.value = true;
   error.value = "";
   // An upload that finishes after a tab switch still lands on its own session's draft.
@@ -2870,6 +2871,7 @@ function keydown(event: KeyboardEvent) {
             @change="pickAttachments"
           /><button
             type="button"
+            v-if="!orchestrator"
             class="chat-attach"
             :aria-label="t(uploading ? 'Uploading…' : 'Attach files')"
             :title="t('Attach files to this workspace')"
@@ -2880,7 +2882,7 @@ function keydown(event: KeyboardEvent) {
           </button>
           <div class="chat-chip-strip">
             <ChatBranchChip
-              v-if="repoState"
+              v-if="!orchestrator && repoState"
               ref="branchMenu"
               :session="session"
               :branch="sessionBranch"
