@@ -418,7 +418,13 @@ async fn approval(
         .lock()
         .expect("approvals")
         .get(&input.request_id)
-        .is_some_and(|choices| choices.contains(&input.decision));
+        .is_some_and(|choices| {
+            choices["choices"].as_array().is_some_and(|choices| {
+                choices
+                    .iter()
+                    .any(|choice| choice.as_str() == Some(&input.decision))
+            })
+        });
     if !allowed {
         return Err(ApiError::conflict(
             "The request expired or does not support this decision",

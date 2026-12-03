@@ -516,12 +516,10 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         "tendly_ticket get carries the worker's worktree"
     );
     assert_eq!(session.checkout_base.as_deref(), Some("main"));
-    assert_eq!(
-        crate::preferences::initial_permission(&f.state, &session)
+    assert!(
+        crate::preferences::trusted_worktree(&f.state, &session)
             .await
-            .unwrap()
-            .as_deref(),
-        Some("danger"),
+            .unwrap(),
         "a worker in its own worktree runs without asking"
     );
     let events = wait_event(&f, worker, "message", None).await;
@@ -1514,6 +1512,13 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     let a = &view["tickets"][0];
     let new: Uuid = a["session_id"].as_str().unwrap().parse().unwrap();
     assert_ne!(new, old);
+    assert_eq!(a["permission_mode"], "full_trust");
+    assert!(
+        wait_event(&f, new, "settings", None)
+            .await
+            .iter()
+            .any(|e| e["permission_mode"] == "danger")
+    );
     assert_eq!(a["stage"], "running");
     assert_eq!(a["stall"], Value::Null);
     assert_eq!(a["endpoint_id"], second["id"]);
@@ -2092,4 +2097,60 @@ async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
         serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status["scheduler"]["slots"], 6);
     assert_eq!(status["scheduler"]["per_endpoint"][id], 2);
+}
+
+#[tokio::test]
+async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_worker() {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let mut planned = ticket("AIR", &[], "code");
+    planned["task"] = json!("SIMULATE_APPROVAL");
+    let (requirement, _) = approved(&f, &token, json!([planned])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(view["tickets"][0]["permission_mode"], "full_trust");
+    wait_event(&f, worker, "approval", None).await;
+
+    let view = view_of(&f, &requirement).await;
+    let ticket = &view["tickets"][0];
+    assert_eq!(ticket["activity"], "waiting_for_approval");
+    let approval = &ticket["approvals"][0];
+    assert_eq!(approval["session_id"], worker.to_string());
+    assert_eq!(approval["title"], "Fixture command approval");
+    let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    assert_eq!(brains["brains"][0]["waiting"], 1);
+    assert_eq!(
+        brains["brains"][0]["ticket_notices"][0]["approvals"][0],
+        *approval
+    );
+    wait_told(
+        &f,
+        brain,
+        "AIR needs human approval: Fixture command approval",
+    )
+    .await;
+
+    let (code, result) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/approval"),
+        json!({"request_id":approval["id"],"decision":"accept"}),
+    )
+    .await;
+    assert!(code.is_success(), "{result}");
+    let events = wait_event(&f, worker, "tool", Some("completed")).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "tool" && e["text"] == "accept")
+    );
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["approvals"], json!([]));
+    assert_ne!(view["tickets"][0]["activity"], "waiting_for_approval");
+    f.state.chats.shutdown().await;
 }

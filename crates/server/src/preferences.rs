@@ -277,23 +277,23 @@ pub async fn save(state: &AppState, input: &Preferences) -> Result<()> {
 /// comes back asking -- so the preference applies at every start, not only
 /// the first; without one, the client's own default stands.
 pub async fn initial_permission(state: &AppState, session: &Session) -> Result<Option<String>> {
-    // A worker in a worktree of its own runs its tools without asking: what
-    // it does there is reviewed before it is merged (docs/super-agent.md).
-    if session.checkout_path.is_some() && permission_modes(&session.provider).contains(&"danger") {
-        let id = session.id;
-        // The verifier shares the worker's worktree: it diffs, installs
-        // dependencies and reruns there, and Tendly refuses its verdicts if
-        // the code changed meanwhile.
-        if matches!(
-            db(state, move |store| store.session_role(id)).await?,
-            Some(tendly_domain::AgentRole::Worker | tendly_domain::AgentRole::Verifier)
-        ) {
-            return Ok(Some("danger".to_owned()));
-        }
-    }
     let preferences = load(state).await?;
     Ok(preferences
         .for_provider(&session.provider)
         .and_then(|p| p.permission.clone())
         .filter(|mode| permission_modes(&session.provider).contains(&mode.as_str())))
+}
+
+/// Only managed sessions with their own recorded checkout get unattended launch.
+pub async fn trusted_worktree(state: &AppState, session: &Session) -> Result<bool> {
+    // A worker in a worktree of its own runs its tools without asking: what
+    // it does there is reviewed before it is merged (docs/super-agent.md).
+    if session.checkout_path.is_none() {
+        return Ok(false);
+    }
+    let id = session.id;
+    Ok(matches!(
+        db(state, move |store| store.session_role(id)).await?,
+        Some(tendly_domain::AgentRole::Worker | tendly_domain::AgentRole::Verifier)
+    ))
 }

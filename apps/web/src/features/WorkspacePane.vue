@@ -114,6 +114,7 @@ function renameSession(id: string) {
     :pane-id="pane.id"
     :brain-session-id="paneString(pane, 'brain_session_id')"
     :requirement-id="paneString(pane, 'requirement_id')"
+    :ticket-id="paneString(pane, 'ticket_id')"
     :workspaces="workspaces"
     :sessions="sessions"
     :profiles="profiles"

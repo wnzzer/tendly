@@ -67,6 +67,9 @@ pub fn gemini_launch(init: &ChatInit, gemini_dir: Option<&str>) -> Result<Launch
             _ => return Err("Unsupported Antigravity launch option in structured mode.".into()),
         }
     }
+    if init.trusted_worktree {
+        launch.mode = Some("auto".into());
+    }
     Ok(launch)
 }
 
@@ -231,6 +234,7 @@ struct Tool {
 }
 
 struct Gemini {
+    trusted_worktree: bool,
     core: Core<Then, Responder, ()>,
     program: String,
     /// The home the launch names (`--gemini-dir`), else agy's own.
@@ -347,6 +351,7 @@ impl Gemini {
                 return;
             }
         };
+        self.trusted_worktree = init.trusted_worktree;
         self.model = self.launch.model.clone();
         self.effort = self.launch.effort.clone();
         self.pending_model = self.model.is_some() || self.effort.is_some();
@@ -1052,8 +1057,9 @@ impl Gemini {
             return;
         }
         let responder = Responder { id, options };
-        // Everything is approved in `danger`, as agy's own flag would.
-        if self.mode.as_deref() == Some("danger") {
+        // Managed worktrees use agy's auto mode and still surface any
+        // permission request the client insists on sending.
+        if !self.trusted_worktree && self.mode.as_deref() == Some("danger") {
             let decision = if responder.options.contains_key("accept_session") {
                 Decision::AcceptSession
             } else {
@@ -1229,6 +1235,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             permission_modes: Some(&["ask", "plan", "accept_edits", "danger"]),
         },
         |core| Gemini {
+            trusted_worktree: false,
             core,
             program: String::new(),
             gemini_dir,
@@ -1310,6 +1317,7 @@ mod tests {
 
     fn init(args: &[&str], resume: Option<&str>) -> ChatInit {
         ChatInit {
+            trusted_worktree: false,
             provider: "gemini".into(),
             program: "agy".into(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),

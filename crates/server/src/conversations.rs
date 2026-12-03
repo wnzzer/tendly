@@ -24,7 +24,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -65,6 +65,24 @@ pub struct ChatManager {
 /// "still shutting down" for a conversation that is ending normally.
 const STOP_WAIT: Duration = Duration::from_secs(12);
 
+pub(crate) fn pending_permissions(state: &AppState, session: SessionId) -> Vec<Value> {
+    let Some(runtime) = state.chats.get(session).filter(|runtime| runtime.running()) else {
+        return Vec::new();
+    };
+    runtime
+        .approvals
+        .lock()
+        .expect("approvals")
+        .values()
+        .filter(|event| event["questions"].as_array().is_none_or(Vec::is_empty))
+        .map(|event| {
+            let mut event = event.clone();
+            event["session_id"] = json!(session);
+            event
+        })
+        .collect()
+}
+
 pub struct ChatRuntime {
     commands: mpsc::Sender<Value>,
     stop: Notify,
@@ -74,7 +92,8 @@ pub struct ChatRuntime {
     finished: AtomicBool,
     ready: AtomicBool,
     busy: AtomicBool,
-    approvals: Mutex<HashMap<String, HashSet<String>>>,
+    quota_exhausted: AtomicBool,
+    approvals: Mutex<std::collections::BTreeMap<String, Value>>,
     /// The process this conversation owns: the bridge, with the native client
     /// beneath it, or the native client itself. Known once it has started.
     pid: Mutex<Option<u32>>,
@@ -85,6 +104,10 @@ pub struct ChatRuntime {
 impl ChatRuntime {
     pub fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+    pub(crate) fn quota_exhausted(&self) -> bool {
+        self.quota_exhausted.load(Ordering::Acquire)
+            && (!self.running() || !self.busy.load(Ordering::Acquire))
     }
     pub(crate) fn idle(&self) -> bool {
         self.ready.load(Ordering::Acquire)
@@ -212,7 +235,8 @@ impl ChatRuntime {
             finished: AtomicBool::new(false),
             ready: AtomicBool::new(true),
             busy: AtomicBool::new(false),
-            approvals: Mutex::new(HashMap::new()),
+            quota_exhausted: AtomicBool::new(false),
+            approvals: Mutex::default(),
             pid: Mutex::new(None),
             worker: Mutex::default(),
         }

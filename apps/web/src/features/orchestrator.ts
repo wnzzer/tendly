@@ -7,6 +7,8 @@
 import type { ProviderKind, Session } from "@tendly/protocol";
 import { ref } from "vue";
 import { json, request } from "./api";
+import { permissionTarget, type PermissionRequest } from "./chat-approvals";
+import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
 
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
 export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
@@ -96,6 +98,8 @@ export interface EndpointHold {
 }
 
 export interface Ticket {
+  approvals?: PermissionRequest[];
+  permission_mode?: string;
   id: string;
   requirement_id: string;
   workspace_id: string;
@@ -126,6 +130,7 @@ export interface Ticket {
   unreported?: boolean;
   /** What its worker does now: running, idle, waiting_for_approval, stopped… */
   activity?: string;
+  quota_exhausted?: boolean;
   /** The worktree its worker works in, or null for the workspace directory. */
   checkout_path?: string | null;
   /** The branch its worker is on, when it works in a worktree. */
@@ -172,6 +177,7 @@ export interface RequirementView {
 }
 
 export interface BrainSummary {
+  approvals?: PermissionRequest[];
   session: Session;
   running: number;
   waiting: number;
@@ -179,6 +185,8 @@ export interface BrainSummary {
   requirements: { id: string; title: string; status: RequirementStatus; progress: Progress; waiting: number }[];
   /** Sessions it started for tickets: listed under it, not in their workspace. */
   worker_session_ids: string[];
+  ticket_notices?: TicketNoticeState[];
+  requirement_notices?: RequirementNoticeState[];
 }
 
 /** The sessions the super agent owns, which workspace lists leave out unless asked. */
@@ -204,9 +212,15 @@ export const createBrain = (provider: ProviderKind, endpointId: string, title?: 
  * agent's pane rather than as a plain conversation.
  */
 export const knownBrains = ref<BrainSummary[]>([]);
-export async function refreshBrains(): Promise<BrainSummary[]> {
-  knownBrains.value = await listBrains();
-  return knownBrains.value;
+export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
+let refreshingBrains: Promise<BrainSummary[]> | undefined;
+export function refreshBrains(): Promise<BrainSummary[]> {
+  return (refreshingBrains ??= request<{ brains: BrainSummary[]; managed_session_ids?: string[] }>(`${base}/brains`)
+    .then(({ brains, managed_session_ids }) => {
+      managedTicketSessions.value = new Set(managed_session_ids ?? brains.flatMap(brain => brain.worker_session_ids));
+      return (knownBrains.value = brains);
+    })
+    .finally(() => (refreshingBrains = undefined)));
 }
 export const isBrain = (sessionId: string) => knownBrains.value.some(brain => brain.session.id === sessionId);
 export const listRequirements = (brainId: string) =>
@@ -334,6 +348,8 @@ export const isWorking = (ticket: Pick<Ticket, "activity">) =>
 /** What a ticket needs from the person now, if anything. */
 export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
   if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
+  const approval = ticket.approvals?.[0];
+  if (approval) return { kind: "approval", text: permissionTarget(approval) || approval.title };
   const report = ticket.last_report;
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
   if (ticket.stage === "queued" && ticket.blocked) return { kind: "held", text: ticket.blocked };
@@ -343,6 +359,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
     return { kind: "ready", text: ticket.delivery_report?.summary ?? report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
   if (ticket.stall) return { kind: "stuck", text: ticket.stall.reason };
+  if (ticket.quota_exhausted) return { kind: "stuck", text: report?.summary ?? "" };
   if (report?.state === "waiting") return { kind: "question", text: report.question ?? report.summary };
   if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
   if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };

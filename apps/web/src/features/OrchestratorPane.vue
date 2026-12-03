@@ -5,13 +5,17 @@
  * waits for the person above it, and the tickets in a drawer beside it.
  * State stays in compact rows the conversation cannot wash away.
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import SlotStepper from "./SlotStepper.vue";
 import Icon from "./Icon.vue";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
+import PermissionRequest from "./PermissionRequest.vue";
+import { permissionKey, permissionTarget } from "./chat-approvals";
+import TicketExecutor from "./TicketExecutor.vue";
+import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
 import { providerLabel } from "./clients";
 import {
@@ -19,6 +23,8 @@ import {
   acceptanceDetail,
   acceptanceStatus,
   approveRequirement,
+  knownBrains,
+  refreshBrains,
   attention,
   checkRequirement,
   checkTicket,
@@ -44,6 +50,7 @@ import {
   since,
   ticketFileReference,
   ticketNote,
+  ticketAttention,
   ticketOrder,
   ticketStatus,
   unmetConditions,
@@ -68,6 +75,7 @@ const props = defineProps<{
   paneId: string;
   brainSessionId?: string;
   requirementId?: string;
+  ticketId?: string;
   workspaces: Workspace[];
   sessions: Session[];
   profiles: EndpointProfile[];
@@ -103,19 +111,17 @@ const busy = ref("");
 const now = ref(Date.now());
 /** The requirement whose details (what is left, its conditions) the drawer shows; none until asked. */
 const detailId = ref<string | undefined>(props.requirementId);
-watch(
-  () => props.requirementId,
-  id => {
-    if (id) detailId.value = id;
-  },
-);
-
+const detailTicketId = ref<string | undefined>(props.ticketId);
 const open = computed(() =>
   views.value.filter(view => view.requirement.status === "draft" || view.requirement.status === "active"),
 );
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
 const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
 const endpointHolds = ref<EndpointHold[]>([]);
+const selectedTicket = computed(() => selected.value?.tickets.find(ticket => ticket.id === detailTicketId.value));
+const brainPermissions = computed(
+  () => knownBrains.value.find(item => item.session.id === props.brainSessionId)?.approvals ?? [],
+);
 const workspaceFilter = ref("");
 const allTickets = computed(() => views.value.flatMap(view => view.tickets));
 const ticketWorkspaces = computed(() => [...new Set(allTickets.value.map(ticket => ticket.workspace_id))]);
@@ -171,6 +177,11 @@ watch(
   () => props.brainSessionId,
   () => void refresh(),
 );
+
+function refreshApprovals() {
+  void refresh();
+  void refreshBrains().catch(() => undefined);
+}
 
 async function act(key: string, action: () => Promise<unknown>) {
   busy.value = key;
@@ -401,7 +412,8 @@ function cancelledNote(ticket: Ticket) {
     ? t("Worker stopped; its work directory is kept at {path}", { path })
     : t("Worker stopped; its work stays in the workspace directory");
 }
-const drawerNote = (ticket: Ticket) => cancelledNote(ticket) || ticket.held_endpoint?.reason || ticketNote(ticket);
+const drawerNote = (ticket: Ticket) =>
+  ticket.approvals?.length ? "" : cancelledNote(ticket) || ticket.held_endpoint?.reason || ticketNote(ticket);
 const branchOf = (ticket: Ticket) => sessionOf(ticket)?.checkout_branch ?? ticket.checkout_branch ?? "";
 const summary = computed(() => requirementSummary(open.value, t));
 
@@ -455,6 +467,23 @@ watch(drawerOpen, open => {
   if (!open) slotEditorOpen.value = false;
 });
 
+const toastAnchor = ref<HTMLElement>();
+const layer = inject(ticketToastTarget, undefined);
+watch(toastAnchor, node => {
+  if (layer) layer.value = node;
+});
+onBeforeUnmount(() => {
+  if (layer && layer.value === toastAnchor.value) layer.value = undefined;
+});
+watch(
+  () => [props.brainSessionId, props.requirementId, props.ticketId],
+  () => {
+    if (props.requirementId) {
+      drawerOpen.value = true;
+      showDetail(props.requirementId, props.ticketId);
+    } else detailId.value = undefined;
+  },
+);
 /**
  * "Waiting for you" opened out. Folded to one line by default, on every
  * width: nothing stacks above the conversation unless the person opens it,
@@ -462,6 +491,12 @@ watch(drawerOpen, open => {
  */
 const ATT_KEY = "tendly.orchestrator.waiting-open";
 const attOpen = ref(readAttOpen());
+watch(
+  () => [...brainPermissions.value, ...waiting.value.flatMap(item => item.ticket?.approvals ?? [])].map(permissionKey),
+  (next, before) => {
+    if (next.some(id => !before.includes(id))) attOpen.value = true;
+  },
+);
 function readAttOpen() {
   try {
     return localStorage.getItem(ATT_KEY) === "1";
@@ -481,7 +516,8 @@ function toggleDetail(id: string) {
   detailId.value = detailId.value === id ? undefined : id;
   if (detailId.value) void nextTick(() => drawerScroll.value?.scrollTo({ top: 0 }));
 }
-function showDetail(id: string) {
+function showDetail(id: string, ticketId?: string) {
+  detailTicketId.value = ticketId;
   detailId.value = undefined;
   toggleDetail(id);
 }
@@ -527,7 +563,7 @@ onMounted(() => {
   if (!root.value || typeof ResizeObserver === "undefined") return;
   observer = new ResizeObserver(([entry]) => {
     const isNarrow = entry.contentRect.width < 860;
-    if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow;
+    if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow || !!props.requirementId;
     narrow.value = isNarrow;
   });
   observer.observe(root.value);
@@ -698,11 +734,11 @@ async function setUp() {
     </div>
 
     <template v-else>
-      <div class="orch-main">
+      <div ref="toastAnchor" class="orch-main">
         <!-- One line: what waits for the person (folds on a phone), the drawer when it is shut, and a menu. -->
         <div class="orch-top">
           <button
-            v-if="waiting.length"
+            v-if="waiting.length || brainPermissions.length"
             type="button"
             class="att-toggle"
             :aria-expanded="attOpen"
@@ -711,8 +747,18 @@ async function setUp() {
           >
             <i class="att-toggle-dot" aria-hidden="true" />
             <span class="att-toggle-label">{{ t("Waiting for you") }}</span>
-            <b class="att-toggle-count">{{ waiting.length }}</b>
-            <span v-if="!attOpen" class="att-peek">· {{ itemTitle(waiting[0]!) }}</span>
+            <b class="att-toggle-count">{{ waiting.length + brainPermissions.length }}</b>
+            <span v-if="!attOpen && brainPermissions[0]" class="att-peek">
+              · {{ permissionTarget(brainPermissions[0]) || t(brainPermissions[0].title) }}
+            </span>
+            <span v-else-if="!attOpen && waiting[0]" class="att-peek">
+              ·
+              {{
+                waiting[0].kind === "approval"
+                  ? [waiting[0].ticket?.key, waiting[0].text].filter(Boolean).join(" ")
+                  : itemTitle(waiting[0])
+              }}
+            </span>
             <Icon :class="['att-chevron', { open: attOpen }]" name="chevron" :size="14" />
           </button>
           <span v-else class="orch-calm">{{ t("Nothing waits for you") }}</span>
@@ -755,9 +801,32 @@ async function setUp() {
           </div>
         </div>
 
-        <section v-if="waiting.length && attOpen" class="orch-att" :aria-label="t('Waiting for you')">
+        <section
+          v-if="attOpen && (brainPermissions.length || waiting.length)"
+          class="orch-att"
+          :aria-label="t('Waiting for you')"
+        >
+          <PermissionRequest
+            v-for="request in brainPermissions"
+            :key="permissionKey(request)"
+            class="orch-permission"
+            :request="request"
+            :ticket-key="t('Super agent')"
+            @decided="refreshApprovals"
+          />
           <template v-for="(item, index) in waiting" :key="`${item.kind}:${item.ticket?.id ?? item.requirement.id}`">
+            <template v-if="item.ticket?.approvals?.length">
+              <PermissionRequest
+                v-for="request in item.ticket.approvals"
+                :key="permissionKey(request)"
+                class="orch-permission"
+                :request="request"
+                :ticket-key="item.ticket.key"
+                @decided="refreshApprovals"
+              />
+            </template>
             <div
+              v-else
               :ref="row => (attRows[index] = row as HTMLElement | null)"
               :class="['att-row', { first: index === current }]"
               tabindex="0"
@@ -826,7 +895,10 @@ async function setUp() {
               </span>
             </div>
             <!-- One line: what keeps it from being delivered. The conditions and their output are in the drawer. -->
-            <div v-if="item.kind === 'ready' && item.ticket && showAttentionChecks(item.ticket)" class="att-checks">
+            <div
+              v-if="attOpen && item.kind === 'ready' && item.ticket && showAttentionChecks(item.ticket)"
+              class="att-checks"
+            >
               <span class="att-checks-msg" :title="unmetLabels(item.ticket)">{{
                 isAcceptanceRunning(item.ticket.acceptance)
                   ? t("Checking acceptance: {labels}", { labels: unmetLabels(item.ticket) })
@@ -1052,6 +1124,51 @@ async function setUp() {
                 {{ t("{keys} off the critical path", { keys: selected.progress.off_path.join("、") }) }}
               </div>
             </div>
+            <div v-if="selectedTicket" class="ticket-focus">
+              <strong>{{ selectedTicket.key }} {{ selectedTicket.title }}</strong>
+              <p v-if="selectedTicket.permission_mode">
+                {{
+                  selectedTicket.permission_mode === "full_trust"
+                    ? t("Worker permissions: Full trust")
+                    : t("Worker permissions: {mode}", { mode: selectedTicket.permission_mode })
+                }}
+              </p>
+              <PermissionRequest
+                v-for="request in selectedTicket.approvals"
+                :key="permissionKey(request)"
+                :request="request"
+                :ticket-key="selectedTicket.key"
+                @decided="refreshApprovals"
+              />
+              <p v-if="ticketNote(selectedTicket)">{{ ticketNote(selectedTicket) }}</p>
+              <TicketExecutor
+                v-if="selectedTicket.stage === 'queued'"
+                :ticket="selectedTicket"
+                :profiles="profiles"
+                :disabled="!!busy"
+                @change="
+                  (provider, endpoint) =>
+                    act(`executor:${selectedTicket!.id}`, () => setExecutor(selectedTicket!.id, provider, endpoint))
+                "
+              />
+              <button
+                v-if="ticketAttention(selectedTicket)?.kind === 'ready'"
+                type="button"
+                class="orch-btn primary"
+                :disabled="!!busy"
+                @click="handleAccept(selectedTicket)"
+              >
+                {{ t("Accept") }}
+              </button>
+              <button
+                v-if="sessionOf(selectedTicket)"
+                type="button"
+                class="orch-btn"
+                @click="openTicket(selectedTicket)"
+              >
+                {{ t("Open") }}
+              </button>
+            </div>
             <div v-if="checklist.length" class="ac">
               <div v-for="item in checklist" :key="`${item.target}:${item.targetId}:${item.index}`" class="ac-item">
                 <div class="ac-row">
@@ -1185,54 +1302,74 @@ async function setUp() {
               compact
             />
             <template v-if="view.requirement.status !== 'draft' && !collapsed.has(view.requirement.id)">
-              <div v-for="ticket in ticketOrder(view.tickets).filter(visible)" :key="ticket.id" class="tr-line">
-                <input
-                  v-if="reachable(ticket)"
-                  type="checkbox"
-                  class="tr-pick"
-                  :checked="picked.has(ticket.id)"
-                  :aria-label="t('Select {key}', { key: ticket.key })"
-                  @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
-                /><span v-else class="tr-pick" />
-                <div
-                  role="button"
-                  tabindex="0"
-                  :class="[
-                    'tr',
-                    {
-                      faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
-                      openable: !!sessionOf(ticket),
-                    },
-                  ]"
-                  :title="ticketTip(ticket)"
-                  @click="openTicket(ticket)"
-                  @keydown.enter.self="openTicket(ticket)"
-                  @keydown.space.self.prevent="openTicket(ticket)"
-                >
-                  <span :class="['dt', ticketStatus(ticket).tone]" />
-                  <ProviderIcon :provider="ticket.provider" :size="14" />
-                  <span class="nm"
-                    >{{ ticket.key }} {{ ticket.title }}
-                    <span
-                      v-if="workspaceLabel(ticket.workspace_id)"
-                      class="orch-workspace-label"
-                      :title="workspaceName(ticket.workspace_id)"
-                      >{{ workspaceLabel(ticket.workspace_id) }}</span
-                    >
-                  </span>
-                  <span class="meta"
-                    ><span :class="['st', ticketStatus(ticket).tone]">{{ t(ticketStatus(ticket).label) }}</span
-                    ><span class="ago">{{
-                      since(ticket.last_report?.created_at ?? ticket.updated_at, now)
-                    }}</span></span
+              <template v-for="ticket in ticketOrder(view.tickets).filter(visible)" :key="ticket.id">
+                <div class="tr-line">
+                  <input
+                    v-if="reachable(ticket)"
+                    type="checkbox"
+                    class="tr-pick"
+                    :checked="picked.has(ticket.id)"
+                    :aria-label="t('Select {key}', { key: ticket.key })"
+                    @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
+                  /><span v-else class="tr-pick" />
+                  <div
+                    role="button"
+                    tabindex="0"
+                    :class="[
+                      'tr',
+                      {
+                        faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
+                        openable: !!sessionOf(ticket),
+                      },
+                    ]"
+                    :title="ticketTip(ticket)"
+                    @click="openTicket(ticket)"
+                    @keydown.enter.self="openTicket(ticket)"
+                    @keydown.space.self.prevent="openTicket(ticket)"
                   >
-                  <span v-if="drawerNote(ticket) || afterOf(ticket)" class="sub"
-                    ><template v-if="afterOf(ticket)"
-                      >{{ afterOf(ticket) }}<template v-if="drawerNote(ticket)"> · </template></template
-                    ><InlineFileText v-if="drawerNote(ticket)" :text="drawerNote(ticket)" :open-file="refFor(ticket)"
-                  /></span>
+                    <span :class="['dt', ticketStatus(ticket).tone]" />
+                    <ProviderIcon :provider="ticket.provider" :size="14" />
+                    <span class="nm"
+                      >{{ ticket.key }} {{ ticket.title }}
+                      <span
+                        v-if="workspaceLabel(ticket.workspace_id)"
+                        class="orch-workspace-label"
+                        :title="workspaceName(ticket.workspace_id)"
+                        >{{ workspaceLabel(ticket.workspace_id) }}</span
+                      >
+                    </span>
+                    <span class="meta"
+                      ><span :class="['st', ticketStatus(ticket).tone]">{{ t(ticketStatus(ticket).label) }}</span
+                      ><span class="ago">{{
+                        since(ticket.last_report?.created_at ?? ticket.updated_at, now)
+                      }}</span></span
+                    >
+                    <span v-if="drawerNote(ticket) || afterOf(ticket)" class="sub"
+                      ><template v-if="afterOf(ticket)"
+                        >{{ afterOf(ticket) }}<template v-if="drawerNote(ticket)"> · </template></template
+                      ><InlineFileText v-if="drawerNote(ticket)" :text="drawerNote(ticket)" :open-file="refFor(ticket)"
+                    /></span>
+                  </div>
+                  <button
+                    v-if="ticket.permission_mode"
+                    class="icon-button ticket-details"
+                    type="button"
+                    :aria-label="t('Details') + ' · ' + ticket.key"
+                    :title="t('Details')"
+                    @click="showDetail(view.requirement.id, ticket.id)"
+                  >
+                    <Icon name="info" :size="14" />
+                  </button>
                 </div>
-              </div>
+                <PermissionRequest
+                  v-for="request in ticket.approvals"
+                  :key="permissionKey(request)"
+                  class="drawer-permission"
+                  :request="request"
+                  :ticket-key="ticket.key"
+                  @decided="refreshApprovals"
+                />
+              </template>
             </template>
           </section>
           <p v-if="filter !== 'all' && !open.some(groupVisible)" class="drawer-empty">
@@ -1330,7 +1467,17 @@ async function setUp() {
   border: 0;
   background: color-mix(in srgb, var(--ink) 22%, transparent);
 }
+.ticket-focus {
+  padding: var(--space-2) var(--space-3);
+  border-block-end: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.ticket-focus p {
+  margin-block: var(--space-1);
+  color: var(--muted);
+}
 .orch-main {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1533,6 +1680,15 @@ async function setUp() {
   border-top: 1px solid var(--border);
   color: var(--faint);
   font-size: var(--text-xs);
+}
+.orch-permission {
+  padding: var(--space-2) var(--space-3);
+}
+.drawer-permission {
+  margin: 0 var(--space-1) var(--space-2) var(--space-6);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
 }
 /* waiting for you, opened out: a row each, its summary one line */
 /* A block in the column, not a card over the conversation: the conversation
@@ -2292,6 +2448,10 @@ async function setUp() {
 .tr-line > .tr {
   flex: 1;
   min-width: 0;
+}
+.ticket-details {
+  flex: none;
+  align-self: center;
 }
 .tr-pick {
   flex: none;

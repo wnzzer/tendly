@@ -60,3 +60,16 @@ UI 只需要支持 `approve_once`、`approve_session`、`deny`、`cancel` 四类
 ## 验收 agent 的边界
 
 超级 agent 的验收 agent（`verifier` 角色，见 [超级 agent](super-agent.md#验收-agent)）只做判断，不做判定：`command` 条件是否通过只看 Tendly 自己执行得到的退出码，验收 agent 的工具不接受对 `command` 的 `pass`；它能做的是请求 Tendly 重跑（每轮最多 2 次）或提议只在原命令前加包装的等价命令（记录在条件上、界面可见）。它在 worker 的 worktree 里运行，Claude Code 下没有编辑工具；Tendly 在它给 `pass` 或请求重跑时比对 worktree 快照，代码变了就拒绝。人的勾选和「仍然验收」始终优先。
+
+## 工单 worker 和验收 agent
+
+批准启动后，Tendly 为具备独立 worktree 的工单 worker 和使用同一 worktree 的验收 agent 选择全信任模式。每次启动、接续或换端点重启都重新应用该模式，优先于端点和普通会话的权限偏好。没有独立 worktree 的会话继续使用自己的权限配置。「禁止启动」的端点仍然会拒绝启动。
+
+| 客户端 | 实际启动设置 |
+| --- | --- |
+| Claude Code | `--permission-mode bypassPermissions`，结构化模式同时传入 `--allow-dangerously-skip-permissions`。验收 agent 的工具限制仍适用。 |
+| Codex | app-server 使用 `-c approval_policy="never"` 和 `-c sandbox_mode="danger-full-access"`，创建或接续 thread 与提交 turn 时也传入相应的策略。 |
+| Gemini / Antigravity | 使用 ACP，创建或接续会话后在首次 prompt 前发送 `session/set_mode`，`modeId` 为 `auto`。仍发到 Tendly 的原生请求交给人处理。 |
+| Pi | 使用 `--mode rpc`，工具默认直接运行，无独立的权限模式参数。扩展发起的原生确认仍可显示。 |
+
+worktree 指定工作目录和 Git 隔离范围。客户端的全信任模式可能允许其访问该目录以外的文件，Tendly 不会为每条命令独立实施文件系统沙箱。原生客户端仍发出审批请求时，Tendly 保留其操作、参数和可用决定，用普通会话的审批 API 把人的选择传回客户端。大脑只收到待审批的报告，它的工具没有批准权限。

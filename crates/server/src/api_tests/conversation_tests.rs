@@ -1074,6 +1074,7 @@ async fn stopping_waits_for_a_client_that_takes_its_full_shutdown_time() {
     let id = new_chat(&fixture).await;
     let session = session_record(&fixture.state, id).await.unwrap();
     let init = crate::chat_adapter::ChatInit {
+        trusted_worktree: false,
         provider: "codex".into(),
         program: "codex".into(),
         args: Vec::new(),

@@ -207,7 +207,7 @@ const PANE_NAMES: Record<string, string> = {
 };
 /** The super agent's pane: one, whichever brain it shows. */
 export const ORCHESTRATOR_PANE_ID = "orchestrator";
-export function orchestratorPane(brainSessionId?: string, requirementId?: string): PaneNode {
+export function orchestratorPane(brainSessionId?: string, requirementId?: string, ticketId?: string): PaneNode {
   return {
     type: "pane",
     id: ORCHESTRATOR_PANE_ID,
@@ -216,6 +216,7 @@ export function orchestratorPane(brainSessionId?: string, requirementId?: string
     metadata: {
       ...(brainSessionId ? { brain_session_id: brainSessionId } : {}),
       ...(requirementId ? { requirement_id: requirementId } : {}),
+      ...(ticketId ? { ticket_id: ticketId } : {}),
     },
   };
 }

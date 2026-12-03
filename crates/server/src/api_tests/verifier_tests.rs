@@ -206,6 +206,12 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
         Some(tendly_domain::AgentRole::Verifier)
     );
     assert_eq!(f.state.store.agent_parent(verifier).unwrap(), Some(worker));
+    assert!(
+        crate::preferences::trusted_worktree(&f.state, &session)
+            .await
+            .unwrap(),
+        "the verifier inherits the isolated worker's launch policy"
+    );
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
     told(
         &f,
@@ -598,14 +604,15 @@ async fn with_no_other_client_the_person_and_brain_are_told() {
         json!({ "state": "ready", "summary": "Done" }),
     )
     .await;
-    let notice = next_event(&mut events, "notice").await;
     assert!(
-        notice["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("No verifier for ticket"),
-        "{notice}"
+        events.try_recv().is_err(),
+        "ticket outcomes come from the ledger"
     );
+    let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    let notice = &brains["brains"][0]["ticket_notices"][0];
+    assert_eq!(notice["key"], "A");
+    assert_eq!(notice["requirement_title"], "Solo");
+    assert_eq!(notice["acceptance_failed"], true);
     let view = view_of(&f, &requirement).await;
     let review = &view["tickets"][0]["acceptance"][0];
     assert_eq!(

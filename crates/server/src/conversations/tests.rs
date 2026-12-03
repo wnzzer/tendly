@@ -126,7 +126,7 @@ fn activity_reports_what_the_client_is_doing() {
         .approvals
         .lock()
         .expect("approvals")
-        .insert("r-1".into(), HashSet::from(["accept".to_owned()]));
+        .insert("r-1".into(), json!({"choices":["accept"]}));
     assert_eq!(runtime.activity(), "waiting_for_approval");
     assert!(!runtime.idle());
     runtime.approvals.lock().expect("approvals").clear();
@@ -148,4 +148,61 @@ fn unknown_event_types_and_approval_choices_are_refused() {
     assert!(approval(json!(["accept", "decline"])).is_some());
     assert!(approval(json!([])).is_none(), "an approval offers a choice");
     assert!(approval(json!(["always"])).is_none());
+}
+
+#[test]
+fn trusted_worktree_launches_use_the_native_unattended_mode_on_start_and_resume() {
+    use crate::chat_adapter::ChatInit;
+
+    let mut init = ChatInit {
+        provider: "claude_code".into(),
+        trusted_worktree: true,
+        program: "fixture".into(),
+        args: Vec::new(),
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        resume_id: None,
+    };
+    for resume in [None, Some("native-thread".to_owned())] {
+        init.resume_id = resume.clone();
+
+        init.args = vec!["--permission-mode".into(), "manual".into()];
+        let claude = crate::claude_chat::claude_launch(&init).unwrap();
+        let modes: Vec<_> = claude
+            .args
+            .windows(2)
+            .filter(|arg| arg[0] == "--permission-mode")
+            .collect();
+        assert_eq!(modes, [&["--permission-mode", "bypassPermissions"][..]]);
+        assert_eq!(claude.resume, resume);
+
+        init.args = vec![
+            "-a".into(),
+            "on-request".into(),
+            "-s".into(),
+            "workspace-write".into(),
+        ];
+        let codex = crate::codex_chat::codex_launch(&init).unwrap();
+        assert!(codex.args.ends_with(&[
+            "-c".into(),
+            "approval_policy=\"never\"".into(),
+            "-c".into(),
+            "sandbox_mode=\"danger-full-access\"".into()
+        ]));
+        assert_eq!(codex.thread["approvalPolicy"], "never");
+        assert_eq!(codex.thread["sandbox"], "danger-full-access");
+        assert_eq!(codex.resume, resume);
+
+        init.args = vec!["--mode".into(), "accept-edits".into()];
+        let gemini = crate::gemini_chat::gemini_launch(&init, None).unwrap();
+        assert_eq!(gemini.mode.as_deref(), Some("auto"));
+        assert_eq!(gemini.resume, resume);
+
+        init.args.clear();
+        let pi = crate::pi_chat::pi_launch(&init).unwrap();
+        let mut expected = vec!["--mode", "rpc"];
+        if let Some(resume) = resume.as_deref() {
+            expected.extend(["--session", resume]);
+        }
+        assert_eq!(pi, expected);
+    }
 }

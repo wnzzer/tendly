@@ -72,7 +72,7 @@ import {
   pastedFile,
   type Attachment,
 } from "./attachment-state";
-import { approvalChoices, type ApprovalDecision } from "./chat-approvals";
+import { approvalChoices, submitApproval, type ApprovalDecision } from "./chat-approvals";
 import { applyCommand, matchCommands, moveHighlight, slashQuery, unsupportedCommand } from "./slash-commands";
 import { MarkdownContent } from "./MarkdownContent";
 import { handoffArrivals, handoffChoices as handoffChoicesFor, handoffTitle, type HandoffChoice } from "./handoff";
@@ -1880,10 +1880,7 @@ async function approve(item: Extract<ChatItem, { type: "approval" }>, decision: 
   error.value = "";
   const answers = decision === "accept" ? approvalAnswers.payload(item) : {};
   try {
-    await request(
-      `${sessionPath(id)}/conversation/approval`,
-      json("POST", { request_id: item.id, decision, ...(Object.keys(answers).length ? { answers } : {}) }),
-    );
+    await submitApproval(id, item.id, decision, Object.keys(answers).length ? answers : undefined);
     if (props.session.id === id && mounted.value) {
       approvalAnswers.clear(item.id);
       await load();

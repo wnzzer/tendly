@@ -1,0 +1,118 @@
+<script setup lang="ts">
+import { ref } from "vue";
+import { useI18n } from "../i18n";
+import { errorMessage } from "./api";
+import {
+  approvalChoices,
+  decidePermission,
+  permissionLabel,
+  permissionTarget,
+  type ApprovalDecision,
+  type PermissionRequest,
+} from "./chat-approvals";
+
+const props = defineProps<{ request: PermissionRequest; ticketKey?: string; compact?: boolean }>();
+const emit = defineEmits<{ decided: [] }>();
+const { t } = useI18n();
+const busy = ref(false);
+const error = ref("");
+async function decide(decision: ApprovalDecision) {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    await decidePermission(props.request, decision);
+    emit("decided");
+  } catch (cause) {
+    error.value = errorMessage(cause);
+    busy.value = false;
+  }
+}
+</script>
+
+<template>
+  <div class="permission-request">
+    <div v-if="!compact" class="permission-copy">
+      <strong>{{ [ticketKey, t(request.title)].filter(Boolean).join(" · ") }}</strong>
+      <code v-if="permissionTarget(request)">{{ permissionTarget(request) }}</code>
+      <details v-if="request.text || request.scope?.outside?.length">
+        <summary>{{ t("Details") }}</summary>
+        <pre>{{ request.text }}</pre>
+        <code v-for="path in request.scope?.outside" :key="path">{{ path }}</code>
+      </details>
+    </div>
+    <div class="permission-actions">
+      <button
+        v-for="decision in approvalChoices(request)"
+        :key="decision"
+        type="button"
+        class="permission-button"
+        :class="{ allow: decision === 'accept' }"
+        :disabled="busy"
+        @click="decide(decision)"
+      >
+        {{ t(permissionLabel(decision)) }}
+      </button>
+    </div>
+    <p v-if="error" class="permission-error" role="alert">{{ error }}</p>
+  </div>
+</template>
+
+<style scoped>
+.permission-request {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.permission-copy {
+  flex: 1 1 160px;
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+.permission-copy code,
+.permission-copy pre {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.permission-copy details {
+  color: var(--muted);
+}
+.permission-copy summary {
+  cursor: pointer;
+}
+.permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.permission-button {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  padding: var(--space-1) var(--space-2);
+  min-height: 30px;
+  cursor: pointer;
+}
+.permission-button.allow {
+  background: var(--sunken);
+  font-weight: 600;
+}
+.permission-button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+.permission-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--danger-ink);
+}
+@media (pointer: coarse) {
+  .permission-button {
+    min-height: 44px;
+  }
+}
+</style>

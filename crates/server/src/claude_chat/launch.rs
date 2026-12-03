@@ -94,8 +94,10 @@ pub fn claude_launch(init: &ChatInit) -> Result<Launch, String> {
             if flag == "--setting-sources" {
                 setting_sources = true;
             }
-            args.push(flag.to_owned());
-            args.push(next);
+            if flag != "--permission-mode" || !init.trusted_worktree {
+                args.push(flag.to_owned());
+                args.push(next);
+            }
         } else if flag == "--strict-mcp-config" || flag == "--disable-slash-commands" {
             args.push(flag.to_owned());
         } else {
@@ -115,6 +117,9 @@ pub fn claude_launch(init: &ChatInit) -> Result<Launch, String> {
     // now: the client refuses set_permission_mode to bypassPermissions unless
     // it was launched this way, and this flag allows rather than enables.
     args.push("--allow-dangerously-skip-permissions".into());
+    if init.trusted_worktree {
+        args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+    }
     if !setting_sources {
         args.push("--setting-sources".into());
         args.push("user,project,local".into());

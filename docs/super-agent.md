@@ -88,7 +88,7 @@
 └───────────────────────────────────────────────────┴────────────────────────────────────┘
 ```
 
-1. **等你处理栏**（顶部，固定）：只列需要人决定或验收的事，按优先级排序：投递失败 > 等你回答 > 等你审批 > 等你审（就绪）> 受阻 · 失败。就绪的工单若又被超级 agent 派回去、worker 正在跑，就算运行中，不催验收；未汇报也不进这一栏。审批、回答都在栏里直接完成，不提供"全部批准"。桌面和手机都默认折叠成一行（"等你处理 N · 第一条…"），点开后在对话上方占位展开、不浮在对话上；验收未通过只显示一行"验收未通过：条件名"，命令输出在工单详情里看。没有待处理时只剩一行灰字。
+1. **等你处理栏**（顶部，固定）：只列需要人决定或验收的事，按优先级排序：投递失败 > 等你回答 > 等你审批 > 等你审（就绪）> 受阻 · 失败。就绪的工单若又被超级 agent 派回去、worker 正在跑，就算运行中，不催验收；未汇报也不进这一栏。审批、回答都在栏里直接完成，不提供"全部批准"。桌面和手机都默认折叠成一行（收到原生审批请求时自动展开）（"等你处理 N · 第一条…"），点开后在对话上方占位展开、不浮在对话上；验收未通过只显示一行"验收未通过：条件名"，命令输出在工单详情里看。没有待处理时只剩一行灰字。
 2. **不再单独列需求进度**：详细进度只在工单抽屉里出现一次（每个需求一行进度条和百分比，下面一行灰字"验收 a/b · 还差 …"，点开才看验收条件）。等你处理栏的标题行兼做面板顶栏：右边是"⋯"菜单（只看对话、重命名、键盘提示），桌面抽屉收起时多一个"工单 N"。手机上这一行默认折叠成"等你处理 N · 第一条标题"，点开每条一行；底部工单面板的把手显示工单数、运行数和总百分比。侧栏只留超级 agent 入口和"N 等你 / N 运行"。
 3. **对话区**（主体）：和大脑会话的对话，复用聊天 pane 的渲染，但不用大卡片：
    - 大脑拆单渲染成对话里的小表，每张工单一行（标题、客户端、依赖、端点余额），表下一个 [批准开工]。
@@ -211,3 +211,10 @@ worker 停下来却没有汇报的情况，Tendly 自己检测出来，而不是
 Open **Settings → Preferences → Super agent** to set the global number of concurrent workers (1–16 in the interface). Lowering the limit leaves active workers running and delays new dispatch until a slot is free. Expand **Maximum per endpoint** to cap concurrent workers for a lower-quota account. **Unlimited** applies only the global scheduler limits to that endpoint.
 
 The slot count in the desktop ticket drawer and mobile ticket sheet expands the same total-slot control inline, above the ticket list. Changes save immediately. The drawer also provides **Pause dispatch**. The brain can inspect the configured total and endpoint limits in the `scheduler` section of `tendly_status`. The API supports legacy limits up to 32 and rejects zero, values above 32, and caps for unknown endpoint profile IDs.
+### 工单权限与原生审批
+
+独立 worktree 中的 worker 和验收 agent 启动时采用全信任。换端点继续工单时，新的 worker 在原 worktree 中也采用全信任。工单详情显示权限模式，各客户端的启动设置见 [权限边界](permission-boundary.md#工单-worker-和验收-agent)。
+
+客户端仍要求审批时，工单显示「等你审批」。顶部「等你处理」、桌面工单抽屉和手机底部工单面板会显示工单 key、操作、命令或路径，并可展开完整参数。可以直接选择「允许」「拒绝」，客户端提供会话级决定时也可以选择「本会话内允许」。大脑自身的原生请求也可在超级 agent 面板处理。工单的请求会作为报告发给大脑，决定由人提交。
+
+工单审批通知用工单 key 和操作内容作标题，用需求短标题作第二行。页面 toast 支持直接审批，支持通知操作的浏览器可在系统通知里允许或拒绝。点击通知正文会打开超级 agent 面板。

@@ -11,7 +11,6 @@ use crate::orchestrator::CHANGES;
 use crate::{ApiError, AppState, db};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -410,13 +409,12 @@ async fn launch(
         checkout: None,
     };
     let (ticket_id, brain_id) = (ticket.id, brain.id);
-    let who = json!({ "kind": "session", "session_id": brain.id, "title": brain.title, "provider": brain.provider });
     let started = crate::agent_sessions::start_in(
         state,
         ticket.workspace_id,
         start,
         None,
-        who,
+        None,
         |session| async move {
             // Before it launches: its role decides its tools and instructions.
             db(state, move |store| {

@@ -1,5 +1,6 @@
 import { computed, reactive, ref } from "vue";
 import type { Session } from "@tendly/protocol";
+import { providerLabel } from "./clients";
 import { showToast } from "./toasts";
 
 /**
@@ -54,6 +55,7 @@ export async function setDesktopNotifications(on: boolean): Promise<boolean> {
 export interface AttentionContext {
   /** The session in the focused pane: already in front of you, so no toast. */
   focusedSessionId?: string;
+  managedSessions?: ReadonlySet<string>;
   open(session: Session): void;
   t(key: string, values?: Record<string, string | number>): string;
 }
@@ -67,27 +69,32 @@ export function trackSessions(list: readonly Session[], context: AttentionContex
   const present = new Set(list.map(session => session.id));
   for (const id of Object.keys(sessionStatuses)) if (!present.has(id)) delete sessionStatuses[id];
   for (const session of list) sessionStatuses[session.id] = session.status;
-  for (const session of started) announce(session, context);
+  for (const session of started) if (!context.managedSessions?.has(session.id)) announce(session, context);
 }
 
 function announce(session: Session, context: AttentionContext) {
   const away = typeof document !== "undefined" && (document.hidden || !document.hasFocus());
-  const title = context.t("{session} is waiting for you", { session: session.title });
+  // Session titles can contain the first user message. Managed approvals
+  // use the ticket notice; this fallback also covers a stale managed list.
+  const title = context.t("{session} is waiting for you", { session: providerLabel(session.provider) });
   if (away) {
-    if (!desktopNotifications.value || notificationSupport() !== "granted") return;
-    const notification = new Notification(title, {
-      body: context.t("An approval or a question needs your answer."),
-      tag: `tendly-${session.id}`,
-    });
-    notification.onclick = () => {
-      window.focus();
-      context.open(session);
-      notification.close();
-    };
+    notifyDesktop(title, context.t("An approval or a question needs your answer."), `tendly-${session.id}`, () =>
+      context.open(session),
+    );
     return;
   }
   if (session.id === context.focusedSessionId) return;
   showToast(title, { tone: "warn", action: { label: context.t("View"), run: () => context.open(session) } });
+}
+
+export function notifyDesktop(title: string, body: string, tag: string, open: () => void) {
+  if (!desktopNotifications.value || notificationSupport() !== "granted") return;
+  const notification = new Notification(title, { body, tag });
+  notification.onclick = () => {
+    window.focus();
+    open();
+    notification.close();
+  };
 }
 
 /** The page title, with how many sessions are waiting in front of it. */

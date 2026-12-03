@@ -4,14 +4,14 @@ let turn;
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 for await (const line of createInterface({input:process.stdin})) {
   const job=JSON.parse(line);
-  if(job.type==='init') emit({type:'ready',native_session_id:job.resume_id || 'fixture-native-thread'});
+  if(job.type==='init') {if(job.trusted_worktree) emit({type:'settings',permission_mode:'danger'});emit({type:'ready',native_session_id:job.resume_id || 'fixture-native-thread'});}
   if(job.type==='message') {
     turn=job.id;emit({type:'turn',id:turn,status:'running'});
     const said=String(job.content);
     if(said.includes('SIMULATE_QUOTA')) {emit({type:'message',id:'answer-'+turn,role:'assistant',text:'⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h51m26s.',delta:false});emit({type:'turn',id:turn,status:'completed'});}
     else if(said.includes('SIMULATE_FAIL')) {emit({type:'error',message:'The model crashed'});emit({type:'turn',id:turn,status:'failed'});}
     else if(said.includes('SIMULATE_EXIT')) process.exit(3);
-    else if(job.content==='APPROVAL') emit({type:'approval',id:'fixture-approval',title:'Fixture command approval',text:'A synthetic operation only',choices:['accept','decline','cancel']});
+    else if(job.content==='APPROVAL' || said.includes('SIMULATE_APPROVAL')) emit({type:'approval',id:'fixture-approval',title:'Fixture command approval',text:'A synthetic operation only',choices:['accept','decline','cancel']});
     else if(job.content!=='WAIT') {
       emit({type:'message',id:'answer-'+turn,role:'assistant',text:'fixture ',delta:true});
       emit({type:'message',id:'answer-'+turn,role:'assistant',text:'reply',delta:true});

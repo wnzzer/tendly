@@ -930,6 +930,7 @@ mod tests {
 
     fn init(args: &[&str]) -> ChatInit {
         ChatInit {
+            trusted_worktree: false,
             provider: "pi".into(),
             program: "pi".into(),
             args: args.iter().map(|a| a.to_string()).collect(),
