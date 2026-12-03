@@ -8,6 +8,7 @@ import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import TicketExecutor from "./TicketExecutor.vue";
+import { ticketBranches } from "./orchestrator";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{ requirementId: string; compact?: boolean }>();
@@ -54,6 +55,7 @@ const openFile = (ticketId: string) =>
             <span v-if="chat?.workspaceLabel(ticket.workspace_id)" class="orch-workspace-label">{{
               chat.workspaceLabel(ticket.workspace_id)
             }}</span>
+            <small v-if="ticketBranches(ticket, t)" class="ticket-branches">{{ ticketBranches(ticket, t) }}</small>
             <small v-if="compact && ticket.depends_on_keys.length">
               · {{ t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) }}</small
             >
@@ -126,6 +128,10 @@ td {
   text-align: left;
   white-space: nowrap;
 }
+.ticket-branches {
+  display: block;
+}
+
 td.ticket {
   white-space: normal;
 }

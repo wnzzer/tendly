@@ -41,6 +41,15 @@
 
 [跨工作区工单截图](assets/ui-refresh/xws-orchestrator.png) · [新建超级 agent 截图](assets/ui-refresh/xws-new.png)
 
+## 工单基线与推送目标
+
+隔离工单的 `base` 和 `push_to` 可在 `tendly_ticket plan`、`add` 或开工前的 `update.changes` 中设置。工单卡片和详情会显示「基于 origin/test · 可推送 test」，更换端点重启时沿用原 worktree 和推送权限。
+
+- `base` 可填本地分支、远程跟踪分支（如 `origin/test`）或 tag。指定后，Tendly 先在工单的仓库 fetch，再解析出起点提交。抓取失败或找不到 ref 时，工单留在队列并显示受阻原因。省略时从目标工作区当前的本地分支切出。更新时用空字符串清除。
+- `push_to` 列出 `origin` 上已经存在的目标分支，使用短名称。空列表表示没有授权推送的目标。隔离工单的普通 Git 推送只允许快进更新授权分支。已开工的工单不能修改这些字段。
+
+团队流程「功能分支的修复挑到 test 再提测」可以写成 `base: origin/test`、`push_to: ["test"]`。worker 在工单 worktree 运行 `git cherry-pick <sha>`。有冲突就停下汇报，成功后运行 `git push origin HEAD:test`，再按工单要求提测。远端已前进导致推送无法快进时，汇报或在工单 worktree 内处理，始终保留远端历史。
+
 ## UI 划分（定稿）
 
 ### 入口：侧栏置顶

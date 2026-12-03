@@ -108,6 +108,8 @@ export interface Ticket {
   endpoint_id: string | null;
   model: string | null;
   isolated: boolean;
+  base?: string | null;
+  push_to?: string[];
   scope: string[];
   depends_on: string[];
   depends_on_keys: string[];
@@ -117,8 +119,9 @@ export interface Ticket {
   created_at: string;
   updated_at: string;
   start_error: string | null;
-  /** Held instead of started: its endpoint cannot run it now, or it names none. Why. */
+  /** Why this ticket is held instead of starting. */
   blocked?: string | null;
+  base_error?: string | null;
   last_report?: Report | null;
   /** The newest report that handed the work over (`ready`), kept past later progress reports. */
   delivery_report?: Report | null;
@@ -332,7 +335,11 @@ const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string 
 };
 export function ticketStatus(ticket: Ticket): TicketStatus {
   const need = ticketAttention(ticket);
-  if (need) return { ...ATTENTION_STATUS[need.kind], waiting: true, running: false };
+  if (need) {
+    const status = ATTENTION_STATUS[need.kind];
+    const label = need.kind === "held" && ticket.base_error ? "Base unavailable" : status.label;
+    return { ...status, label, waiting: true, running: false };
+  }
   const quiet = (label: string, tone: TicketTone = "idle") => ({ tone, label, waiting: false, running: false });
   switch (ticket.stage) {
     case "running":
@@ -353,6 +360,15 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
 
 /** Whitespace folded to one line: a summary is shown as one, the full text is a click away. */
 export const oneLine = (text: string | null | undefined) => (text ?? "").replace(/\s+/g, " ").trim();
+
+export function ticketBranches(ticket: Ticket, t: (source: string, values?: Record<string, string>) => string): string {
+  return [
+    ticket.base && t("Based on {ref}", { ref: ticket.base }),
+    ticket.push_to?.length && t("Can push to {branches}", { branches: ticket.push_to.join(", ") }),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 /** The line under a ticket: what needs the person, else what its worker last said. */
 export function ticketNote(ticket: Ticket): string {

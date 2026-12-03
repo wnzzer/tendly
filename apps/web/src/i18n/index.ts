@@ -192,6 +192,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Choose an endpoint. There is no default; the one you used last is chosen next time.":
     "请选择一个端点。没有默认端点；下次会预选你这次用的。",
   "Choose an endpoint": "选择端点",
+  "Based on {ref}": "基于 {ref}",
+  "Base unavailable": "基线不可用",
+  "Can push to {branches}": "可推送 {branches}",
   "No endpoint chosen": "未选择端点",
   "Endpoint unavailable": "端点不可用",
   "Endpoint unavailable: {reason}": "端点不可用：{reason}",

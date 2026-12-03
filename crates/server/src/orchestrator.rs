@@ -78,6 +78,8 @@ pub fn tool_definition() -> Value {
             "endpoint_id": { "type": "string", "description": "Required. Endpoint profile for its client: one tendly_list endpoints shows as usable, chosen by balance or quota. A ticket without one is refused." },
             "model": { "type": "string" },
             "isolated": { "type": "boolean", "description": "A worktree and branch of its own. Default true for code." },
+            "base": { "type": "string", "description": "Isolated ticket starting Git ref, such as origin/test, a local branch or a tag. Fetches before resolving. Omit to use the workspace's current branch." },
+            "push_to": { "type": "array", "items": { "type": "string" }, "description": "Existing branch names on origin this isolated worker may update by fast-forward only. Default empty. Never use force, force-with-lease or delete." },
             "scope": { "type": "array", "items": { "type": "string" }, "description": "Paths it expects to change." },
             "acceptance": acceptance
         },
@@ -85,7 +87,7 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
         json!({
             "type": "object",
             "properties": {
@@ -101,7 +103,7 @@ pub fn tool_definition() -> Value {
                 "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "restart: the client to go on with. Default: the ticket's." },
                 "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
                 "model": { "type": "string", "description": "restart: the model. Default: the endpoint's." },
-                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces." }
+                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces. Set base to an empty string to clear it, and push_to to [] to revoke pushes." }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -159,6 +161,8 @@ struct TicketInput {
     endpoint_id: Option<Uuid>,
     model: Option<String>,
     isolated: Option<bool>,
+    base: Option<String>,
+    push_to: Option<Vec<String>>,
     #[serde(default)]
     scope: Vec<String>,
     acceptance: Option<Vec<Acceptance>>,
@@ -176,6 +180,8 @@ struct Changes {
     endpoint_id: Option<Uuid>,
     model: Option<String>,
     isolated: Option<bool>,
+    base: Option<String>,
+    push_to: Option<Vec<String>>,
     scope: Option<Vec<String>>,
     acceptance: Option<Vec<Acceptance>>,
 }
@@ -301,6 +307,55 @@ async fn other_tickets(
     .await
 }
 
+fn ticket_base(input: Option<String>) -> Result<Option<String>, ApiError> {
+    let base = input
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if base.as_ref().is_some_and(|value| {
+        value.len() > 256 || value.starts_with('-') || value.chars().any(char::is_whitespace)
+    }) {
+        return Err(ApiError::bad("Invalid ticket base"));
+    }
+    Ok(base)
+}
+
+async fn validate_branches(
+    state: &AppState,
+    workspace: tendly_domain::WorkspaceId,
+    isolated: bool,
+    base: Option<&str>,
+    push_to: &[String],
+) -> Result<(), ApiError> {
+    if !isolated && (base.is_some() || !push_to.is_empty()) {
+        return Err(ApiError::bad("base and push_to require an isolated ticket"));
+    }
+    if push_to.len() > 32 {
+        return Err(ApiError::bad("push_to may contain up to 32 branches"));
+    }
+    if !push_to.is_empty() {
+        let repo = crate::root(state, workspace).await?;
+        for branch in push_to {
+            if branch.starts_with('-')
+                || branch.starts_with("refs/")
+                || branch.len() > 255
+                || branch.chars().any(char::is_control)
+            {
+                return Err(ApiError::bad("push_to must contain short branch names"));
+            }
+            if crate::workspace_io::git_text(
+                &repo,
+                &["check-ref-format", &format!("refs/heads/{branch}")],
+            )
+            .await?
+            .is_none()
+            {
+                return Err(ApiError::bad(format!("Invalid push_to branch: {branch}")));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A new ticket from what the plan says, its dependencies already resolved.
 async fn new_ticket(
     state: &AppState,
@@ -316,6 +371,10 @@ async fn new_ticket(
     let provider = provider(&input.provider)?;
     check_endpoint(state, input.endpoint_id, provider, input.key.trim()).await?;
     let deliverable = input.deliverable.unwrap_or(Deliverable::Code);
+    let isolated = input.isolated.unwrap_or(deliverable == Deliverable::Code);
+    let base = ticket_base(input.base)?;
+    let push_to = input.push_to.unwrap_or_default();
+    validate_branches(state, workspace, isolated, base.as_deref(), &push_to).await?;
     let now = Utc::now();
     Ok(Ticket {
         id: Uuid::new_v4(),
@@ -333,7 +392,9 @@ async fn new_ticket(
         endpoint_id: input.endpoint_id,
         model: input.model.filter(|model| !model.trim().is_empty()),
         workspace_id: workspace,
-        isolated: input.isolated.unwrap_or(deliverable == Deliverable::Code),
+        isolated,
+        base,
+        push_to,
         scope: input.scope,
         depends_on,
         acceptance: conditions(input.acceptance, Acceptance::defaults(deliverable))?,
@@ -530,10 +591,15 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
     view["start_error"] = json!(crate::scheduler::start_error(ticket.id));
-    // Held because its endpoint cannot run it (or it names none): why.
+    // Why a queued ticket is held before launch.
     view["blocked"] = json!(
         (ticket.stage == TicketStage::Queued)
             .then(|| crate::scheduler::blocked(ticket.id))
+            .flatten()
+    );
+    view["base_error"] = json!(
+        (ticket.stage == TicketStage::Queued)
+            .then(|| crate::scheduler::base_error(ticket.id))
             .flatten()
     );
     view["depends_on_keys"] = json!(
@@ -966,6 +1032,20 @@ async fn update(
     if let Some(isolated) = changes.isolated {
         ticket.isolated = isolated;
     }
+    if changes.base.is_some() {
+        ticket.base = ticket_base(changes.base)?;
+    }
+    if let Some(push_to) = changes.push_to {
+        ticket.push_to = push_to;
+    }
+    validate_branches(
+        state,
+        ticket.workspace_id,
+        ticket.isolated,
+        ticket.base.as_deref(),
+        &ticket.push_to,
+    )
+    .await?;
     if let Some(scope) = changes.scope {
         ticket.scope = scope;
     }
@@ -1369,11 +1449,6 @@ async fn restart(
             })
     });
     let brain = crate::session_record(state, requirement.brain_session_id).await?;
-    let base = brain
-        .checkout_path
-        .is_some()
-        .then(|| brain.checkout_branch.clone())
-        .flatten();
     let mut next = ticket.clone();
     next.provider = provider;
     next.endpoint_id = Some(endpoint);
@@ -1401,6 +1476,11 @@ async fn restart(
         keep: true,
         endpoint_id: Some(endpoint.to_string()),
         model: model.clone(),
+        ticket_git: if reused.is_none() {
+            crate::ticket_git::prepare(state, &ticket).await?
+        } else {
+            None
+        },
         checkout: reused,
     };
     let (brain_id, by) = (brain.id, by.to_owned());
@@ -1410,7 +1490,7 @@ async fn restart(
         state,
         ticket.workspace_id,
         start,
-        base,
+        None,
         who,
         |session| async move {
             db(state, move |store| {

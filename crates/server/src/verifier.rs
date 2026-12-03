@@ -236,6 +236,7 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         endpoint_id: Some(endpoint.to_string()),
         model: None,
         checkout: None,
+        ticket_git: None,
     };
     let who = json!({ "kind": "session", "session_id": worker.id, "title": worker.title, "provider": worker.provider });
     let (worker_id, path, branch) = (

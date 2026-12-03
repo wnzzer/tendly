@@ -57,6 +57,14 @@ UI 只需要支持 `approve_once`、`approve_session`、`deny`、`cancel` 四类
 
 这不是第二套 Agent 权限系统，而是远程宿主机的基础运行边界。默认不自动传入 provider 的危险 bypass 选项；`trusted` 必须由用户明确选择，并显示 provider 和实际生效模式。
 
+## 工单 worker 的 Git 边界
+
+worker 的角色说明要求它留在分配的 checkout，禁止切换分支、新建 worktree 或改动用户主工作区。在自己的隔离 worktree 可以 cherry-pick、提交和本地 rebase。远程推送只可快进更新工单 `push_to` 指定的 `origin` 现有分支。角色说明禁止 `--force`、`--force-with-lease`、带 `+` 的 refspec、`--no-verify` 和删除远程分支。
+
+Tendly 为新建工单 worktree 配置单独的 `pre-push` hook。它按远端报告的旧提交检查祖先关系，拒绝其他 remote、未列出的 ref、删除、新建远端分支和非快进更新。配置作用于工单 worktree，主工作区沿用原 hooks 路径。Windows 上由 Git for Windows 自带的 sh 执行无扩展名的 hook。共享 checkout 只使用角色说明，不改该 checkout 的 Git 设置。
+
+Git 只向 hook 提供推送涉及的 ref 和提交，命令行上的 force 标志由角色说明约束。hook 依赖 Git 调用它，拥有宿主机权限的进程能绕过 hook 或直接使用远端 API。需要对这类调用强制保护时，在远端分支保护中限制推送者、强推和删除。
+
 ## 验收 agent 的边界
 
 超级 agent 的验收 agent（`verifier` 角色，见 [超级 agent](super-agent.md#验收-agent)）只做判断，不做判定：`command` 条件是否通过只看 Tendly 自己执行得到的退出码，验收 agent 的工具不接受对 `command` 的 `pass`；它能做的是请求 Tendly 重跑（每轮最多 2 次）或提议只在原命令前加包装的等价命令（记录在条件上、界面可见）。它在 worker 的 worktree 里运行，Claude Code 下没有编辑工具；Tendly 在它给 `pass` 或请求重跑时比对 worktree 快照，代码变了就拒绝。人的勾选和「仍然验收」始终优先。

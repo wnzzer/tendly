@@ -211,8 +211,12 @@ fn task_branch(listed: &workspace_io::GitBranches, title: &str, id: SessionId) -
         .ok_or_else(|| ApiError::conflict("Name the branch for this task"))
 }
 
-/// An isolated checkout made for `session`: a new worktree on a branch
-/// checked out nowhere else, started from `base`.
+/// Git policy for a new ticket worktree, with its starting ref and resolved commit.
+pub(crate) struct TicketCheckout {
+    pub(crate) base: Option<(String, String)>,
+    pub(crate) push_to: Vec<String>,
+}
+
 struct Isolated {
     checkout: Checkout,
     base: String,
@@ -225,21 +229,29 @@ async fn isolate(
     session: &Session,
     branch: Option<String>,
     base: Option<String>,
+    ticket: Option<TicketCheckout>,
 ) -> Result<Isolated> {
     let repo = root(state, session.workspace_id).await?;
     let listed = workspace_io::git_branches(&repo).await?;
-    let base = match base.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()) {
-        Some(base) => base,
-        None => if session.checkout_path.is_some() {
-            session.checkout_branch.clone()
-        } else {
-            listed.current.clone()
+    let explicit = ticket.as_ref().and_then(|ticket| ticket.base.as_ref());
+    let base = if let Some((name, _)) = explicit {
+        name.clone()
+    } else {
+        match base.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()) {
+            Some(base) => base,
+            None => if session.checkout_path.is_some() {
+                session.checkout_branch.clone()
+            } else {
+                listed.current.clone()
+            }
+            .ok_or_else(|| {
+                ApiError::bad(
+                    "This checkout is on no branch. Name the branch the task starts from.",
+                )
+            })?,
         }
-        .ok_or_else(|| {
-            ApiError::bad("This checkout is on no branch. Name the branch the task starts from.")
-        })?,
     };
-    if !listed.branches.contains(&base) {
+    if explicit.is_none() && !listed.branches.contains(&base) {
         return Err(ApiError::bad(format!("{base} is not a local branch")));
     }
     let branch = match branch
@@ -258,13 +270,15 @@ async fn isolate(
     };
     may_make(state, &listed, &branch)?;
     let created = !listed.branches.contains(&branch);
-    let path = if created {
+    let path = if let Some((_, commit)) = explicit {
+        workspace_io::git_worktree_add_at(&repo, &branch, commit).await?
+    } else if created {
         workspace_io::git_worktree_add_from(&repo, &branch, &base).await?
     } else {
         workspace_io::git_worktree_add(&repo, &branch, false).await?
     };
     let path = recorded(state, &repo, path).await?;
-    Ok(Isolated {
+    let made = Isolated {
         checkout: Checkout {
             path,
             branch: Some(branch),
@@ -272,7 +286,17 @@ async fn isolate(
         },
         base,
         created,
-    })
+    };
+    if let Some(ticket) = ticket
+        && let Some(path) = &made.checkout.path
+        && let Err(error) =
+            crate::ticket_git::install_push_policy(std::path::Path::new(path), &ticket.push_to)
+                .await
+    {
+        unmake(&repo, &made).await;
+        return Err(error);
+    }
+    Ok(made)
 }
 
 /// Undo an isolated worktree a session could not be moved into after all:
@@ -355,8 +379,17 @@ async fn set_checkout(
     Path(id): Path<SessionId>,
     Json(choice): Json<CheckoutChoice>,
 ) -> Result<Json<Session>> {
+    move_checkout(&state, id, choice, None).await
+}
+
+async fn move_checkout(
+    state: &AppState,
+    id: SessionId,
+    choice: CheckoutChoice,
+    ticket: Option<TicketCheckout>,
+) -> Result<Json<Session>> {
     let _guard = state.operations.lock().await;
-    let session = session_record(&state, id).await?;
+    let session = session_record(state, id).await?;
     // A terminal cannot change its directory while it runs, and ending it is
     // the user's decision, not a side effect of choosing a branch.
     if state
@@ -371,15 +404,15 @@ async fn set_checkout(
     let (checkout, isolated) = if choice.isolated {
         // Stopped before anything is made, so a session that cannot move
         // leaves no worktree behind.
-        crate::conversations::stop_if_idle(&state, id).await?;
-        let made = isolate(&state, &session, choice.branch, choice.base).await?;
+        crate::conversations::stop_if_idle(state, id).await?;
+        let made = isolate(state, &session, choice.branch, choice.base, ticket).await?;
         (made.checkout.clone(), Some(made))
     } else {
-        let checkout = resolve(&state, session.workspace_id, choice).await?;
+        let checkout = resolve(state, session.workspace_id, choice).await?;
         if checkout.path == session.checkout_path && session.checkout_base.is_none() {
             return Ok(Json(session));
         }
-        crate::conversations::stop_if_idle(&state, id).await?;
+        crate::conversations::stop_if_idle(state, id).await?;
         (checkout, None)
     };
     let base = isolated.as_ref().map(|made| made.base.clone());
@@ -388,7 +421,7 @@ async fn set_checkout(
         .clone()
         .unwrap_or_else(|| "Detached HEAD".into());
     let (path, branch, recorded_base) = (checkout.path.clone(), checkout.branch.clone(), base);
-    if !db(&state, move |s| {
+    if !db(state, move |s| {
         s.set_session_checkout(
             id,
             path.as_deref(),
@@ -400,19 +433,19 @@ async fn set_checkout(
     .await?
     {
         if let Some(made) = &isolated {
-            unmake(&root(&state, session.workspace_id).await?, made).await;
+            unmake(&root(state, session.workspace_id).await?, made).await;
         }
         return Err(ApiError::conflict(
             "The session must be idle or stopped before it moves",
         ));
     }
-    crate::conversations::publish_snapshot(&state, id).await;
+    crate::conversations::publish_snapshot(state, id).await;
     if checkout.made
         && let (Some(path), Some(branch)) = (&checkout.path, &checkout.branch)
     {
-        let workspace = crate::workspace(&state, session.workspace_id).await?;
+        let workspace = crate::workspace(state, session.workspace_id).await?;
         crate::worktree_setup::start(
-            &state,
+            state,
             id,
             workspace.worktree_setup,
             PathBuf::from(workspace.root_path),
@@ -420,7 +453,7 @@ async fn set_checkout(
             branch.clone(),
         );
     }
-    Ok(Json(session_record(&state, id).await?))
+    Ok(Json(session_record(state, id).await?))
 }
 
 /// For the agent tools: give a session that has not started an isolated
@@ -431,6 +464,7 @@ pub(crate) async fn isolate_child(
     id: SessionId,
     branch: Option<String>,
     base: Option<String>,
+    ticket: Option<TicketCheckout>,
 ) -> Result<Session> {
     let choice = CheckoutChoice {
         branch,
@@ -438,7 +472,7 @@ pub(crate) async fn isolate_child(
         base,
         ..CheckoutChoice::default()
     };
-    set_checkout(State(state.clone()), Path(id), Json(choice))
+    move_checkout(state, id, choice, ticket)
         .await
         .map(|Json(session)| session)
 }

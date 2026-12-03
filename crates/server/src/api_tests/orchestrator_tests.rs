@@ -1356,6 +1356,141 @@ async fn approved(f: &Fixture, token: &str, tickets: Value) -> (String, HashMap<
     (requirement, ids)
 }
 
+/// A local origin with an existing test branch that is one commit ahead of main.
+fn ticket_origin(f: &Fixture) -> PathBuf {
+    let repo = f.path.join("repo");
+    let origin = f.path.join("origin.git");
+    git(&f.path, &["init", "--bare", origin.to_str().unwrap()]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["switch", "-c", "test"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "test baseline"]);
+    git(&repo, &["push", "origin", "test", "main:other"]);
+    git(&repo, &["switch", "main"]);
+    git(&repo, &["update-ref", "-d", "refs/remotes/origin/test"]);
+    origin
+}
+
+fn revision(repo: &std::path::Path, name: &str) -> String {
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", name])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn rejected_push(repo: &std::path::Path, args: &[&str], reason: &str) {
+    let output = Command::new("git")
+        .arg("push")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains(reason),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn isolated_ticket_fetches_its_base_and_allows_only_authorized_fast_forward_pushes() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let repo = f.path.join("repo");
+    let origin = ticket_origin(&f);
+    let base = revision(&origin, "refs/heads/test");
+    let other = revision(&origin, "refs/heads/other");
+
+    std::fs::write(repo.join("fix.txt"), "a fix for test").unwrap();
+    git(&repo, &["add", "fix.txt"]);
+    git(&repo, &["commit", "-m", "fix on main"]);
+    let fix = revision(&repo, "HEAD");
+
+    let mut pick = ticket(&f, "pick", &[], "code");
+    pick["base"] = json!("origin/test");
+    pick["push_to"] = json!(["test"]);
+    let mut missing = ticket(&f, "missing", &[], "code");
+    missing["base"] = json!("origin/does-not-exist");
+    let (requirement, _) = approved(&f, &token, json!([missing, pick])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let missing = &view["tickets"][0];
+    assert_eq!(missing["stage"], "queued");
+    assert_eq!(missing["session_id"], Value::Null);
+    assert!(
+        missing["blocked"].as_str().is_some_and(|reason| {
+            reason.contains("origin/does-not-exist") && reason.contains("after fetch")
+        }),
+        "{view}"
+    );
+    let pick = &view["tickets"][1];
+    assert_eq!(pick["base"], "origin/test");
+    assert_eq!(pick["push_to"], json!(["test"]));
+    let worktree = PathBuf::from(pick["checkout_path"].as_str().unwrap());
+    assert_eq!(revision(&worktree, "HEAD"), base);
+    assert_eq!(revision(&repo, "HEAD"), fix);
+    git(&worktree, &["cherry-pick", &fix]);
+    let picked = revision(&worktree, "HEAD");
+    assert_eq!(revision(&worktree, "HEAD^"), base);
+
+    // A push with any unauthorized update is rejected as a whole.
+    rejected_push(
+        &worktree,
+        &["origin", "HEAD:test", "HEAD:other"],
+        "unauthorized branch",
+    );
+    assert_eq!(revision(&origin, "refs/heads/test"), base);
+    git(&worktree, &["push", "origin", "HEAD:test"]);
+    assert_eq!(revision(&origin, "refs/heads/test"), picked);
+    rejected_push(
+        &worktree,
+        &["--force", "origin", "HEAD^:test"],
+        "only fast-forward",
+    );
+    rejected_push(&worktree, &["origin", ":test"], "deletion is forbidden");
+    assert_eq!(revision(&origin, "refs/heads/test"), picked);
+    assert_eq!(revision(&origin, "refs/heads/other"), other);
+
+    // The policy belongs to the ticket worktree. The main checkout's hook path
+    // still lets its owner push an unrelated branch.
+    git(&repo, &["push", "origin", "HEAD:other"]);
+    assert_eq!(revision(&origin, "refs/heads/other"), fix);
+}
+
+#[tokio::test]
+async fn tickets_can_add_and_update_branch_options_before_start() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, _) =
+        approved(&f, &token, json!([ticket(&f, "first", &[], "conclusion")])).await;
+    let mut input = ticket(&f, "second", &["first"], "code");
+    input["base"] = json!("feature");
+    input["push_to"] = json!(["feature"]);
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement, "ticket": input }),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+    let added = view_of(&f, &requirement).await;
+    let added = &added["tickets"][1];
+    assert_eq!(added["base"], "feature");
+    assert_eq!(added["push_to"], json!(["feature"]));
+    let changed = agent_call(
+        &f, &token, "tendly_ticket",
+        json!({ "action": "update", "ticket_id": added["id"], "changes": { "base": "", "push_to": [] } }),
+    ).await;
+    assert_eq!(changed["isError"], false, "{changed}");
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][1]["base"], Value::Null);
+    assert_eq!(view["tickets"][1]["push_to"], json!([]));
+}
+
 /// The requirement's view once ticket `index` is held up.
 async fn wait_stalled(f: &Fixture, requirement: &str, index: usize) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1402,6 +1537,9 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     let second_id = second["id"].as_str().unwrap().to_owned();
     let mut quota = ticket(&f, "A", &[], "code");
     quota["task"] = json!("SIMULATE_QUOTA then do it");
+    ticket_origin(&f);
+    quota["base"] = json!("origin/test");
+    quota["push_to"] = json!(["test"]);
     let (requirement, ids) = approved(&f, &token, json!([quota])).await;
 
     // The client answers its turn with Antigravity's quota message: the
@@ -1517,6 +1655,8 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     assert_eq!(a["stage"], "running");
     assert_eq!(a["stall"], Value::Null);
     assert_eq!(a["endpoint_id"], second["id"]);
+    assert_eq!(a["base"], "origin/test");
+    assert_eq!(a["push_to"], json!(["test"]));
     assert_eq!(a["restarts"][0]["from_session_id"], old.to_string());
     assert_eq!(a["restarts"][0]["from_endpoint_id"], first["id"]);
     assert_eq!(a["restarts"][0]["to_endpoint_id"], second["id"]);
@@ -1551,7 +1691,8 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
                 .as_str()
                 .is_some_and(|t| t.starts_with("Ticket A: Ticket A")
                     && t.contains("take over")
-                    && t.contains("git status"))),
+                    && t.contains("git status")
+                    && t.contains("Authorized push targets on origin: test"))),
         "the new worker is told to pick up where the last stopped"
     );
     // The brain's sessions include the replaced worker.

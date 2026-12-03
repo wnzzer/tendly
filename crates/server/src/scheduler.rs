@@ -125,6 +125,7 @@ struct Failed {
     attempts: u32,
     retry_at: Instant,
     error: String,
+    blocked: bool,
 }
 
 static FAILED: Mutex<Option<HashMap<TicketId, Failed>>> = Mutex::new(None);
@@ -157,7 +158,15 @@ fn blocked_map<T>(use_it: impl FnOnce(&mut HashMap<TicketId, String>) -> T) -> T
 
 /// Why a queued ticket is held instead of started, if it is.
 pub fn blocked(ticket: TicketId) -> Option<String> {
-    blocked_map(|all| all.get(&ticket).cloned())
+    blocked_map(|all| all.get(&ticket).cloned()).or_else(|| base_error(ticket))
+}
+
+pub fn base_error(ticket: TicketId) -> Option<String> {
+    failed(|all| {
+        all.get(&ticket)
+            .filter(|entry| entry.blocked)
+            .map(|entry| entry.error.clone())
+    })
 }
 
 /// Why this ticket's endpoint cannot start its worker now, if it cannot.
@@ -191,7 +200,11 @@ pub(crate) async fn endpoint_block(
 
 /// Why a ticket's worker has not started, while it is being retried.
 pub fn start_error(ticket: TicketId) -> Option<String> {
-    failed(|all| all.get(&ticket).map(|failed| failed.error.clone()))
+    failed(|all| {
+        all.get(&ticket)
+            .filter(|entry| !entry.blocked)
+            .map(|entry| entry.error.clone())
+    })
 }
 
 /// Look again soon: something the scheduler waits on changed.
@@ -332,7 +345,13 @@ async fn start(
         db(state, move |store| store.update_ticket(&claimed)).await?;
         ticket
     };
-    match launch(state, requirement, &ticket).await {
+    let git = crate::ticket_git::prepare(state, &ticket).await;
+    let blocked = git.is_err();
+    let started = match git {
+        Ok(git) => launch(state, requirement, &ticket, git).await,
+        Err(error) => Err(error),
+    };
+    match started {
         Ok(session) => {
             failed(|all| all.remove(&id));
             tracing::info!(ticket = %id, session = %session, "started a worker");
@@ -361,6 +380,7 @@ async fn start(
                         attempts,
                         retry_at: Instant::now() + delay,
                         error: error.message.clone(),
+                        blocked,
                     },
                 );
             });
@@ -374,6 +394,7 @@ async fn launch(
     state: &AppState,
     requirement: &Requirement,
     ticket: &Ticket,
+    ticket_git: Option<crate::checkouts::TicketCheckout>,
 ) -> Result<SessionId, ApiError> {
     let brain = crate::session_record(state, requirement.brain_session_id).await?;
     let endpoint = ticket
@@ -389,6 +410,7 @@ async fn launch(
         endpoint_id: Some(endpoint.to_string()),
         model: ticket.model.clone(),
         checkout: None,
+        ticket_git,
     };
     let (ticket_id, brain_id) = (ticket.id, brain.id);
     let who = json!({ "kind": "session", "session_id": brain.id, "title": brain.title, "provider": brain.provider });
@@ -406,12 +428,18 @@ async fn launch(
             })
             .await?;
             let _change = CHANGES.lock().await;
-            if let Some(mut ticket) = db(state, move |store| store.ticket(ticket_id)).await? {
-                ticket.session_id = Some(session);
-                ticket.updated_at = Utc::now();
-                db(state, move |store| store.update_ticket(&ticket)).await?;
-            }
-            Ok(())
+            let current = db(state, move |store| store.ticket(ticket_id)).await?;
+            let Some(mut ticket) = current.filter(|ticket| {
+                ticket.stage == TicketStage::Running && ticket.session_id.is_none()
+            }) else {
+                db(state, move |store| store.delete_session(session)).await?;
+                return Err(ApiError::conflict(
+                    "The ticket changed while preparing its worker",
+                ));
+            };
+            ticket.session_id = Some(session);
+            ticket.updated_at = Utc::now();
+            db(state, move |store| store.update_ticket(&ticket)).await
         },
     )
     .await?;
@@ -434,6 +462,9 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
         message.push_str(&format!("Goal of the whole: {}\n", requirement.goal.trim()));
     }
     message.push_str(&format!("\n{}\n", ticket.task.trim()));
+    message.push('\n');
+    message.push_str(&crate::ticket_git::worker_policy(ticket));
+    message.push('\n');
     message.push_str(&format!(
         "\nYou hand over: {}\n",
         match ticket.deliverable {

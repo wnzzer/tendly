@@ -42,7 +42,9 @@ async fn task_of(state: &AppState, session: &Session) -> Result<Task> {
     };
     let repo = root(state, session.workspace_id).await?;
     workspace_io::valid_branch(&repo, &branch).await?;
-    workspace_io::valid_branch(&repo, &base).await?;
+    if workspace_io::valid_branch(&repo, &base).await.is_err() {
+        workspace_io::valid_rev(&repo, &base).await?;
+    }
     Ok(Task {
         repo,
         worktree,
@@ -423,6 +425,22 @@ async fn merge_task(
     if crate::worktree_setup::preparing(&state, &task.worktree) {
         return Err(ApiError::conflict(
             "The task's worktree is still being prepared",
+        ));
+    }
+    let base_ref = git_text(
+        &task.repo,
+        &[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--verify",
+            "--end-of-options",
+            &task.base,
+        ],
+    )
+    .await?;
+    if base_ref.as_deref() != Some(&format!("refs/heads/{}", task.base)) {
+        return Err(ApiError::conflict(
+            "Review and finish can merge a task only into a local branch",
         ));
     }
     settle(&state, &session).await?;

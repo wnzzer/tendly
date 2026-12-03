@@ -101,3 +101,10 @@ Set `workspace` to a workspace name or id for each `tendly_ticket plan` or `add`
 Requirement-level `command` and `file` acceptance conditions each take their own `workspace` with the same selection rules. Each check runs at its named workspace root. Ticket-level checks use the ticket checkout.
 
 Use local ticket keys in `depends_on` or use ticket ids from `tendly_ticket get` to depend on another requirement's tickets. A dependency can cross workspace boundaries as long as both tickets belong to the same brain. Tendly dispatches the dependent ticket after the upstream ticket is delivered.
+
+
+### Choosing a ticket's base and push targets
+
+For isolated tickets, `tendly_ticket plan`, `add` and `update.changes` accept `base` (a Git ref) and `push_to` (an array of existing branch names on `origin`). With a base, Tendly fetches before resolving the starting commit. A failed fetch or a missing base holds the ticket with a reason. Omit the base to start from the workspace's current local branch. To clear it before the worker starts, update it to an empty string. An empty `push_to` grants no push targets. The requirement API and `tendly_ticket get` show both fields. Restart keeps the worktree and push policy.
+
+To cherry-pick a fix into the test branch before testing, set `"base": "origin/test"` and `"push_to": ["test"]`. Tell the worker to run `git cherry-pick <sha>` in its worktree and stop and report if it conflicts. After a successful pick, it can run `git push origin HEAD:test` and hand off for testing. Pushes must be fast-forward updates to the named branches. Worker instructions forbid force options, deleting remote branches and bypassing Git hooks.
