@@ -190,6 +190,76 @@ pub struct Ticket {
     pub session_id: Option<SessionId>,
     /// `brain` or `person`.
     pub created_by: String,
+    /// Why its worker stopped working on it, while it is held up: the
+    /// client ran out of quota, failed a turn or exited. Cleared when the
+    /// worker reports again or the ticket is restarted.
+    #[serde(default)]
+    pub stall: Option<Stall>,
+    /// Each time it was moved to a new worker session, oldest first.
+    #[serde(default)]
+    pub restarts: Vec<Restart>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// What stopped a ticket's worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallKind {
+    /// The endpoint's quota or credit is used up.
+    Quota,
+    /// The endpoint limits how fast it is called.
+    RateLimit,
+    /// The endpoint refused the account or key.
+    Auth,
+    /// The client failed the turn for another reason.
+    Failed,
+    /// The client process ended by itself.
+    Exited,
+}
+
+impl StallKind {
+    /// Whether the endpoint itself is out of service, so no new ticket
+    /// should be sent to it until it recovers.
+    pub fn holds_endpoint(&self) -> bool {
+        matches!(
+            self,
+            StallKind::Quota | StallKind::RateLimit | StallKind::Auth
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stall {
+    pub kind: StallKind,
+    /// One line for the person, e.g. "Gemini Pro: quota used up, resets in 3h51m".
+    pub reason: String,
+    /// What the client said, clipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The worker session that stopped.
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<Uuid>,
+    /// When the endpoint said its limit resets, if it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<DateTime<Utc>>,
+    pub since: DateTime<Utc>,
+}
+
+/// A started ticket moved to a new worker session in the same checkout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Restart {
+    pub from_session_id: Option<SessionId>,
+    pub from_provider: ProviderKind,
+    pub from_endpoint_id: Option<Uuid>,
+    pub to_session_id: SessionId,
+    pub to_provider: ProviderKind,
+    pub to_endpoint_id: Option<Uuid>,
+    /// `brain` or `person`.
+    pub by: String,
+    /// Why it was restarted: the stall it was in, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub at: DateTime<Utc>,
 }

@@ -64,6 +64,7 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - tendly_status tells you which session and workspace you are; tendly_list shows workspaces and sessions (titles and status only).
 - tendly_session follows sessions you started: their results and reports, and a message to one of them.
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
+- When a worker stops by itself (its endpoint ran out of quota, limited the rate or refused it, or its client failed or exited), Tendly reports its ticket blocked with the reason, and starts nothing new on an endpoint out of quota until it resets. To go on, tendly_ticket restart moves the ticket to another provider or endpoint_id in the same worktree; do not cancel it and plan it again.
 - tendly_endpoint and tendly_balance configure can set up or fix an endpoint or its balance query; the person confirms each change in the Tendly window.
 - Keep what you hold short: summaries and ids. Read details when you need them, not before.
 - Never ask the person to paste an API key into the conversation.";
@@ -240,9 +241,12 @@ async fn note_turn(
         .await?
         .last()
         .is_some_and(|report| report.created_at >= started_at);
+    // A worker whose client failed, ran out of quota or was refused is held
+    // up (crate::stall), not reminded: it could not report.
+    let stopped = crate::stall::turn_ended(state, id, status).await;
     let remind = {
         let mut watch = runtime.worker.lock().expect("worker turn");
-        let remind = !reported && status == "completed" && !watch.reminded;
+        let remind = !reported && !stopped && status == "completed" && !watch.reminded;
         // A reported turn starts the count again.
         watch.reminded = remind || (!reported && watch.reminded);
         remind

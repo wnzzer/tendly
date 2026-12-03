@@ -170,6 +170,8 @@ async fn supervise<A: ClientAdapter>(
 ) {
     let mut failure = None;
     let mut native_exit = false;
+    // Its output ended without an exit: the process died.
+    let mut closed = false;
     if let Err(message) = adapter.start(&init).await {
         failure = Some(message);
     }
@@ -188,7 +190,7 @@ async fn supervise<A: ClientAdapter>(
                 }
             }
             event=adapter.next_event()=> {
-                let event=match event {None=>break,Some(Err(message))=>{failure=Some(message);continue;},Some(Ok(event))=>event};
+                let event=match event {None=>{closed=true;break},Some(Err(message))=>{failure=Some(message);continue;},Some(Ok(event))=>event};
                 let Some(event)=normalize_event(event) else {failure=Some("Native chat returned an unsupported event; update the installed bridge/client");continue;};
                 if event["type"]=="exit" {native_exit=true;continue;}
                 if handle_event(&state,id,&runtime,event).await.is_err(){failure=Some("Could not persist native conversation; stopping to avoid losing output");}
@@ -220,6 +222,10 @@ async fn supervise<A: ClientAdapter>(
     }
     runtime.approvals.lock().expect("approvals").clear();
     let _ = persist(&state, id, json!({"type":"exit"})).await;
+    // The client ended by itself or failed, not stopped by the person or
+    // Tendly: a worker's ticket is held up (crate::stall).
+    let unexpected =
+        (native_exit || closed || failure.is_some()).then(|| failure.map(str::to_owned));
     runtime.finished.store(true, Ordering::Release);
     runtime.done.notify_waiters();
     let _guard = state.operations.lock().await;
@@ -247,5 +253,8 @@ async fn supervise<A: ClientAdapter>(
             )
         })
         .await;
+    }
+    if let Some(failure) = unexpected {
+        crate::stall::exited(&state, id, failure).await;
     }
 }
