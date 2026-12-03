@@ -406,6 +406,19 @@ pub async fn turn_ended(state: &AppState, session: SessionId, status: &str) -> b
     stopped
 }
 
+async fn has_dangling_turn(state: &AppState, session: SessionId) -> Result<bool, ApiError> {
+    let page = db(state, move |store| {
+        store.conversation_page(session, None, 200)
+    })
+    .await?;
+    Ok(page
+        .events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "turn")
+        .is_some_and(|turn| turn["status"] == "running"))
+}
+
 /// A worker's client process ended by itself, or failed: unless something
 /// already explained it, its ticket is held up.
 pub async fn exited(state: &AppState, session: SessionId, failure: Option<String>) {
@@ -425,6 +438,11 @@ pub async fn exited(state: &AppState, session: SessionId, failure: Option<String
                 said: clip(failure.as_deref().unwrap_or("The client process ended.")),
                 resets_in: None,
             });
+        // The watchdog can recover an interrupted turn once. Keep explicit
+        // quota/auth diagnoses on the ordinary stall path.
+        if diagnosis.kind == StallKind::Exited && has_dangling_turn(state, session).await? {
+            return Ok(false);
+        }
         stalled(state, session, diagnosis).await
     }
     .await;
@@ -462,6 +480,9 @@ pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
             record.status,
             SessionStatus::Stopped | SessionStatus::Failed
         ) {
+            continue;
+        }
+        if has_dangling_turn(state, session).await? {
             continue;
         }
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;

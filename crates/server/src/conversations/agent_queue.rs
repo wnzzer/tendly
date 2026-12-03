@@ -23,10 +23,6 @@ fn directory(state: &AppState) -> PathBuf {
     state.state_dir.join("agent-message-queue")
 }
 
-pub(super) fn has_pending(state: &AppState, id: SessionId) -> bool {
-    directory(state).join(id.to_string()).is_file()
-}
-
 fn load(state: &AppState, id: SessionId) -> Result<Option<Pending>> {
     match fs::read(directory(state).join(id.to_string())) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -76,23 +72,7 @@ pub(crate) async fn agent_message(
         return Ok(json!({"id":id,"sent":true,"delivery":"steered"}));
     }
 
-    let mut already_queued = false;
-    if let Some(previous) = load(state, id)? {
-        // A restart can happen after submission and before queue removal.
-        let mid = previous.id.to_string();
-        let content = previous.text.clone();
-        if db(state, move |s| s.chat_submission(id, &mid, &content))
-            .await?
-            .is_some()
-        {
-            remove(state, id)?;
-        } else {
-            pending.text = format!("{}\n\n{}", previous.text, pending.text);
-            // Only one client turn will be sent, so apply its existing size limit.
-            validate_message(&pending.input())?;
-            already_queued = true;
-        }
-    }
+    let already_queued = merge_pending(state, id, &mut pending).await?;
     if busy || already_queued {
         save(state, id, &pending)?;
         crate::scheduler::wake();
@@ -108,6 +88,40 @@ pub(crate) async fn agent_message(
     }
     let _ = send_locked(state, &session, pending.input(), true).await?;
     Ok(json!({"id":id,"sent":true,"delivery":"delivered"}))
+}
+
+// Called with the operations lock held, so recovery and ordinary messages
+// share the same durable queue and cannot race delivery.
+pub(super) async fn enqueue_locked(state: &AppState, id: SessionId, text: String) -> Result<()> {
+    let mut pending = Pending {
+        id: uuid::Uuid::new_v4(),
+        text,
+    };
+    merge_pending(state, id, &mut pending).await?;
+    validate_message(&pending.input())?;
+    save(state, id, &pending)?;
+    crate::scheduler::wake();
+    Ok(())
+}
+
+async fn merge_pending(state: &AppState, id: SessionId, pending: &mut Pending) -> Result<bool> {
+    if let Some(previous) = load(state, id)? {
+        // A restart can happen after submission and before queue removal.
+        let mid = previous.id.to_string();
+        let content = previous.text.clone();
+        if db(state, move |s| s.chat_submission(id, &mid, &content))
+            .await?
+            .is_some()
+        {
+            remove(state, id)?;
+        } else {
+            pending.text = format!("{}\n\n{}", previous.text, pending.text);
+            // Only one client turn will be sent, so apply its existing size limit.
+            validate_message(&pending.input())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) async fn view(

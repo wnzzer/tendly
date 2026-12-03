@@ -21,9 +21,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable, Judge, ProviderKind,
-    ReportState, Requirement, RequirementId, RequirementStatus, Session, SessionId, Ticket,
-    TicketId, TicketStage,
+    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable, Judge,
+    ProviderKind, ReportState, Requirement, RequirementId, RequirementStatus, Session, SessionId,
+    Ticket, TicketId, TicketStage,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -953,6 +953,7 @@ fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
         "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
         "provider": ticket.provider, "endpoint_id": ticket.endpoint_id,
         "model": ticket.model, "session_id": ticket.session_id,
+        "review": ticket.review,
     });
     if let Some(restart) = ticket.restarts.last() {
         row["previous_session_id"] = json!(restart.from_session_id);
@@ -1088,11 +1089,19 @@ async fn brain_ticket_summary(
         crate::quota_reserve::for_ticket(state, ticket, &crate::scheduler::settings(state), false)
             .await?
     );
+    let observation = match ticket.session_id {
+        Some(id) => crate::worker_watchdog::observation(state, id).await,
+        None => crate::worker_watchdog::Observation::default(),
+    };
+    row["last_progress_at"] = json!(observation.last_progress);
+    row["watchdog_warning"] = json!(observation.warning.as_deref().map(preview));
     if serialized_size(&row) > 6_000 {
         row = ticket_summary(ticket, report.as_ref());
         row["task"] = json!(preview(&ticket.task));
         row["task_chars"] = json!(ticket.task.chars().count());
         row["acceptance"] = acceptance_outcomes(&conditions);
+        row["last_progress_at"] = json!(observation.last_progress);
+        row["watchdog_warning"] = json!(observation.warning.as_deref().map(preview));
         row["truncated"] = json!(true);
         row["details"] = json!({ "action": "get", "ticket_id": ticket.id, "fields": ["details"] });
     }

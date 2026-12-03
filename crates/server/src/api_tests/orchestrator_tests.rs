@@ -3231,6 +3231,7 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
             .await
             .unwrap();
         if attempt == 0 {
+            crate::conversations::drain_agent_queue(&f.state).await;
             tokio::time::timeout(Duration::from_secs(10), async {
                 while crate::agent_sessions::activity(&f.state, worker) != "idle" {
                     tokio::time::sleep(Duration::from_millis(10)).await;

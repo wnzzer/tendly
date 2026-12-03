@@ -435,11 +435,11 @@ async fn inspect(
                         state: if blocked {
                             ReportState::Blocked
                         } else {
-                            ReportState::Progress
+                            ReportState::Waiting
                         },
                         summary: &summary,
                         detail: Some(&detail),
-                        question: None,
+                        question: (!blocked).then_some("Should the worker continue with its current approach or change course?"),
                     },
                 )
             })

@@ -214,7 +214,9 @@ impl Store {
             tx.execute_batch(include_str!("../../../migrations/0032_ticket_effort.sql"))?;
         }
         if version < 34
-            && !tx.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='notes'")?.exists([])?
+            && !tx
+                .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='notes'")?
+                .exists([])?
         {
             tx.execute_batch(include_str!("../../../migrations/0033_notes.sql"))?;
         }

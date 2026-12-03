@@ -63,7 +63,6 @@ pub(crate) async fn say_to_running(
             configuration_revision: None,
         },
         false,
-        None,
     )
     .await
     .map(|response| response.1["id"].is_string())
@@ -128,7 +127,7 @@ async fn message(
     Path(id): Path<SessionId>,
     Json(input): Json<MessageInput>,
 ) -> Result<CommandAck> {
-    send_message(&state, id, input, true, None).await
+    send_message(&state, id, input, true).await
 }
 
 pub(crate) async fn resume_hanging(
@@ -137,19 +136,38 @@ pub(crate) async fn resume_hanging(
     turn_seq: u64,
     content: &str,
 ) -> Result<()> {
-    send_message(
+    crate::worktree_setup::ready_for(state, id).await;
+    let _guard = state.operations.lock().await;
+    let activity = crate::agent_sessions::activity(state, id);
+    if !matches!(activity, "stopped" | "idle") {
+        return Ok(());
+    }
+    let page = db(state, move |store| store.conversation_page(id, None, 200)).await?;
+    let Some(turn) = page
+        .events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "turn")
+        .filter(|turn| turn["status"] == "running" && turn["seq"].as_u64() == Some(turn_seq))
+    else {
+        return Ok(());
+    };
+    let active_worker = db(state, move |store| store.ticket_of_session(id))
+        .await?
+        .is_some_and(|ticket| {
+            ticket.stage == tendly_domain::TicketStage::Running && ticket.stall.is_none()
+        });
+    if !active_worker || !crate::worker_watchdog::claim_resume(state, id).await? {
+        return Ok(());
+    }
+    agent_queue::enqueue_locked(state, id, content.to_owned()).await?;
+    persist(
         state,
         id,
-        MessageInput {
-            id: uuid::Uuid::new_v4().to_string(),
-            content: content.to_owned(),
-            configuration_revision: None,
-        },
-        true,
-        Some(turn_seq),
+        json!({"type":"turn","id":turn["id"],"status":"interrupted"}),
     )
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(())
 }
 
 async fn send_message(
@@ -157,7 +175,6 @@ async fn send_message(
     id: SessionId,
     input: MessageInput,
     start_if_stopped: bool,
-    hanging_turn: Option<u64>,
 ) -> Result<CommandAck> {
     validate_message(&input)?;
     crate::worktree_setup::ready_for(state, id).await;
@@ -208,36 +225,6 @@ pub(super) async fn send_locked(
         return Err(ApiError::conflict(
             "The session configuration changed. Refresh the selected endpoint before sending; this message was not dispatched.",
         ));
-    }
-    if let Some(expected) = hanging_turn {
-        let activity = crate::agent_sessions::activity(state, id);
-        if !matches!(activity, "stopped" | "idle") {
-            return Ok(accepted(None, false));
-        }
-        let page = db(state, move |store| store.conversation_page(id, None, 200)).await?;
-        let Some(turn) = page
-            .events
-            .iter()
-            .rev()
-            .find(|event| event["type"] == "turn")
-            .filter(|turn| turn["status"] == "running" && turn["seq"].as_u64() == Some(expected))
-        else {
-            return Ok(accepted(None, false));
-        };
-        let active_worker = db(state, move |store| store.ticket_of_session(id))
-            .await?
-            .is_some_and(|ticket| {
-                ticket.stage == tendly_domain::TicketStage::Running && ticket.stall.is_none()
-            });
-        if !active_worker || !crate::worker_watchdog::claim_resume(state, id).await? {
-            return Ok(accepted(None, false));
-        }
-        persist(
-            state,
-            id,
-            json!({"type":"turn","id":turn["id"],"status":"interrupted"}),
-        )
-        .await?;
     }
     let runtime = if start_if_stopped {
         start_locked(state, session).await?
