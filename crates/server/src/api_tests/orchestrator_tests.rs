@@ -2181,7 +2181,7 @@ async fn upgrading_keeps_legacy_brain_and_ticket_locations() {
     // Recreate the v29 schema and reopen the original rows through migration.
     let conn = rusqlite::Connection::open(&database).unwrap();
     conn.execute_batch(
-        "ALTER TABLE workspaces DROP COLUMN internal_brain; PRAGMA user_version=29;",
+        "DROP TABLE notes; ALTER TABLE workspaces DROP COLUMN internal_brain; PRAGMA user_version=29;",
     )
     .unwrap();
     drop(conn);
