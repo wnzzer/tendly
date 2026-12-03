@@ -237,24 +237,10 @@ fn untimed(text: &str) -> String {
     }
 }
 
-/// A fresh directory with the client's fixture in it.
+/// A fresh working directory for the scenario and its log.
 fn scenario_dir(name: &str) -> PathBuf {
-    scenario_dir_for(&CODEX, name)
-}
-fn scenario_dir_for(client: &Client, name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("tendly-parity-{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let program = dir.join(client.fixture);
-    std::fs::copy(
-        fixture_package_dir().join("fixtures").join(client.fixture),
-        &program,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     dir
 }
 
@@ -264,7 +250,13 @@ fn init(dir: &std::path::Path, args: &[&str]) -> ChatInit {
 fn init_for(client: &Client, dir: &std::path::Path, args: &[&str]) -> ChatInit {
     ChatInit {
         provider: client.provider.into(),
-        program: dir.join(client.fixture).to_string_lossy().into_owned(),
+        // Execute the checked-in fixture. On Unix a concurrent fork can inherit
+        // a writable descriptor from a fixture copy and make exec fail with ETXTBSY.
+        program: fixture_package_dir()
+            .join("fixtures")
+            .join(client.fixture)
+            .to_string_lossy()
+            .into_owned(),
         args: args.iter().map(|a| a.to_string()).collect(),
         cwd: dir.to_string_lossy().into_owned(),
         resume_id: None,
@@ -277,7 +269,7 @@ async fn scenario(name: &str, args: &[&str], steps: &[Step]) -> Vec<Value> {
 /// Verify normalized events and native protocol requests.
 async fn scenario_for(client: &Client, name: &str, args: &[&str], steps: &[Step]) -> Vec<Value> {
     let rust = {
-        let dir = scenario_dir_for(client, &format!("{name}-rust"));
+        let dir = scenario_dir(&format!("{name}-rust"));
         let log = dir.join("native.jsonl");
         let adapter = (client.adapter)(&environment(&log), &[]);
         let run = drive(adapter, init_for(client, &dir, args), steps, &log).await;
@@ -880,7 +872,7 @@ async fn pi_a_resumed_session_and_an_unusable_option() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pi_a_dropped_adapter_stops_pi() {
-    let dir = scenario_dir_for(&PI, "pi-dropped-rust");
+    let dir = scenario_dir("pi-dropped-rust");
     let log = dir.join("native.jsonl");
     let mut adapter = crate::pi_chat::adapter(&environment(&log), &[]);
     adapter
@@ -1163,7 +1155,7 @@ async fn claude_approvals_accepted_for_the_session_declined_and_cancelled() {
 /// and only the updates that are updates.
 #[tokio::test]
 async fn claude_a_session_wide_approval_stays_in_the_session() {
-    let dir = scenario_dir_for(&CLAUDE, "claude-session-rule");
+    let dir = scenario_dir("claude-session-rule");
     let log = dir.join("native.jsonl");
     let run = drive(
         crate::claude_chat::adapter(&environment(&log), &[]),
@@ -1505,7 +1497,7 @@ async fn claude_a_resumed_session_with_its_model_and_depth() {
 
 #[tokio::test]
 async fn claude_a_launch_option_structured_mode_refuses() {
-    let dir = scenario_dir_for(&CLAUDE, "claude-unusable-rust");
+    let dir = scenario_dir("claude-unusable-rust");
     let log = dir.join("native.jsonl");
     let rust = unlaunchable(
         crate::claude_chat::adapter(&environment(&log), &[]),
@@ -1525,7 +1517,7 @@ async fn claude_a_launch_option_structured_mode_refuses() {
 #[cfg(unix)]
 #[tokio::test]
 async fn claude_a_dropped_adapter_stops_claude() {
-    let dir = scenario_dir_for(&CLAUDE, "claude-dropped-rust");
+    let dir = scenario_dir("claude-dropped-rust");
     let log = dir.join("native.jsonl");
     let mut adapter = crate::claude_chat::adapter(&environment(&log), &[]);
     adapter
