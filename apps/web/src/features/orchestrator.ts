@@ -37,6 +37,46 @@ export interface Report {
   created_at: string;
 }
 
+/** What stopped a ticket's worker (see docs/super-agent.md, "Worker 中断"). */
+export type StallKind = "quota" | "rate_limit" | "auth" | "failed" | "exited";
+
+/** Why a started ticket is held up: its worker ran out of quota, failed a turn or exited. */
+export interface Stall {
+  kind: StallKind;
+  /** One line for the person, e.g. "哈基米 pro 额度用尽，3h51m 后重置". */
+  reason: string;
+  /** What the client said, clipped. */
+  detail?: string | null;
+  /** The worker session that stopped. */
+  session_id: string;
+  endpoint_id?: string | null;
+  /** When the endpoint said its limit resets, if it said. */
+  resets_at?: string | null;
+  since: string;
+}
+
+/** A started ticket moved to a new worker session in the same checkout. */
+export interface TicketRestart {
+  from_session_id: string | null;
+  from_provider: ProviderKind;
+  from_endpoint_id: string | null;
+  to_session_id: string;
+  to_provider: ProviderKind;
+  to_endpoint_id: string | null;
+  by: "brain" | "person";
+  reason?: string | null;
+  at: string;
+}
+
+/** An endpoint that gets no new tickets until `until` (out of quota, rate-limited or refused). */
+export interface EndpointHold {
+  endpoint_id: string;
+  kind: StallKind;
+  reason: string;
+  since: string;
+  until: string;
+}
+
 export interface Ticket {
   id: string;
   requirement_id: string;
@@ -66,6 +106,12 @@ export interface Ticket {
   checkout_path?: string | null;
   /** The branch its worker is on, when it works in a worktree. */
   checkout_branch?: string | null;
+  /** Set while a running ticket is held up; cleared when its worker reports or it is restarted. */
+  stall?: Stall | null;
+  /** Each time it moved to a new worker session, oldest first. */
+  restarts?: TicketRestart[];
+  /** A queued ticket whose endpoint is held: it starts when the hold ends. */
+  held_endpoint?: EndpointHold | null;
 }
 
 export interface Requirement {
@@ -170,6 +216,26 @@ export const setExecutor = (id: string, provider: string, endpointId: string | n
     `${base}/tickets/${encodeURIComponent(id)}/executor`,
     json("PUT", { provider, endpoint_id: endpointId }),
   );
+/**
+ * Move a started ticket (running, or held up) to a new worker session in the
+ * same worktree and branch. Omitted: the ticket's client; its endpoint while
+ * the client stays the same, else the client's default; the endpoint's model.
+ */
+export const restartTicket = (
+  id: string,
+  to: { provider?: ProviderKind; endpointId?: string | null; model?: string | null } = {},
+) =>
+  post(`/tickets/${encodeURIComponent(id)}/restart`, {
+    ...(to.provider && { provider: to.provider }),
+    ...(to.endpointId && { endpoint_id: to.endpointId }),
+    ...(to.model && { model: to.model }),
+  });
+/** Endpoints that get no new tickets now, and until when. */
+export const listEndpointHolds = () =>
+  request<{ holds: EndpointHold[] }>(`${base}/endpoint-holds`).then(body => body.holds);
+/** The person says an endpoint works again before its hold ends. */
+export const releaseEndpointHold = (endpointId: string) =>
+  request<{ released: boolean }>(`${base}/endpoint-holds/${encodeURIComponent(endpointId)}`, { method: "DELETE" });
 export const checkRequirement = (id: string, index: number, met: boolean) =>
   post(`/requirements/${encodeURIComponent(id)}/acceptance/${index}`, { met });
 export const checkTicket = (id: string, index: number, met: boolean) =>
@@ -202,6 +268,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
   if (ticket.stage === "review") return { kind: "ready", text: report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
+  if (ticket.stall) return { kind: "stuck", text: ticket.stall.reason };
   if (report?.state === "waiting") return { kind: "question", text: report.question ?? report.summary };
   if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
   if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };

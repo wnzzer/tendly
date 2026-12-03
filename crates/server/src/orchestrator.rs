@@ -78,11 +78,11 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. cancel: a ticket, or a whole requirement. list: your requirements and how far each is. get: one requirement with its tickets.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets.",
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["plan", "add", "update", "cancel", "list", "get"] },
+                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get"] },
                 "title": { "type": "string", "description": "plan: the requirement's title." },
                 "goal": { "type": "string", "description": "plan: what it is for and what done looks like." },
                 "priority": { "type": "integer", "description": "plan: higher goes first. Default 0." },
@@ -90,7 +90,10 @@ pub fn tool_definition() -> Value {
                 "tickets": { "type": "array", "maxItems": TICKETS_LIMIT, "items": ticket, "description": "plan: the tickets." },
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
-                "ticket_id": { "type": "string", "description": "update, cancel." },
+                "ticket_id": { "type": "string", "description": "update, restart, cancel." },
+                "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "restart: the client to go on with. Default: the ticket's." },
+                "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Default: the ticket's own when the client stays, else the client's default." },
+                "model": { "type": "string", "description": "restart: the model. Default: the endpoint's." },
                 "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key." }
             },
             "required": ["action"],
@@ -118,6 +121,12 @@ enum Call {
     Update {
         ticket_id: TicketId,
         changes: Changes,
+    },
+    Restart {
+        ticket_id: TicketId,
+        provider: Option<String>,
+        endpoint_id: Option<Uuid>,
+        model: Option<String>,
     },
     Cancel {
         ticket_id: Option<TicketId>,
@@ -271,6 +280,8 @@ async fn new_ticket(
         acceptance: conditions(input.acceptance, Acceptance::defaults(deliverable))?,
         session_id: None,
         created_by: created_by.to_owned(),
+        stall: None,
+        restarts: Vec::new(),
         created_at: now,
         updated_at: now,
     })
@@ -483,7 +494,13 @@ async fn person_view(
     tickets: &[Ticket],
 ) -> Result<Value, ApiError> {
     let mut view = requirement_view(requirement, tickets);
+    let mut defaults = HashMap::new();
     for (index, ticket) in tickets.iter().enumerate() {
+        if ticket.stage == TicketStage::Queued
+            && let Some(hold) = crate::scheduler::endpoint_held(state, ticket, &mut defaults).await
+        {
+            view["tickets"][index]["held_endpoint"] = json!(hold);
+        }
         let Some(session) = ticket.session_id else {
             continue;
         };
@@ -597,6 +614,27 @@ async fn brain_call(
     };
     let call: Call = serde_json::from_value(arguments.clone())
         .map_err(|error| ApiError::bad(format!("tendly_ticket: {error}")))?;
+    // Starting a session takes the ledger's lock itself, more than once.
+    if let Call::Restart {
+        ticket_id,
+        provider,
+        endpoint_id,
+        model,
+    } = call
+    {
+        let to = RestartInput {
+            provider,
+            endpoint_id,
+            model,
+        };
+        let ticket = ticket_record(state, ticket_id).await?;
+        owned(state, brain, ticket.requirement_id).await?;
+        let restarted = restart(state, ticket_id, to, "brain").await?;
+        return Ok(json!({
+            "restarted": restarted.id, "key": restarted.key, "session_id": restarted.session_id,
+            "provider": restarted.provider, "endpoint_id": restarted.endpoint_id,
+        }));
+    }
     let _change = CHANGES.lock().await;
     match call {
         Call::Plan {
@@ -641,6 +679,7 @@ async fn brain_call(
                 json!({ "added": created.id, "key": created.key, "stage": created.stage, "progress": progress(&requirement, &tickets) }),
             )
         }
+        Call::Restart { .. } => Err(ApiError::internal("restart is handled before the lock")),
         Call::Update { ticket_id, changes } => {
             let ticket = ticket_record(state, ticket_id).await?;
             let (_, tickets) = owned(state, brain, ticket.requirement_id).await?;
@@ -674,6 +713,10 @@ async fn brain_call(
             if crate::scheduler::settings(state).paused {
                 listed["dispatch"] =
                     json!("paused by the person: queued tickets do not start until they resume it");
+            }
+            let held = crate::stall::holds();
+            if !held.is_empty() {
+                listed["held_endpoints"] = json!(held);
             }
             Ok(listed)
         }
@@ -777,7 +820,7 @@ async fn update(
 ) -> Result<Ticket, ApiError> {
     if !matches!(ticket.stage, TicketStage::Draft | TicketStage::Queued) {
         return Err(ApiError::conflict(format!(
-            "Ticket {} has started; send its worker a message instead, or cancel it",
+            "Ticket {} has started; send its worker a message, restart it elsewhere, or cancel it",
             ticket.key
         )));
     }
@@ -904,6 +947,15 @@ pub fn routes() -> Router<AppState> {
             axum::routing::put(set_executor),
         )
         .route(
+            "/api/orchestrator/tickets/{id}/restart",
+            post(restart_route),
+        )
+        .route("/api/orchestrator/endpoint-holds", get(list_holds))
+        .route(
+            "/api/orchestrator/endpoint-holds/{id}",
+            axum::routing::delete(release_hold),
+        )
+        .route(
             "/api/orchestrator/brains",
             get(list_brains).post(create_brain),
         )
@@ -1013,7 +1065,7 @@ async fn set_executor(
     let mut ticket = ticket_record(&state, id).await?;
     if !matches!(ticket.stage, TicketStage::Draft | TicketStage::Queued) {
         return Err(ApiError::conflict(format!(
-            "Ticket {} has started; cancel it and add another to run it elsewhere",
+            "Ticket {} has started; restart it to run it elsewhere",
             ticket.key
         )));
     }
@@ -1030,6 +1082,208 @@ async fn set_executor(
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// Where a restarted ticket goes on: a client, an endpoint and a model, each
+/// defaulting as `restart` says.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestartInput {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    endpoint_id: Option<Uuid>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// Tickets being restarted now: one restart of a ticket at a time.
+static RESTARTING: StdMutex<Option<HashSet<TicketId>>> = StdMutex::new(None);
+
+struct RestartClaim(TicketId);
+impl Drop for RestartClaim {
+    fn drop(&mut self) {
+        if let Some(all) = RESTARTING.lock().expect("restarting").as_mut() {
+            all.remove(&self.0);
+        }
+    }
+}
+
+/// Move a started ticket to a new worker session: on `to`'s client and
+/// endpoint, in the checkout (worktree and branch) its last worker had, told
+/// to see how far that one got and go on. The last worker is stopped if it
+/// still runs, and kept, with its conversation, for the person to read. The
+/// endpoint defaults to the ticket's own while the client stays the same,
+/// else to the client's default; the model, to the endpoint's unless
+/// neither changes.
+async fn restart(
+    state: &AppState,
+    id: TicketId,
+    to: RestartInput,
+    by: &str,
+) -> Result<Ticket, ApiError> {
+    let _claim = {
+        let mut all = RESTARTING.lock().expect("restarting");
+        if !all.get_or_insert_with(HashSet::new).insert(id) {
+            return Err(ApiError::conflict("That ticket is being restarted already"));
+        }
+        RestartClaim(id)
+    };
+    let ticket = ticket_record(state, id).await?;
+    if ticket.stage != TicketStage::Running {
+        return Err(ApiError::conflict(format!(
+            "Ticket {} has not started or is past its work; only a running or held-up ticket is restarted",
+            ticket.key
+        )));
+    }
+    let requirement = db(state, {
+        let id = ticket.requirement_id;
+        move |store| store.requirement(id)
+    })
+    .await?
+    .ok_or_else(|| ApiError::missing("Requirement"))?;
+    let provider = match to.provider.as_deref() {
+        Some(name) => provider(name)?,
+        None => ticket.provider,
+    };
+    let endpoint = match to.endpoint_id {
+        Some(endpoint) => endpoint,
+        None => match ticket.endpoint_id.filter(|_| provider == ticket.provider) {
+            Some(endpoint) => endpoint,
+            None => crate::agent_sessions::default_endpoint(state, provider).await?,
+        },
+    };
+    check_endpoint(state, Some(endpoint), provider).await?;
+    let same = provider == ticket.provider && Some(endpoint) == ticket.endpoint_id;
+    let model = match to.model {
+        Some(model) => Some(model).filter(|model| !model.trim().is_empty()),
+        None if same => ticket.model.clone(),
+        None => None,
+    };
+    let previous = match ticket.session_id {
+        Some(session) => db(state, move |store| store.get_session(session)).await?,
+        None => None,
+    };
+    // One worker in a checkout at a time: the last one stops, if it runs.
+    if let Some(old) = &previous
+        && crate::agent::live(state, old.id)
+    {
+        state.chats.stop(old.id).await?;
+    }
+    let reused = previous.as_ref().and_then(|old| {
+        old.checkout_path
+            .clone()
+            .map(|path| crate::agent_sessions::Reused {
+                path,
+                branch: old.checkout_branch.clone(),
+                base: old.checkout_base.clone(),
+            })
+    });
+    let brain = crate::session_record(state, requirement.brain_session_id).await?;
+    let base = brain
+        .checkout_path
+        .is_some()
+        .then(|| brain.checkout_branch.clone())
+        .flatten();
+    let mut next = ticket.clone();
+    next.provider = provider;
+    next.endpoint_id = Some(endpoint);
+    next.model = model.clone();
+    let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
+    let mut prompt = crate::scheduler::task_message(&requirement, &next);
+    prompt.push_str(&format!(
+        "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
+        reason.as_deref().map(|reason| format!(" ({reason})")).unwrap_or_default(),
+        match (&reused, previous.as_ref().and_then(|old| old.checkout_path.as_ref())) {
+            (Some(reused), _) => format!(
+                "Its work is in this checkout, {}{}.",
+                reused.path,
+                reused.branch.as_deref().map(|branch| format!(" on branch {branch}")).unwrap_or_default()
+            ),
+            _ => "Its work, if any, is in this directory.".to_owned(),
+        }
+    ));
+    let start = crate::agent_sessions::Start {
+        provider,
+        prompt,
+        title: format!("{} · {}", ticket.key, ticket.title),
+        isolated: reused.is_none() && ticket.isolated,
+        branch: None,
+        keep: true,
+        endpoint_id: Some(endpoint.to_string()),
+        model: model.clone(),
+        checkout: reused,
+    };
+    let (brain_id, by) = (brain.id, by.to_owned());
+    let who = json!({ "kind": "session", "session_id": brain.id, "title": brain.title, "provider": brain.provider });
+    let from = (ticket.session_id, ticket.provider, ticket.endpoint_id);
+    let started = crate::agent_sessions::start_in(
+        state,
+        ticket.workspace_id,
+        start,
+        base,
+        who,
+        |session| async move {
+            db(state, move |store| {
+                store.set_session_role(session, Some(tendly_domain::AgentRole::Worker))?;
+                store.set_agent_parent(session, brain_id)
+            })
+            .await?;
+            let _change = CHANGES.lock().await;
+            let mut current = ticket_record(state, id).await?;
+            current.restarts.push(tendly_domain::Restart {
+                from_session_id: from.0,
+                from_provider: from.1,
+                from_endpoint_id: from.2,
+                to_session_id: session,
+                to_provider: provider,
+                to_endpoint_id: Some(endpoint),
+                by,
+                reason,
+                at: Utc::now(),
+            });
+            current.session_id = Some(session);
+            current.provider = provider;
+            current.endpoint_id = Some(endpoint);
+            current.model = model;
+            current.stall = None;
+            save_ticket(state, current).await?;
+            Ok(())
+        },
+    )
+    .await;
+    crate::scheduler::wake();
+    started?;
+    ticket_record(state, id).await
+}
+
+/// The person moves a started ticket to another client or endpoint.
+async fn restart_route(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    // No body, or `null`: every default.
+    let to: RestartInput = if body.iter().all(u8::is_ascii_whitespace) {
+        RestartInput::default()
+    } else {
+        serde_json::from_slice::<Option<RestartInput>>(&body)
+            .map_err(|error| ApiError::bad(error.to_string()))?
+            .unwrap_or_default()
+    };
+    let ticket = restart(&state, id, to, "person").await?;
+    let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// Endpoints that get no new tickets now, and until when.
+async fn list_holds() -> Json<Value> {
+    Json(json!({ "holds": crate::stall::holds() }))
+}
+
+/// The person says an endpoint works again.
+async fn release_hold(Path(id): Path<Uuid>) -> Json<Value> {
+    Json(json!({ "released": crate::stall::release(id) }))
 }
 
 #[derive(Deserialize)]
@@ -2172,6 +2426,7 @@ async fn needs_person(state: &AppState, ticket: &Ticket) -> Result<bool, ApiErro
     match ticket.stage {
         TicketStage::Queued => return Ok(crate::scheduler::start_error(ticket.id).is_some()),
         TicketStage::Review => return Ok(true),
+        TicketStage::Running if ticket.stall.is_some() => return Ok(true),
         TicketStage::Running => {}
         _ => return Ok(false),
     }
@@ -2218,6 +2473,13 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
             let rid = requirement.id;
             let tickets = db(&state, move |store| store.tickets_of(rid)).await?;
             workers.extend(tickets.iter().filter_map(|ticket| ticket.session_id));
+            // Workers a restart replaced stay the brain's, not the workspace's.
+            workers.extend(
+                tickets
+                    .iter()
+                    .flat_map(|ticket| ticket.restarts.iter())
+                    .filter_map(|restart| restart.from_session_id),
+            );
             let mut here = 0;
             match requirement.status {
                 RequirementStatus::Draft => here += 1,

@@ -163,6 +163,12 @@ pub fn spawn(state: AppState) {
 /// Start what can start, then tell brains what their workers reported.
 pub async fn pass(state: &AppState) {
     let _pass = PASS.lock().await;
+    if let Err(error) = crate::stall::sweep(state).await {
+        tracing::warn!(
+            "scheduler could not look for stopped workers: {}",
+            error.message
+        );
+    }
     if let Err(error) = start_ready(state).await {
         tracing::warn!("scheduler could not start tickets: {}", error.message);
     }
@@ -187,7 +193,13 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
         return Ok(());
     }
     let requirements = db(state, |store| store.active_requirements()).await?;
-    let running = db(state, |store| store.tickets_in_stage(TicketStage::Running)).await?;
+    // A ticket held up has no worker at work: it takes no slot.
+    let running: Vec<Ticket> = db(state, |store| store.tickets_in_stage(TicketStage::Running))
+        .await?
+        .into_iter()
+        .filter(|ticket| ticket.stall.is_none())
+        .collect();
+    let mut defaults: HashMap<tendly_domain::ProviderKind, Option<uuid::Uuid>> = HashMap::new();
     let mut total = running.len();
     let mut by_requirement: HashMap<uuid::Uuid, usize> = HashMap::new();
     let mut by_endpoint: HashMap<uuid::Uuid, usize> = HashMap::new();
@@ -225,6 +237,11 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             }) {
                 continue;
             }
+            // Nothing new for an endpoint out of quota, limited or refused,
+            // until it resets.
+            if endpoint_held(state, ticket, &mut defaults).await.is_some() {
+                continue;
+            }
             if start(state, &requirement, ticket.id).await? {
                 total += 1;
                 *by_requirement.entry(id).or_default() += 1;
@@ -235,6 +252,37 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
         }
     }
     Ok(())
+}
+
+/// The endpoint a ticket would start on: its own, or its client's default.
+async fn endpoint_of(
+    state: &AppState,
+    ticket: &Ticket,
+    defaults: &mut HashMap<tendly_domain::ProviderKind, Option<uuid::Uuid>>,
+) -> Option<uuid::Uuid> {
+    if ticket.endpoint_id.is_some() {
+        return ticket.endpoint_id;
+    }
+    if let Some(known) = defaults.get(&ticket.provider) {
+        return *known;
+    }
+    let found = crate::agent_sessions::default_endpoint(state, ticket.provider)
+        .await
+        .ok();
+    defaults.insert(ticket.provider, found);
+    found
+}
+
+/// The hold on the endpoint a queued ticket would start on, if any.
+pub async fn endpoint_held(
+    state: &AppState,
+    ticket: &Ticket,
+    defaults: &mut HashMap<tendly_domain::ProviderKind, Option<uuid::Uuid>>,
+) -> Option<crate::stall::Hold> {
+    if crate::stall::holds().is_empty() {
+        return None;
+    }
+    crate::stall::held(endpoint_of(state, ticket, defaults).await?)
 }
 
 /// Start one ticket's worker. False when it was no longer queued, or the
@@ -313,6 +361,7 @@ async fn launch(
         keep: true,
         endpoint_id: ticket.endpoint_id.map(|id| id.to_string()),
         model: ticket.model.clone(),
+        checkout: None,
     };
     // From the branch the brain is on, wherever that is checked out.
     let base = brain
@@ -459,6 +508,8 @@ pub async fn reported(
     session: SessionId,
     report: ReportState,
 ) -> Result<(), ApiError> {
+    // A worker that reports is at work again, whatever held it up.
+    crate::stall::clear(state, session).await?;
     let mut ready_ticket = None;
     if report == ReportState::Ready {
         let _change = CHANGES.lock().await;
@@ -599,6 +650,12 @@ pub fn reports_message_with_failures(
         }
         if let Some(question) = &item.report.question {
             line.push_str(&format!("\n  Asks the person: {question}"));
+        }
+        if matches!(
+            item.report.state,
+            ReportState::Blocked | ReportState::Failed
+        ) {
+            line.push_str("\n  To go on elsewhere: tendly_ticket restart with another provider or endpoint_id keeps its worktree.");
         }
         if item.report.state == ReportState::Ready {
             for notice in notices {
