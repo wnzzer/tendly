@@ -2955,6 +2955,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Latest report": "最新汇报",
   "Original task": "任务原文",
   "Work location": "工作位置",
+  Properties: "属性",
+  Permissions: "权限",
   "Working directory": "工作目录",
   "Worker session": "Worker 会话",
   "Worker permissions": "Worker 权限",

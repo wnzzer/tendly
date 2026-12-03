@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import { errorMessage, providerLabel, request } from "./api";
@@ -11,9 +11,12 @@ import Icon from "./Icon.vue";
 import { REPORT_STATE_LABEL } from "./orchestrator-chat";
 import {
   acceptanceSummary,
+  hasAutoChecks,
   since,
+  ticketAcceptanceActions,
   ticketAttention,
   ticketStatus,
+  ticketStatusText,
   type Ticket,
   type TicketConfiguration,
 } from "./orchestrator";
@@ -113,8 +116,23 @@ function save() {
 
 // What the sections show: all of it read from the ticket, none of it editable here.
 const status = computed(() => ticketStatus(props.ticket));
+const statusLabel = computed(() => ticketStatusText(props.ticket, t, props.now));
+const minutesSince = (time: string) => String(Math.max(0, Math.floor((props.now - Date.parse(time)) / 60000)));
 const executor = computed(() => ticketExecutor(props.ticket, props.profiles, t));
 const conditions = computed(() => acceptanceSummary(props.ticket.acceptance));
+const acceptance = computed(() => ticketAcceptanceActions(props.ticket));
+/** Running on a worker that stopped or ran short: moving it is what to do, so it is the one loud button. */
+const restartFirst = computed(
+  () => props.ticket.stage === "running" && !!(props.ticket.stall || props.ticket.quota_reserve?.below_reserve),
+);
+const restartInMenu = computed(() => props.ticket.stage === "running" && !restartFirst.value);
+const hasMenu = computed(
+  () =>
+    !configuring.value &&
+    (!!acceptance.value?.force ||
+      (!!acceptance.value && hasAutoChecks(props.ticket.acceptance)) ||
+      restartInMenu.value),
+);
 /** Why it is held up or what it asks, once each: the report it handed over is shown further down. */
 const notes = computed(() => {
   const ticket = props.ticket;
@@ -136,29 +154,54 @@ const notes = computed(() => {
     ),
   ];
 });
-const configuration = computed(() => {
+/** One quiet list of label and value; what is empty is left out. */
+const properties = computed(() => {
   const ticket = props.ticket;
   const who = executor.value;
+  const reviewer = ticket.reviewer;
   return [
     ...(configuring.value
       ? []
       : [
           [t("Client"), who.client],
-          [t("Endpoint profile"), who.endpoint],
+          [t("Endpoint"), who.endpoint],
           [t("Model"), who.model],
           [t("Thinking depth"), who.effort],
         ]),
-    [t("Base branch"), ticket.base ?? ""],
-    [t("Push targets"), ticket.push_to?.join(", ") ?? ""],
-    [t("Depends on"), ticket.depends_on_keys.join(", ")],
-    [t("Worktree"), t(ticket.isolated ? "Own" : "Shared")],
     [
-      t("Worker permissions"),
-      ticket.permission_mode === "full_trust" ? t("Full trust") : (ticket.permission_mode ?? ""),
+      t("Reviewer"),
+      reviewer
+        ? [providerLabel(reviewer.provider), reviewer.endpoint, reviewer.model ?? t("Client default")]
+            .filter(Boolean)
+            .join(" · ")
+        : "",
     ],
   ].filter(([, value]) => value);
 });
+const branches = computed(() => {
+  const ticket = props.ticket;
+  return [
+    [t("Branch"), props.branch ?? ""],
+    [t("Base branch"), ticket.base ?? ""],
+    [t("Push targets"), ticket.push_to?.join(", ") ?? ""],
+  ].filter(([, value]) => value);
+});
+const permissions = computed(() =>
+  props.ticket.permission_mode === "full_trust" ? t("Full trust") : (props.ticket.permission_mode ?? ""),
+);
 const report = computed(() => props.ticket.last_report ?? props.ticket.delivery_report ?? undefined);
+const reportState = computed(() =>
+  report.value
+    ? REPORT_STATE_LABEL[report.value.state]
+      ? t(REPORT_STATE_LABEL[report.value.state])
+      : report.value.state
+    : "",
+);
+/** The task reads as text: a few lines, the rest a click away. */
+const TASK_LINES = 6;
+const taskOpen = ref(false);
+const taskLong = computed(() => props.ticket.task.split("\n").length > TASK_LINES || props.ticket.task.length > 360);
+const reportOpen = ref(false);
 /** A long path keeps its end: the start gives way first. */
 const PATH_TAIL = 22;
 const path = computed(() => {
@@ -179,177 +222,246 @@ async function copyPath() {
   }
 }
 
-onMounted(() => dialog.value?.showModal());
+// The "···" menu: closes on a pick, a pointer outside it or Escape.
+const menuOpen = ref(false);
+const menu = ref<HTMLElement>();
+function outside(event: PointerEvent) {
+  if (menuOpen.value && !menu.value?.contains(event.target as Node)) menuOpen.value = false;
+}
+function cancel() {
+  if (menuOpen.value) menuOpen.value = false;
+  else emit("close");
+}
+/** Once the body scrolls, a hairline keeps the head apart from what passes under it. */
+const scrolled = ref(false);
+
+onMounted(() => {
+  dialog.value?.showModal();
+  document.addEventListener("pointerdown", outside, true);
+});
+onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true));
 </script>
 
 <template>
-  <dialog ref="dialog" class="ticket-details" :aria-label="t('Ticket details')" @cancel.prevent="emit('close')">
-    <header class="td-head">
-      <h2>
-        <span class="td-key">{{ ticket.key }}</span>{{ ticket.title }}
-      </h2>
-      <button type="button" class="icon-button td-close" :aria-label="t('Close')" @click="emit('close')">
-        <Icon name="close" :size="14" />
-      </button>
-    </header>
-    <div class="td-body">
-      <!-- Where it stands and the one thing to do about it. -->
-      <section class="td-sec td-status">
-        <div class="td-state">
-          <span :class="['td-dot', status.tone]" />
-          <b :class="['td-st', status.tone]">{{ t(status.label) }}</b>
-          <span v-if="ticket.last_progress_at" class="td-ago">
-            {{
-              t("Last progress {n} min ago", {
-                n: String(Math.max(0, Math.floor((now - Date.parse(ticket.last_progress_at)) / 60000))),
-              })
-            }}
+  <dialog
+    ref="dialog"
+    class="ticket-details"
+    :aria-label="t('Ticket details')"
+    @cancel.prevent="cancel"
+    @keydown.esc="menuOpen && ($event.preventDefault(), (menuOpen = false))"
+  >
+    <!-- The head: what it is, where it stands and the one thing to do about it. -->
+    <header :class="['td-head', { scrolled }]">
+      <div class="td-bar">
+        <span class="td-key">{{ ticket.key }}</span>
+        <span class="td-tools">
+          <button
+            v-if="ticket.session_id"
+            type="button"
+            class="td-icon"
+            :title="t('Worker session')"
+            :aria-label="t('Worker session')"
+            @click="emit('openWorker')"
+          >
+            <Icon name="terminal" :size="15" />
+          </button>
+          <span v-if="hasMenu" ref="menu" class="td-menu">
+            <button
+              type="button"
+              class="td-icon"
+              :title="t('More actions')"
+              :aria-label="t('More actions')"
+              aria-haspopup="menu"
+              :aria-expanded="menuOpen"
+              @click="menuOpen = !menuOpen"
+            >
+              <Icon name="more" :size="15" />
+            </button>
+            <div v-show="menuOpen" class="td-menu-list" role="menu" @click="menuOpen = false">
+              <slot name="menu" />
+              <button v-if="restartInMenu" type="button" role="menuitem" @click="emit('restart')">
+                {{ t("Continue on another endpoint") }}
+              </button>
+            </div>
           </span>
-          <span v-else class="td-ago">{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span>
-        </div>
-        <p v-for="note in notes" :key="note" class="td-note">{{ note }}</p>
-        <slot name="permissions" />
-        <div v-if="!configuring" class="td-actions">
-          <slot name="actions" />
-          <button v-if="ticket.stage === 'running'" type="button" class="small-button" @click="emit('restart')">
+          <button type="button" class="td-icon" :aria-label="t('Close')" @click="emit('close')">
+            <Icon name="close" :size="15" />
+          </button>
+        </span>
+      </div>
+      <h2>{{ ticket.title }}</h2>
+      <div class="td-status">
+        <span :class="['td-dot', status.tone]" />
+        <span :class="['td-st', status.tone]">{{ statusLabel }}</span>
+        <span class="td-ago">
+          <template v-if="ticket.last_progress_at && !ticket.watchdog_warning">
+            {{ t("Last progress {n} min ago", { n: minutesSince(ticket.last_progress_at) }) }}
+          </template>
+          <template v-else>{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</template>
+        </span>
+        <span class="td-primary">
+          <button
+            v-if="configuring"
+            type="submit"
+            form="td-configuration"
+            class="small-button primary"
+            :disabled="!profile || loading || staleModel || busy"
+          >
+            {{ t(restarting ? "Continue on another endpoint" : "Save") }}
+          </button>
+          <button
+            v-else-if="restartFirst"
+            type="button"
+            class="small-button primary"
+            :disabled="busy"
+            @click="emit('restart')"
+          >
             {{ t("Continue on another endpoint") }}
           </button>
-        </div>
-        <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
-      </section>
+          <slot v-else name="actions" />
+        </span>
+      </div>
+      <p v-for="note in notes" :key="note" class="td-note">{{ note }}</p>
+      <slot name="permissions" />
+      <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
+    </header>
 
+    <div class="td-body" @scroll.passive="scrolled = ($event.target as HTMLElement).scrollTop > 0">
       <section v-if="ticket.acceptance.length" class="td-sec">
         <h3>
           {{ t("Acceptance conditions") }}<span>{{ conditions.met }}/{{ conditions.total }}</span>
         </h3>
-        <p v-if="ticket.reviewer" class="td-note">
-          {{ t("Reviewer") }} · {{ providerLabel(ticket.reviewer.provider) }}
-          <template v-if="ticket.reviewer.endpoint"> · {{ ticket.reviewer.endpoint }}</template>
-          · {{ ticket.reviewer.model ?? t("Client default") }}
-        </p>
-        <div class="td-conditions"><slot name="acceptance" /></div>
+        <div class="td-checklist"><slot name="acceptance" /></div>
+      </section>
+
+      <section v-if="report" class="td-sec">
+        <h3>
+          {{ t("Latest report") }}<span>{{ reportState }} · {{ since(report.created_at, now) }}</span>
+        </h3>
+        <p class="td-text">{{ report.summary }}</p>
+        <p v-if="report.question" class="td-text">{{ report.question }}</p>
+        <template v-if="report.detail">
+          <p v-if="reportOpen" class="td-text td-soft">{{ report.detail }}</p>
+          <button type="button" class="td-more" :aria-expanded="reportOpen" @click="reportOpen = !reportOpen">
+            {{ t("Details") }}<Icon class="td-chevron" name="chevron" :size="11" />
+          </button>
+        </template>
       </section>
 
       <section class="td-sec">
-        <h3>{{ t("Run configuration") }}</h3>
-        <form v-if="configuring" @submit.prevent="save">
-          <label>
-            {{ t("Endpoint profile") }}
-            <select v-model="endpoint" :disabled="busy">
+        <h3>{{ t("Properties") }}</h3>
+        <form v-if="configuring" id="td-configuration" class="td-props" @submit.prevent="save">
+          <label for="td-endpoint">{{ t("Endpoint") }}</label>
+          <div>
+            <select id="td-endpoint" v-model="endpoint" :disabled="busy">
               <option value="" disabled>{{ t("Choose an endpoint") }}</option>
               <option v-for="destination in destinations" :key="destination.id" :value="destination.id">
                 {{ providerLabel(destination.provider) }} · {{ destination.name }}
               </option>
             </select>
-          </label>
-          <div v-if="profile" class="configuration">
-            <ChatModelChip
-              ref="modelChip"
-              :session="profile"
-              :models="models"
-              :current="model"
-              :endpoint-name="profile.name"
-              :endpoint-catalog="options?.models ?? []"
-              :from-endpoint="!!options"
-              :pickable="!loading && !busy"
-              tunable
-              openable
-              listed-only
-              @pick="pickModel"
-            />
-            <ChatEffortChip
-              v-if="efforts.length"
-              inline-panel
-              :choices="efforts"
-              :live="effort"
-              :manual="!profile.native_config"
-              :configurable="!busy"
-              :adjustable="!busy"
-              @pick="effort = $event"
-            />
           </div>
-          <p v-if="profile && options && !efforts.length" class="td-note">
+          <template v-if="profile">
+            <span class="td-label">{{ t("Model") }}</span>
+            <div class="configuration">
+              <ChatModelChip
+                ref="modelChip"
+                :session="profile"
+                :models="models"
+                :current="model"
+                :endpoint-name="profile.name"
+                :endpoint-catalog="options?.models ?? []"
+                :from-endpoint="!!options"
+                :pickable="!loading && !busy"
+                tunable
+                openable
+                listed-only
+                @pick="pickModel"
+              />
+              <ChatEffortChip
+                v-if="efforts.length"
+                inline-panel
+                :choices="efforts"
+                :live="effort"
+                :manual="!profile.native_config"
+                :configurable="!busy"
+                :adjustable="!busy"
+                @pick="effort = $event"
+              />
+            </div>
+          </template>
+          <p v-if="profile && options && !efforts.length" class="td-hint">
             {{ t("Thinking depth is unavailable for this model.") }}
           </p>
-          <p v-if="staleModel && !loading" class="td-note">{{ t("Choose an available model.") }}</p>
-          <p v-if="catalogError || (options?.catalog_error && !options.models.length)" class="td-note">
+          <p v-if="staleModel && !loading" class="td-hint">{{ t("Choose an available model.") }}</p>
+          <p v-if="catalogError || (options?.catalog_error && !options.models.length)" class="td-hint">
             {{ catalogError || options?.catalog_error }}
           </p>
-          <button type="submit" class="small-button primary" :disabled="!profile || loading || staleModel || busy">
-            {{ t(restarting ? "Continue on another endpoint" : "Save") }}
-          </button>
         </form>
-        <dl v-if="configuration.length" class="td-kv">
-          <template v-for="[label, value] in configuration" :key="label">
+        <dl class="td-props">
+          <template v-for="[label, value] in properties" :key="label">
             <dt>{{ label }}</dt>
             <dd>{{ value }}</dd>
           </template>
-        </dl>
-      </section>
-
-      <section v-if="report" class="td-sec">
-        <h3>
-          {{ t("Latest report")
-          }}<span
-            >{{ REPORT_STATE_LABEL[report.state] ? t(REPORT_STATE_LABEL[report.state]) : report.state }} ·
-            {{ since(report.created_at, now) }}</span
-          >
-        </h3>
-        <p class="td-text">{{ report.summary }}</p>
-        <p v-if="report.question" class="td-text">{{ report.question }}</p>
-        <details v-if="report.detail" class="td-fold">
-          <summary>{{ t("Details") }}</summary>
-          <pre>{{ report.detail }}</pre>
-        </details>
-      </section>
-
-      <section class="td-sec">
-        <details class="td-fold td-task">
-          <summary>{{ t("Original task") }}</summary>
-          <pre>{{ ticket.task }}</pre>
-        </details>
-      </section>
-
-      <section v-if="checkout || branch || ticket.session_id" class="td-sec">
-        <h3>{{ t("Work location") }}</h3>
-        <dl class="td-kv">
           <template v-if="checkout">
-            <dt>{{ t("Working directory") }}</dt>
+            <dt>{{ t("Workspace") }}</dt>
             <dd class="td-path" :title="checkout">
               <span class="td-path-head">{{ path.head }}</span><span v-if="path.tail" class="td-path-tail">{{
                 path.tail
               }}</span>
-              <button type="button" class="td-copy" :aria-label="t('Copy path')" @click="copyPath">
-                {{ copied ? t("Copied") : t("Copy") }}
+              <button
+                type="button"
+                class="td-copy"
+                :title="t('Copy path')"
+                :aria-label="t('Copy path')"
+                @click="copyPath"
+              >
+                <Icon :name="copied ? 'check' : 'clipboard'" :size="13" />
               </button>
             </dd>
           </template>
-          <template v-if="branch">
-            <dt>{{ t("Branch") }}</dt>
-            <dd class="td-mono">{{ branch }}</dd>
+          <template v-if="!ticket.isolated">
+            <dt>{{ t("Worktree") }}</dt>
+            <dd>{{ t("Shared") }}</dd>
           </template>
-          <template v-if="ticket.session_id">
-            <dt>{{ t("Worker session") }}</dt>
-            <dd>
-              <button type="button" class="td-link" @click="emit('openWorker')">{{ t("Open") }}</button>
-            </dd>
+          <template v-for="[label, value] in branches" :key="label">
+            <dt>{{ label }}</dt>
+            <dd class="td-mono">{{ value }}</dd>
+          </template>
+          <template v-if="ticket.depends_on_keys.length">
+            <dt>{{ t("Depends on") }}</dt>
+            <dd>{{ ticket.depends_on_keys.join(", ") }}</dd>
+          </template>
+          <template v-if="permissions">
+            <dt>{{ t("Permissions") }}</dt>
+            <dd>{{ permissions }}</dd>
           </template>
         </dl>
+      </section>
+
+      <section class="td-sec">
+        <h3>{{ t("Original task") }}</h3>
+        <p :class="['td-text', 'td-task', { folded: taskLong && !taskOpen }]">{{ ticket.task }}</p>
+        <button v-if="taskLong" type="button" class="td-more" :aria-expanded="taskOpen" @click="taskOpen = !taskOpen">
+          {{ t(taskOpen ? "Collapse" : "Expand") }}<Icon class="td-chevron" name="chevron" :size="11" />
+        </button>
       </section>
     </div>
   </dialog>
 </template>
 
 <style scoped>
+/* Three sizes (title, text, small) and two weights; sections part by space, not by lines. */
 .ticket-details {
-  width: min(520px, calc(100vw - 24px));
-  max-height: calc(100dvh - 24px);
+  width: min(600px, calc(100vw - 24px));
+  max-height: calc(100dvh - 48px);
   padding: 0;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--radius-lg);
   background: var(--surface);
+  box-shadow: var(--shadow-xl);
   color: var(--ink);
   font-size: var(--text-sm);
+  line-height: 1.5;
   container-type: inline-size;
 }
 .ticket-details[open] {
@@ -357,81 +469,126 @@ onMounted(() => dialog.value?.showModal());
   flex-direction: column;
 }
 .ticket-details::backdrop {
-  background: rgb(0 0 0 / 40%);
+  background: rgb(0 0 0 / 32%);
 }
 .td-head {
-  display: flex;
+  display: grid;
   flex: none;
-  align-items: flex-start;
   gap: var(--space-2);
-  padding: var(--space-4) var(--space-4) var(--space-3) var(--space-5);
-  border-bottom: 1px solid var(--line);
+  padding: var(--space-4) var(--space-6) var(--space-5);
+  border-bottom: 1px solid transparent;
+  transition: border-color var(--duration-fast) var(--ease-out);
 }
-h2 {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  font-size: var(--text-base);
-  line-height: 1.45;
-  overflow-wrap: anywhere;
+.td-head.scrolled {
+  border-bottom-color: var(--line);
+}
+.td-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+  margin-right: calc(-1 * var(--space-2));
 }
 .td-key {
-  margin-right: var(--space-2);
-  color: var(--muted);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-}
-.td-close {
-  flex: none;
-}
-.td-body {
-  flex: 1;
-  min-height: 0;
-  overflow: hidden auto;
-  padding: 0 var(--space-5) var(--space-2);
-}
-/* Every section is the same block: a small title, then its content. */
-.td-sec {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-2);
-  padding: var(--space-3) 0;
-}
-.td-sec + .td-sec {
-  border-top: 1px solid var(--line);
-}
-h3,
-.td-fold > summary {
-  margin: 0;
   color: var(--muted);
   font-size: var(--text-xs);
-  font-weight: 600;
-}
-h3 {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-h3 span,
-.td-ago {
-  color: var(--faint);
-  font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
-.td-state {
+.td-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.td-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.td-icon:hover,
+.td-icon[aria-expanded="true"] {
+  background: var(--fill);
+  color: var(--ink);
+}
+.td-menu {
+  position: relative;
+}
+.td-menu-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 2;
+  display: grid;
+  min-width: 168px;
+  padding: var(--space-1);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+/* Whatever the menu holds reads as a plain row, whichever button it came as. */
+.td-menu-list > :deep(button) {
+  justify-content: flex-start;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 400;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.td-menu-list > :deep(button:hover:not(:disabled)) {
+  background: var(--fill);
+}
+.td-menu-list > :deep(button:disabled) {
+  color: var(--faint);
+  cursor: default;
+}
+h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.td-status {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  min-height: 34px;
+  margin-top: var(--space-1);
 }
 .td-ago {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.td-ago::before {
+  content: "·";
+  margin-right: var(--space-2);
+  color: var(--faint);
+}
+.td-primary {
+  display: flex;
+  gap: var(--space-2);
   margin-left: auto;
-  font-size: var(--text-xs);
+}
+.td-primary:empty {
+  display: none;
 }
 .td-dot {
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--faint);
 }
@@ -470,45 +627,105 @@ h3 span,
 .td-st.danger {
   color: var(--danger-ink);
 }
-.td-note,
-.td-text {
+.td-note {
   margin: 0;
-  line-height: 1.55;
+  color: var(--ink-soft);
+  line-height: 1.6;
   overflow-wrap: anywhere;
 }
-.td-note {
-  color: var(--ink-soft);
+.td-body {
+  display: grid;
+  align-content: start;
+  gap: var(--space-7);
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  padding: var(--space-2) var(--space-6) var(--space-7);
 }
-.td-text {
-  white-space: pre-wrap;
-}
-.td-actions,
-.configuration {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-}
-.td-actions:empty {
-  display: none;
-}
-.td-conditions {
+.td-sec {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-2);
-  font-size: var(--text-sm);
+  gap: var(--space-3);
+  min-width: 0;
 }
-/* Key and value in two columns, the same grid wherever one is listed. */
-.td-kv {
+h3 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+h3 span {
+  color: var(--faint);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.td-checklist {
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: var(--space-1) var(--space-4);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+.td-text {
+  margin: 0;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.td-soft {
+  color: var(--ink-soft);
+}
+.td-task {
+  color: var(--ink-soft);
+}
+/* Folded, the task fades out after a few lines rather than ending on a cut word. */
+.td-task.folded {
+  max-height: calc(1.7em * 6);
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 60%, transparent);
+}
+.td-more,
+.td-copy {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.td-more {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--text-xs);
+}
+.td-chevron {
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+.td-more[aria-expanded="true"] .td-chevron {
+  transform: rotate(90deg);
+}
+.td-more:hover,
+.td-copy:hover {
+  color: var(--ink);
+}
+/* Label and value: the labels share one width, the values one left edge. */
+.td-props {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2) var(--space-4);
   margin: 0;
 }
-.td-kv dt {
+.td-props dt,
+.td-label,
+.td-props > label {
   color: var(--muted);
 }
-.td-kv dd {
+.td-props dd {
   min-width: 0;
   margin: 0;
   overflow-wrap: anywhere;
@@ -517,11 +734,10 @@ h3 span,
 .td-path {
   font-family: var(--mono);
   font-size: var(--text-xs);
-  line-height: 1.6;
 }
 .td-path {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   white-space: nowrap;
 }
 .td-path-head {
@@ -532,65 +748,36 @@ h3 span,
 .td-path-tail {
   flex: none;
 }
-.td-copy,
-.td-link {
-  flex: none;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--accent-ink);
-  font: inherit;
-  font-family: var(--font-ui, inherit);
-  cursor: pointer;
-}
 .td-copy {
-  margin-left: var(--space-2);
-  font-size: var(--text-xs);
-}
-.td-copy:hover,
-.td-link:hover {
-  text-decoration: underline;
-}
-/* Long text stays folded; opened, it scrolls inside its own box. */
-.td-fold > summary {
-  cursor: pointer;
-  user-select: none;
-}
-.td-fold pre {
-  max-height: 240px;
-  margin: var(--space-2) 0 0;
-  padding: var(--space-2) var(--space-3);
-  overflow: auto;
-  border-radius: var(--radius-sm);
-  background: var(--fill);
-  color: var(--ink-soft);
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-form,
-label {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-2);
+  flex: none;
+  margin-left: var(--space-2);
 }
-label {
+.td-hint {
+  grid-column: 2;
+  margin: 0;
   color: var(--muted);
+}
+form.td-props {
+  align-items: center;
 }
 select {
   min-width: 0;
   width: 100%;
-  min-height: 36px;
+  min-height: 32px;
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   background-color: var(--surface);
   color: var(--ink);
-  padding: 6px 10px;
+  font: inherit;
+  padding: 4px 8px;
 }
 .configuration {
+  display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
+  gap: var(--space-2);
+  margin-left: -6px;
 }
 .configuration > :deep(.chip-menu) {
   max-width: 100%;
@@ -606,7 +793,22 @@ select {
   width: auto;
   max-width: none;
 }
-form > button {
-  justify-self: start;
+/* On a phone the details are the whole screen. */
+@media (max-width: 640px) {
+  .ticket-details {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .td-head {
+    padding: max(var(--space-3), env(safe-area-inset-top)) var(--space-5) var(--space-4);
+  }
+  .td-body {
+    padding: var(--space-2) var(--space-5) max(var(--space-7), env(safe-area-inset-bottom));
+  }
 }
 </style>

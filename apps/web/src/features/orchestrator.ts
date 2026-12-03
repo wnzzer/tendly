@@ -462,6 +462,22 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   }
 }
 
+/**
+ * The state as a word or two. The watchdog's own sentence is the note under
+ * it; beside the dot it says only how long nothing has moved.
+ */
+export function ticketStatusText(
+  ticket: Ticket,
+  t: (source: string, values?: Record<string, string>) => string,
+  now = Date.now(),
+): string {
+  const label = ticketStatus(ticket).label;
+  if (!ticket.watchdog_warning || label !== ticket.watchdog_warning) return t(label);
+  if (!ticket.last_progress_at) return t("Needs attention");
+  const minutes = Math.max(0, Math.floor((now - Date.parse(ticket.last_progress_at)) / 60000));
+  return t("No progress for {minutes} min", { minutes: String(minutes) });
+}
+
 /** Whitespace folded to one line: a summary is shown as one, the full text is a click away. */
 export const oneLine = (text: string | null | undefined) => (text ?? "").replace(/\s+/g, " ").trim();
 

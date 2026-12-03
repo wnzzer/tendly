@@ -9,7 +9,7 @@
 import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
-import { ticketStatus, type Ticket } from "./orchestrator";
+import { ticketStatus, ticketStatusText, type Ticket } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
 import { useI18n } from "../i18n";
 
@@ -76,7 +76,7 @@ function open(event: Event, ticketId: string) {
             ><InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)"
           /></span>
           <span class="sub"
-            ><span :class="['st', ticketStatus(ticket).tone]">{{ t(ticketStatus(ticket).label) }}</span> ·
+            ><span :class="['st', ticketStatus(ticket).tone]">{{ ticketStatusText(ticket, t) }}</span> ·
             {{ executorLine(ticket) }}</span
           >
           <span v-if="ticket.depends_on_keys.length" class="sub hint">{{

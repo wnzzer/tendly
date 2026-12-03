@@ -59,6 +59,11 @@ export const sessions: Session[] = [
   }),
   session("s-5", "T-5 worker"),
   session("s-10", "T-10 worker", { provider: "pi" }),
+  session("s-11", "T-11 worker", {
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-critical-path",
+    checkout_branch: "tendly/critical-path",
+  }),
+  session("s-12", "T-12 worker", { endpoint_profile_id: "ep-pro" }),
 ];
 
 const cond = (label: string, extra: Partial<Acceptance> = {}): Acceptance => ({
@@ -223,6 +228,7 @@ const usability: Ticket[] = [
       base: "main",
       checkout_path: "/home/dev/agentdock.worktrees/tendly-drawer",
       checkout_branch: "tendly/drawer",
+      last_progress_at: ago(4),
       acceptance: [cond("全套检查", { kind: "command", run: CHECK }), cond("工单抽屉排版清楚")],
       last_report: {
         id: 4,
@@ -263,6 +269,53 @@ const usability: Ticket[] = [
       created_at: ago(12),
     },
     acceptance: [cond("手机上能单手操作")],
+  }),
+  ticket("T-11", "需求头显示关键路径与预计完成度", "review", {
+    session_id: "s-11",
+    activity: "idle",
+    endpoint_id: "ep-max",
+    model: "claude-opus-4-6",
+    effort: "medium",
+    effective_model: "claude-opus-4-6",
+    effective_effort: "medium",
+    base: "main",
+    push_to: ["tendly/critical-path"],
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-critical-path",
+    checkout_branch: "tendly/critical-path",
+    reviewer: { session_id: "s-r11", provider: "codex", endpoint: "Codex 团队", model: "gpt-5.2-codex" },
+    acceptance: [
+      passed("全套检查", 18),
+      cond("Cross-review", {
+        kind: "review",
+        status: "failed",
+        checked_at: ago(9),
+        judged_by: "verifier",
+        verifier: {
+          session_id: "s-r11",
+          verdict: "blocking",
+          summary: "关键路径在有取消工单时算错，预计完成度会超过 100%。",
+          issues: ["apps/web/src/features/orchestrator.ts:512 没有跳过 cancelled 工单", "estimate 没有夹到 0–1 之间"],
+          at: ago(9),
+        },
+      }),
+    ],
+    last_report: {
+      id: 11,
+      state: "ready",
+      summary: "需求头加了关键路径和预计完成度，抽屉分组头同步显示。",
+      detail: "pnpm test 全过（214 项）；截图在 docs/assets/ui-refresh/critical-*.png。",
+      created_at: ago(19),
+    },
+  }),
+  ticket("T-12", "会话列表按最近活动排序", "running", {
+    session_id: "s-12",
+    activity: "working",
+    endpoint_id: "ep-pro",
+    effective_model: "claude-sonnet-4-6",
+    last_progress_at: ago(27),
+    watchdog_warning: "27 分钟无进展：一直在重跑 pnpm test，最后一次输出停在 orchestrator.test.mjs",
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+    last_report: { id: 12, state: "progress", summary: "排序已改，正在补测试。", created_at: ago(31) },
   }),
   ticket("T-6", "验收失败时的分诊输出在详情里可读", "queued", {
     endpoint_id: "ep-pro",

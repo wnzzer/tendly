@@ -58,6 +58,7 @@ import {
   ticketOrder,
   ticketBranches,
   ticketStatus,
+  ticketStatusText,
   unmetConditions,
   waitingOn,
   type AttentionItem,
@@ -315,7 +316,7 @@ async function handleAccept(ticket: Ticket, force = false) {
 /** The unmet conditions' names, for the one line under a ticket that cannot be delivered yet. */
 const unmetLabels = (ticket: Ticket) =>
   unmetConditions(ticket.acceptance)
-    .map(entry => entry.condition.label)
+    .map(entry => (entry.condition.label === "Cross-review" ? t("Cross-review") : entry.condition.label))
     .join("、");
 function showAttentionChecks(ticket: Ticket): boolean {
   return (
@@ -1226,7 +1227,7 @@ async function setUp() {
               </div>
               <p class="tf-sub">
                 <span :class="['st', ticketStatus(selectedTicket).tone]">{{
-                  t(ticketStatus(selectedTicket).label)
+                  ticketStatusText(selectedTicket, t, now)
                 }}</span>
                 · {{ executorLine(selectedTicket) }}
               </p>
@@ -1415,7 +1416,7 @@ async function setUp() {
                       >{{ ticket.title }}</span
                     >
                     <span class="sub"
-                      ><span :class="['st', ticketStatus(ticket).tone]">{{ t(ticketStatus(ticket).label) }}</span> ·
+                      ><span :class="['st', ticketStatus(ticket).tone]">{{ ticketStatusText(ticket, t, now) }}</span> ·
                       {{ executorLine(ticket) }}</span
                     >
                     <span class="ago">{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span>
@@ -1559,16 +1560,19 @@ async function setUp() {
       </template>
       <template #actions>
         <TicketAcceptanceButton :ticket="ticketDetail" :disabled="!!busy" @accept="handleAccept(ticketDetail)" />
+      </template>
+      <template #menu>
         <TicketAcceptanceButton
           :ticket="ticketDetail"
           :disabled="!!busy"
           force
+          role="menuitem"
           @accept="handleAccept(ticketDetail, true)"
         />
         <button
           v-if="ticketAcceptanceActions(ticketDetail) && hasAutoChecks(ticketDetail.acceptance)"
-          class="small-button"
           type="button"
+          role="menuitem"
           :disabled="!!busy"
           @click="recheck(ticketDetail.id)"
         >
@@ -2577,11 +2581,22 @@ async function setUp() {
   min-width: 0;
 }
 /* The row's one action sits on its title line; the title gives it room. */
+/* Quiet: the accent fill is kept for the one main action of the details. */
 .tr-accept {
   position: absolute;
   top: 3px;
   right: 4px;
   min-height: 24px;
+}
+.tr-line .tr-accept.primary {
+  padding: 0 10px;
+  border-color: var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 400;
+}
+.tr-line .tr-accept.primary:hover:not(:disabled) {
+  background: var(--fill);
 }
 .tr-line.acts .nm {
   padding-right: 56px;
@@ -2731,7 +2746,7 @@ async function setUp() {
 }
 .sub.hint {
   grid-column: 2 / 4;
-  color: var(--ink-soft);
+  color: var(--muted);
 }
 .dt {
   display: inline-block;
