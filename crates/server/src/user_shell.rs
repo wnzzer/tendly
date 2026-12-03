@@ -128,6 +128,7 @@ pub(crate) fn append_path(shell: &str, dirs: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tendly-shell-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
