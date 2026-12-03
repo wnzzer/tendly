@@ -1,0 +1,2 @@
+ALTER TABLE tickets ADD COLUMN review_base TEXT;
+ALTER TABLE tickets ADD COLUMN review INTEGER;

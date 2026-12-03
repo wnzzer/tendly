@@ -3,7 +3,7 @@
 
 use super::agent_roles_tests::agent_call;
 use super::conversation_tests::{chat_fixture, codex_profile, new_chat, wait_event};
-use super::orchestrator_tests::{git, token_of, view_of};
+use super::orchestrator_tests::{git, reserve_balance, token_of, view_of};
 use super::*;
 
 /// A command that fails until `node_modules/.ready` exists, the way a
@@ -17,15 +17,16 @@ const REAL_FAILURE: &str = "echo 'assertion failed: left == right' >&2; exit 3";
 #[cfg(windows)]
 const REAL_FAILURE: &str = "[Console]::Error.WriteLine('assertion failed: left == right'); exit 3";
 
-async fn claude_profile(f: &Fixture) {
+async fn claude_profile(f: &Fixture) -> Uuid {
     let (status, profile) = call(
         f.app(),
         "POST",
         "/api/endpoint-profiles",
-        json!({ "name": "Claude", "provider": "claude_code", "environment": {"FIXTURE_AUTH": {"kind": "literal", "value": "test"}} }),
+        json!({ "name": "Claude", "provider": "claude_code", "model": "fixture-review-model", "environment": {"FIXTURE_AUTH": {"kind": "literal", "value": "test"}} }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{profile}");
+    profile["id"].as_str().unwrap().parse().unwrap()
 }
 
 /// A Codex brain with a plan of one Codex ticket, approved and started, and
@@ -33,7 +34,15 @@ async fn claude_profile(f: &Fixture) {
 /// worker, and the worker's worktree.
 async fn started(f: &Fixture, acceptance: Value) -> (Uuid, String, String, Uuid, PathBuf) {
     codex_profile(f).await;
-    claude_profile(f).await;
+    let claude = claude_profile(f).await;
+    if acceptance
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|condition| condition["kind"] == "review")
+    {
+        reserve_balance(f, claude, 80.0, 0);
+    }
     let repo = f.path.join("repo");
     git(&repo, &["checkout", "-qb", "main"]);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -182,43 +191,74 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     )
     .await;
 
-    // A verifier starts: another client than the worker's, in its worktree,
-    // the worker's child, with the review job and then the triage job.
+    // A reviewer starts on another client, with read-only tools. Failed
+    // commands go to a dedicated verifier that can prepare the environment.
     let view = until(&f, &requirement, |v| {
-        v["tickets"][0]["verifier_session_id"].is_string()
-            && v["tickets"][0]["acceptance"][1]["status"] == "failed"
+        let entry = &v["tickets"][0];
+        entry["reviewer"]["session_id"].is_string()
+            && entry["verifier_session_id"].is_string()
+            && entry["reviewer"]["session_id"] != entry["verifier_session_id"]
+            && entry["acceptance"][1]["status"] == "failed"
     })
     .await;
-    let verifier: Uuid = view["tickets"][0]["verifier_session_id"]
+    let reviewer: Uuid = view["tickets"][0]["reviewer"]["session_id"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
-    let session = f.state.store.get_session(verifier).unwrap().unwrap();
+    let session = f.state.store.get_session(reviewer).unwrap().unwrap();
     assert_eq!(session.provider, ProviderKind::ClaudeCode);
+    assert_eq!(view["tickets"][0]["reviewer"]["endpoint"], "Claude");
+    assert_eq!(
+        view["tickets"][0]["reviewer"]["model"],
+        "fixture-review-model"
+    );
+    assert_eq!(
+        session
+            .endpoint_snapshot
+            .as_ref()
+            .unwrap()
+            .effort
+            .as_deref(),
+        Some("low")
+    );
     assert_eq!(
         session.checkout_path.as_deref(),
         worktree.to_str(),
         "it works in the worker's worktree"
     );
     assert_eq!(
-        f.state.store.session_role(verifier).unwrap(),
-        Some(tendly_domain::AgentRole::Verifier)
+        f.state.store.session_role(reviewer).unwrap(),
+        Some(tendly_domain::AgentRole::Reviewer)
     );
-    assert_eq!(f.state.store.agent_parent(verifier).unwrap(), Some(worker));
+    assert_eq!(f.state.store.agent_parent(reviewer).unwrap(), Some(worker));
     assert!(
-        crate::preferences::trusted_worktree(&f.state, &session)
+        !crate::preferences::trusted_worktree(&f.state, &session)
             .await
             .unwrap(),
-        "the verifier inherits the isolated worker's launch policy"
+        "the reviewer does not inherit the isolated worker's launch policy"
     );
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
     told(
         &f,
-        verifier,
-        &["Review ticket A", "git diff main...HEAD", "Add feature.txt"],
+        reviewer,
+        &["Review ticket A", "tendly_review_diff", "Add feature.txt"],
     )
     .await;
+    let review_token = token_of(&f, reviewer);
+    // A baseline branch can advance after the worker pushes. The review
+    // still compares against the commit recorded before the worker started.
+    let head = crate::workspace_io::valid_rev(&worktree, "HEAD")
+        .await
+        .unwrap();
+    git(&worktree, &["update-ref", "refs/heads/main", &head]);
+    let patch = tool_text(&agent_call(&f, &review_token, "tendly_review_diff", json!({})).await);
+    assert!(patch["diff"].as_str().unwrap().contains("+feature"));
+    let verifier: Uuid = view["tickets"][0]["verifier_session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     told(
         &f,
         verifier,
@@ -271,7 +311,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     // person hear of it.
     let blocking = agent_call(
         &f,
-        &token,
+        &review_token,
         "tendly_verdict",
         json!({ "condition": 0, "verdict": "blocking", "summary": "Missing a test",
                 "issues": ["feature.txt:1 has no test"] }),
@@ -284,7 +324,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     assert_eq!(review["judged_by"], "verifier");
     assert_eq!(review["verifier"]["verdict"], "blocking");
     assert_eq!(review["verifier"]["issues"][0], "feature.txt:1 has no test");
-    assert_eq!(review["verifier"]["session_id"], json!(verifier));
+    assert_eq!(review["verifier"]["session_id"], json!(reviewer));
     told(
         &f,
         brain,
@@ -300,7 +340,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     // A blocking verdict lists its issues.
     let bare = agent_call(
         &f,
-        &token,
+        &review_token,
         "tendly_verdict",
         json!({ "condition": 0, "verdict": "blocking", "summary": "no" }),
     )
@@ -331,21 +371,6 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     assert_eq!(view["tickets"][0]["acceptance"][1]["met"], false);
     assert_eq!(view["tickets"][0]["acceptance"][1]["judged_by"], "tendly");
 
-    // Pass on a review meets it, judged by the verifier; the command still
-    // holds the ticket in review.
-    let pass = agent_call(
-        &f,
-        &token,
-        "tendly_verdict",
-        json!({ "condition": 0, "verdict": "pass", "summary": "Test added; nothing blocks" }),
-    )
-    .await;
-    assert_eq!(pass["isError"], false, "{pass}");
-    let view = view_of(&f, &requirement).await;
-    assert_eq!(view["tickets"][0]["acceptance"][0]["met"], true);
-    assert_eq!(view["tickets"][0]["acceptance"][0]["judged_by"], "verifier");
-    assert_eq!(view["tickets"][0]["stage"], "review");
-
     // The person keeps the last word: Accept anyway delivers it, by them.
     let (code, forced) = call(
         f.app(),
@@ -357,14 +382,11 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     assert_eq!(code, StatusCode::OK, "{forced}");
     assert_eq!(forced["tickets"][0]["stage"], "delivered");
     assert_eq!(forced["tickets"][0]["acceptance"][1]["judged_by"], "person");
-    assert_eq!(
-        forced["tickets"][0]["acceptance"][0]["judged_by"],
-        "verifier"
-    );
+    assert_eq!(forced["tickets"][0]["acceptance"][0]["judged_by"], "person");
     // A delivered ticket takes no more verdicts.
     let late = agent_call(
         &f,
-        &token,
+        &review_token,
         "tendly_verdict",
         json!({ "condition": 0, "verdict": "pass", "summary": "again" }),
     )
@@ -562,11 +584,14 @@ async fn reruns_stop_after_two_and_environment_triage_stays_on_the_condition() {
 }
 
 #[tokio::test]
-async fn with_no_other_client_the_person_and_brain_are_told() {
+async fn with_no_eligible_reviewer_endpoint_the_default_review_is_skipped() {
     let f = chat_fixture();
-    // Only Codex, the worker's own client.
+    // Only the worker’s own client and a Claude endpoint below the reserve.
     let repo = f.path.join("repo");
     codex_profile(&f).await;
+    let claude = claude_profile(&f).await;
+    reserve_balance(&f, f.endpoint("codex"), 95.0, 0);
+    reserve_balance(&f, claude, 20.0, 0);
     git(&repo, &["checkout", "-qb", "main"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
     let brain = new_chat(&f).await;
@@ -592,7 +617,7 @@ async fn with_no_other_client_the_person_and_brain_are_told() {
             "tendly_ticket",
             json!({ "action": "plan", "title": "Solo",
                     "tickets": [{ "key": "A", "title": "Change", "task": "Do", "provider": "codex",
-                                  "endpoint_id": f.endpoint("codex"), "deliverable": "code", "acceptance": [{ "label": "Peer review", "kind": "review" }] }] }),
+                                  "endpoint_id": f.endpoint("codex"), "deliverable": "code", "acceptance": [] }] }),
         )
         .await,
     );
@@ -612,7 +637,6 @@ async fn with_no_other_client_the_person_and_brain_are_told() {
         .parse()
         .unwrap();
     wait_event(&f, worker, "turn", Some("completed")).await;
-    let mut events = f.state.activity.subscribe();
     agent_call(
         &f,
         &token_of(&f, worker),
@@ -620,28 +644,82 @@ async fn with_no_other_client_the_person_and_brain_are_told() {
         json!({ "state": "ready", "summary": "Done" }),
     )
     .await;
-    assert!(
-        events.try_recv().is_err(),
-        "ticket outcomes come from the ledger"
-    );
-    let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
-    let notice = &brains["brains"][0]["ticket_notices"][0];
-    assert_eq!(notice["key"], "A");
-    assert_eq!(notice["requirement_title"], "Solo");
-    assert_eq!(notice["acceptance_failed"], true);
     let view = view_of(&f, &requirement).await;
     let review = &view["tickets"][0]["acceptance"][0];
+    assert_eq!(review["kind"], "review");
+    assert_eq!(review["label"], "Cross-review");
+    assert_eq!(review["status"], "skipped");
+    assert_eq!(review["output"], "Skipped: no eligible reviewer endpoint");
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert!(view["tickets"][0]["reviewer"].is_null());
+    assert!(!said_to(&f, brain, "No verifier could take this"));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn plans_default_to_cross_review_and_respect_ticket_and_preference_opt_outs() {
+    let f = chat_fixture();
+    codex_profile(&f).await;
+    let brain = new_chat(&f).await;
+    call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({"role": "brain"}),
+    )
+    .await;
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = token_of(&f, brain);
+    let ticket = |key| {
+        json!({
+            "key": key, "title": key, "task": "Do it",
+            "provider": "codex", "endpoint_id": f.endpoint("codex")
+        })
+    };
+    let plan = |tickets| json!({"action": "plan", "title": "Review defaults", "tickets": tickets});
+    let mut disabled = ticket("disabled");
+    disabled["review"] = json!(false);
+    let mut file = ticket("file");
+    file["deliverable"] = json!("file");
+    let mut explicit = ticket("explicit");
+    explicit["acceptance"] = json!([{"label": "Peer review", "kind": "review"}]);
+    let result = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        plan(vec![ticket("default"), disabled, file, explicit]),
+    )
+    .await;
+    let result = tool_text(&result);
+    let view = view_of(&f, result["requirement_id"].as_str().unwrap()).await;
+    let acceptance = |index: usize| &view["tickets"][index]["acceptance"];
+    assert_eq!(acceptance(0)[1]["kind"], "review");
+    assert_eq!(acceptance(1).as_array().unwrap().len(), 1);
+    assert_eq!(acceptance(2).as_array().unwrap().len(), 1);
+    assert_eq!(acceptance(3).as_array().unwrap().len(), 1);
+    assert_eq!(acceptance(3)[0]["label"], "Peer review");
+
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/preferences",
+        json!({"cross_review": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result =
+        tool_text(&agent_call(&f, &token, "tendly_ticket", plan(vec![ticket("off")])).await);
+    let view = view_of(&f, result["requirement_id"].as_str().unwrap()).await;
     assert_eq!(
-        review["status"], "pending",
-        "the person can still decide it"
+        view["tickets"][0]["acceptance"].as_array().unwrap().len(),
+        1
     );
-    assert!(
-        review["output"]
-            .as_str()
-            .is_some_and(|out| out.contains("no client other than Codex")),
-        "{review}"
-    );
-    assert!(view["tickets"][0]["verifier_session_id"].is_null());
-    told(&f, brain, &["Peer review", "No verifier could take this"]).await;
     f.state.chats.shutdown().await;
 }

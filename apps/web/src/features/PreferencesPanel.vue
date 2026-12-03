@@ -148,7 +148,7 @@ async function update(provider: PreferenceProvider, field: "effort" | "permissio
   }
 }
 /** Off is stored as `false`; on is the default, so it is stored as nothing. */
-async function setSwitch(key: "agent_tools" | "resource_monitoring", on: boolean) {
+async function setSwitch(key: "agent_tools" | "resource_monitoring" | "cross_review", on: boolean) {
   const next: Preferences = JSON.parse(JSON.stringify(preferences.value));
   if (on) delete next[key];
   else next[key] = false;
@@ -642,6 +642,21 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
             :disabled="saving"
             :aria-label="t('Tendly tools for agents')"
             @change="setSwitch('agent_tools', ($event.target as HTMLInputElement).checked)"
+          />
+        </label>
+        <label class="preference-row">
+          <span>
+            <strong>{{ t("Cross-review code tickets") }}</strong>
+            <small>{{ t("Add cross-review to new code tickets by default.") }}</small>
+          </span>
+          <input
+            type="checkbox"
+            class="preference-switch"
+            role="switch"
+            :checked="preferences.cross_review !== false"
+            :disabled="saving"
+            :aria-label="t('Cross-review code tickets')"
+            @change="setSwitch('cross_review', ($event.target as HTMLInputElement).checked)"
           />
         </label>
         <template v-if="backendCapabilities.resourceMonitoring">

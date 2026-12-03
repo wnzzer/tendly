@@ -19,6 +19,8 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         workspace_id: workspace,
         isolated: true,
         base: None,
+        review_base: None,
+        review: None,
         push_to: Vec::new(),
         scope: vec!["src/".to_owned()],
         depends_on: Vec::new(),

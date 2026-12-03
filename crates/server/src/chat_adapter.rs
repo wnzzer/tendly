@@ -11,6 +11,7 @@ pub type Failure = &'static str;
 #[derive(Debug, Clone)]
 pub struct ChatInit {
     pub trusted_worktree: bool,
+    pub read_only_review: bool,
     #[cfg(test)]
     pub provider: String,
     pub program: String,

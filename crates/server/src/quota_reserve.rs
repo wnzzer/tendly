@@ -33,6 +33,21 @@ struct MoneyReserve {
 }
 
 impl Reserve {
+    pub(crate) fn above_reserve(&self) -> bool {
+        let now = Utc::now();
+        let active = || {
+            self.windows
+                .iter()
+                .filter(|window| window.resets_at.is_none_or(|at| at > now))
+        };
+        (active().next().is_some() || self.money.is_some())
+            && active().all(|window| window.remaining_percent > f64::from(self.threshold_percent))
+            && self
+                .money
+                .as_ref()
+                .is_none_or(|balance| balance.remaining > balance.threshold)
+    }
+
     pub fn warning(&self) -> Option<&str> {
         self.message.as_deref()
     }

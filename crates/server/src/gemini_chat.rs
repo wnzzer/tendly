@@ -67,7 +67,12 @@ pub fn gemini_launch(init: &ChatInit, gemini_dir: Option<&str>) -> Result<Launch
             _ => return Err("Unsupported Antigravity launch option in structured mode.".into()),
         }
     }
-    if init.trusted_worktree {
+    if init.read_only_review {
+        launch
+            .args
+            .retain(|arg| arg != "--dangerously-skip-permissions");
+        launch.mode = Some("plan".into());
+    } else if init.trusted_worktree {
         launch.mode = Some("auto".into());
     }
     Ok(launch)
@@ -235,6 +240,7 @@ struct Tool {
 
 struct Gemini {
     trusted_worktree: bool,
+    read_only_review: bool,
     core: Core<Then, Responder, ()>,
     program: String,
     /// The home the launch names (`--gemini-dir`), else agy's own.
@@ -352,6 +358,7 @@ impl Gemini {
             }
         };
         self.trusted_worktree = init.trusted_worktree;
+        self.read_only_review = init.read_only_review;
         self.model = self.launch.model.clone();
         self.effort = self.launch.effort.clone();
         self.pending_model = self.model.is_some() || self.effort.is_some();
@@ -681,7 +688,7 @@ impl Gemini {
         self.report();
     }
     fn choose_permission(&mut self, mode: String) {
-        if agy_mode(&mode).is_none() {
+        if self.read_only_review || agy_mode(&mode).is_none() {
             self.core.raw_error("Unsupported permission mode.");
             return;
         }
@@ -1026,7 +1033,7 @@ impl Gemini {
             let _ = self.core.send(reply);
             return;
         }
-        if !ours || self.core.active.is_none() {
+        if self.read_only_review || !ours || self.core.active.is_none() {
             let _ = self.core.send(cancelled(&id));
             return;
         }
@@ -1236,6 +1243,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
         },
         |core| Gemini {
             trusted_worktree: false,
+            read_only_review: false,
             core,
             program: String::new(),
             gemini_dir,
@@ -1317,6 +1325,7 @@ mod tests {
 
     fn init(args: &[&str], resume: Option<&str>) -> ChatInit {
         ChatInit {
+            read_only_review: false,
             trusted_worktree: false,
             provider: "gemini".into(),
             program: "agy".into(),

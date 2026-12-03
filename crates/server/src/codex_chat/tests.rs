@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn codex_reads_flags_inline_or_separate_and_refuses_empty_values() {
     let init = |args: &[&str]| ChatInit {
+        read_only_review: false,
         trusted_worktree: false,
         provider: "codex".into(),
         program: "codex".into(),
@@ -39,6 +40,7 @@ fn codex_reads_flags_inline_or_separate_and_refuses_empty_values() {
 #[test]
 fn launch_arguments_translate_as_the_bridge_translates_them() {
     let init = |args: &[&str]| ChatInit {
+        read_only_review: false,
         trusted_worktree: false,
         provider: "codex".into(),
         program: "codex".into(),

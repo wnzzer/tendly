@@ -10,7 +10,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 33 {
+        if version > 34 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = connection.transaction()?;
@@ -172,18 +172,18 @@ impl Store {
                 params![snapshot, id],
             )?;
         }
-        // Roles grew a verifier. Decided by the table's own definition rather
+        // Roles grew a verifier and a read-only reviewer. Decided by the table's own definition rather
         // than the version, so it holds whichever schema step lands first.
         let roles: String = tx.query_row(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_roles'",
             [],
             |row| row.get(0),
         )?;
-        if !roles.contains("'verifier'") {
+        if !roles.contains("'reviewer'") {
             tx.execute_batch(
                 "CREATE TABLE session_roles_next (
                     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-                    role TEXT NOT NULL CHECK (role IN ('worker', 'brain', 'verifier'))
+                    role TEXT NOT NULL CHECK (role IN ('worker', 'brain', 'verifier', 'reviewer'))
                 );
                 INSERT INTO session_roles_next (session_id, role) SELECT session_id, role FROM session_roles;
                 DROP TABLE session_roles;
@@ -213,10 +213,19 @@ impl Store {
         {
             tx.execute_batch(include_str!("../../../migrations/0032_ticket_effort.sql"))?;
         }
-        if version < 33 {
+        if version < 34
+            && !tx.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='notes'")?.exists([])?
+        {
             tx.execute_batch(include_str!("../../../migrations/0033_notes.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 33)?;
+        if version < 34
+            && !tx
+                .prepare("SELECT 1 FROM pragma_table_info('tickets') WHERE name='review_base'")?
+                .exists([])?
+        {
+            tx.execute_batch(include_str!("../../../migrations/0034_ticket_review.sql"))?;
+        }
+        tx.pragma_update(None, "user_version", 34)?;
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),

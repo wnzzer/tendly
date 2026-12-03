@@ -482,6 +482,8 @@ where
             moved.checkout_base,
         );
     }
+    // Pin the commit after checkout creation and before the worker sees its task.
+    crate::verifier::pin_baseline(state, id).await?;
     let preparing = checkout
         .0
         .as_deref()

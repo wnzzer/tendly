@@ -155,6 +155,7 @@ fn trusted_worktree_launches_use_the_native_unattended_mode_on_start_and_resume(
     use crate::chat_adapter::ChatInit;
 
     let mut init = ChatInit {
+        read_only_review: false,
         provider: "claude_code".into(),
         trusted_worktree: true,
         program: "fixture".into(),

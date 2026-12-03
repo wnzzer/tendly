@@ -55,6 +55,8 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
     }
     let spec = crate::launch::prepare(state, session).await?;
     let init = ChatInit {
+        read_only_review: db(state, move |store| store.session_role(id)).await?
+            == Some(tendly_domain::AgentRole::Reviewer),
         trusted_worktree: crate::preferences::trusted_worktree(state, session).await?,
         #[cfg(test)]
         provider: session.provider.as_str().to_owned(),
@@ -96,7 +98,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
     init: ChatInit,
 ) -> Result<Arc<ChatRuntime>> {
     let id = session.id;
-    let trusted_worktree = init.trusted_worktree;
+    let managed_permissions = init.trusted_worktree || init.read_only_review;
     let (commands, receiver) = mpsc::channel(8);
     let runtime = Arc::new(ChatRuntime {
         commands,
@@ -145,7 +147,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
     }
     // Managed worktrees already got their permission policy before startup.
     // For other sessions, reapply the last chosen mode or client preference.
-    let mode = if trusted_worktree {
+    let mode = if managed_permissions {
         None
     } else if let Some(mode) = state.chats.chosen_permission(session.id) {
         Some(mode)
