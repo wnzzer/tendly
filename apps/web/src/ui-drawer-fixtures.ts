@@ -311,8 +311,41 @@ const mobile: Ticket[] = [
   ticket("M-3", "代码块横向滚动", "queued", { depends_on: ["t-M-2"], depends_on_keys: ["M-2"] }),
 ];
 const plan: Ticket[] = [
-  ticket("P-1", "端点用量看板：按天汇总", "draft", { provider: "codex", endpoint_id: "ep-codex" }),
-  ticket("P-2", "用量看板的图表", "draft", { depends_on: ["t-P-1"], depends_on_keys: ["P-1"] }),
+  ticket("P-1", "用量数据：按端点、按天汇总请求数与 token，落到 usage_daily 表", "draft", {
+    provider: "codex",
+    endpoint_id: "ep-codex",
+    model: "gpt-5.2-codex",
+    effort: "high",
+    base: "main",
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+  }),
+  ticket("P-2", "用量接口 GET /api/usage?from=&to=&endpoint=", "draft", {
+    provider: "codex",
+    endpoint_id: "ep-codex",
+    depends_on: ["t-P-1"],
+    depends_on_keys: ["P-1"],
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+  }),
+  ticket("P-3", "看板页面骨架与路由", "draft", { endpoint_id: "ep-pro", model: "claude-sonnet-4-6" }),
+  ticket("P-4", "用量图表：按天柱状图、按端点堆叠，暗色与手机同样可读", "draft", {
+    depends_on: ["t-P-2", "t-P-3"],
+    depends_on_keys: ["P-2", "P-3"],
+    effort: "high",
+    acceptance: [cond("图表在三套主题下都清楚")],
+  }),
+  ticket("P-5", "保留线提示接入看板：低于保留线的端点标出来", "draft", {
+    provider: "pi",
+    endpoint_id: "ep-pi",
+    depends_on: ["t-P-2"],
+    depends_on_keys: ["P-2"],
+    isolated: false,
+  }),
+  ticket("P-6", "文档与发布说明", "draft", {
+    endpoint_id: null,
+    depends_on: ["t-P-4", "t-P-5"],
+    depends_on_keys: ["P-4", "P-5"],
+    isolated: false,
+  }),
 ];
 const shipped: Ticket[] = [
   ticket("S-1", "模型检查面板", "delivered", { acceptance: [passed("全套检查", 3000)] }),
@@ -326,6 +359,7 @@ function view(
   tickets: Ticket[],
   critical: string[],
   acceptance: Acceptance[] = [],
+  goal = title,
 ): RequirementView {
   for (const item of tickets) item.requirement_id = id;
   const live = tickets.filter(item => item.stage !== "cancelled");
@@ -338,7 +372,7 @@ function view(
       id,
       brain_session_id: brain.id,
       title,
-      goal: title,
+      goal,
       priority: 0,
       status,
       acceptance,
@@ -370,7 +404,15 @@ export const requirements: RequirementView[] = [
     [cond("人在工单抽屉/详情里就能验收"), cond("超级 agent 能重命名、归档、删除")],
   ),
   view("r-mobile", "手机端体验打磨", "active", mobile, ["M-2", "M-3"]),
-  view("r-usage", "端点用量看板", "draft", plan, []),
+  view(
+    "r-usage",
+    "端点用量看板",
+    "draft",
+    plan,
+    [],
+    [cond("能看到每个端点每天用了多少")],
+    "在设置里加一个用量看板：按端点、按天看请求数和 token 用量，低于保留线的端点一眼能看出来；桌面和手机都能用，不引入新的图表库。",
+  ),
   view("r-probe", "端点模型检查", "done", shipped, []),
   view("r-page", "工单独立页面（放弃）", "cancelled", [], []),
 ];

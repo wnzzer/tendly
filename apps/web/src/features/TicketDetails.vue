@@ -147,6 +147,7 @@ const configuration = computed(() => {
     [t("Base branch"), ticket.base ?? ""],
     [t("Push targets"), ticket.push_to?.join(", ") ?? ""],
     [t("Depends on"), ticket.depends_on_keys.join(", ")],
+    [t("Worktree"), t(ticket.isolated ? "Own" : "Shared")],
     [
       t("Worker permissions"),
       ticket.permission_mode === "full_trust" ? t("Full trust") : (ticket.permission_mode ?? ""),

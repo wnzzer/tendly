@@ -1314,7 +1314,9 @@ async function setUp() {
                   :size="12"
                 />
                 <span class="gh-title">{{ view.requirement.title }}</span>
-                <span v-if="view.requirement.status === 'draft'" class="st idle">{{ t("Draft") }}</span>
+                <span v-if="view.requirement.status === 'draft'" class="st idle"
+                  >{{ t("Draft") }} · {{ t("{count} tickets", { count: view.progress.tickets }) }}</span
+                >
                 <template v-else>
                   <span class="seg5 mini"
                     ><i
