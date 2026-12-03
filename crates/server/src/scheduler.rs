@@ -28,6 +28,13 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// The most reports one message to the brain carries.
 const BATCH: usize = 20;
 const MESSAGE_LIMIT: usize = 30_000;
+/// Default timeout for command acceptance checks (15 minutes).
+pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 900;
+const MAX_CHECK_TIMEOUT_SECS: u64 = 7_200;
+
+fn default_check_timeout_secs() -> u64 {
+    DEFAULT_CHECK_TIMEOUT_SECS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +51,9 @@ pub struct Settings {
     /// reach the brain; tickets stay queued until dispatch resumes.
     #[serde(default)]
     pub paused: bool,
+    /// Timeout in seconds for running a command acceptance check (default 900).
+    #[serde(default = "default_check_timeout_secs")]
+    pub check_timeout_secs: u64,
 }
 
 impl Default for Settings {
@@ -53,6 +63,7 @@ impl Default for Settings {
             per_requirement: None,
             per_endpoint: HashMap::new(),
             paused: false,
+            check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
         }
     }
 }
@@ -70,6 +81,14 @@ pub fn settings(state: &AppState) -> Settings {
         .unwrap_or_default()
 }
 
+pub fn check_timeout(state: &AppState) -> Duration {
+    Duration::from_secs(
+        settings(state)
+            .check_timeout_secs
+            .clamp(1, MAX_CHECK_TIMEOUT_SECS),
+    )
+}
+
 pub fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiError> {
     let limits = [Some(settings.slots), settings.per_requirement]
         .into_iter()
@@ -81,6 +100,11 @@ pub fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiErr
                 "A slot limit is between 1 and {SLOTS_LIMIT}"
             )));
         }
+    }
+    if !(1..=MAX_CHECK_TIMEOUT_SECS).contains(&settings.check_timeout_secs) {
+        return Err(ApiError::bad(format!(
+            "check_timeout_secs must be between 1 and {MAX_CHECK_TIMEOUT_SECS}"
+        )));
     }
     let text = serde_json::to_vec_pretty(settings).map_err(ApiError::internal)?;
     let target = settings_path(state);
@@ -374,13 +398,68 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
     message
 }
 
-/// A worker reported: a ticket it reports ready waits for acceptance, and
-/// the brain hears of it at its next idle moment.
+/// One failed acceptance condition to tell the brain about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCheckItem {
+    pub label: String,
+    pub detail: String,
+    pub output: Option<String>,
+}
+
+/// Failed acceptance checks for a ticket or requirement, waiting for the brain's
+/// next idle moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckFailureNotice {
+    pub id: u64,
+    pub brain_session_id: SessionId,
+    pub ticket_id: Option<TicketId>,
+    pub key: Option<String>,
+    pub title: String,
+    pub provider: Option<tendly_domain::ProviderKind>,
+    pub failures: Vec<FailedCheckItem>,
+}
+
+static CHECK_FAILURES: Mutex<Option<HashMap<SessionId, Vec<CheckFailureNotice>>>> =
+    Mutex::new(None);
+static NEXT_NOTICE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn check_failures<T>(
+    use_it: impl FnOnce(&mut HashMap<SessionId, Vec<CheckFailureNotice>>) -> T,
+) -> T {
+    use_it(
+        CHECK_FAILURES
+            .lock()
+            .expect("check failures")
+            .get_or_insert_with(HashMap::new),
+    )
+}
+
+/// Queue a check-failure notice for `brain_session_id` and wake the scheduler.
+/// Replaces any earlier undelivered notice for the same ticket or requirement.
+pub fn notify_check_failures(mut notice: CheckFailureNotice) {
+    if notice.failures.is_empty() {
+        return;
+    }
+    notice.id = NEXT_NOTICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    check_failures(|all| {
+        let entry = all.entry(notice.brain_session_id).or_default();
+        entry.retain(|existing| {
+            !(existing.ticket_id == notice.ticket_id && existing.title == notice.title)
+        });
+        entry.push(notice);
+    });
+    wake();
+}
+
+/// A worker reported: a ticket it reports ready waits for acceptance (and its
+/// automated acceptance checks run immediately), and the brain hears of it at
+/// its next idle moment.
 pub async fn reported(
     state: &AppState,
     session: SessionId,
     report: ReportState,
 ) -> Result<(), ApiError> {
+    let mut ready_ticket = None;
     if report == ReportState::Ready {
         let _change = CHANGES.lock().await;
         if let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
@@ -388,18 +467,35 @@ pub async fn reported(
         {
             ticket.stage = TicketStage::Review;
             ticket.updated_at = Utc::now();
+            let id = ticket.id;
             db(state, move |store| store.update_ticket(&ticket)).await?;
+            ready_ticket = Some(id);
         }
+    }
+    if let Some(ticket_id) = ready_ticket {
+        crate::orchestrator::evaluate_ticket(state, ticket_id, false).await?;
     }
     wake();
     Ok(())
 }
 
-/// Hand each brain that is running and idle what its workers reported since
-/// it was last told, as one message. A brain that is stopped is not started
-/// for it: the reports wait for the person to open it.
+/// Hand each brain that is running and idle what its workers reported (and any
+/// acceptance checks that failed) since it was last told, as one message. A
+/// brain that is stopped is not started for it: updates wait for the person to
+/// open it.
 async fn deliver(state: &AppState) -> Result<(), ApiError> {
-    let brains = db(state, |store| store.brains_with_pending_reports()).await?;
+    let mut brains = db(state, |store| store.brains_with_pending_reports()).await?;
+    let notice_brains: Vec<SessionId> = check_failures(|all| {
+        all.iter()
+            .filter(|(_, notices)| !notices.is_empty())
+            .map(|(brain, _)| *brain)
+            .collect()
+    });
+    for brain in notice_brains {
+        if !brains.contains(&brain) {
+            brains.push(brain);
+        }
+    }
     for brain in brains {
         if !crate::agent::live(state, brain)
             || !state.chats.get(brain).is_some_and(|chat| chat.idle())
@@ -407,16 +503,31 @@ async fn deliver(state: &AppState) -> Result<(), ApiError> {
             continue;
         }
         let pending = db(state, move |store| store.pending_reports(brain, BATCH)).await?;
-        let Some(last) = pending.last().map(|pending| pending.report.id) else {
+        let notices = check_failures(|all| all.get(&brain).cloned().unwrap_or_default());
+        if pending.is_empty() && notices.is_empty() {
             continue;
-        };
-        let message = reports_message(&pending);
+        }
+        let last = pending.last().map(|pending| pending.report.id);
+        let delivered_notice_ids: Vec<u64> = notices.iter().map(|n| n.id).collect();
+        let message = reports_message_with_failures(&pending, &notices);
         match crate::conversations::say(state, brain, message).await {
             Ok(()) => {
-                db(state, move |store| {
-                    store.mark_reports_delivered(brain, last)
-                })
-                .await?
+                if let Some(last) = last {
+                    db(state, move |store| {
+                        store.mark_reports_delivered(brain, last)
+                    })
+                    .await?;
+                }
+                if !delivered_notice_ids.is_empty() {
+                    check_failures(|all| {
+                        if let Some(list) = all.get_mut(&brain) {
+                            list.retain(|n| !delivered_notice_ids.contains(&n.id));
+                            if list.is_empty() {
+                                all.remove(&brain);
+                            }
+                        }
+                    });
+                }
             }
             // Busy after all; next time.
             Err(error) if error.status == axum::http::StatusCode::CONFLICT => {}
@@ -428,10 +539,47 @@ async fn deliver(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-pub fn reports_message(pending: &[tendly_persistence::PendingReport]) -> String {
-    let mut message = String::from(
-        "Tendly: your workers reported. Decide what follows; do not repeat these to the person, who sees them.\n",
+fn format_failed_item(item: &FailedCheckItem) -> String {
+    const OUTPUT_SNIPPET_LIMIT: usize = 1_200;
+    let mut line = format!(
+        "\n  Acceptance check failed — {} ({})",
+        item.label, item.detail
     );
+    if let Some(output) = item
+        .output
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let tail = if output.len() > OUTPUT_SNIPPET_LIMIT {
+            let mut cut = output.len() - OUTPUT_SNIPPET_LIMIT;
+            while !output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            format!("…{}", &output[cut..])
+        } else {
+            output.to_owned()
+        };
+        line.push_str(":\n    ");
+        line.push_str(&tail.replace('\n', "\n    "));
+    }
+    line
+}
+
+pub fn reports_message_with_failures(
+    pending: &[tendly_persistence::PendingReport],
+    notices: &[CheckFailureNotice],
+) -> String {
+    let mut message = if pending.is_empty() {
+        String::from(
+            "Tendly: acceptance checks failed. Decide what follows; do not repeat these to the person, who sees them.\n",
+        )
+    } else {
+        String::from(
+            "Tendly: your workers reported. Decide what follows; do not repeat these to the person, who sees them.\n",
+        )
+    };
+    let mut consumed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for item in pending {
         let mut line = format!(
             "\n- {key} {title} ({client}, ticket {id}) {state}: {summary}",
@@ -451,6 +599,42 @@ pub fn reports_message(pending: &[tendly_persistence::PendingReport]) -> String 
         }
         if let Some(question) = &item.report.question {
             line.push_str(&format!("\n  Asks the person: {question}"));
+        }
+        if item.report.state == ReportState::Ready {
+            for notice in notices {
+                if notice.ticket_id == Some(item.ticket_id) && consumed.insert(notice.id) {
+                    for failed in &notice.failures {
+                        line.push_str(&format_failed_item(failed));
+                    }
+                }
+            }
+        }
+        if message.len() + line.len() > MESSAGE_LIMIT {
+            message.push_str("\n- …more; tendly_ticket list shows where each ticket is.");
+            return message;
+        }
+        message.push_str(&line);
+    }
+    for notice in notices.iter().filter(|n| !consumed.contains(&n.id)) {
+        let mut line = match (notice.ticket_id, notice.key.as_deref(), notice.provider) {
+            (Some(id), Some(key), Some(provider)) => format!(
+                "\n- {key} {title} ({client}, ticket {id}) acceptance check failed:",
+                title = notice.title,
+                client = provider.label(),
+            ),
+            (Some(id), Some(key), None) => {
+                format!(
+                    "\n- {key} {} (ticket {id}) acceptance check failed:",
+                    notice.title
+                )
+            }
+            _ => format!(
+                "\n- Requirement \"{}\" acceptance check failed:",
+                notice.title
+            ),
+        };
+        for failed in &notice.failures {
+            line.push_str(&format_failed_item(failed));
         }
         if message.len() + line.len() > MESSAGE_LIMIT {
             message.push_str("\n- …more; tendly_ticket list shows where each ticket is.");
