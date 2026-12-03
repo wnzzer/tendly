@@ -169,11 +169,8 @@ impl ClientAdapter for Codex {
 
     // The brain loses its shell but keeps its patch tool: a Codex brain may
     // change code, within the sandbox and approvals its permission mode sets.
-    fn equip_role(&self, role: tendly_domain::AgentRole, args: &mut Vec<String>) {
-        let mut overrides = vec![format!(
-            "developer_instructions={}",
-            encode(crate::agent_roles::preamble(role))
-        )];
+    fn equip_role(&self, role: tendly_domain::AgentRole, prompt: &str, args: &mut Vec<String>) {
+        let mut overrides = vec![format!("developer_instructions={}", encode(prompt))];
         if role == tendly_domain::AgentRole::Brain {
             overrides.extend([
                 "features.shell_tool=false".to_owned(),

@@ -233,7 +233,7 @@ pub trait ClientAdapter: Sync {
     /// that would let it do the work itself. A client with no such flags
     /// leaves `args` alone: it still gets the role's MCP tools and
     /// instructions.
-    fn equip_role(&self, _role: tendly_domain::AgentRole, _args: &mut Vec<String>) {}
+    fn equip_role(&self, _role: tendly_domain::AgentRole, _prompt: &str, _args: &mut Vec<String>) {}
     /// Whether it can be the brain: its own shell can be taken away, so it
     /// plans and hands work out rather than running it.
     fn can_coordinate(&self) -> bool {

@@ -147,7 +147,14 @@ pub fn equip(
     if let Some(client) = crate::adapters::adapter(session.provider) {
         client.equip_tools(state, session.id, &program, &identity, &mut spec.args)?;
         if let Some(role) = role_of_launch(state, session.id) {
-            client.equip_role(role, &mut spec.args);
+            let mut prompt = crate::agent_roles::preamble(role).to_owned();
+            if role == tendly_domain::AgentRole::Brain {
+                prompt.push_str(
+                    &crate::notes::instructions(&state.store, session.id)
+                        .map_err(ApiError::internal)?,
+                );
+            }
+            client.equip_role(role, &prompt, &mut spec.args);
         }
     }
     Ok(())
@@ -373,6 +380,7 @@ async fn call_tool(
         "tendly_canvas" => crate::agent_canvas::canvas(&state, caller, &arguments).await,
         "tendly_report" => crate::agent_roles::report(&state, caller, &arguments).await,
         "tendly_ticket" => crate::orchestrator::call(&state, caller, &arguments).await,
+        "tendly_note" => crate::notes::call(&state, arguments).await,
         "tendly_verdict" => crate::verifier::call(&state, caller, &arguments).await,
         other => Err(ApiError::bad(format!("Unknown Tendly tool {other:?}"))),
     })

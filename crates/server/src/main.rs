@@ -48,6 +48,7 @@ mod model_probe;
 mod native_chat;
 mod native_config;
 mod native_history;
+mod notes;
 mod orchestrator;
 mod paths;
 mod peer_proxy;

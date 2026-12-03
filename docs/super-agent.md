@@ -272,3 +272,23 @@ The slot count in the desktop ticket drawer and mobile ticket sheet expands the 
 需要全文时，用 `tendly_ticket get` 传 `ticket_id` 和 `fields`，按需选择 `task`、`acceptance_output`、`report`、`acceptance` 或 `details`。需求级验收详情可传 `requirement_id` 并选择相应字段。
 
 `tendly_session result`、`wait`、`message` 可以直接使用本地工单 ID 找到当前 worker。用明确的会话 ID 可查看重启前的 worker，结果会关联需求、工单及相邻的 worker 会话。长回复默认截取尾部，需要全文时使用返回的 `last_reply_full` 参数。
+## Remembered preferences and decisions
+
+Global notes are shared by all brains on this Tendly host. Workspace notes
+store conventions for one registered repository. A note contains a one-line
+decision, its reason, its source and the time it was last edited. The brain
+records explicit preferences or decisions and inferences the person confirms.
+
+Tell the super agent in chat what to remember, change or forget. Specify the
+workspace when the decision applies to one repository. The brain makes the
+change with `tendly_note`.
+
+At launch, the brain receives global notes and notes for workspaces already
+associated with its ledger as part of its system instructions. If the records
+exceed 4 KiB of UTF-8 text, the instructions include short titles within that
+budget and point to `tendly_note list`. The launch snapshot is carried in
+Codex developer instructions or Claude Code's appended system prompt.
+Native compaction controls how the client carries those instructions forward.
+After a compaction, the brain can call `list` to get edits made since launch.
+It also uses `list` when starting work in a new workspace. Worker prompts
+contain only the notes the brain includes in the ticket.

@@ -410,11 +410,8 @@ impl ClientAdapter for Pi {
         ]
     }
     // A worker only: Pi has no way to take its own tools away.
-    fn equip_role(&self, role: tendly_domain::AgentRole, args: &mut Vec<String>) {
-        args.extend([
-            "--append-system-prompt".to_owned(),
-            crate::agent_roles::preamble(role).to_owned(),
-        ]);
+    fn equip_role(&self, _role: tendly_domain::AgentRole, prompt: &str, args: &mut Vec<String>) {
+        args.extend(["--append-system-prompt".to_owned(), prompt.to_owned()]);
     }
 
     fn transcripts(&self) -> &'static [(&'static str, usize)] {

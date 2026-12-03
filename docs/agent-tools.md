@@ -141,3 +141,19 @@ To cherry-pick a fix into the test branch before testing, set `"base": "origin/t
 Request the full stored text for one ticket with `{"action":"get","ticket_id":"…","fields":["task","acceptance_output","report"]}`. Select only the fields needed. `report` returns the ticket's latest report, `acceptance` returns the full conditions and triage records, and `details` returns the ticket record. For requirement-level acceptance, output or details, pass `requirement_id` without `ticket_id`. Explicit full-field responses can exceed the default budget.
 
 `tendly_session` with `action: "result"`, `"wait"` or `"message"` accepts a session ID or a locally owned ticket ID. A ticket ID follows its current worker. An explicit session ID can follow a previous worker. The response links the session, ticket and requirement, including the previous or next session when applicable. `result` and `wait` return a bounded `last_reply`. When clipped, pass the returned `last_reply_full` arguments to `tendly_session` to read the full reply.
+### `tendly_note`
+
+A brain-only tool for preferences and decisions explicitly stated by the
+person or inferred by the brain and explicitly confirmed by the person.
+Omit `workspace_id` for global notes, or supply a registered workspace UUID
+for repository conventions.
+
+| Action | Additional arguments |
+| --- | --- |
+| `list` | None. Returns full records in the selected scope. |
+| `add` | `content` (one line), `reason`, `source` (`person` or `confirmed_inference`). |
+| `update` | The note `id` and the same fields as `add`. |
+| `remove` | The note `id`. |
+
+The person asks the super agent in chat to remember, change or forget a
+note. Use `list` for current values, including after context compaction.

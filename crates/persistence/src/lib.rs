@@ -15,6 +15,8 @@ pub use roles::NewReport;
 mod balances;
 mod canvas;
 mod ledger;
+mod notes;
+pub use notes::{Note, NoteInput, NoteSource};
 pub mod metrics;
 mod migrations;
 mod native_import;

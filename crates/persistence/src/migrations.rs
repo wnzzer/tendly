@@ -10,7 +10,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 32 {
+        if version > 33 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = connection.transaction()?;
@@ -213,7 +213,10 @@ impl Store {
         {
             tx.execute_batch(include_str!("../../../migrations/0032_ticket_effort.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 32)?;
+        if version < 33 {
+            tx.execute_batch(include_str!("../../../migrations/0033_notes.sql"))?;
+        }
+        tx.pragma_update(None, "user_version", 33)?;
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),

@@ -26,8 +26,9 @@ const WORKER_TOOLS: [&str; 4] = [
 ];
 /// The brain chooses where work runs, so it also reads and keeps up endpoints
 /// and their balances. A change to either is still the person's to confirm.
-const BRAIN_TOOLS: [&str; 7] = [
+const BRAIN_TOOLS: [&str; 8] = [
     "tendly_ticket",
+    "tendly_note",
     "tendly_status",
     "tendly_list",
     "tendly_session",
@@ -38,7 +39,12 @@ const BRAIN_TOOLS: [&str; 7] = [
 /// The verifier judges and says so; it hands over nothing else.
 const VERIFIER_TOOLS: [&str; 2] = ["tendly_status", "tendly_verdict"];
 /// Tools only a role gets.
-const ROLE_TOOLS: [&str; 3] = ["tendly_report", "tendly_ticket", "tendly_verdict"];
+const ROLE_TOOLS: [&str; 4] = [
+    "tendly_report",
+    "tendly_ticket",
+    "tendly_verdict",
+    "tendly_note",
+];
 
 const SUMMARY_LIMIT: usize = 500;
 const DETAIL_LIMIT: usize = 20_000;
@@ -72,6 +78,7 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
 - When a worker stops by itself (its endpoint ran out of quota, limited the rate or refused it, or its client failed or exited), Tendly reports its ticket blocked with the reason, and starts nothing new on an endpoint out of quota until it resets. To go on, tendly_ticket restart moves the ticket to another provider or endpoint_id in the same worktree; do not cancel it and plan it again.
 - tendly_endpoint and tendly_balance configure can set up or fix an endpoint or its balance query; the person confirms each change in the Tendly window.
+- Use tendly_note to record only explicit preferences and decisions from the person, or inferences they explicitly confirmed. Use global scope for shared preferences and workspace scope for repository conventions. List the relevant workspace when starting work there, and refresh the notes with list after context compaction. Include relevant notes in worker tasks yourself.
 - Keep what you hold short: summaries and ids. Read details when you need them, not before.
 - Never ask the person to paste an API key into the conversation.";
 
@@ -120,6 +127,7 @@ pub fn allowed(role: Option<AgentRole>, name: &str) -> bool {
 /// The tools a session with this role is offered, from every tool there is.
 pub fn tools_for(role: Option<AgentRole>, mut every: Vec<Value>) -> Vec<Value> {
     every.push(report_tool());
+    every.push(crate::notes::tool_definition());
     every.push(crate::orchestrator::tool_definition());
     every.push(crate::verifier::tool_definition());
     every.retain(|tool| {
