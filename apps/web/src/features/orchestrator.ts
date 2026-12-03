@@ -111,7 +111,13 @@ export interface Ticket {
   provider: ProviderKind;
   endpoint_id: string | null;
   model: string | null;
+  effort: string | null;
+  effective_model?: string | null;
+  effective_effort?: string | null;
+  effort_ignored?: boolean;
   isolated: boolean;
+  base?: string | null;
+  push_to?: string[];
   scope: string[];
   depends_on: string[];
   depends_on_keys: string[];
@@ -121,8 +127,9 @@ export interface Ticket {
   created_at: string;
   updated_at: string;
   start_error: string | null;
-  /** Held instead of started: its endpoint cannot run it now, or it names none. Why. */
+  /** Why this ticket is held instead of starting. */
   blocked?: string | null;
+  base_error?: string | null;
   last_report?: Report | null;
   /** The newest report that handed the work over (`ready`), kept past later progress reports. */
   delivery_report?: Report | null;
@@ -285,25 +292,26 @@ export const acceptTicket = (id: string, force = false) =>
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
-/** Who runs a ticket not yet started: a client and its endpoint, or its default (`null`). */
-export const setExecutor = (id: string, provider: string, endpointId: string) =>
+export interface TicketConfiguration {
+  provider: ProviderKind;
+  endpointId: string;
+  model: string;
+  effort: string;
+}
+
+export const setExecutor = (id: string, to: TicketConfiguration) =>
   request<RequirementView>(
     `${base}/tickets/${encodeURIComponent(id)}/executor`,
-    json("PUT", { provider, endpoint_id: endpointId }),
+    json("PUT", { provider: to.provider, endpoint_id: to.endpointId, model: to.model, effort: to.effort }),
   );
-/**
- * Move a started ticket (running, or held up) to a new worker session in the
- * same worktree and branch. Omitted: the ticket's client; its endpoint while
- * the client stays the same, else the client's default; the endpoint's model.
- */
-export const restartTicket = (
-  id: string,
-  to: { provider?: ProviderKind; endpointId?: string | null; model?: string | null } = {},
-) =>
+
+/** Continue in the same worktree and branch on the chosen configuration. */
+export const restartTicket = (id: string, to: TicketConfiguration) =>
   post(`/tickets/${encodeURIComponent(id)}/restart`, {
-    ...(to.provider && { provider: to.provider }),
-    ...(to.endpointId && { endpoint_id: to.endpointId }),
-    ...(to.model && { model: to.model }),
+    provider: to.provider,
+    endpoint_id: to.endpointId,
+    model: to.model,
+    effort: to.effort,
   });
 /** Endpoints that get no new tickets now, and until when. */
 export const listEndpointHolds = () =>
@@ -387,7 +395,11 @@ const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string 
 };
 export function ticketStatus(ticket: Ticket): TicketStatus {
   const need = ticketAttention(ticket);
-  if (need) return { ...ATTENTION_STATUS[need.kind], waiting: true, running: false };
+  if (need) {
+    const status = ATTENTION_STATUS[need.kind];
+    const label = need.kind === "held" && ticket.base_error ? "Base unavailable" : status.label;
+    return { ...status, label, waiting: true, running: false };
+  }
   const quiet = (label: string, tone: TicketTone = "idle") => ({ tone, label, waiting: false, running: false });
   switch (ticket.stage) {
     case "running":
@@ -408,6 +420,15 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
 
 /** Whitespace folded to one line: a summary is shown as one, the full text is a click away. */
 export const oneLine = (text: string | null | undefined) => (text ?? "").replace(/\s+/g, " ").trim();
+
+export function ticketBranches(ticket: Ticket, t: (source: string, values?: Record<string, string>) => string): string {
+  return [
+    ticket.base && t("Based on {ref}", { ref: ticket.base }),
+    ticket.push_to?.length && t("Can push to {branches}", { branches: ticket.push_to.join(", ") }),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 /** The line under a ticket: what needs the person, else what its worker last said. */
 export function ticketNote(ticket: Ticket): string {

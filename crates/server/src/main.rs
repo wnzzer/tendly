@@ -70,6 +70,8 @@ mod settings;
 mod stall;
 mod tailscale;
 mod tasks;
+mod ticket_git;
+mod ticket_models;
 mod update;
 mod usage;
 mod user_shell;
