@@ -39,6 +39,21 @@ pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Res
         .await
         .map(|_| ())
 }
+/// Send a reminder to an existing client without reopening a stopped worker.
+pub(crate) async fn say_if_running(state: &AppState, id: SessionId, content: String) -> Result<()> {
+    send_message(
+        state,
+        id,
+        MessageInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            content,
+            configuration_revision: None,
+        },
+        false,
+    )
+    .await
+    .map(|_| ())
+}
 /// For the agent tools: the stored conversation.
 pub(crate) async fn stored(state: &AppState, id: SessionId) -> Result<Value> {
     snapshot(state, id).await
@@ -104,6 +119,15 @@ async fn message(
     Path(id): Path<SessionId>,
     Json(input): Json<MessageInput>,
 ) -> Result<CommandAck> {
+    send_message(&state, id, input, true).await
+}
+
+async fn send_message(
+    state: &AppState,
+    id: SessionId,
+    input: MessageInput,
+    start_if_stopped: bool,
+) -> Result<CommandAck> {
     if uuid::Uuid::parse_str(&input.id).is_err()
         || input.content.trim().is_empty()
         || input.content.len() > 32768
@@ -113,12 +137,12 @@ async fn message(
             "A message needs a UUID and 1–32768 bytes of text without NUL",
         ));
     }
-    crate::worktree_setup::ready_for(&state, id).await;
+    crate::worktree_setup::ready_for(state, id).await;
     let _guard = state.operations.lock().await;
-    let session = session_record(&state, id).await?;
+    let session = session_record(state, id).await?;
     let mid = input.id.clone();
     let receipt_content = input.content.clone();
-    if let Some(matches) = db(&state, move |s| {
+    if let Some(matches) = db(state, move |s| {
         s.chat_submission(id, &mid, &receipt_content)
     })
     .await?
@@ -139,7 +163,15 @@ async fn message(
             "The session configuration changed. Refresh the selected endpoint before sending; this message was not dispatched.",
         ));
     }
-    let runtime = start_locked(&state, &session).await?;
+    let runtime = if start_if_stopped {
+        start_locked(state, &session).await?
+    } else {
+        // Read under the same operations lock used to stop a session.
+        let Some(runtime) = state.chats.get(id).filter(|runtime| runtime.running()) else {
+            return Ok(accepted(None, false));
+        };
+        runtime
+    };
     if !runtime.idle() {
         return Err(ApiError::conflict(
             "Wait for the active turn and its approvals before sending another message",
@@ -151,11 +183,11 @@ async fn message(
     let carried = if crate::native_chat::is_clear(&input.content) {
         None
     } else {
-        db(&state, move |s| s.carried_transcript(id, CARRIED_BYTES)).await?
+        db(state, move |s| s.carried_transcript(id, CARRIED_BYTES)).await?
     };
     let mid = input.id.clone();
     let content = input.content.clone();
-    match db(&state, move |s| s.submit_chat_message(id, &mid, &content)).await? {
+    match db(state, move |s| s.submit_chat_message(id, &mid, &content)).await? {
         MessageSubmission::Conflict => {
             return Err(ApiError::conflict(
                 "This message ID was already used for different text",
@@ -172,9 +204,9 @@ async fn message(
         // try_send failed before the value entered the queue. Keep the durable
         // receipt to prevent replay, but do not leave an imaginary active turn.
         runtime.busy.store(false, Ordering::Release);
-        persist(&state,id,json!({"type":"error","message":"Message dispatch failed. Inspect conversation state before resending; the message is never replayed automatically."})).await?;
+        persist(state,id,json!({"type":"error","message":"Message dispatch failed. Inspect conversation state before resending; the message is never replayed automatically."})).await?;
         persist(
-            &state,
+            state,
             id,
             json!({"type":"turn","id":input.id,"status":"failed"}),
         )

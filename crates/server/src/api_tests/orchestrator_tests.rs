@@ -1733,6 +1733,11 @@ async fn cancelling_stops_the_worker_frees_its_slot_and_keeps_its_worktree() {
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{view}");
+    // A reminder queued when B finished a turn can reach the message handler
+    // after cancellation. It must leave B stopped.
+    crate::conversations::say_if_running(&f.state, b, "Please report your progress".into())
+        .await
+        .unwrap();
     assert!(!crate::agent::live(&f.state, b));
     assert_eq!(view["tickets"][1]["stage"], "cancelled");
     assert_eq!(view["tickets"][1]["activity"], "stopped");

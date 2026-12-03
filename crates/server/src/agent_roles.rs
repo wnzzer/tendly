@@ -292,7 +292,9 @@ async fn note_turn(
 fn remind_later(state: AppState, id: SessionId) {
     let reminder: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
         async move {
-            if let Err(error) = crate::conversations::say(&state, id, REMINDER.to_owned()).await {
+            if let Err(error) =
+                crate::conversations::say_if_running(&state, id, REMINDER.to_owned()).await
+            {
                 tracing::warn!(session = %id, "could not remind a worker to report: {}", error.message);
             }
         },
