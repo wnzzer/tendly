@@ -111,7 +111,12 @@ onMounted(() => dialog.value?.showModal());
     <p v-if="ticket.quota_reserve?.message">{{ ticket.quota_reserve.message }}</p>
     <p v-else-if="ticket.quota_reserve?.unknown">{{ t("Quota unknown") }}</p>
     <p v-if="ticket.effort_ignored">{{ t("The worker ignored the requested thinking depth.") }}</p>
+    <slot name="permissions" />
     <p class="ticket-task">{{ ticket.task }}</p>
+    <section v-if="ticket.acceptance.length" class="ticket-acceptance">
+      <h3>{{ t("Acceptance") }}</h3>
+      <slot name="acceptance" />
+    </section>
     <form v-if="configuring" @submit.prevent="save">
       <label>
         {{ t("Endpoint profile") }}
@@ -158,6 +163,7 @@ onMounted(() => dialog.value?.showModal());
       </button>
     </form>
     <footer v-else>
+      <slot name="actions" />
       <button v-if="ticket.stage === 'running'" type="button" class="small-button" @click="emit('restart')">
         {{ t("Continue on another endpoint") }}
       </button>
@@ -199,6 +205,15 @@ h2 {
   margin: 0;
   font-size: var(--text-lg);
   overflow-wrap: anywhere;
+}
+.ticket-acceptance {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+.ticket-acceptance h3 {
+  margin: 0;
+  font-size: var(--text-sm);
 }
 .ticket-task {
   max-height: 25vh;

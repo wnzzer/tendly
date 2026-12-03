@@ -16,6 +16,7 @@ import {
   superAgentSessionIds,
   oneLine,
   ticketAttention,
+  ticketAcceptanceActions,
   ticketNote,
   ticketStatus,
   ticketCheckout,
@@ -422,4 +423,28 @@ test("each condition says who decided it, and a wrapped command shows what ran",
   assert.equal(conditionJudge({ label: "Signoff", kind: "person", met: true }), "person");
   const wrapped = { label: "Tests", kind: "command", run: "pnpm test", run_as: "corepack pnpm test", met: true };
   assert.equal(acceptanceDetail(wrapped), "corepack pnpm test");
+});
+
+test("ticket acceptance routes row clicks to details while any condition is unmet", () => {
+  for (const stage of ["draft", "queued", "running", "delivered", "cancelled"]) {
+    assert.equal(ticketAcceptanceActions(ticket("A", stage)), undefined);
+  }
+  assert.equal(ticketAcceptanceActions(ticket("A", "review", { activity: "working" })), undefined);
+  assert.deepEqual(ticketAcceptanceActions(ticket("A", "review")), { row: "accept", force: false });
+  for (const [kind, status] of [
+    ["command", "failed"],
+    ["command", "running"],
+    ["person", "pending"],
+  ]) {
+    const acceptance = [{ kind, status, met: false }];
+    assert.deepEqual(ticketAcceptanceActions(ticket("A", "review", { acceptance })), {
+      row: "details",
+      force: true,
+    });
+  }
+  const acceptance = [{ kind: "person", met: true }];
+  assert.deepEqual(ticketAcceptanceActions(ticket("A", "review", { acceptance })), {
+    row: "accept",
+    force: false,
+  });
 });
