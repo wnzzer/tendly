@@ -399,6 +399,18 @@ function runningLine(run: ToolRun) {
 }
 const entry = computed(() => (isPreview.value ? { epoch: 0 } : sessionConnections.get(props.session.id)));
 const matchingProfiles = computed(() => props.profiles.filter(profile => profile.provider === props.session.provider));
+const endpointMenuProfiles = ref<EndpointProfile[]>();
+const endpointChoices = computed(() =>
+  (endpointMenuProfiles.value ?? props.profiles).filter(profile => profile.provider === props.session.provider),
+);
+async function refreshEndpointChoices() {
+  if (isPreview.value) return;
+  try {
+    endpointMenuProfiles.value = await request<EndpointProfile[]>("/endpoint-profiles");
+  } catch {
+    endpointMenuProfiles.value = undefined;
+  }
+}
 const activeProfile = computed(
   () =>
     props.session.endpoint_snapshot ??
@@ -913,7 +925,7 @@ const authorOf = (item: { provider?: string }) => (item.provider ?? props.sessio
 // A super agent stays on its client: handing it to Pi or Gemini would leave a
 // conversation that cannot run the ledger's tools.
 const handoffChoices = computed(() =>
-  orchestrator ? [] : handoffChoicesFor(props.session.provider, props.profiles, t),
+  orchestrator ? [] : handoffChoicesFor(props.session.provider, endpointMenuProfiles.value ?? props.profiles, t),
 );
 const handoffTarget = ref<HandoffChoice>();
 function pickHandoff(choice: HandoffChoice) {
@@ -2910,13 +2922,14 @@ function keydown(event: KeyboardEvent) {
               :label="endpointName"
               :disabled="!canOpenEndpoint"
               :title="t('Endpoint profile')"
+              @opened="refreshEndpointChoices"
               ><template #mark><ProviderIcon :provider="session.provider" :size="14" /></template
               ><template #badge
                 ><BalanceBadge v-if="!isPreview" :profile-id="session.endpoint_profile_id" compact
               /></template>
               <ChatEndpointChoices
                 :session="session"
-                :profiles="matchingProfiles"
+                :profiles="endpointChoices"
                 :selected="selectedProfile"
                 :configurable="canConfigure"
                 :name="endpointName"
@@ -2948,11 +2961,12 @@ function keydown(event: KeyboardEvent) {
               :endpoint-catalog="endpointCatalog"
               :from-endpoint="profileCatalog.length > 0"
               @pick="pickModel"
+              @opened="mobile && refreshEndpointChoices()"
               ><ChatEndpointChoices
                 v-if="mobile"
                 card
                 :session="session"
-                :profiles="matchingProfiles"
+                :profiles="endpointChoices"
                 :selected="selectedProfile"
                 :configurable="canConfigure"
                 :name="endpointName"

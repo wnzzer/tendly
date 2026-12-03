@@ -402,6 +402,7 @@ provide(ORCHESTRATOR_CHAT, {
 const ATTENTION: Record<AttentionItem["kind"], { mark: string; tone: string; label: string }> = {
   start_failed: { mark: "×", tone: "danger", label: "Could not start" },
   held: { mark: "‖", tone: "danger", label: "Endpoint unavailable" },
+  reserve: { mark: "‖", tone: "wait", label: "Below quota reserve" },
   question: { mark: "?", tone: "ask", label: "Waiting for your answer" },
   approval: { mark: "!", tone: "wait", label: "Waits for approval" },
   plan: { mark: "▤", tone: "wait", label: "Plan to approve" },
@@ -909,11 +910,11 @@ async function setUp() {
                   @accept="handleAccept(item.ticket)"
                 />
                 <button
-                  v-if="item.ticket?.stall"
+                  v-if="item.ticket && (item.ticket.stall || item.kind === 'reserve')"
                   type="button"
                   class="orch-btn"
                   :disabled="!!busy"
-                  @click="showTicket(item.ticket.id, true)"
+                  @click="showTicket(item.ticket.id, item.ticket.stage === 'running')"
                 >
                   {{ t("Continue on another endpoint") }}
                 </button>
@@ -1166,7 +1167,18 @@ async function setUp() {
                 @decided="refreshApprovals"
               />
               <p v-if="ticketNote(selectedTicket)">{{ ticketNote(selectedTicket) }}</p>
-              <button type="button" class="orch-btn" @click="showTicket(selectedTicket.id)">
+              <button
+                type="button"
+                class="orch-btn"
+                :disabled="!!busy"
+                @click="
+                  showTicket(
+                    selectedTicket.id,
+                    selectedTicket.stage === 'running' &&
+                      !!(selectedTicket.stall || selectedTicket.quota_reserve?.below_reserve),
+                  )
+                "
+              >
                 {{ t("Details") }}
               </button>
               <TicketAcceptanceButton

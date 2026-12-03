@@ -28,6 +28,7 @@ impl Fixture {
             chats: crate::conversations::ChatManager::default(),
             watches: crate::file_watch::FileWatches::default(),
             accounts: AccountManager::default(),
+            reserve_notices: Default::default(),
             security: crate::security::Security::for_test("127.0.0.1:8787".parse().unwrap(), None),
             tailnet: crate::tailscale::Tailnet::disabled(),
             peers: crate::peers::Peers::default(),

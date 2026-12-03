@@ -2542,3 +2542,129 @@ async fn ticket_model_and_effort_follow_the_endpoint_through_dispatch_and_restar
     f.state.chats.shutdown().await;
     catalog.abort();
 }
+
+fn reserve_balance(f: &Fixture, id: Uuid, remaining: f64, age_seconds: i64) {
+    let checked_at = chrono::Utc::now() - chrono::Duration::seconds(age_seconds);
+    let balance = json!({
+        "config": {
+            "unit": {"kind":"percentage"},
+            "query_url":"http://127.0.0.1:1/unavailable",
+            "auth":{"kind":"none"},
+            "script":"return 18;"
+        },
+        "reading":{"unit":{"kind":"percentage"},"value":remaining.to_string(),"checked_at":checked_at},
+    });
+    f.state
+        .store
+        .set_endpoint_balance(id, &balance.to_string())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn quota_reserve_holds_dispatch_and_recovers_with_an_endpoint_override() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let endpoint = f.endpoint("codex");
+    reserve_balance(&f, endpoint, 18.0, 0);
+    let (requirement, _) = approved(
+        &f,
+        &token,
+        json!([ticket(&f, "RESERVE", &[], "conclusion")]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "queued");
+    assert_eq!(view["tickets"][0]["quota_reserve"]["below_reserve"], true);
+    assert!(
+        view["tickets"][0]["quota_reserve"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("18%")
+    );
+
+    let (code, settings) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({"slots":4,"endpoint_reserve_percent":{(endpoint.to_string()):15}}),
+    )
+    .await;
+    assert!(code.is_success(), "{settings}");
+    assert_eq!(settings["quota_reserve_percent"], 20);
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "running");
+    let worker = view["tickets"][0]["session_id"].clone();
+
+    reserve_balance(&f, endpoint, 10.0, 0);
+    wait_told(
+        &f,
+        brain,
+        "Consider switching endpoints with tendly_ticket restart",
+    )
+    .await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["session_id"], worker);
+    assert_eq!(view["tickets"][0]["stage"], "running");
+    assert_eq!(view["tickets"][0]["quota_reserve"]["below_reserve"], true);
+    assert!(crate::agent::live(
+        &f.state,
+        worker.as_str().unwrap().parse().unwrap()
+    ));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_reserve_is_refreshed_and_missing_figures_do_not_block_dispatch() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let endpoint = f.endpoint("codex");
+    reserve_balance(&f, endpoint, 18.0, 601);
+    let (requirement, _) =
+        approved(&f, &token, json!([ticket(&f, "STALE", &[], "conclusion")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let (balance, _) = crate::balances::load(&f.state, endpoint).await.unwrap();
+    assert!(balance.attempted_at.is_some());
+    assert!(balance.error.is_some());
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "running");
+    assert_eq!(view["tickets"][0]["quota_reserve"]["unknown"], true);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_below_the_reserve_queues_then_resumes_in_the_original_checkout() {
+    let (f, _, token, _, second) = stall_fixture().await;
+    let endpoint: Uuid = second["id"].as_str().unwrap().parse().unwrap();
+    let (requirement, ids) = approved(&f, &token, json!([ticket(&f, "MOVE", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let started = &view_of(&f, &requirement).await["tickets"][0];
+    assert_eq!(started["stage"], "running");
+    assert!(started["checkout_path"].is_string());
+    reserve_balance(&f, endpoint, 18.0, 0);
+    let reply = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "restart", "ticket_id": ids["MOVE"], "endpoint_id": endpoint,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(reply["stage"], "queued");
+    assert!(reply["warning"].as_str().unwrap().contains("18%"));
+    crate::scheduler::pass(&f.state).await;
+    let queued = &view_of(&f, &requirement).await["tickets"][0];
+    assert_eq!(queued["stage"], "queued");
+    assert_eq!(queued["session_id"], started["session_id"]);
+
+    reserve_balance(&f, endpoint, 20.0, 0);
+    crate::scheduler::pass(&f.state).await;
+    let resumed = &view_of(&f, &requirement).await["tickets"][0];
+    assert_eq!(resumed["stage"], "running");
+    assert_ne!(resumed["session_id"], started["session_id"]);
+    assert_eq!(resumed["checkout_path"], started["checkout_path"]);
+    assert_eq!(resumed["endpoint_id"], endpoint.to_string());
+    f.state.chats.shutdown().await;
+}

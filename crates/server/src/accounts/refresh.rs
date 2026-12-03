@@ -232,7 +232,7 @@ fn used_up(limits: Option<&Limits>, now: DateTime<Utc>) -> Option<(DateTime<Utc>
 
 /// A window's reset time as the clients report it: epoch seconds or
 /// milliseconds, or an RFC 3339 string.
-fn reset_epoch(value: &Value) -> Option<i64> {
+pub(crate) fn reset_epoch(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) => number.as_f64().map(|n| {
             if n > 1e12 {
@@ -590,10 +590,60 @@ pub fn spawn_refresher(state: AppState) {
     });
 }
 
-/// An account's quota as `tendly_list endpoints` shows it: what is left of
-/// each window, when those figures were read, whether they are out of date,
-/// and whether the account is used up.
-pub fn quota_summary(account: &AccountView) -> Value {
+/// Figures become unknown for dispatch after two intervals without a reading.
+pub fn quota_figures_fresh(account: &AccountView) -> bool {
+    plan(account.provider).is_some_and(|plan| {
+        figures_at(account)
+            .is_some_and(|at| (Utc::now() - at).to_std().unwrap_or_default() <= plan.interval * 2)
+    })
+}
+
+/// Read the quota for dispatch, refreshing aged figures before using them.
+pub async fn reserve_quota(
+    state: &AppState,
+    profile: Uuid,
+    refresh: bool,
+) -> Option<Vec<crate::quota_reserve::Window>> {
+    let record = account_ids(state)
+        .into_iter()
+        .filter_map(|id| record(state, id).ok())
+        .find(|record| record.profile_id == profile)?;
+    let id = record.id;
+    let plan = plan(record.provider)?;
+    let current = view(state, id).ok()?;
+    if quota_figures_fresh(&current) {
+        return Some(quota_windows(&current));
+    }
+    if !refresh {
+        return None;
+    }
+    let operation = state.accounts.operation(id);
+    let _guard = operation.lock().await;
+    let current = view(state, id).ok()?;
+    if quota_figures_fresh(&current) {
+        return Some(quota_windows(&current));
+    }
+    {
+        let inner = state.accounts.inner.lock().expect("accounts lock");
+        if inner.pending.contains_key(&id)
+            || inner.maintenance.contains(&id)
+            || inner
+                .refresh
+                .get(&id)
+                .is_some_and(|entry| !due(entry, None, plan.interval, Utc::now()))
+        {
+            return None;
+        }
+    }
+    let checked = match plan.action {
+        "usage" => usage_locked(state, record).await,
+        _ => read_locked(state, record).await,
+    }
+    .ok()?;
+    quota_figures_fresh(&checked).then(|| quota_windows(&checked))
+}
+
+fn quota_windows(account: &AccountView) -> Vec<crate::quota_reserve::Window> {
     let now = Utc::now();
     let mut windows = Vec::new();
     if let Some(limits) = account.limits.as_ref() {
@@ -614,18 +664,33 @@ pub fn quota_summary(account: &AccountView) -> Value {
             } else {
                 limit.used_percent.clamp(0.0, 100.0)
             };
-            windows.push(json!({
-                "window": match limit.window_kind {
+            windows.push(crate::quota_reserve::Window {
+                window: match limit.window_kind {
                     Some(WindowKind::FiveHour) => "five_hour",
                     Some(WindowKind::Weekly) => "weekly",
                     None => slot,
                 },
-                "used_percent": used,
-                "remaining_percent": ((100.0 - used) * 10.0).round() / 10.0,
-                "resets_at": resets.filter(|at| *at > now),
-            }));
+                remaining_percent: 100.0 - used,
+                resets_at: resets.filter(|at| *at > now),
+            });
         }
     }
+    windows
+}
+
+/// Quota as `tendly_list endpoints` shows it.
+pub fn quota_summary(account: &AccountView) -> Value {
+    let windows: Vec<_> = quota_windows(account)
+        .into_iter()
+        .map(|window| {
+            json!({
+                "window": window.window,
+                "used_percent": 100.0 - window.remaining_percent,
+                "remaining_percent": (window.remaining_percent * 10.0).round() / 10.0,
+                "resets_at": window.resets_at,
+            })
+        })
+        .collect();
     let remaining = windows
         .iter()
         .filter_map(|window| window["remaining_percent"].as_f64())

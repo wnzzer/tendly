@@ -1,3 +1,4 @@
+import type { QuotaReserve } from "./orchestrator";
 /** Cross-client destinations. Conversation transfer is persisted by the server. */
 import type { EndpointProfile, ProviderKind } from "@tendly/protocol";
 import { AGENT_CLIENTS, providerLabel } from "./clients";
@@ -15,6 +16,8 @@ export const handoffArrivals = new Set<string>();
  * menu is the only place that choice is made, so it is where that is said.
  */
 export function profileNote(profile: EndpointProfile, t: Translate): string {
+  const reserve = (profile as EndpointProfile & { quota_reserve?: QuotaReserve }).quota_reserve;
+  if (reserve?.message) return reserve.message;
   if (profile.native_config)
     return t("Uses the sign-in and settings in {path}", { path: profile.native_config.config_dir });
   if (profile.endpoint_url) return t("Custom endpoint · {url}", { url: profile.endpoint_url });

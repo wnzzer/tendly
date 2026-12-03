@@ -115,14 +115,11 @@ pub fn judge(profile: &EndpointProfile, facts: &Facts) -> Usability {
 /// A window counts until its reset time has passed; one with no reset time
 /// counts as reported.
 fn window_used(window: &crate::accounts::LimitWindow, now: f64) -> Option<f64> {
-    let reset = window.resets_at.as_ref().and_then(|value| match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => chrono::DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|at| at.timestamp() as f64),
-        _ => None,
-    });
-    if reset.is_some_and(|reset| reset <= now) {
+    let reset = window
+        .resets_at
+        .as_ref()
+        .and_then(crate::accounts::reset_epoch);
+    if reset.is_some_and(|reset| reset as f64 <= now) {
         return None;
     }
     Some(window.used_percent)
@@ -130,13 +127,17 @@ fn window_used(window: &crate::accounts::LimitWindow, now: f64) -> Option<f64> {
 
 fn account_facts(account: &crate::accounts::AccountView) -> AccountFacts {
     let now = chrono::Utc::now().timestamp() as f64;
-    let used_percent = account.limits.as_ref().and_then(|limits| {
-        [&limits.primary, &limits.secondary]
-            .into_iter()
-            .flatten()
-            .filter_map(|window| window_used(window, now))
-            .reduce(f64::max)
-    });
+    let used_percent = account
+        .limits
+        .as_ref()
+        .filter(|_| crate::accounts::quota_figures_fresh(account))
+        .and_then(|limits| {
+            [&limits.primary, &limits.secondary]
+                .into_iter()
+                .flatten()
+                .filter_map(|window| window_used(window, now))
+                .reduce(f64::max)
+        });
     AccountFacts {
         signed_out: account.status == "signed_out",
         used_percent,

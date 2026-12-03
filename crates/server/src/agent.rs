@@ -255,7 +255,7 @@ pub fn tools() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "what": { "type": "string", "enum": ["workspaces", "sessions", "endpoints", "clients"] },
+                    "what": { "type": "string", "enum": ["workspaces", "sessions", "endpoints", "clients"], "description": "endpoints includes the quota reserve, per-window remaining quota and reset times. Below-reserve endpoints wait before dispatching new workers."  },
                     "workspace_id": { "type": "string", "description": "Only with what=sessions: limit to one workspace." },
                     "include_archived": { "type": "boolean", "description": "Only with what=sessions. Default false." }
                 },
@@ -614,6 +614,15 @@ pub(crate) async fn list(
                     .iter()
                     .find(|account| account.profile_id == profile.id)
                     .map_or(Value::Null, crate::accounts::quota_summary);
+                let reserve = crate::quota_reserve::assess(
+                    state,
+                    profile,
+                    &crate::scheduler::settings(state),
+                    false,
+                )
+                .await?;
+                view["below_reserve"] = json!(reserve.below_reserve);
+                view["quota_reserve"] = json!(reserve);
                 listed.push(view);
             }
             Ok(json!(listed))
