@@ -1099,6 +1099,15 @@ svg {
   border-radius: var(--radius-lg);
   background: var(--sunken);
   padding: var(--space-2) var(--space-2) 0;
+  /* The sidebar's rows (super agent, workspaces, sessions) share one height
+     and one solid selected tone, so a row's hover actions can fade into it. */
+  --sidebar-row: 30px;
+  --row-selected: color-mix(in srgb, var(--ink) 7%, var(--sunken));
+}
+@media (pointer: coarse) {
+  .sidebar {
+    --sidebar-row: 44px;
+  }
 }
 .sidebar-resizer {
   position: absolute;
@@ -1397,65 +1406,55 @@ svg {
   color: var(--faint);
   font-size: var(--text-xs);
 }
+/* Where Tendly runs, as one quiet line at the sidebar's foot: the machine,
+   its system, and the round trip, which only takes a colour when slow. */
 .host-card {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: calc(100% + var(--space-4));
+  height: 36px;
   border: 0;
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   margin: 0 calc(var(--space-2) * -1);
-  padding: 10px 12px;
+  padding: 0 calc(var(--space-2) + 8px) 0 calc(var(--space-2) + 6px);
   background: transparent;
   text-align: left;
   font: inherit;
-  color: inherit;
+  font-size: var(--text-xs);
+  color: var(--faint);
   cursor: pointer;
-  transition: background var(--duration-fast);
+  transition:
+    background var(--duration-fast),
+    color var(--duration-fast);
 }
 .host-card:hover {
   background: var(--fill);
-}
-.host-symbol {
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--radius-md);
   color: var(--muted);
-  background: var(--fill);
 }
-.host-card > .host-card-text {
+.host-card > .app-icon {
+  width: 16px;
+  color: var(--faint);
+}
+.host-card-text {
   flex: 1;
   min-width: 0;
-}
-.host-card strong {
-  font-size: var(--text-sm);
-  color: var(--ink);
-  font-weight: 400;
-}
-.host-card small {
-  display: block;
-  margin-top: 2px;
-  font-size: var(--text-xs);
-  color: var(--faint);
-  white-space: nowrap;
   overflow: hidden;
+  white-space: nowrap;
   text-overflow: ellipsis;
 }
 .host-latency {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: var(--text-xs);
-  color: var(--muted);
+  gap: 5px;
+  color: var(--faint);
   font-variant-numeric: tabular-nums;
 }
 .host-dot {
   flex-shrink: 0;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--muted);
 }
@@ -1468,9 +1467,6 @@ svg {
 }
 .host-latency.slow .host-dot {
   background: var(--warn);
-}
-.host-latency.offline {
-  color: var(--faint);
 }
 .host-latency.offline .host-dot {
   background: var(--muted);
@@ -2668,7 +2664,6 @@ body[data-page] .session-tab-menu {
   .usage-card,
   .system-card,
   .stat-card,
-  .host-symbol,
   .empty-icon,
   .chat-welcome-mark {
     corner-shape: superellipse(1.5);

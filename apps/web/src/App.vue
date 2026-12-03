@@ -1177,7 +1177,7 @@ const VIEW_ICONS: Record<string, string> = {
   git_diff: "git",
   editor: "file",
   file_preview: "image",
-  orchestrator: "spark",
+  orchestrator: "superAgent",
 };
 const viewItems = computed<PaletteItem[]>(() =>
   openPanes.value.map(pane => {
@@ -1864,11 +1864,9 @@ onUnmounted(() => {
           :current-page="page ?? 'canvas'"
         />
         <button v-if="!mobile" type="button" class="host-card" :title="t('System')" @click="openSettings('system')">
-          <span class="host-symbol"><Icon name="monitor" :size="16" /></span>
-          <div class="host-card-text">
-            <strong>{{ t("Runs on this machine") }}</strong><small>{{ platformLabel }}</small>
-          </div>
-          <span
+          <Icon name="monitor" :size="14" /><span class="host-card-text"
+            >{{ t("Runs on this machine") }} · {{ platformLabel }}</span
+          ><span
             class="host-latency"
             :class="hostStatus.level"
             :title="apiOnline ? t('Round-trip to host: {ms}', { ms: hostStatus.text }) : t('Offline')"

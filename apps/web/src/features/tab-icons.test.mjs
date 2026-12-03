@@ -47,6 +47,12 @@ test("every icon has an explicit semantic foreground and a light background with
     return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
   }
   for (const [type, palette] of Object.entries(TAB_ICON_PALETTE)) {
+    // A token pair (the super agent's accent on accent-soft) is one each palette
+    // already sets with readable contrast, light and dark.
+    if (palette.color.startsWith("var(")) {
+      assert.match(palette.background, /^var\(--[a-z-]+\)$/, `${type} pairs a token with a token`);
+      continue;
+    }
     assert.match(palette.color, /^#[0-9A-F]{6}$/);
     assert.ok(luminance(palette.background) > 0.75, `${type} stays light`);
     assert.ok((luminance(palette.background) + 0.05) / (luminance(palette.color) + 0.05) >= 3, `${type} icon contrast`);
@@ -79,4 +85,11 @@ test("resolved appearance is a separate value, not a mutable palette entry", () 
   const icon = resolveTabIcon("git_diff");
   icon.color = "#000000";
   assert.equal(resolveTabIcon("git_diff").color, TAB_ICON_PALETTE.git.color);
+});
+
+test("the super agent's tab wears its own mark in the palette's accent, not a hue of its own", () => {
+  const appearance = resolveTabIcon("orchestrator", { brain_session_id: "brain" });
+  assert.equal(appearance.icon, "superAgent");
+  assert.equal(appearance.color, "var(--accent)");
+  assert.equal(appearance.background, "var(--accent-soft)");
 });

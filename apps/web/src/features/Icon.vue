@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { iconColor } from "./icon-palette";
+import { SUPER_AGENT_ICON, SUPER_AGENT_ICONS } from "./super-agent-icon";
 withDefaults(defineProps<{ name: string; size?: number }>(), { size: 18 });
 const paths: Record<string, string> = {
   grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
@@ -12,6 +13,7 @@ const paths: Record<string, string> = {
   folder: "M3 7V5h6l2 3h10v12H3z",
   file: "M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8 M8 17h6",
   git: "M6 3v12a5 5 0 0 0 10 0V8 M3 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0 M13 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+  superAgent: SUPER_AGENT_ICONS[SUPER_AGENT_ICON],
   spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z",
   terminal: "m5 7 5 5-5 5 M13 17h6",
   monitor: "M4 5h16v10H4z M9 19h6 M12 15v4",
