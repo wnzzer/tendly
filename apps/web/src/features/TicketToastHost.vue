@@ -2,30 +2,54 @@
 import { computed } from "vue";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
-import { ticketBatchCopy, type TicketUpdate } from "./ticket-notifications";
+import { isTicketToastDismissSwipe, ticketBatchCopy, type TicketUpdate } from "./ticket-notifications";
 
-const props = defineProps<{ updates: readonly TicketUpdate[]; target?: HTMLElement }>();
+const props = defineProps<{ updates: readonly TicketUpdate[]; target?: HTMLElement; mobile?: boolean }>();
 const emit = defineEmits<{ dismiss: []; open: [update: TicketUpdate] }>();
 const { t } = useI18n();
 const notice = computed(() => ticketBatchCopy(props.updates, t));
+let swipeStart: { id: number; x: number; y: number } | undefined;
+function startSwipe(event: TouchEvent) {
+  const touch = event.touches.length === 1 ? event.touches[0] : undefined;
+  swipeStart = props.mobile && touch ? { id: touch.identifier, x: touch.clientX, y: touch.clientY } : undefined;
+}
+function cancelSwipe() {
+  swipeStart = undefined;
+}
+function finishSwipe(event: TouchEvent) {
+  const start = swipeStart;
+  cancelSwipe();
+  if (!start) return;
+  const touch = Array.from(event.changedTouches).find(item => item.identifier === start.id);
+  if (touch && isTicketToastDismissSwipe(start, { x: touch.clientX, y: touch.clientY })) emit("dismiss");
+}
 </script>
 
 <template>
   <Teleport :to="target ?? 'body'">
-    <div class="ticket-toast-host" :class="{ pane: target }" role="region" :aria-label="t('Notifications')">
-      <div v-if="updates.length" class="ticket-toast" :class="notice.tone">
-        <Icon :name="notice.icon" :size="18" class="ticket-toast-icon" />
-        <div class="ticket-toast-copy" role="status">
-          <strong :title="notice.title">{{ notice.title }}</strong>
-          <span v-if="notice.subtitle" :title="notice.subtitle">{{ notice.subtitle }}</span>
+    <div class="ticket-toast-host" :class="{ pane: target, mobile }" role="region" :aria-label="t('Notifications')">
+      <Transition name="ticket-toast-slide">
+        <div
+          v-if="updates.length"
+          class="ticket-toast"
+          :class="notice.tone"
+          @touchstart.passive="startSwipe"
+          @touchend.passive="finishSwipe"
+          @touchcancel="cancelSwipe"
+        >
+          <Icon :name="notice.icon" :size="18" class="ticket-toast-icon" />
+          <div class="ticket-toast-copy" role="status">
+            <strong :title="notice.title">{{ notice.title }}</strong>
+            <span v-if="notice.subtitle" :title="notice.subtitle">{{ notice.subtitle }}</span>
+          </div>
+          <button type="button" class="ticket-toast-action" @click="emit('open', updates[0]!)">
+            {{ notice.action }}
+          </button>
+          <button type="button" class="ticket-toast-close" :aria-label="t('Dismiss')" @click="emit('dismiss')">
+            <Icon name="close" :size="14" />
+          </button>
         </div>
-        <button type="button" class="ticket-toast-action" @click="emit('open', updates[0]!)">
-          {{ notice.action }}
-        </button>
-        <button type="button" class="ticket-toast-close" :aria-label="t('Dismiss')" @click="emit('dismiss')">
-          <Icon name="close" :size="14" />
-        </button>
-      </div>
+      </Transition>
     </div>
   </Teleport>
 </template>
@@ -112,11 +136,47 @@ const notice = computed(() => ticketBatchCopy(props.updates, t));
   background: var(--sunken);
 }
 @media (pointer: coarse) {
-  .ticket-toast button {
+  .ticket-toast-host:not(.mobile) .ticket-toast button {
     min-height: 44px;
   }
-  .ticket-toast-close {
+  .ticket-toast-host:not(.mobile) .ticket-toast-close {
     width: 44px;
+  }
+}
+.ticket-toast-host.mobile {
+  inset: env(safe-area-inset-top) var(--mobile-topbar-gutter) auto;
+  display: grid;
+  align-items: center;
+  width: auto;
+  height: var(--mobile-topbar-height);
+  overflow: clip;
+}
+.mobile .ticket-toast {
+  box-sizing: border-box;
+  height: 44px;
+  padding-block: 0;
+  line-height: 1.25;
+  box-shadow: none;
+  touch-action: pan-x;
+}
+.mobile .ticket-toast button {
+  min-height: 40px;
+}
+.mobile .ticket-toast-close {
+  width: 40px;
+}
+.mobile .ticket-toast-slide-enter-active,
+.mobile .ticket-toast-slide-leave-active {
+  transition: transform var(--duration-normal) var(--ease-out);
+}
+.mobile .ticket-toast-slide-enter-from,
+.mobile .ticket-toast-slide-leave-to {
+  transform: translateY(calc(-100% - var(--space-1)));
+}
+@media (prefers-reduced-motion: reduce) {
+  .mobile .ticket-toast-slide-enter-active,
+  .mobile .ticket-toast-slide-leave-active {
+    transition: none;
   }
 }
 </style>

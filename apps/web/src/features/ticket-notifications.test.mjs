@@ -3,9 +3,11 @@ import { test } from "node:test";
 import { translate } from "../i18n/index.ts";
 import {
   createTicketNoticeQueue,
+  isTicketToastDismissSwipe,
   newTicketUpdates,
   ticketBatchCopy,
   ticketNoticeCopy,
+  ticketNotificationContext,
   ticketUpdates,
 } from "./ticket-notifications.ts";
 
@@ -85,4 +87,44 @@ test("only new outcomes outside the brain in view are announced and concurrent u
   assert.deepEqual(queue.pending.value, failed);
   queue.reconcile([], undefined);
   assert.equal(queue.pending.value.length, 0);
+});
+
+test("the current super agent suppresses all its ticket notices whenever the page is visible", () => {
+  const updates = [
+    ...states({ stage: "review" }),
+    ...ticketUpdates([brain([{ ...ticket, id: "other-fix", report: "blocked" }], [], "another")]),
+    ...ticketUpdates([brain([], [{ id: "done", title: "完成", status: "done" }])]),
+  ];
+  const visible = ticketNotificationContext("visible", "brain");
+  assert.equal(visible.channel, "page");
+  assert.deepEqual(newTicketUpdates([], updates, visible.watchedBrain), [updates[1]]);
+  assert.deepEqual(newTicketUpdates([], updates, ticketNotificationContext("visible").watchedBrain), updates);
+  const background = ticketNotificationContext("hidden", "brain");
+  assert.equal(background.channel, "desktop");
+  assert.deepEqual(newTicketUpdates([], updates, background.watchedBrain), updates);
+
+  const queue = createTicketNoticeQueue();
+  queue.add(updates);
+  queue.reconcile(updates, visible.watchedBrain);
+  assert.deepEqual(queue.pending.value, [updates[1]]);
+  queue.clear();
+});
+
+test("mobile dismissal needs a deliberate upward swipe and review stays until dismissed", context => {
+  const start = { x: 100, y: 44 };
+  assert.equal(isTicketToastDismissSwipe(start, { x: 105, y: 16 }), true);
+  assert.equal(isTicketToastDismissSwipe(start, { x: 100, y: 17 }), false);
+  assert.equal(isTicketToastDismissSwipe(start, { x: 140, y: 12 }), false);
+  assert.equal(isTicketToastDismissSwipe(start, { x: 100, y: 92 }), false);
+
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const queue = createTicketNoticeQueue();
+  const updates = states({ stage: "review" }, [{ id: "done", title: "完成", status: "done" }]);
+  queue.add(updates);
+  context.mock.timers.tick(3999);
+  assert.deepEqual(queue.pending.value, updates);
+  context.mock.timers.tick(1);
+  assert.deepEqual(queue.pending.value, [updates[0]]);
+  queue.clear();
+  assert.deepEqual(queue.pending.value, []);
 });

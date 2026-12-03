@@ -209,6 +209,8 @@
   --shadow-glow: 0 2px 12px var(--accent-glow);
 
   --topbar-height: 44px;
+  --mobile-topbar-height: 52px;
+  --mobile-topbar-gutter: 6px;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
@@ -2228,8 +2230,8 @@ svg {
   display: none;
 }
 .app-shell.is-mobile .topbar {
-  height: calc(52px + env(safe-area-inset-top));
-  padding: env(safe-area-inset-top) 6px 0;
+  height: calc(var(--mobile-topbar-height) + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) var(--mobile-topbar-gutter) 0;
   gap: 2px;
   background: var(--sunken);
   border-bottom: 0;
@@ -2318,9 +2320,6 @@ svg {
 }
 .app-shell.is-mobile .top-actions .new-session-top > span {
   display: none;
-}
-.app-shell.is-mobile .topbar {
-  padding-right: 6px;
 }
 /* With a session in front, its ⋯ and "new" are the bar's two tools; search is
    in the sidebar drawer, and the title gets the room. */

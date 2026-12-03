@@ -97,6 +97,17 @@ export function ticketUpdates(brains: readonly Snapshot[]): TicketUpdate[] {
   });
 }
 
+export function ticketNotificationContext(visibility: DocumentVisibilityState, activeBrain?: string) {
+  return visibility === "visible"
+    ? ({ channel: "page", watchedBrain: activeBrain } as const)
+    : ({ channel: "desktop", watchedBrain: undefined } as const);
+}
+
+export function isTicketToastDismissSwipe(start: { x: number; y: number }, end: { x: number; y: number }) {
+  const rise = start.y - end.y;
+  return rise >= 28 && rise > Math.abs(end.x - start.x);
+}
+
 export function newTicketUpdates(
   before: readonly TicketUpdate[],
   after: readonly TicketUpdate[],
@@ -151,7 +162,7 @@ export function createTicketNoticeQueue() {
       if (update.kind === "done")
         expires.set(
           update.id,
-          setTimeout(() => remove(update.id), 5000),
+          setTimeout(() => remove(update.id), 4000),
         );
     }
   }

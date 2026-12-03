@@ -50,6 +50,7 @@ import {
   createTicketNoticeQueue,
   newTicketUpdates,
   ticketBatchCopy,
+  ticketNotificationContext,
   ticketToastTarget,
   ticketUpdates,
   type TicketUpdate,
@@ -1455,7 +1456,7 @@ const ticketLayer = shallowRef<HTMLElement>();
 provide(ticketToastTarget, ticketLayer);
 const ticketQueue = createTicketNoticeQueue();
 const pendingTicketUpdates = ticketQueue.pending;
-const watchedBrain = computed(() =>
+const activeBrain = computed(() =>
   route.name === "canvas" && focusedPane.value?.kind === "orchestrator"
     ? paneString(focusedPane.value, "brain_session_id")
     : undefined,
@@ -1468,19 +1469,23 @@ function openTicketUpdate(update: TicketUpdate) {
 watch(knownBrains, brains => {
   if (!signedIn.value) return;
   const current = ticketUpdates(brains);
-  const focused = !document.hidden && document.hasFocus() ? watchedBrain.value : undefined;
-  ticketQueue.reconcile(current, focused);
-  const updates = lastTicketUpdates ? newTicketUpdates(lastTicketUpdates, current, focused) : [];
+  const { channel, watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
+  ticketQueue.reconcile(current, watchedBrain);
+  const updates = lastTicketUpdates ? newTicketUpdates(lastTicketUpdates, current, watchedBrain) : [];
   lastTicketUpdates = current;
   if (!updates.length) return;
-  if (document.hidden || !document.hasFocus()) {
+  if (channel === "desktop") {
     const notice = ticketBatchCopy(updates, t);
     notifyDesktop(notice.title, notice.subtitle, "tendly-ticket-updates", () => openTicketUpdate(updates[0]!));
-    if (document.hidden) return;
+    return;
   }
-  ticketQueue.add(updates.filter(update => update.brainId !== watchedBrain.value));
+  ticketQueue.add(updates);
 });
-watch(watchedBrain, brain => ticketQueue.reconcile(lastTicketUpdates ?? [], brain));
+function reconcileTicketView() {
+  const { watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
+  ticketQueue.reconcile(lastTicketUpdates ?? [], watchedBrain);
+}
+watch(activeBrain, reconcileTicketView);
 watch(signedIn, signed => {
   if (signed) void refreshBrains().catch(() => undefined);
   else {
@@ -1646,7 +1651,10 @@ onMounted(() => {
   }, 5000);
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("resize", adaptDrawers);
-  stopPageReturn = onPageReturn(stale => fileWatch.wake(stale));
+  stopPageReturn = onPageReturn(stale => {
+    reconcileTicketView();
+    fileWatch.wake(stale);
+  });
 });
 onUnmounted(() => {
   disposeCanvas();
@@ -2315,7 +2323,8 @@ onUnmounted(() => {
   <ToastHost />
   <TicketToastHost
     :updates="pendingTicketUpdates"
-    :target="route.name === 'canvas' ? ticketLayer : undefined"
+    :target="!mobile && route.name === 'canvas' ? ticketLayer : undefined"
+    :mobile="mobile"
     @open="openTicketUpdate"
     @dismiss="ticketQueue.clear"
   />
