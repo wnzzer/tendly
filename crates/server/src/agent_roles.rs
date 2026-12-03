@@ -261,9 +261,8 @@ async fn note_turn(
     if db(state, move |store| store.session_role(id)).await? != Some(AgentRole::Worker) {
         return Ok(());
     }
-    let reported = db(state, move |store| store.reports(id, 1))
+    let reported = crate::worker_watchdog::latest_worker_report(state, id)
         .await?
-        .last()
         .is_some_and(|report| report.created_at >= started_at);
     // A worker whose client failed, ran out of quota or was refused is held
     // up (crate::stall), not reminded: it could not report.

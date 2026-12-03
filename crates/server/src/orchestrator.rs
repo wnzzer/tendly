@@ -655,9 +655,7 @@ async fn person_view(
         let Some(session) = ticket.session_id else {
             continue;
         };
-        let report = db(state, move |store| store.reports(session, 1))
-            .await?
-            .pop();
+        let report = crate::worker_watchdog::latest_worker_report(state, session).await?;
         let delivery = db(state, move |store| {
             store.last_report_in_state(session, tendly_domain::ReportState::Ready)
         })
@@ -665,6 +663,16 @@ async fn person_view(
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
         let worker = db(state, move |store| store.get_session(session)).await?;
         let entry = &mut view["tickets"][index];
+        let observation = crate::worker_watchdog::observation(state, session).await;
+        entry["last_progress_at"] = json!(
+            observation
+                .last_progress
+                .or_else(|| worker.as_ref().map(|worker| worker.created_at))
+                .into_iter()
+                .chain(report.as_ref().map(|report| report.created_at))
+                .max()
+        );
+        entry["watchdog_warning"] = json!(observation.warning);
         entry["last_report"] = json!(report);
         entry["delivery_report"] = json!(delivery);
         entry["unreported"] = json!(turn.is_some_and(|turn| !turn.reported));
@@ -3272,7 +3280,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                             .map(|id| crate::agent_sessions::activity(&state, id));
                         let report = match (ticket.stage, ticket.session_id) {
                             (TicketStage::Running, Some(id)) => {
-                                db(&state, move |store| store.reports(id, 1)).await?.pop()
+                                crate::worker_watchdog::latest_worker_report(&state, id).await?
                             }
                             _ => None,
                         };
@@ -3283,6 +3291,16 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                                 .is_some_and(|id| worker_quota_exhausted(&state, id));
                         let approvals = ticket_permissions(&state, ticket).await;
                         let has_approval = !approvals.is_empty();
+                        let watchdog_waiting = if let (TicketStage::Running, Some(id)) =
+                            (ticket.stage, ticket.session_id)
+                        {
+                            crate::worker_watchdog::observation(&state, id)
+                                .await
+                                .warning
+                                .is_some()
+                        } else {
+                            false
+                        };
                         let reserve =
                             crate::quota_reserve::for_ticket(&state, ticket, &settings, false)
                                 .await?;
@@ -3327,6 +3345,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                             }));
                         }
                         if has_approval
+                            || watchdog_waiting
                             || quota_reserve
                             || worker_quota
                             || needs_person(ticket, activity, report_state, start_error.is_some())

@@ -50,6 +50,7 @@ pub(crate) async fn say_if_running(state: &AppState, id: SessionId, content: Str
             configuration_revision: None,
         },
         false,
+        None,
     )
     .await
     .map(|_| ())
@@ -119,7 +120,28 @@ async fn message(
     Path(id): Path<SessionId>,
     Json(input): Json<MessageInput>,
 ) -> Result<CommandAck> {
-    send_message(&state, id, input, true).await
+    send_message(&state, id, input, true, None).await
+}
+
+pub(crate) async fn resume_hanging(
+    state: &AppState,
+    id: SessionId,
+    turn_seq: u64,
+    content: &str,
+) -> Result<()> {
+    send_message(
+        state,
+        id,
+        MessageInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: content.to_owned(),
+            configuration_revision: None,
+        },
+        true,
+        Some(turn_seq),
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn send_message(
@@ -127,6 +149,7 @@ async fn send_message(
     id: SessionId,
     input: MessageInput,
     start_if_stopped: bool,
+    hanging_turn: Option<u64>,
 ) -> Result<CommandAck> {
     if uuid::Uuid::parse_str(&input.id).is_err()
         || input.content.trim().is_empty()
@@ -162,6 +185,36 @@ async fn send_message(
         return Err(ApiError::conflict(
             "The session configuration changed. Refresh the selected endpoint before sending; this message was not dispatched.",
         ));
+    }
+    if let Some(expected) = hanging_turn {
+        let activity = crate::agent_sessions::activity(state, id);
+        if !matches!(activity, "stopped" | "idle") {
+            return Ok(accepted(None, false));
+        }
+        let page = db(state, move |store| store.conversation_page(id, None, 200)).await?;
+        let Some(turn) = page
+            .events
+            .iter()
+            .rev()
+            .find(|event| event["type"] == "turn")
+            .filter(|turn| turn["status"] == "running" && turn["seq"].as_u64() == Some(expected))
+        else {
+            return Ok(accepted(None, false));
+        };
+        let active_worker = db(state, move |store| store.ticket_of_session(id))
+            .await?
+            .is_some_and(|ticket| {
+                ticket.stage == tendly_domain::TicketStage::Running && ticket.stall.is_none()
+            });
+        if !active_worker || !crate::worker_watchdog::claim_resume(state, id).await? {
+            return Ok(accepted(None, false));
+        }
+        persist(
+            state,
+            id,
+            json!({"type":"turn","id":turn["id"],"status":"interrupted"}),
+        )
+        .await?;
     }
     let runtime = if start_if_stopped {
         start_locked(state, &session).await?

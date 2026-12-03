@@ -78,6 +78,7 @@ mod usage;
 mod user_shell;
 mod verifier;
 mod watchdog;
+mod worker_watchdog;
 mod workspace_io;
 mod workspace_routes;
 mod worktree_setup;
@@ -395,6 +396,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     model_catalog::warm(state.clone());
     price_list::spawn_refresh(state.state_dir.clone());
     scheduler::spawn(state.clone());
+    worker_watchdog::spawn(state.clone());
     accounts::spawn_refresher(state.clone());
     if let Some(metrics) = state.metrics.clone() {
         resources::spawn_recorder(state.clone(), metrics);

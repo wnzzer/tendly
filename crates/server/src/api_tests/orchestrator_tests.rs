@@ -2838,3 +2838,116 @@ async fn deleting_a_brain_stops_its_worker_and_keeps_the_dirty_worktree() {
     );
     f.state.chats.shutdown().await;
 }
+
+async fn watchdog_worker(f: &Fixture, token: &str) -> (String, Uuid) {
+    let mut work = ticket(f, "A", &[], "code");
+    work["isolated"] = json!(true);
+    work["scope"] = json!(["src"]);
+    let (requirement, _) = approved(f, token, json!([work])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(f, &requirement).await;
+    let worker = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    super::conversation_tests::wait_event(f, worker, "turn", Some("completed")).await;
+    (requirement, worker)
+}
+
+#[tokio::test]
+async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, worker) = watchdog_worker(&f, &token).await;
+    for attempt in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while crate::conversations::stop_if_idle(&f.state, worker)
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        f.state
+            .store
+            .append_conversation_event(
+                worker,
+                json!({"type":"turn", "id": format!("dangling-{attempt}"), "status":"running"}),
+            )
+            .unwrap();
+        crate::worker_watchdog::sweep(&f.state, chrono::Duration::zero(), 3, 50)
+            .await
+            .unwrap();
+        if attempt == 0 {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while crate::agent_sessions::activity(&f.state, worker) != "idle" {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+    crate::worker_watchdog::sweep(&f.state, chrono::Duration::zero(), 3, 50)
+        .await
+        .unwrap();
+    let events = f.state.store.conversation(worker).unwrap().events;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["role"] == "user"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Your turn was interrupted.")))
+            .count(),
+        1
+    );
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["watchdog_warning"],
+        "Worker blocked after automatic resume"
+    );
+    wait_told(&f, brain, "Worker blocked after automatic resume").await;
+}
+
+#[tokio::test]
+async fn watchdog_reports_stale_progress_and_scope_drift_but_accepts_normal_progress() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, worker) = watchdog_worker(&f, &token).await;
+    let scan = |seconds| {
+        crate::worker_watchdog::sweep(&f.state, chrono::Duration::seconds(seconds), 3, 50)
+    };
+    scan(1200).await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["watchdog_warning"].is_null());
+    assert!(view["tickets"][0]["last_progress_at"].is_string());
+
+    scan(0).await.unwrap();
+    wait_told(&f, brain, "Possibly stuck (no recent progress)").await;
+    let checkout = PathBuf::from(
+        f.state
+            .store
+            .get_session(worker)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .unwrap(),
+    );
+    std::fs::create_dir_all(checkout.join("src")).unwrap();
+    std::fs::write(checkout.join("src/okay.rs"), "// progress").unwrap();
+    scan(1200).await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["watchdog_warning"].is_null());
+
+    std::fs::write(checkout.join("outside.txt"), "outside scope").unwrap();
+    scan(1200).await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["watchdog_warning"],
+        "Possible scope drift"
+    );
+    wait_told(&f, brain, "outside.txt").await;
+    assert!(crate::agent::live(&f.state, worker));
+}
