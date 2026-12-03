@@ -1,0 +1,54 @@
+// A throwaway entry for screenshots of the super agent's ticket drawer and the
+// ticket details. Fixtures only: the first import replaces fetch and WebSocket,
+// so no request ever leaves the page.
+import { brain, profiles, requirements, sessions, workspaces } from "./ui-drawer-fixtures";
+import { computed, createApp, defineComponent, h, provide, ref } from "vue";
+import { createMemoryHistory, createRouter } from "vue-router";
+import "@fontsource-variable/instrument-sans";
+import "@fontsource-variable/jetbrains-mono";
+import "./features/theme";
+import "./features/appearance";
+import OrchestratorPane from "./features/OrchestratorPane.vue";
+import OrchestratorPlan from "./features/OrchestratorPlan.vue";
+import { ORCHESTRATOR_CHAT } from "./features/orchestrator-chat";
+import "./styles.css";
+
+const query = new URLSearchParams(location.search);
+const Harness = defineComponent(
+  () => () =>
+    h("div", { class: "shot-pane" }, [
+      h(OrchestratorPane, {
+        paneId: "shot",
+        brainSessionId: brain.id,
+        requirementId: query.get("requirement") ?? undefined,
+        ticketId: query.get("ticket") ?? undefined,
+        workspaces,
+        sessions,
+        profiles,
+      }),
+    ]),
+);
+// `?scene=plan`: the plan as the brain's conversation shows it, at a chat column's width.
+const PlanScene = defineComponent(() => {
+  provide(ORCHESTRATOR_CHAT, {
+    views: ref(requirements),
+    workspaceLabel: () => "",
+    matchesWorkspace: () => true,
+    conversationOnly: ref(false),
+    busy: ref(""),
+    profiles: computed(() => profiles),
+    showTicket: () => {},
+    approve: () => {},
+    openTicket: () => {},
+    openTicketFile: () => {},
+  });
+  return () => h("div", { class: "shot-chat" }, [h(OrchestratorPlan, { requirementId: "r-usage" })]);
+});
+const router = createRouter({
+  history: createMemoryHistory(),
+  routes: [{ path: "/:rest(.*)*", component: { render: () => null } }],
+});
+if (import.meta.env.DEV)
+  createApp(query.get("scene") === "plan" ? PlanScene : Harness)
+    .use(router)
+    .mount("#root");

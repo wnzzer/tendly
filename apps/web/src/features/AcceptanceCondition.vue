@@ -62,7 +62,7 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
       }}</span>
     </div>
     <AcceptanceMeta :condition="condition" @open-verifier="emit('openVerifier', $event)" />
-    <details v-if="condition.output" class="ac-out-wrap" :open="acceptanceStatus(condition) === 'failed'">
+    <details v-if="condition.output" class="ac-out-wrap">
       <summary>{{ t("View output") }}</summary>
       <pre class="ac-out">{{ condition.output }}</pre>
     </details>
@@ -72,6 +72,7 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
 <style scoped>
 .ac-item {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
 }
 .ac-row {
@@ -128,26 +129,28 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
   cursor: default;
 }
 .ac-out-wrap {
+  min-width: 0;
   margin-left: 19px;
   color: var(--muted);
+  font-size: var(--text-xs);
 }
 .ac-out-wrap summary {
   cursor: pointer;
   user-select: none;
 }
+/* Opened, the output scrolls inside its own box: it never widens what holds it. */
 .ac-out {
   margin: 3px 0 0;
-  padding: 5px 7px;
-  max-height: 120px;
+  padding: 6px 8px;
+  max-height: 240px;
   overflow: auto;
-  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--fill);
   color: var(--ink-soft);
-  font-family: var(--font-mono, monospace);
+  font-family: var(--mono);
   font-size: var(--text-xs);
-  white-space: pre-wrap;
-  word-break: break-word;
+  line-height: 1.6;
+  white-space: pre;
 }
 .st {
   flex: none;

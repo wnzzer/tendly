@@ -1,14 +1,16 @@
 <script setup lang="ts">
 /**
- * The plan a brain's `tendly_ticket` call made, as a table of its tickets,
- * read from the ledger. Until a ticket starts, who runs it can be changed
- * here, before or after approving. `compact`: one ticket a row, for the drawer.
+ * The plan a brain's `tendly_ticket` call made, as a card: what is wanted,
+ * the button that starts it, and its tickets in the drawer's row skeleton,
+ * read from the ledger. A row opens its ticket, where who runs it can be
+ * changed until it starts. `compact`: inside the drawer's group, whose head
+ * already carries the title and the button.
  */
 import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
-import TicketExecutor from "./TicketExecutor.vue";
-import { ticketBranches } from "./orchestrator";
+import { ticketStatus, type Ticket } from "./orchestrator";
+import { ticketExecutor } from "./ticket-executor";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{ requirementId: string; compact?: boolean }>();
@@ -16,62 +18,73 @@ const chat = inject(ORCHESTRATOR_CHAT, undefined);
 const { t } = useI18n();
 const view = computed(() => chat?.views.value.find(item => item.requirement.id === props.requirementId));
 const profiles = computed(() => chat?.profiles.value ?? []);
+const tickets = computed(
+  () => view.value?.tickets.filter(ticket => !props.compact || chat?.matchesWorkspace(ticket)) ?? [],
+);
+/** What is wanted, when it says more than the title does. */
+const goal = computed(() => {
+  const requirement = view.value?.requirement;
+  return requirement && requirement.goal.trim() !== requirement.title.trim() ? requirement.goal.trim() : "";
+});
+const executorLine = (ticket: Ticket) =>
+  [...Object.values(ticketExecutor(ticket, profiles.value, t)), chat?.workspaceLabel(ticket.workspace_id)]
+    .filter(Boolean)
+    .join(" · ");
 const openFile = (ticketId: string) =>
   chat ? (reference: { path: string; line?: number }) => chat.openTicketFile(ticketId, reference) : undefined;
+/** A row opens its ticket; a file named in its title opens the file instead. */
+function open(event: Event, ticketId: string) {
+  if (event.target instanceof Element && event.target.closest("button, a")) return;
+  chat?.showTicket(ticketId);
+}
 </script>
 
 <template>
   <div v-if="view && view.tickets.length" :class="['orch-plan', { compact }]">
-    <div v-if="!compact" class="orch-plan-head">
-      <b>{{ view.requirement.title }}</b><small>{{ t("{count} tickets", { count: view.tickets.length }) }}</small>
+    <div v-if="!compact || goal" class="orch-plan-head">
+      <div class="plan-what">
+        <b v-if="!compact" class="plan-title">{{ view.requirement.title }}</b>
+        <p v-if="goal" class="plan-goal" :title="goal">{{ goal }}</p>
+        <small v-if="!compact"
+          ><template v-if="view.requirement.status === 'draft'">{{ t("Draft") }} · </template
+          >{{ t("{count} tickets", { count: view.tickets.length }) }}</small
+        >
+      </div>
       <button
-        v-if="view.requirement.status === 'draft'"
+        v-if="!compact && view.requirement.status === 'draft'"
         type="button"
-        class="primary"
+        class="small-button primary"
         :disabled="chat?.busy.value === `approve:${view.requirement.id}`"
         @click="chat?.approve(view.requirement.id)"
       >
         {{ t("Approve start") }}
       </button>
     </div>
-    <table>
-      <thead v-if="!compact">
-        <tr>
-          <th>{{ t("Ticket") }}</th>
-          <th>{{ t("Executor") }}</th>
-          <th>{{ t("Depends on") }}</th>
-          <th>{{ t("Worktree") }}</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr
-          v-for="ticket in view.tickets.filter(ticket => !compact || chat?.matchesWorkspace(ticket))"
-          :key="ticket.id"
+    <ul class="plan-rows">
+      <li v-for="ticket in tickets" :key="ticket.id">
+        <div
+          role="button"
+          tabindex="0"
+          class="plan-row"
+          @click="open($event, ticket.id)"
+          @keydown.enter.self="chat?.showTicket(ticket.id)"
+          @keydown.space.self.prevent="chat?.showTicket(ticket.id)"
         >
-          <td class="ticket">
-            <b>{{ ticket.key }}</b>
-            {{ " " }}
-            <InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)" />
-            <span v-if="chat?.workspaceLabel(ticket.workspace_id)" class="orch-workspace-label">{{
-              chat.workspaceLabel(ticket.workspace_id)
-            }}</span>
-            <small v-if="ticketBranches(ticket, t)" class="ticket-branches">{{ ticketBranches(ticket, t) }}</small>
-            <small v-if="compact && ticket.depends_on_keys.length">
-              · {{ t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) }}</small
-            >
-          </td>
-          <td>
-            <button type="button" class="text-button" @click="chat?.showTicket(ticket.id)">
-              <TicketExecutor :ticket="ticket" :profiles="profiles" />
-            </button>
-          </td>
-          <template v-if="!compact">
-            <td>{{ ticket.depends_on_keys.join(", ") || "—" }}</td>
-            <td>{{ ticket.isolated ? t("Own") : t("Shared") }}</td>
-          </template>
-        </tr>
-      </tbody>
-    </table>
+          <span :class="['dt', ticketStatus(ticket).tone]" />
+          <span class="nm" :title="ticket.title"
+            ><span class="plan-key">{{ ticket.key }}</span
+            ><InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)"
+          /></span>
+          <span class="sub"
+            ><span :class="['st', ticketStatus(ticket).tone]">{{ t(ticketStatus(ticket).label) }}</span> ·
+            {{ executorLine(ticket) }}</span
+          >
+          <span v-if="ticket.depends_on_keys.length" class="sub hint">{{
+            t("after {keys}", { keys: ticket.depends_on_keys.join(", ") })
+          }}</span>
+        </div>
+      </li>
+    </ul>
   </div>
 </template>
 
@@ -84,78 +97,139 @@ const openFile = (ticketId: string) =>
   overflow: hidden;
   font-size: var(--text-sm);
 }
+/* In the drawer the group is the card: no second frame inside it. */
 .orch-plan.compact {
-  margin: 2px 6px 8px 18px;
+  margin: 0 0 var(--space-1);
   border: 0;
+  border-radius: 0;
   background: transparent;
-  font-size: var(--text-xs);
 }
 .orch-plan-head {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-3) var(--space-2) var(--space-4);
   border-bottom: 1px solid var(--line);
 }
-.orch-plan-head small {
-  color: var(--faint);
+.compact .orch-plan-head {
+  padding: 0 6px var(--space-1) 27px;
+  border-bottom: 0;
 }
-.orch-plan-head button {
-  margin-left: auto;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: var(--accent);
-  color: var(--on-accent);
-  font: inherit;
-  font-weight: 600;
-  padding: 4px 12px;
-  cursor: pointer;
+.plan-what {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  min-width: 0;
 }
-.orch-plan-head button:disabled {
-  opacity: 0.6;
+.plan-title {
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
 }
-table {
-  width: 100%;
-  border-collapse: collapse;
-  table-layout: auto;
+.plan-goal {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--ink-soft);
+  line-height: 1.55;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
 }
-th,
-td {
-  padding: 6px 12px;
-  text-align: left;
-  white-space: nowrap;
-}
-.ticket-branches {
-  display: block;
-}
-
-td.ticket {
-  white-space: normal;
-}
-.compact td {
-  padding: 4px 4px;
-}
-.compact td.ticket {
-  width: 55%;
-}
-td .text-button {
-  color: inherit;
-  font-weight: inherit;
-  text-align: left;
-  white-space: normal;
-}
-td small {
-  color: var(--faint);
-}
-th {
-  color: var(--faint);
-  font-weight: 400;
+.compact .plan-goal {
+  color: var(--muted);
   font-size: var(--text-xs);
 }
-tbody tr + tr td {
-  border-top: 1px solid var(--line-soft, var(--line));
+.plan-what small {
+  color: var(--faint);
+  font-size: var(--text-xs);
 }
-td {
+.orch-plan-head .small-button {
+  flex: none;
+}
+.plan-rows {
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+  list-style: none;
+}
+.compact .plan-rows {
+  padding: 0 0 0 20px;
+}
+/* The drawer's ticket row: state dot and title, who runs it, then what it waits on. */
+.plan-row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 1px 7px;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.plan-row:hover {
+  background: var(--accent-soft);
+}
+.nm {
+  overflow: hidden;
+  color: var(--ink);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.plan-key {
+  margin-right: 6px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.sub {
+  grid-column: 2;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sub.hint {
   color: var(--ink-soft);
+}
+.dt {
+  align-self: center;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.dt.ok {
+  background: var(--ok);
+}
+.dt.run {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.dt.wait {
+  background: var(--warn);
+}
+.dt.ask {
+  background: var(--info);
+}
+.dt.danger {
+  background: var(--danger);
+}
+.st.wait {
+  color: var(--warn-ink);
+}
+.st.ask {
+  color: var(--info-ink);
+}
+.st.run {
+  color: var(--accent-ink);
+}
+.st.ok {
+  color: var(--ok-ink);
+}
+.st.danger {
+  color: var(--danger-ink);
+}
+.nm :deep(.chat-file-ref) {
+  padding: 0 4px;
+  line-height: 1.25;
 }
 </style>
