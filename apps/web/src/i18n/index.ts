@@ -2870,7 +2870,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Plan to approve": "待批准",
   "Ready for review": "就绪待验收",
   Stuck: "受阻",
-  "Did not report": "未汇报",
   Queued: "排队",
   Running: "运行",
   "In review": "待验收",
@@ -2966,6 +2965,20 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Accept anyway": "仍然验收",
   "Cannot deliver yet — {count} unmet": "暂无法交付 — 还有 {count} 条未满足",
   "View output": "查看输出",
+  "Idle, no report": "空闲 · 未汇报",
+  "Nothing waits for you": "没有等你处理的事",
+  "Nothing is running": "没有在运行的工单",
+  "More actions": "更多操作",
+  Deliverable: "交付",
+  Code: "代码",
+  File: "文件",
+  Conclusion: "结论",
+  External: "外部",
+  Progress: "进展",
+  Asks: "提问",
+  Ready: "就绪",
+  Blocked: "受阻",
+  "Nothing to do": "无事可做",
 };
 
 export function normalizeLocale(value: unknown): Locale {

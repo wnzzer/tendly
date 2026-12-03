@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
- * The super agent's place at the top of the sidebar: a card with two levels
- * only, the super agent and its open requirements, with counts shown only
- * when there is something to count.
+ * The super agent's place at the top of the sidebar: an entry with how many
+ * of its tickets run and how many wait for the person, and a row per super
+ * agent when there is more than one. Requirements and their progress are not
+ * listed here: the super agent's ticket drawer shows them, once.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Workspace } from "@tendly/protocol";
@@ -68,35 +69,20 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   <nav class="sa" :aria-label="t('Super agent')">
     <button class="sa-h" @click="emit('open', brains[0]?.session.id)">
       <span class="sa-star">★</span><span class="sa-name">{{ t("Super agent") }}</span>
-      <span v-if="running" class="badge run" :title="t('Running')"><i class="sa-dot-run" />{{ running }}</span>
       <span v-if="waiting" class="badge wait" :title="t('Waiting for you')"
-        ><i class="sa-dot-wait" />{{ waiting }}</span
+        ><i class="sa-dot-wait" />{{ t("{count} waiting", { count: waiting }) }}</span
+      >
+      <span v-if="running" class="badge run" :title="t('Running')"
+        ><i class="sa-dot-run" />{{ t("{count} running", { count: running }) }}</span
       >
     </button>
     <template v-for="brain in brains" :key="brain.session.id">
       <button v-if="brains.length > 1" class="sa-brain" @click="emit('open', brain.session.id)">
         <span class="sa-req-name">{{ nameOf(brain) }}</span>
         <span class="sa-counts"
-          ><span v-if="brain.running" class="run">● {{ brain.running }}</span
-          ><span v-if="brain.waiting" class="wait">◐ {{ brain.waiting }}</span></span
+          ><span v-if="brain.waiting" class="wait" :title="t('Waiting for you')">{{ brain.waiting }}</span
+          ><span v-if="brain.running" class="run" :title="t('Running')">{{ brain.running }}</span></span
         >
-      </button>
-      <button
-        v-for="requirement in brain.requirements"
-        :key="requirement.id"
-        :class="['sa-req', { draft: requirement.status === 'draft' }]"
-        @click="emit('open', brain.session.id, requirement.id)"
-      >
-        <span class="sa-req-name"
-          >{{ requirement.title }}<template v-if="requirement.status === 'draft'">（{{ t("Draft") }}）</template></span
-        >
-        <span
-          v-if="requirement.status !== 'draft' && requirement.waiting"
-          class="sa-dot"
-          :title="t('Waiting for you')"
-        />
-        <span v-if="requirement.status === 'draft'" class="sa-mini" />
-        <span v-else class="sa-pct">{{ Math.round(requirement.progress.estimate * 100) }}%</span>
       </button>
     </template>
     <div v-if="brains.length" class="sa-foot">
@@ -209,8 +195,7 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
 .sa-dot-wait {
   background: var(--warn);
 }
-.sa-brain,
-.sa-req {
+.sa-brain {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -220,43 +205,14 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   font-size: var(--text-sm) !important;
   white-space: nowrap;
 }
-.sa-brain {
-  padding-left: 14px;
+.sa-brain:hover {
+  background: var(--fill) !important;
   color: var(--ink) !important;
-  font-weight: 560;
-}
-.sa-brain:hover,
-.sa-req:hover {
-  background: var(--accent-soft) !important;
-  color: var(--accent-ink) !important;
-}
-.sa-req.draft {
-  color: var(--faint) !important;
 }
 .sa-req-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.sa-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--warn);
-}
-.sa-pct {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: var(--text-xs);
-}
-.sa-mini {
-  flex: none;
-  width: 34px;
-  height: 4px;
-  margin-left: auto;
-  border-radius: var(--radius-xs);
-  background: var(--fill);
 }
 .sa-toggle {
   display: flex;

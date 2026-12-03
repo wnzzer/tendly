@@ -474,8 +474,8 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     })
 }
 
-/// What the person's screen needs besides: each worker's latest report,
-/// whether its last turn ended without one, what it is doing now, and the
+/// What the person's screen needs besides: each worker's latest report, the
+/// latest one that handed its work over, whether its last turn ended without one, what it is doing now, and the
 /// worktree it works in.
 async fn person_view(
     state: &AppState,
@@ -490,10 +490,15 @@ async fn person_view(
         let report = db(state, move |store| store.reports(session, 1))
             .await?
             .pop();
+        let delivery = db(state, move |store| {
+            store.last_report_in_state(session, tendly_domain::ReportState::Ready)
+        })
+        .await?;
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
         let worker = db(state, move |store| store.get_session(session)).await?;
         let entry = &mut view["tickets"][index];
         entry["last_report"] = json!(report);
+        entry["delivery_report"] = json!(delivery);
         entry["unreported"] = json!(turn.is_some_and(|turn| !turn.reported));
         entry["activity"] = json!(crate::agent_sessions::activity(state, session));
         entry["checkout_path"] = json!(worker.as_ref().and_then(|s| s.checkout_path.as_deref()));
@@ -2166,35 +2171,61 @@ async fn put_settings(
 }
 
 /// Whether a ticket waits for the person, by the same rules as the screen's
-/// "waiting for you" bar: a failed start, work to accept, or a worker that
-/// asks, is stuck, waits for an approval or ended a turn without a report.
+/// "waiting for you" bar (apps/web/src/features/orchestrator.ts): a failed
+/// start, work to accept, or a worker that asks, is stuck or waits for an
+/// approval. Not a worker whose turn ended without a report (Tendly reminds
+/// it), nor handed-over work the brain sent back and that is being worked on.
 async fn needs_person(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
     match ticket.stage {
         TicketStage::Queued => return Ok(crate::scheduler::start_error(ticket.id).is_some()),
-        TicketStage::Review => return Ok(true),
-        TicketStage::Running => {}
+        TicketStage::Review | TicketStage::Running => {}
         _ => return Ok(false),
     }
     let Some(session) = ticket.session_id else {
-        return Ok(false);
+        return Ok(ticket.stage == TicketStage::Review);
     };
-    if crate::agent_sessions::activity(state, session) == "waiting_for_approval" {
+    let activity = crate::agent_sessions::activity(state, session);
+    if ticket.stage == TicketStage::Review {
+        return Ok(!matches!(activity, "working" | "starting"));
+    }
+    if activity == "waiting_for_approval" {
         return Ok(true);
     }
     let report = db(state, move |store| store.reports(session, 1))
         .await?
         .pop();
-    if report.is_some_and(|report| {
+    Ok(report.is_some_and(|report| {
         matches!(
             report.state,
             ReportState::Waiting | ReportState::Blocked | ReportState::Failed
         )
-    }) {
-        return Ok(true);
+    }))
+}
+
+/// Whether a ticket that does not wait for the person counts as running, as
+/// the drawer's "Running" filter has it: a worker in a turn or between turns
+/// having reported, or handed-over work sent back and being worked on. Not a
+/// worker idle after a turn without a report.
+async fn reads_running(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
+    let working = |session| {
+        matches!(
+            crate::agent_sessions::activity(state, session),
+            "working" | "starting"
+        )
+    };
+    match (ticket.stage, ticket.session_id) {
+        (TicketStage::Review, Some(session)) => Ok(working(session)),
+        (TicketStage::Running, None) => Ok(true),
+        (TicketStage::Running, Some(session)) => {
+            if working(session) {
+                return Ok(true);
+            }
+            Ok(!db(state, move |store| store.last_worker_turn(session))
+                .await?
+                .is_some_and(|turn| !turn.reported))
+        }
+        _ => Ok(false),
     }
-    Ok(db(state, move |store| store.last_worker_turn(session))
-        .await?
-        .is_some_and(|turn| !turn.reported))
 }
 
 /// Every brain, with how much it has running and how much waits for the
@@ -2223,11 +2254,10 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                 RequirementStatus::Draft => here += 1,
                 RequirementStatus::Active => {
                     for ticket in &tickets {
-                        if ticket.stage == TicketStage::Running {
-                            running += 1;
-                        }
                         if needs_person(&state, ticket).await? {
                             here += 1;
+                        } else if reads_running(&state, ticket).await? {
+                            running += 1;
                         }
                     }
                 }

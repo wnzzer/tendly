@@ -1679,8 +1679,9 @@ onUnmounted(() => {
         />
       </button>
       <!-- Its own pointerdown stays here: the open card would otherwise take it as a tap outside, close, and be reopened by the click. -->
+      <!-- Not on the super agent: its branch is the brain's, not the work's, and the top bar stays to menu, title and a tool or two. -->
       <button
-        v-if="mobile && focusedBranch"
+        v-if="mobile && focusedBranch && focusedPane?.kind !== 'orchestrator'"
         v-show="!page"
         type="button"
         :class="['mobile-branch', { worktree: focusedBranch.worktree }]"
