@@ -1654,7 +1654,7 @@ async fn unsupported_agent_steer_is_delivered_after_reopening_state() {
         fixture.app(),
         "POST",
         &format!("/api/workspaces/{}/sessions", workspace.id),
-        json!({"provider":"gemini","interaction_mode":"structured","endpoint_profile_id":fixture.endpoint("gemini")}),
+        json!({"provider":"gemini","title":"Queue restart fixture","interaction_mode":"structured","endpoint_profile_id":fixture.endpoint("gemini")}),
     ).await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
     let id = session["id"].as_str().unwrap().parse().unwrap();
