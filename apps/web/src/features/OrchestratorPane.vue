@@ -23,6 +23,7 @@ import {
   saveSettings,
   setExecutor,
   listRequirements,
+  requirementSummary,
   segments,
   since,
   ticketAttention,
@@ -295,14 +296,7 @@ function dot(ticket: Ticket) {
 }
 const noteOf = (ticket: Ticket) => ticket.start_error ?? ticket.last_report?.summary ?? "";
 const branchOf = (ticket: Ticket) => sessionOf(ticket)?.checkout_branch ?? ticket.checkout_branch ?? "";
-/** What a requirement's line says after its bar: what it waits on, or how far it is from done. */
-function lineNote(view: RequirementView) {
-  if (view.requirement.status === "draft") return t("Draft");
-  const first = view.tickets.map(ticketAttention).find(Boolean);
-  if (first) return `◐ ${t(ATTENTION[first.kind].label)}`;
-  const left = view.progress.critical_path.length;
-  return left ? t("{count} steps left", { count: left }) : "";
-}
+const summary = computed(() => requirementSummary(open.value, t));
 
 // The drawer's filter, and the drawer itself: open on a wide pane, a toggle on a narrow one.
 type Filter = "all" | "waiting" | "running";
@@ -322,6 +316,19 @@ function toggleGroup(id: string) {
 const root = ref<HTMLElement>();
 const narrow = ref(false);
 const drawerOpen = ref(true);
+let sheetTouchY: number | undefined;
+function onSheetTouchStart(event: TouchEvent) {
+  sheetTouchY = event.touches[0]?.clientY;
+}
+function onSheetTouchEnd(event: TouchEvent, openDrawer: boolean) {
+  const start = sheetTouchY;
+  sheetTouchY = undefined;
+  const end = event.changedTouches[0]?.clientY;
+  if (start === undefined || end === undefined) return;
+  const dy = end - start;
+  if (openDrawer && dy < -28) drawerOpen.value = true;
+  else if (!openDrawer && dy > 40) drawerOpen.value = false;
+}
 let observer: ResizeObserver | undefined;
 onMounted(() => {
   if (!root.value || typeof ResizeObserver === "undefined") return;
@@ -460,7 +467,7 @@ async function setUp() {
             <span class="orch-star">★</span>{{ title }}
           </button>
           <span
-            class="orch-chip"
+            class="orch-chip orch-brain-chip"
             :title="t('The super agent is the conversation below: change its endpoint and model under the message box')"
             ><ProviderIcon :provider="brain.provider" :size="13" />{{ providerLabel(brain.provider)
             }}<template v-if="brainEndpoint"> · {{ brainEndpoint }}</template></span
@@ -482,7 +489,7 @@ async function setUp() {
           >
             {{ paused ? `▶ ${t("Resume dispatch")}` : `‖ ${t("Pause dispatch")}` }}
           </button>
-          <button v-if="!drawerOpen" class="orch-chip button" @click="drawerOpen = true">
+          <button v-if="!drawerOpen && !narrow" class="orch-chip button" @click="drawerOpen = true">
             {{ t("Tickets") }} {{ ticketCount }} ▸
           </button>
         </header>
@@ -552,23 +559,20 @@ async function setUp() {
 
         <nav class="orch-prog" :aria-label="t('Requirements')">
           <button
-            v-for="view in open"
-            :key="view.requirement.id"
-            :class="['prog-item', { draft: view.requirement.status === 'draft', current: selected === view }]"
-            @click="((selectedId = view.requirement.id), (drawerOpen = true))"
+            type="button"
+            class="prog-summary"
+            :title="summary.count ? t('Show tickets') : undefined"
+            @click="drawerOpen = true"
           >
-            <b>{{ view.requirement.title }}</b>
-            <span class="seg5" :style="{ width: view.requirement.status === 'draft' ? '56px' : '84px' }"
+            <span :class="['prog-label', { empty: !summary.count }]">{{ summary.label }}</span>
+            <span v-if="summary.count" class="seg5 prog-bar"
               ><i
-                v-for="segment in barSegments(view)"
+                v-for="segment in summary.segments.filter(item => item.stage !== 'queued')"
                 :key="segment.stage"
                 :class="segment.stage"
                 :style="{ width: `${segment.share * 100}%` }"
             /></span>
-            <span v-if="view.requirement.status !== 'draft'" class="pct"
-              >{{ t("about") }} {{ Math.round(view.progress.estimate * 100) }}%</span
-            >
-            <span class="note">{{ lineNote(view) }}</span>
+            <span v-if="summary.detail" class="prog-detail">{{ summary.detail }}</span>
           </button>
           <span class="orch-spacer" />
           <button
@@ -595,7 +599,32 @@ async function setUp() {
             @reveal="emit('reveal', $event)"
             @keep="emit('keep', $event)"
             @open-file="emit('openFile', $event)"
-          />
+          >
+            <template v-if="narrow && !drawerOpen" #before-composer>
+              <button
+                type="button"
+                class="orch-sheet-handle"
+                :aria-label="t('Show tickets')"
+                :title="t('Show tickets')"
+                @click="drawerOpen = true"
+                @touchstart.passive="onSheetTouchStart"
+                @touchend.passive="onSheetTouchEnd($event, true)"
+              >
+                <i class="orch-sheet-grab" aria-hidden="true" />
+                <span class="orch-sheet-row">
+                  <b>{{ t("Tickets") }}</b>
+                  <span class="orch-sheet-count">{{ ticketCount }}</span>
+                  <span class="orch-spacer" />
+                  <span v-if="waiting.length" class="orch-sheet-stat wait">
+                    <i class="orch-sheet-dot wait" />{{ t("{count} waiting", { count: waiting.length }) }}
+                  </span>
+                  <span v-if="running" class="orch-sheet-stat run">
+                    <i class="orch-sheet-dot run" />{{ t("{count} running", { count: running }) }}
+                  </span>
+                </span>
+              </button>
+            </template>
+          </SessionPane>
         </div>
       </div>
 
@@ -612,7 +641,7 @@ async function setUp() {
         @keydown.esc="narrow && (drawerOpen = false)"
         :aria-label="t('Tickets')"
       >
-        <header class="dh">
+        <header class="dh" @touchstart.passive="onSheetTouchStart" @touchend.passive="onSheetTouchEnd($event, false)">
           <b>{{ t("Tickets") }}</b><span class="dh-count">{{ ticketCount }}</span>
           <div class="orch-seg small" role="tablist">
             <button
@@ -906,7 +935,6 @@ async function setUp() {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border-right: 1px solid var(--border);
 }
 .orch-spacer {
   flex: 1;
@@ -1009,43 +1037,52 @@ async function setUp() {
 /* waiting for you */
 .orch-att {
   flex: none;
-  max-height: 34%;
+  max-height: 36%;
   overflow: auto;
-  margin: 10px 14px 0;
-  border: 1px solid var(--warn-line);
-  border-radius: var(--radius-md);
-  background: linear-gradient(var(--warn-soft), color-mix(in srgb, var(--warn-soft) 30%, var(--surface)));
+  margin: 8px 14px 0;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--elevated);
+  box-shadow: var(--shadow-md);
 }
 .att-keys {
   float: right;
   color: var(--faint);
   font-weight: 400;
 }
-.narrow .att-keys {
+.narrow .att-keys,
+.narrow .orch-brain-chip {
   display: none;
+}
+.narrow .orch-head {
+  padding: 6px 12px;
+  gap: 6px;
+}
+.narrow .orch-att {
+  margin: 8px 10px 0;
 }
 .att-row:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .att-head {
-  padding: 6px 12px;
+  padding: 4px 8px;
   color: var(--warn-ink);
   font-size: var(--text-xs);
-  font-weight: 650;
+  font-weight: 600;
 }
 .att-row {
   display: grid;
   grid-template-columns: 20px minmax(0, 168px) minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  padding: 5px 12px;
-  border-top: 1px solid color-mix(in srgb, var(--warn-line) 60%, transparent);
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
   font-size: var(--text-sm);
 }
 .att-row.first {
-  background: color-mix(in srgb, var(--warn-soft) 70%, var(--elevated));
-  box-shadow: inset 3px 0 0 var(--warn);
+  background: var(--sunken);
 }
 .att-mark {
   display: grid;
@@ -1095,52 +1132,125 @@ async function setUp() {
   display: flex;
   gap: 5px;
 }
-/* progress line */
+/* progress line: fixed single-line summary that opens the ticket drawer */
 .orch-prog {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-  row-gap: 4px;
-  min-height: 40px;
-  padding: 6px 16px;
+  flex-wrap: nowrap;
+  gap: 10px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 14px;
   border-bottom: 1px solid var(--border);
   color: var(--ink-soft);
   font-size: var(--text-xs);
+  overflow: hidden;
 }
-.prog-item {
+.prog-summary {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin: 0 -6px;
-  padding: 3px 6px;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+  margin-left: -6px;
+  padding: 4px 8px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: inherit;
   font: inherit;
   white-space: nowrap;
+  overflow: hidden;
   cursor: pointer;
 }
-.prog-item:hover,
-.prog-item.current {
+.prog-summary:hover {
   background: var(--fill);
 }
-.prog-item b {
+.prog-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--ink);
   font-weight: 600;
 }
-.prog-item.draft,
-.prog-item.draft b {
-  color: var(--faint);
-}
-.prog-item .pct {
-  color: var(--ink);
-  font-weight: 650;
-}
-.prog-item .note {
+.prog-label.empty {
+  font-weight: 400;
   color: var(--muted);
+}
+.prog-bar {
+  width: 68px;
+  height: 4px;
+}
+.prog-detail {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* mobile bottom-sheet handle above the composer */
+.orch-sheet-handle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 14px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.orch-sheet-grab {
+  display: block;
+  width: 36px;
+  height: 4px;
+  border-radius: var(--radius-full);
+  background: var(--line-strong);
+}
+.orch-sheet-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+.orch-sheet-row > b {
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+.orch-sheet-count {
+  color: var(--faint);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.orch-sheet-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.orch-sheet-stat.wait {
+  color: var(--warn-ink);
+}
+.orch-sheet-stat.run {
+  color: var(--accent-ink);
+}
+.orch-sheet-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.orch-sheet-dot.wait {
+  background: var(--warn);
+}
+.orch-sheet-dot.run {
+  background: var(--accent);
 }
 .seg5 {
   display: flex;
@@ -1192,7 +1302,7 @@ async function setUp() {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--surface);
+  background: var(--sunken);
 }
 .narrow .orch-drawer {
   position: absolute;
@@ -1201,8 +1311,8 @@ async function setUp() {
   left: 0;
   z-index: 5;
   height: min(78%, 640px);
-  border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-top: 0;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
   box-shadow: var(--shadow-xl);
 }
 .narrow .orch-drawer::before {
@@ -1213,7 +1323,7 @@ async function setUp() {
   height: 4px;
   margin-top: 6px;
   border-radius: var(--radius-full);
-  background: var(--line);
+  background: var(--line-strong);
 }
 .narrow .att-row {
   grid-template-columns: 20px minmax(0, 1fr) auto;
@@ -1283,11 +1393,12 @@ async function setUp() {
   padding-bottom: 10px;
 }
 .ov {
-  margin: 10px 12px 4px;
-  padding: 10px 12px;
-  border: 1px solid var(--accent-line);
-  border-radius: var(--radius-md);
-  background: linear-gradient(color-mix(in srgb, var(--accent-soft) 55%, var(--surface)), var(--surface));
+  margin: 8px 10px 6px;
+  padding: 12px 12px 10px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--elevated);
+  box-shadow: var(--shadow-md);
 }
 .ov-h {
   display: flex;

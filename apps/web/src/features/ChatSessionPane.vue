@@ -2634,390 +2634,395 @@ function keydown(event: KeyboardEvent) {
       @update:index="approvalIndex = $event"
       @approve="approve"
     />
-    <form :class="['chat-composer', { 'is-phone': mobile }]" @submit.prevent="send()">
-      <div v-if="branchConfirm" class="chat-endpoint-confirm">
-        <strong>{{ t("Move this session to {branch}?", { branch: branchConfirm }) }}</strong>
-        <p>
-          {{
-            t(
-              "It restarts in that branch's worktree with a new native context; the conversation so far goes with the next message.",
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="actionBusy" @click="moveToBranch(branchConfirm)">
-            {{ t("Move to {branch}", { branch: branchConfirm }) }}</button><button
-            type="button"
-            @click="branchConfirm = ''"
-          >
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
-        <strong>{{
-          t("Continue this conversation in {provider}?", { provider: providerLabel(handoffTarget.provider) })
-        }}</strong>
-        <p>
-          {{
-            t(
-              "A new {provider} session saves this conversation and includes it with your next message. Tool output and files it opened are not carried over.",
-              { provider: providerLabel(handoffTarget.provider) },
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="actionBusy" @click="confirmHandoff">
-            {{ t("Open in {provider}", { provider: providerLabel(handoffTarget.provider) }) }}</button><button
-            type="button"
-            @click="handoffTarget = undefined"
-          >
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="launchFallback" class="chat-endpoint-confirm">
-        <strong>{{ t("{model} could not be switched to mid-conversation", { model: launchFallbackName }) }}</strong>
-        <p>
-          {{
-            t(
-              "This endpoint refuses the availability check the client makes when switching models live. Starting the session on this model works instead, but begins a new native context: the conversation so far goes with the next message, without tool output.",
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="!canConfigure" @click="applyModelAtLaunch">
-            {{ t("Start a new context on this model") }}</button><button type="button" @click="launchFallback = ''">
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="endpointConfirm" class="chat-endpoint-confirm">
-        <strong
-          >{{ t("Apply this configuration change?")
-          }}<span v-if="selectedProfile !== (session.endpoint_profile_id ?? '')" class="chat-endpoint-target"
-            >→
+    <div :class="['chat-composer-wrap', { 'has-dock': !!$slots['before-composer'] }]">
+      <slot name="before-composer" />
+      <form :class="['chat-composer', { 'is-phone': mobile }]" @submit.prevent="send()">
+        <div v-if="branchConfirm" class="chat-endpoint-confirm">
+          <strong>{{ t("Move this session to {branch}?", { branch: branchConfirm }) }}</strong>
+          <p>
             {{
-              selectedProfile
-                ? profiles.find(p => p.id === selectedProfile)?.name
-                : t("Blank configuration · separate sign-in")
-            }}<BalanceBadge :profile-id="selectedProfile" /></span
-        ></strong>
-        <p>
-          {{
-            t(
-              "Only an idle session can switch. Its current bridge will close, and the next message starts a new native context with the conversation so far written ahead of it. Tool output is not carried over.",
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="!canConfigure" @click="configure">
-            {{ t("Confirm endpoint change") }}</button><button
-            type="button"
-            @click="
-              endpointConfirm = false;
-              selectedProfile = session.endpoint_profile_id ?? '';
-              selectedEffort = '';
-            "
-          >
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="mentionsOpen" class="chat-commands chat-mentions" role="listbox" :aria-label="t('Workspace files')">
-        <button
-          v-for="(hit, index) in mentionHits"
-          :key="hit.path"
-          type="button"
-          role="option"
-          :aria-selected="index === mentionIndex"
-          :class="{ highlighted: index === mentionIndex }"
-          @mousedown.prevent="chooseMention(hit)"
-          @mouseenter="mentionIndex = index"
-        >
-          <strong>{{ hit.name }}</strong><small>{{ hit.path }}</small></button
-        ><small>{{ t("Files in this workspace · Enter or Tab to insert") }}</small>
-      </div>
-      <div v-if="commandsOpen" class="chat-commands" role="listbox" :aria-label="t('Native client commands')">
-        <button
-          v-for="(command, index) in commandMatches"
-          :key="command"
-          type="button"
-          role="option"
-          :aria-selected="index === commandIndex"
-          :class="{ highlighted: index === commandIndex }"
-          @mousedown.prevent="chooseCommand(command)"
-          @mouseenter="commandIndex = index"
-        >
-          /{{ command }}</button
-        ><small>{{ t("From this client · Enter or Tab to complete") }}</small>
-      </div>
-      <div v-if="queued.length" class="chat-queue" role="list" :aria-label="t('Queued messages')">
-        <div v-for="(item, index) in queued" :key="item.id" class="chat-queued" role="listitem">
-          <span class="chat-queued-mark">{{ index === 0 ? t("Next") : index + 1 }}</span>
-          <p :title="item.text">
-            {{ item.text.trim() || item.attachments?.map(file => file.name).join(", ")
-            }}<small v-if="item.text.trim() && item.attachments?.length" class="chat-queued-files">
-              · {{ t("{count} attached", { count: item.attachments.length }) }}</small
-            >
+              t(
+                "It restarts in that branch's worktree with a new native context; the conversation so far goes with the next message.",
+              )
+            }}
           </p>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="moveToBranch(branchConfirm)">
+              {{ t("Move to {branch}", { branch: branchConfirm }) }}</button><button
+              type="button"
+              @click="branchConfirm = ''"
+            >
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
+          <strong>{{
+            t("Continue this conversation in {provider}?", { provider: providerLabel(handoffTarget.provider) })
+          }}</strong>
+          <p>
+            {{
+              t(
+                "A new {provider} session saves this conversation and includes it with your next message. Tool output and files it opened are not carried over.",
+                { provider: providerLabel(handoffTarget.provider) },
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="confirmHandoff">
+              {{ t("Open in {provider}", { provider: providerLabel(handoffTarget.provider) }) }}</button><button
+              type="button"
+              @click="handoffTarget = undefined"
+            >
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="launchFallback" class="chat-endpoint-confirm">
+          <strong>{{ t("{model} could not be switched to mid-conversation", { model: launchFallbackName }) }}</strong>
+          <p>
+            {{
+              t(
+                "This endpoint refuses the availability check the client makes when switching models live. Starting the session on this model works instead, but begins a new native context: the conversation so far goes with the next message, without tool output.",
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="!canConfigure" @click="applyModelAtLaunch">
+              {{ t("Start a new context on this model") }}</button><button type="button" @click="launchFallback = ''">
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="endpointConfirm" class="chat-endpoint-confirm">
+          <strong
+            >{{ t("Apply this configuration change?")
+            }}<span v-if="selectedProfile !== (session.endpoint_profile_id ?? '')" class="chat-endpoint-target"
+              >→
+              {{
+                selectedProfile
+                  ? profiles.find(p => p.id === selectedProfile)?.name
+                  : t("Blank configuration · separate sign-in")
+              }}<BalanceBadge :profile-id="selectedProfile" /></span
+          ></strong>
+          <p>
+            {{
+              t(
+                "Only an idle session can switch. Its current bridge will close, and the next message starts a new native context with the conversation so far written ahead of it. Tool output is not carried over.",
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="!canConfigure" @click="configure">
+              {{ t("Confirm endpoint change") }}</button><button
+              type="button"
+              @click="
+                endpointConfirm = false;
+                selectedProfile = session.endpoint_profile_id ?? '';
+                selectedEffort = '';
+              "
+            >
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="mentionsOpen" class="chat-commands chat-mentions" role="listbox" :aria-label="t('Workspace files')">
           <button
+            v-for="(hit, index) in mentionHits"
+            :key="hit.path"
+            type="button"
+            role="option"
+            :aria-selected="index === mentionIndex"
+            :class="{ highlighted: index === mentionIndex }"
+            @mousedown.prevent="chooseMention(hit)"
+            @mouseenter="mentionIndex = index"
+          >
+            <strong>{{ hit.name }}</strong><small>{{ hit.path }}</small></button
+          ><small>{{ t("Files in this workspace · Enter or Tab to insert") }}</small>
+        </div>
+        <div v-if="commandsOpen" class="chat-commands" role="listbox" :aria-label="t('Native client commands')">
+          <button
+            v-for="(command, index) in commandMatches"
+            :key="command"
+            type="button"
+            role="option"
+            :aria-selected="index === commandIndex"
+            :class="{ highlighted: index === commandIndex }"
+            @mousedown.prevent="chooseCommand(command)"
+            @mouseenter="commandIndex = index"
+          >
+            /{{ command }}</button
+          ><small>{{ t("From this client · Enter or Tab to complete") }}</small>
+        </div>
+        <div v-if="queued.length" class="chat-queue" role="list" :aria-label="t('Queued messages')">
+          <div v-for="(item, index) in queued" :key="item.id" class="chat-queued" role="listitem">
+            <span class="chat-queued-mark">{{ index === 0 ? t("Next") : index + 1 }}</span>
+            <p :title="item.text">
+              {{ item.text.trim() || item.attachments?.map(file => file.name).join(", ")
+              }}<small v-if="item.text.trim() && item.attachments?.length" class="chat-queued-files">
+                · {{ t("{count} attached", { count: item.attachments.length }) }}</small
+              >
+            </p>
+            <button
+              v-if="view.turn === 'running'"
+              type="button"
+              :title="t('Hand this to the running turn; the agent reads it at its next step')"
+              :disabled="steering"
+              @click="steerQueued(item.id)"
+            >
+              {{ t("Steer") }}</button><button
+              type="button"
+              :title="t('Interrupt the agent and send this now')"
+              @click="sendQueuedNow(item.id)"
+            >
+              {{ t("Send now") }}</button
+            ><button type="button" :title="t('Move back into the message box')" @click="editQueued(item.id)">
+              {{ t("Edit") }}</button
+            ><button
+              type="button"
+              class="chat-queued-remove"
+              :aria-label="t('Remove from queue')"
+              @click="messageQueue.remove(session.id, item.id)"
+            >
+              ×
+            </button>
+          </div>
+          <small>{{ t("Sent in order when the agent finishes.") }}</small>
+        </div>
+        <textarea
+          ref="composerInput"
+          data-pane-input
+          :enterkeyhint="touchFirst ? 'enter' : undefined"
+          v-model="draft.text"
+          :aria-label="t('Message your agent')"
+          :placeholder="
+            booting
+              ? t('{provider} is starting — you can already type…', { provider: providerLabel(session.provider) })
+              : view.turn === 'running'
+                ? steers
+                  ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
+                  : t('Agent is working — what you send goes after this turn')
+                : orchestrator
+                  ? t('Tell the super agent… a new requirement, a change of priority, a question about a ticket')
+                  : mobile
+                    ? t('Message {provider}…', { provider: providerLabel(session.provider) })
+                    : t('Ask your agent to build, explore, or fix something…')
+          "
+          rows="2"
+          :disabled="!supported || !structuredSession || !!draft.pending"
+          @focus="wake"
+          @paste="pasteFiles"
+          @dragover.prevent
+          @drop="dropFiles"
+          @compositionstart="composing = true"
+          @compositionend="composing = false"
+          @keydown="keydown"
+          @keyup="syncCaret"
+          @click="syncCaret"
+          @input="syncCaret"
+        />
+        <ul v-if="attachments.length" class="chat-attachments" :aria-label="t('Attached files')">
+          <li v-for="file in attachments" :key="file.path">
+            <Icon name="file" :size="13" /><span class="chat-attachment-name" :title="file.path">{{ file.name }}</span
+            ><small>{{ formatBytes(file.bytes) }}</small
+            ><button
+              type="button"
+              :aria-label="t('Remove {name}', { name: file.name })"
+              @click="removeAttachment(file.path)"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </li>
+        </ul>
+        <div class="chat-composer-controls">
+          <input
+            ref="fileInput"
+            class="sr-only"
+            type="file"
+            multiple
+            :disabled="isPreview || uploading"
+            @change="pickAttachments"
+          /><button
+            type="button"
+            class="chat-attach"
+            :aria-label="t(uploading ? 'Uploading…' : 'Attach files')"
+            :title="t('Attach files to this workspace')"
+            :disabled="isPreview || uploading || !supported"
+            @click="fileInput?.click()"
+          >
+            <Icon name="plus" :size="18" />
+          </button>
+          <div class="chat-chip-strip">
+            <ChatBranchChip
+              v-if="repoState"
+              ref="branchMenu"
+              :session="session"
+              :branch="sessionBranch"
+              :directory-branch="directoryBranch"
+              :choices="branchChoices"
+              :busy="actionBusy || turnBusy"
+              :isolated-base="isolatedBase"
+              :can-open-git="!!workspaceGit && !isPreview"
+              @opened="!isPreview && loadRepo()"
+              @pick="pickBranch"
+              @review="reviewing = true"
+              @open-git="openWorkspaceGit"
+            /><ChipMenu
+              v-if="!mobile"
+              ref="endpointMenu"
+              class="chat-endpoint"
+              :caption="t('Endpoint profile')"
+              :label="endpointName"
+              :disabled="!canOpenEndpoint"
+              :title="t('Endpoint profile')"
+              ><template #mark><ProviderIcon :provider="session.provider" :size="14" /></template
+              ><template #badge
+                ><BalanceBadge v-if="!isPreview" :profile-id="session.endpoint_profile_id" compact
+              /></template>
+              <ChatEndpointChoices
+                :session="session"
+                :profiles="matchingProfiles"
+                :selected="selectedProfile"
+                :configurable="canConfigure"
+                :name="endpointName"
+                :handoffs="handoffChoices"
+                :preview="isPreview"
+                @pick="pickEndpoint"
+                @handoff="pickHandoff"
+                @manage="
+                  endpointMenu?.close(true);
+                  emit('profiles');
+                " /></ChipMenu
+            ><span v-if="booting" class="chat-boot-chip" role="status"
+              ><ProviderIcon
+                class="chat-working-mark"
+                :data-motion="workingMotion"
+                :provider="session.provider"
+                :size="12"
+              />{{ t("Starting…") }}</span
+            ><ChatModelChip
+              v-if="tunableModel || (mobile && !isPreview)"
+              ref="modelMenu"
+              :session="session"
+              :models="models"
+              :current="currentModel"
+              :tunable="tunableModel"
+              :pickable="canPickModel"
+              :openable="canOpenEndpoint"
+              :endpoint-name="endpointName"
+              :endpoint-catalog="endpointCatalog"
+              :from-endpoint="profileCatalog.length > 0"
+              @pick="pickModel"
+              ><ChatEndpointChoices
+                v-if="mobile"
+                card
+                :session="session"
+                :profiles="matchingProfiles"
+                :selected="selectedProfile"
+                :configurable="canConfigure"
+                :name="endpointName"
+                :handoffs="handoffChoices"
+                :preview="isPreview"
+                @pick="pickEndpoint"
+                @handoff="pickHandoff"
+                @manage="
+                  modelMenu?.close();
+                  emit('profiles');
+                " /></ChatModelChip
+            ><ChatEffortChip
+              v-if="effortChoices.length"
+              :choices="effortChoices"
+              :live="liveEffort"
+              :manual="manualEffort"
+              :configurable="canConfigure"
+              :adjustable="canPickModel"
+              @pick="pickEffort"
+            /><ChatPermissionChip
+              v-if="permissionChoices.length"
+              :choices="permissionChoices"
+              :live="livePermission"
+              :changeable="canChangePermission"
+              @pick="pickPermission"
+            />
+          </div>
+          <template v-if="view.turn === 'running' && canQueue"
+            ><button
+              type="button"
+              class="chat-send chat-steer-send"
+              :aria-label="t('Steer the running turn')"
+              :title="t('Steer the running turn (Enter)')"
+              :disabled="steering"
+              @click="steerDraft"
+            >
+              ↪</button
+            ><ChipMenu ref="steerMenu" class="chat-steer-more" :label="''" :title="t('Other ways to send')"
+              ><nav :aria-label="t('Other ways to send')">
+                <button
+                  type="button"
+                  @click="
+                    steerMenu?.close(true);
+                    steerDraft();
+                  "
+                >
+                  <strong>{{ t("Steer") }}</strong><small>{{
+                    t("The agent reads it at its next step, without stopping. Enter")
+                  }}</small></button
+                ><button
+                  type="button"
+                  @click="
+                    steerMenu?.close(true);
+                    queueDraft();
+                  "
+                >
+                  <strong>{{ t("After this turn") }}</strong><small>{{
+                    t("Sent as its own turn when this one ends. ⌥/Alt+Enter")
+                  }}</small></button
+                ><button type="button" class="danger" @click="interruptWithDraft">
+                  <strong>{{ t("Interrupt and send") }}</strong><small>{{
+                    t("Stops the current turn; its unfinished work stops too.")
+                  }}</small>
+                </button>
+              </nav></ChipMenu
+            ></template
+          ><button
             v-if="view.turn === 'running'"
             type="button"
-            :title="t('Hand this to the running turn; the agent reads it at its next step')"
-            :disabled="steering"
-            @click="steerQueued(item.id)"
+            class="chat-send chat-stop"
+            :aria-label="t('Cancel turn')"
+            :disabled="isPreview || actionBusy"
+            @click="interrupt"
           >
-            {{ t("Steer") }}</button><button
-            type="button"
-            :title="t('Interrupt the agent and send this now')"
-            @click="sendQueuedNow(item.id)"
-          >
-            {{ t("Send now") }}</button
-          ><button type="button" :title="t('Move back into the message box')" @click="editQueued(item.id)">
-            {{ t("Edit") }}</button
-          ><button
-            type="button"
-            class="chat-queued-remove"
-            :aria-label="t('Remove from queue')"
-            @click="messageQueue.remove(session.id, item.id)"
-          >
-            ×
+            ■</button
+          ><button v-else class="chat-send" type="submit" :aria-label="t('Send message')" :disabled="!canSend">
+            ↑
           </button>
         </div>
-        <small>{{ t("Sent in order when the agent finishes.") }}</small>
-      </div>
-      <textarea
-        ref="composerInput"
-        data-pane-input
-        :enterkeyhint="touchFirst ? 'enter' : undefined"
-        v-model="draft.text"
-        :aria-label="t('Message your agent')"
-        :placeholder="
-          booting
-            ? t('{provider} is starting — you can already type…', { provider: providerLabel(session.provider) })
-            : view.turn === 'running'
-              ? steers
-                ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
-                : t('Agent is working — what you send goes after this turn')
-              : orchestrator
-                ? t('Tell the super agent… a new requirement, a change of priority, a question about a ticket')
-                : mobile
-                  ? t('Message {provider}…', { provider: providerLabel(session.provider) })
-                  : t('Ask your agent to build, explore, or fix something…')
-        "
-        rows="2"
-        :disabled="!supported || !structuredSession || !!draft.pending"
-        @focus="wake"
-        @paste="pasteFiles"
-        @dragover.prevent
-        @drop="dropFiles"
-        @compositionstart="composing = true"
-        @compositionend="composing = false"
-        @keydown="keydown"
-        @keyup="syncCaret"
-        @click="syncCaret"
-        @input="syncCaret"
-      />
-      <ul v-if="attachments.length" class="chat-attachments" :aria-label="t('Attached files')">
-        <li v-for="file in attachments" :key="file.path">
-          <Icon name="file" :size="13" /><span class="chat-attachment-name" :title="file.path">{{ file.name }}</span
-          ><small>{{ formatBytes(file.bytes) }}</small
-          ><button
-            type="button"
-            :aria-label="t('Remove {name}', { name: file.name })"
-            @click="removeAttachment(file.path)"
+        <footer>
+          <span
+            :title="
+              t(
+                'Ctrl / ⌘ Enter also sends. Esc closes menus first; in the message box it cancels the active reply, not the session.',
+              )
+            "
+            >{{
+              t(
+                view.turn === "running"
+                  ? steers
+                    ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
+                    : "Enter sends after this turn · Shift+Enter for a new line"
+                  : "Enter to send · Shift+Enter for a new line · Esc to dismiss or cancel",
+              )
+            }}</span><span class="chat-usage"
+            ><ContextRing :usage="ringUsage" /><span
+              v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined"
+              >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
+            ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
+              t("{count} input tokens", { count: view.usage.input_tokens })
+            }}</span></span
           >
-            <Icon name="close" :size="12" />
-          </button>
-        </li>
-      </ul>
-      <div class="chat-composer-controls">
-        <input
-          ref="fileInput"
-          class="sr-only"
-          type="file"
-          multiple
-          :disabled="isPreview || uploading"
-          @change="pickAttachments"
-        /><button
-          type="button"
-          class="chat-attach"
-          :aria-label="t(uploading ? 'Uploading…' : 'Attach files')"
-          :title="t('Attach files to this workspace')"
-          :disabled="isPreview || uploading || !supported"
-          @click="fileInput?.click()"
-        >
-          <Icon name="plus" :size="18" />
-        </button>
-        <div class="chat-chip-strip">
-          <ChatBranchChip
-            v-if="repoState"
-            ref="branchMenu"
-            :session="session"
-            :branch="sessionBranch"
-            :directory-branch="directoryBranch"
-            :choices="branchChoices"
-            :busy="actionBusy || turnBusy"
-            :isolated-base="isolatedBase"
-            :can-open-git="!!workspaceGit && !isPreview"
-            @opened="!isPreview && loadRepo()"
-            @pick="pickBranch"
-            @review="reviewing = true"
-            @open-git="openWorkspaceGit"
-          /><ChipMenu
-            v-if="!mobile"
-            ref="endpointMenu"
-            class="chat-endpoint"
-            :caption="t('Endpoint profile')"
-            :label="endpointName"
-            :disabled="!canOpenEndpoint"
-            :title="t('Endpoint profile')"
-            ><template #mark><ProviderIcon :provider="session.provider" :size="14" /></template
-            ><template #badge
-              ><BalanceBadge v-if="!isPreview" :profile-id="session.endpoint_profile_id" compact
-            /></template>
-            <ChatEndpointChoices
-              :session="session"
-              :profiles="matchingProfiles"
-              :selected="selectedProfile"
-              :configurable="canConfigure"
-              :name="endpointName"
-              :handoffs="handoffChoices"
-              :preview="isPreview"
-              @pick="pickEndpoint"
-              @handoff="pickHandoff"
-              @manage="
-                endpointMenu?.close(true);
-                emit('profiles');
-              " /></ChipMenu
-          ><span v-if="booting" class="chat-boot-chip" role="status"
-            ><ProviderIcon
-              class="chat-working-mark"
-              :data-motion="workingMotion"
-              :provider="session.provider"
-              :size="12"
-            />{{ t("Starting…") }}</span
-          ><ChatModelChip
-            v-if="tunableModel || (mobile && !isPreview)"
-            ref="modelMenu"
-            :session="session"
-            :models="models"
-            :current="currentModel"
-            :tunable="tunableModel"
-            :pickable="canPickModel"
-            :openable="canOpenEndpoint"
-            :endpoint-name="endpointName"
-            :endpoint-catalog="endpointCatalog"
-            :from-endpoint="profileCatalog.length > 0"
-            @pick="pickModel"
-            ><ChatEndpointChoices
-              v-if="mobile"
-              card
-              :session="session"
-              :profiles="matchingProfiles"
-              :selected="selectedProfile"
-              :configurable="canConfigure"
-              :name="endpointName"
-              :handoffs="handoffChoices"
-              :preview="isPreview"
-              @pick="pickEndpoint"
-              @handoff="pickHandoff"
-              @manage="
-                modelMenu?.close();
-                emit('profiles');
-              " /></ChatModelChip
-          ><ChatEffortChip
-            v-if="effortChoices.length"
-            :choices="effortChoices"
-            :live="liveEffort"
-            :manual="manualEffort"
-            :configurable="canConfigure"
-            :adjustable="canPickModel"
-            @pick="pickEffort"
-          /><ChatPermissionChip
-            v-if="permissionChoices.length"
-            :choices="permissionChoices"
-            :live="livePermission"
-            :changeable="canChangePermission"
-            @pick="pickPermission"
-          />
-        </div>
-        <template v-if="view.turn === 'running' && canQueue"
-          ><button
-            type="button"
-            class="chat-send chat-steer-send"
-            :aria-label="t('Steer the running turn')"
-            :title="t('Steer the running turn (Enter)')"
-            :disabled="steering"
-            @click="steerDraft"
-          >
-            ↪</button
-          ><ChipMenu ref="steerMenu" class="chat-steer-more" :label="''" :title="t('Other ways to send')"
-            ><nav :aria-label="t('Other ways to send')">
-              <button
-                type="button"
-                @click="
-                  steerMenu?.close(true);
-                  steerDraft();
-                "
-              >
-                <strong>{{ t("Steer") }}</strong><small>{{
-                  t("The agent reads it at its next step, without stopping. Enter")
-                }}</small></button
-              ><button
-                type="button"
-                @click="
-                  steerMenu?.close(true);
-                  queueDraft();
-                "
-              >
-                <strong>{{ t("After this turn") }}</strong><small>{{
-                  t("Sent as its own turn when this one ends. ⌥/Alt+Enter")
-                }}</small></button
-              ><button type="button" class="danger" @click="interruptWithDraft">
-                <strong>{{ t("Interrupt and send") }}</strong><small>{{
-                  t("Stops the current turn; its unfinished work stops too.")
-                }}</small>
-              </button>
-            </nav></ChipMenu
-          ></template
-        ><button
-          v-if="view.turn === 'running'"
-          type="button"
-          class="chat-send chat-stop"
-          :aria-label="t('Cancel turn')"
-          :disabled="isPreview || actionBusy"
-          @click="interrupt"
-        >
-          ■</button
-        ><button v-else class="chat-send" type="submit" :aria-label="t('Send message')" :disabled="!canSend">↑</button>
-      </div>
-      <footer>
-        <span
-          :title="
-            t(
-              'Ctrl / ⌘ Enter also sends. Esc closes menus first; in the message box it cancels the active reply, not the session.',
-            )
-          "
-          >{{
-            t(
-              view.turn === "running"
-                ? steers
-                  ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
-                  : "Enter sends after this turn · Shift+Enter for a new line"
-                : "Enter to send · Shift+Enter for a new line · Esc to dismiss or cancel",
-            )
-          }}</span><span class="chat-usage"
-          ><ContextRing :usage="ringUsage" /><span
-            v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined"
-            >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
-          ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
-            t("{count} input tokens", { count: view.usage.input_tokens })
-          }}</span></span
-        >
-      </footer>
-    </form>
+        </footer>
+      </form>
+    </div>
     <TaskReviewDialog v-if="reviewing" :session="session" @close="reviewing = false" @done="taskDone" />
   </section>
 </template>
@@ -5151,6 +5156,20 @@ function keydown(event: KeyboardEvent) {
    and one row beneath it -- attach, approval, model, depth, send -- like a
    phone chat app. Each control opens one card above the composer (ChipMenu);
    the branch is opened from the top bar. */
+.chat-composer-wrap:not(.has-dock) {
+  display: contents;
+}
+.chat-composer-wrap.has-dock {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  background: var(--sunken);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  box-shadow: var(--shadow-lg);
+}
+.chat-composer-wrap.has-dock > .chat-composer {
+  margin: 0 8px 8px;
+}
 .chat-composer.is-phone {
   margin: 0 10px 8px;
   padding: 6px 6px max(6px, env(safe-area-inset-bottom));

@@ -930,11 +930,11 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 27px;
+  min-height: 22px;
   color: var(--faint);
   font-size: var(--text-xs);
   line-height: 14px;
-  padding: 3px 1px 0;
+  padding: 2px 2px 0;
   box-sizing: border-box;
 }
 .dock-arrange-hint {

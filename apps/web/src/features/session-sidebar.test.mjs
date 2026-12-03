@@ -85,10 +85,13 @@ test("All sessions is a page now: the sidebar links to it and lists no library o
     throw Error("unexpected request");
   });
   const { html } = await render(Sidebar, sidebarProps({ currentPage: "sessions", onAllSessions: () => opened++ }));
-  assert.match(html, /aria-current="page"[^>]*>.*All sessions/s);
+  assert.match(
+    html,
+    /class="[^"]*workspace-all-sessions-button[^"]*"[^>]*aria-current="page"[^>]*aria-label="All sessions"/,
+  );
   assert.doesNotMatch(
     html,
-    /sidebar-session-library|all-sessions-list|role="dialog"|data-sidebar-session-id="archived"/,
+    /workspace-global-nav|sidebar-session-library|all-sessions-list|role="dialog"|data-sidebar-session-id="archived"/,
   );
   assert.equal(requests, 0);
 });

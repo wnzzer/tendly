@@ -82,7 +82,7 @@ interface CpuFrequency {
   mhz: number | null;
   max_mhz: number | null;
 }
-const props = defineProps<{ sessions: Session[] }>();
+const props = defineProps<{ sessions: Session[]; embedded?: boolean }>();
 const emit = defineEmits<{ back: []; openSession: [session: Session] }>();
 const { t } = useI18n();
 const detail = ref<SystemDetail>(),
@@ -256,7 +256,12 @@ const subtitle = computed(() => {
 </script>
 
 <template>
-  <PageShell :title="detail?.host.hostname || t('This host')" :subtitle="subtitle" @back="emit('back')">
+  <PageShell
+    :embedded="embedded"
+    :title="detail?.host.hostname || t('This host')"
+    :subtitle="subtitle"
+    @back="emit('back')"
+  >
     <div class="system-page">
       <p v-if="unsupported" class="inline-notice">
         {{ t("This backend does not report system details. Update Tendly on the host to see them.") }}
