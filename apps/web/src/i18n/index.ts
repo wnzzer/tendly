@@ -2957,6 +2957,15 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Tell the super agent… a new requirement, a change of priority, a question about a ticket":
     "对超级 agent 说… 新需求 / 调整优先级 / 追问某张单",
   "Show its sessions in workspaces": "在工作区里显示它的会话",
+  Passed: "已通过",
+  Pending: "未检查",
+  Manual: "手动通过",
+  "Waiting for review": "待审查",
+  "Waiting for confirmation": "待确认",
+  Recheck: "重新检查",
+  "Accept anyway": "仍然验收",
+  "Cannot deliver yet — {count} unmet": "暂无法交付 — 还有 {count} 条未满足",
+  "View output": "查看输出",
 };
 
 export function normalizeLocale(value: unknown): Locale {

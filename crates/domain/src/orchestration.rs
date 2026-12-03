@@ -82,6 +82,21 @@ pub enum AcceptanceCheck {
     Review,
 }
 
+/// Latest evaluation state of an acceptance condition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceStatus {
+    /// Not yet evaluated (or waiting for human / review confirmation).
+    #[default]
+    Pending,
+    /// Currently running in the background.
+    Running,
+    /// Passed automatically or marked met by the person.
+    Passed,
+    /// Failed (non-zero exit, timeout, missing/escaping file, etc.).
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acceptance {
     pub label: String,
@@ -91,6 +106,15 @@ pub struct Acceptance {
     pub met: bool,
     #[serde(default)]
     pub met_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub status: AcceptanceStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// True when the person manually marked or overrode a non-person check.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 impl Acceptance {
@@ -100,6 +124,19 @@ impl Acceptance {
             check: AcceptanceCheck::Person,
             met: false,
             met_at: None,
+            status: AcceptanceStatus::Pending,
+            checked_at: None,
+            output: None,
+            manual: false,
+        }
+    }
+    /// Status taking legacy rows into account (older rows may have `met: true`
+    /// without an explicit `status`).
+    pub fn effective_status(&self) -> AcceptanceStatus {
+        if self.status == AcceptanceStatus::Pending && self.met {
+            AcceptanceStatus::Passed
+        } else {
+            self.status
         }
     }
     /// What a ticket of this kind must meet when its plan names nothing.

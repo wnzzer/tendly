@@ -1,9 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  acceptanceDetail,
+  acceptanceStatus,
+  acceptanceSummary,
   attention,
   counts,
   requirementSummary,
+  hasAutoChecks,
+  hasFailedChecks,
+  isAcceptanceRunning,
   segments,
   since,
   superAgentSessionIds,
@@ -11,6 +17,7 @@ import {
   ticketCheckout,
   ticketFileReference,
   ticketOrder,
+  unmetConditions,
 } from "./orchestrator.ts";
 import { zhCN } from "../i18n/index.ts";
 
@@ -269,4 +276,64 @@ test("requirementSummary covers 0, 1, and multiple open requirements including d
   assert.equal(draftsOnly.label, "2 个需求 · 2 草稿");
   assert.equal(draftsOnly.detail, "");
   assert.equal(draftsOnly.estimate, null);
+});
+
+test("acceptance status classifies pending, running, passed, failed and legacy met rows", () => {
+  assert.equal(acceptanceStatus({ label: "Tests", kind: "command", run: "cargo test", met: false }), "pending");
+  assert.equal(
+    acceptanceStatus({ label: "Tests", kind: "command", run: "cargo test", met: false, status: "running" }),
+    "running",
+  );
+  assert.equal(
+    acceptanceStatus({ label: "Tests", kind: "command", run: "cargo test", met: false, status: "failed" }),
+    "failed",
+  );
+  assert.equal(acceptanceStatus({ label: "Legacy", kind: "person", met: true }), "passed");
+  assert.equal(
+    acceptanceStatus({ label: "Override", kind: "command", run: "false", met: true, status: "failed", manual: true }),
+    "passed",
+  );
+  assert.equal(
+    acceptanceStatus({ label: "Rerun", kind: "command", run: "cargo test", met: true, status: "running" }),
+    "running",
+  );
+});
+
+test("acceptance summary, unmet list, auto checks and detail helpers classify mixed conditions", () => {
+  const conditions = [
+    {
+      label: "Tests pass",
+      kind: "command",
+      run: "cargo test",
+      met: false,
+      status: "failed",
+      output: "assertion failed",
+    },
+    { label: "Docs exist", kind: "file", path: "docs/api.md", met: true, status: "passed" },
+    { label: "Lint", kind: "command", run: "cargo clippy", met: false, status: "running" },
+    { label: "Peer review", kind: "review", met: false, status: "pending" },
+    { label: "Sign off", kind: "person", met: true, status: "passed" },
+  ];
+  assert.equal(hasAutoChecks(conditions), true);
+  assert.equal(hasAutoChecks([{ label: "Sign off", kind: "person", met: false }]), false);
+  assert.equal(isAcceptanceRunning(conditions), true);
+  assert.equal(hasFailedChecks(conditions), true);
+  assert.deepEqual(
+    unmetConditions(conditions).map(entry => [entry.index, entry.condition.label, entry.status]),
+    [
+      [0, "Tests pass", "failed"],
+      [2, "Lint", "running"],
+      [3, "Peer review", "pending"],
+    ],
+  );
+  const summary = acceptanceSummary(conditions);
+  assert.equal(summary.met, 2);
+  assert.equal(summary.total, 5);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.running, 1);
+  assert.equal(summary.pending, 1);
+  assert.equal(summary.blocking.length, 3);
+  assert.equal(acceptanceDetail(conditions[0]), "cargo test");
+  assert.equal(acceptanceDetail(conditions[1]), "docs/api.md");
+  assert.equal(acceptanceDetail(conditions[3]), "");
 });

@@ -13,6 +13,8 @@ export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
 export type Deliverable = "code" | "file" | "conclusion" | "external";
 export type ReportState = "progress" | "waiting" | "ready" | "blocked" | "failed" | "no_action";
 
+export type AcceptanceStatus = "pending" | "running" | "passed" | "failed";
+
 export interface Acceptance {
   label: string;
   kind: "command" | "file" | "person" | "review";
@@ -20,6 +22,10 @@ export interface Acceptance {
   path?: string;
   met: boolean;
   met_at?: string | null;
+  status?: AcceptanceStatus;
+  checked_at?: string | null;
+  output?: string | null;
+  manual?: boolean;
 }
 
 export interface Report {
@@ -144,6 +150,8 @@ export interface SchedulerSettings {
   per_endpoint?: Record<string, number>;
   /** Start nothing new; running workers go on. */
   paused?: boolean;
+  /** Maximum seconds an acceptance command check may run (default 900). */
+  check_timeout_secs?: number;
 }
 export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
 export const saveSettings = (settings: SchedulerSettings) =>
@@ -151,7 +159,10 @@ export const saveSettings = (settings: SchedulerSettings) =>
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
-export const acceptTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/accept`);
+export const acceptTicket = (id: string, force = false) =>
+  post(`/tickets/${encodeURIComponent(id)}/accept`, force ? { force: true } : undefined);
+export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
+export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
 /** Who runs a ticket not yet started: a client and its endpoint, or its default (`null`). */
 export const setExecutor = (id: string, provider: string, endpointId: string | null) =>
@@ -405,4 +416,72 @@ export function requirementSummary(
     estimate,
     segments: segments(aggregated),
   };
+}
+
+/** Normalize an acceptance condition's evaluation status, including legacy rows. */
+export function acceptanceStatus(condition: Acceptance): AcceptanceStatus {
+  if (condition.status === "running") return "running";
+  if (condition.met || condition.status === "passed") return "passed";
+  if (condition.status === "failed") return "failed";
+  return "pending";
+}
+
+/** Whether a condition list has any automated (`command` or `file`) checks. */
+export function hasAutoChecks(conditions: readonly Acceptance[]): boolean {
+  return conditions.some(condition => condition.kind === "command" || condition.kind === "file");
+}
+
+/** Whether any condition is currently running in the background. */
+export function isAcceptanceRunning(conditions: readonly Acceptance[]): boolean {
+  return conditions.some(condition => acceptanceStatus(condition) === "running");
+}
+
+/** Whether any unmet condition has failed. */
+export function hasFailedChecks(conditions: readonly Acceptance[]): boolean {
+  return conditions.some(condition => !condition.met && acceptanceStatus(condition) === "failed");
+}
+
+export interface UnmetCondition {
+  condition: Acceptance;
+  index: number;
+  status: AcceptanceStatus;
+}
+
+/** Unmet acceptance conditions in declaration order, with their normalized status. */
+export function unmetConditions(conditions: readonly Acceptance[]): UnmetCondition[] {
+  const unmet: UnmetCondition[] = [];
+  for (let index = 0; index < conditions.length; index++) {
+    const condition = conditions[index];
+    if (!condition.met) unmet.push({ condition, index, status: acceptanceStatus(condition) });
+  }
+  return unmet;
+}
+
+/** Aggregate acceptance state counts and blocking conditions for UI display. */
+export function acceptanceSummary(conditions: readonly Acceptance[]) {
+  let met = 0,
+    running = 0,
+    failed = 0,
+    pending = 0;
+  const blocking: UnmetCondition[] = [];
+  for (let index = 0; index < conditions.length; index++) {
+    const condition = conditions[index];
+    const status = acceptanceStatus(condition);
+    if (condition.met) {
+      met++;
+    } else {
+      blocking.push({ condition, index, status });
+      if (status === "running") running++;
+      else if (status === "failed") failed++;
+      else pending++;
+    }
+  }
+  return { met, total: conditions.length, running, failed, pending, blocking };
+}
+
+/** Short command or path detail for an automated acceptance condition. */
+export function acceptanceDetail(condition: Acceptance): string {
+  if (condition.kind === "command") return condition.run ?? "";
+  if (condition.kind === "file") return condition.path ?? "";
+  return "";
 }
