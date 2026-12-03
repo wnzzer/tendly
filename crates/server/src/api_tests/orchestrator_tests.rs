@@ -2541,3 +2541,4 @@ async fn ticket_model_and_effort_follow_the_endpoint_through_dispatch_and_restar
     assert_eq!(defaults["effective_effort"], "low");
     f.state.chats.shutdown().await;
     catalog.abort();
+}
