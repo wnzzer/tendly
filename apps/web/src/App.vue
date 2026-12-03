@@ -37,6 +37,7 @@ import ImageLightbox from "./features/ImageLightbox.vue";
 import SessionEnvironmentDialog from "./features/SessionEnvironmentDialog.vue";
 import SessionRunInfo from "./features/SessionRunInfo.vue";
 import { SESSION_ACTIONS } from "./features/session-actions-context";
+import BrainLifecycleDialog from "./features/BrainLifecycleDialog.vue";
 import SessionRenameDialog from "./features/SessionRenameDialog.vue";
 import AuthDialog from "./features/AuthDialog.vue";
 import { linkSignIn } from "./features/link-sign-in";
@@ -348,9 +349,9 @@ const {
   deleteBusyIds,
   discardPrompt,
   sessionNotice,
-  archiveSession,
-  archiveSessions,
-  deleteSessions,
+  archiveSession: changeSessionArchive,
+  archiveSessions: changeSessionsArchive,
+  deleteSessions: removeSessions,
   confirmClosePane,
   confirmDiscard,
   keepSession,
@@ -368,6 +369,85 @@ const {
   },
   returnTo: returnToConversation,
 });
+type BrainAction = "archive" | "delete";
+const brainPrompt = ref<{
+  session: Session;
+  action: BrainAction;
+  impact?: { active_tickets: number; worktree_paths: number };
+  error?: string;
+}>();
+const brainActionBusy = ref(false);
+async function requestBrainAction(session: Session, action: BrainAction) {
+  if (brainPrompt.value || brainActionBusy.value) return;
+  brainPrompt.value = { session, action };
+  const prompt = brainPrompt.value;
+  try {
+    const impact = await request<NonNullable<typeof prompt.impact>>(
+      `/orchestrator/brains/${encodeURIComponent(session.id)}/impact`,
+    );
+    if (brainPrompt.value !== prompt) return;
+    if (action === "archive" && !impact.active_tickets) {
+      await finishBrainAction();
+    } else {
+      prompt.impact = impact;
+    }
+  } catch (cause) {
+    if (brainPrompt.value === prompt) prompt.error = errorMessage(cause);
+  }
+}
+async function finishBrainAction(ticketAction?: "continue" | "cancel") {
+  const prompt = brainPrompt.value;
+  if (!prompt || brainActionBusy.value) return;
+  brainActionBusy.value = true;
+  try {
+    const done =
+      prompt.action === "archive"
+        ? await changeSessionArchive(prompt.session, true, false, ticketAction)
+        : await removeSessions([prompt.session], true);
+    if (done && prompt.action === "archive") {
+      const pane = flattenPanes(layout.value.root).find(
+        item => paneString(item, "brain_session_id") === prompt.session.id,
+      );
+      if (pane) await canvas.value?.closePane(pane.id);
+    }
+    void refreshBrains().catch(() => undefined);
+    brainPrompt.value = undefined;
+  } finally {
+    brainActionBusy.value = false;
+  }
+}
+async function archiveSession(session: Session, archived: boolean) {
+  const brain = isBrain(session.id);
+  if (archived && brain) return requestBrainAction(session, "archive");
+  if ((await changeSessionArchive(session, archived)) && brain) void refreshBrains().catch(() => undefined);
+}
+async function archiveSessions(list: Session[], archived: boolean) {
+  const brains = archived ? list.filter(session => isBrain(session.id)) : [];
+  await changeSessionsArchive(
+    list.filter(session => !brains.includes(session)),
+    archived,
+  );
+  if (brains.length) await requestBrainActions(brains, "archive");
+  else if (list.some(session => isBrain(session.id))) void refreshBrains().catch(() => undefined);
+}
+async function deleteSessions(list: Session[]) {
+  const brains = list.filter(session => isBrain(session.id));
+  await removeSessions(list.filter(session => !brains.includes(session)));
+  await requestBrainActions(brains, "delete");
+}
+const pendingBrainActions: { session: Session; action: BrainAction }[] = [];
+async function requestBrainActions(list: Session[], action: BrainAction) {
+  pendingBrainActions.push(...list.map(session => ({ session, action })));
+  await nextBrainAction();
+}
+async function nextBrainAction() {
+  if (brainPrompt.value || brainActionBusy.value) return;
+  const next = pendingBrainActions.shift();
+  if (next) await requestBrainAction(next.session, next.action);
+}
+watch(brainPrompt, prompt => {
+  if (!prompt) void nextBrainAction();
+});
 let workspaceRegistryRevision = 0;
 let wasDesktop = window.innerWidth > 1100;
 /**
@@ -379,7 +459,8 @@ const mobile = useMobile();
 useKeyboardFit();
 const switcherOpen = ref(false);
 const openPanes = computed(() => flattenPanes(layout.value.root));
-const paneTitle = (pane: PaneNode) => paneDisplayTitle(pane, t);
+const paneTitle = (pane: PaneNode) =>
+  paneDisplayTitle(pane, t, sessions.value.find(session => session.id === paneString(pane, "brain_session_id"))?.title);
 function paneDetail(pane: PaneNode) {
   const session = paneSession(pane, sessions.value),
     workspace = paneWorkspace(pane, workspaces.value, sessions.value);
@@ -659,6 +740,9 @@ provide(SESSION_ACTIONS, {
   open: session => openSession(session),
   keepBusy: id => keepBusyIds.value.includes(id),
   rename: requestRenameSession,
+  archive: (session, archived) =>
+    void (archived ? requestBrainAction(session, "archive") : archiveSession(session, false)),
+  delete: session => void requestBrainAction(session, "delete"),
   environment: id => {
     environmentSessionId.value = id;
   },
@@ -1482,7 +1566,7 @@ function ticketDecision(update: TicketUpdate) {
 // Wait for the saved canvas so an approval in its selected panel does not flash a toast.
 watch([knownBrains, loading], ([brains, bootstrapping]) => {
   if (!signedIn.value || bootstrapping) return;
-  const current = ticketUpdates(brains);
+  const current = ticketUpdates(brains.filter(brain => !brain.session.archived_at));
   const { channel, watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
   ticketQueue.reconcile(current, watchedBrain);
   const updates = newTicketUpdates(
@@ -2494,6 +2578,16 @@ onUnmounted(() => {
     :session="environmentSession"
     @close="environmentSessionId = undefined"
     @saved="sessionEnvironmentSaved"
+  />
+  <BrainLifecycleDialog
+    v-if="brainPrompt"
+    :action="brainPrompt.action"
+    :name="brainPrompt.session.title"
+    :impact="brainPrompt.impact"
+    :error="brainPrompt.error"
+    :busy="brainActionBusy"
+    @close="brainPrompt = undefined"
+    @confirm="finishBrainAction"
   />
   <SessionRenameDialog
     v-if="renameSessionTarget"

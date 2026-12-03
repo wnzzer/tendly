@@ -193,6 +193,9 @@ impl ChatManager {
     fn publish(&self, id: SessionId, event: Value) {
         let _ = self.channel(id).send(event);
     }
+    pub(crate) fn session_renamed(&self, id: SessionId) {
+        self.publish(id, json!({ "type": "session_renamed" }));
+    }
     pub async fn stop(&self, id: SessionId) -> Result<()> {
         if let Some(runtime) = self.get(id) {
             runtime.stop().await;

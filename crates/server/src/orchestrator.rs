@@ -1290,6 +1290,154 @@ async fn stop_workers(state: &AppState, tickets: &[Ticket]) -> Result<Vec<Value>
     Ok(workers)
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ArchiveTickets {
+    Continue,
+    Cancel,
+}
+
+pub(crate) async fn is_brain(state: &AppState, id: SessionId) -> Result<bool, ApiError> {
+    Ok(db(state, move |store| store.session_role(id)).await?
+        == Some(tendly_domain::AgentRole::Brain))
+}
+
+async fn brain_tickets(state: &AppState, id: SessionId) -> Result<Vec<Ticket>, ApiError> {
+    db(state, move |store| {
+        let mut tickets = Vec::new();
+        for requirement in store.requirements_of(id)? {
+            tickets.extend(store.tickets_of(requirement.id)?);
+        }
+        Ok(tickets)
+    })
+    .await
+}
+
+fn active_ticket(ticket: &Ticket) -> bool {
+    matches!(ticket.stage, TicketStage::Running | TicketStage::Queued)
+}
+
+async fn brain_impact(
+    State(state): State<AppState>,
+    Path(id): Path<SessionId>,
+) -> Result<Json<Value>, ApiError> {
+    if !is_brain(&state, id).await? {
+        return Err(ApiError::missing("Super agent"));
+    }
+    let tickets = brain_tickets(&state, id).await?;
+    let active = tickets
+        .iter()
+        .filter(|ticket| active_ticket(ticket))
+        .count();
+    let paths = db(&state, move |store| {
+        let mut ids: HashSet<_> = store.agent_children(id)?.into_iter().collect();
+        ids.insert(id);
+        for ticket in tickets {
+            ids.extend(ticket.session_id);
+            ids.extend(
+                ticket
+                    .restarts
+                    .into_iter()
+                    .filter_map(|restart| restart.from_session_id),
+            );
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for session in ids {
+            if let Some(path) = store
+                .get_session(session)?
+                .and_then(|session| session.checkout_path)
+            {
+                paths.insert(path);
+            }
+        }
+        Ok(paths)
+    })
+    .await?;
+    Ok(Json(
+        json!({ "active_tickets": active, "worktree_paths": paths.len() }),
+    ))
+}
+
+pub(crate) async fn archive_brain(
+    state: &AppState,
+    id: SessionId,
+    archived: bool,
+    action: Option<ArchiveTickets>,
+) -> Result<tendly_domain::Session, ApiError> {
+    // Serialize with dispatch and inbox delivery, so a queued ticket cannot
+    // start halfway through cancellation or receive a wake after archiving.
+    let _pass = crate::scheduler::PASS.lock().await;
+    if archived {
+        let cancelled = {
+            let _change = CHANGES.lock().await;
+            let tickets = brain_tickets(state, id).await?;
+            if action.is_none() && tickets.iter().any(active_ticket) {
+                return Err(ApiError::conflict(
+                    "Choose how to handle running and queued tickets",
+                ));
+            }
+            let mut cancelled = Vec::new();
+            if matches!(action, Some(ArchiveTickets::Cancel)) {
+                for ticket in tickets {
+                    if active_ticket(&ticket) {
+                        cancelled.push(cancel_ticket(state, ticket).await?);
+                    } else if ticket.stage == TicketStage::Cancelled {
+                        cancelled.push(ticket);
+                    }
+                }
+            }
+            cancelled
+        };
+        stop_workers(state, &cancelled).await?;
+    }
+    let session = db(state, move |store| store.set_session_archived(id, archived))
+        .await?
+        .ok_or_else(|| ApiError::missing("Session"))?;
+    crate::scheduler::wake();
+    Ok(session)
+}
+
+pub(crate) async fn delete_brain(state: &AppState, id: SessionId) -> Result<(), ApiError> {
+    let _pass = crate::scheduler::PASS.lock().await;
+    db(state, move |store| store.set_session_archived(id, true))
+        .await?
+        .ok_or_else(|| ApiError::missing("Session"))?;
+    {
+        let _operations = state.operations.lock().await;
+        crate::session_routes::stop_session_locked(state, id).await?;
+    }
+    let tickets = {
+        let _change = CHANGES.lock().await;
+        let mut tickets = brain_tickets(state, id).await?;
+        for ticket in &mut tickets {
+            if active_ticket(ticket) {
+                *ticket = cancel_ticket(state, ticket.clone()).await?;
+            }
+        }
+        tickets
+    };
+    let previous: Vec<_> = tickets
+        .iter()
+        .flat_map(|ticket| {
+            ticket.restarts.iter().filter_map(move |restart| {
+                let session = restart.from_session_id?;
+                let mut previous = ticket.clone();
+                previous.session_id = Some(session);
+                Some(previous)
+            })
+        })
+        .collect();
+    stop_workers(state, &tickets).await?;
+    stop_workers(state, &previous).await?;
+    let _operations = state.operations.lock().await;
+    // A browser may have opened the conversation while workers were stopping.
+    crate::session_routes::stop_session_locked(state, id).await?;
+    if !db(state, move |store| store.delete_session(id)).await? {
+        return Err(ApiError::missing("Session"));
+    }
+    Ok(())
+}
+
 fn stopped_note(checkout: Option<&str>) -> String {
     match checkout {
         Some(path) => format!("Worker stopped; its work directory is kept at {path}"),
@@ -1370,6 +1518,7 @@ pub fn routes() -> Router<AppState> {
             "/api/orchestrator/brains",
             get(list_brains).post(create_brain),
         )
+        .route("/api/orchestrator/brains/{id}/impact", get(brain_impact))
         .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
@@ -1571,6 +1720,7 @@ async fn restart(
         }
         RestartClaim(id)
     };
+    let _pass = crate::scheduler::PASS.lock().await;
     let ticket = ticket_record(state, id).await?;
     if ticket.stage != TicketStage::Running {
         return Err(ApiError::conflict(format!(
@@ -3069,12 +3219,16 @@ async fn reads_running(state: &AppState, ticket: &Ticket) -> Result<bool, ApiErr
 /// workspace lists leave out.
 async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let settings = crate::scheduler::settings(&state);
-    let ids = db(&state, |store| {
-        store.sessions_with_role(tendly_domain::AgentRole::Brain)
+    let (ids, archived_ids) = db(&state, |store| {
+        use tendly_domain::AgentRole;
+        Ok((
+            store.sessions_with_role(AgentRole::Brain, false)?,
+            store.sessions_with_role(AgentRole::Brain, true)?,
+        ))
     })
     .await?;
     let mut managed_sessions = db(&state, |store| {
-        store.sessions_with_role(tendly_domain::AgentRole::Verifier)
+        store.sessions_with_role(tendly_domain::AgentRole::Verifier, false)
     })
     .await?;
     let mut brains = Vec::new();
@@ -3200,7 +3354,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
     managed_sessions.sort();
     managed_sessions.dedup();
     Ok(Json(
-        json!({ "brains": brains, "managed_session_ids": managed_sessions }),
+        json!({ "brains": brains, "archived_brain_ids": archived_ids, "managed_session_ids": managed_sessions }),
     ))
 }
 

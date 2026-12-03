@@ -3028,6 +3028,16 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Idle, no report": "空闲 · 未汇报",
   "Nothing waits for you": "没有等你处理的事",
   "Nothing is running": "没有在运行的工单",
+  "Archive super agent": "归档超级 agent",
+  "Delete super agent": "删除超级 agent",
+  "This permanently deletes the super agent, its requirements and ticket ledger.":
+    "超级 agent 及其需求和工单账本将永久删除，无法恢复。",
+  "Running workers will be stopped.": "运行中的 worker 将停止。",
+  "Worktrees, branches and uncommitted changes stay on disk ({count} worktree paths).":
+    "工作树、分支和未提交的改动将保留在磁盘上（共 {count} 个工作树路径）。",
+  "{count} tickets are still running or queued.": "还有 {count} 张工单正在运行或排队。",
+  "Keep running": "继续跑",
+  "Cancel all and archive": "全部取消后归档",
   "More actions": "更多操作",
   Deliverable: "交付",
   Code: "代码",

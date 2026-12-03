@@ -185,7 +185,7 @@ struct Failed {
 static FAILED: Mutex<Option<HashMap<TicketId, Failed>>> = Mutex::new(None);
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// One pass at a time.
-static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn failed<T>(use_it: impl FnOnce(&mut HashMap<TicketId, Failed>) -> T) -> T {
     use_it(
@@ -713,6 +713,12 @@ async fn deliver(state: &AppState) -> Result<(), ApiError> {
         if !crate::agent::live(state, brain)
             || !state.chats.get(brain).is_some_and(|chat| chat.idle())
         {
+            continue;
+        }
+        let Some(session) = db(state, move |store| store.get_session(brain)).await? else {
+            continue;
+        };
+        if session.archived_at.is_some() {
             continue;
         }
         let pending = db(state, move |store| store.pending_reports(brain, BATCH)).await?;

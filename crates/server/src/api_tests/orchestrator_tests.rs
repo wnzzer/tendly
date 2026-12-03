@@ -2668,3 +2668,173 @@ async fn restart_below_the_reserve_queues_then_resumes_in_the_original_checkout(
     assert_eq!(resumed["endpoint_id"], endpoint.to_string());
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn brain_renames_from_the_web_and_its_own_tool() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let path = format!("/api/sessions/{brain}");
+    let (status, updated) =
+        call(f.app(), "PATCH", &path, json!({"title": "Web coordinator"})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["title"], "Web coordinator");
+    let renamed = agent_call(
+        &f,
+        &token,
+        "tendly_session",
+        json!({"action": "rename", "title": "Project coordinator"}),
+    )
+    .await;
+    assert_eq!(renamed["isError"], false, "{renamed}");
+    let (_, listed) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    assert_eq!(
+        listed["brains"][0]["session"]["title"],
+        "Project coordinator"
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn archived_brain_can_keep_workers_and_receive_pending_reports_after_restore() {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, _) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let archive = format!("/api/sessions/{brain}/archive");
+    let (status, _) = call(f.app(), "PATCH", &archive, json!({"archived": true})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, archived) = call(
+        f.app(),
+        "PATCH",
+        &archive,
+        json!({"archived": true, "ticket_action": "continue"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert!(archived["archived_at"].is_string());
+    let (_, listed) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    assert_eq!(listed["brains"], json!([]));
+    assert_eq!(listed["archived_brain_ids"], json!([brain]));
+    assert!(crate::agent::live(&f.state, worker));
+    let reported = agent_call(
+        &f,
+        &token_of(&f, worker),
+        "tendly_report",
+        json!({"state": "ready", "summary": "Finished while archived"}),
+    )
+    .await;
+    assert_eq!(reported["isError"], false, "{reported}");
+    crate::scheduler::pass(&f.state).await;
+    assert!(!f.state.store.pending_reports(brain, 10).unwrap().is_empty());
+    assert_eq!(
+        view_of(&f, &requirement).await["tickets"][0]["stage"],
+        "review"
+    );
+
+    let (status, restored) = call(f.app(), "PATCH", &archive, json!({"archived": false})).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert!(restored["archived_at"].is_null());
+    wait_told(&f, brain, "Finished while archived").await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn archiving_with_cancellation_stops_the_worker_and_cancels_queued_tickets() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, _) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "code"),
+            ticket(&f, "B", &["A"], "code")
+        ]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(view["tickets"][1]["stage"], "queued");
+    let (status, impact) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/brains/{brain}/impact"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{impact}");
+    assert_eq!(impact["active_tickets"], 2);
+    let (status, archived) = call(
+        f.app(),
+        "PATCH",
+        &format!("/api/sessions/{brain}/archive"),
+        json!({"archived": true, "ticket_action": "cancel"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert!(archived["archived_at"].is_string());
+    assert!(!crate::agent::live(&f.state, worker));
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "cancelled");
+    assert_eq!(view["tickets"][1]["stage"], "cancelled");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_a_brain_stops_its_worker_and_keeps_the_dirty_worktree() {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, _) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let checkout = std::path::Path::new(view["tickets"][0]["checkout_path"].as_str().unwrap());
+    let branch = view["tickets"][0]["checkout_branch"].as_str().unwrap();
+    let change = checkout.join("unfinished.txt");
+    std::fs::write(&change, "uncommitted work").unwrap();
+    let (_, impact) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/brains/{brain}/impact"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(impact["worktree_paths"], 1);
+    assert!(crate::agent::live(&f.state, worker));
+
+    let (status, deleted) = call(
+        f.app(),
+        "DELETE",
+        &format!("/api/sessions/{brain}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert!(f.state.store.get_session(brain).unwrap().is_none());
+    assert!(!crate::agent::live(&f.state, worker));
+    assert!(f.state.store.get_session(worker).unwrap().is_some());
+    let requirement = requirement.parse().unwrap();
+    assert!(f.state.store.requirement(requirement).unwrap().is_none());
+    assert!(f.state.store.tickets_of(requirement).unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(change).unwrap(), "uncommitted work");
+    git(
+        checkout,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    );
+    f.state.chats.shutdown().await;
+}

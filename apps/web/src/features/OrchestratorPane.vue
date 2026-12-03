@@ -5,6 +5,7 @@
  * waits for the person above it, and the tickets in a drawer beside it.
  * State stays in compact rows the conversation cannot wash away.
  */
+import { SESSION_ACTIONS } from "./session-actions-context";
 import TicketDetails from "./TicketDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { profileUsable } from "./profile-preferences";
@@ -98,6 +99,7 @@ const emit = defineEmits<{
   ];
 }>();
 const { t } = useI18n();
+const sessionActions = inject(SESSION_ACTIONS);
 
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
 const views = ref<RequirementView[]>([]);
@@ -878,6 +880,18 @@ async function setUp() {
               <button type="button" role="menuitem" @click="((moreOpen = false), emit('renameRequest', brain.id))">
                 <span class="orch-menu-check" />{{ t("Rename") }}
               </button>
+              <template v-if="sessionActions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  @click="((moreOpen = false), sessionActions.archive(brain, !brain.archived_at))"
+                >
+                  <span class="orch-menu-check" />{{ t(brain.archived_at ? "Restore" : "Archive") }}
+                </button>
+                <button type="button" role="menuitem" @click="((moreOpen = false), sessionActions.delete(brain))">
+                  <span class="orch-menu-check" />{{ t("Delete session…") }}
+                </button>
+              </template>
               <p class="orch-menu-note">{{ t("{keys} to move · no approve-all", { keys: MOVE_KEYS }) }}</p>
             </div>
           </div>

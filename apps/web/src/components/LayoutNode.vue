@@ -4,7 +4,7 @@ import type { LayoutNode, LeafPaneKind, PaneNode, SplitDirection } from "@tendly
 import type { ProviderKind } from "@tendly/protocol";
 import { isPaneNode, normalizeRatio, snapRatio, SPLIT_GAP, type DockPosition } from "../layout/layout-engine";
 import { dockPosition, keyedRatio, keyedTab, splitGrid, tabsAround } from "../features/layout-node";
-import { paneDisplayTitle } from "../features/pane-context";
+import { paneDisplayTitle, paneString } from "../features/pane-context";
 import { useI18n } from "../i18n";
 import TabIcon from "../features/TabIcon.vue";
 import { shortcutHint } from "../features/palette-items";
@@ -217,7 +217,10 @@ function tabStatus(pane: PaneNode) {
   const status = typeof id === "string" ? sessionStatuses[id] : undefined;
   return status === "waiting" || status === "running" || status === "starting" ? status : undefined;
 }
-const titleFor = (pane: PaneNode) => paneDisplayTitle(pane, t);
+const titleFor = (pane: PaneNode) => {
+  const brainId = paneString(pane, "brain_session_id");
+  return paneDisplayTitle(pane, t, brainId ? sessionActions?.session(brainId)?.title : undefined);
+};
 /** A branch only when the view has one of its own -- a session's worktree,
  * or a file or Git pane opened in one. One in the workspace directory shares
  * the branch the status bar already names. */

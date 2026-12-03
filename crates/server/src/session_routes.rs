@@ -385,6 +385,7 @@ pub(super) async fn stop_session_locked(state: &AppState, id: SessionId) -> Resu
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionArchivePatch {
     archived: bool,
+    ticket_action: Option<crate::orchestrator::ArchiveTickets>,
 }
 
 #[derive(Deserialize)]
@@ -400,11 +401,11 @@ pub(super) async fn update_session_title(
 ) -> Result<Json<Session>> {
     session_record(&state, id).await?;
     let title = bounded_name(&input.title)?;
-    Ok(Json(
-        db(&state, move |store| store.update_session_title(id, &title))
-            .await?
-            .ok_or_else(|| ApiError::missing("Session"))?,
-    ))
+    let session = db(&state, move |store| store.update_session_title(id, &title))
+        .await?
+        .ok_or_else(|| ApiError::missing("Session"))?;
+    state.chats.session_renamed(id);
+    Ok(Json(session))
 }
 
 /// Promote a temporary session to a permanent one. Deliberately one-way: an
@@ -427,6 +428,10 @@ pub(super) async fn discard_session(
     State(state): State<AppState>,
     Path(id): Path<SessionId>,
 ) -> Result<Json<serde_json::Value>> {
+    if crate::orchestrator::is_brain(&state, id).await? {
+        crate::orchestrator::delete_brain(&state, id).await?;
+        return Ok(Json(serde_json::json!({ "id": id })));
+    }
     let _guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;
     if !session.ephemeral && session.archived_at.is_none() {
@@ -456,6 +461,12 @@ pub(super) async fn update_session_archive(
     Path(id): Path<SessionId>,
     Json(input): Json<SessionArchivePatch>,
 ) -> Result<Json<Session>> {
+    if crate::orchestrator::is_brain(&state, id).await? {
+        return Ok(Json(
+            crate::orchestrator::archive_brain(&state, id, input.archived, input.ticket_action)
+                .await?,
+        ));
+    }
     let session = db(&state, move |store| {
         store.set_session_archived(id, input.archived)
     })

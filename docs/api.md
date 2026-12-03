@@ -73,6 +73,13 @@ A held-up ticket stays `running` and gets `stall`: `{kind,reason,detail?,session
 
 `brains` is what the sidebar's super agent entry shows: per brain, its tickets running, what waits for the person (a draft plan, a ticket in review, a failed start, a worker that asks, is stuck or held up, waits for an approval), its open requirements, and the sessions it owns, which workspace lists leave out unless the person shows them. Brain creation takes no workspace. New brains run in a neutral directory under the Tendly data directory. Existing brain sessions keep their launch directories.
 
+#### Super agent session management
+
+- `PATCH /api/sessions/{id}` accepts `{"title":"New name"}`. A super agent can also rename itself with `tendly_session` using `{"action":"rename","title":"New name"}`.
+- `GET /api/orchestrator/brains/{id}/impact` returns `active_tickets` (running and queued tickets) and `worktree_paths` (distinct worktree paths recorded on the brain and its associated sessions).
+- `PATCH /api/sessions/{id}/archive` accepts `{"archived":true,"ticket_action":"continue"}` or `ticket_action: "cancel"`. The server returns 409 if there are active tickets and the action is omitted. The cancel action stops those workers. Archiving defers automatic report delivery to the brain. Send `{"archived":false}` to restore the session and resume delivery. The brain list returns active entries in `brains` and archived session IDs in `archived_brain_ids`.
+- `DELETE /api/sessions/{id}` permanently deletes a super agent. It stops the workers before cascading deletion to requirements and tickets. Worker sessions, worktrees, branches and uncommitted changes stay on disk.
+
 In `tendly_ticket plan`, `add` and `update`, `workspace` accepts a registered workspace name or id. Omission selects the only workspace when exactly one exists. Multi-workspace requests must name one and receive the available choices if they omit it. The ledger stores the resolved `tickets[].workspace_id`. Requirement-level `command` and `file` conditions accept `workspace` using the same rules and store its resolved id there. `depends_on` accepts a local ticket key or the id of a ticket in any requirement owned by the same brain.
 
 The person's views of a requirement add to each ticket with a worker its `last_report`, `unreported` and `activity`, and once it has one its `verifier_session_id` and `verifier_activity`. The canvas pane kind `orchestrator` shows a brain (`metadata.brain_session_id`, which must have role brain) and optionally one `requirement_id`.
