@@ -124,7 +124,11 @@ const notes = computed(() => {
     ...new Set(
       [
         ticket.start_error,
-        need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length) ? need.text : "",
+        need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
+          ? need.text === ticket.watchdog_warning
+            ? t(need.text)
+            : need.text
+          : "",
         selected.value?.usable === false ? selected.value.reason_text : "",
         reserve?.message || (reserve?.unknown ? t("Quota unknown") : ""),
         ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : "",
@@ -194,7 +198,14 @@ onMounted(() => dialog.value?.showModal());
         <div class="td-state">
           <span :class="['td-dot', status.tone]" />
           <b :class="['td-st', status.tone]">{{ t(status.label) }}</b>
-          <span class="td-ago">{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span>
+          <span v-if="ticket.last_progress_at" class="td-ago">
+            {{
+              t("Last progress {n} min ago", {
+                n: String(Math.max(0, Math.floor((now - Date.parse(ticket.last_progress_at)) / 60000))),
+              })
+            }}
+          </span>
+          <span v-else class="td-ago">{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</span>
         </div>
         <p v-for="note in notes" :key="note" class="td-note">{{ note }}</p>
         <slot name="permissions" />

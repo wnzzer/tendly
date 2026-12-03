@@ -960,6 +960,18 @@ pub fn reports_message_with_failures(
             state = item.report.state.as_str(),
             summary = item.report.summary,
         );
+        if item
+            .report
+            .summary
+            .starts_with(crate::worker_watchdog::NOTICE)
+            && let Some(detail) = &item.report.detail
+        {
+            let end = detail.floor_char_boundary(detail.len().min(900));
+            line.push_str(&format!("\n  {}", &detail[..end]));
+            if end < detail.len() {
+                line.push_str("… (full evidence in the report)");
+            }
+        }
         if let Some(worktree) = item
             .checkout_path
             .as_deref()

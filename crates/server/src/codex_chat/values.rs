@@ -116,6 +116,7 @@ pub(super) fn item_status(item: &Value) -> &'static str {
     let status = item.get("status").and_then(Value::as_str);
     if matches!(status, Some("failed" | "declined" | "cancelled"))
         || item.get("success") == Some(&Value::Bool(false))
+        || item["exitCode"].as_i64().is_some_and(|code| code != 0)
     {
         "failed"
     } else if status == Some("inProgress") {

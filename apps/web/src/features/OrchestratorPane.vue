@@ -410,6 +410,7 @@ const ATTENTION: Record<AttentionItem["kind"], { mark: string; tone: string; lab
   plan: { mark: "▤", tone: "wait", label: "Plan to approve" },
   ready: { mark: "✓", tone: "wait", label: "Waiting for your review" },
   stuck: { mark: "!", tone: "danger", label: "Stuck" },
+  watchdog: { mark: "!", tone: "wait", label: "Worker progress" },
 };
 const DELIVERABLE: Record<Deliverable, string> = {
   code: "Code",
@@ -950,9 +951,11 @@ async function setUp() {
                     : t(
                         item.kind === "held" && item.ticket?.base_error
                           ? "Base unavailable"
-                          : ATTENTION[item.kind].label,
+                          : item.kind === "watchdog"
+                            ? item.text
+                            : ATTENTION[item.kind].label,
                       )
-                }}</span><template v-if="item.kind !== 'plan' && item.text">
+                }}</span><template v-if="item.kind !== 'plan' && item.kind !== 'watchdog' && item.text">
                   ·
                   <InlineFileText :text="oneLine(item.text)" :open-file="refFor(item.ticket)" /></template
               ></span>

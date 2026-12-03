@@ -288,8 +288,13 @@ pub(super) async fn handle_event(
                     runtime.quota_exhausted.store(false, Ordering::Release);
                 }
                 *runtime.last_turn_ended.lock().unwrap() = Some(chrono::Utc::now());
+                // Commit the terminal event before the runtime appears idle.
+                // A watchdog scan can otherwise see a dangling turn during completion.
+                persist(state, id, event.clone()).await?;
                 runtime.busy.store(false, Ordering::Release);
                 crate::agent_roles::turn_ended(state, id, runtime, status).await;
+                crate::scheduler::wake();
+                return Ok(());
             }
             _ => return Err(ApiError::bad("Invalid turn state")),
         },

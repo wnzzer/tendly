@@ -104,6 +104,8 @@ export interface QuotaReserve {
 }
 
 export interface Ticket {
+  last_progress_at?: string | null;
+  watchdog_warning?: string | null;
   approvals?: PermissionRequest[];
   permission_mode?: string;
   id: string;
@@ -347,7 +349,8 @@ export const checkTicket = (id: string, index: number, met: boolean) =>
  * plan, work to accept, a stuck worker. A worker whose turn ended without a
  * report is not one: Tendly reminds it and the brain follows it up.
  */
-export type AttentionKind = "start_failed" | "held" | "reserve" | "question" | "approval" | "plan" | "ready" | "stuck";
+export type AttentionKind =
+  "start_failed" | "held" | "reserve" | "question" | "approval" | "plan" | "ready" | "stuck" | "watchdog";
 const ATTENTION_ORDER: readonly AttentionKind[] = [
   "start_failed",
   "held",
@@ -357,6 +360,7 @@ const ATTENTION_ORDER: readonly AttentionKind[] = [
   "plan",
   "ready",
   "stuck",
+  "watchdog",
 ];
 
 export interface AttentionItem {
@@ -394,6 +398,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (report?.state === "waiting") return { kind: "question", text: report.question ?? report.summary };
   if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
   if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };
+  if (ticket.watchdog_warning) return { kind: "watchdog", text: ticket.watchdog_warning };
   return undefined;
 }
 
@@ -423,13 +428,20 @@ const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string 
   plan: { tone: "wait", label: "Plan to approve" },
   ready: { tone: "wait", label: "Waiting for your review" },
   stuck: { tone: "danger", label: "Stuck" },
+  watchdog: { tone: "wait", label: "Worker progress" },
 };
 export function ticketStatus(ticket: Ticket): TicketStatus {
   const need = ticketAttention(ticket);
   if (need) {
     const status = ATTENTION_STATUS[need.kind];
     const label = need.kind === "held" && ticket.base_error ? "Base unavailable" : status.label;
-    return { ...status, label, waiting: true, running: need.kind === "reserve" && ticket.stage === "running" };
+    return {
+      ...status,
+      label: need.kind === "watchdog" ? need.text : label,
+      waiting: true,
+      running:
+        (need.kind === "reserve" && ticket.stage === "running") || (need.kind === "watchdog" && isWorking(ticket)),
+    };
   }
   const quiet = (label: string, tone: TicketTone = "idle") => ({ tone, label, waiting: false, running: false });
   switch (ticket.stage) {

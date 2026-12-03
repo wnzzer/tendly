@@ -292,3 +292,12 @@ Native compaction controls how the client carries those instructions forward.
 After a compaction, the brain can call `list` to get edits made since launch.
 It also uses `list` when starting work in a new workspace. Worker prompts
 contain only the notes the brain includes in the ticket.
+### Worker 进展巡检
+
+服务每 120 秒巡检运行中的工单。完成的客户端回复、成功的工具调用、完成的回合、worker 汇报以及 Git HEAD 或工作区变化都可更新最后进展。工单详情显示距上次进展的分钟数。
+
+会话已停或客户端空闲，而记录中的最后一轮仍在运行时，Tendly 将旧回合标为中断，并自动发一次续做消息，请 worker 检查 `git status` 和 `git log`。续做尝试按 worker 会话持久化。尝试后持续无进展达到阈值时，工单显示受阻。等待批准的会话跳过卡住判定。
+
+默认 20 分钟无进展、同一命令连续失败 3 次，或独立工作树中至少 50% 的改动路径超出工单 scope，会在「等你处理」显示提示。scope 项按仓库相对路径匹配文件或目录。共享工作区的 Git 变化可更新活性，跑偏判定只使用独立工作树。大脑通过现有汇报队列收到提醒和证据，包括无进展时长、近期事件摘要及 scope 外文件。巡检不会终止 worker。
+
+可通过服务环境变量配置 `TENDLY_WATCHDOG_INTERVAL_SECS`、`TENDLY_WATCHDOG_PROGRESS_SECS`、`TENDLY_WATCHDOG_FAILURES` 和 `TENDLY_WATCHDOG_OUTSIDE_PERCENT`。

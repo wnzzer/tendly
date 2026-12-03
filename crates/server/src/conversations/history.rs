@@ -126,7 +126,8 @@ async fn get_conversation(
     ))
 }
 
-pub async fn persist(state: &AppState, id: SessionId, event: Value) -> Result<()> {
+pub async fn persist(state: &AppState, id: SessionId, mut event: Value) -> Result<()> {
+    event["recorded_at"] = json!(chrono::Utc::now());
     let event = db(state, move |s| s.append_conversation_event(id, event)).await?;
     state.chats.publish(id, event);
     Ok(())
