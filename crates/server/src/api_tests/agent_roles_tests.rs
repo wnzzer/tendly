@@ -641,7 +641,7 @@ async fn a_worker_can_show_only_files_and_views_inside_its_own_worktree() {
     assert_eq!(event["target"]["exact"], true);
 
     // 3. Out-of-bounds, symlink escape, protected, directory, and missing paths are refused cleanly.
-    let mut refused_paths = vec![
+    let refused_paths = vec![
         "../repo/README.md".to_owned(),
         "shots/../../outside.txt".to_owned(),
         repo.join("README.md").to_str().unwrap().to_owned(),
@@ -656,12 +656,11 @@ async fn a_worker_can_show_only_files_and_views_inside_its_own_worktree() {
         "shots".to_owned(),
         ".".to_owned(),
         "shots/missing.png".to_owned(),
+        #[cfg(unix)]
+        "leak.md".to_owned(),
+        #[cfg(unix)]
+        "dangling.png".to_owned(),
     ];
-    #[cfg(unix)]
-    {
-        refused_paths.push("leak.md".to_owned());
-        refused_paths.push("dangling.png".to_owned());
-    }
     for bad in refused_paths {
         let result = agent_call(&f, &token, "tendly_show", json!({"file": bad})).await;
         assert_eq!(

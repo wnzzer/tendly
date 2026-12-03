@@ -771,7 +771,7 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
     assert_eq!(code, StatusCode::OK, "{set}");
     assert_eq!(set["check_timeout_secs"], 1);
 
-    let mut checks = vec![
+    let checks = vec![
         json!({ "label": "Cmd ok", "kind": "command", "run": "echo cmd-passed-tail" }),
         json!({ "label": "Cmd fail", "kind": "command", "run": "echo cmd-failed-tail >&2; exit 3" }),
         json!({ "label": "File ok", "kind": "file", "path": "present.txt" }),
@@ -779,10 +779,9 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
         json!({ "label": "File traversal", "kind": "file", "path": "../outside-secret.txt" }),
         json!({ "label": "File absolute", "kind": "file", "path": outside.to_str().unwrap() }),
         json!({ "label": "Cmd timeout", "kind": "command", "run": "sleep 5" }),
+        #[cfg(unix)]
+        json!({ "label": "File symlink escape", "kind": "file", "path": "escape-link.txt" }),
     ];
-    #[cfg(unix)]
-    checks
-        .push(json!({ "label": "File symlink escape", "kind": "file", "path": "escape-link.txt" }));
 
     let planned = tool_text(
         &agent_call(
