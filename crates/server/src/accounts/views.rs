@@ -51,6 +51,8 @@ pub(super) fn initial_view(state: &AppState, record: &AccountRecord) -> Result<A
         guidance,
         reset_outcome: None,
         usage: None,
+        quota_refresh: None,
+        exhausted: None,
     })
 }
 /// A successful usage reading, kept in Tendly's own account directory. The
@@ -121,5 +123,6 @@ pub(super) fn view(state: &AppState, id: Uuid) -> Result<AccountView> {
         usage.source = cached.source;
         usage.retained_checked_at = Some(cached.checked_at);
     }
+    annotate(state, id, &mut view);
     Ok(view)
 }

@@ -387,6 +387,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     model_catalog::warm(state.clone());
     price_list::spawn_refresh(state.state_dir.clone());
     scheduler::spawn(state.clone());
+    accounts::spawn_refresher(state.clone());
     if let Some(metrics) = state.metrics.clone() {
         resources::spawn_recorder(state.clone(), metrics);
     }

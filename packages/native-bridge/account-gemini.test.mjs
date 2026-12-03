@@ -28,6 +28,18 @@ test("agy's quota fills the account's windows from its Gemini models", () => {
   assert.deepEqual(parseQuota(""), {});
 });
 
+test("a window agy has not started reports no reset time rather than 1970", () => {
+  const limits = parseQuota(
+    [
+      "Gemini Models\tWeekly Limit Remaining\t23%\t2026-12-08T06:23:25Z",
+      "Gemini Models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+    ].join("\n"),
+  );
+  assert.equal(limits.primary.used_percent, 0);
+  assert.equal(limits.primary.resets_at, undefined);
+  assert.equal(limits.secondary.used_percent, 77);
+});
+
 test("a sign-in is read by its email only, and a missing or broken one is signed out", async () => {
   const home = await mkdtemp(join(tmpdir(), "tendly-gemini-account-"));
   try {

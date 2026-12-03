@@ -721,7 +721,7 @@ pub async fn usage(state: &AppState, caller: Caller) -> Result<Value, ApiError> 
             json!({ "known": false, "why": "Quota is known only for official accounts managed in Tendly, not API-key endpoints." }),
         );
     };
-    Ok(
-        json!({ "known": true, "account": account.name, "plan": account.plan, "checked_at": account.checked_at, "usage": account.usage }),
-    )
+    let mut quota = crate::accounts::quota_summary(&account);
+    quota["known"] = json!(true);
+    Ok(quota)
 }

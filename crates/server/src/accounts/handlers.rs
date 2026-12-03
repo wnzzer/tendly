@@ -329,13 +329,35 @@ pub(super) async fn refresh(
     } else {
         None
     };
-    run_operation(
-        &state,
+    if input.refresh_token {
+        run_operation(
+            &state,
+            record,
+            json!({"action":"read","refresh_token":true}),
+        )
+        .await?;
+        return Ok(Json(view(&state, id)?));
+    }
+    read_locked(&state, record).await.map(Json)
+}
+/// Read the account's state, which for Codex carries its quota, and note how
+/// the check went. The caller holds the account's operation lock.
+pub(super) async fn read_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
+    let (id, provider) = (record.id, record.provider);
+    if let Err(error) = run_operation(
+        state,
         record,
-        json!({"action":"read","refresh_token":input.refresh_token}),
+        json!({"action":"read","refresh_token":false}),
     )
-    .await?;
-    Ok(Json(view(&state, id)?))
+    .await
+    {
+        note_attempt(state, id, provider, Err(&error.message));
+        return Err(error);
+    }
+    let mut current = view(state, id)?;
+    note_attempt(state, id, provider, Ok(&current));
+    annotate(state, id, &mut current);
+    Ok(current)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -505,11 +527,19 @@ pub(super) async fn usage(
         )));
     }
     ensure_not_pending(&state, id)?;
-    let previous = view(&state, id).ok();
-    // An explicit request only. Nothing here polls, caches or infers usage, and
-    // no credential or private endpoint is touched.
-    run_operation(&state, record, json!({"action":"usage"})).await?;
-    let mut current = view(&state, id)?;
+    usage_locked(&state, record).await.map(Json)
+}
+/// Ask the account's client for its usage, keep a good reading, and note how
+/// the check went. Used by an explicit check and by the background refresher
+/// (refresh.rs); the caller holds the account's operation lock.
+pub(super) async fn usage_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
+    let (id, provider) = (record.id, record.provider);
+    let previous = view(state, id).ok();
+    if let Err(error) = run_operation(state, record, json!({"action":"usage"})).await {
+        note_attempt(state, id, provider, Err(&error.message));
+        return Err(error);
+    }
+    let mut current = view(state, id)?;
     // Distinguish "capture is turned off" from "nothing captured yet" so the
     // page can say which one it is instead of asking for a session that would
     // never record anything.
@@ -532,7 +562,7 @@ pub(super) async fn usage(
         && (limits.primary.is_some() || limits.secondary.is_some())
     {
         write_usage_cache(
-            &state,
+            state,
             id,
             &CachedUsage {
                 limits,
@@ -547,8 +577,10 @@ pub(super) async fn usage(
             },
         );
     }
-    retain_previous_usage(&mut current, previous.or_else(|| cached_view(&state, id)));
-    Ok(Json(current))
+    retain_previous_usage(&mut current, previous.or_else(|| cached_view(state, id)));
+    note_attempt(state, id, provider, Ok(&current));
+    annotate(state, id, &mut current);
+    Ok(current)
 }
 /// The stored reading as a stand-in previous view, so a refused query can fall
 /// back to it even when this process has never served a successful one.

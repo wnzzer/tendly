@@ -46,7 +46,8 @@ export function parseQuota(output) {
       used_percent: Math.round((100 - remaining) * 100) / 100,
       window_minutes: window.minutes,
       window_kind: window.kind,
-      ...(Number.isFinite(resets) ? { resets_at: Math.floor(resets / 1000) } : {}),
+      // A window not yet started reports the epoch itself as its reset time.
+      ...(Number.isFinite(resets) && resets > 0 ? { resets_at: Math.floor(resets / 1000) } : {}),
     };
   }
   const [first] = groups.values();

@@ -24,21 +24,33 @@ onMounted(() => {
 onBeforeUnmount(() => clearInterval(timer));
 
 const row = computed(() => balanceFor(props.profileId));
-const quota = computed(() => {
+const account = computed(() => {
   const account = row.value ? undefined : accountFor(props.profileId);
-  return account && !preferences.value.hidden_account_quotas?.includes(account.id)
-    ? accountQuota(account, now.value)
-    : undefined;
+  return account && !preferences.value.hidden_account_quotas?.includes(account.id) ? account : undefined;
+});
+const quota = computed(() => (account.value ? accountQuota(account.value, now.value) : undefined));
+/** The account was refused for quota, or shows a window used up, until its reset. */
+const exhausted = computed(() => {
+  const marked = account.value?.exhausted;
+  return marked && (!marked.resets_at || Date.parse(marked.resets_at) > now.value) ? marked : undefined;
 });
 /** An allowance reads like a remaining-percentage balance, so both share one look and the same thresholds. */
 const reading = computed<BalanceReading | null>(
   () =>
     row.value?.reading ??
-    (quota.value ? { value: String(quota.value.remaining), unit: { kind: "percentage" }, checked_at: "" } : null),
+    (quota.value || exhausted.value
+      ? {
+          value: String(exhausted.value ? 0 : quota.value!.remaining),
+          unit: { kind: "percentage" },
+          checked_at: "",
+        }
+      : null),
 );
 const busy = computed(() => !!row.value && balances.busy.includes(row.value.id));
-const stale = computed(
-  () => !!row.value && balanceIsStale(reading.value, row.value.stale || !!row.value.error, now.value),
+const stale = computed(() =>
+  row.value
+    ? balanceIsStale(reading.value, row.value.stale || !!row.value.error, now.value)
+    : !exhausted.value && !!account.value?.quota_refresh?.stale,
 );
 const windowName = computed(() => {
   if (!quota.value) return "";
@@ -46,13 +58,27 @@ const windowName = computed(() => {
   return t(name.key, name.values);
 });
 const title = computed(() => {
-  if (quota.value) {
-    const name = quotaWindowTitle(quota.value.slot, quota.value.limit),
-      resets = accountResetDate(quota.value.limit.resets_at);
-    return [
-      `${t(name.key, name.values)} · ${t("{percent}% left", { percent: quota.value.remaining })}`,
-      ...(resets ? [t("Resets {time}", { time: resets.toLocaleString(locale.value) })] : []),
-    ].join("\n");
+  if (quota.value || exhausted.value) {
+    const lines: string[] = [];
+    if (exhausted.value) {
+      const back = exhausted.value.resets_at ? new Date(exhausted.value.resets_at) : undefined;
+      lines.push(
+        back
+          ? t("Quota used up; it comes back {time}.", { time: back.toLocaleString(locale.value) })
+          : t("Quota used up."),
+      );
+    }
+    if (quota.value) {
+      const name = quotaWindowTitle(quota.value.slot, quota.value.limit),
+        resets = accountResetDate(quota.value.limit.resets_at);
+      lines.push(`${t(name.key, name.values)} · ${t("{percent}% left", { percent: quota.value.remaining })}`);
+      if (resets) lines.push(t("Resets {time}", { time: resets.toLocaleString(locale.value) }));
+    }
+    const refresh = account.value?.quota_refresh;
+    if (refresh?.figures_checked_at)
+      lines.push(t("Checked {time}", { time: new Date(refresh.figures_checked_at).toLocaleString(locale.value) }));
+    if (refresh?.stale) lines.push(refresh.last_error ? t(refresh.last_error) : t("Outdated"));
+    return lines.join("\n");
   }
   if (!row.value || !reading.value) return "";
   const lines = [
@@ -67,7 +93,9 @@ const title = computed(() => {
 
 <template>
   <span v-if="reading" :class="['balance-badge', balanceLevel(reading), { stale, busy }]" :title="title">{{
-    windowName ? `${windowName} ${balanceShort(reading, locale, compact)}` : balanceShort(reading, locale, compact)
+    windowName && !exhausted
+      ? `${windowName} ${balanceShort(reading, locale, compact)}`
+      : balanceShort(reading, locale, compact)
   }}</span>
 </template>
 

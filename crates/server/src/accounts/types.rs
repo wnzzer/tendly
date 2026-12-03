@@ -58,7 +58,7 @@ pub struct Capabilities {
     pub logout: bool,
     /// A user-triggered usage check exists without making Tendly the OAuth
     /// owner. Claude usage is read from the official native credential context
-    /// or the optional local status-line capture, never polled automatically.
+    /// or the optional local status-line capture, checked on a timer only for an account the user turned automatic checks on for (refresh.rs).
     #[serde(default)]
     pub usage: bool,
 }
@@ -116,7 +116,7 @@ pub struct ResetCreditDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
-/// Where a Claude usage figure came from. Queries are explicit and the value
+/// Where a Claude usage figure came from. Queries are explicit or opted in and the value
 /// remains a bounded display snapshot; it can be absent, stale, or older than
 /// a reset.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ pub struct UsageView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Present when the provider asked us to wait before querying again. It is
-    /// a hint for the page, never a timer Tendly acts on by itself.
+    /// a hint for the page; the background refresher (refresh.rs) waits at least this long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
     /// Set when a transient failure kept the figures from the previous check
@@ -176,6 +176,13 @@ pub struct AccountView {
     /// credentials — those are rejected on the way in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    /// How current the quota figures are and when they are next checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_refresh: Option<QuotaRefresh>,
+    /// Set while the account has nothing left: a session was refused for
+    /// quota, or a window shows fully used and not yet reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<Exhaustion>,
 }
 #[derive(Deserialize)]
 pub(super) struct BridgeView {

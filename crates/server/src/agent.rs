@@ -549,9 +549,7 @@ pub(crate) async fn list(
                 view["quota"] = accounts
                     .iter()
                     .find(|account| account.profile_id == profile.id)
-                    .map_or(Value::Null, |account| {
-                        json!({ "account": account.name, "plan": account.plan, "checked_at": account.checked_at, "usage": account.usage })
-                    });
+                    .map_or(Value::Null, crate::accounts::quota_summary);
                 listed.push(view);
             }
             Ok(json!(listed))
