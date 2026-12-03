@@ -1,7 +1,9 @@
 import { shallowRef, type InjectionKey, type Ref } from "vue";
+import { permissionKey, permissionTarget, type PermissionRequest } from "./chat-approvals";
 import type { BrainSummary, ReportState, RequirementStatus, TicketStage } from "./orchestrator";
 
 export interface TicketNoticeState {
+  approvals?: PermissionRequest[];
   id: string;
   requirement_id: string;
   requirement_title: string;
@@ -24,6 +26,7 @@ export interface RequirementNoticeState {
 }
 
 const copy = {
+  approval: { title: "{key} needs approval: {request}", icon: "shield", tone: "warn", action: "View" },
   review: { title: "{key} ready for acceptance", icon: "clipboard", tone: "wait", action: "Accept" },
   blocked: { title: "{key} blocked", icon: "shield", tone: "warn", action: "View" },
   quota: { title: "{key} blocked: quota exhausted", icon: "shield", tone: "warn", action: "View" },
@@ -37,7 +40,8 @@ const copy = {
 export interface TicketUpdate {
   id: string;
   brainId: string;
-  requirementId: string;
+  requirementId?: string;
+  approval?: PermissionRequest;
   requirementTitle: string;
   ticketId?: string;
   key?: string;
@@ -59,12 +63,29 @@ function ticketKind(ticket: TicketNoticeState): TicketUpdate["kind"] | undefined
     return "review";
 }
 
-type Snapshot = Pick<BrainSummary, "session" | "ticket_notices" | "requirement_notices">;
+type Snapshot = Pick<BrainSummary, "session" | "ticket_notices" | "requirement_notices" | "approvals">;
 export function ticketUpdates(brains: readonly Snapshot[]): TicketUpdate[] {
   return brains.flatMap(brain => {
     const brainId = brain.session.id;
     const updates: TicketUpdate[] = [];
+    for (const approval of brain.approvals ?? []) {
+      updates.push({ id: permissionKey(approval), brainId, requirementTitle: "", approval, kind: "approval" });
+    }
     for (const ticket of brain.ticket_notices ?? []) {
+      if (ticket.approvals?.length) {
+        for (const approval of ticket.approvals)
+          updates.push({
+            id: permissionKey(approval),
+            brainId,
+            requirementId: ticket.requirement_id,
+            requirementTitle: ticket.requirement_title,
+            ticketId: ticket.id,
+            key: ticket.key,
+            approval,
+            kind: "approval",
+          });
+        continue;
+      }
       const kind = ticketKind(ticket);
       if (kind)
         updates.push({
@@ -123,7 +144,20 @@ export function ticketNoticeCopy(update: TicketUpdate, t: Translate) {
   const { title, action, icon, tone } = copy[update.kind];
   const chars = Array.from(update.requirementTitle.replace(/\s+/g, " ").trim());
   const subtitle = chars.length > 72 ? `${chars.slice(0, 71).join("")}…` : chars.join("");
-  return { title: t(title, { key: update.key ?? "" }), subtitle, action: t(action), icon, tone };
+  const request = update.approval;
+  const target = request && permissionTarget(request).replace(/\s+/g, " ").trim();
+  const targetChars = Array.from(target ?? "");
+  const shortTarget = targetChars.length > 120 ? `${targetChars.slice(0, 119).join("")}…` : target;
+  return {
+    title: t(title, {
+      key: update.key ?? (request ? t("Super agent") : ""),
+      ...(request ? { request: shortTarget || t(request.title) } : {}),
+    }),
+    subtitle,
+    action: t(action),
+    icon,
+    tone,
+  };
 }
 
 export function ticketBatchCopy(updates: readonly TicketUpdate[], t: Translate) {

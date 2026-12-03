@@ -304,20 +304,15 @@ pub(super) async fn handle_event(
                 .as_str()
                 .filter(|s| s.len() <= 200)
                 .ok_or_else(|| ApiError::bad("Invalid approval identifier"))?;
-            let choices = event["choices"]
-                .as_array()
-                .ok_or_else(|| ApiError::bad("Missing native approval choices"))?
-                .iter()
-                .filter_map(|v| v.as_str())
-                .filter(|s| matches!(*s, "accept" | "accept_session" | "decline" | "cancel"))
-                .map(str::to_owned)
-                .collect();
-            let first = {
+            let (first, added) = {
                 let mut approvals = runtime.approvals.lock().expect("approvals");
                 let first = approvals.is_empty();
-                approvals.insert(request.into(), choices);
-                first
+                let added = approvals.insert(request.into(), event.clone()).is_none();
+                (first, added)
             };
+            if added && event["questions"].as_array().is_none_or(Vec::is_empty) {
+                crate::orchestrator::report_permission(state, id, &event).await;
+            }
             // The session list says a session is waiting on you, not just
             // running, so every view can tell the two apart.
             if first {

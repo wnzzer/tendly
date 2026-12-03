@@ -24,7 +24,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -65,6 +65,24 @@ pub struct ChatManager {
 /// "still shutting down" for a conversation that is ending normally.
 const STOP_WAIT: Duration = Duration::from_secs(12);
 
+pub(crate) fn pending_permissions(state: &AppState, session: SessionId) -> Vec<Value> {
+    let Some(runtime) = state.chats.get(session).filter(|runtime| runtime.running()) else {
+        return Vec::new();
+    };
+    runtime
+        .approvals
+        .lock()
+        .expect("approvals")
+        .values()
+        .filter(|event| event["questions"].as_array().is_none_or(Vec::is_empty))
+        .map(|event| {
+            let mut event = event.clone();
+            event["session_id"] = json!(session);
+            event
+        })
+        .collect()
+}
+
 pub struct ChatRuntime {
     commands: mpsc::Sender<Value>,
     stop: Notify,
@@ -75,7 +93,7 @@ pub struct ChatRuntime {
     ready: AtomicBool,
     busy: AtomicBool,
     quota_exhausted: AtomicBool,
-    approvals: Mutex<HashMap<String, HashSet<String>>>,
+    approvals: Mutex<std::collections::BTreeMap<String, Value>>,
     /// The process this conversation owns: the bridge, with the native client
     /// beneath it, or the native client itself. Known once it has started.
     pid: Mutex<Option<u32>>,
@@ -218,7 +236,7 @@ impl ChatRuntime {
             ready: AtomicBool::new(true),
             busy: AtomicBool::new(false),
             quota_exhausted: AtomicBool::new(false),
-            approvals: Mutex::new(HashMap::new()),
+            approvals: Mutex::default(),
             pid: Mutex::new(None),
             worker: Mutex::default(),
         }

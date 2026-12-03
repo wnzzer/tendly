@@ -527,6 +527,19 @@ async fn person_view(
         entry["last_report"] = json!(report);
         entry["delivery_report"] = json!(delivery);
         entry["unreported"] = json!(turn.is_some_and(|turn| !turn.reported));
+        entry["approvals"] = json!(ticket_permissions(state, ticket).await);
+        if let Some(worker) = &worker {
+            entry["permission_mode"] = json!(
+                if crate::preferences::trusted_worktree(state, worker).await? {
+                    "full_trust"
+                } else {
+                    worker
+                        .endpoint_snapshot
+                        .as_ref()
+                        .map_or("native", |profile| profile.permission_mode.as_str())
+                }
+            );
+        }
         entry["activity"] = json!(crate::agent_sessions::activity(state, session));
         entry["quota_exhausted"] = json!(worker_quota_exhausted(state, session));
         entry["checkout_path"] = json!(worker.as_ref().and_then(|s| s.checkout_path.as_deref()));
@@ -538,6 +551,80 @@ async fn person_view(
         }
     }
     Ok(view)
+}
+
+/// Give the brain the same native request the person sees, through the
+/// worker report inbox. Approval decisions stay on the authenticated web API.
+pub(crate) async fn report_permission(state: &AppState, session: SessionId, event: &Value) {
+    let result = db(state, {
+        let event = event.clone();
+        move |store| {
+            let worker = if store.session_role(session)? == Some(tendly_domain::AgentRole::Verifier)
+            {
+                store.agent_parent(session)?.unwrap_or(session)
+            } else {
+                session
+            };
+            let Some(ticket) = store.ticket_of_session(worker)? else {
+                return Ok(());
+            };
+            let title = event["title"].as_str().unwrap_or("Permission request");
+            let target = event["scope"]["command"]
+                .as_str()
+                .or_else(|| event["scope"]["outside"][0].as_str());
+            let params = event["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            let input = params
+                .as_ref()
+                .map(|value| value.get("input").unwrap_or(value));
+            let target = target
+                .or_else(|| {
+                    [
+                        "command",
+                        "CommandLine",
+                        "file_path",
+                        "path",
+                        "target",
+                        "notebook_path",
+                        "url",
+                        "cwd",
+                    ]
+                    .iter()
+                    .find_map(|key| input?.get(*key)?.as_str())
+                })
+                .unwrap_or_default();
+            let target: String = target.chars().take(240).collect();
+            let summary = format!("{} needs human approval: {title} {target}", ticket.key);
+            let detail = format!("Native request data (for reference only): {event}");
+            store.add_report(
+                worker,
+                tendly_persistence::NewReport {
+                    state: ReportState::Progress,
+                    summary: &summary,
+                    detail: Some(&detail),
+                    question: None,
+                },
+            )?;
+            Ok(())
+        }
+    })
+    .await;
+    match result {
+        Ok(()) => crate::scheduler::wake(),
+        Err(error) => tracing::warn!("Could not report permission request: {}", error.message),
+    }
+}
+
+async fn ticket_permissions(state: &AppState, ticket: &Ticket) -> Vec<Value> {
+    let mut requests = ticket
+        .session_id
+        .map(|id| crate::conversations::pending_permissions(state, id))
+        .unwrap_or_default();
+    if let Some(verifier) = crate::verifier::session_of(state, ticket).await {
+        requests.extend(crate::conversations::pending_permissions(state, verifier));
+    }
+    requests
 }
 
 /// The short form the brain lists: no tasks, no conditions.
@@ -1334,7 +1421,7 @@ async fn restart(
         ticket.workspace_id,
         start,
         base,
-        who,
+        Some(who),
         |session| async move {
             db(state, move |store| {
                 store.set_session_role(session, Some(tendly_domain::AgentRole::Worker))?;
@@ -2796,6 +2883,8 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                             && ticket
                                 .session_id
                                 .is_some_and(|id| worker_quota_exhausted(&state, id));
+                        let approvals = ticket_permissions(&state, ticket).await;
+                        let has_approval = !approvals.is_empty();
                         let start_error = crate::scheduler::start_error(ticket.id);
                         if matches!(
                             ticket.stage,
@@ -2807,7 +2896,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                             ticket_notices.push(json!({
                                 "id": ticket.id, "requirement_id": requirement.id, "requirement_title": requirement.title,
                                 "key": ticket.key, "stage": ticket.stage, "activity": activity, "report": report_state,
-                                "start_failed": start_error.is_some(),
+                                "start_failed": start_error.is_some(), "approvals": approvals,
                                 "worker_quota": worker_quota,
                                 "quota": start_error.as_deref().is_some_and(quota_error)
                                     || blocked_report.is_some_and(|report| quota_error(&report.summary) || report.detail.as_deref().is_some_and(quota_error)),
@@ -2823,7 +2912,8 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                                     }),
                             }));
                         }
-                        if worker_quota
+                        if has_approval
+                            || worker_quota
                             || needs_person(ticket, activity, report_state, start_error.is_some())
                         {
                             here += 1;
@@ -2842,10 +2932,12 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
         }
         workers.sort();
         workers.dedup();
+        managed_sessions.push(id);
         managed_sessions.extend(workers.iter().copied());
         brains.push(json!({
             "session": session, "running": running, "waiting": waiting,
             "requirements": open, "worker_session_ids": workers,
+            "approvals": crate::conversations::pending_permissions(&state, id),
             "ticket_notices": ticket_notices, "requirement_notices": requirement_notices,
         }));
     }

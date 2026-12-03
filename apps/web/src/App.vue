@@ -45,6 +45,7 @@ import TabIcon from "./features/TabIcon.vue";
 import BottomSheet from "./features/BottomSheet.vue";
 import AgentActivity, { type ShowTarget } from "./features/AgentActivity.vue";
 import ToastHost from "./features/ToastHost.vue";
+import { notifyDesktopApproval } from "./features/approval-notifications";
 import TicketToastHost from "./features/TicketToastHost.vue";
 import {
   createTicketNoticeQueue,
@@ -1466,17 +1467,31 @@ function openTicketUpdate(update: TicketUpdate) {
   ticketQueue.remove(update.id);
   openOrchestrator(update.brainId, update.requirementId, update.ticketId);
 }
+function ticketDecision(update: TicketUpdate) {
+  ticketQueue.remove(update.id);
+  void refreshBrains().catch(() => undefined);
+}
 watch(knownBrains, brains => {
   if (!signedIn.value) return;
   const current = ticketUpdates(brains);
   const { channel, watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
   ticketQueue.reconcile(current, watchedBrain);
-  const updates = lastTicketUpdates ? newTicketUpdates(lastTicketUpdates, current, watchedBrain) : [];
+  const updates = newTicketUpdates(
+    lastTicketUpdates ?? [],
+    lastTicketUpdates ? current : current.filter(update => update.approval),
+    watchedBrain,
+  );
   lastTicketUpdates = current;
   if (!updates.length) return;
   if (channel === "desktop") {
-    const notice = ticketBatchCopy(updates, t);
-    notifyDesktop(notice.title, notice.subtitle, "tendly-ticket-updates", () => openTicketUpdate(updates[0]!));
+    for (const update of updates) {
+      if (update.approval) void notifyDesktopApproval(update, t, () => openTicketUpdate(update));
+    }
+    const other = updates.filter(update => !update.approval);
+    if (other.length) {
+      const notice = ticketBatchCopy(other, t);
+      notifyDesktop(notice.title, notice.subtitle, "tendly-ticket-updates", () => openTicketUpdate(other[0]!));
+    }
     return;
   }
   ticketQueue.add(updates);
@@ -1526,8 +1541,15 @@ watch(
     if (route.name !== "session" || !canvasReady.value) return;
     const session = sessions.value.find(item => item.id === route.params.id);
     if (!session) return;
+    const { orchestrator, requirement, ticket } = route.query;
     void router.replace({ name: "canvas" });
-    openSession(session);
+    if (orchestrator === "1")
+      openOrchestrator(
+        session.id,
+        typeof requirement === "string" ? requirement : undefined,
+        typeof ticket === "string" ? ticket : undefined,
+      );
+    else openSession(session);
   },
   { immediate: true },
 );
@@ -2327,6 +2349,7 @@ onUnmounted(() => {
     :mobile="mobile"
     @open="openTicketUpdate"
     @dismiss="ticketQueue.clear"
+    @decided="ticketDecision"
   />
   <div v-if="prefixActive" class="prefix-hint">
     <div v-if="prefixMap && !prefixRepeating" class="prefix-map" aria-hidden="true">

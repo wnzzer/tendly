@@ -206,6 +206,12 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
         Some(tendly_domain::AgentRole::Verifier)
     );
     assert_eq!(f.state.store.agent_parent(verifier).unwrap(), Some(worker));
+    assert!(
+        crate::preferences::trusted_worktree(&f.state, &session)
+            .await
+            .unwrap(),
+        "the verifier inherits the isolated worker's launch policy"
+    );
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
     told(
         &f,

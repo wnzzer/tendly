@@ -128,3 +128,24 @@ test("mobile dismissal needs a deliberate upward swipe and review stays until di
   queue.clear();
   assert.deepEqual(queue.pending.value, []);
 });
+
+test("approval copy names the native command and requirement instead of the brain conversation", () => {
+  const approval = {
+    session_id: "worker",
+    id: "native-1",
+    title: "Approve native command",
+    text: '{"command":"git push origin feat/x"}',
+    scope: { command: "git push origin feat/x" },
+    choices: ["accept", "decline"],
+  };
+  const [update] = states({ approvals: [approval] });
+  assert.equal(update.kind, "approval");
+  assert.equal(update.id, "worker:native-1");
+  assert.equal(update.approval, approval);
+  const notice = ticketNoticeCopy(update, t);
+  assert.equal(notice.title, "FIX2 等你审批：git push origin feat/x");
+  assert.equal(notice.subtitle, "界面打磨 和验收");
+
+  const [main] = ticketUpdates([{ ...brain([]), approvals: [approval] }]);
+  assert.equal(ticketNoticeCopy(main, t).title, "超级 agent 等你审批：git push origin feat/x");
+});

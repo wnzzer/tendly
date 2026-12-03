@@ -7,6 +7,7 @@
 import type { ProviderKind, Session } from "@tendly/protocol";
 import { ref } from "vue";
 import { json, request } from "./api";
+import { permissionTarget, type PermissionRequest } from "./chat-approvals";
 import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
 
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
@@ -96,6 +97,8 @@ export interface EndpointHold {
 }
 
 export interface Ticket {
+  approvals?: PermissionRequest[];
+  permission_mode?: string;
   id: string;
   requirement_id: string;
   key: string;
@@ -170,6 +173,7 @@ export interface RequirementView {
 }
 
 export interface BrainSummary {
+  approvals?: PermissionRequest[];
   session: Session;
   running: number;
   waiting: number;
@@ -298,6 +302,8 @@ export const isWorking = (ticket: Pick<Ticket, "activity">) =>
 /** What a ticket needs from the person now, if anything. */
 export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
   if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
+  const approval = ticket.approvals?.[0];
+  if (approval) return { kind: "approval", text: permissionTarget(approval) || approval.title };
   const report = ticket.last_report;
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
   // Handed over, but the brain sent it back to work: nothing to accept until it hands over again.

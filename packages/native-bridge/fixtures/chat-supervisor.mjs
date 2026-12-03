@@ -4,7 +4,7 @@ let turn;
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 for await (const line of createInterface({input:process.stdin})) {
   const job=JSON.parse(line);
-  if(job.type==='init') emit({type:'ready',native_session_id:job.resume_id || 'fixture-native-thread'});
+  if(job.type==='init') {if(job.trusted_worktree) emit({type:'settings',permission_mode:'danger'});emit({type:'ready',native_session_id:job.resume_id || 'fixture-native-thread'});}
   if(job.type==='message') {
     turn=job.id;emit({type:'turn',id:turn,status:'running'});
     const said=String(job.content);

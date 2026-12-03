@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useI18n } from "../i18n";
+import PermissionRequest from "./PermissionRequest.vue";
 import Icon from "./Icon.vue";
 import { isTicketToastDismissSwipe, ticketBatchCopy, type TicketUpdate } from "./ticket-notifications";
 
 const props = defineProps<{ updates: readonly TicketUpdate[]; target?: HTMLElement; mobile?: boolean }>();
-const emit = defineEmits<{ dismiss: []; open: [update: TicketUpdate] }>();
+const emit = defineEmits<{ dismiss: []; open: [update: TicketUpdate]; decided: [update: TicketUpdate] }>();
 const { t } = useI18n();
-const notice = computed(() => ticketBatchCopy(props.updates, t));
+const approval = computed(() => props.updates.find(update => update.approval));
+const notice = computed(() => ticketBatchCopy(approval.value ? [approval.value] : props.updates, t));
 let swipeStart: { id: number; x: number; y: number } | undefined;
 function startSwipe(event: TouchEvent) {
   const touch = event.touches.length === 1 ? event.touches[0] : undefined;
@@ -27,12 +29,17 @@ function finishSwipe(event: TouchEvent) {
 
 <template>
   <Teleport :to="target ?? 'body'">
-    <div class="ticket-toast-host" :class="{ pane: target, mobile }" role="region" :aria-label="t('Notifications')">
+    <div
+      class="ticket-toast-host"
+      :class="{ pane: target, mobile, permission: approval }"
+      role="region"
+      :aria-label="t('Notifications')"
+    >
       <Transition name="ticket-toast-slide">
         <div
           v-if="updates.length"
           class="ticket-toast"
-          :class="notice.tone"
+          :class="[notice.tone, { permission: approval }]"
           @touchstart.passive="startSwipe"
           @touchend.passive="finishSwipe"
           @touchcancel="cancelSwipe"
@@ -42,12 +49,20 @@ function finishSwipe(event: TouchEvent) {
             <strong :title="notice.title">{{ notice.title }}</strong>
             <span v-if="notice.subtitle" :title="notice.subtitle">{{ notice.subtitle }}</span>
           </div>
-          <button type="button" class="ticket-toast-action" @click="emit('open', updates[0]!)">
+          <button type="button" v-if="!approval" class="ticket-toast-action" @click="emit('open', updates[0]!)">
             {{ notice.action }}
           </button>
           <button type="button" class="ticket-toast-close" :aria-label="t('Dismiss')" @click="emit('dismiss')">
             <Icon name="close" :size="14" />
           </button>
+          <PermissionRequest
+            v-if="approval?.approval"
+            :key="approval.id"
+            class="ticket-toast-permission"
+            :request="approval.approval"
+            compact
+            @decided="emit('decided', approval)"
+          />
         </div>
       </Transition>
     </div>
@@ -68,6 +83,10 @@ function finishSwipe(event: TouchEvent) {
   inset-block-start: var(--space-2);
   z-index: 6;
 }
+.ticket-toast-host.permission {
+  inset-block-start: auto;
+  inset-block-end: calc(var(--space-3) + env(safe-area-inset-bottom));
+}
 .ticket-toast {
   --toast-tone: var(--info-ink);
   display: flex;
@@ -81,6 +100,13 @@ function finishSwipe(event: TouchEvent) {
   box-shadow: var(--shadow-lg);
   font-size: var(--text-sm);
   pointer-events: auto;
+}
+.ticket-toast.permission {
+  flex-wrap: wrap;
+}
+.ticket-toast-permission {
+  flex-basis: 100%;
+  justify-content: end;
 }
 .ticket-toast.wait {
   --toast-tone: var(--info-ink);

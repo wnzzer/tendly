@@ -10,6 +10,7 @@ pub type Failure = &'static str;
 /// Configuration for starting a native client.
 #[derive(Debug, Clone)]
 pub struct ChatInit {
+    pub trusted_worktree: bool,
     #[cfg(test)]
     pub provider: String,
     pub program: String,
@@ -21,7 +22,7 @@ pub struct ChatInit {
 impl ChatInit {
     #[cfg(test)]
     pub fn to_value(&self) -> Value {
-        let mut init = json!({"type":"init","provider":self.provider,"program":self.program,"args":self.args,"cwd":self.cwd});
+        let mut init = json!({"type":"init","provider":self.provider,"program":self.program,"args":self.args,"trusted_worktree":self.trusted_worktree,"cwd":self.cwd});
         if let Some(id) = &self.resume_id {
             init["resume_id"] = json!(id);
         }

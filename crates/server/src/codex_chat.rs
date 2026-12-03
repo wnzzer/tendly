@@ -153,6 +153,9 @@ impl Codex {
         self.program = init.program.clone();
         let args = launch.args.clone();
         self.launch = Some(launch);
+        if init.trusted_worktree {
+            self.choose_permission("danger");
+        }
         self.core.initializing = true;
         let program = self.program.clone();
         if self.core.spawn(&program, &args).is_err() {

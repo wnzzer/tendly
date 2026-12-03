@@ -55,6 +55,7 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
     }
     let spec = crate::launch::prepare(state, session).await?;
     let init = ChatInit {
+        trusted_worktree: crate::preferences::trusted_worktree(state, session).await?,
         #[cfg(test)]
         provider: session.provider.as_str().to_owned(),
         program: spec.program.clone(),
@@ -95,6 +96,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
     init: ChatInit,
 ) -> Result<Arc<ChatRuntime>> {
     let id = session.id;
+    let trusted_worktree = init.trusted_worktree;
     let (commands, receiver) = mpsc::channel(8);
     let runtime = Arc::new(ChatRuntime {
         commands,
@@ -106,7 +108,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         ready: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         quota_exhausted: AtomicBool::new(false),
-        approvals: Mutex::new(HashMap::new()),
+        approvals: Mutex::default(),
         pid: Mutex::new(adapter.pid()),
         worker: Mutex::default(),
     });
@@ -140,13 +142,14 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         .await?;
         return Err(error);
     }
-    // Every start takes the mode last chosen for this session, else the
-    // preferred one. Failing to apply it is not failing to start: the chip
-    // still shows the mode actually in force, and the user can change it there.
-    let chosen = state.chats.chosen_permission(session.id);
-    let mode = match chosen {
-        Some(mode) => Some(mode),
-        None => crate::preferences::initial_permission(state, session).await?,
+    // Managed worktrees already got their permission policy before startup.
+    // For other sessions, reapply the last chosen mode or client preference.
+    let mode = if trusted_worktree {
+        None
+    } else if let Some(mode) = state.chats.chosen_permission(session.id) {
+        Some(mode)
+    } else {
+        crate::preferences::initial_permission(state, session).await?
     };
     if let Some(mode) = mode {
         let _ = runtime
