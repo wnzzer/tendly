@@ -293,6 +293,8 @@ pub struct PendingReport {
 pub const APPROVAL_DETAIL_PREFIX: &str = "Native request data (for reference only): ";
 const APPROVAL_REPORT: &str =
     "(r.state='progress' AND substr(r.detail, 1, length(:approval))=:approval)";
+pub const WATCHDOG_NOTICE_PREFIX: &str = "Tendly watchdog: ";
+
 const DECISION_REPORT: &str =
     "(r.state IN ('ready','blocked','failed') OR (r.state='waiting' AND r.question IS NOT NULL))";
 
@@ -360,7 +362,10 @@ impl Store {
         let mut statement = connection.prepare(&format!(
             "WITH pending AS (
                SELECT r.id, r.session_id, r.state, r.summary,
-                      CASE WHEN {APPROVAL_REPORT} THEN :approval END AS detail,
+                      CASE WHEN {APPROVAL_REPORT} THEN :approval
+                           WHEN r.state IN ('waiting', 'blocked')
+                             AND instr(r.summary, :watchdog) = 1 THEN r.detail
+                      END AS detail,
                       r.question, r.created_at, t.id AS ticket_id, t.key, t.title, t.provider,
                       s.checkout_path,
                       ({DECISION_REPORT} OR COALESCE({APPROVAL_REPORT}, 0)) AS decision
@@ -380,7 +385,7 @@ impl Store {
              ORDER BY id"
         ))?;
         statement.query_map(
-            rusqlite::named_params! {":brain": brain.to_string(), ":approval": APPROVAL_DETAIL_PREFIX},
+            rusqlite::named_params! {":brain": brain.to_string(), ":approval": APPROVAL_DETAIL_PREFIX, ":watchdog": WATCHDOG_NOTICE_PREFIX},
             pending_report_row,
         )?.collect()
     }

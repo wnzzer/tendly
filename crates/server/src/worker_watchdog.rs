@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, path::Path, time::Duration};
 use tendly_domain::{ReportState, Session, SessionId, Ticket, TicketStage};
 use tendly_persistence::NewReport;
 
-pub const NOTICE: &str = "Tendly watchdog: ";
+pub use tendly_persistence::WATCHDOG_NOTICE_PREFIX as NOTICE;
 const CONTINUE: &str = "Tendly watchdog: Your turn was interrupted. Check git status and git log, then continue from where you left off.";
 
 #[derive(Default, Serialize, Deserialize)]
