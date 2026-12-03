@@ -61,7 +61,7 @@ The existing 5173/8787 development installation has four user-owned active sessi
 
 ## Release
 
-Start on an up-to-date `main`. Update `[workspace.package].version` in `Cargo.toml`, run `cargo check --workspace --offline` to refresh the workspace versions in `Cargo.lock`, and review the lockfile diff. If the local Cargo cache lacks a dependency, fetch it before repeating the check. Preflight the version commit with the same checks the release gate runs:
+Start on an up-to-date `main`. Update `[workspace.package].version` in `Cargo.toml`, run `cargo update --workspace --offline` to refresh the workspace versions in `Cargo.lock`, and review the lockfile diff. If the local Cargo cache lacks a dependency, fetch it before repeating the check. Preflight the version commit with the same checks the release gate runs:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -88,4 +88,4 @@ You can push immediately after preflight. The separate Check run on `main` can f
 
 If the Check or build fails before either destination publishes, delete the remote and local tag, fix the commit, rerun preflight, and tag and push the corrected commit. For example, with `version` still set, run `git push origin --delete "refs/tags/v${version}"` and `git tag -d "v${version}"`. If publication has started, keep the tag and rerun the failed jobs on the same commit. The npm job skips versions already in the registry and waits for all platform packages before publishing the main package.
 
-For Rust upgrades, change the pin in `rust-toolchain.toml` and land it on `main` ahead of the release. The push starts a cache-only build for each target. If a cache was evicted, `gh workflow run release.yml --ref main` can rebuild it. Manual runs build artifacts and exercise npm packaging with `--dry-run`.
+Land Rust toolchain upgrades and dependency changes on `main` ahead of the version commit when you want the first release to use a warm cache. Change the Rust pin in `rust-toolchain.toml`. The push starts a cache-only build for each target. If a cache was evicted, `gh workflow run release.yml --ref main` can rebuild it. Manual runs build artifacts and exercise npm packaging with `--dry-run`.

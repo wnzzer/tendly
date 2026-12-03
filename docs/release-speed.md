@@ -1,6 +1,6 @@
 # 发版耗时与提速方案
 
-测量于 2026-12-03（UTC），数据来自 GitHub Actions API 和运行日志。这里只给测量结果和建议，CI、`Cargo.toml` 都还没改；标「需拍板」的几项要你来定。返回 [README](../README.md)。
+测量于 2026-12-03（UTC），数据来自 GitHub Actions API 和运行日志。前半部分保留改动前的测量和建议，后半部分记录实际改动与验证。返回 [README](../README.md)。
 
 ## 结论
 
@@ -148,3 +148,90 @@ Windows 各步中位数：`cargo test` 1.95、`pnpm test` 0.78、`cargo clippy` 
 - `gh run list` 取最近 5 次 Release（0.1.135–0.1.139）和 main 上最近 10 次 Check；`gh api repos/wnzzer/tendly/actions/runs/<id>/jobs` 取每个 job、每一步的起止时间；`gh run view <id> --log` 取日志，在里面找 `Cache restored` / `No cache found` / `full match`，再用 `Compiling` 和 `Finished` 的时间戳切出 Build 步内部的几段。
 - `gh cache list` / `actions/cache/usage` 看缓存的 key、大小和最后访问时间。
 - 本机对比用 `CARGO_PROFILE_RELEASE_{LTO,CODEGEN_UNITS,OPT_LEVEL}` 环境变量覆盖 profile，没有改 `Cargo.toml`。
+
+## 实施记录
+
+上文保留改动前的测量和估算。本次发版提速选择 `opt-level = "z"`、ThinLTO 和 4 个 codegen units，并固定 Rust 1.100.1。两个 musl 目标使用 Zig 0.14.1 和预编译的 cargo-zigbuild 0.24.1。Windows MSVC 和两个 macOS 目标继续走 Cargo 原生构建。
+
+### 缓存和网络步骤
+
+- **Rust**。Release 的 5 个目标各有一个依赖缓存。键包含目标、锁定的工具链、Cargo 配置、依赖锁和编译配置，忽略工作区的纯版本号变化及 runner 预装的其他 Rust 版本。保留编译后的第三方依赖，不保存工作区产物、Cargo 工具二进制和 Zig 的编译缓存。发行 tag 只读，手动运行可在自己的分支保存。
+- **预热代价**。`main` 上涉及 Cargo manifest、锁文件、工具链、Cargo 配置或 release workflow 的推送会触发 5 个预热 job。键命中时只探测缓存，无须下载缓存或编译。缺失时跑一次矩阵构建来填充，不上传发行产物、不运行发布闸门。同一次推送里如果改变了依赖或工具链并打 tag，tag 可能先于预热启动而冷编译；纯版本号提交可使用先前的预热。缓存淘汰后可用 main 的手动 dry run 补齐。
+- **Checkout 和工具下载**。构建、Check、npm 沿用 checkout 默认深度 1。GitHub Release 用完整历史和 tags 生成 changelog。短检出的收益已拿到，稀疏检出省时有限且需要维护各 job 的文件清单。历史日志确认 cargo-zigbuild 和 git-cliff 已走预编译二进制及校验和验证。
+- **pnpm**。release build 只安装 `@tendly/web` 及其工作区依赖，Check 仍完整安装。Node 安装和 pnpm store 恢复共用 setup-node 步骤，GitHub 的步骤计时无法将它们拆开。store 继续共享现有缓存，历史恢复量约 123–138 MiB。拆 store key 会降低复用率，暂时保留。
+- **Artifacts**。发行 tarball 已经 gzip 压缩，上传 artifact 关闭二次压缩。npm 和 GitHub Release 仍各下载一次同一批 artifacts，两者只等 Check 和 build，保持并行。合并下载需要合并 job 或增加依赖，会改动发布隔离或延长路径，暂时保留。
+- **npm 和 GitHub Release**。npm 并行处理五个平台包，等它们全部成功或确认已存在后才处理主包。任一平台失败时主包不发，重跑跳过已发布版本。dry run 会验证 npm 凭据并对六个包跑 `npm publish --dry-run`。GitHub Release 上传仅在 tag push 执行。
+- **Check**。Rust 格式化、Prettier、桥接类型检查集中在 Ubuntu。三平台仍执行前端构建、Clippy、Rust 和 JS 测试。保留 cargo test，nextest 在 Windows 上的净收益需独立测量。发版前最小预检、原子推送和安全重试见 [Release](development.md#release)。
+
+### 发行产物体积
+
+同一 0.1.140 代码的旧 tag 产物和分支 dry run 产物对比。单位为十进制 MB，下载包包含二进制及 README。
+
+| 目标 | 二进制旧 → 新 | tar.gz 旧 → 新 |
+| --- | ---: | ---: |
+| macOS arm64 | 13.36 → 16.57 | 9.11 → 9.63 |
+| macOS x64 | 15.47 → 18.64 | 9.35 → 9.76 |
+| Linux musl arm64 | 14.78 → 17.13 | 9.60 → 9.87 |
+| Linux musl x64 | 16.69 → 19.25 | 9.80 → 10.07 |
+| Windows MSVC x64 | 19.49 → 21.04 | 9.85 → 9.88 |
+
+二进制增加约 8–24%，下载包增加约 0.2–5.8%。两份 musl 产物均为对应架构的静态 ELF，macOS 两份分别为 arm64 和 x86_64 Mach-O，Windows 为 x64 PE。产物验证覆盖编译、打包和文件格式。
+
+本地 Rust 1.100.1 的 release 构建、格式检查、Clippy 和 Rust 测试均通过（523 项通过、2 项忽略）。完整 JS 测试并发限制为 4 后通过（885 项通过、1 项跳过），默认并发在共享主机高负载时有超时。
+
+### 冷跑与热跑
+
+以 GitHub Actions API 的 job 和 step 起止时间计秒。「旧」为 0.1.135、0.1.136、0.1.138、0.1.139 成功发版的中位数，旧报告的整体基线约为 9.5 分钟。「冷」和「热」沿用同一编译与缓存配置，唯一区别是热跑修复了 npm 演练版本与已发布版本冲突的问题。下载和上传表的单元格按「旧 / 冷 / 热」排列。短于计时粒度的步骤可显示为 0，横线表示未执行或无对应步骤。
+
+冷跑在 8 分 04 秒通过 Check 和 build 闸门，npm 完成了 artifact 下载和包构建。该轮到 8 分 26 秒退出，因为 npm 对已经发布的 0.1.140 执行 dry run 时拒绝重用版本。热跑使用只写入生成目录的唯一预发行版本，连同主包的可选依赖版本一并更新，用 `--dry-run` 验证六个包。 [冷跑](https://github.com/wnzzer/tendly/actions/runs/47060879132) [热跑](https://github.com/wnzzer/tendly/actions/runs/47065223249)
+
+真实 GitHub Release 上传和 npm 写操作只在 tag push 执行，以下 dry run 计时覆盖相应闸门、artifact 传输和 npm 演练。历史 v0.1.139 的 GitHub Release 和 npm job 分别在 02:52:06 和 02:52:07 UTC 启动，两者同时执行。 [历史运行](https://github.com/wnzzer/tendly/actions/runs/47022043734)
+
+本地用 Rust 1.100.1、`-j 4` 和各自的依赖缓存，只清理四个工作区 crate 后复测。ThinLTO 的 4 个 codegen units 用时 94.6 秒、二进制 20.40 MB、gzip -9 后 10.45 MB。16 个用时 108.1 秒、二进制 21.89 MB、gzip 后 11.03 MB。共享主机的负载影响绝对耗时，两次测量方向与此前 70 秒对 80–82 秒一致。
+
+热跑在 **5 分 27 秒**完成 npm 演练，比历史约 9 分 30 秒短 4 分 03 秒（约 43%）。五个发行目标均记录 `full match: true`。Windows Check 用时 307 秒，仍是关键路径。Windows MSVC Build 从历史中位数 407.5 秒降到冷跑 267 秒和热跑 169 秒。macOS arm64 单轮冷热顺序相反，符合历史记录中的 runner 波动。五个发行目标的缓存合计约 1.32 GB，一次完整冷预热约需 25 runner 分钟（五个构建 job 的冷跑总和，含打包上传步骤，因此是近似上界）。
+
+**各 job 和编译步骤**
+
+| Job | 旧 job | 冷跑 job | 热跑 job | 旧 Build | 冷跑 Build | 热跑 Build |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS arm64 | 453.5 | 154 | 247 | 377 | 105 | 172 |
+| macOS x64 | 375 | 410 | 128 | 318 | 302 | 74 |
+| Linux musl x64 | 278.5 | 252 | 152 | 220 | 197 | 98 |
+| Linux musl arm64 | 288 | 279 | 142 | 227.5 | 211 | 89 |
+| Windows MSVC x64 | 498 | 377 | 269 | 407.5 | 267 | 169 |
+| Check Ubuntu | 169 | 208 | 243 | — | — | — |
+| Check macOS | 266 | 247 | 248 | — | — | — |
+| Check Windows | 324 | 479 | 307 | — | — | — |
+| npm | 35 | 20 | 14 | — | — | — |
+| GitHub Release | 19.5 | — | — | — | — | — |
+
+**下载及准备步骤**
+
+| Job | Runner 准备 | Checkout | Rust 工具链 | Rust 恢复 | pnpm CLI | Node + store | pnpm install | Zig | 预编译工具 | Artifact 下载 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS arm64 | 8.5/6/10 | 3.5/2/3 | 11.5/6/9 | 2/1/4 | 7/2/5 | 7.5/3/6 | 2.5/1/2 | — | — | — |
+| macOS x64 | 7/8/6 | 2.5/3/3 | 7/14/7 | 3/2/4 | 4.5/7/3 | 5.5/7/4 | 1.5/2/2 | — | — | — |
+| Linux musl x64 | 4/3/4 | 2/1/2 | 11/13/12 | 1.5/0/4 | 4/4/4 | 3.5/3/3 | 1/1/1 | 5/4/4 | 0/0/0 | — |
+| Linux musl arm64 | 3.5/3/3 | 2/2/1 | 9.5/11/11 | 1/1/4 | 4/7/5 | 3.5/8/5 | 1/1/1 | 3.5/3/3 | 0.5/1/0 | — |
+| Windows MSVC x64 | 7/7/8 | 6.5/5/6 | 21.5/13/12 | 3.5/5/18 | 15.5/15/14 | 11/14/11 | 2.5/2/2 | — | — | — |
+| Check Ubuntu | 2/2/3 | 2.5/4/2 | 9/10/9 | 5.5/2/1 | 6/8/4 | 5.5/7/3 | 1/1/2 | — | — | — |
+| Check macOS | 4/2/2 | 3.5/2/3 | 12.5/7/7 | 10/2/1 | 6/4/4 | 6/7/5 | 3/2/2 | — | — | — |
+| Check Windows | 2/1/2 | 8/6/6 | 22/12/13 | 16/5/24 | 16.5/18/17 | 10/10/12 | 3/3/3 | — | — | — |
+| npm | 1.5/2/2 | 2/5/1 | — | — | — | 1.5/4/1 | — | — | — | 2/1/2 |
+| GitHub Release | 2/—/— | 2.5/—/— | — | — | — | — | — | — | 1/—/— | 2/—/— |
+
+**上传与 npm registry 步骤**
+
+| Job | Artifact 上传 | Rust 缓存 post | Zig 缓存 post | pnpm store post | npm Publish | GitHub Release 上传 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS arm64 | 3/1/2 | 0/11/1 | — | 1/1/1 | — | — |
+| macOS x64 | 2.5/2/1 | 0/32/0 | — | 0/1/0 | — | — |
+| Linux musl x64 | 2/2/2 | 0/6/1 | 1.5/0/0 | 0.5/0/0 | — | — |
+| Linux musl arm64 | 1.5/1/1 | 0/6/0 | 1.5/0/0 | 0/1/0 | — | — |
+| Windows MSVC x64 | 2.5/3/2 | 0/22/0 | — | 0/0/1 | — | — |
+| Check Ubuntu | — | 0/6/6 | — | 0/0/0 | — | — |
+| Check macOS | — | 0/16/18 | — | 1/0/0 | — | — |
+| Check Windows | — | 0.5/22/0 | — | 0.5/0/0 | — | — |
+| npm | — | — | — | — | 24.5/5/4 | — |
+| GitHub Release | — | — | — | — | — | 8/—/— |
