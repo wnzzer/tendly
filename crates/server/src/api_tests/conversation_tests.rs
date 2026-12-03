@@ -700,15 +700,17 @@ async fn agent_chat(fixture: &Fixture) -> (Uuid, String) {
 
 /// A Codex endpoint profile, which a spawned Codex session starts with when
 /// the call names none: without one there is nothing to start it with.
+/// The usable Codex endpoint the fixture's sessions run on, as the API lists it.
 pub(super) async fn codex_profile(fixture: &Fixture) -> Value {
+    let id = fixture.endpoint("codex");
     let (status, profile) = call(
         fixture.app(),
-        "POST",
-        "/api/endpoint-profiles",
-        json!({"name":"Codex","provider":"codex","environment":{"FIXTURE_ENDPOINT":{"kind":"literal","value":"1"}}}),
+        "GET",
+        &format!("/api/endpoint-profiles/{id}"),
+        Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    assert_eq!(status, StatusCode::OK, "{profile}");
     profile
 }
 

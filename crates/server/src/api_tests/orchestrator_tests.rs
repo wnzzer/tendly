@@ -142,7 +142,7 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
         f.app(),
         "PUT",
         &executor(&id_of("D")),
-        json!({ "provider": "codex", "endpoint_id": profile["id"] }),
+        json!({ "provider": "codex", "endpoint_id": profile }),
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "a Claude endpoint for Codex");
@@ -150,12 +150,12 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
         f.app(),
         "PUT",
         &executor(&id_of("D")),
-        json!({ "provider": "claude_code", "endpoint_id": profile["id"] }),
+        json!({ "provider": "claude_code", "endpoint_id": profile }),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{view}");
     assert_eq!(view["tickets"][3]["provider"], "claude_code");
-    assert_eq!(view["tickets"][3]["endpoint_id"], profile["id"]);
+    assert_eq!(view["tickets"][3]["endpoint_id"], profile);
     let (code, view) = call(
         f.app(),
         "PUT",
