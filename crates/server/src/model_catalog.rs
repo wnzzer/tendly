@@ -15,6 +15,8 @@ pub struct ModelEntry {
     /// nothing, so no effort choice is offered rather than a guessed one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    #[serde(skip)]
+    pub reports_efforts: bool,
     /// The model this configuration resolves to when none is named. Reported so
     /// a session that has not started can offer that model's levels rather than
     /// guessing from the first row, or offering none at all.
@@ -84,6 +86,7 @@ pub struct ModelCatalog {
     pub models: Vec<ModelEntry>,
     pub source_url: String,
     pub has_more: bool,
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub fn list_url(profile: &EndpointProfile) -> Result<Url, ApiError> {
@@ -171,6 +174,9 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
             id: id.into(),
             name: name.into(),
             efforts,
+            reports_efforts: row
+                .get("supportedReasoningEfforts")
+                .is_some_and(Value::is_array),
             // Codex marks the row its configuration resolves to; a catalog that
             // marks none leaves the field false rather than electing one.
             is_default: row
@@ -191,6 +197,7 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
     Ok(ModelCatalog {
         models,
         source_url,
+        fetched_at: chrono::Utc::now(),
         has_more: rows.len() > 2000
             || value
                 .get("has_more")
@@ -587,6 +594,7 @@ pub(crate) fn parse_claude_models(value: Value) -> Result<ModelCatalog, ApiError
             id: id.into(),
             name: name.into(),
             efforts,
+            reports_efforts: true,
             // Codex marks the row its configuration resolves to; a catalog that
             // marks none leaves the field false rather than electing one.
             is_default: row
@@ -605,6 +613,7 @@ pub(crate) fn parse_claude_models(value: Value) -> Result<ModelCatalog, ApiError
         models,
         source_url: "claude://initialize".into(),
         has_more: false,
+        fetched_at: chrono::Utc::now(),
     })
 }
 

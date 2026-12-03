@@ -21,6 +21,7 @@ import { useI18n } from "../i18n";
 const props = defineProps<{
   /** The levels on offer, as the model or the endpoint names them. */
   choices: string[];
+  inlinePanel?: boolean;
   /** The level in effect: what the client reports, or what was last chosen. */
   live: string;
   /** The endpoint is configured by hand, so whether a level takes is up to it. */
@@ -78,9 +79,10 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
 <template>
   <ChipMenu
     class="chat-effort"
+    :inline-panel="inlinePanel"
     :caption="t('Thinking depth')"
     :class="{ vivid: effortVivid }"
-    :label="mobile && !effortStop ? '' : effortName"
+    :label="mobile && !inlinePanel && !effortStop ? '' : effortName"
     :active="!!live"
     :disabled="!configurable"
     :title="

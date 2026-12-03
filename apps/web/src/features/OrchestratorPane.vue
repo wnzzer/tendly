@@ -6,6 +6,9 @@
  * State stays in compact rows the conversation cannot wash away.
  */
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import TicketDetails from "./TicketDetails.vue";
+import type { TicketConfiguration } from "./orchestrator";
+import { profileUsable } from "./profile-preferences";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -52,6 +55,7 @@ import {
   ticketNote,
   ticketAttention,
   ticketOrder,
+  ticketBranches,
   ticketStatus,
   unmetConditions,
   waitingOn,
@@ -194,23 +198,38 @@ async function act(key: string, action: () => Promise<unknown>) {
     busy.value = "";
   }
 }
-function restartOptions(ticket: Ticket) {
-  return props.profiles.filter(
+const ticketDetailId = ref("");
+const restartingTicket = ref(false);
+const ticketDetailError = ref("");
+const ticketDetail = computed(() =>
+  views.value.flatMap(view => view.tickets).find(ticket => ticket.id === ticketDetailId.value),
+);
+const destinations = computed(() =>
+  props.profiles.filter(
     profile =>
-      profile.provider !== "terminal" &&
-      profile.usable !== false &&
-      profile.id !== (ticket.stall?.endpoint_id ?? ticket.endpoint_id) &&
-      !endpointHolds.value.some(hold => hold.endpoint_id === profile.id),
-  );
+      profileUsable(profile) &&
+      (!restartingTicket.value || !endpointHolds.value.some(hold => hold.endpoint_id === profile.id)),
+  ),
+);
+function showTicket(id: string, restart = false) {
+  ticketDetailId.value = id;
+  restartingTicket.value = restart;
+  ticketDetailError.value = "";
 }
-function resumeOnEndpoint(ticket: Ticket, event: Event) {
-  const select = event.target as HTMLSelectElement;
-  const profile = restartOptions(ticket).find(option => option.id === select.value);
-  select.value = "";
-  if (profile && !busy.value)
-    void act(`restart:${ticket.id}`, () =>
-      restartTicket(ticket.id, { provider: profile.provider, endpointId: profile.id }),
-    );
+async function saveTicketConfiguration(configuration: TicketConfiguration) {
+  const ticket = ticketDetail.value;
+  if (!ticket || busy.value) return;
+  busy.value = `executor:${ticket.id}`;
+  ticketDetailError.value = "";
+  try {
+    await (restartingTicket.value ? restartTicket : setExecutor)(ticket.id, configuration);
+    ticketDetailId.value = "";
+    await refresh();
+  } catch (error) {
+    ticketDetailError.value = errorMessage(error);
+  } finally {
+    busy.value = "";
+  }
 }
 const sessionOf = (ticket: Ticket) => props.sessions.find(session => session.id === ticket.session_id);
 function openTicket(ticket: Ticket) {
@@ -362,7 +381,7 @@ provide(ORCHESTRATOR_CHAT, {
   conversationOnly,
   busy,
   profiles: computed(() => props.profiles),
-  setExecutor: (id, provider, endpoint) => void act(`executor:${id}`, () => setExecutor(id, provider, endpoint)),
+  showTicket,
   approve: id => void act(`approve:${id}`, () => approveRequirement(id)),
   openTicket: id => {
     const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
@@ -400,7 +419,12 @@ function afterOf(ticket: Ticket) {
 }
 /** A row's hover: its task, what it delivers and where it works; none of it needs a column. */
 const ticketTip = (ticket: Ticket) =>
-  [ticket.task, `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`, branchOf(ticket)]
+  [
+    ticket.task,
+    `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`,
+    branchOf(ticket),
+    ticketBranches(ticket, t),
+  ]
     .filter(Boolean)
     .join("\n");
 /** A cancelled ticket's worker is stopped; where the work it left stays. */
@@ -851,7 +875,11 @@ async function setUp() {
                 <span :class="['att-state', ATTENTION[item.kind].tone]">{{
                   item.kind === "plan"
                     ? t("Plan to approve: {count} tickets", { count: Number(item.text) })
-                    : t(ATTENTION[item.kind].label)
+                    : t(
+                        item.kind === "held" && item.ticket?.base_error
+                          ? "Base unavailable"
+                          : ATTENTION[item.kind].label,
+                      )
                 }}</span><template v-if="item.kind !== 'plan' && item.text">
                   ·
                   <InlineFileText :text="oneLine(item.text)" :open-file="refFor(item.ticket)" /></template
@@ -877,18 +905,15 @@ async function setUp() {
                 >
                   {{ t("Accept") }}
                 </button>
-                <select
-                  v-if="item.ticket?.stall && restartOptions(item.ticket).length"
+                <button
+                  v-if="item.ticket?.stall"
+                  type="button"
                   class="orch-btn"
-                  :aria-label="t('Continue on another endpoint')"
                   :disabled="!!busy"
-                  @change="resumeOnEndpoint(item.ticket, $event)"
+                  @click="showTicket(item.ticket.id, true)"
                 >
-                  <option value="" selected disabled>{{ t("Continue on another endpoint") }}</option>
-                  <option v-for="profile in restartOptions(item.ticket)" :key="profile.id" :value="profile.id">
-                    {{ providerLabel(profile.provider) }} · {{ profile.name }}
-                  </option>
-                </select>
+                  {{ t("Continue on another endpoint") }}
+                </button>
                 <button v-if="item.ticket && sessionOf(item.ticket)" class="orch-btn" @click="openTicket(item.ticket)">
                   {{ item.kind === "question" ? t("Answer") : item.kind === "ready" ? t("Review") : t("Open") }}
                 </button>
@@ -1331,13 +1356,13 @@ async function setUp() {
                       'tr',
                       {
                         faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
-                        openable: !!sessionOf(ticket),
+                        openable: true,
                       },
                     ]"
                     :title="ticketTip(ticket)"
-                    @click="openTicket(ticket)"
-                    @keydown.enter.self="openTicket(ticket)"
-                    @keydown.space.self.prevent="openTicket(ticket)"
+                    @click="showTicket(ticket.id)"
+                    @keydown.enter.self="showTicket(ticket.id)"
+                    @keydown.space.self.prevent="showTicket(ticket.id)"
                   >
                     <span :class="['dt', ticketStatus(ticket).tone]" />
                     <ProviderIcon :provider="ticket.provider" :size="14" />
@@ -1443,6 +1468,25 @@ async function setUp() {
       </aside>
     </template>
   </section>
+  <Teleport to="body">
+    <TicketDetails
+      v-if="ticketDetail"
+      :key="`${ticketDetail.id}:${restartingTicket}`"
+      :ticket="ticketDetail"
+      :profiles="profiles"
+      :destinations="destinations"
+      :restarting="restartingTicket"
+      :busy="!!busy"
+      :error="ticketDetailError"
+      @close="ticketDetailId = ''"
+      @save="saveTicketConfiguration"
+      @restart="showTicket(ticketDetail.id, true)"
+      @open-worker="
+        openTicket(ticketDetail);
+        ticketDetailId = '';
+      "
+    />
+  </Teleport>
 </template>
 
 <style scoped>

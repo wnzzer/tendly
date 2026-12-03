@@ -8,6 +8,7 @@ import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import TicketExecutor from "./TicketExecutor.vue";
+import { ticketBranches } from "./orchestrator";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{ requirementId: string; compact?: boolean }>();
@@ -54,17 +55,15 @@ const openFile = (ticketId: string) =>
             <span v-if="chat?.workspaceLabel(ticket.workspace_id)" class="orch-workspace-label">{{
               chat.workspaceLabel(ticket.workspace_id)
             }}</span>
+            <small v-if="ticketBranches(ticket, t)" class="ticket-branches">{{ ticketBranches(ticket, t) }}</small>
             <small v-if="compact && ticket.depends_on_keys.length">
               · {{ t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) }}</small
             >
           </td>
           <td>
-            <TicketExecutor
-              :ticket="ticket"
-              :profiles="profiles"
-              :disabled="!!chat?.busy.value"
-              @change="(provider, endpoint) => chat?.setExecutor(ticket.id, provider, endpoint)"
-            />
+            <button type="button" class="text-button" @click="chat?.showTicket(ticket.id)">
+              <TicketExecutor :ticket="ticket" :profiles="profiles" />
+            </button>
           </td>
           <template v-if="!compact">
             <td>{{ ticket.depends_on_keys.join(", ") || "—" }}</td>
@@ -126,6 +125,10 @@ td {
   text-align: left;
   white-space: nowrap;
 }
+.ticket-branches {
+  display: block;
+}
+
 td.ticket {
   white-space: normal;
 }
@@ -134,6 +137,12 @@ td.ticket {
 }
 .compact td.ticket {
   width: 55%;
+}
+td .text-button {
+  color: inherit;
+  font-weight: inherit;
+  text-align: left;
+  white-space: normal;
 }
 td small {
   color: var(--faint);
