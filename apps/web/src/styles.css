@@ -2288,19 +2288,6 @@ svg {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mobile-title-count {
-  flex: none;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: var(--radius-full);
-  background: var(--selected);
-  color: var(--ink);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  line-height: 20px;
-  text-align: center;
-}
 .mobile-title-chevron {
   flex: none;
   color: var(--ink-soft);
@@ -2311,42 +2298,6 @@ svg {
   flex: none;
   width: 40px;
   height: 40px;
-}
-.mobile-branch {
-  display: none;
-}
-.app-shell.is-mobile .mobile-branch {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 22vw;
-  height: 30px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: var(--fill);
-  color: var(--ink-soft);
-  font: inherit;
-  font-size: var(--text-sm);
-  cursor: pointer;
-}
-.app-shell.is-mobile .mobile-branch > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.app-shell.is-mobile .mobile-branch > svg {
-  flex: none;
-}
-.app-shell.is-mobile .mobile-branch.worktree {
-  color: var(--accent-ink);
-}
-.app-shell.is-mobile .mobile-branch:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
 }
 .app-shell.is-mobile .top-actions {
   gap: 0;
@@ -2374,6 +2325,11 @@ svg {
 }
 .app-shell.is-mobile .topbar {
   padding-right: 6px;
+}
+/* With a session in front, its ⋯ and "new" are the bar's two tools; search is
+   in the sidebar drawer, and the title gets the room. */
+.app-shell.is-mobile .topbar:has(.mobile-session-actions) .topbar-search {
+  display: none;
 }
 .app-shell.is-mobile .topbar-search {
   width: 44px;

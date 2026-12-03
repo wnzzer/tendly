@@ -45,7 +45,7 @@ defineExpose({
   <ChipMenu
     ref="menu"
     class="chat-branch"
-    placement="down"
+    placement="up"
     @opened="emit('opened')"
     :caption="t('Branch')"
     :label="branch || t('Detached HEAD')"
@@ -289,17 +289,7 @@ details.chat-branch-choices > summary {
   opacity: 0.45;
   cursor: not-allowed;
 }
-/* The branch chip lives in the top bar; its card stays here, with its state. */
-.chat-composer.is-phone .chat-branch {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: visible;
-}
-.chat-composer.is-phone .chat-branch :deep(summary) {
-  display: none;
-}
-/* Branches: the card opens down from the top bar. */
+/* On a phone the branch card opens above the composer, like the other chips. */
 .chat-composer.is-phone .chat-branch-body header {
   margin: 8px 12px 2px;
   padding: 0;

@@ -100,27 +100,29 @@ impl Store {
         )?;
         let mut reports = statement
             .query_map(params![session.to_string(), limit as i64], |row| {
-                let state: String = row.get(1)?;
-                let created: String = row.get(5)?;
-                Ok(AgentReport {
-                    id: row.get(0)?,
-                    session_id: session,
-                    state: ReportState::parse(&state).ok_or_else(|| {
-                        conversion_error(std::io::Error::other(format!(
-                            "unknown report state {state:?}"
-                        )))
-                    })?,
-                    summary: row.get(2)?,
-                    detail: row.get(3)?,
-                    question: row.get(4)?,
-                    created_at: DateTime::parse_from_rfc3339(&created)
-                        .map_err(conversion_error)?
-                        .with_timezone(&Utc),
-                })
+                report_row(session, row)
             })?
             .collect::<Result<Vec<_>>>()?;
         reports.reverse();
         Ok(reports)
+    }
+
+    /// A session's newest report in `state`, if any: what a worker said when
+    /// it handed its work over, even after later progress reports.
+    pub fn last_report_in_state(
+        &self,
+        session: SessionId,
+        state: ReportState,
+    ) -> Result<Option<AgentReport>> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT id,state,summary,detail,question,created_at FROM agent_reports WHERE session_id=?1 AND state=?2 ORDER BY id DESC LIMIT 1",
+                params![session.to_string(), state.as_str()],
+                |row| report_row(session, row),
+            )
+            .optional()
     }
 
     pub fn add_worker_turn(&self, session: SessionId, turn: &WorkerTurn) -> Result<()> {
@@ -162,4 +164,24 @@ impl Store {
             )
             .optional()
     }
+}
+
+fn report_row(session: SessionId, row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentReport> {
+    let state: String = row.get(1)?;
+    let created: String = row.get(5)?;
+    Ok(AgentReport {
+        id: row.get(0)?,
+        session_id: session,
+        state: ReportState::parse(&state).ok_or_else(|| {
+            conversion_error(std::io::Error::other(format!(
+                "unknown report state {state:?}"
+            )))
+        })?,
+        summary: row.get(2)?,
+        detail: row.get(3)?,
+        question: row.get(4)?,
+        created_at: DateTime::parse_from_rfc3339(&created)
+            .map_err(conversion_error)?
+            .with_timezone(&Utc),
+    })
 }

@@ -119,7 +119,6 @@ import { CHORDS, formatChord, matches } from "./shortcuts";
 import { suggestionKey } from "./chat-keyboard";
 import { deliveryUncertain, pendingMessage, settleAccepted, settleFailed } from "./message-delivery";
 import { useSessionMenuPosition } from "./session-menu-position";
-import { headerBranches } from "./session-header";
 import { canReopenInTerminal, terminalReopen } from "./terminal-reopen";
 import { randomId } from "./random-id";
 import CopyButton from "./CopyButton.vue";
@@ -351,10 +350,16 @@ onMounted(() => {
   void nextTick(measureRowsMargin);
 });
 let widthObserver: ResizeObserver | undefined;
-/** The "latest message" button floats just above where the timeline ends. A
- * fixed offset from the pane's foot lands on the composer whenever something
- * grows it -- a confirmation, a queue, a docked approval. */
+/** The "latest message" button sits on the composer's top edge, straddling
+ * where the timeline ends, so it never covers the conversation. Measured, as a
+ * fixed offset from the pane's foot lands wrong whenever something grows the
+ * composer -- a confirmation, a queue, a docked approval. */
 const latestBottom = ref<number>();
+/** Whether the timeline has more than it shows: with nothing to scroll there is no "latest" to go to. */
+const overflowing = ref(false);
+const measureOverflow = (el: HTMLElement) => (overflowing.value = el.scrollHeight > el.clientHeight + 1);
+/** How far below the timeline's end the button sits: of its 24px, only 4 overlap the timeline. */
+const LATEST_DROP = 20;
 watch(
   viewport,
   element => {
@@ -362,13 +367,14 @@ watch(
     widthObserver = undefined;
     if (!element || typeof ResizeObserver !== "function") return;
     widthObserver = new ResizeObserver(() => {
+      measureOverflow(element);
       const width = element.clientWidth;
       if (width && Math.abs(width - timelineWidth.value) >= 8) timelineWidth.value = width;
       const pane = element.closest(".chat-pane");
       if (pane)
         latestBottom.value = Math.max(
-          12,
-          pane.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom + 12,
+          4,
+          pane.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom - LATEST_DROP,
         );
     });
     widthObserver.observe(element);
@@ -700,8 +706,8 @@ const livePermission = computed(() => view.value.permissionMode ?? "");
 /**
  * On a phone the composer keeps one row: attach, approval, model, depth and
  * send, each opening one card above the composer (ChipMenu). The endpoint is
- * chosen in the model's card, where its models are, and the branch from the
- * top bar (session-header.ts).
+ * chosen in the model's card, where its models are. The branch chip stays in
+ * the row too, so the top bar keeps to the title.
  */
 const mobile = useMobile();
 /** A touch-first device: its keyboard has no Shift+Enter, and Enter is how a
@@ -1001,37 +1007,6 @@ function pickEndpoint(id: string) {
   endpointMenu.value?.close(true);
   modelMenu.value?.close();
 }
-/** A phone names the branch in its top bar, and opens this pane's picker from there. */
-watch(
-  () => props.paneId,
-  (_, previous) => {
-    if (previous) headerBranches.delete(previous);
-  },
-);
-watch(
-  () => {
-    const id = props.paneId;
-    if (!id || !mobile.value || !repoState.value || isPreview.value) return { id };
-    return {
-      id,
-      branch: {
-        label: sessionBranch.value || t("Detached HEAD"),
-        worktree: !!props.session.checkout_path,
-        disabled: actionBusy.value || turnBusy.value,
-        toggle: () => branchMenu.value?.toggle(),
-      },
-    };
-  },
-  ({ id, branch }) => {
-    if (!id) return;
-    if (branch) headerBranches.set(id, branch);
-    else headerBranches.delete(id);
-  },
-  { immediate: true },
-);
-onBeforeUnmount(() => {
-  if (props.paneId) headerBranches.delete(props.paneId);
-});
 /** The chip opens even while this session is busy: changing its endpoint waits,
  * but moving to another client opens a new session and never has to. */
 const canOpenEndpoint = computed(() => !isPreview.value && (canConfigure.value || handoffChoices.value.length > 0));
@@ -1105,6 +1080,7 @@ function atBottom() {
     followBottom.value = true;
     return;
   }
+  measureOverflow(el);
   const movedUp = el.scrollTop < lastScrollTop - 1;
   lastScrollTop = el.scrollTop;
   followBottom.value = followsAfterScroll({
@@ -2629,7 +2605,7 @@ function keydown(event: KeyboardEvent) {
       </ul>
     </section>
     <button
-      v-if="!followBottom"
+      v-if="!followBottom && overflowing"
       class="chat-latest"
       :style="latestBottom !== undefined ? { bottom: latestBottom + 'px' } : undefined"
       @click="scrollToLatest(true)"
@@ -3523,23 +3499,28 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-pane.is-phone .chat-latest {
   align-self: flex-end;
-  right: 12px;
-  min-height: 36px;
-  padding: 6px 12px;
-  font-size: var(--text-xs);
+  right: 16px;
 }
 .chat-latest {
   position: absolute;
+  z-index: 3;
   bottom: 180px;
   align-self: center;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--teal);
-  box-shadow: var(--shadow-md);
-  border-radius: 30px;
-  min-height: 44px;
-  padding: 8px 14px;
-  font-size: var(--text-sm);
+  height: 24px;
+  border: 0;
+  background: var(--elevated);
+  color: var(--accent-ink);
+  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-full);
+  padding: 0 10px;
+  font-size: var(--text-xs);
+  line-height: 24px;
+}
+/* A small pill, with a finger-sized target around it. */
+.chat-latest::after {
+  content: "";
+  position: absolute;
+  inset: -10px -4px;
 }
 .chat-composer {
   flex-shrink: 0;
@@ -4562,6 +4543,10 @@ function keydown(event: KeyboardEvent) {
 .chat-timeline {
   overflow-anchor: none;
   contain: strict;
+  /* What scrolls out at the top fades instead of ending in a hard cut, so a
+     half-visible bubble there reads as scrolled past, not pinned. */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 24px);
+  mask-image: linear-gradient(to bottom, transparent 0, black 24px);
 }
 /* Clicked, the conversation takes focus, so ⌘/Ctrl+F and the arrow keys reach it; it shows no ring for that. */
 .chat-timeline:focus {
