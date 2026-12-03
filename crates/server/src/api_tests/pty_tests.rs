@@ -312,15 +312,12 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
     let config = home.to_str().unwrap();
 
     // Off by default: a session launches exactly as the native client would.
-    assert!(!native_config::usage_capture_enabled());
     assert_eq!(
-        native_config::claude_statusline(&f.state, Some(config)),
+        native_config::claude_statusline(&f.state, Some(config), false),
         (Vec::new(), std::collections::BTreeMap::new())
     );
 
-    // SAFETY: single-threaded assertion of this process-wide opt-in.
-    unsafe { std::env::set_var("TENDLY_CLAUDE_USAGE_CAPTURE", "1") };
-    let (args, environment) = native_config::claude_statusline(&f.state, Some(config));
+    let (args, environment) = native_config::claude_statusline(&f.state, Some(config), true);
     assert_eq!(args[0], "--settings");
     let overlay: Value = serde_json::from_str(&args[1]).unwrap();
     let command = overlay["statusLine"]["command"].as_str().unwrap();
@@ -339,7 +336,7 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
         r#"{"statusLine":{"type":"command","command":"my-own-status-line"},"model":"keep-me"}"#,
     )
     .unwrap();
-    let (_, environment) = native_config::claude_statusline(&f.state, Some(config));
+    let (_, environment) = native_config::claude_statusline(&f.state, Some(config), true);
     assert_eq!(
         environment["TENDLY_STATUSLINE_DELEGATE"],
         "my-own-status-line"
@@ -356,7 +353,7 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
         ),
     )
     .unwrap();
-    let (_, environment) = native_config::claude_statusline(&f.state, Some(config));
+    let (_, environment) = native_config::claude_statusline(&f.state, Some(config), true);
     assert!(!environment.contains_key("TENDLY_STATUSLINE_DELEGATE"));
 
     for broken in [
@@ -365,15 +362,13 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
         r#"{"statusLine":{"type":"command","command":"   "}}"#,
     ] {
         fs::write(home.join("settings.json"), broken).unwrap();
-        let (args, environment) = native_config::claude_statusline(&f.state, Some(config));
+        let (args, environment) = native_config::claude_statusline(&f.state, Some(config), true);
         assert_eq!(args[0], "--settings", "{broken}");
         assert!(
             !environment.contains_key("TENDLY_STATUSLINE_DELEGATE"),
             "{broken}"
         );
     }
-    // SAFETY: restores the default for every other test in this process.
-    unsafe { std::env::remove_var("TENDLY_CLAUDE_USAGE_CAPTURE") };
 }
 
 #[tokio::test]

@@ -172,8 +172,9 @@ pub fn claude_config_home(config_env: Option<&str>) -> Option<PathBuf> {
 pub fn claude_statusline(
     state: &AppState,
     config_env: Option<&str>,
+    usage_capture: bool,
 ) -> (Vec<String>, BTreeMap<String, String>) {
-    if !usage_capture_enabled() {
+    if !usage_capture {
         return (Vec::new(), BTreeMap::new());
     }
     let script = crate::installation::native_bridge(&state.state_dir)

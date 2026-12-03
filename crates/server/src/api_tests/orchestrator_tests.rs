@@ -3355,7 +3355,10 @@ async fn brain_attachment_is_stored_previewed_and_sent_from_the_client_directory
                 .as_path()
         )
     );
-    assert_eq!(saved["absolute"], json!(absolute));
+    assert_eq!(
+        std::path::Path::new(saved["absolute"].as_str().unwrap()),
+        absolute.as_path()
+    );
     assert_eq!(fs::read(&absolute).unwrap(), png);
 
     let response = attachment_request("GET", &format!("path={}", urlencoding(relative)), vec![])

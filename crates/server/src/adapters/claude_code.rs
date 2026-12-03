@@ -87,7 +87,11 @@ impl ClientAdapter for ClaudeCode {
         state: &AppState,
         config_env: Option<&str>,
     ) -> (Vec<String>, BTreeMap<String, String>) {
-        crate::native_config::claude_statusline(state, config_env)
+        crate::native_config::claude_statusline(
+            state,
+            config_env,
+            crate::native_config::usage_capture_enabled(),
+        )
     }
     fn configure(&self, launch: EndpointLaunch<'_>) -> Result<(), ApiError> {
         let EndpointLaunch {
