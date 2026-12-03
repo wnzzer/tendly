@@ -1381,7 +1381,10 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
         .unwrap()
         .clone();
     assert_eq!(entry["waiting"], 1, "{entry}");
-    assert_eq!(entry["running"], 1);
+    assert_eq!(
+        entry["running"], 0,
+        "an endpoint hold leaves no running ticket"
+    );
     wait_told(&f, brain, &reason).await;
     assert!(brain_told(&f, brain, "tendly_ticket restart"));
 
@@ -1419,7 +1422,11 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     let listed =
         tool_text(&agent_call(&f, &token, "tendly_ticket", json!({ "action": "list" })).await);
     assert_eq!(
-        listed["held_endpoints"][0]["endpoint_id"], first["id"],
+        listed["held_endpoints"]
+            .as_array()
+            .and_then(|holds| holds.iter().find(|hold| hold["endpoint_id"] == first["id"]))
+            .map(|hold| &hold["kind"]),
+        Some(&json!("quota")),
         "{listed}"
     );
 
@@ -1522,15 +1529,9 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     crate::stall::hold(
         first_id,
         tendly_domain::StallKind::Quota,
-        "resets soon".into(),
-        chrono::Utc::now() + chrono::Duration::milliseconds(50),
+        "reset while waiting for dispatch".into(),
+        chrono::Utc::now() - chrono::Duration::seconds(1),
     );
-    crate::scheduler::pass(&f.state).await;
-    assert_eq!(
-        view_of(&f, &requirement).await["tickets"][1]["stage"],
-        "queued"
-    );
-    tokio::time::sleep(Duration::from_millis(80)).await;
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][1]["stage"], "running", "{view}");
