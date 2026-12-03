@@ -226,7 +226,8 @@ export function orchestratorPane(brainSessionId?: string, requirementId?: string
  * and shown as it is; built-in names, stored in English so a layout reads the
  * same in any language, are translated.
  */
-export function paneDisplayTitle(pane: PaneNode, translate: (text: string) => string): string {
+export function paneDisplayTitle(pane: PaneNode, translate: (text: string) => string, brainTitle?: string): string {
+  if (pane.kind === "orchestrator" && brainTitle && brainTitle !== "Super agent") return brainTitle;
   if (pane.title && (pane.metadata?.session_id || pane.metadata?.path)) return pane.title;
   return translate(pane.title || PANE_NAMES[pane.kind] || pane.kind);
 }

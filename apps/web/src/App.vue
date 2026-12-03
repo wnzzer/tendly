@@ -417,8 +417,9 @@ async function finishBrainAction(ticketAction?: "continue" | "cancel") {
   }
 }
 async function archiveSession(session: Session, archived: boolean) {
-  if (archived && isBrain(session.id)) return requestBrainAction(session, "archive");
-  if (await changeSessionArchive(session, archived)) void refreshBrains().catch(() => undefined);
+  const brain = isBrain(session.id);
+  if (archived && brain) return requestBrainAction(session, "archive");
+  if ((await changeSessionArchive(session, archived)) && brain) void refreshBrains().catch(() => undefined);
 }
 async function archiveSessions(list: Session[], archived: boolean) {
   const brains = archived ? list.filter(session => isBrain(session.id)) : [];
@@ -427,7 +428,7 @@ async function archiveSessions(list: Session[], archived: boolean) {
     archived,
   );
   if (brains.length) await requestBrainActions(brains, "archive");
-  else void refreshBrains().catch(() => undefined);
+  else if (list.some(session => isBrain(session.id))) void refreshBrains().catch(() => undefined);
 }
 async function deleteSessions(list: Session[]) {
   const brains = list.filter(session => isBrain(session.id));
@@ -458,7 +459,8 @@ const mobile = useMobile();
 useKeyboardFit();
 const switcherOpen = ref(false);
 const openPanes = computed(() => flattenPanes(layout.value.root));
-const paneTitle = (pane: PaneNode) => paneDisplayTitle(pane, t);
+const paneTitle = (pane: PaneNode) =>
+  paneDisplayTitle(pane, t, sessions.value.find(session => session.id === paneString(pane, "brain_session_id"))?.title);
 function paneDetail(pane: PaneNode) {
   const session = paneSession(pane, sessions.value),
     workspace = paneWorkspace(pane, workspaces.value, sessions.value);
@@ -738,8 +740,9 @@ provide(SESSION_ACTIONS, {
   open: session => openSession(session),
   keepBusy: id => keepBusyIds.value.includes(id),
   rename: requestRenameSession,
-  archive: archiveSession,
-  delete: session => void deleteSessions([session]),
+  archive: (session, archived) =>
+    void (archived ? requestBrainAction(session, "archive") : archiveSession(session, false)),
+  delete: session => void requestBrainAction(session, "delete"),
   environment: id => {
     environmentSessionId.value = id;
   },

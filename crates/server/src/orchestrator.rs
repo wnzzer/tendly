@@ -1674,6 +1674,7 @@ async fn restart(
         }
         RestartClaim(id)
     };
+    let _pass = crate::scheduler::PASS.lock().await;
     let ticket = ticket_record(state, id).await?;
     if ticket.stage != TicketStage::Running {
         return Err(ApiError::conflict(format!(

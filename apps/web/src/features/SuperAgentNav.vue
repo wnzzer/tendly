@@ -213,6 +213,9 @@ function toggleMenu(id: string) {
   display: flex;
   align-items: center;
 }
+.sa-row.open {
+  z-index: 20;
+}
 .sa-h {
   display: flex;
   flex: 1;
@@ -308,7 +311,6 @@ function toggleMenu(id: string) {
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
-  z-index: 20;
   display: flex;
   flex-direction: column;
   min-width: 220px;

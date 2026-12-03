@@ -461,7 +461,22 @@ where
         tokio::spawn(async move {
             crate::worktree_setup::ready(&state, path.as_deref()).await;
             let started = async {
-                crate::conversations::open(&state, id).await?;
+                let worker = db(&state, move |store| store.session_role(id)).await?
+                    == Some(tendly_domain::AgentRole::Worker);
+                let _dispatch = if worker {
+                    // While setup ran, the ticket may have been cancelled, reassigned,
+                    // or deleted with the brain. Check before the first message starts it.
+                    let guard = crate::scheduler::PASS.lock().await;
+                    let current = db(&state, move |store| store.ticket_of_session(id)).await?;
+                    if !current
+                        .is_some_and(|ticket| ticket.stage == tendly_domain::TicketStage::Running)
+                    {
+                        return Ok(());
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
                 crate::conversations::say(&state, id, prompt).await
             };
             if let Err(error) = started.await {

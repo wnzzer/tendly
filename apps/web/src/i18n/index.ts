@@ -3013,6 +3013,7 @@ export const zhCN: Readonly<Record<string, string>> = {
     "工作树、分支和未提交的改动将保留在磁盘上（共 {count} 个工作树路径）。",
   "{count} tickets are still running or queued.": "还有 {count} 张工单正在运行或排队。",
   "Keep running": "继续跑",
+  "Cancel all and archive": "全部取消后归档",
   "More actions": "更多操作",
   Deliverable: "交付",
   Code: "代码",
