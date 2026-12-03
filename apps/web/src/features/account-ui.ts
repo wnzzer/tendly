@@ -53,6 +53,24 @@ export function usageRetryHint(seconds?: number): { unit: "seconds" | "minutes";
     ? { unit: "seconds", value: Math.ceil(seconds) }
     : { unit: "minutes", value: Math.ceil(seconds / 60) };
 }
+export interface AccountQuotaRefresh {
+  /** Whether the server checks this account by itself. */
+  automatic: boolean;
+  /** When the figures shown were read. */
+  figures_checked_at?: string | null;
+  /** The figures are the last known, not the current, quota. */
+  stale: boolean;
+  last_attempt_at?: string | null;
+  last_success_at?: string | null;
+  next_check_at?: string | null;
+  last_error?: string | null;
+  failures: number;
+}
+export interface AccountExhaustion {
+  resets_at?: string | null;
+  reason: string;
+  noted_at: string;
+}
 export type AccountResetOutcome = "reset" | "alreadyRedeemed" | "nothingToReset" | "noCredit";
 export interface AccountView {
   id: string;
@@ -85,6 +103,10 @@ export interface AccountView {
   usage?: AccountUsage;
   /** Proxy for this account's own sign-in and usage requests; never carries credentials. */
   proxy_url?: string;
+  /** How current the quota figures are; Tendly's server checks them on its own. */
+  quota_refresh?: AccountQuotaRefresh;
+  /** Set while the account has nothing left: a session was refused for quota, or a window is used up. */
+  exhausted?: AccountExhaustion;
   capabilities: {
     login: boolean;
     refresh_token: boolean;

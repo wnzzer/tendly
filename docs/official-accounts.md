@@ -50,11 +50,28 @@ Unix 上目录为 0700，受管理 manifest、配置、凭证和 reset 元数据
 
 账号页不托管 Claude 订阅 OAuth 登录，也不替代官方客户端刷新 token。用户仍通过官方 Claude Code 完成本地配置/登录。
 
-点击“查询用量”时，Tendly 会从官方客户端的 native store（macOS Keychain `Claude Code-credentials`，或 Linux/兼容环境的官方 `.credentials.json`）在服务端内存中取得 OAuth access token，并请求官方 `GET https://api.anthropic.com/api/oauth/usage`。该请求参考 [CPA Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 使用的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 逻辑：解析 `five_hour`、`seven_day`、模型窗口的 `utilization` 和 `resets_at`。只有用户点击时触发，不轮询、不把 token 写进数据库/日志/浏览器；凭证找不到或官方接口不可用时明确显示原因。
+点击“查询用量”时，Tendly 会从官方客户端的 native store（macOS Keychain `Claude Code-credentials`，或 Linux/兼容环境的官方 `.credentials.json`）在服务端内存中取得 OAuth access token，并请求官方 `GET https://api.anthropic.com/api/oauth/usage`。该请求参考 [CPA Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 使用的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 逻辑：解析 `five_hour`、`seven_day`、模型窗口的 `utilization` 和 `resets_at`。默认只有用户点击时触发（打开该账号的「自动查询剩余额度」后由服务端按下节的节奏查询），不把 token 写进数据库/日志/浏览器；凭证找不到或官方接口不可用时明确显示原因。
 
 Claude 的 quota reset 仍不提供。CPA/CLIProxyAPI 的 `reset-quota` 主要清理其代理路由的 cooldown，不等于重置 Anthropic 订阅额度，不能直接当作 Claude 官方额度重置。
 
 Anthropic 官方说明：未经批准，不允许第三方开发者为产品提供 claude.ai 登录或额度，包括基于 Agent SDK 的产品。这里的实现不新增登录流程、不交换 token、不代理模型请求，只在用户主动点击时读取本机官方登录上下文并调用官方 usage endpoint；遇到官方拒绝或接口变化，应明确提示 unavailable，而不是伪造数字。
+
+## Gemini（Antigravity）：额度来自 `agy -p /quota`
+
+agy 自己管理 Google 登录；Tendly 只读 `antigravity-cli/antigravity-oauth-token` 里的邮箱判断是否已登录，不读 token。额度来自 `agy -p /quota` 的输出（每行「模型组 / 窗口 / 剩余百分比 / 重置时间」），取第一组（Gemini Models）的 5 小时与每周窗口；agy 对尚未开始的窗口报 `1970-01-01` 作为重置时间，按「没有重置时间」处理。这个查询不消耗模型额度，但每次都要联网做一次静默登录（约 5–8 秒）；本机到 Google 的网络偶发 TLS 握手超时时，agy 会超过 45 秒没有输出，此次查询记为失败并按退避重试，失败原因写进账号的 `error` 与 `quota_refresh.last_error`（排查时看 `~/.gemini/antigravity-cli/log/cli-*.log`）。
+
+## 额度自动刷新、过旧标记与「已用尽」
+
+**以前的问题（根因）。** 自动查询原来只在浏览器里跑：只有 Tendly 页面打开且在前台时才查；而且服务重启后账号状态都是 `unknown`，页面的定时器只查 `signed_in` 的账号，于是重启后一个也不查。界面和 `tendly_list` 一直拿到的是 `usage.json` 里的旧读数（`availability:"cached"`、`retained_checked_at` 为当时时间、`checked_at:null`），既不刷新也不提示过旧；会话被「额度用尽」拒绝时也没有任何回馈。
+
+**现在。** 服务端自己查（`crates/server/src/accounts/refresh.rs`），不需要打开页面：
+
+- 只查用户在账号页打开了「自动查询剩余额度」的账号（偏好 `auto_refresh_accounts`，旧的 `official_auto_refresh:true` 仍表示全部）。间隔：agy 和 Codex（免费的账号读取）5 分钟，Claude（官方 usage 接口限频）15 分钟。重启后若缓存读数比一个间隔还新，不会立刻再查。
+- 失败退避：连续第 n 次失败后等「间隔 × 2^(n−1)」，最长 2 小时；接口给了 `retry_after` 时不少于它。成功后恢复正常间隔。手动点「查询用量」也计入同一套记录。
+- 会话收到额度/限流错误（如 agy 的 `Individual quota reached … Resets in 3h51m`、Codex 的 `usage limit … try again in …`、Claude 的 `usage limit reached|<epoch>`）时：额度类错误把账号标为**已用尽**，带上从错误里读出的重置时间；对开启了自动查询的账号立刻查一次（同一账号一分钟内最多一次）。带重置时间的标记持续到该时间（被拒的可能是界面不显示的模型组）；没带时间的，下次成功读数显示还有余量就解除。读数里某个窗口用到 100% 且未到重置时间，同样算已用尽。
+- 账号视图新增 `quota_refresh`：`automatic`、`figures_checked_at`（读数实际读取时间）、`stale`（读数超过 3 个间隔、或沿用的是旧读数、或最近一次查询失败）、`last_attempt_at`、`last_success_at`、`next_check_at`、`last_error`、`failures`；以及 `exhausted: {resets_at, reason, noted_at}`。账号页在过旧时显示「数据已过旧：上次成功查询是 …」和失败原因，用尽时显示「额度已用尽，… 恢复」；端点徽标过旧时变灰，用尽时显示 0%。
+- `tendly_list what=endpoints` 的 `quota` 与 `tendly_usage` 返回：`windows[]`（`window`、`used_percent`、`remaining_percent`、`resets_at`，已过重置时间的窗口按 0% 已用）、`remaining_percent`（最紧的窗口）、`checked_at`（读数时间）、`stale`、`automatic`、`last_attempt_at`、`next_check_at`、`last_error`、`exhausted`，原有 `usage` 保留。
+- 给调度器用：`crate::accounts::exhausted(state, profile_id) -> Option<Exhaustion>`，端点背后的官方账号已用尽时返回原因和恢复时间。
 
 ## 文件维护、备份和验收
 

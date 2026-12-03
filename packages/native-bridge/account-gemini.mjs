@@ -46,7 +46,8 @@ export function parseQuota(output) {
       used_percent: Math.round((100 - remaining) * 100) / 100,
       window_minutes: window.minutes,
       window_kind: window.kind,
-      ...(Number.isFinite(resets) ? { resets_at: Math.floor(resets / 1000) } : {}),
+      // A window not yet started reports the epoch itself as its reset time.
+      ...(Number.isFinite(resets) && resets > 0 ? { resets_at: Math.floor(resets / 1000) } : {}),
     };
   }
   const [first] = groups.values();
@@ -70,7 +71,7 @@ function quota(job, env, signal) {
   return withHome(job, env, home => new Promise((resolveQuota, rejectQuota) => {
     let output = '';
     const child = spawn(job.program || 'agy', ['-p', '/quota'], { cwd: home.HOME ?? job.config_dir, env: home, stdio: ['ignore', 'pipe', 'ignore'] });
-    const timer = setTimeout(() => { child.kill('SIGKILL'); rejectQuota(new Error('Antigravity quota check timed out.')); }, 45000);
+    const timer = setTimeout(() => { child.kill('SIGKILL'); rejectQuota(new Error('agy /quota did not answer within 45 seconds; it may not be able to reach Google.')); }, 45000);
     const abort = () => child.kill('SIGKILL');
     signal?.addEventListener('abort', abort, { once: true });
     child.stdout.setEncoding('utf8');
@@ -78,7 +79,7 @@ function quota(job, env, signal) {
     child.once('error', () => { clearTimeout(timer); rejectQuota(new Error('Native Antigravity client (agy) is unavailable.')); });
     child.once('close', code => {
       clearTimeout(timer); signal?.removeEventListener('abort', abort);
-      if (code === 0) resolveQuota(output); else rejectQuota(new Error('agy could not read this account\'s quota.'));
+      if (code === 0) resolveQuota(output); else rejectQuota(new Error(`agy /quota exited with ${code ?? 'a signal'}; see agy's log under antigravity-cli/log.`));
     });
   }));
 }
@@ -93,8 +94,10 @@ export async function geminiAccount(job, { emit = () => {}, env, signal }) {
     try {
       const limits = parseQuota(await quota(job, env, signal));
       view = { ...view, limits, usage: { availability: Object.keys(limits).length ? 'available' : 'not_reported', source: 'agy_quota' } };
-    } catch {
-      view = { ...view, limits: {}, usage: { availability: 'query_failed', source: 'agy_quota' } };
+    } catch (cause) {
+      // Say why, so a timeout (agy could not reach Google) is told from a refusal.
+      const error = cause instanceof Error ? cause.message : 'agy could not read this account\'s quota.';
+      view = { ...view, error, limits: {}, usage: { availability: 'query_failed', source: 'agy_quota' } };
     }
   }
   emit({ type: 'view', view }); return view;

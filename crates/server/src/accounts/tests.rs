@@ -941,3 +941,225 @@ fn account_names_are_trimmed_and_bounded() {
     assert_eq!(bounded_account_name(&"x".repeat(120)).unwrap().len(), 120);
     assert!(bounded_account_name("tab\there").is_err());
 }
+
+#[test]
+fn a_quota_refusal_is_told_from_other_errors_and_its_reset_time_is_read() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T17:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let agy = "Antigravity refused: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h51m.";
+    assert_eq!(quota_refusal(agy), Some(true));
+    assert_eq!(
+        reset_hint(agy, now),
+        Some(now + chrono::Duration::seconds(3 * 3600 + 51 * 60))
+    );
+    assert_eq!(
+        reset_hint("Resets in 1h27m29s.", now),
+        Some(now + chrono::Duration::seconds(3600 + 27 * 60 + 29))
+    );
+    let codex = "You've hit your usage limit. Try again in 2 hours 3 minutes.";
+    assert_eq!(quota_refusal(codex), Some(true));
+    assert_eq!(
+        reset_hint(codex, now),
+        Some(now + chrono::Duration::seconds(2 * 3600 + 3 * 60))
+    );
+    let later = now.timestamp() + 600;
+    assert_eq!(
+        reset_hint(&format!("Claude AI usage limit reached|{later}"), now),
+        chrono::DateTime::from_timestamp(later, 0)
+    );
+    // A brief rate limit is a refusal, but not a used-up allowance.
+    assert_eq!(quota_refusal("429 Too Many Requests"), Some(false));
+    assert_eq!(quota_refusal("The native client is not ready."), None);
+    assert_eq!(reset_hint("Individual quota reached.", now), None);
+}
+
+#[test]
+fn checks_wait_their_interval_and_back_off_after_failures() {
+    let now = chrono::Utc::now();
+    let minutes = |n: i64| chrono::Duration::minutes(n);
+    let mut state = RefreshState::default();
+    // Never checked and no figures: due at once, as after a restart.
+    assert!(due(&state, None, FREE_INTERVAL, now));
+    // Figures read a minute ago are not checked again yet, even after a restart.
+    assert!(!due(&state, Some(now - minutes(1)), FREE_INTERVAL, now));
+    assert!(due(&state, Some(now - minutes(6)), FREE_INTERVAL, now));
+    state.last_attempt_at = Some(now - minutes(2));
+    assert!(!due(&state, Some(now - minutes(60)), FREE_INTERVAL, now));
+    // A failure waits until its own time, not the interval.
+    state.failures = 1;
+    state.not_before = Some(now + minutes(3));
+    assert!(!due(&state, None, FREE_INTERVAL, now));
+    state.not_before = Some(now - minutes(1));
+    assert!(due(&state, None, FREE_INTERVAL, now));
+    // A refused session forces a check, but not twice within a minute.
+    let forced = RefreshState {
+        forced: true,
+        not_before: Some(now + minutes(60)),
+        last_attempt_at: Some(now - minutes(5)),
+        ..Default::default()
+    };
+    assert!(due(&forced, Some(now), RATIONED_INTERVAL, now));
+    let just_tried = RefreshState {
+        last_attempt_at: Some(now - chrono::Duration::seconds(10)),
+        ..forced
+    };
+    assert!(!due(&just_tried, Some(now), RATIONED_INTERVAL, now));
+
+    assert_eq!(backoff(FREE_INTERVAL, 1, None), FREE_INTERVAL);
+    assert_eq!(backoff(FREE_INTERVAL, 3, None), FREE_INTERVAL * 4);
+    assert_eq!(backoff(FREE_INTERVAL, 30, None), LONGEST_WAIT);
+    assert_eq!(
+        backoff(FREE_INTERVAL, 1, Some(3600)),
+        Duration::from_secs(3600)
+    );
+}
+
+fn agy_view(base: &AccountView, used: f64, resets_in: i64) -> AccountView {
+    let resets = chrono::Utc::now().timestamp() + resets_in;
+    AccountView {
+        status: "signed_in".into(),
+        checked_at: Some(chrono::Utc::now().to_rfc3339()),
+        limits: Some(Limits {
+            primary: Some(LimitWindow {
+                used_percent: used,
+                window_minutes: Some(300.0),
+                resets_at: Some(json!(resets)),
+                window_kind: Some(WindowKind::FiveHour),
+                mapping_basis: None,
+            }),
+            ..Default::default()
+        }),
+        usage: Some(UsageView {
+            availability: "available".into(),
+            source: Some("agy_quota".into()),
+            ..empty_usage()
+        }),
+        ..base.clone()
+    }
+}
+
+#[tokio::test]
+async fn old_cached_figures_are_marked_stale_and_failures_are_remembered() {
+    let f = Fixture::new();
+    let account = f.create(ProviderKind::Gemini).await;
+    write_usage_cache(
+        &f.state,
+        account.id,
+        &CachedUsage {
+            limits: agy_view(&account, 40.0, 3600).limits.unwrap(),
+            checked_at: "2026-12-02T10:07:00Z".into(),
+            source: Some("agy_quota".into()),
+        },
+    );
+    let restored = view(&f.state, account.id).unwrap();
+    let refresh = restored.quota_refresh.clone().unwrap();
+    assert!(refresh.stale, "figures read hours ago are not current");
+    assert_eq!(
+        refresh.figures_checked_at.as_deref(),
+        Some("2026-12-02T10:07:00+00:00")
+    );
+    assert!(!refresh.automatic);
+    let summary = quota_summary(&restored);
+    assert_eq!(summary["checked_at"], "2026-12-02T10:07:00+00:00");
+    assert_eq!(summary["stale"], true);
+    assert_eq!(summary["windows"][0]["window"], "five_hour");
+    assert_eq!(summary["windows"][0]["remaining_percent"], 60.0);
+    assert_eq!(summary["remaining_percent"], 60.0);
+
+    // A failed check is remembered and pushes the next one out.
+    note_attempt(
+        &f.state,
+        account.id,
+        ProviderKind::Gemini,
+        Err("agy could not read this account's quota."),
+    );
+    let failed = view(&f.state, account.id).unwrap().quota_refresh.unwrap();
+    assert_eq!(failed.failures, 1);
+    assert_eq!(
+        failed.last_error.as_deref(),
+        Some("agy could not read this account's quota.")
+    );
+    assert!(failed.stale);
+
+    // A current reading clears both.
+    let current = agy_view(&account, 10.0, 3600);
+    note_attempt(&f.state, account.id, ProviderKind::Gemini, Ok(&current));
+    let mut annotated = current.clone();
+    annotate(&f.state, account.id, &mut annotated);
+    let refresh = annotated.quota_refresh.unwrap();
+    assert_eq!(refresh.failures, 0);
+    assert!(!refresh.stale);
+    assert!(refresh.last_success_at.is_some());
+    assert!(annotated.exhausted.is_none());
+}
+
+#[tokio::test]
+async fn a_used_up_window_or_a_refused_session_marks_the_account_exhausted() {
+    let f = Fixture::new();
+    let account = f.create(ProviderKind::Gemini).await;
+
+    // Figures that show a window fully used, not yet reset.
+    let mut full = agy_view(&account, 100.0, 1800);
+    annotate(&f.state, account.id, &mut full);
+    let used_up = full.exhausted.clone().unwrap();
+    assert_eq!(used_up.reason, "five-hour window used up");
+    assert!(used_up.resets_at.unwrap() > chrono::Utc::now());
+    // Past its reset, the same window is open again.
+    let mut reset = agy_view(&account, 100.0, -60);
+    annotate(&f.state, account.id, &mut reset);
+    assert!(reset.exhausted.is_none());
+    assert_eq!(
+        quota_summary(&reset)["windows"][0]["remaining_percent"],
+        100.0
+    );
+
+    // A session on this account refused for quota.
+    let workspace = f
+        .state
+        .store
+        .create_workspace("w", f.root.to_str().unwrap())
+        .unwrap();
+    let session = f
+        .state
+        .store
+        .create_session_with_profile(
+            workspace.id,
+            ProviderKind::Gemini,
+            "s",
+            Some(account.profile_id),
+        )
+        .unwrap();
+    note_session_error(
+        &f.state,
+        session.id,
+        "Antigravity refused: Individual quota reached. Resets in 3h51m.",
+    )
+    .await;
+    let marked = exhausted_for_test(&f, account.profile_id).unwrap();
+    let resets = marked.resets_at.unwrap() - chrono::Utc::now();
+    assert!(
+        resets > chrono::Duration::minutes(3 * 60 + 50)
+            && resets <= chrono::Duration::minutes(3 * 60 + 51)
+    );
+    assert!(marked.reason.contains("Individual quota reached"));
+    // The account is checked again at once.
+    assert!(f.state.accounts.inner.lock().unwrap().refresh[&account.id].forced);
+    // A successful check showing room does not lift a refusal with a reset
+    // time: the window refused may be one the figures do not show.
+    note_attempt(
+        &f.state,
+        account.id,
+        ProviderKind::Gemini,
+        Ok(&agy_view(&account, 5.0, 3600)),
+    );
+    assert!(exhausted_for_test(&f, account.profile_id).is_some());
+
+    // Other errors change nothing, and an unrelated profile has no account.
+    note_session_error(&f.state, session.id, "The native client is not ready.").await;
+    assert!(exhausted(&f.state, Uuid::new_v4()).is_none());
+}
+
+fn exhausted_for_test(f: &Fixture, profile: Uuid) -> Option<Exhaustion> {
+    exhausted(&f.state, profile)
+}

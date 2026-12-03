@@ -1264,9 +1264,14 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Refresh automatically": "自动刷新",
   "While a Tendly page is open and in view, query this balance again every 5 minutes. Off: only when you refresh it.":
     "Tendly 页面打开且在前台时，每 5 分钟重新查询一次这个余额。关闭后只在手动刷新时查询。",
-  "Check remaining quota automatically every 15 minutes": "每 15 分钟自动查询剩余额度",
-  "Only while a Tendly page is open and in view. The official usage check is rationed; when it refuses, the next check waits longer.":
-    "仅在 Tendly 页面打开且在前台时查询。官方用量接口有频率限制，被拒绝后下次会等更久。",
+  "Check remaining quota automatically": "自动查询剩余额度",
+  "Tendly checks on its own, with or without a page open: every 5 minutes for Antigravity and Codex, every 15 for Claude, whose usage check is rationed. After a failure the next check waits longer. A session refused for quota is checked at once.":
+    "由 Tendly 服务端自己查询，不需要打开页面：Antigravity 和 Codex 每 5 分钟一次，Claude 的用量接口有频率限制，每 15 分钟一次。失败后下次会等更久。会话因额度被拒时会立刻查询一次。",
+  "Next check {time}.": "下次查询：{time}。",
+  "Out of date: the last successful check was {time}.": "数据已过旧：上次成功查询是 {time}。",
+  "The last check failed: {error}": "最近一次查询失败：{error}",
+  "Quota used up; it comes back {time}.": "额度已用尽，{time} 恢复。",
+  "Quota used up.": "额度已用尽。",
   "Refreshes automatically": "自动刷新",
   "Select all shown ({count})": "全选当前列表（{count}）",
   "Shift-click selects a range; Ctrl/⌘-click adds one.": "Shift 点击连选，Ctrl/⌘ 点击加选。",

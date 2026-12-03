@@ -911,6 +911,14 @@ onBeforeUnmount(() => {
                   }}</button
                 ><span v-else class="account-source-label">{{ t("Reported by client") }}</span>
               </div>
+              <p v-if="selected.exhausted" class="account-error" role="alert">
+                {{
+                  selected.exhausted.resets_at
+                    ? t("Quota used up; it comes back {time}.", { time: resetTime(selected.exhausted.resets_at) })
+                    : t("Quota used up.")
+                }}
+                {{ selected.exhausted.reason }}
+              </p>
               <p v-if="!selected.capabilities.quota && !selected.capabilities.usage" class="account-quiet">
                 {{
                   t(
@@ -1112,6 +1120,22 @@ onBeforeUnmount(() => {
                   }}
                   {{ usageRetryText || "" }}
                 </p>
+                <p v-if="selected.quota_refresh?.stale" class="account-notice" role="status">
+                  {{
+                    t("Out of date: the last successful check was {time}.", {
+                      time: resetTime(
+                        selected.quota_refresh.last_success_at ??
+                          selected.quota_refresh.figures_checked_at ??
+                          undefined,
+                      ),
+                    })
+                  }}
+                  {{
+                    selected.quota_refresh.last_error
+                      ? t("The last check failed: {error}", { error: selected.quota_refresh.last_error })
+                      : ""
+                  }}
+                </p>
                 <p v-if="selected.usage?.source === 'agy_quota'" class="account-quiet">
                   {{ t("Read from agy's own quota report for this Google account.") }}
                 </p>
@@ -1134,14 +1158,17 @@ onBeforeUnmount(() => {
                   :checked="accountAutoRefreshOn(selected.id, preferences)"
                   :disabled="!!busy"
                   @change="toggleAutoRefresh"
-                />{{ t("Check remaining quota automatically every 15 minutes") }}</label
+                />{{ t("Check remaining quota automatically") }}</label
               >
               <p v-if="accountAutoRefreshOn(selected.id, preferences)" class="account-quiet">
                 {{
                   t(
-                    "Only while a Tendly page is open and in view. The official usage check is rationed; when it refuses, the next check waits longer.",
+                    "Tendly checks on its own, with or without a page open: every 5 minutes for Antigravity and Codex, every 15 for Claude, whose usage check is rationed. After a failure the next check waits longer. A session refused for quota is checked at once.",
                   )
                 }}
+                <template v-if="selected.quota_refresh?.next_check_at">
+                  {{ t("Next check {time}.", { time: resetTime(selected.quota_refresh.next_check_at) }) }}
+                </template>
               </p></template
             >
             <div v-if="selected.error" class="account-error" role="alert">{{ selected.error }}</div>

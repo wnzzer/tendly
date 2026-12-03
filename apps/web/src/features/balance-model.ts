@@ -166,14 +166,14 @@ export const BALANCE_EXAMPLES: readonly { id: string; label: string; script: str
 ];
 
 /**
- * Asking again on a timer while a page is open, so a figure left on screen
- * keeps up without a click. Set where each is configured: a custom balance in
- * its endpoint's balance query, on unless turned off, since it is a request to
- * an endpoint you chose; an official account in the accounts dialog, off until
- * turned on and less often, since the provider rations its usage check.
+ * Asking again on a timer, so a figure left on screen keeps up without a
+ * click. Set where each is configured: a custom balance in its endpoint's
+ * balance query, on unless turned off, asked by an open page; an official
+ * account in the accounts dialog, off until turned on, checked by the server
+ * itself (every 5 minutes for agy and Codex, 15 for Claude's rationed usage
+ * check, longer after each failure).
  */
 export const BALANCE_AUTO_REFRESH_MS = 5 * 60_000;
-export const OFFICIAL_AUTO_REFRESH_MS = 15 * 60_000;
 /** `balance_auto_refresh` and `official_auto_refresh` are 0.1.114's switches for all of them: still honoured where nothing more specific is set. */
 export interface AutoRefreshPreferences {
   auto_refresh_accounts?: string[];
@@ -221,22 +221,4 @@ export function officialQuotaSource(account: {
     : account.capabilities.quota || account.capabilities.refresh_token
       ? "refresh"
       : undefined;
-}
-
-/** A signed-in official account last checked a full interval ago, outside any wait the provider asked for. */
-export function officialDue(
-  account: {
-    status: string;
-    checked_at?: string;
-    capabilities: { usage?: boolean; quota: boolean; refresh_token: boolean };
-  },
-  lastAttempt: number | undefined,
-  notBefore: number | undefined,
-  now: number,
-): boolean {
-  if (account.status !== "signed_in" || !officialQuotaSource(account)) return false;
-  if (notBefore !== undefined && now < notBefore) return false;
-  if (lastAttempt !== undefined && now - lastAttempt < OFFICIAL_AUTO_REFRESH_MS) return false;
-  const checked = account.checked_at ? Date.parse(account.checked_at) : NaN;
-  return !Number.isFinite(checked) || now - checked >= OFFICIAL_AUTO_REFRESH_MS;
 }

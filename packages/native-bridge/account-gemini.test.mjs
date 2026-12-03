@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseQuota, signedInEmail } from "./account-gemini.mjs";
+import { geminiAccount, parseQuota, signedInEmail } from "./account-gemini.mjs";
 import { geminiSession } from "./history-gemini.mjs";
 
 test("agy's quota fills the account's windows from its Gemini models", () => {
@@ -26,6 +26,18 @@ test("agy's quota fills the account's windows from its Gemini models", () => {
   assert.equal(limits.secondary.used_percent, 0);
   assert.equal(limits.secondary.window_kind, "weekly");
   assert.deepEqual(parseQuota(""), {});
+});
+
+test("a window agy has not started reports no reset time rather than 1970", () => {
+  const limits = parseQuota(
+    [
+      "Gemini Models\tWeekly Limit Remaining\t23%\t2026-12-08T06:23:25Z",
+      "Gemini Models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+    ].join("\n"),
+  );
+  assert.equal(limits.primary.used_percent, 0);
+  assert.equal(limits.primary.resets_at, undefined);
+  assert.equal(limits.secondary.used_percent, 77);
 });
 
 test("a sign-in is read by its email only, and a missing or broken one is signed out", async () => {
@@ -51,4 +63,21 @@ test("a listed conversation has a workspace and steps, and is neither internal n
   assert.equal(geminiSession({ ...row, NumSteps: 0 }), undefined);
   assert.equal(geminiSession({ ...row, WorkspaceURIs: [] }), undefined);
   assert.equal(geminiSession({ ...row, Cloud: true }), undefined);
+});
+
+test("a failed quota check says why, so a timeout or refusal can be shown", { skip: process.platform === "win32" }, async () => {
+  const home = await mkdtemp(join(tmpdir(), "tendly-gemini-quota-"));
+  try {
+    await mkdir(join(home, "antigravity-cli"));
+    await writeFile(
+      join(home, "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({ token: { access_token: "secret" }, id_token_email: "a@example.com" }),
+    );
+    const view = await geminiAccount({ action: "usage", config_dir: home, program: "false" }, { env: process.env });
+    assert.equal(view.usage.availability, "query_failed");
+    assert.match(view.error, /exited with 1/);
+    assert.ok(!JSON.stringify(view).includes("secret"));
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

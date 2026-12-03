@@ -29,6 +29,7 @@ mod bridge;
 mod handlers;
 mod manager;
 mod native;
+mod refresh;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,10 @@ use bridge::*;
 pub use handlers::*;
 pub use manager::*;
 pub use native::*;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use refresh::exhausted;
+use refresh::*;
+pub use refresh::{Exhaustion, QuotaRefresh, note_session_error, quota_summary, spawn_refresher};
 use storage::*;
 pub use types::*;
 use views::*;

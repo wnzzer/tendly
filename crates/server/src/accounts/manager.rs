@@ -7,6 +7,8 @@ use super::*;
 pub struct AccountManager {
     pub(super) inner: Arc<Mutex<ManagerState>>,
     pub(super) metadata: Arc<Mutex<()>>,
+    /// Wakes the quota refresher (refresh.rs) before its next tick.
+    pub(super) wake: Arc<tokio::sync::Notify>,
 }
 #[derive(Default)]
 pub(super) struct ManagerState {
@@ -15,6 +17,10 @@ pub(super) struct ManagerState {
     pub(super) pending: HashMap<Uuid, PendingLogin>,
     operations: HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
     pub(super) maintenance: HashSet<Uuid>,
+    /// How each account's quota checks went (refresh.rs).
+    pub(super) refresh: HashMap<Uuid, RefreshState>,
+    /// Accounts a session was refused on for quota.
+    pub(super) exhausted: HashMap<Uuid, Noted>,
 }
 pub(super) struct PendingLogin {
     pub(super) generation: Uuid,

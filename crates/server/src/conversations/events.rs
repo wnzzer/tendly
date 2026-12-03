@@ -330,6 +330,13 @@ pub(super) async fn handle_event(
                 }
             }
         }
+        // A refusal for quota marks the session's official account used up
+        // and has it checked again at once (accounts/refresh.rs).
+        Some("error") => {
+            if let Some(message) = event["message"].as_str() {
+                crate::accounts::note_session_error(state, id, message).await;
+            }
+        }
         Some("message") if event["role"] == "user" => return Ok(()), // The durable submission already contains this exact user message.
         _ => {}
     }
