@@ -268,7 +268,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
     </div>
     <article id="super-agent" class="preference-card">
       <header>
-        <span class="preference-mark general"><Icon name="spark" :size="17" /></span>
+        <span class="preference-mark general"><Icon name="superAgent" :size="17" /></span>
         <strong>{{ t("Super agent") }}</strong>
       </header>
       <div class="preference-row">

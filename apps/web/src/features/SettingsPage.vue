@@ -70,7 +70,7 @@ watch(
   async ([section, hash]) => {
     if (section !== "preferences" || hash !== "#super-agent") return;
     await nextTick();
-    document.getElementById("super-agent")?.scrollIntoView({ block: "start" });
+    document.getElementById("super-agent")?.scrollIntoView({ block: "nearest" });
   },
   { immediate: true, flush: "post" },
 );
