@@ -281,6 +281,18 @@ impl Codex {
         }
         self.start_turn(turn, content);
     }
+    fn user_input(&self, content: &str) -> Vec<Value> {
+        let mut input = vec![json!({"type":"text","text":content})];
+        input.extend(
+            crate::workspace_io::session_message_images(
+                std::path::Path::new(&self.core.cwd),
+                content,
+            )
+            .map(|(path, _)| json!({"type":"localImage","path":path})),
+        );
+        input
+    }
+
     fn start_turn(&mut self, turn: usize, content: String) {
         if self.core.active != Some(turn) {
             return;
@@ -297,7 +309,7 @@ impl Codex {
         }
         let mut params = Map::new();
         params.insert("threadId".into(), json!(self.core.native_session_id));
-        params.insert("input".into(), json!([{"type":"text","text":content}]));
+        params.insert("input".into(), json!(self.user_input(&content)));
         if let Some(model) = self
             .launch
             .as_ref()
@@ -365,7 +377,7 @@ impl Codex {
         let params = json!({
             "threadId": self.core.native_session_id,
             "expectedTurnId": self.core.turns[turn].extra.native_turn,
-            "input": [{"type":"text","text":message.content}],
+            "input": self.user_input(&message.content),
         });
         self.rpc(
             "turn/steer",

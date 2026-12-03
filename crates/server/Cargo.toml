@@ -9,6 +9,7 @@ tendly-domain.workspace = true
 tendly-persistence.workspace = true
 tendly-runtime.workspace = true
 axum.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 futures-util.workspace = true
 libc.workspace = true

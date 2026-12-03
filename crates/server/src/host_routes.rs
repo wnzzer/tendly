@@ -139,6 +139,40 @@ pub(super) async fn upload_attachment(
         workspace_io::write_attachment(&root, &query.name, &body).await?,
     ))
 }
+/// Chat attachments use the client cwd, including the private directory of
+/// a global brain. Unlike terminal pastes, these stay available in history.
+async fn upload_session_attachment(
+    State(state): State<AppState>,
+    Path(id): Path<SessionId>,
+    Query(query): Query<AttachmentQuery>,
+    body: axum::body::Bytes,
+) -> Result<Json<workspace_io::Attachment>> {
+    if query.name.trim().is_empty() || query.name.len() > 400 {
+        return Err(ApiError::bad("Attachment needs a file name"));
+    }
+    let session = session_record(&state, id).await?;
+    let cwd = checkouts::session_cwd(&state, &session).await?;
+    Ok(Json(
+        workspace_io::write_attachment(&cwd, &query.name, &body).await?,
+    ))
+}
+
+async fn read_session_attachment(
+    State(state): State<AppState>,
+    Path(id): Path<SessionId>,
+    Query(q): Query<PathQuery>,
+    request: Request,
+) -> Result<Response> {
+    let session = session_record(&state, id).await?;
+    let cwd = checkouts::session_cwd(&state, &session).await?;
+    let path = q
+        .path
+        .as_deref()
+        .ok_or_else(|| ApiError::bad("Path required"))?;
+    let target = workspace_io::attachment_asset_path(&cwd, path)?;
+    media::serve(target, q.format.as_deref() == Some("png"), request).await
+}
+
 /// A file pasted or dropped into a session's terminal: stored in the directory
 /// that session works in -- its worktree, if it has one -- so the path handed
 /// to the program is one it can read.
@@ -199,6 +233,14 @@ pub(super) fn routes() -> Router<AppState> {
             post(upload_attachment).layer(DefaultBodyLimit::max(
                 workspace_io::MAX_ATTACHMENT_BYTES as usize + 4096,
             )),
+        )
+        .route(
+            "/api/sessions/{id}/attachments",
+            get(read_session_attachment)
+                .post(upload_session_attachment)
+                .layer(DefaultBodyLimit::max(
+                    workspace_io::MAX_ATTACHMENT_BYTES as usize + 4096,
+                )),
         )
         .route(
             "/api/sessions/{id}/uploads",

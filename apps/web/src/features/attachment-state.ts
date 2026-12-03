@@ -47,11 +47,12 @@ export function attachmentError(file: { name: string; size: number }, existing: 
  * the agent sees what was attached, and the list is omitted entirely when there
  * is nothing to attach — an empty header would just be noise in the transcript.
  */
-export function composeMessage(text: string, attachments: Attachment[]): string {
+export function composeMessage(text: string, attachments: Attachment[], inSessionDirectory = false): string {
   const body = text.trim();
   if (!attachments.length) return body;
   const lines = attachments.map(attachment => `- ${attachment.path}`).join("\n");
-  const header = `Attached ${attachments.length === 1 ? "file" : "files"} in this workspace:\n${lines}`;
+  const directory = inSessionDirectory ? "working directory" : "workspace";
+  const header = `Attached ${attachments.length === 1 ? "file" : "files"} in this ${directory}:\n${lines}`;
   return body ? `${header}\n\n${body}` : header;
 }
 

@@ -146,7 +146,8 @@ for await(const line of createInterface({input:process.stdin})){
     done();continue;
   }
   if(message.type==='user'){
-    const text=message.message.content;
+    const {content}=message.message;
+    const text=Array.isArray(content)?content.filter(block=>block.type==='text').map(block=>block.text).join('\n'):content;
     const replay=()=>send({type:'user',isReplay:true,uuid:message.uuid,message:message.message});
     // Written while `hold` runs: `join` is read inside that turn, `late` only
     // after it ended, so it runs as a turn of its own.
