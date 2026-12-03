@@ -1,5 +1,6 @@
 import { computed, reactive, ref } from "vue";
 import type { Session } from "@tendly/protocol";
+import { providerLabel } from "./clients";
 import { showToast } from "./toasts";
 
 /**
@@ -73,7 +74,9 @@ export function trackSessions(list: readonly Session[], context: AttentionContex
 
 function announce(session: Session, context: AttentionContext) {
   const away = typeof document !== "undefined" && (document.hidden || !document.hasFocus());
-  const title = context.t("{session} is waiting for you", { session: session.title });
+  // Session titles can contain the first user message. Managed approvals
+  // use the ticket notice; this fallback also covers a stale managed list.
+  const title = context.t("{session} is waiting for you", { session: providerLabel(session.provider) });
   if (away) {
     notifyDesktop(title, context.t("An approval or a question needs your answer."), `tendly-${session.id}`, () =>
       context.open(session),

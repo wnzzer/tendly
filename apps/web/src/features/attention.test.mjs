@@ -17,7 +17,7 @@ test("a session that starts waiting is announced once, unless it is the one in f
 
   trackSessions([session("a", "waiting"), session("b", "waiting"), session("c", "waiting")], context("c"));
   assert.equal(toasts.length, 1, "b is announced; c is already focused; a was waiting before");
-  assert.match(toasts[0].message, /Fixture b is waiting for you/);
+  assert.equal(toasts[0].message, "Claude Code is waiting for you");
   toasts[0].action.run();
   assert.deepEqual(opened, ["b"]);
 
