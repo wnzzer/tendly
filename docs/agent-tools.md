@@ -146,6 +146,7 @@ To cherry-pick a fix into the test branch before testing, set `"base": "origin/t
 Request the full stored text for one ticket with `{"action":"get","ticket_id":"…","fields":["task","acceptance_output","report"]}`. Select only the fields needed. `report` returns the ticket's latest report, `acceptance` returns the full conditions and triage records, and `details` returns the ticket record. For requirement-level acceptance, output or details, pass `requirement_id` without `ticket_id`. Explicit full-field responses can exceed the default budget.
 
 `tendly_session` with `action: "result"`, `"wait"` or `"message"` accepts a session ID or a locally owned ticket ID. A ticket ID follows its current worker. An explicit session ID can follow a previous worker. The response links the session, ticket and requirement, including the previous or next session when applicable. `result` and `wait` return a bounded `last_reply`. When clipped, pass the returned `last_reply_full` arguments to `tendly_session` to read the full reply.
+
 ### `tendly_note`
 
 A brain-only tool for preferences and decisions explicitly stated by the
