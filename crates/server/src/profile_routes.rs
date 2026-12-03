@@ -115,10 +115,27 @@ pub(super) async fn discover_profile_models(
         .map(Json)
 }
 
-pub(super) async fn list_profiles(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<EndpointProfile>>> {
-    Ok(Json(db(&state, |s| s.list_endpoint_profiles()).await?))
+/// Every profile, each with whether it can start a session now (`usable`)
+/// and why not (`reason`, `reason_text`): endpoint_usability.rs.
+pub(super) async fn list_profiles(State(state): State<AppState>) -> Result<Json<Vec<Value>>> {
+    let profiles = db(&state, |s| s.list_endpoint_profiles()).await?;
+    let judged = crate::endpoint_usability::all(&state, &profiles).await?;
+    Ok(Json(
+        profiles
+            .iter()
+            .map(|profile| {
+                let mut view = serde_json::to_value(profile).unwrap_or_default();
+                if let (Some(view), Some(fields)) = (
+                    view.as_object_mut(),
+                    judged.get(&profile.id).map(|usability| usability.fields()),
+                ) && let Value::Object(fields) = fields
+                {
+                    view.extend(fields);
+                }
+                view
+            })
+            .collect(),
+    ))
 }
 pub(super) async fn native_configuration_sources(
     State(state): State<AppState>,

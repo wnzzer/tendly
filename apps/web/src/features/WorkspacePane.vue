@@ -35,7 +35,7 @@ const emit = defineEmits<{
   gitChanged: [place: string, status: GitStatus];
   openFile: [id: string, path: string, checkout: string | null];
   openReference: [
-    id: string,
+    id: string | undefined,
     reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
   ];
   filesSaved: [place: string];
@@ -125,12 +125,7 @@ function renameSession(id: string) {
     @profiles="emit('profiles')"
     @reveal="emit('revealSession', $event)"
     @keep="emit('keepSession', $event)"
-    @open-file="
-      (reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string }) => {
-        const brain = sessions.find(item => item.id === paneString(pane, 'brain_session_id'));
-        if (brain) emit('openReference', brain.workspace_id, reference);
-      }
-    "
+    @open-file="(workspace, reference) => emit('openReference', workspace, reference)"
   />
   <section
     v-else

@@ -29,7 +29,7 @@ import ProviderIcon from "./ProviderIcon.vue";
 import ModelPicker from "./ModelPicker.vue";
 import ContextMenu from "./ContextMenu.vue";
 import ProfileCopyDialog from "./ProfileCopyDialog.vue";
-import { loadPreferences, preferenceFor } from "./preferences";
+import { loadPreferences } from "./preferences";
 import { showToast } from "./toasts";
 import {
   isStored,
@@ -601,11 +601,7 @@ async function create() {
     await storePastedKey();
     await saveContextWindows();
     const saved = await request<EndpointProfile>("/endpoint-profiles", json("POST", payload()));
-    await loadPreferences(true);
-    const message =
-      preferenceFor(saved.provider)?.endpoint_profile_id === saved.id
-        ? "Profile created and set as the default endpoint in Preferences."
-        : "Profile created. Select it when creating a session.";
+    const message = "Profile created. Select it when creating a session.";
     pendingNavigation.value = undefined;
     edit(saved);
     showToast(t(message));

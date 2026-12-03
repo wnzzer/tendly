@@ -59,7 +59,8 @@ pub fn tool_definition() -> Value {
                 "label": { "type": "string" },
                 "kind": { "type": "string", "enum": ["command", "file", "person", "review"] },
                 "run": { "type": "string" },
-                "path": { "type": "string" }
+                "path": { "type": "string" },
+                "workspace": { "type": "string", "description": "Requirement command/file checks: workspace name or id. May be omitted only when one workspace exists." }
             },
             "required": ["label", "kind"]
         }
@@ -72,14 +73,15 @@ pub fn tool_definition() -> Value {
             "task": { "type": "string", "description": "The complete, self-contained task its worker is sent: it sees nothing else." },
             "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) },
             "deliverable": { "type": "string", "enum": ["code", "file", "conclusion", "external"], "description": "What it hands over. Default code." },
-            "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Keys of tickets in the same requirement that must be delivered first." },
-            "endpoint_id": { "type": "string", "description": "Endpoint profile for its client, chosen by balance (tendly_list endpoints). Default: the person's default." },
+            "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Local ticket keys or ticket IDs from any requirement of this super agent that must be delivered first." },
+            "workspace": { "type": "string", "description": "Workspace name or id from tendly_list workspaces. May be omitted when only one workspace exists." },
+            "endpoint_id": { "type": "string", "description": "Required. Endpoint profile for its client: one tendly_list endpoints shows as usable, chosen by balance or quota. A ticket without one is refused." },
             "model": { "type": "string" },
             "isolated": { "type": "boolean", "description": "A worktree and branch of its own. Default true for code." },
             "scope": { "type": "array", "items": { "type": "string" }, "description": "Paths it expects to change." },
             "acceptance": acceptance
         },
-        "required": ["key", "title", "task", "provider"]
+        "required": ["key", "title", "task", "provider", "endpoint_id"]
     });
     tool(
         "tendly_ticket",
@@ -97,9 +99,9 @@ pub fn tool_definition() -> Value {
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
                 "ticket_id": { "type": "string", "description": "update, restart, cancel." },
                 "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "restart: the client to go on with. Default: the ticket's." },
-                "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Default: the ticket's own when the client stays, else the client's default." },
+                "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
                 "model": { "type": "string", "description": "restart: the model. Default: the endpoint's." },
-                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key." }
+                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces." }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -146,6 +148,7 @@ enum Call {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TicketInput {
+    workspace: Option<String>,
     key: String,
     title: String,
     task: String,
@@ -164,6 +167,7 @@ struct TicketInput {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Changes {
+    workspace: Option<String>,
     title: Option<String>,
     task: Option<String>,
     provider: Option<String>,
@@ -227,31 +231,80 @@ fn provider(name: &str) -> Result<ProviderKind, ApiError> {
         .ok_or_else(|| ApiError::bad(format!("provider must be {}", ProviderKind::agent_names())))
 }
 
+/// A ticket's endpoint: named, for its client, and usable now. There is no
+/// default endpoint to fall back on (endpoint_usability.rs).
 async fn check_endpoint(
     state: &AppState,
     endpoint: Option<Uuid>,
     provider: ProviderKind,
+    key: &str,
 ) -> Result<(), ApiError> {
-    let Some(id) = endpoint else { return Ok(()) };
-    let profile = db(state, move |store| store.get_endpoint_profile(id))
-        .await?
-        .ok_or_else(|| ApiError::bad(format!("No endpoint profile {id}")))?;
-    if profile.provider != provider {
+    if endpoint.is_none() {
         return Err(ApiError::bad(format!(
-            "Endpoint {} is for {}, not {}",
-            profile.name,
-            profile.provider.label(),
+            "Ticket {key} names no endpoint_id. Every ticket needs one: pick a usable {} endpoint from tendly_list endpoints.",
             provider.label()
         )));
     }
-    Ok(())
+    crate::endpoint_usability::require(state, endpoint, provider)
+        .await
+        .map(|_| ())
+}
+
+/// Resolve a registered workspace, accepting ids and unambiguous names.
+pub(crate) async fn resolve_workspace(
+    state: &AppState,
+    selection: Option<&str>,
+) -> Result<tendly_domain::WorkspaceId, ApiError> {
+    let workspaces = db(state, |store| store.list_workspaces()).await?;
+    if let Some(selection) = selection {
+        if let Ok(id) = selection.parse::<Uuid>()
+            && workspaces.iter().any(|w| w.id == id)
+        {
+            return Ok(id);
+        }
+        let mut named = workspaces.iter().filter(|w| w.name == selection);
+        if let Some(workspace) = named.next()
+            && named.next().is_none()
+        {
+            return Ok(workspace.id);
+        }
+    } else if let [workspace] = workspaces.as_slice() {
+        return Ok(workspace.id);
+    }
+    let choices = workspaces
+        .iter()
+        .map(|w| format!("{} ({})", w.name, w.id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ApiError::bad(if choices.is_empty() {
+        "Register a workspace before planning repository work.".to_owned()
+    } else {
+        format!("Specify an unambiguous workspace name or id. Available workspaces: {choices}")
+    }))
+}
+
+/// Tickets outside the current requirement are addressed by id.
+async fn other_tickets(
+    state: &AppState,
+    brain: SessionId,
+    current: RequirementId,
+) -> Result<Vec<Ticket>, ApiError> {
+    db(state, move |store| {
+        let mut tickets = Vec::new();
+        for requirement in store.requirements_of(brain)? {
+            if requirement.id != current {
+                tickets.extend(store.tickets_of(requirement.id)?);
+            }
+        }
+        Ok(tickets)
+    })
+    .await
 }
 
 /// A new ticket from what the plan says, its dependencies already resolved.
 async fn new_ticket(
     state: &AppState,
     requirement: &Requirement,
-    workspace: tendly_domain::WorkspaceId,
     input: TicketInput,
     depends_on: Vec<TicketId>,
     created_by: &str,
@@ -259,8 +312,9 @@ async fn new_ticket(
     bounded("key", &input.key, 40)?;
     bounded("title", &input.title, TITLE_LIMIT)?;
     bounded("task", &input.task, TASK_LIMIT)?;
+    let workspace = resolve_workspace(state, input.workspace.as_deref()).await?;
     let provider = provider(&input.provider)?;
-    check_endpoint(state, input.endpoint_id, provider).await?;
+    check_endpoint(state, input.endpoint_id, provider, input.key.trim()).await?;
     let deliverable = input.deliverable.unwrap_or(Deliverable::Code);
     let now = Utc::now();
     Ok(Ticket {
@@ -297,19 +351,25 @@ fn resolve(
     keys: &[String],
     known: &HashMap<String, TicketId>,
     own: &str,
+    own_id: TicketId,
+    others: &[Ticket],
 ) -> Result<Vec<TicketId>, ApiError> {
     let mut ids = Vec::new();
     for key in keys {
-        if key == own {
-            return Err(ApiError::bad(format!("Ticket {own} depends on itself")));
-        }
-        let id = known.get(key).ok_or_else(|| {
+        let id = known.get(key).copied().or_else(|| {
+            let id = key.parse::<TicketId>().ok()?;
+            (known.values().any(|known| *known == id) || others.iter().any(|t| t.id == id))
+                .then_some(id)
+        }).ok_or_else(|| {
             ApiError::bad(format!(
-                "Ticket {own} depends on {key}, which is not in the requirement"
+                "Ticket {own} depends on {key}. Use a local ticket key or an id belonging to this super agent."
             ))
         })?;
-        if !ids.contains(id) {
-            ids.push(*id);
+        if id == own_id {
+            return Err(ApiError::bad(format!("Ticket {own} depends on itself")));
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
         }
     }
     Ok(ids)
@@ -470,11 +530,17 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
     view["start_error"] = json!(crate::scheduler::start_error(ticket.id));
+    // Held because its endpoint cannot run it (or it names none): why.
+    view["blocked"] = json!(
+        (ticket.stage == TicketStage::Queued)
+            .then(|| crate::scheduler::blocked(ticket.id))
+            .flatten()
+    );
     view["depends_on_keys"] = json!(
         ticket
             .depends_on
             .iter()
-            .filter_map(|id| keys.get(id))
+            .map(|id| keys.get(id).cloned().unwrap_or_else(|| id.to_string()))
             .collect::<Vec<_>>()
     );
     view
@@ -504,10 +570,9 @@ async fn person_view(
     tickets: &[Ticket],
 ) -> Result<Value, ApiError> {
     let mut view = requirement_view(requirement, tickets);
-    let mut defaults = HashMap::new();
     for (index, ticket) in tickets.iter().enumerate() {
         if ticket.stage == TicketStage::Queued
-            && let Some(hold) = crate::scheduler::endpoint_held(state, ticket, &mut defaults).await
+            && let Some(hold) = crate::scheduler::endpoint_held(ticket)
         {
             view["tickets"][index]["held_endpoint"] = json!(hold);
         }
@@ -709,10 +774,18 @@ async fn brain_call(
             }
             let known: HashMap<String, TicketId> =
                 existing.iter().map(|t| (t.key.clone(), t.id)).collect();
-            let depends_on = resolve(&ticket.depends_on, &known, ticket.key.trim())?;
-            let workspace = crate::session_record(state, brain).await?.workspace_id;
-            let created =
-                new_ticket(state, &requirement, workspace, ticket, depends_on, "brain").await?;
+            let others = other_tickets(state, brain, requirement_id).await?;
+            if ticket.depends_on.iter().any(|key| key == ticket.key.trim()) {
+                return Err(ApiError::bad("A ticket cannot depend on itself"));
+            }
+            let depends_on = resolve(
+                &ticket.depends_on,
+                &known,
+                ticket.key.trim(),
+                Uuid::nil(),
+                &others,
+            )?;
+            let created = new_ticket(state, &requirement, ticket, depends_on, "brain").await?;
             let stored = created.clone();
             db(state, move |store| store.add_ticket(&stored)).await?;
             let (requirement, tickets) = load(state, requirement_id).await?;
@@ -724,7 +797,7 @@ async fn brain_call(
         Call::Update { ticket_id, changes } => {
             let ticket = ticket_record(state, ticket_id).await?;
             let (_, tickets) = owned(state, brain, ticket.requirement_id).await?;
-            let updated = update(state, ticket, &tickets, changes).await?;
+            let updated = update(state, brain, ticket, &tickets, changes).await?;
             Ok(json!({ "updated": updated.id, "stage": updated.stage }))
         }
         Call::Cancel { .. } => Err(ApiError::internal("cancel is handled before the lock")),
@@ -788,7 +861,19 @@ async fn plan(
             "A requirement holds at most {TICKETS_LIMIT} tickets; split the work into several requirements"
         )));
     }
-    let session = crate::session_record(state, brain).await?;
+    let mut acceptance = conditions(acceptance, Vec::new())?;
+    for condition in &mut acceptance {
+        if matches!(
+            condition.check,
+            AcceptanceCheck::Command { .. } | AcceptanceCheck::File { .. }
+        ) {
+            condition.workspace = Some(
+                resolve_workspace(state, condition.workspace.as_deref())
+                    .await?
+                    .to_string(),
+            );
+        }
+    }
     let now = Utc::now();
     let requirement = Requirement {
         id: Uuid::new_v4(),
@@ -797,7 +882,7 @@ async fn plan(
         goal,
         priority,
         status: RequirementStatus::Draft,
-        acceptance: conditions(acceptance, Vec::new())?,
+        acceptance,
         created_at: now,
         updated_at: now,
     };
@@ -809,20 +894,14 @@ async fn plan(
             return Err(ApiError::bad(format!("Two tickets are called {key}")));
         }
     }
+    let others = other_tickets(state, brain, requirement.id).await?;
     let mut tickets = Vec::new();
     for input in inputs {
         let key = input.key.trim().to_owned();
-        let depends_on = resolve(&input.depends_on, &known, &key)?;
-        let mut ticket = new_ticket(
-            state,
-            &requirement,
-            session.workspace_id,
-            input,
-            depends_on,
-            "brain",
-        )
-        .await?;
-        ticket.id = known[&key];
+        let id = known[&key];
+        let depends_on = resolve(&input.depends_on, &known, &key, id, &others)?;
+        let mut ticket = new_ticket(state, &requirement, input, depends_on, "brain").await?;
+        ticket.id = id;
         tickets.push(ticket);
     }
     acyclic(&tickets)?;
@@ -841,6 +920,7 @@ async fn plan(
 
 async fn update(
     state: &AppState,
+    brain: SessionId,
     mut ticket: Ticket,
     tickets: &[Ticket],
     changes: Changes,
@@ -851,6 +931,7 @@ async fn update(
             ticket.key
         )));
     }
+    ticket.workspace_id = resolve_workspace(state, changes.workspace.as_deref()).await?;
     if let Some(title) = changes.title {
         bounded("title", &title, TITLE_LIMIT)?;
         ticket.title = title;
@@ -859,9 +940,10 @@ async fn update(
         bounded("task", &task, TASK_LIMIT)?;
         ticket.task = task;
     }
+    let executor_changed = changes.provider.is_some() || changes.endpoint_id.is_some();
     if let Some(name) = changes.provider {
         ticket.provider = provider(&name)?;
-        // An endpoint is for one client.
+        // An endpoint is for one client: a new client needs its own named.
         if changes.endpoint_id.is_none() {
             ticket.endpoint_id = None;
         }
@@ -869,7 +951,9 @@ async fn update(
     if let Some(endpoint) = changes.endpoint_id {
         ticket.endpoint_id = Some(endpoint);
     }
-    check_endpoint(state, ticket.endpoint_id, ticket.provider).await?;
+    if executor_changed {
+        check_endpoint(state, ticket.endpoint_id, ticket.provider, &ticket.key).await?;
+    }
     if let Some(deliverable) = changes.deliverable {
         if changes.acceptance.is_none() && deliverable != ticket.deliverable {
             ticket.acceptance = Acceptance::defaults(deliverable);
@@ -891,12 +975,9 @@ async fn update(
     if let Some(keys) = changes.depends_on {
         let known: HashMap<String, TicketId> =
             tickets.iter().map(|t| (t.key.clone(), t.id)).collect();
-        ticket.depends_on = resolve(&keys, &known, &ticket.key)?;
-        let mut all: Vec<Ticket> = tickets
-            .iter()
-            .filter(|t| t.id != ticket.id)
-            .cloned()
-            .collect();
+        let mut all = other_tickets(state, brain, ticket.requirement_id).await?;
+        ticket.depends_on = resolve(&keys, &known, &ticket.key, ticket.id, &all)?;
+        all.extend(tickets.iter().filter(|t| t.id != ticket.id).cloned());
         all.push(ticket.clone());
         acyclic(&all)?;
     }
@@ -1156,7 +1237,7 @@ async fn cancel_ticket_route(
 #[serde(deny_unknown_fields)]
 struct ExecutorInput {
     provider: String,
-    /// None: the person's default endpoint for that client.
+    /// Required: there is no default endpoint.
     #[serde(default)]
     endpoint_id: Option<Uuid>,
 }
@@ -1178,7 +1259,7 @@ async fn set_executor(
         )));
     }
     let provider = provider(&input.provider)?;
-    check_endpoint(&state, input.endpoint_id, provider).await?;
+    check_endpoint(&state, input.endpoint_id, provider, &ticket.key).await?;
     if provider != ticket.provider {
         ticket.model = None;
     }
@@ -1254,14 +1335,11 @@ async fn restart(
         Some(name) => provider(name)?,
         None => ticket.provider,
     };
-    let endpoint = match to.endpoint_id {
-        Some(endpoint) => endpoint,
-        None => match ticket.endpoint_id.filter(|_| provider == ticket.provider) {
-            Some(endpoint) => endpoint,
-            None => crate::agent_sessions::default_endpoint(state, provider).await?,
-        },
-    };
-    check_endpoint(state, Some(endpoint), provider).await?;
+    let endpoint = to
+        .endpoint_id
+        .or_else(|| ticket.endpoint_id.filter(|_| provider == ticket.provider));
+    check_endpoint(state, endpoint, provider, &ticket.key).await?;
+    let endpoint = endpoint.ok_or_else(|| ApiError::bad("Choose an endpoint_id"))?;
     if let Some(hold) = crate::stall::held(endpoint) {
         return Err(ApiError::conflict(hold.reason));
     }
@@ -1772,9 +1850,12 @@ async fn ticket_check_context(state: &AppState, ticket: &Ticket) -> Result<Check
 async fn requirement_check_context(
     state: &AppState,
     requirement: &Requirement,
+    index: usize,
 ) -> Result<CheckContext, ApiError> {
     let brain = crate::session_record(state, requirement.brain_session_id).await?;
-    let cwd = crate::root(state, brain.workspace_id).await?;
+    let workspace = requirement.acceptance[index].workspace.as_deref();
+    let workspace = resolve_workspace(state, workspace).await?;
+    let cwd = crate::root(state, workspace).await?;
     let state = state.clone();
     tokio::task::spawn_blocking(move || build_check_env(&state, Some(&brain), &cwd))
         .await
@@ -2439,70 +2520,16 @@ pub async fn evaluate_requirement(
         (requirement, files, cmds)
     };
 
-    let ctx = match requirement_check_context(state, &requirement).await {
-        Ok(ctx) => ctx,
-        Err(error) => {
-            let reason = error.message;
-            let failures = {
-                let _change = CHANGES.lock().await;
-                let (mut current, _) = load(state, requirement_id).await?;
-                if current.status != RequirementStatus::Active {
-                    return Ok(());
-                }
-                let now = Utc::now();
-                let mut failed = Vec::new();
-                for (index, _) in file_targets.iter().chain(cmd_targets.iter()) {
-                    if let Some(cond) = current.acceptance.get_mut(*index)
-                        && !cond.manual
-                    {
-                        cond.met = false;
-                        cond.met_at = None;
-                        cond.status = AcceptanceStatus::Failed;
-                        cond.checked_at = Some(now);
-                        cond.judged_by = Some(Judge::Tendly);
-                        cond.output = Some(reason.clone());
-                        failed.push(crate::scheduler::FailedCheckItem {
-                            label: cond.label.clone(),
-                            detail: check_detail(&cond.check),
-                            output: cond.output.clone(),
-                            analysis: None,
-                        });
-                    }
-                }
-                save_requirement(state, current).await?;
-                failed
-            };
-            if !failures.is_empty() {
-                crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
-                    id: 0,
-                    brain_session_id: requirement.brain_session_id,
-                    ticket_id: None,
-                    key: None,
-                    title: requirement.title.clone(),
-                    provider: None,
-                    failures,
-                });
-            }
-            return Ok(());
-        }
-    };
-
-    let file_results: Vec<(usize, bool, Option<String>)> = if file_targets.is_empty() {
-        Vec::new()
-    } else {
-        let cwd = ctx.cwd.clone();
-        tokio::task::spawn_blocking(move || {
-            file_targets
-                .into_iter()
-                .map(|(index, path)| {
-                    let (ok, output) = check_file_path(&cwd, &path);
-                    (index, ok, output)
-                })
-                .collect()
-        })
-        .await
-        .map_err(ApiError::internal)?
-    };
+    let mut file_results = Vec::new();
+    for (index, path) in file_targets {
+        let (passed, output) = match requirement_check_context(state, &requirement, index).await {
+            Ok(ctx) => tokio::task::spawn_blocking(move || check_file_path(&ctx.cwd, &path))
+                .await
+                .map_err(ApiError::internal)?,
+            Err(error) => (false, Some(error.message)),
+        };
+        file_results.push((index, passed, output));
+    }
 
     let (spawn_commands, file_failures) = {
         let _change = CHANGES.lock().await;
@@ -2582,7 +2609,11 @@ pub async fn evaluate_requirement(
             let mut failed_items = file_failures;
             for (index, run) in spawn_commands {
                 let timeout = crate::scheduler::check_timeout(&state);
-                let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
+                let (passed, output) =
+                    match requirement_check_context(&state, &requirement, index).await {
+                        Ok(ctx) => run_shell_check(&run, &ctx, timeout).await,
+                        Err(error) => (false, Some(error.message)),
+                    };
                 let _change = CHANGES.lock().await;
                 let Ok((mut current, _)) = load(&state, requirement_id).await else {
                     return;
@@ -2657,7 +2688,10 @@ async fn put_settings(
 /// it), nor handed-over work the brain sent back and that is being worked on.
 async fn needs_person(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
     match ticket.stage {
-        TicketStage::Queued => return Ok(crate::scheduler::start_error(ticket.id).is_some()),
+        TicketStage::Queued => {
+            return Ok(crate::scheduler::start_error(ticket.id).is_some()
+                || crate::scheduler::blocked(ticket.id).is_some());
+        }
         TicketStage::Running if ticket.stall.is_some() => return Ok(true),
         TicketStage::Review | TicketStage::Running => {}
         _ => return Ok(false),
@@ -2769,7 +2803,6 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrainInput {
-    workspace_id: tendly_domain::WorkspaceId,
     #[serde(default = "default_brain")]
     provider: ProviderKind,
     endpoint_profile_id: Option<Uuid>,
@@ -2793,10 +2826,11 @@ async fn create_brain(
             input.provider.label()
         )));
     }
-    let endpoint = match input.endpoint_profile_id {
-        Some(id) => id,
-        None => crate::agent_sessions::default_endpoint(&state, input.provider).await?,
-    };
+    // Named, and usable now: there is no default endpoint to fall back on.
+    let endpoint =
+        crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider)
+            .await?
+            .id;
     let title = input
         .title
         .as_deref()
@@ -2812,12 +2846,28 @@ async fn create_brain(
         "ephemeral": false,
     }))
     .map_err(|error| ApiError::bad(error.to_string()))?;
+    let directory = state
+        .state_dir
+        .join("brains")
+        .join(Uuid::new_v4().to_string());
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(ApiError::internal)?;
+    let directory = directory
+        .to_str()
+        .ok_or_else(|| ApiError::internal("Invalid brain directory"))?
+        .to_owned();
+    let backing = db(&state, move |store| {
+        store.create_brain_directory(&directory)
+    })
+    .await?;
     let (_, Json(session)) =
-        crate::create_session(State(state.clone()), Path(input.workspace_id), Json(create)).await?;
+        crate::create_session(State(state.clone()), Path(backing.id), Json(create)).await?;
     let id = session.id;
     db(&state, move |store| {
         store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))
     })
     .await?;
+    crate::preferences::remember_endpoint(&state, input.provider, endpoint).await;
     Ok((axum::http::StatusCode::CREATED, Json(json!(session))))
 }

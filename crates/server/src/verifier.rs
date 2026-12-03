@@ -122,7 +122,7 @@ async fn room(
 
 /// The client and endpoint a ticket's verifier runs on: another client than
 /// the worker's, the first in the interface's order with an endpoint that has
-/// room, the endpoint with the most left (the person's default among equals).
+/// room, the endpoint with the most left (the last-used endpoint among equals).
 async fn choose(
     state: &AppState,
     worker: ProviderKind,
@@ -140,10 +140,17 @@ async fn choose(
         let preferred = preferences
             .as_ref()
             .and_then(|preferences| preferences.for_provider(&provider))
-            .and_then(|preference| preference.endpoint_profile_id);
+            .and_then(|preference| preference.last_endpoint_profile_id);
         let mut best: Option<((bool, i64, bool), uuid::Uuid)> = None;
         for profile in profiles.iter().filter(|p| p.provider == provider) {
             if crate::stall::held(profile.id).is_some() {
+                empty.push(format!("{} ({})", profile.name, provider.label()));
+                continue;
+            }
+            if !crate::endpoint_usability::of(state, profile)
+                .await
+                .is_ok_and(crate::endpoint_usability::Usability::usable)
+            {
                 empty.push(format!("{} ({})", profile.name, provider.label()));
                 continue;
             }
@@ -151,7 +158,7 @@ async fn choose(
                 empty.push(format!("{} ({})", profile.name, provider.label()));
                 continue;
             };
-            // Known room first, then the most left, then the person's default.
+            // Known room first, then the most left, then the last-used endpoint.
             let score = (known, (left * 1000.0) as i64, preferred == Some(profile.id));
             if best.as_ref().is_none_or(|(top, _)| score > *top) {
                 best = Some((score, profile.id));

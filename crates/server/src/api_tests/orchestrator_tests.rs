@@ -29,9 +29,9 @@ async fn brain_with_token(f: &Fixture) -> (Session, String) {
     (brain, token)
 }
 
-fn ticket(key: &str, depends_on: &[&str], deliverable: &str) -> Value {
+fn ticket(f: &Fixture, key: &str, depends_on: &[&str], deliverable: &str) -> Value {
     json!({ "key": key, "title": format!("Ticket {key}"), "task": "Do it", "provider": "codex",
-            "deliverable": deliverable, "depends_on": depends_on })
+            "endpoint_id": f.endpoint("codex"), "deliverable": deliverable, "depends_on": depends_on })
 }
 
 /// Move a ticket as the scheduler will, until it exists.
@@ -49,9 +49,12 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
 
     // Refused: a cycle, a key named twice, an unknown dependency, no tickets.
     for tickets in [
-        json!([ticket("A", &["B"], "code"), ticket("B", &["A"], "code")]),
-        json!([ticket("A", &[], "code"), ticket("A", &[], "file")]),
-        json!([ticket("A", &["Z"], "code")]),
+        json!([
+            ticket(&f, "A", &["B"], "code"),
+            ticket(&f, "B", &["A"], "code")
+        ]),
+        json!([ticket(&f, "A", &[], "code"), ticket(&f, "A", &[], "file")]),
+        json!([ticket(&f, "A", &["Z"], "code")]),
         json!([]),
     ] {
         let refused = agent_call(
@@ -72,10 +75,10 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
             "action": "plan", "title": "Onboarding", "goal": "Guide new writers",
             "acceptance": [{ "label": "Reads well", "kind": "person", "met": true }],
             "tickets": [
-                ticket("A", &[], "code"),
-                ticket("B", &["A"], "code"),
-                ticket("C", &["A"], "conclusion"),
-                ticket("D", &["B", "C"], "file"),
+                ticket(&f, "A", &[], "code"),
+                ticket(&f, "B", &["A"], "code"),
+                ticket(&f, "C", &["A"], "conclusion"),
+                ticket(&f, "D", &["B", "C"], "file"),
             ],
         }),
     )
@@ -121,20 +124,21 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
     )
     .await;
     assert_eq!(looped["isError"], true);
-    let changed = agent_call(&f, &token, "tendly_ticket", json!({
+    // A new client needs its own endpoint named: there is no default.
+    let unnamed = agent_call(&f, &token, "tendly_ticket", json!({
         "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "task": "Look into it" } })).await;
+    assert_eq!(unnamed["isError"], true, "{unnamed}");
+    assert!(
+        unnamed.to_string().contains("names no endpoint_id"),
+        "{unnamed}"
+    );
+    let changed = agent_call(&f, &token, "tendly_ticket", json!({
+        "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "endpoint_id": f.endpoint("pi"), "task": "Look into it" } })).await;
     assert_eq!(changed["isError"], false, "{changed}");
 
     // The person picks who runs a ticket before it starts: a client and one
-    // of its endpoints, or its default; an endpoint of another client is refused.
-    let (code, profile) = call(
-        f.app(),
-        "POST",
-        "/api/endpoint-profiles",
-        json!({"name":"Claude","provider":"claude_code"}),
-    )
-    .await;
-    assert_eq!(code, StatusCode::CREATED, "{profile}");
+    // of its endpoints, always named; an endpoint of another client is refused.
+    let profile = json!(f.endpoint("claude_code"));
     let executor = |id: &Value| {
         format!(
             "/api/orchestrator/tickets/{}/executor",
@@ -145,7 +149,7 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
         f.app(),
         "PUT",
         &executor(&id_of("D")),
-        json!({ "provider": "codex", "endpoint_id": profile["id"] }),
+        json!({ "provider": "codex", "endpoint_id": profile }),
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "a Claude endpoint for Codex");
@@ -153,12 +157,12 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
         f.app(),
         "PUT",
         &executor(&id_of("D")),
-        json!({ "provider": "claude_code", "endpoint_id": profile["id"] }),
+        json!({ "provider": "claude_code", "endpoint_id": profile }),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{view}");
     assert_eq!(view["tickets"][3]["provider"], "claude_code");
-    assert_eq!(view["tickets"][3]["endpoint_id"], profile["id"]);
+    assert_eq!(view["tickets"][3]["endpoint_id"], profile);
     let (code, view) = call(
         f.app(),
         "PUT",
@@ -166,12 +170,19 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
         json!({ "provider": "codex" }),
     )
     .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "no default endpoint: {view}");
+    let (code, view) = call(
+        f.app(),
+        "PUT",
+        &executor(&id_of("D")),
+        json!({ "provider": "codex", "endpoint_id": f.endpoint("codex") }),
+    )
+    .await;
     assert_eq!(code, StatusCode::OK, "{view}");
     assert_eq!(view["tickets"][3]["provider"], "codex");
     assert_eq!(
         view["tickets"][3]["endpoint_id"],
-        Value::Null,
-        "its default"
+        json!(f.endpoint("codex"))
     );
 
     let (code, listed) = call(
@@ -296,7 +307,7 @@ async fn cancelling_leaves_delivered_work_and_closes_the_rest() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let (_, token) = brain_with_token(&f).await;
     let planned = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
-        "action": "plan", "title": "Small", "tickets": [ticket("A", &[], "external"), ticket("B", &[], "code")],
+        "action": "plan", "title": "Small", "tickets": [ticket(&f, "A", &[], "external"), ticket(&f, "B", &[], "code")],
     })).await);
     let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
     let a = planned["tickets"][0]["id"].clone();
@@ -441,7 +452,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             "tendly_ticket",
             json!({
                 "action": "plan", "title": "Fix", "goal": "It works",
-                "tickets": [ticket("A", &[], "code"), ticket("B", &["A"], "conclusion")],
+                "tickets": [ticket(&f, "A", &[], "code"), ticket(&f, "B", &["A"], "conclusion")],
             }),
         )
         .await,
@@ -595,8 +606,8 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     );
     assert_eq!(view["tickets"][1]["checkout_path"], Value::Null);
 
-    // A ticket that cannot start says why and stays queued.
-    let added = agent_call(
+    // Every ticket names its endpoint: one without is refused, saying so.
+    let unnamed = agent_call(
         &f,
         &token,
         "tendly_ticket",
@@ -604,7 +615,25 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
                 "ticket": { "key": "C", "title": "Docs", "task": "Write", "provider": "pi", "deliverable": "file" } }),
     )
     .await;
+    assert_eq!(unnamed["isError"], true, "{unnamed}");
+    assert!(
+        unnamed.to_string().contains("names no endpoint_id"),
+        "{unnamed}"
+    );
+    let pi = f.endpoint("pi");
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement,
+                "ticket": { "key": "C", "title": "Docs", "task": "Write", "provider": "pi", "endpoint_id": pi, "deliverable": "file" } }),
+    )
+    .await;
     assert_eq!(added["isError"], false, "{added}");
+    // Its endpoint then stops being usable: a blank home, nothing to sign in with.
+    let mut profile = f.state.store.get_endpoint_profile(pi).unwrap().unwrap();
+    profile.environment.clear();
+    f.state.store.update_endpoint_profile(&profile).unwrap();
     // Paused, the scheduler does not even try: no start, no error.
     let (code, set) = call(
         f.app(),
@@ -618,6 +647,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][2]["stage"], "queued");
     assert_eq!(view["tickets"][2]["start_error"], Value::Null, "{view}");
+    assert_eq!(view["tickets"][2]["blocked"], Value::Null, "{view}");
     let (code, set) = call(
         f.app(),
         "PUT",
@@ -627,13 +657,32 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     .await;
     assert_eq!(code, StatusCode::OK, "{set}");
     assert_eq!(set["paused"], false);
+    // A ticket whose endpoint cannot run it is held, saying why, and never
+    // started on it.
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][2]["stage"], "queued");
+    assert_eq!(view["tickets"][2]["session_id"], Value::Null);
     assert!(
-        view["tickets"][2]["start_error"]
+        view["tickets"][2]["blocked"]
             .as_str()
-            .is_some_and(|error| error.contains("no endpoint profile")),
+            .is_some_and(|why| why.contains("cannot be used") && why.contains("not configured")),
+        "{view}"
+    );
+    // One planned before endpoints were required still reads, and is held
+    // until someone chooses, not started on a default.
+    let c: Uuid = view["tickets"][2]["id"].as_str().unwrap().parse().unwrap();
+    let mut old = f.state.store.ticket(c).unwrap().unwrap();
+    old.endpoint_id = None;
+    f.state.store.update_ticket(&old).unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][2]["stage"], "queued");
+    assert_eq!(view["tickets"][2]["endpoint_id"], Value::Null);
+    assert!(
+        view["tickets"][2]["blocked"]
+            .as_str()
+            .is_some_and(|why| why.contains("No endpoint chosen")),
         "{view}"
     );
     f.state.chats.shutdown().await;
@@ -642,11 +691,6 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
 #[tokio::test]
 async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
-    let workspace = f
-        .state
-        .store
-        .create_workspace("brains", f.path.join("repo").to_str().unwrap())
-        .unwrap();
     let (code, _) = call(
         f.app(),
         "POST",
@@ -659,15 +703,21 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
         f.app(),
         "POST",
         "/api/orchestrator/brains",
-        json!({ "workspace_id": workspace.id, "provider": "pi" }),
+        json!({ "provider": "pi" }),
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{refused}");
+    let (code, brain) = call(f.app(), "POST", "/api/orchestrator/brains", json!({})).await;
+    assert_eq!(
+        code,
+        StatusCode::BAD_REQUEST,
+        "no default endpoint: {brain}"
+    );
     let (code, brain) = call(
         f.app(),
         "POST",
         "/api/orchestrator/brains",
-        json!({ "workspace_id": workspace.id }),
+        json!({ "endpoint_profile_id": f.endpoint("claude_code") }),
     )
     .await;
     assert_eq!(code, StatusCode::CREATED, "{brain}");
@@ -678,6 +728,15 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
         f.state.store.session_role(id).unwrap(),
         Some(tendly_domain::AgentRole::Brain)
     );
+    assert!(f.state.store.list_workspaces().unwrap().is_empty());
+    let record = f.state.store.get_session(id).unwrap().unwrap();
+    let directory = crate::checkouts::session_cwd(&f.state, &record)
+        .await
+        .unwrap();
+    assert_eq!(
+        directory.parent().unwrap(),
+        dunce::canonicalize(f.state.state_dir.join("brains")).unwrap()
+    );
     let (_, listed) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
     assert_eq!(listed["brains"][0]["session"]["id"], brain["id"]);
     assert_eq!(listed["brains"][0]["running"], 0);
@@ -686,7 +745,7 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
         f.app(),
         "POST",
         "/api/orchestrator/brains",
-        json!({ "workspace_id": workspace.id, "title": "  Docs  " }),
+        json!({ "title": "  Docs  ", "endpoint_profile_id": f.endpoint("claude_code") }),
     )
     .await;
     assert_eq!(code, StatusCode::CREATED, "{second}");
@@ -699,6 +758,11 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
             {"type":"pane","id":"super","kind":"orchestrator","metadata":{"brain_session_id":brain}}
         ]}},"expected_revision":0})
     };
+    let workspace = f
+        .state
+        .store
+        .create_workspace("repo", f.path.join("repo").to_str().unwrap())
+        .unwrap();
     let ordinary = f
         .state
         .store
@@ -831,6 +895,7 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
                     "title": "Matrix",
                     "task": "Verify checks",
                     "provider": "codex",
+                    "endpoint_id": f.endpoint("codex"),
                     "deliverable": "file",
                     "isolated": false,
                     "acceptance": checks,
@@ -1050,6 +1115,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
                         "title": "Build",
                         "task": "Produce artifact",
                         "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
                         "deliverable": "code",
                         "acceptance": [
                             { "label": "Artifact cmd", "kind": "command", "run": WT_DONE_CHECK },
@@ -1063,6 +1129,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
                         "title": "Followup",
                         "task": "Use artifact",
                         "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
                         "deliverable": "conclusion",
                         "depends_on": ["A"],
                     },
@@ -1217,7 +1284,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
     f.state.chats.shutdown().await;
 }
 
-/// A running Codex brain whose workers start on the default Codex endpoint,
+/// A running Codex brain whose workers start on the first Codex endpoint,
 /// with a second Codex endpoint to move them to.
 async fn stall_fixture() -> (Fixture, Uuid, String, Value, Value) {
     use super::conversation_tests::{chat_fixture, codex_profile, new_chat};
@@ -1227,7 +1294,7 @@ async fn stall_fixture() -> (Fixture, Uuid, String, Value, Value) {
         f.app(),
         "POST",
         "/api/endpoint-profiles",
-        json!({"name":"Codex spare","provider":"codex"}),
+        json!({"name":"Codex spare","provider":"codex","environment":{"FIXTURE_AUTH":{"kind":"literal","value":"spare"}}}),
     )
     .await;
     assert_eq!(code, StatusCode::CREATED, "{second}");
@@ -1251,15 +1318,6 @@ async fn stall_fixture() -> (Fixture, Uuid, String, Value, Value) {
     )
     .await;
     assert_eq!(code, StatusCode::OK);
-    // The first endpoint is the default: two would otherwise be ambiguous.
-    let (code, body) = call(
-        f.app(),
-        "PUT",
-        "/api/preferences",
-        json!({ "codex": { "endpoint_profile_id": first["id"] } }),
-    )
-    .await;
-    assert!(code.is_success(), "{body}");
     let token = token_of(&f, brain);
     (f, brain, token, first, second)
 }
@@ -1342,7 +1400,7 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     let (f, brain, token, first, second) = stall_fixture().await;
     let first_id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
     let second_id = second["id"].as_str().unwrap().to_owned();
-    let mut quota = ticket("A", &[], "code");
+    let mut quota = ticket(&f, "A", &[], "code");
     quota["task"] = json!("SIMULATE_QUOTA then do it");
     let (requirement, ids) = approved(&f, &token, json!([quota])).await;
 
@@ -1408,7 +1466,7 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
         &f,
         &token,
         "tendly_ticket",
-        json!({ "action": "add", "requirement_id": requirement, "ticket": ticket("B", &[], "conclusion") }),
+        json!({ "action": "add", "requirement_id": requirement, "ticket": ticket(&f, "B", &[], "conclusion") }),
     )
     .await;
     assert_eq!(added["isError"], false, "{added}");
@@ -1460,7 +1518,7 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     assert_eq!(a["stall"], Value::Null);
     assert_eq!(a["endpoint_id"], second["id"]);
     assert_eq!(a["restarts"][0]["from_session_id"], old.to_string());
-    assert_eq!(a["restarts"][0]["from_endpoint_id"], Value::Null);
+    assert_eq!(a["restarts"][0]["from_endpoint_id"], first["id"]);
     assert_eq!(a["restarts"][0]["to_endpoint_id"], second["id"]);
     assert_eq!(a["restarts"][0]["by"], "person");
     assert_eq!(a["restarts"][0]["reason"], reason.as_str());
@@ -1543,9 +1601,9 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
 async fn a_failed_turn_or_a_client_that_exits_holds_up_the_ticket_but_not_the_endpoint() {
     let (f, brain, token, first, _) = stall_fixture().await;
     let first_id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
-    let mut failing = ticket("A", &[], "conclusion");
+    let mut failing = ticket(&f, "A", &[], "conclusion");
     failing["task"] = json!("SIMULATE_FAIL");
-    let mut exiting = ticket("B", &[], "conclusion");
+    let mut exiting = ticket(&f, "B", &[], "conclusion");
     exiting["task"] = json!("SIMULATE_EXIT");
     let (requirement, ids) = approved(&f, &token, json!([failing, exiting])).await;
     let view = wait_stalled(&f, &requirement, 0).await;
@@ -1624,7 +1682,10 @@ async fn cancelling_stops_the_worker_frees_its_slot_and_keeps_its_worktree() {
     let (requirement, ids) = approved(
         &f,
         &token,
-        json!([ticket("A", &[], "code"), ticket("B", &[], "conclusion")]),
+        json!([
+            ticket(&f, "A", &[], "code"),
+            ticket(&f, "B", &[], "conclusion")
+        ]),
     )
     .await;
     crate::scheduler::pass(&f.state).await;
@@ -1746,4 +1807,255 @@ async fn cancelling_stops_the_worker_frees_its_slot_and_keeps_its_worktree() {
         tendly_domain::SessionStatus::Stopped
     ));
     f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_global_brain_dispatches_to_two_repositories_and_checks_each_root() {
+    use super::conversation_tests::chat_fixture;
+
+    let mut f = chat_fixture();
+    let other_repo = f.path.join("frontend");
+    fs::create_dir(&other_repo).unwrap();
+    f.state.roots = crate::host_roots::HostRoots::fixed(
+        vec![dunce::canonicalize(&f.path).unwrap()],
+        vec![dunce::canonicalize(&f.path).unwrap()],
+    );
+    git(&other_repo, &["init", "-q"]);
+    git(&other_repo, &["config", "user.name", "Tendly test"]);
+    git(
+        &other_repo,
+        &["config", "user.email", "test@tendly.invalid"],
+    );
+    let repo = f.path.join("repo");
+    for (path, branch, file) in [
+        (&repo, "backend-only", "backend.txt"),
+        (&other_repo, "frontend-only", "frontend.txt"),
+    ] {
+        git(path, &["checkout", "-qb", branch]);
+        fs::write(path.join(file), branch).unwrap();
+        git(path, &["add", file]);
+        git(path, &["commit", "-qm", branch]);
+    }
+    let backend = f
+        .state
+        .store
+        .create_workspace("Backend", repo.to_str().unwrap())
+        .unwrap();
+    let (code, created) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({"provider":"codex", "endpoint_profile_id":f.endpoint("codex")}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{created}");
+    let brain: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let (code, started) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let token = token_of(&f, brain);
+    let status = tool_text(&agent_call(&f, &token, "tendly_status", json!({})).await);
+    assert!(status["you"].get("workspace").is_none());
+    assert!(status["you"]["session"].get("workspace_id").is_none());
+
+    let (first, first_ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    assert_eq!(
+        view_of(&f, &first).await["tickets"][0]["workspace_id"],
+        json!(backend.id)
+    );
+
+    let frontend = f
+        .state
+        .store
+        .create_workspace("Frontend", other_repo.to_str().unwrap())
+        .unwrap();
+    let refused = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action":"plan", "title":"Missing workspace", "tickets":[ticket(&f, "B", &[], "code")]
+        }),
+    )
+    .await;
+    let refusal = refused.to_string();
+    assert!(
+        refusal.contains("Available workspaces")
+            && refusal.contains("Backend")
+            && refusal.contains("Frontend"),
+        "{refused}"
+    );
+
+    let mut b = ticket(&f, "B", &[&first_ids["A"]], "code");
+    b["workspace"] = json!("Frontend");
+    let planned = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
+        "action":"plan", "title":"Across repositories", "tickets":[b],
+        "acceptance":[
+            {"kind":"command","label":"Frontend branch","run":"git rev-parse --verify refs/heads/frontend-only","workspace":"Frontend"},
+            {"kind":"file","label":"Backend asset","path":"backend.txt","workspace":backend.id}
+        ]
+    })).await);
+    let second = planned["requirement_id"].as_str().unwrap();
+    let mut c = ticket(&f, "C", &["B"], "conclusion");
+    c["workspace"] = json!(frontend.id);
+    let added = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action":"add", "requirement_id":second, "ticket":c
+            }),
+        )
+        .await,
+    );
+    let missing_update = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action":"update", "ticket_id":added["added"], "changes":{"title":"Updated"}
+        }),
+    )
+    .await;
+    assert!(
+        missing_update.to_string().contains("Available workspaces"),
+        "{missing_update}"
+    );
+    let updated = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action":"update", "ticket_id":added["added"], "changes":{"workspace":backend.id}
+        }),
+    )
+    .await;
+    assert_eq!(updated["isError"], false, "{updated}");
+    assert_eq!(
+        view_of(&f, second).await["tickets"][1]["workspace_id"],
+        json!(backend.id)
+    );
+    let a_id: Uuid = first_ids["A"].parse().unwrap();
+    let cycle = agent_call(&f, &token, "tendly_ticket", json!({
+        "action":"update", "ticket_id":a_id, "changes":{"workspace":backend.id,"depends_on":[planned["tickets"][0]["id"]]}
+    })).await;
+    assert!(cycle.to_string().contains("cycle"), "{cycle}");
+    let (code, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{second}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    crate::scheduler::pass(&f.state).await;
+    let a = view_of(&f, &first).await["tickets"][0].clone();
+    let worktree = |ticket: &Value| {
+        let sid = ticket["session_id"].as_str().unwrap().parse().unwrap();
+        let session = f.state.store.get_session(sid).unwrap().unwrap();
+        PathBuf::from(session.checkout_path.unwrap())
+    };
+    let a_checkout = worktree(&a);
+    assert_ne!(
+        dunce::canonicalize(&a_checkout).unwrap(),
+        dunce::canonicalize(&repo).unwrap()
+    );
+    assert!(a_checkout.join("backend.txt").is_file());
+    assert!(!a_checkout.join("frontend.txt").exists());
+    assert_eq!(view_of(&f, second).await["tickets"][0]["stage"], "queued");
+
+    set_stage(&f, &json!(a_id), TicketStage::Delivered);
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, second).await;
+    let b = &view["tickets"][0];
+    assert_eq!(b["workspace_id"], json!(frontend.id));
+    let b_checkout = worktree(b);
+    assert_ne!(
+        dunce::canonicalize(&b_checkout).unwrap(),
+        dunce::canonicalize(&other_repo).unwrap()
+    );
+    assert!(b_checkout.join("frontend.txt").is_file());
+    assert!(!b_checkout.join("backend.txt").exists());
+    assert_eq!(view["tickets"][1]["stage"], "queued");
+
+    set_stage(&f, &b["id"], TicketStage::Delivered);
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(view_of(&f, second).await["tickets"][1]["stage"], "running");
+    set_stage(&f, &view["tickets"][1]["id"], TicketStage::Delivered);
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{second}/recheck"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let view = view_of(&f, second).await;
+            let checks = &view["requirement"]["acceptance"];
+            assert_ne!(checks[0]["status"], "failed", "{view}");
+            assert_eq!(checks[1]["status"], "passed", "{view}");
+            if checks[0]["status"] == "passed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("requirement checks finish");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgrading_keeps_legacy_brain_and_ticket_locations() {
+    let mut f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let database = f.path.join("legacy.sqlite");
+    f.state.store = Arc::new(Store::open(&database).unwrap());
+    let (brain, token) = brain_with_token(&f).await;
+    let (requirement, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    let rid: Uuid = requirement.parse().unwrap();
+    let aid: Uuid = ids["A"].parse().unwrap();
+    let mut legacy = f.state.store.requirement(rid).unwrap().unwrap();
+    legacy.acceptance = serde_json::from_value(json!([
+        {"label":"Legacy command","kind":"command","run":"git status"},
+        {"label":"Person","kind":"person"}
+    ]))
+    .unwrap();
+    f.state.store.update_requirement(&legacy).unwrap();
+
+    // Recreate the v29 schema and reopen the original rows through migration.
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE workspaces DROP COLUMN internal_brain; PRAGMA user_version=29;",
+    )
+    .unwrap();
+    drop(conn);
+    let upgraded = Store::open(&database).unwrap();
+    assert_eq!(
+        upgraded
+            .get_session(brain.id)
+            .unwrap()
+            .unwrap()
+            .workspace_id,
+        brain.workspace_id
+    );
+    assert_eq!(
+        upgraded.session_role(brain.id).unwrap(),
+        Some(tendly_domain::AgentRole::Brain)
+    );
+    assert_eq!(
+        upgraded.ticket(aid).unwrap().unwrap().workspace_id,
+        brain.workspace_id
+    );
+    let checks = upgraded.requirement(rid).unwrap().unwrap().acceptance;
+    assert_eq!(checks[0].workspace, Some(brain.workspace_id.to_string()));
+    assert_eq!(checks[1].workspace, None);
 }

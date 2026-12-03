@@ -42,7 +42,10 @@ const { t } = useI18n();
 const mobile = useMobile();
 const menu = ref<InstanceType<typeof ChipMenu>>();
 /** The session closes the card after a pick, wherever the pick was made in it. */
-defineExpose({ close: (restoreFocus?: boolean) => menu.value?.close(restoreFocus) });
+defineExpose({
+  close: (restoreFocus?: boolean) => menu.value?.close(restoreFocus),
+  toggle: () => menu.value?.toggle(),
+});
 
 const currentEntry = computed(() => props.models.find(entry => entry.id === props.current));
 /**

@@ -37,18 +37,20 @@ export interface KnownCheckout {
  */
 export function resolveReference(
   reference: { path: string; checkout?: string | null; exact?: boolean },
-  workspace: { id: string; root_path: string },
+  workspace: { id: string; root_path: string } | undefined,
   workspaces: readonly { id: string; root_path: string }[],
   checkouts: readonly KnownCheckout[] = [],
-): ReferenceTarget {
-  const path = reference.path.replace(/^\.\//, "");
-  if (reference.exact) {
+): ReferenceTarget | undefined {
+  const raw = reference.path.replace(/^\.\//, "");
+  const path = /^[A-Za-z]:/.test(raw) ? raw.replace(/\\/g, "/") : raw;
+  if (!workspace && (reference.exact || !/^([A-Za-z]:)?\//.test(path))) return undefined;
+  if (reference.exact && workspace) {
     return { kind: "workspace", workspaceId: workspace.id, checkout: reference.checkout ?? null, path };
   }
   if (/^([A-Za-z]:)?\//.test(path)) {
     const inside = (root?: string | null) => !!root && folded(path).startsWith(folded(root) + "/");
-    const base = [reference.checkout, workspace.root_path].find(inside);
-    if (base)
+    const base = workspace && [reference.checkout, workspace.root_path].find(inside);
+    if (workspace && base)
       return {
         kind: "workspace",
         workspaceId: workspace.id,
@@ -77,6 +79,7 @@ export function resolveReference(
       };
     return { kind: "host", path };
   }
+  if (!workspace) return undefined;
   const checkout = reference.checkout ?? null;
   if (!path.includes("/")) return { kind: "search", workspaceId: workspace.id, checkout, name: path };
   return { kind: "workspace", workspaceId: workspace.id, checkout, path };

@@ -9,11 +9,9 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import type { Workspace } from "@tendly/protocol";
-import { knownBrains, refreshBrains, superAgentName, superAgentSessionIds } from "./orchestrator";
+import { knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
 
-const props = defineProps<{ workspaces: Workspace[] }>();
 const emit = defineEmits<{
   /** `null`: set up a new one. */
   open: [brainId?: string | null, requirementId?: string];
@@ -62,7 +60,11 @@ function toggleSessions() {
   }
 }
 const owned = computed(() => superAgentSessionIds(brains.value));
-watch([owned, showSessions], () => emit("hidden", showSessions.value ? [] : owned.value), { immediate: true });
+watch(
+  [owned, showSessions],
+  () => emit("hidden", showSessions.value ? brains.value.map(brain => brain.session.id) : owned.value),
+  { immediate: true },
+);
 // The row's "⋯": closes on a pointer outside it or Escape.
 const menuOpen = ref(false);
 const menuRoot = ref<HTMLElement>();
@@ -79,9 +81,8 @@ onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", closeMenu, true);
   document.removeEventListener("keydown", closeMenu);
 });
-const workspaceName = (id: string) => props.workspaces.find(workspace => workspace.id === id)?.name ?? "";
 const nameOf = (brain: (typeof brains.value)[number]) =>
-  superAgentName(brain.session, workspaceName(brain.session.workspace_id)) || t("Super agent");
+  brain.session.title && brain.session.title !== "Super agent" ? brain.session.title : t("Super agent");
 </script>
 
 <template>

@@ -141,6 +141,54 @@ fn failed<T>(use_it: impl FnOnce(&mut HashMap<TicketId, Failed>) -> T) -> T {
     )
 }
 
+/// Queued tickets held back because their endpoint cannot run them: why.
+/// Looked at again on every pass, so a key saved, an account signed in or a
+/// quota reset lets the ticket start without anyone touching it.
+static BLOCKED: Mutex<Option<HashMap<TicketId, String>>> = Mutex::new(None);
+
+fn blocked_map<T>(use_it: impl FnOnce(&mut HashMap<TicketId, String>) -> T) -> T {
+    use_it(
+        BLOCKED
+            .lock()
+            .expect("blocked tickets")
+            .get_or_insert_with(HashMap::new),
+    )
+}
+
+/// Why a queued ticket is held instead of started, if it is.
+pub fn blocked(ticket: TicketId) -> Option<String> {
+    blocked_map(|all| all.get(&ticket).cloned())
+}
+
+/// Why this ticket's endpoint cannot start its worker now, if it cannot.
+/// There is no default endpoint: a ticket planned before endpoints were
+/// required, without one, waits for the person to choose.
+pub(crate) async fn endpoint_block(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<Option<String>, ApiError> {
+    let Some(id) = ticket.endpoint_id else {
+        return Ok(Some(
+            "No endpoint chosen. Choose a usable endpoint for this ticket.".to_owned(),
+        ));
+    };
+    let Some(profile) = db(state, move |store| store.get_endpoint_profile(id)).await? else {
+        return Ok(Some(
+            "Its endpoint no longer exists. Choose another endpoint for this ticket.".to_owned(),
+        ));
+    };
+    Ok(crate::endpoint_usability::of(state, &profile)
+        .await?
+        .0
+        .map(|reason| {
+            format!(
+                "Endpoint {} cannot be used: {}.",
+                profile.name,
+                reason.text()
+            )
+        }))
+}
+
 /// Why a ticket's worker has not started, while it is being retried.
 pub fn start_error(ticket: TicketId) -> Option<String> {
     failed(|all| all.get(&ticket).map(|failed| failed.error.clone()))
@@ -178,16 +226,6 @@ pub async fn pass(state: &AppState) {
     crate::verifier::deliver(state).await;
 }
 
-/// What still holds a ticket back from starting, if anything.
-fn waiting_on(ticket: &Ticket, tickets: &[Ticket]) -> bool {
-    ticket.depends_on.iter().any(|dependency| {
-        tickets
-            .iter()
-            .find(|other| other.id == *dependency)
-            .is_some_and(|other| other.stage != TicketStage::Delivered)
-    })
-}
-
 async fn start_ready(state: &AppState) -> Result<(), ApiError> {
     let limits = settings(state);
     if limits.paused {
@@ -200,7 +238,6 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
         .into_iter()
         .filter(|ticket| ticket.stall.is_none())
         .collect();
-    let mut defaults: HashMap<tendly_domain::ProviderKind, Option<uuid::Uuid>> = HashMap::new();
     let mut total = running.len();
     let mut by_requirement: HashMap<uuid::Uuid, usize> = HashMap::new();
     let mut by_endpoint: HashMap<uuid::Uuid, usize> = HashMap::new();
@@ -223,9 +260,6 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             {
                 break;
             }
-            if waiting_on(ticket, &tickets) {
-                continue;
-            }
             if let Some(endpoint) = ticket.endpoint_id
                 && let Some(limit) = limits.per_endpoint.get(&endpoint)
                 && by_endpoint.get(&endpoint).copied().unwrap_or(0) >= *limit
@@ -238,9 +272,14 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             }) {
                 continue;
             }
-            // Nothing new for an endpoint out of quota, limited or refused,
-            // until it resets.
-            if endpoint_held(state, ticket, &mut defaults).await.is_some() {
+            // Never started on an endpoint that cannot run it: held, saying why.
+            if let Some(reason) = endpoint_block(state, ticket).await? {
+                tracing::info!(ticket = %ticket.id, "held: {reason}");
+                blocked_map(|all| all.insert(ticket.id, reason));
+                continue;
+            }
+            blocked_map(|all| all.remove(&ticket.id));
+            if endpoint_held(ticket).is_some() {
                 continue;
             }
             if start(state, &requirement, ticket.id).await? {
@@ -255,35 +294,9 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The endpoint a ticket would start on: its own, or its client's default.
-async fn endpoint_of(
-    state: &AppState,
-    ticket: &Ticket,
-    defaults: &mut HashMap<tendly_domain::ProviderKind, Option<uuid::Uuid>>,
-) -> Option<uuid::Uuid> {
-    if ticket.endpoint_id.is_some() {
-        return ticket.endpoint_id;
-    }
-    if let Some(known) = defaults.get(&ticket.provider) {
-        return *known;
-    }
-    let found = crate::agent_sessions::default_endpoint(state, ticket.provider)
-        .await
-        .ok();
-    defaults.insert(ticket.provider, found);
-    found
-}
-
-/// The hold on the endpoint a queued ticket would start on, if any.
-pub async fn endpoint_held(
-    state: &AppState,
-    ticket: &Ticket,
-    defaults: &mut HashMap<tendly_domain::ProviderKind, Option<uuid::Uuid>>,
-) -> Option<crate::stall::Hold> {
-    if crate::stall::holds().is_empty() {
-        return None;
-    }
-    crate::stall::held(endpoint_of(state, ticket, defaults).await?)
+/// The hold on the ticket's selected endpoint, if any.
+pub fn endpoint_held(ticket: &Ticket) -> Option<crate::stall::Hold> {
+    crate::stall::held(ticket.endpoint_id?)
 }
 
 /// Start one ticket's worker. False when it was no longer queued, or the
@@ -302,6 +315,16 @@ async fn start(
         };
         if ticket.stage != TicketStage::Queued {
             return Ok(false);
+        }
+        if !ticket.depends_on.is_empty() {
+            let dependencies = ticket.depends_on.clone();
+            let ready = db(state, move |store| {
+                store.dependencies_delivered(&dependencies)
+            })
+            .await?;
+            if !ready {
+                return Ok(false);
+            }
         }
         ticket.stage = TicketStage::Running;
         ticket.updated_at = Utc::now();
@@ -353,6 +376,9 @@ async fn launch(
     ticket: &Ticket,
 ) -> Result<SessionId, ApiError> {
     let brain = crate::session_record(state, requirement.brain_session_id).await?;
+    let endpoint = ticket
+        .endpoint_id
+        .ok_or_else(|| ApiError::bad("Choose a usable endpoint for this ticket"))?;
     let start = crate::agent_sessions::Start {
         provider: ticket.provider,
         prompt: task_message(requirement, ticket),
@@ -360,23 +386,17 @@ async fn launch(
         isolated: ticket.isolated,
         branch: None,
         keep: true,
-        endpoint_id: ticket.endpoint_id.map(|id| id.to_string()),
+        endpoint_id: Some(endpoint.to_string()),
         model: ticket.model.clone(),
         checkout: None,
     };
-    // From the branch the brain is on, wherever that is checked out.
-    let base = brain
-        .checkout_path
-        .is_some()
-        .then(|| brain.checkout_branch.clone())
-        .flatten();
     let (ticket_id, brain_id) = (ticket.id, brain.id);
     let who = json!({ "kind": "session", "session_id": brain.id, "title": brain.title, "provider": brain.provider });
     let started = crate::agent_sessions::start_in(
         state,
         ticket.workspace_id,
         start,
-        base,
+        None,
         who,
         |session| async move {
             // Before it launches: its role decides its tools and instructions.

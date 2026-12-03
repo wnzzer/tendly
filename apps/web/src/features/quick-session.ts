@@ -54,23 +54,21 @@ export interface QuickOptions {
   ephemeralSupported?: boolean;
   /** Existing titles in the workspace, so a repeated quick create does not produce duplicates. */
   existingTitles?: readonly string[];
-  /** The profile Preferences names for this provider, if any. */
-  preferredProfileId?: string | null;
+  /** The endpoint this client last used (preferences), preselected while usable. */
+  lastProfileId?: string | null;
 }
 
 /**
- * Build a create request without asking anything. An account is only assumed
- * when the choice is unambiguous: with several host accounts available we would
- * be picking one silently, and with none there is nothing to start with, so the
- * dialog opens instead.
+ * Build a create request without asking anything. There is no default
+ * endpoint: only the one this client last used, still usable, is taken;
+ * otherwise the dialog opens so the person chooses (or sets one up).
  */
 export function planQuickSession(
   provider: QuickProvider,
   profiles: EndpointProfile[],
   options: QuickOptions = {},
 ): QuickPlan {
-  const profileId =
-    provider === "terminal" ? "" : preferredProfileSelection(provider, profiles, undefined, options.preferredProfileId);
+  const profileId = provider === "terminal" ? "" : preferredProfileSelection(provider, profiles, options.lastProfileId);
   if (profileId === PROFILE_CHOICE_REQUIRED || profileId === PROFILE_NONE) return { needsDialog: true };
   return {
     needsDialog: false,

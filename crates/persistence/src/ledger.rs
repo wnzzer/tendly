@@ -222,6 +222,18 @@ impl Store {
 
     /// Everything about a ticket but which requirement it belongs to, its
     /// key and when it was made.
+    pub fn dependencies_delivered(&self, dependencies: &[TicketId]) -> Result<bool> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut delivered =
+            connection.prepare("SELECT 1 FROM tickets WHERE id=?1 AND stage='delivered'")?;
+        for id in dependencies {
+            if !delivered.exists([id.to_string()])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn update_ticket(&self, ticket: &Ticket) -> Result<()> {
         self.connection.lock().expect("sqlite lock").execute(
             "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=?15,stall=?16,restarts=?17 WHERE id=?1",

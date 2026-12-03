@@ -264,6 +264,8 @@ test("the real create-session payload selects structured chat for agents, never 
   const modern = await createDialogRequests(
     { ok: true, api_version: 2, capabilities: ["structured_chat"] },
     async state => {
+      // There is no default endpoint: the person picks one.
+      state.profileId.value = "11111111-2222-4333-8444-555555555555";
       state.title.value = "Agent";
       await state.create();
       state.provider.value = "terminal";
@@ -278,6 +280,7 @@ test("the real create-session payload selects structured chat for agents, never 
   assert.equal(Object.hasOwn(modern[1].body, "interaction_mode"), false);
 
   const legacy = await createDialogRequests({ ok: true }, async state => {
+    state.profileId.value = "11111111-2222-4333-8444-555555555555";
     state.title.value = "Legacy agent";
     await state.create();
   });

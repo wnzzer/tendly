@@ -9,7 +9,11 @@ import { AGENT_CLIENTS, isAgentClient } from "./clients";
  * new-session dialog and the session's own chips can still change.
  */
 export interface ProviderPreference {
-  endpoint_profile_id?: string | null;
+  /**
+   * The endpoint this client last started on, remembered by the server (not
+   * a setting: there is no default endpoint). Forms preselect it while usable.
+   */
+  last_endpoint_profile_id?: string | null;
   effort?: string | null;
   permission?: string | null;
 }

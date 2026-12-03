@@ -40,7 +40,7 @@ pub fn tools() -> Vec<Value> {
                     "title": { "type": "string" },
                     "isolated": { "type": "boolean", "description": "Work in a new worktree of its own, on a new branch started from the one you are on. Default false: it shares your directory and sees your uncommitted changes." },
                     "branch": { "type": "string", "description": "With isolated: the new branch's name. Default: one named for the title. It must not be checked out anywhere already." },
-                    "endpoint_id": { "type": "string", "description": "Endpoint profile id; default is the person's default for that client." },
+                    "endpoint_id": { "type": "string", "description": "Endpoint profile id, one tendly_list endpoints shows as usable. There is no default: it may be left out only when the client has exactly one usable endpoint." },
                     "model": { "type": "string" },
                     "keep": { "type": "boolean", "description": "Keep it in the session list afterwards. Default false: a temporary session." }
                 }),
@@ -247,12 +247,11 @@ pub(crate) fn start_of(arguments: &Value, keep: bool) -> Result<Start, ApiError>
     })
 }
 
-/// The endpoint a spawned session gets when the call names none, by the rule
-/// the new-session dialog follows: the person's default for that client; else
-/// the only host configuration, or the only profile of any kind. With several,
-/// guessing would pick an account; with none, the client would start in a
-/// blank home with no sign-in. Both are refused with what to do instead.
-pub(crate) async fn default_endpoint(
+/// The endpoint a session started with `tendly_spawn` gets when the call
+/// names none. There is no default endpoint: only when exactly one of this
+/// client's endpoints can run it now is that one taken; otherwise the call
+/// is refused, saying which to name (tendly_list endpoints shows `usable`).
+pub(crate) async fn sole_usable_endpoint(
     state: &AppState,
     provider: ProviderKind,
 ) -> Result<uuid::Uuid, ApiError> {
@@ -261,27 +260,20 @@ pub(crate) async fn default_endpoint(
         .into_iter()
         .filter(|profile| profile.provider == provider)
         .collect();
-    let preferred = crate::preferences::load(state)
-        .await?
-        .for_provider(&provider)
-        .and_then(|preference| preference.endpoint_profile_id);
-    if let Some(id) = preferred.filter(|id| profiles.iter().any(|profile| profile.id == *id)) {
-        return Ok(id);
-    }
-    let host: Vec<uuid::Uuid> = profiles
+    let judged = crate::endpoint_usability::all(state, &profiles).await?;
+    let usable: Vec<uuid::Uuid> = profiles
         .iter()
-        .filter(|profile| profile.native_config.is_some())
+        .filter(|profile| judged.get(&profile.id).is_some_and(|u| u.usable()))
         .map(|profile| profile.id)
         .collect();
-    let all: Vec<uuid::Uuid> = profiles.iter().map(|profile| profile.id).collect();
-    match (host.as_slice(), all.as_slice()) {
-        ([only], _) | ([], [only]) => Ok(*only),
-        ([], []) => Err(ApiError::bad(format!(
-            "{} has no endpoint profile yet. Ask the person to link the account signed in on this host, or add an endpoint, in Settings → Endpoint profiles.",
+    match usable.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(ApiError::bad(format!(
+            "{} has no usable endpoint profile. Ask the person to add one, or fix one, in Settings → Endpoint profiles.",
             provider.label()
         ))),
         _ => Err(ApiError::bad(
-            "Several endpoint profiles could start this; name one with endpoint_id (tendly_list shows them).",
+            "Several endpoint profiles could start this; name one with endpoint_id (tendly_list endpoints shows them, with usable).",
         )),
     }
 }
@@ -386,7 +378,7 @@ where
     } = start;
     let endpoint_id = match endpoint_id {
         Some(id) => Some(id),
-        None => Some(default_endpoint(state, provider).await?.to_string()),
+        None => Some(sole_usable_endpoint(state, provider).await?.to_string()),
     };
     let input: crate::CreateSession = serde_json::from_value(json!({
         "interaction_mode": "structured",

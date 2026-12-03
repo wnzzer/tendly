@@ -50,7 +50,7 @@ export interface CanvasPersistenceOptions {
   storageKey: Readonly<Ref<string | undefined>>;
   report: (cause: unknown) => void;
   /** A canvas is in place and focused, before its first save: the shell points its explorer at it. */
-  onReady: (preferred: Workspace) => void;
+  onReady: (preferred?: Workspace) => void;
 }
 
 export function useCanvasPersistence({
@@ -152,7 +152,7 @@ export function useCanvasPersistence({
     layoutStatus.value = "Saved";
   }
 
-  async function initializeCanvas(preferred: Workspace) {
+  async function initializeCanvas(preferred?: Workspace, firstPane?: PaneNode) {
     suspendLayoutSave = true;
     const local = readCanvasCache(storage, storageKey.value);
     let chosen: LayoutDocument | undefined,
@@ -173,7 +173,7 @@ export function useCanvasPersistence({
         initialSave = true;
       }
     } else chosen = local?.layout;
-    if (!chosen) {
+    if (!chosen && preferred) {
       const legacy = await request<LayoutDocument | null>(workspacePath(preferred.id) + "/layout");
       chosen = scopeLegacyLayout(
         legacy?.root && validateLayout(legacy) ? legacy : createDefaultLayoutDocument(),
@@ -182,6 +182,7 @@ export function useCanvasPersistence({
       );
       initialSave = true;
     }
+    chosen ??= firstPane ? { version: 1, root: firstPane } : createDefaultLayoutDocument();
     layout.value = copyLayout(chosen);
     selectedPaneId.value = initialPane(chosen.root)?.id;
     canvasReady.value = true;

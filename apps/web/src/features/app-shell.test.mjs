@@ -164,3 +164,13 @@ test("leaving is held back while anything would be lost", () => {
     assert.equal(hasUnsavedWork({ ...clean, ...change }), true, JSON.stringify(change));
   }
 });
+
+test("a global brain opens an absolute Windows path in its registered workspace", () => {
+  assert.deepEqual(resolveReference({ path: "c:\\Users\\ME\\repo\\src\\a.ts" }, undefined, all), {
+    kind: "workspace",
+    workspaceId: win.id,
+    checkout: null,
+    path: "src/a.ts",
+  });
+  assert.equal(resolveReference({ path: "src/a.ts" }, undefined, all), undefined);
+});

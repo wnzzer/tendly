@@ -45,12 +45,11 @@ pub fn tools() -> Vec<Value> {
         ),
         crate::agent::tool(
             "tendly_preferences",
-            "Read or change Tendly's settings: what new sessions start with, per client (default endpoint profile, reasoning effort, permission mode), and how the interface and its terminals look. Session defaults apply to sessions started afterwards; the appearance changes every open window at once. Changes are shown to the person with an undo; making tools run without asking is confirmed first.",
+            "Read or change Tendly's settings: what new sessions start with, per client (reasoning effort, permission mode; there is no default endpoint, each session names its own and `get` shows the one each client last used), and how the interface and its terminals look. Session defaults apply to sessions started afterwards; the appearance changes every open window at once. Changes are shown to the person with an undo; making tools run without asking is confirmed first.",
             object(
                 json!({
                     "action": { "type": "string", "enum": ["get", "set"] },
                     "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) },
-                    "endpoint_id": { "type": ["string", "null"], "description": "Profile id, or null for the last used." },
                     "effort": { "type": ["string", "null"] },
                     "permission": { "type": ["string", "null"], "enum": ["ask", "plan", "accept_edits", "danger", null] },
                     "appearance": { "type": "string", "enum": ["system", "light", "dark"], "description": "The interface theme; system follows the operating system. Needs no provider." },
@@ -497,7 +496,7 @@ fn preference_view(
 ) -> Value {
     let one = |p: &crate::preferences::ProviderPreference| {
         json!({
-            "endpoint": p.endpoint_profile_id.map(|id| json!({ "id": id, "name": profiles.iter().find(|profile| profile.id == id).map(|profile| profile.name.clone()) })),
+            "last_endpoint": p.last_endpoint_profile_id.map(|id| json!({ "id": id, "name": profiles.iter().find(|profile| profile.id == id).map(|profile| profile.name.clone()) })),
             "effort": p.effort,
             "permission": p.permission,
         })
@@ -550,7 +549,12 @@ pub async fn preferences(
             if let Some(value) = appearance_field(arguments, "terminal_appearance", "interface")? {
                 next.terminal_appearance = value;
             }
-            let client_fields = ["provider", "endpoint_id", "effort", "permission"]
+            if arguments.get("endpoint_id").is_some() {
+                return Err(ApiError::bad(
+                    "There is no default endpoint: each new session names its own, and the form preselects the one its client last used",
+                ));
+            }
+            let client_fields = ["provider", "effort", "permission"]
                 .iter()
                 .any(|key| arguments.get(key).is_some());
             if !client_fields {
@@ -569,14 +573,6 @@ pub async fn preferences(
             }
             let provider = provider_of(arguments)?;
             let entry = next.clients.entry(provider).or_default();
-            if let Some(value) = field(arguments, "endpoint_id")? {
-                entry.endpoint_profile_id = value
-                    .map(|id| {
-                        id.parse()
-                            .map_err(|_| ApiError::bad("endpoint_id is not a profile id"))
-                    })
-                    .transpose()?;
-            }
             if let Some(value) = field(arguments, "effort")? {
                 entry.effort = value;
             }
