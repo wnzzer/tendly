@@ -495,7 +495,7 @@ async fn an_environment_failure_is_triaged_fixed_and_rerun_until_its_exit_code_p
 }
 
 #[tokio::test]
-async fn reruns_stop_after_two_and_the_brain_hears_the_triage() {
+async fn reruns_stop_after_two_and_environment_triage_stays_on_the_condition() {
     let f = chat_fixture();
     let (brain, requirement, _ticket, _worker, _worktree) = started(
         &f,
@@ -514,6 +514,13 @@ async fn reruns_stop_after_two_and_the_brain_hears_the_triage() {
         .unwrap();
     told(&f, verifier, &["Triage a failed command"]).await;
     let token = token_of(&f, verifier);
+    told(&f, brain, &["Feature added"]).await;
+    wait_event(&f, brain, "turn", Some("completed")).await;
+    let mut settings = crate::scheduler::settings(&f.state);
+    settings.brain_window_ms = 0;
+    crate::scheduler::save_settings(&f.state, &settings)
+        .await
+        .unwrap();
     for round in 1..=2 {
         let rerun = agent_call(
             &f,
@@ -529,19 +536,28 @@ async fn reruns_stop_after_two_and_the_brain_hears_the_triage() {
         })
         .await;
     }
-    told(
-        &f,
-        brain,
-        &[
-            "Install and test",
-            "Verifier: environment: PATH lacks env-tool",
-            "after 2 rerun(s)",
-        ],
-    )
-    .await;
+    crate::scheduler::pass(&f.state).await;
+    assert!(
+        !f.state
+            .store
+            .conversation(brain)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| {
+                event["role"] == "user"
+                    && event["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("PATH lacks env-tool"))
+            })
+    );
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][0]["stage"], "review");
     assert_eq!(view["tickets"][0]["acceptance"][0]["met"], false);
+    assert_eq!(
+        view["tickets"][0]["acceptance"][0]["verifier"]["verdict"],
+        "environment"
+    );
     f.state.chats.shutdown().await;
 }
 

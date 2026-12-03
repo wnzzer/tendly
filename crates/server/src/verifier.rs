@@ -589,7 +589,7 @@ pub async fn triage(
 }
 
 /// A rerun the verifier asked for failed again: back to it while reruns are
-/// left, else to the brain with its analysis.
+/// left. An exhausted environment failure stays visible on the condition.
 pub async fn rerun_failed(state: &AppState, ticket_id: TicketId, index: usize) {
     let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
         return;
@@ -603,17 +603,8 @@ pub async fn rerun_failed(state: &AppState, ticket_id: TicketId, index: usize) {
             "The rerun you asked for failed again.\n\n{}",
             triage_job(&ticket, index)
         );
-        if hand(state, &ticket, job).await.is_ok() {
-            return;
-        }
+        let _ = hand(state, &ticket, job).await;
     }
-    let mut item = crate::orchestrator::failed_item(condition);
-    item.analysis = Some(format!(
-        "{} (failed again after {} rerun(s) the verifier asked for)",
-        item.analysis.unwrap_or_else(|| "environment".to_owned()),
-        condition.reruns
-    ));
-    tell_brain(state, &ticket, vec![item]).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -887,7 +878,11 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
                 "next": "Tendly runs it again and reads its exit code. You hear back only if it fails again; end your turn.",
             })
         }
-        Verdict::Environment | Verdict::RealFailure => {
+        Verdict::Environment => {
+            snapshots(|all| all.remove(&(ticket_id, index)));
+            json!({ "recorded": "environment", "next": "Recorded on the acceptance condition for the person." })
+        }
+        Verdict::RealFailure => {
             snapshots(|all| all.remove(&(ticket_id, index)));
             tell_brain(
                 state,

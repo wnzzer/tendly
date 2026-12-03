@@ -19,6 +19,7 @@ pub(super) struct AppState {
     pub(super) chats: conversations::ChatManager,
     pub(super) watches: file_watch::FileWatches,
     pub(super) reserve_notices: crate::quota_reserve::Notices,
+    pub(super) brain_notices: crate::scheduler::BrainNotices,
     pub(super) accounts: accounts::AccountManager,
     pub(super) security: security::Security,
     /// Publishing to a tailnet (`tailscale.rs`).

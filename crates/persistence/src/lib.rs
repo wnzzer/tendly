@@ -10,7 +10,7 @@
 
 mod conversations;
 pub use conversations::{ConversationPage, MessageSubmission, SearchHit, StoredConversation};
-pub use ledger::PendingReport;
+pub use ledger::{APPROVAL_DETAIL_PREFIX, PendingReport};
 pub use roles::NewReport;
 mod balances;
 mod canvas;

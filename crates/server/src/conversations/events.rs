@@ -287,6 +287,7 @@ pub(super) async fn handle_event(
                 if status == "completed" {
                     runtime.quota_exhausted.store(false, Ordering::Release);
                 }
+                *runtime.last_turn_ended.lock().unwrap() = Some(chrono::Utc::now());
                 runtime.busy.store(false, Ordering::Release);
                 crate::agent_roles::turn_ended(state, id, runtime, status).await;
             }
@@ -347,10 +348,14 @@ pub(super) async fn handle_event(
         _ => {}
     }
     let is_ready = event["type"] == "ready";
+    let turn_ended = event["type"] == "turn" && event["status"] != "running";
     persist(state, id, event).await?;
     if is_ready {
         runtime.ready.store(true, Ordering::Release);
         runtime.changed.notify_waiters();
+    }
+    if is_ready || turn_ended {
+        crate::scheduler::wake();
     }
     Ok(())
 }

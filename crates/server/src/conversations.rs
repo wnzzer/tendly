@@ -92,6 +92,7 @@ pub struct ChatRuntime {
     finished: AtomicBool,
     ready: AtomicBool,
     busy: AtomicBool,
+    last_turn_ended: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     quota_exhausted: AtomicBool,
     approvals: Mutex<std::collections::BTreeMap<String, Value>>,
     /// The process this conversation owns: the bridge, with the native client
@@ -108,6 +109,9 @@ impl ChatRuntime {
     pub(crate) fn quota_exhausted(&self) -> bool {
         self.quota_exhausted.load(Ordering::Acquire)
             && (!self.running() || !self.busy.load(Ordering::Acquire))
+    }
+    pub(crate) fn last_turn_ended(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        *self.last_turn_ended.lock().unwrap()
     }
     pub(crate) fn idle(&self) -> bool {
         self.ready.load(Ordering::Acquire)
@@ -238,6 +242,7 @@ impl ChatRuntime {
             finished: AtomicBool::new(false),
             ready: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            last_turn_ended: Mutex::default(),
             quota_exhausted: AtomicBool::new(false),
             approvals: Mutex::default(),
             pid: Mutex::new(None),

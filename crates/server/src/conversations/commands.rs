@@ -41,6 +41,15 @@ pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Res
 }
 /// Send a reminder to an existing client without reopening a stopped worker.
 pub(crate) async fn say_if_running(state: &AppState, id: SessionId, content: String) -> Result<()> {
+    say_to_running(state, id, content).await.map(|_| ())
+}
+
+/// Deliver an inbox only to a running client. False leaves it queued.
+pub(crate) async fn say_to_running(
+    state: &AppState,
+    id: SessionId,
+    content: String,
+) -> Result<bool> {
     send_message(
         state,
         id,
@@ -52,7 +61,7 @@ pub(crate) async fn say_if_running(state: &AppState, id: SessionId, content: Str
         false,
     )
     .await
-    .map(|_| ())
+    .map(|response| response.1["id"].is_string())
 }
 /// For the agent tools: the stored conversation.
 pub(crate) async fn stored(state: &AppState, id: SessionId) -> Result<Value> {
