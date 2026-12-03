@@ -68,8 +68,10 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   <nav class="sa" :aria-label="t('Super agent')">
     <button class="sa-h" @click="emit('open', brains[0]?.session.id)">
       <span class="sa-star">★</span><span class="sa-name">{{ t("Super agent") }}</span>
-      <span v-if="running" class="badge run" :title="t('Running')">● {{ running }}</span>
-      <span v-if="waiting" class="badge wait" :title="t('Waiting for you')">◐ {{ waiting }}</span>
+      <span v-if="running" class="badge run" :title="t('Running')"><i class="sa-dot-run" />{{ running }}</span>
+      <span v-if="waiting" class="badge wait" :title="t('Waiting for you')"
+        ><i class="sa-dot-wait" />{{ waiting }}</span
+      >
     </button>
     <template v-for="brain in brains" :key="brain.session.id">
       <button v-if="brains.length > 1" class="sa-brain" @click="emit('open', brain.session.id)">
@@ -112,12 +114,10 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
 .sa {
   display: flex;
   flex-direction: column;
-  margin: 8px 8px 6px;
-  padding: 6px 4px;
-  border: 1px solid var(--accent-line);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  margin: 0 0 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 .sa button {
   border: 0;
@@ -162,9 +162,12 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 4px 8px;
-  border-radius: var(--radius-sm);
-  font-weight: 620;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--ink);
 }
 .sa-h:hover {
   background: var(--fill);
@@ -182,19 +185,29 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
 .badge {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 1px 6px;
-  border-radius: var(--radius-md);
+  gap: 4px;
   font-size: var(--text-xs);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .badge.run {
-  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .badge.wait {
-  background: var(--warn-soft);
   color: var(--warn-ink);
+}
+.sa-dot-run,
+.sa-dot-wait {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.sa-dot-run {
+  background: var(--accent);
+}
+.sa-dot-wait {
+  background: var(--warn);
 }
 .sa-brain,
 .sa-req {
