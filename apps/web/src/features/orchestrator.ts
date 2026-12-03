@@ -107,6 +107,10 @@ export interface Ticket {
   provider: ProviderKind;
   endpoint_id: string | null;
   model: string | null;
+  effort: string | null;
+  effective_model?: string | null;
+  effective_effort?: string | null;
+  effort_ignored?: boolean;
   isolated: boolean;
   base?: string | null;
   push_to?: string[];
@@ -236,25 +240,26 @@ export const acceptTicket = (id: string, force = false) =>
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
-/** Who runs a ticket not yet started: a client and its endpoint, or its default (`null`). */
-export const setExecutor = (id: string, provider: string, endpointId: string) =>
+export interface TicketConfiguration {
+  provider: ProviderKind;
+  endpointId: string;
+  model: string;
+  effort: string;
+}
+
+export const setExecutor = (id: string, to: TicketConfiguration) =>
   request<RequirementView>(
     `${base}/tickets/${encodeURIComponent(id)}/executor`,
-    json("PUT", { provider, endpoint_id: endpointId }),
+    json("PUT", { provider: to.provider, endpoint_id: to.endpointId, model: to.model, effort: to.effort }),
   );
-/**
- * Move a started ticket (running, or held up) to a new worker session in the
- * same worktree and branch. Omitted: the ticket's client; its endpoint while
- * the client stays the same, else the client's default; the endpoint's model.
- */
-export const restartTicket = (
-  id: string,
-  to: { provider?: ProviderKind; endpointId?: string | null; model?: string | null } = {},
-) =>
+
+/** Continue in the same worktree and branch on the chosen configuration. */
+export const restartTicket = (id: string, to: TicketConfiguration) =>
   post(`/tickets/${encodeURIComponent(id)}/restart`, {
-    ...(to.provider && { provider: to.provider }),
-    ...(to.endpointId && { endpoint_id: to.endpointId }),
-    ...(to.model && { model: to.model }),
+    provider: to.provider,
+    endpoint_id: to.endpointId,
+    model: to.model,
+    effort: to.effort,
   });
 /** Endpoints that get no new tickets now, and until when. */
 export const listEndpointHolds = () =>

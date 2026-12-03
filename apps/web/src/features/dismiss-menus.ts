@@ -8,7 +8,7 @@
  * editor, a folded tool run -- are meant to stay open and are not listed.
  */
 export const MENU_SELECTOR =
-  "details.dock-add-menu[open], details.dock-layout-menu[open], details.chat-menu[open], details.session-menu[open], details.chip-menu[open]";
+  "details.dock-add-menu[open], details.dock-layout-menu[open], details.chat-menu[open], details.session-menu[open], details.chip-menu[open]:not([data-inline-panel])";
 
 export function closeMenusOutside(target: EventTarget | null, root: ParentNode = document) {
   const node = target instanceof Node ? target : null;

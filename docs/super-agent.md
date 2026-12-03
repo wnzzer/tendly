@@ -41,6 +41,12 @@
 
 [跨工作区工单截图](assets/ui-refresh/xws-orchestrator.png) · [新建超级 agent 截图](assets/ui-refresh/xws-new.png)
 
+## 派工模型与思考深度
+
+大脑用 `tendly_list endpoints` 查看可用端点、它们提供的模型、每个模型可选的思考深度和模型目录获取时间。派工时可在 `plan`、`add`、`update` 和 `restart` 指定 `model` 和 `effort`。模型必须是该端点提供的 ID，非法模型会被拒绝并列出可选项。思考深度沿用普通会话的 `low`、`medium`、`high`、`xhigh` 和 `max`。新建、换端点与续做时，省略模型或深度会沿用端点自身的配置。
+
+工单行和详情显示客户端、端点、模型及思考深度。打开草案或排队工单的详情，即可选择可用端点、该端点旗下的模型和深度并保存。打开运行中工单的「换端点续做」，可以为接手的 worker 选择同样的配置。手机使用同一套控件。若目标模型没有思考深度控制，worker 启动时会忽略工单的深度设置，详情会注明。
+
 ## 工单基线与推送目标
 
 隔离工单的 `base` 和 `push_to` 可在 `tendly_ticket plan`、`add` 或开工前的 `update.changes` 中设置。工单卡片和详情会显示「基于 origin/test · 可推送 test」，更换端点重启时沿用原 worktree 和推送权限。
@@ -181,7 +187,7 @@ worker 停下来却没有汇报的情况，Tendly 自己检测出来，而不是
 - **检测**：在三个时机检查。一是每轮结束时；二是客户端进程自己退出或出错时（人或 Tendly 主动停止的不算）；三是调度器每次巡检时，看哪些工单的 worker 已经停了、最后一轮又是失败的，比如 Tendly 重启后。判断时先看结构化信号，也就是失败的回合和各家 bridge 发出的 `error` 事件（Claude Code 的 `is_error`、Codex 的回合错误、Antigravity 的 `session/prompt` 失败、Pi 的 `stopReason: error`），再按 `crates/server/src/stall.rs` 里的规则匹配文案，分成额度、限流和认证三类。回复文案只是兜底：只用特征明确的规则，而且回复不超过 600 字、命中位置在开头 80 字以内才算，免得 worker 只是在讨论额度时被误判。重置时间从 `Resets in 3h51m26s`、`try again in 2 hours 5 minutes`、`limit reached|<unix 时间>` 这类文字里读出来。
 - **标记和通知**：工单记下 `stall`（种类、一句话原因，例如「哈基米 pro 额度用尽，3h51m 后重置」、客户端原话、重置时间），同时以 worker 的名义记一条 `blocked` 汇报。这样它和其他汇报一样进入「等你处理」，也按批投给大脑，并附上 `tendly_ticket restart` 的提示。worker 再次汇报，或者之后某一轮正常结束，受阻标记就会清除。
 - **端点暂停**：额度、限流、认证这三类出现时，Tendly 会暂停该端点，到重置时间为止，在此之前不再往这个端点派新工单。没用这个端点的工单照常派。暂停记录只在内存里，重启后就没了；这个端点上有一轮正常完成，或者人在 `DELETE /api/orchestrator/endpoint-holds/:id` 手动解除，暂停都会提前结束。
-- **换端点续做**：`POST /api/orchestrator/tickets/:id/restart` 或大脑调用 `tendly_ticket restart`，可以给 `running`（包括受阻）的工单换客户端、端点或模型。旧 worker 如果还在跑会先停掉，但会话保留，对话可以随时查看。新 worker 在同一个 worktree 和分支里启动，首条消息是原始任务，再加一句说明：它在接续一个中断的 worker，先看 `git status`、`git log`、`git diff` 了解进度再继续。账本的 `restarts` 里记下每次换端点的来源、去向、操作人（`brain` 或 `person`）和原因。界面上的按钮可以调用 `orchestrator.ts` 里的 `restartTicket`。
+- **换端点续做**：`POST /api/orchestrator/tickets/:id/restart` 或大脑调用 `tendly_ticket restart`，可以给 `running`（包括受阻）的工单换客户端、端点、模型或深度。旧 worker 如果还在跑会先停掉，但会话保留，对话可以随时查看。新 worker 在同一个 worktree 和分支里启动，首条消息是原始任务，再加一句说明：它在接续一个中断的 worker，先看 `git status`、`git log`、`git diff` 了解进度再继续。账本的 `restarts` 里记下每次换端点的来源、去向、操作人（`brain` 或 `person`）和原因。界面上的按钮可以调用 `orchestrator.ts` 里的 `restartTicket`。
 
 ### 执行会话：同组 tab
 

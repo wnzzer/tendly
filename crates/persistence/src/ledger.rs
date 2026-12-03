@@ -8,7 +8,7 @@ use tendly_domain::{
 
 const REQUIREMENT_COLUMNS: &str =
     "id,brain_session_id,title,goal,priority,status,acceptance,created_at,updated_at";
-const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to";
+const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort";
 
 /// A value stored as its serde name: `"draft"`, not `"\"draft\""`.
 fn name<T: serde::Serialize>(value: &T) -> String {
@@ -61,6 +61,7 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         provider: from_name::<ProviderKind>(row.get(7)?)?,
         endpoint_id: row.get::<_, Option<String>>(8)?.map(uuid).transpose()?,
         model: row.get(9)?,
+        effort: row.get(23)?,
         workspace_id: uuid(row.get(10)?)?,
         isolated: row.get::<_, i64>(11)? != 0,
         scope: from_json(row.get(12)?)?,
@@ -82,7 +83,7 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
 
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"),
+        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"),
         params![
             ticket.id.to_string(),
             ticket.requirement_id.to_string(),
@@ -107,6 +108,7 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             json(&ticket.restarts),
             ticket.base,
             json(&ticket.push_to),
+            ticket.effort,
             position,
         ],
     )?;
@@ -240,7 +242,7 @@ impl Store {
 
     pub fn update_ticket(&self, ticket: &Ticket) -> Result<()> {
         self.connection.lock().expect("sqlite lock").execute(
-            "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=?15,stall=?16,restarts=?17,base=?18,push_to=?19 WHERE id=?1",
+            "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=?15,stall=?16,restarts=?17,base=?18,push_to=?19,effort=?20 WHERE id=?1",
             params![
                 ticket.id.to_string(),
                 ticket.title,
@@ -261,6 +263,7 @@ impl Store {
                 json(&ticket.restarts),
                 ticket.base,
                 json(&ticket.push_to),
+                ticket.effort,
             ],
         )?;
         Ok(())

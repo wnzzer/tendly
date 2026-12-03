@@ -33,6 +33,8 @@ const props = defineProps<{
   caption?: string;
   /** Which way a phone's card opens: up from the composer, or down from the top bar. */
   placement?: "up" | "down";
+  /** Expand within a form so the options do not cover other fields. */
+  inlinePanel?: boolean;
 }>();
 /** Opened: a panel whose choices come from the host can fetch them fresh. */
 const emit = defineEmits<{ opened: [] }>();
@@ -63,7 +65,7 @@ function revealLabel() {
  */
 async function place() {
   const menu = root.value;
-  if (!menu?.open) return;
+  if (props.inlinePanel || !menu?.open) return;
   await nextTick();
   const pane = menu.closest(".dock-pane, .chat-pane")?.getBoundingClientRect();
   const left = Math.max(0, pane?.left ?? 0),
@@ -146,7 +148,7 @@ function toggle() {
 }
 function onOutside(event: PointerEvent) {
   const menu = root.value;
-  if (menu?.open && !menu.contains(event.target as Node)) menu.open = false;
+  if (!props.inlinePanel && menu?.open && !menu.contains(event.target as Node)) menu.open = false;
 }
 /** A disabled chip must not open; `<summary>` has no disabled attribute. */
 function guard(event: Event) {
@@ -174,6 +176,7 @@ onBeforeUnmount(() => {
     ref="root"
     class="chip-menu"
     :class="{ 'is-active': active, 'is-disabled': disabled, 'is-danger': tone === 'danger' }"
+    :data-inline-panel="inlinePanel || undefined"
     :data-locked="disabled ? 'true' : 'false'"
     @keydown.esc.stop.prevent="close(true)"
     @toggle="
@@ -206,7 +209,10 @@ onBeforeUnmount(() => {
     </summary>
     <div
       ref="panel"
-      :class="['chip-menu-panel', { 'is-card': mobile, 'is-down': mobile && placement === 'down' }]"
+      :class="[
+        'chip-menu-panel',
+        { 'is-inline': inlinePanel, 'is-card': mobile && !inlinePanel, 'is-down': mobile && placement === 'down' },
+      ]"
       :style="card ?? { '--chip-left': position.left + 'px', '--chip-bottom': position.bottom + 'px' }"
     >
       <slot :close="close" />
@@ -329,6 +335,11 @@ onBeforeUnmount(() => {
   box-shadow:
     var(--shadow-lg),
     inset 0 1px 0 var(--card-highlight);
+}
+.chip-menu-panel.is-inline {
+  position: static;
+  margin-top: 5px;
+  box-shadow: none;
 }
 .chip-menu-panel.is-card {
   overflow-y: auto;

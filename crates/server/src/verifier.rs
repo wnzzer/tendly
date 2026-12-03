@@ -235,6 +235,7 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         keep: true,
         endpoint_id: Some(endpoint.to_string()),
         model: None,
+        effort: None,
         checkout: None,
         ticket_git: None,
     };
