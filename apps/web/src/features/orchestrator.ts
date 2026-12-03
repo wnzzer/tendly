@@ -7,6 +7,7 @@
 import type { ProviderKind, Session } from "@tendly/protocol";
 import { ref } from "vue";
 import { json, request } from "./api";
+import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
 
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
 export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
@@ -82,6 +83,7 @@ export interface Ticket {
   unreported?: boolean;
   /** What its worker does now: running, idle, waiting_for_approval, stopped… */
   activity?: string;
+  quota_exhausted?: boolean;
   /** The worktree its worker works in, or null for the workspace directory. */
   checkout_path?: string | null;
   /** The branch its worker is on, when it works in a worktree. */
@@ -129,6 +131,8 @@ export interface BrainSummary {
   requirements: { id: string; title: string; status: RequirementStatus; progress: Progress; waiting: number }[];
   /** Sessions it started for tickets: listed under it, not in their workspace. */
   worker_session_ids: string[];
+  ticket_notices?: TicketNoticeState[];
+  requirement_notices?: RequirementNoticeState[];
 }
 
 /** The sessions the super agent owns, which workspace lists leave out unless asked. */
@@ -137,7 +141,7 @@ export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] 
 }
 
 const base = "/orchestrator";
-export const listBrains = () => request<{ brains: BrainSummary[] }>(`${base}/brains`).then(body => body.brains);
+
 export const createBrain = (workspaceId: string, provider: ProviderKind, endpointId?: string | null, title?: string) =>
   request<Session>(
     `${base}/brains`,
@@ -158,9 +162,15 @@ export function superAgentName(session: Session, workspaceName: string): string 
  * agent's pane rather than as a plain conversation.
  */
 export const knownBrains = ref<BrainSummary[]>([]);
-export async function refreshBrains(): Promise<BrainSummary[]> {
-  knownBrains.value = await listBrains();
-  return knownBrains.value;
+export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
+let refreshingBrains: Promise<BrainSummary[]> | undefined;
+export function refreshBrains(): Promise<BrainSummary[]> {
+  return (refreshingBrains ??= request<{ brains: BrainSummary[]; managed_session_ids?: string[] }>(`${base}/brains`)
+    .then(({ brains, managed_session_ids }) => {
+      managedTicketSessions.value = new Set(managed_session_ids ?? brains.flatMap(brain => brain.worker_session_ids));
+      return (knownBrains.value = brains);
+    })
+    .finally(() => (refreshingBrains = undefined)));
 }
 export const isBrain = (sessionId: string) => knownBrains.value.some(brain => brain.session.id === sessionId);
 export const listRequirements = (brainId: string) =>
@@ -229,6 +239,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.stage === "review")
     return { kind: "ready", text: ticket.delivery_report?.summary ?? report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
+  if (ticket.quota_exhausted) return { kind: "stuck", text: report?.summary ?? "" };
   if (report?.state === "waiting") return { kind: "question", text: report.question ?? report.summary };
   if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
   if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };

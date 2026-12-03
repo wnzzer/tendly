@@ -1344,7 +1344,7 @@ async fn serve_spawn(state: &AppState, peer: &Peer, arguments: &Value) -> Result
         workspace.id,
         start,
         None,
-        state.peers.who(peer.id),
+        Some(state.peers.who(peer.id)),
         |id| async move {
             state.peers.adopt(id, owner);
             // Set, not derived: the first message would otherwise replace it,

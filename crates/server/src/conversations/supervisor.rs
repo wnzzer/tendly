@@ -105,6 +105,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         finished: AtomicBool::new(false),
         ready: AtomicBool::new(false),
         busy: AtomicBool::new(false),
+        quota_exhausted: AtomicBool::new(false),
         approvals: Mutex::new(HashMap::new()),
         pid: Mutex::new(adapter.pid()),
         worker: Mutex::default(),

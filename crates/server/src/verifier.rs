@@ -225,7 +225,6 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         endpoint_id: Some(endpoint.to_string()),
         model: None,
     };
-    let who = json!({ "kind": "session", "session_id": worker.id, "title": worker.title, "provider": worker.provider });
     let (worker_id, path, branch) = (
         worker.id,
         worker.checkout_path.clone(),
@@ -236,7 +235,7 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         ticket.workspace_id,
         start,
         None,
-        who,
+        None,
         |session| async move {
             // Before it launches: its role decides its tools, and it works
             // where the worker does.
@@ -437,16 +436,6 @@ fn triage_job(ticket: &Ticket, index: usize) -> String {
     )
 }
 
-async fn tell_person(state: &AppState, ticket: &Ticket, message: &str, values: Value) {
-    let who = json!({ "kind": "tendly" });
-    let open = ticket
-        .session_id
-        .map(|session| json!({ "session_id": session }));
-    let mut values = values;
-    values["key"] = json!(ticket.key);
-    state.activity.notify_with(who, message, values, None, open);
-}
-
 async fn tell_brain(
     state: &AppState,
     ticket: &Ticket,
@@ -511,8 +500,10 @@ pub async fn review(state: &AppState, ticket_id: TicketId) {
     }
 }
 
-/// No verifier could take a job: the conditions say why, and the person and
-/// the brain are told. The person can still decide them.
+pub(crate) const REVIEW_UNAVAILABLE: &str = "No verifier could review this: ";
+
+/// Record an unavailable review in the ledger and tell the brain. The
+/// person can still decide the condition manually.
 async fn unavailable(state: &AppState, ticket: &Ticket, indices: &[usize], reason: &str) {
     let ticket_id = ticket.id;
     let mut failures = Vec::new();
@@ -526,8 +517,7 @@ async fn unavailable(state: &AppState, ticket: &Ticket, indices: &[usize], reaso
                 {
                     if condition.check == AcceptanceCheck::Review {
                         condition.status = AcceptanceStatus::Pending;
-                        condition.output =
-                            Some(format!("No verifier could review this: {reason}."));
+                        condition.output = Some(format!("{REVIEW_UNAVAILABLE}{reason}."));
                     }
                     let mut item = crate::orchestrator::failed_item(condition);
                     item.analysis = Some(format!("No verifier could take this: {reason}."));
@@ -537,13 +527,6 @@ async fn unavailable(state: &AppState, ticket: &Ticket, indices: &[usize], reaso
             let _ = crate::orchestrator::save_ticket(state, current).await;
         }
     }
-    tell_person(
-        state,
-        ticket,
-        "No verifier for ticket {key}: {reason}",
-        json!({ "reason": reason }),
-    )
-    .await;
     tell_brain(state, ticket, failures).await;
 }
 
@@ -580,23 +563,14 @@ pub async fn triage(
     remember(state, &ticket, &indices).await;
     match hand(state, &ticket, job).await {
         Ok(_) => Vec::new(),
-        Err(reason) => {
-            tell_person(
-                state,
-                &ticket,
-                "No verifier for ticket {key}: {reason}",
-                json!({ "reason": reason }),
-            )
-            .await;
-            indices
-                .iter()
-                .map(|index| {
-                    let mut item = crate::orchestrator::failed_item(&ticket.acceptance[*index]);
-                    item.analysis = Some(format!("No verifier could triage this: {reason}."));
-                    item
-                })
-                .collect()
-        }
+        Err(reason) => indices
+            .iter()
+            .map(|index| {
+                let mut item = crate::orchestrator::failed_item(&ticket.acceptance[*index]);
+                item.analysis = Some(format!("No verifier could triage this: {reason}."));
+                item
+            })
+            .collect(),
     }
 }
 
@@ -869,13 +843,6 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         }
         Verdict::Blocking => {
             snapshots(|all| all.remove(&(ticket_id, index)));
-            tell_person(
-                state,
-                &saved,
-                "The verifier found blocking issues in ticket {key}",
-                json!({}),
-            )
-            .await;
             tell_brain(
                 state,
                 &saved,

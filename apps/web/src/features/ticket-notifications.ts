@@ -1,0 +1,159 @@
+import { shallowRef, type InjectionKey, type Ref } from "vue";
+import type { BrainSummary, ReportState, RequirementStatus, TicketStage } from "./orchestrator";
+
+export interface TicketNoticeState {
+  id: string;
+  requirement_id: string;
+  requirement_title: string;
+  key: string;
+  stage: TicketStage;
+  activity?: string | null;
+  report?: ReportState | null;
+  start_failed?: boolean;
+  quota?: boolean;
+  worker_quota?: boolean;
+  acceptance_failed?: boolean;
+  acceptance_running?: boolean;
+}
+
+export interface RequirementNoticeState {
+  id: string;
+  title: string;
+  status: RequirementStatus;
+  acceptance_failed?: boolean;
+}
+
+const copy = {
+  review: { title: "{key} ready for acceptance", icon: "clipboard", tone: "wait", action: "Accept" },
+  blocked: { title: "{key} blocked", icon: "shield", tone: "warn", action: "View" },
+  quota: { title: "{key} blocked: quota exhausted", icon: "shield", tone: "warn", action: "View" },
+  endpoint: { title: "{key} blocked", icon: "shield", tone: "warn", action: "Change endpoint" },
+  endpointQuota: { title: "{key} blocked: quota exhausted", icon: "shield", tone: "warn", action: "Change endpoint" },
+  failed: { title: "{key} acceptance failed", icon: "close", tone: "danger", action: "View" },
+  requirementFailed: { title: "Acceptance failed", icon: "close", tone: "danger", action: "View" },
+  done: { title: "Requirement complete", icon: "check", tone: "ok", action: "View" },
+} as const;
+
+export interface TicketUpdate {
+  id: string;
+  brainId: string;
+  requirementId: string;
+  requirementTitle: string;
+  ticketId?: string;
+  key?: string;
+  kind: keyof typeof copy;
+}
+
+function ticketKind(ticket: TicketNoticeState): TicketUpdate["kind"] | undefined {
+  if (ticket.stage === "queued" && ticket.start_failed) return ticket.quota ? "endpointQuota" : "endpoint";
+  if (ticket.stage !== "running" && ticket.stage !== "review") return;
+  if (ticket.acceptance_failed) return "failed";
+  if (ticket.worker_quota) return "quota";
+  if (ticket.report === "blocked" || ticket.report === "failed") return ticket.quota ? "quota" : "blocked";
+  if (
+    ticket.stage === "review" &&
+    !ticket.acceptance_running &&
+    ticket.activity !== "working" &&
+    ticket.activity !== "starting"
+  )
+    return "review";
+}
+
+type Snapshot = Pick<BrainSummary, "session" | "ticket_notices" | "requirement_notices">;
+export function ticketUpdates(brains: readonly Snapshot[]): TicketUpdate[] {
+  return brains.flatMap(brain => {
+    const brainId = brain.session.id;
+    const updates: TicketUpdate[] = [];
+    for (const ticket of brain.ticket_notices ?? []) {
+      const kind = ticketKind(ticket);
+      if (kind)
+        updates.push({
+          id: ticket.id,
+          brainId,
+          requirementId: ticket.requirement_id,
+          requirementTitle: ticket.requirement_title,
+          ticketId: ticket.id,
+          key: ticket.key,
+          kind,
+        });
+    }
+    for (const requirement of brain.requirement_notices ?? []) {
+      const kind =
+        requirement.status === "done"
+          ? "done"
+          : requirement.status === "active" && requirement.acceptance_failed
+            ? "requirementFailed"
+            : undefined;
+      if (kind)
+        updates.push({
+          id: requirement.id,
+          brainId,
+          requirementId: requirement.id,
+          requirementTitle: requirement.title,
+          kind,
+        });
+    }
+    return updates;
+  });
+}
+
+export function newTicketUpdates(
+  before: readonly TicketUpdate[],
+  after: readonly TicketUpdate[],
+  watchedBrain?: string,
+): TicketUpdate[] {
+  const previous = new Map(before.map(update => [update.id, update.kind]));
+  return after.filter(update => update.brainId !== watchedBrain && previous.get(update.id) !== update.kind);
+}
+
+type Translate = (key: string, values?: Record<string, string | number>) => string;
+
+export function ticketNoticeCopy(update: TicketUpdate, t: Translate) {
+  const { title, action, icon, tone } = copy[update.kind];
+  const chars = Array.from(update.requirementTitle.replace(/\s+/g, " ").trim());
+  const subtitle = chars.length > 72 ? `${chars.slice(0, 71).join("")}…` : chars.join("");
+  return { title: t(title, { key: update.key ?? "" }), subtitle, action: t(action), icon, tone };
+}
+
+export function ticketBatchCopy(updates: readonly TicketUpdate[], t: Translate) {
+  if (updates.length === 1) return ticketNoticeCopy(updates[0]!, t);
+  return {
+    title: t("{count} ticket updates", { count: updates.length }),
+    subtitle: "",
+    action: t("View"),
+    icon: "clipboard",
+    tone: updates.some(update => copy[update.kind].tone === "danger") ? "danger" : "wait",
+  };
+}
+
+export const ticketToastTarget = Symbol() as InjectionKey<Ref<HTMLElement | undefined>>;
+
+export function createTicketNoticeQueue() {
+  const pending = shallowRef<TicketUpdate[]>([]);
+  const expires = new Map<string, ReturnType<typeof setTimeout>>();
+  function remove(id: string) {
+    clearTimeout(expires.get(id));
+    expires.delete(id);
+    pending.value = pending.value.filter(update => update.id !== id);
+  }
+  function clear() {
+    for (const update of pending.value) remove(update.id);
+  }
+  function reconcile(current: readonly TicketUpdate[], watchedBrain: string | undefined) {
+    const kinds = new Map(current.map(update => [update.id, update.kind]));
+    for (const update of pending.value) {
+      if (update.brainId === watchedBrain || kinds.get(update.id) !== update.kind) remove(update.id);
+    }
+  }
+  function add(updates: readonly TicketUpdate[]) {
+    pending.value = [...pending.value, ...updates];
+    for (const update of updates) {
+      if (update.kind === "done")
+        expires.set(
+          update.id,
+          setTimeout(() => remove(update.id), 5000),
+        );
+    }
+  }
+  return { pending, remove, clear, reconcile, add };
+}
