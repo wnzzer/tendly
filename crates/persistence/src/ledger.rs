@@ -282,6 +282,14 @@ pub struct PendingReport {
     pub checkout_path: Option<String>,
 }
 
+// Native approvals historically use a progress row with this server-owned
+// detail prefix. Keep those rows actionable across upgrades and restarts.
+pub const APPROVAL_DETAIL_PREFIX: &str = "Native request data (for reference only): ";
+const APPROVAL_REPORT: &str =
+    "(r.state='progress' AND substr(r.detail, 1, length(:approval))=:approval)";
+const DECISION_REPORT: &str =
+    "(r.state IN ('ready','blocked','failed') OR (r.state='waiting' AND r.question IS NOT NULL))";
+
 impl Store {
     /// Requirements under way, the ones to start tickets for first first.
     pub fn active_requirements(&self) -> Result<Vec<Requirement>> {
@@ -301,19 +309,23 @@ impl Store {
         statement.query_map([name(&stage)], ticket_row)?.collect()
     }
 
-    /// Brains with reports from their workers they have not been told,
-    /// oldest report first.
-    pub fn brains_with_pending_reports(&self) -> Result<Vec<SessionId>> {
+    /// Brains with actionable reports beyond their delivery cursor.
+    pub fn brains_with_pending_decisions(&self) -> Result<Vec<SessionId>> {
         let connection = self.connection.lock().expect("sqlite lock");
-        let mut statement = connection.prepare(
-            "SELECT q.brain_session_id, MIN(r.id) AS first FROM agent_reports r
+        let mut statement = connection.prepare(&format!(
+            "SELECT DISTINCT q.brain_session_id FROM agent_reports r
              JOIN tickets t ON t.session_id=r.session_id
              JOIN requirements q ON q.id=t.requirement_id
              LEFT JOIN brain_deliveries d ON d.brain_session_id=q.brain_session_id
              WHERE r.id > COALESCE(d.delivered_report_id, 0)
-             GROUP BY q.brain_session_id ORDER BY first",
-        )?;
-        statement.query_map([], |row| uuid(row.get(0)?))?.collect()
+               AND ({DECISION_REPORT} OR {APPROVAL_REPORT})",
+        ))?;
+        statement
+            .query_map(
+                rusqlite::named_params! {":approval": APPROVAL_DETAIL_PREFIX},
+                |row| uuid(row.get(0)?),
+            )?
+            .collect()
     }
 
     /// What a brain's workers reported since it was last told, oldest first,
@@ -331,30 +343,40 @@ impl Store {
              ORDER BY r.id LIMIT ?2",
         )?;
         statement
-            .query_map(params![brain.to_string(), limit as i64], |row| {
-                let state: String = row.get(2)?;
-                Ok(PendingReport {
-                    report: tendly_domain::AgentReport {
-                        id: row.get(0)?,
-                        session_id: uuid(row.get(1)?)?,
-                        state: tendly_domain::ReportState::parse(&state).ok_or_else(|| {
-                            conversion_error(std::io::Error::other(format!(
-                                "unknown report state {state:?}"
-                            )))
-                        })?,
-                        summary: row.get(3)?,
-                        detail: row.get(4)?,
-                        question: row.get(5)?,
-                        created_at: time(row.get(6)?)?,
-                    },
-                    ticket_id: uuid(row.get(7)?)?,
-                    key: row.get(8)?,
-                    title: row.get(9)?,
-                    provider: from_name(row.get(10)?)?,
-                    checkout_path: row.get(11)?,
-                })
-            })?
+            .query_map(params![brain.to_string(), limit as i64], pending_report_row)?
             .collect()
+    }
+
+    /// Actionable rows and the latest ordinary progress per ticket, in ledger
+    /// order. Ordinary report details stay in the ledger.
+    pub fn brain_inbox(&self, brain: SessionId) -> Result<Vec<PendingReport>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(&format!(
+            "WITH pending AS (
+               SELECT r.id, r.session_id, r.state, r.summary,
+                      CASE WHEN {APPROVAL_REPORT} THEN :approval END AS detail,
+                      r.question, r.created_at, t.id AS ticket_id, t.key, t.title, t.provider,
+                      s.checkout_path,
+                      ({DECISION_REPORT} OR COALESCE({APPROVAL_REPORT}, 0)) AS decision
+               FROM requirements q
+               JOIN tickets t ON t.requirement_id=q.id
+               JOIN agent_reports r ON r.session_id=t.session_id
+               LEFT JOIN sessions s ON s.id=r.session_id
+               WHERE q.brain_session_id=:brain
+                 AND r.id > COALESCE((SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=:brain), 0)
+                 AND ({DECISION_REPORT} OR r.state='progress')
+             )
+             SELECT id, session_id, state, summary, detail, question, created_at, ticket_id, key, title, provider, checkout_path
+             FROM pending
+             WHERE decision OR id IN (
+                 SELECT MAX(id) FROM pending WHERE NOT decision GROUP BY ticket_id
+             )
+             ORDER BY id"
+        ))?;
+        statement.query_map(
+            rusqlite::named_params! {":brain": brain.to_string(), ":approval": APPROVAL_DETAIL_PREFIX},
+            pending_report_row,
+        )?.collect()
     }
 
     /// The brain has been told every report up to `report`.
@@ -366,4 +388,28 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn pending_report_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingReport> {
+    let state: String = row.get(2)?;
+    Ok(PendingReport {
+        report: tendly_domain::AgentReport {
+            id: row.get(0)?,
+            session_id: uuid(row.get(1)?)?,
+            state: tendly_domain::ReportState::parse(&state).ok_or_else(|| {
+                conversion_error(std::io::Error::other(format!(
+                    "unknown report state {state:?}"
+                )))
+            })?,
+            summary: row.get(3)?,
+            detail: row.get(4)?,
+            question: row.get(5)?,
+            created_at: time(row.get(6)?)?,
+        },
+        ticket_id: uuid(row.get(7)?)?,
+        key: row.get(8)?,
+        title: row.get(9)?,
+        provider: from_name(row.get(10)?)?,
+        checkout_path: row.get(11)?,
+    })
 }

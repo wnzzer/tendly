@@ -162,10 +162,13 @@ pub async fn ticket_warning(state: &AppState, ticket: &Ticket) -> Option<String>
 
 pub(crate) type Notices = Arc<Mutex<HashMap<SessionId, Notice>>>;
 
+#[derive(Clone)]
 pub(crate) struct Notice {
+    worker: SessionId,
     brain: SessionId,
-    text: String,
+    pub(crate) text: String,
     sent: bool,
+    pub(crate) queued_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub(crate) async fn notify_running(state: &AppState) -> Result<(), ApiError> {
@@ -199,9 +202,11 @@ pub(crate) async fn notify_running(state: &AppState) -> Result<(), ApiError> {
         };
         seen.insert(session);
         state.reserve_notices.lock().unwrap().entry(session).or_insert_with(|| Notice {
+            worker: session,
             brain: requirement.brain_session_id,
             text: format!("\n- {} (ticket {}): {warning}. Its worker is still running. Consider switching endpoints with tendly_ticket restart to continue in the same checkout.", ticket.key, ticket.id),
             sent: false,
+            queued_at: chrono::Utc::now(),
         });
     }
     state
@@ -223,21 +228,21 @@ pub(crate) fn pending_brains(state: &AppState) -> Vec<SessionId> {
         .collect()
 }
 
-pub(crate) fn pending(state: &AppState, brain: SessionId) -> Vec<(SessionId, String)> {
+pub(crate) fn pending(state: &AppState, brain: SessionId) -> Vec<Notice> {
     state
         .reserve_notices
         .lock()
         .unwrap()
-        .iter()
-        .filter(|(_, notice)| !notice.sent && notice.brain == brain)
-        .map(|(session, notice)| (*session, notice.text.clone()))
+        .values()
+        .filter(|notice| !notice.sent && notice.brain == brain)
+        .cloned()
         .collect()
 }
 
-pub(crate) fn delivered(state: &AppState, notices: &[(SessionId, String)]) {
+pub(crate) fn delivered(state: &AppState, notices: &[Notice]) {
     let mut all = state.reserve_notices.lock().unwrap();
-    for (session, _) in notices {
-        if let Some(notice) = all.get_mut(session) {
+    for sent in notices {
+        if let Some(notice) = all.get_mut(&sent.worker) {
             notice.sent = true;
         }
     }

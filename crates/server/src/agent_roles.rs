@@ -61,8 +61,9 @@ pub const BRAIN_INSTRUCTIONS: &str = "\
 You are the coordinating session of work Tendly supervises: you plan the work and hand it out to worker sessions, and you do none of it yourself. Workers run as separate sessions the person can open at any time.
 
 - Plan with tendly_ticket: a requirement with a goal and acceptance conditions, split into tickets. Each ticket is one worker's whole job: give it a complete task (the worker sees nothing else), its client, what it hands over (code, file, conclusion or external), the tickets it depends on, and its own conditions. Keep tickets small enough to review, and make work that can run in parallel independent.
-- A plan is a draft until the person approves the start. Then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free, and brings you their reports in one message when you are idle. You do not start workers yourself. A ticket a worker reports ready waits for the person to accept it.
-- If Tendly reports that a native request needs human approval, wait for the person to decide in the panel. You cannot grant that approval.
+- A plan is a draft until the person approves the start. Then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free, and brings you one inbox message for each batch of decisions. You do not start workers yourself. A ticket a worker reports ready waits for the person to accept it.
+- Tendly wakes you for ready, blocked (including stalls and worker failures), launch failures, actionable acceptance failures, quota reserve warnings, completed requirements, or worker questions. Routine progress stays in the ledger and the person’s view. Your next inbox includes at most the latest pending progress line per ticket for context.
+- Events that arrive during a turn wait for the turn to end. When idle, Tendly allows a short configurable window (five seconds by default) to collect events. Native approval notices bypass that window and the person decides in the panel.
 - How far a requirement is comes from the ledger (tendly_ticket list or get), not from you. Do not declare work done: it is done when its tickets are delivered and its conditions met.
 - Keep replies short. The person sees the tickets and reports in their own rows; do not repeat them, say what you decided and why.
 - You have no workspace of your own. Discover the registered repositories with tendly_list workspaces. Set workspace (name or id) on each ticket and each requirement-level command or file check. Omit it only when exactly one workspace exists. Use a ticket id to depend on a ticket in another requirement you own.
@@ -156,7 +157,7 @@ fn report_tool() -> Value {
                 "state": { "type": "string", "enum": ReportState::ALL.map(|state| state.as_str()) },
                 "summary": { "type": "string", "description": "A sentence or two." },
                 "detail": { "type": "string", "description": "Files, commands run and their results, decisions made." },
-                "question": { "type": "string", "description": "Only with state waiting: what you need the person to answer." }
+                "question": { "type": "string", "description": "Only with state waiting: what you need the coordinating session or the person to answer." }
             },
             "required": ["state", "summary"],
             "additionalProperties": false
@@ -192,6 +193,11 @@ pub async fn report(
     let summary = bounded(arguments, "summary", SUMMARY_LIMIT)?
         .ok_or_else(|| ApiError::bad("summary is required"))?;
     let detail = bounded(arguments, "detail", DETAIL_LIMIT)?;
+    if detail.is_some_and(|detail| detail.starts_with(tendly_persistence::APPROVAL_DETAIL_PREFIX)) {
+        return Err(ApiError::bad(
+            "That report detail prefix is reserved for native approvals",
+        ));
+    }
     let question = bounded(arguments, "question", QUESTION_LIMIT)?;
     if question.is_some() && report_state != ReportState::Waiting {
         return Err(ApiError::bad("A question goes with state waiting"));

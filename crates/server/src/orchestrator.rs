@@ -743,7 +743,7 @@ pub(crate) async fn report_permission(state: &AppState, session: SessionId, even
                 .unwrap_or_default();
             let target: String = target.chars().take(240).collect();
             let summary = format!("{} needs human approval: {title} {target}", ticket.key);
-            let detail = format!("Native request data (for reference only): {event}");
+            let detail = format!("{}{event}", tendly_persistence::APPROVAL_DETAIL_PREFIX);
             store.add_report(
                 worker,
                 tendly_persistence::NewReport {
@@ -849,7 +849,15 @@ async fn settle(state: &AppState, id: RequirementId) -> Result<(), ApiError> {
         && requirement.acceptance.iter().all(|c| c.met);
     if done {
         requirement.status = RequirementStatus::Done;
-        save_requirement(state, requirement).await?;
+        let requirement = save_requirement(state, requirement).await?;
+        crate::scheduler::notify_brain(
+            state,
+            requirement.brain_session_id,
+            format!(
+                "\n- Requirement \"{}\" ({}): all tickets delivered and acceptance complete.",
+                requirement.title, requirement.id
+            ),
+        );
     }
     Ok(())
 }
@@ -2563,53 +2571,32 @@ pub async fn evaluate_ticket(
     let ctx = match ticket_check_context(state, &ticket).await {
         Ok(ctx) => ctx,
         Err(error) => {
-            let reason = error.message;
-            let failures = {
-                let _change = CHANGES.lock().await;
-                let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await?
-                else {
-                    return Ok(());
-                };
-                if matches!(
-                    current.stage,
-                    TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
-                ) {
-                    return Ok(());
-                }
-                let now = Utc::now();
-                let mut failed = Vec::new();
-                for (index, _) in file_targets.iter().chain(cmd_targets.iter()) {
-                    if let Some(cond) = current.acceptance.get_mut(*index)
-                        && !cond.manual
-                    {
-                        cond.met = false;
-                        cond.met_at = None;
-                        cond.status = AcceptanceStatus::Failed;
-                        cond.checked_at = Some(now);
-                        cond.judged_by = Some(Judge::Tendly);
-                        cond.output = Some(reason.clone());
-                        failed.push(crate::scheduler::FailedCheckItem {
-                            label: cond.label.clone(),
-                            detail: check_detail(&cond.check),
-                            output: cond.output.clone(),
-                            analysis: None,
-                        });
-                    }
-                }
-                save_ticket(state, current).await?;
-                failed
+            // A missing checkout or unavailable check environment prevented
+            // the checks from running. Keep the diagnostic on the conditions.
+            let _change = CHANGES.lock().await;
+            let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await? else {
+                return Ok(());
             };
-            if !failures.is_empty() {
-                crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
-                    id: 0,
-                    brain_session_id: requirement.brain_session_id,
-                    ticket_id: Some(ticket.id),
-                    key: Some(ticket.key.clone()),
-                    title: ticket.title.clone(),
-                    provider: Some(ticket.provider),
-                    failures,
-                });
+            if matches!(
+                current.stage,
+                TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
+            ) {
+                return Ok(());
             }
+            let now = Utc::now();
+            for (index, _) in file_targets.iter().chain(cmd_targets.iter()) {
+                if let Some(cond) = current.acceptance.get_mut(*index)
+                    && !cond.manual
+                {
+                    cond.met = false;
+                    cond.met_at = None;
+                    cond.status = AcceptanceStatus::Failed;
+                    cond.checked_at = Some(now);
+                    cond.judged_by = Some(Judge::Tendly);
+                    cond.output = Some(error.message.clone());
+                }
+            }
+            save_ticket(state, current).await?;
             return Ok(());
         }
     };
@@ -3057,10 +3044,13 @@ pub async fn evaluate_requirement(
             let mut failed_items = file_failures;
             for (index, run) in spawn_commands {
                 let timeout = crate::scheduler::check_timeout(&state);
-                let (passed, output) =
+                let (passed, output, ran) =
                     match requirement_check_context(&state, &requirement, index).await {
-                        Ok(ctx) => run_shell_check(&run, &ctx, timeout).await,
-                        Err(error) => (false, Some(error.message)),
+                        Ok(ctx) => {
+                            let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
+                            (passed, output, true)
+                        }
+                        Err(error) => (false, Some(error.message), false),
                     };
                 let _change = CHANGES.lock().await;
                 let Ok((mut current, _)) = load(&state, requirement_id).await else {
@@ -3082,7 +3072,7 @@ pub async fn evaluate_requirement(
                     };
                     cond.checked_at = Some(now);
                     cond.output = output;
-                    if !passed {
+                    if !passed && ran {
                         failed_items.push(crate::scheduler::FailedCheckItem {
                             label: cond.label.clone(),
                             detail: check_detail(&cond.check),

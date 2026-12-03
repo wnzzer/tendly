@@ -564,8 +564,9 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             })
             .count()
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while told(&f) == 0 {
+            crate::scheduler::pass(&f.state).await;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1185,8 +1186,9 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
 
     // The brain receives the failure notice with which check failed and the output tail.
     crate::scheduler::pass(&f.state).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
+            crate::scheduler::pass(&f.state).await;
             let events = f.state.store.conversation(brain).unwrap().events;
             let saw_failure = events.iter().any(|e| {
                 e["role"] == "user"
@@ -1278,6 +1280,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
     })
     .await
     .expect("requirement checks ran and settled requirement to done");
+    wait_told(&f, brain, "all tickets delivered and acceptance complete").await;
 
     f.state.chats.shutdown().await;
 }
@@ -1524,6 +1527,172 @@ async fn wait_told(f: &Fixture, brain: Uuid, words: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("the brain is told {words:?}"));
+}
+
+async fn set_brain_window(f: &Fixture, ms: u64) {
+    let (code, result) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "brain_window_ms": ms }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{result}");
+}
+
+async fn inbox_fixture() -> (Fixture, Uuid, Vec<String>) {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, _) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "conclusion"),
+            ticket(&f, "B", &[], "conclusion")
+        ]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let mut tokens = Vec::new();
+    for ticket in view["tickets"].as_array().unwrap() {
+        let worker = ticket["session_id"].as_str().unwrap().parse().unwrap();
+        wait_event(&f, worker, "turn", Some("completed")).await;
+        tokens.push(token_of(&f, worker));
+    }
+    (f, brain, tokens)
+}
+
+async fn inbox_report(f: &Fixture, token: &str, state: &str, summary: &str) {
+    let report = agent_call(
+        f,
+        token,
+        "tendly_report",
+        json!({ "state": state, "summary": summary }),
+    )
+    .await;
+    assert_eq!(report["isError"], false, "{report}");
+}
+
+fn inbox_messages(f: &Fixture, brain: Uuid) -> Vec<String> {
+    f.state
+        .store
+        .conversation(brain)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|event| event["role"] == "user")
+        .filter_map(|event| event["text"].as_str().map(str::to_owned))
+        .filter(|text| text.starts_with("Tendly:"))
+        .collect()
+}
+
+#[tokio::test]
+async fn progress_stays_in_the_ledger_until_ready_and_only_the_latest_line_is_attached() {
+    let (f, brain, workers) = inbox_fixture().await;
+    set_brain_window(&f, 0).await;
+    inbox_report(&f, &workers[0], "progress", "Old progress").await;
+    inbox_report(&f, &workers[0], "progress", "Latest progress\nsecond line").await;
+    inbox_report(&f, &workers[1], "progress", "Other ticket progress").await;
+    crate::scheduler::pass(&f.state).await;
+    assert!(inbox_messages(&f, brain).is_empty());
+    assert_eq!(f.state.store.pending_reports(brain, 10).unwrap().len(), 3);
+
+    inbox_report(&f, &workers[0], "ready", "Ready for review").await;
+    crate::scheduler::pass(&f.state).await;
+    let messages = inbox_messages(&f, brain);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let message = &messages[0];
+    assert!(message.contains("Ready for review"), "{message}");
+    assert!(message.contains("Latest progress second line"), "{message}");
+    assert!(message.contains("Other ticket progress"), "{message}");
+    assert!(!message.contains("Old progress"), "{message}");
+
+    inbox_report(&f, &workers[1], "waiting", "Waiting for external work").await;
+    inbox_report(&f, &workers[1], "no_action", "Nothing else to do").await;
+    let question = agent_call(
+        &f,
+        &workers[1],
+        "tendly_report",
+        json!({ "state": "waiting", "summary": "Needs input", "question": "Which branch should I use?" }),
+    )
+    .await;
+    assert_eq!(question["isError"], false, "{question}");
+    wait_told(&f, brain, "Which branch should I use?").await;
+    let messages = inbox_messages(&f, brain);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(!messages[1].contains("Recent progress"));
+    assert!(!messages[1].contains("Waiting for external work"));
+    assert!(!messages[1].contains("Nothing else to do"));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn events_queued_during_a_brain_turn_send_together_at_turn_end() {
+    use super::conversation_tests::wait_event;
+    let (f, brain, workers) = inbox_fixture().await;
+    set_brain_window(&f, 60_000).await;
+    crate::conversations::say(&f.state, brain, "APPROVAL".into())
+        .await
+        .unwrap();
+    wait_event(&f, brain, "approval", None).await;
+    inbox_report(&f, &workers[0], "ready", "First decision").await;
+    crate::scheduler::pass(&f.state).await;
+    inbox_report(&f, &workers[1], "blocked", "Second decision").await;
+    crate::scheduler::pass(&f.state).await;
+    assert!(inbox_messages(&f, brain).is_empty());
+
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/conversation/approval"),
+        json!({ "request_id": "fixture-approval", "decision": "accept" }),
+    )
+    .await;
+    assert!(code.is_success());
+    wait_event(&f, brain, "turn", Some("completed")).await;
+    crate::scheduler::pass(&f.state).await;
+    let messages = inbox_messages(&f, brain);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("First decision"));
+    assert!(messages[0].contains("Second decision"));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_worker_launch_reaches_the_brain() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    set_brain_window(&f, 0).await;
+    let mut planned = ticket(&f, "A", &[], "code");
+    planned["base"] = json!("unavailable-branch");
+    let (requirement, _) = approved(&f, &token, json!([planned])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "queued");
+    assert!(view["tickets"][0]["base_error"].is_string(), "{view}");
+    let messages = inbox_messages(&f, brain);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("worker launch failed"));
+    assert!(messages[0].contains("unavailable-branch"));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn ready_reports_inside_the_idle_window_send_together() {
+    let (f, brain, workers) = inbox_fixture().await;
+    assert_eq!(crate::scheduler::settings(&f.state).brain_window_ms, 5_000);
+    set_brain_window(&f, 3_000).await;
+    inbox_report(&f, &workers[0], "ready", "First ready").await;
+    let next = crate::scheduler::pass(&f.state).await;
+    assert!(next <= Duration::from_millis(3_000));
+    assert!(inbox_messages(&f, brain).is_empty());
+    inbox_report(&f, &workers[1], "ready", "Second ready").await;
+
+    wait_told(&f, brain, "First ready").await;
+    let messages = inbox_messages(&f, brain);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("Second ready"), "{messages:?}");
+    f.state.chats.shutdown().await;
 }
 
 #[tokio::test]
@@ -2245,6 +2414,7 @@ async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
 async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_worker() {
     use super::conversation_tests::wait_event;
     let (f, brain, token, _, _) = stall_fixture().await;
+    set_brain_window(&f, 60_000).await;
     let mut planned = ticket(&f, "AIR", &[], "code");
     planned["task"] = json!("SIMULATE_APPROVAL");
     let (requirement, _) = approved(&f, &token, json!([planned])).await;

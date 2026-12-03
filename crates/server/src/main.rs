@@ -377,6 +377,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         watches: file_watch::FileWatches::default(),
         accounts: accounts::AccountManager::new(),
         reserve_notices: Default::default(),
+        brain_notices: Default::default(),
         state_dir,
         roots,
         host_grants: host_grants::HostGrants::default(),

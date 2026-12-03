@@ -97,6 +97,7 @@ impl Fixture {
             watches: file_watch::FileWatches::default(),
             accounts: accounts::AccountManager::default(),
             reserve_notices: Default::default(),
+            brain_notices: Default::default(),
             security: security::Security::for_test(address, token),
             tailnet: crate::tailscale::Tailnet::disabled(),
             peers: crate::peers::Peers::new(&path.join("state")),
