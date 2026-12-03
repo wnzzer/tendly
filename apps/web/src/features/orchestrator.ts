@@ -381,6 +381,13 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   return undefined;
 }
 
+/** The row can deliver in one click only when every condition is already met. */
+export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "details"; force: boolean } | undefined {
+  if (ticketAttention(ticket)?.kind !== "ready") return undefined;
+  const force = unmetConditions(ticket.acceptance).length > 0;
+  return { row: force ? "details" : "accept", force };
+}
+
 export type TicketTone = "wait" | "ask" | "danger" | "run" | "ok" | "idle";
 /** How a ticket's state reads in a row: a tone for its dot and text, and an English label to translate. */
 export interface TicketStatus {
