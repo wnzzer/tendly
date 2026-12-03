@@ -214,6 +214,23 @@ jobs:
           # everything except whether the credential works, and the first real
           # answer would arrive on a tag. Also catches the token's expiry.
           npm whoami </dev/null
+          # Published versions cannot be republished even with --dry-run.
+          # Rehearse with a unique prerelease in the generated manifests.
+          if [[ -n "$DRY_RUN" ]]; then
+            node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const version = `${process.env.VERSION.split('-')[0]}-ci.${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}`;
+          for (const pkg of readFileSync('dist-npm/publish-order.txt', 'utf8').trim().split(/\r?\n/)) {
+            const file = `dist-npm/${pkg}/package.json`;
+            const manifest = JSON.parse(readFileSync(file, 'utf8'));
+            manifest.version = version;
+            for (const name of Object.keys(manifest.optionalDependencies ?? {})) {
+              manifest.optionalDependencies[name] = version;
+            }
+            writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
+          }
+          JS
+          fi
           publish_package() {
             local pkg="$1"
             local name="@wnzzer/${pkg}"
@@ -222,7 +239,7 @@ jobs:
               return
             fi
             echo "+ publishing ${name}@${VERSION}"
-            npm publish "./dist-npm/${pkg}" --access public ${DRY_RUN:+--dry-run} </dev/null
+            npm publish "./dist-npm/${pkg}" --access public ${DRY_RUN:+--dry-run --tag ci-dry-run} </dev/null
           }
 
           mapfile -t packages < dist-npm/publish-order.txt

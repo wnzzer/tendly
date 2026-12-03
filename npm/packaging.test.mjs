@@ -159,6 +159,6 @@ test('the published version always matches the workspace it was built from', asy
   // it: only a tag push omits --dry-run.
   assert.match(workflow, /GITHUB_EVENT_NAME\}" = "push".*GITHUB_REF_TYPE\}" = "tag"/);
   assert.match(workflow, /dry_run=--dry-run/);
-  assert.match(workflow, /npm publish "\.\/dist-npm\/\$\{pkg\}" --access public \$\{DRY_RUN:\+--dry-run\}/);
+  assert.match(workflow, /npm publish "\.\/dist-npm\/\$\{pkg\}" --access public \$\{DRY_RUN:\+--dry-run --tag ci-dry-run\}/);
   assert.ok(/^\d+\.\d+\.\d+/.test(version), `Cargo version ${version} is not publishable as-is`);
 });
