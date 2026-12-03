@@ -9,6 +9,7 @@ import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import AcceptanceMeta from "./AcceptanceMeta.vue";
 import { errorMessage } from "./api";
 import { providerLabel } from "./clients";
 import {
@@ -156,6 +157,10 @@ function openTicket(ticket: Ticket) {
   const session = sessionOf(ticket);
   if (session) emit("openSession", session);
 }
+function openVerifier(id: string) {
+  const session = props.sessions.find(candidate => candidate.id === id);
+  if (session) emit("openSession", session);
+}
 function openTicketFile(
   ticket: Ticket | undefined,
   reference: { path: string; line?: number },
@@ -213,7 +218,8 @@ async function handleAccept(ticket: Ticket, force = false) {
 }
 function conditionBadge(condition: Acceptance): { tone: string; label: string } {
   const status = acceptanceStatus(condition);
-  if (status === "running") return { tone: "run", label: t("Checking…") };
+  if (status === "running")
+    return { tone: "run", label: condition.kind === "review" ? t("Under review") : t("Checking…") };
   if (status === "failed") return { tone: "d", label: t("Failed") };
   if (status === "passed") return { tone: "r", label: condition.manual ? t("Manual") : t("Passed") };
   if (condition.kind === "review") return { tone: "w", label: t("Waiting for review") };
@@ -672,6 +678,7 @@ async function setUp() {
                     acceptanceDetail(entry.condition)
                   }}</code>
                 </div>
+                <AcceptanceMeta :condition="entry.condition" @open-verifier="openVerifier" />
                 <pre v-if="entry.condition.output" class="ac-out">{{ entry.condition.output }}</pre>
               </div>
             </div>
@@ -848,6 +855,7 @@ async function setUp() {
                     since(item.condition.met_at ?? item.condition.checked_at, now)
                   }}</span>
                 </div>
+                <AcceptanceMeta :condition="item.condition" @open-verifier="openVerifier" />
                 <details
                   v-if="item.condition.output"
                   class="ac-out-wrap"

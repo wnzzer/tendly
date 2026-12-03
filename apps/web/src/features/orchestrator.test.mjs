@@ -5,6 +5,7 @@ import {
   acceptanceStatus,
   acceptanceSummary,
   attention,
+  conditionJudge,
   counts,
   hasAutoChecks,
   hasFailedChecks,
@@ -258,4 +259,18 @@ test("acceptance summary, unmet list, auto checks and detail helpers classify mi
   assert.equal(acceptanceDetail(conditions[0]), "cargo test");
   assert.equal(acceptanceDetail(conditions[1]), "docs/api.md");
   assert.equal(acceptanceDetail(conditions[3]), "");
+});
+
+test("each condition says who decided it, and a wrapped command shows what ran", () => {
+  const verified = { label: "Review", kind: "review", met: true, status: "passed", judged_by: "verifier" };
+  assert.equal(conditionJudge(verified), "verifier");
+  assert.equal(conditionJudge({ label: "Review", kind: "review", met: false }), null);
+  // Rows from before the server named the judge.
+  assert.equal(conditionJudge({ label: "Tests", kind: "command", run: "x", met: true, status: "passed" }), "tendly");
+  assert.equal(conditionJudge({ label: "Tests", kind: "command", run: "x", met: false, status: "failed" }), "tendly");
+  assert.equal(conditionJudge({ label: "Tests", kind: "command", run: "x", met: false, status: "running" }), null);
+  assert.equal(conditionJudge({ label: "Tests", kind: "command", run: "x", met: true, manual: true }), "person");
+  assert.equal(conditionJudge({ label: "Signoff", kind: "person", met: true }), "person");
+  const wrapped = { label: "Tests", kind: "command", run: "pnpm test", run_as: "corepack pnpm test", met: true };
+  assert.equal(acceptanceDetail(wrapped), "corepack pnpm test");
 });

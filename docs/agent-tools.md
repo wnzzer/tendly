@@ -60,6 +60,7 @@ These roles are the ground the [super agent](super-agent.md) is built on. A sess
 | none (ordinary session) | everything above | — |
 | `worker` | `tendly_status`, `tendly_report`, `tendly_usage`, `tendly_show` | do only the work it was given, commit in its own directory and branch, open files inside its own worktree for the person to inspect with `tendly_show`, and report with `tendly_report` whenever how its work stands changes and before every turn ends |
 | `brain` | `tendly_ticket`, `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint` | plan requirements and tickets with `tendly_ticket` (drafts until the person approves) and do none of the work; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
+| `verifier` | `tendly_status`, `tendly_verdict` | judge one ticket's acceptance where judgment is needed: review its diff, triage its failed commands; never change the code; give each conclusion with `tendly_verdict`. Tendly starts it, never the person or the brain (see [super agent](super-agent.md#验收-agent)) |
 
 A tool a role does not list is refused when called, not only left out of the list. For a `worker`, `tendly_show` is restricted to files inside its own checkout (its worktree, or the workspace directory if not isolated), its own Git changes, and its own session; paths outside its checkout are refused.
 
@@ -67,12 +68,14 @@ Where a client has the flags, a launch with a role also says so in the client's 
 
 | Client | Told its role through | Brain |
 | --- | --- | --- |
-| Claude Code | `--append-system-prompt` | `--tools Read,Grep,Glob`: no shell, no edits |
+| Claude Code | `--append-system-prompt` | `--tools Read,Grep,Glob`: no shell, no edits (a verifier gets `Read,Grep,Glob,Bash`: a shell to diff and prepare the environment, no edit tools) |
 | Codex | `-c developer_instructions=…` | shell tools off (`features.shell_tool`, `features.unified_exec`); it keeps its patch tool and may change code, within the sandbox and approvals of its permission mode |
 | Pi | `--append-system-prompt` | cannot be the brain: its tools cannot be taken away |
 | Gemini | the MCP server's instructions only (no prompt flag) | cannot be the brain |
 
 A session with a role always gets Tendly's tools, whatever the preference or its own switch says: a worker without them could not report. The brain keeps any MCP servers of your own; they are not Tendly's to take away.
+
+`tendly_verdict` (verifier only) takes the `condition` number its job named, a `verdict` and a short `summary`. For a `review` condition the verdict is `pass` (meets it, recorded as judged by the verifier) or `blocking` with `issues`, one per problem (fails it; the brain and the person are told). For a failed `command` it is `environment` or `real_failure`, never `pass`: Tendly alone decides a command passed, by running it and reading its exit code. `environment` asks Tendly to run it again (`rerun`, default true; at most two a round) and may give `command`, an equivalent that only puts a wrapper before the original (`corepack`, `npx`, `env NAME=value`, `uv run`, `poetry run`, `pipenv run`, `bundle exec`, `mise exec --`; no quotes, expansions or shell operators), which is recorded on the condition as `run_as` and shown. `real_failure`, or `environment` without a rerun, goes to the brain with the analysis. A `pass` or a rerun is refused when the worktree's code changed since the job was handed out (HEAD, tracked changes or untracked files; ignored files such as installed dependencies do not count), and every verdict is refused once the ticket left review or the person decided the condition.
 
 `tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Reports are stored as they are: nothing is read out of a reply's text. `GET /api/sessions/:id/reports` lists them.
 

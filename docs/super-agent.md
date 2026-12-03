@@ -104,10 +104,23 @@
 验收条件也用通用格式：命令退出码（`command`）、文件存在（`file`）、你来确认（`person`）、审查确认（`review`）。
 
 - **判定时机**：worker 报告 `ready`（工单进入 `review`）时，Tendly 自动判定一次；你点「验收」时，会对尚未满足的 `command`/`file` 再判定一次；界面也提供「重新检查」随时重跑。需求级别的 `command`/`file` 条件在所有未取消工单都已交付后，按工作区目录自动判定，同样支持重新检查。
-- **`command`**：在工单 worker 的 checkout（隔离工单为其 worktree；非隔离为工作区目录）里用 shell 后台执行，环境变量与工作目录和 worker 会话一致（去除 Tendly 自身密钥与宿主机 `GIT_*`），退出码为 0 即通过；Unix 上用你的 shell（`TENDLY_SHELL`，否则 `$SHELL`）以登录 + 交互方式运行（bash/zsh/fish 带 `-l -i`，和工作树初始化命令、你在终端里一样读取 profile 与 rc），所以 Tendly 以 systemd/launchd 服务启动、`PATH` 很精简时，nvm、pnpm、cargo 等写在 shell 配置里的工具也能找到；项目在 `package.json` 里用 `packageManager` 固定了 pnpm 或 yarn、而机器上没执行过 `corepack enable` 时，Tendly 会把一个转调 `corepack pnpm`/`corepack yarn` 的垫片目录（状态目录下的 `corepack-shims`）追加到 `PATH` 末尾（已安装的真实命令优先）；Windows 保持原样（PowerShell `-Command`，`cmd.exe` 用 `/C`）。命令以退出码 127 失败（找不到命令）时，失败说明会提示这多半是运行环境缺少该命令而不是代码问题，确认工作已完成可用「仍然验收」；同一工单不并发跑两次；默认超时 15 分钟（`check_timeout_secs`，默认 `900`，可配置，超时会回收整个进程组）；保留输出末尾一段供界面查看，失败时连同哪条条件失败一起报给大脑。
+- **`command`**：在工单 worker 的 checkout（隔离工单为其 worktree；非隔离为工作区目录）里用 shell 后台执行，环境变量与工作目录和 worker 会话一致（去除 Tendly 自身密钥与宿主机 `GIT_*`），退出码为 0 即通过；Unix 上用你的 shell（`TENDLY_SHELL`，否则 `$SHELL`）以登录 + 交互方式运行（bash/zsh/fish 带 `-l -i`，和工作树初始化命令、你在终端里一样读取 profile 与 rc），所以 Tendly 以 systemd/launchd 服务启动、`PATH` 很精简时，nvm、pnpm、cargo 等写在 shell 配置里的工具也能找到；Windows 保持原样（PowerShell `-Command`，`cmd.exe` 用 `/C`）。不针对某个工具打补丁（原先给 pnpm/yarn 追加的 corepack 垫片已去掉）：仍缺的工具、依赖由验收 agent 分诊（见下）。命令以退出码 127 失败（找不到命令）时，失败说明会提示这多半是运行环境的问题；验收 agent 的条件 `run_as` 非空时运行的是它提议的等价命令；同一工单不并发跑两次；默认超时 15 分钟（`check_timeout_secs`，默认 `900`，可配置，超时会回收整个进程组）；保留输出末尾一段供界面查看，失败时连同哪条条件失败一起报给大脑。
 - **`file`**：按该工单的 checkout 解析相对路径，拒绝绝对路径、`..` 遍历及指向 checkout 外的符号链接，存在即通过。
-- **`review`**：自动「另一家客户端审查」尚未实现；目前先作为可由人手动勾选/覆盖的条件，不无限阻塞交付。
-- **人的最终决定权**：抽屉与等你处理栏展示每条条件的状态（未检查 / 检查中 / 已通过 / 手动通过 / 未通过 + 输出末尾），你可以直接勾选任意条件；点「验收」时如果还有未满足条件，会明确列出未过条目并提供「重新检查」和「仍然验收」（手动覆盖并记录 `manual: true`），满足后立即进入 `delivered` 并唤起下游依赖工单。
+- **`review`**：由验收 agent（见下）审查，它说「无阻塞」才算满足；有阻塞问题时条件未通过，问题列表报给大脑和你。
+- **人的最终决定权**：抽屉与等你处理栏展示每条条件的状态（未检查 / 检查中 / 审查中 / 已通过 / 手动通过 / 未通过 + 输出末尾），以及是谁判定的（`judged_by`：Tendly 判定 / 验收 agent 判定 / 人判定），验收 agent 的结论、问题列表、重跑次数和「打开验收 agent」；你可以直接勾选任意条件；点「验收」时如果还有未满足条件，会明确列出未过条目并提供「重新检查」和「仍然验收」（手动覆盖并记录 `manual: true`），满足后立即进入 `delivered` 并唤起下游依赖工单。
+### 验收 agent
+
+验收里需要判断的部分交给一个独立的验收 agent 会话（角色 `verifier`）；不需要判断的部分仍由 Tendly 自己做。只在两处用它：① `review` 条件；② `command` 失败后的分诊。
+
+- **谁、在哪**：Tendly 在第一次需要时为工单启动一个验收 agent，之后同一工单的任务都发给它。客户端默认选和 worker **不同**的（按 Claude Code、Codex、Pi、Gemini 的顺序取第一个有可用端点的），端点按余额/额度选：已知有余量的优先、剩得多的优先，同等时用你为该客户端设的默认端点；额度用满或余额为 0 的端点跳过。选不到（没有别的客户端的端点，或都没余量）就不回退到同一个客户端，而是通知你（通知栏「No verifier for ticket …」）并报给大脑，条件留给你决定。它在 worker 的 checkout 里运行（隔离工单即同一 worktree），是 worker 的子会话，抽屉里条件旁有「打开验收 agent」，会话本身和其他会话一样可以打开查看。
+- **工具和权限**：只有 `tendly_status` 和 `tendly_verdict`（见 [Agent tools](agent-tools.md#roles)）。Claude Code 的验收 agent 只保留 `Read,Grep,Glob,Bash`，没有编辑工具；在 worktree 里和 worker 一样以免确认模式运行，以便跑 diff、装依赖。它被告知不改代码、不提交；Tendly 另外在派任务时记下 worktree 快照（HEAD、已跟踪改动、未忽略的未跟踪文件），它给 `pass` 或请求重跑时快照变了就拒绝。装进被忽略目录（如 `node_modules`）的依赖不算改动。
+- **review**：worker 报 `ready`（或已在待验收时再次报 `ready`、你点「重新检查」）后，未满足、未被你决定的 `review` 条件交给验收 agent，任务里有分支相对基线的 diff 命令（`git diff <base>...HEAD`）、工单任务和全部验收条件。条件在审查期间显示「审查中」。`pass` → 满足（验收 agent 判定），若这是最后一条就交付；`blocking` + 问题列表 → 未通过，问题报给大脑和你。
+- **command 失败分诊**：命令失败（退出码非 0、超时）后，不再直接报给大脑，而是把命令、退出码、输出末尾交给验收 agent 判断是「环境问题」（工具不在 PATH、依赖没装、缓存/构建产物缺失等）还是「真实失败」。
+  - 环境问题：它可以在 worktree 里做不改代码的准备（装依赖、启用 corepack、构建命令依赖的产物），然后 `environment` 请求 Tendly 重跑该条件，每轮最多 2 次（`reruns`，worker 再报 `ready` 或你点「重新检查」开始新一轮）。它可以提议一个等价命令，只允许在原命令前加包装（`corepack`、`npx`、`env NAME=value`、`uv run`、`poetry run`、`pipenv run`、`bundle exec`、`mise exec --`，不能有引号、展开或 shell 运算符），记录在条件的 `run_as` 上并在界面显示，以后的检查都运行它。重跑仍由 Tendly 执行并只看退出码，通过即满足（Tendly 判定）；再失败就把新输出交回它，用完 2 次后连同它的分析报给大脑。
+  - 真实失败：`real_failure` + 分析，失败汇报连同分析交给大脑（大脑可以让 worker 返工）。
+  - 验收 agent 对 `command` 不能给 `pass`（也不能给 `blocking`），对 `file`、`person` 条件不能下结论。
+- **人的决定不变**：你勾选或「仍然验收」的条件记为人判定（`manual: true`），之后验收 agent 对它的结论一律被拒。
+
 - **安全边界**（见 [权限边界](permission-boundary.md) 与 [Security](security.md)）：`command` 条件的命令来自大脑编写的计划，而计划必须先由你批准（需求离开 `draft` 进入 `active`）后才会执行；草案阶段绝不运行任何验收命令，执行时也与宿主机单用户边界、超时和进程组清理保持一致。
 
 ### 执行会话：同组 tab

@@ -2959,6 +2959,18 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Accept anyway": "仍然验收",
   "Cannot deliver yet — {count} unmet": "暂无法交付 — 还有 {count} 条未满足",
   "View output": "查看输出",
+  "Judged by Tendly": "Tendly 判定",
+  "Judged by the verifier": "验收 agent 判定",
+  "Judged by you": "人判定",
+  "Under review": "审查中",
+  "Run as {command} (proposed by the verifier, instead of {original})":
+    "实际运行 {command}（验收 agent 提议，原命令 {original}）",
+  "Verifier: no blocking issues": "验收 agent：无阻塞问题",
+  "Verifier: blocking issues": "验收 agent：有阻塞问题",
+  "Verifier: environment problem": "验收 agent：环境问题",
+  "Verifier: real failure": "验收 agent：真实失败",
+  "reran {count} time(s)": "已重跑 {count} 次",
+  "Open verifier": "打开验收 agent",
 };
 
 export function normalizeLocale(value: unknown): Locale {
