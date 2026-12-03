@@ -226,7 +226,7 @@ async function restart() {
 .update-row strong {
   display: block;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .update-row small {

@@ -223,7 +223,7 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
 .sa-brain {
   padding-left: 14px;
   color: var(--ink) !important;
-  font-weight: 560;
+  font-weight: 600;
 }
 .sa-brain:hover,
 .sa-req:hover {

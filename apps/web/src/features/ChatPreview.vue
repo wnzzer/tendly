@@ -243,7 +243,7 @@ const snapshot = computed<ConversationSnapshot>(() => ({
   place-items: center;
   border-radius: var(--radius-md);
   font-size: var(--text-xs);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: 0.8px;
 }
 .preview-brand > span > span {
@@ -384,7 +384,7 @@ const snapshot = computed<ConversationSnapshot>(() => ({
 .preview-session strong {
   display: block;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .preview-session small {

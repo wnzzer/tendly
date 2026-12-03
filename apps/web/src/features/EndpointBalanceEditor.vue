@@ -511,7 +511,7 @@ const completions: CompletionSource = context => {
   align-items: center;
   gap: 10px;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .balance-examples {

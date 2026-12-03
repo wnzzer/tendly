@@ -984,10 +984,10 @@ onBeforeUnmount(() => {
    entrance animation, which then played again, from transparent, when the
    pulse ended -- a flash on the pane just moved to. */
 .dock-pane.is-located {
-  border-color: var(--ok);
+  border-color: var(--accent);
   box-shadow:
-    inset 0 0 0 1px #46b29d,
-    0 0 0 1px #b6e3dd60;
+    inset 0 0 0 1px var(--accent),
+    0 0 0 1px var(--accent-soft);
 }
 .dock-pane.is-located .dock-tab.is-active {
   background: var(--accent-soft);
@@ -1003,7 +1003,7 @@ onBeforeUnmount(() => {
 }
 @keyframes dock-locate {
   from {
-    box-shadow: inset 0 0 0 3px #70cabb;
+    box-shadow: inset 0 0 0 3px var(--accent-line);
   }
   to {
     box-shadow: inset 0 0 0 1px transparent;
@@ -1130,7 +1130,7 @@ onBeforeUnmount(() => {
   margin-left: -3px;
   border-radius: 50%;
   background: var(--violet);
-  box-shadow: 0 0 0 2px #efeaf8;
+  box-shadow: 0 0 0 2px var(--violet-soft);
 }
 .tab-menu-title {
   overflow: hidden;
@@ -1285,7 +1285,7 @@ onBeforeUnmount(() => {
 }
 .dock-empty strong {
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink-soft);
 }
 .dock-empty p {
@@ -1394,7 +1394,7 @@ onBeforeUnmount(() => {
   pointer-events: none;
   border: 2px solid var(--focus);
   border-radius: var(--radius-md);
-  background: #b9eae280;
+  background: var(--accent-soft);
   color: var(--accent-hover);
   backdrop-filter: blur(1px);
   font-size: var(--text-sm);

@@ -169,14 +169,14 @@ function pick(mode: string) {
   color: var(--teal);
 }
 .chat-permission nav button.danger strong {
-  color: #a85c4e;
+  color: var(--danger-ink);
 }
 .chat-permission nav button.danger:hover,
 .chat-permission nav button.danger.selected {
   background: var(--danger-soft);
 }
 .chat-permission nav button.danger small {
-  color: #b07a70;
+  color: var(--danger-ink);
 }
 /* Approval is a mark alone, and red when nothing is asked: it is the one
    setting worth seeing without opening anything. */

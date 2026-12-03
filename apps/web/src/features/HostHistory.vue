@@ -415,7 +415,7 @@ const percent = (value: number) => (value < 0.5 ? "<1%" : `${Math.round(value)}%
 }
 .host-history-off a {
   color: var(--accent);
-  font-weight: 550;
+  font-weight: 600;
   text-decoration: none;
 }
 .host-history-off a:hover {
@@ -460,7 +460,7 @@ const percent = (value: number) => (value < 0.5 ? "<1%" : `${Math.round(value)}%
 }
 .host-trend-value strong {
   font-size: var(--text-lg);
-  font-weight: 650;
+  font-weight: 600;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
