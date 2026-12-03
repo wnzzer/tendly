@@ -7,9 +7,10 @@
  * sessions in their workspaces and starting another super agent are rarely
  * needed, so they wait behind the row's "⋯".
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import { knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
+import { SESSION_ACTIONS } from "./session-actions-context";
+import { archivedBrainIds, knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
 
 const emit = defineEmits<{
@@ -17,9 +18,15 @@ const emit = defineEmits<{
   open: [brainId?: string | null, requirementId?: string];
   /** The sessions the workspace lists should leave out: the super agent's, unless shown. */
   hidden: [ids: string[]];
+  archived: [id: string];
 }>();
 const { t } = useI18n();
-const brains = knownBrains;
+const actions = inject(SESSION_ACTIONS);
+const sessionOf = (brain: (typeof knownBrains.value)[number]) => actions?.session(brain.session.id) ?? brain.session;
+const brains = computed(() =>
+  knownBrains.value.filter(brain => !sessionOf(brain).archived_at && (!actions || actions.session(brain.session.id))),
+);
+const archivedBrain = computed(() => archivedBrainIds.value[0]);
 async function refresh() {
   try {
     await refreshBrains();
@@ -51,19 +58,23 @@ function toggleSessions() {
     /* Still toggles for this window. */
   }
 }
-const owned = computed(() => superAgentSessionIds(brains.value));
+const owned = computed(() => superAgentSessionIds(knownBrains.value));
 watch(
   [owned, showSessions],
-  () => emit("hidden", showSessions.value ? brains.value.map(brain => brain.session.id) : owned.value),
+  () => emit("hidden", showSessions.value ? knownBrains.value.map(brain => brain.session.id) : owned.value),
   { immediate: true },
 );
 // The row's "⋯": closes on a pointer outside it or Escape.
-const menuOpen = ref(false);
+const menuOpen = ref<string>();
 const menuRoot = ref<HTMLElement>();
 function closeMenu(event: Event) {
   if (!menuOpen.value) return;
-  if (event instanceof KeyboardEvent ? event.key === "Escape" : !menuRoot.value?.contains(event.target as Node))
-    menuOpen.value = false;
+  if (
+    event instanceof KeyboardEvent
+      ? event.key === "Escape"
+      : !(event.target instanceof Element && menuRoot.value?.contains(event.target.closest("[data-brain-menu]")))
+  )
+    menuOpen.value = undefined;
 }
 onMounted(() => {
   document.addEventListener("pointerdown", closeMenu, true);
@@ -73,13 +84,18 @@ onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", closeMenu, true);
   document.removeEventListener("keydown", closeMenu);
 });
-const nameOf = (brain: (typeof brains.value)[number]) =>
-  brain.session.title && brain.session.title !== "Super agent" ? brain.session.title : t("Super agent");
+const nameOf = (brain: (typeof brains.value)[number]) => {
+  const title = sessionOf(brain).title;
+  return title && title !== "Super agent" ? title : t("Super agent");
+};
+function toggleMenu(id: string) {
+  menuOpen.value = menuOpen.value === id ? undefined : id;
+}
 </script>
 
 <template>
-  <nav class="sa" :aria-label="t('Super agent')">
-    <div :class="['sa-row', { open: menuOpen }]">
+  <nav ref="menuRoot" class="sa" :aria-label="t('Super agent')">
+    <div :class="['sa-row', { open: menuOpen === 'group' }]">
       <button
         class="sa-h"
         :title="
@@ -98,18 +114,18 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
         ><span v-if="waiting" class="sa-count wait"><i />{{ t("{count} waiting", { count: waiting }) }}</span
         ><i v-else-if="running" class="sa-running" :aria-label="t('{count} running', { count: running })" />
       </button>
-      <div v-if="brains.length" ref="menuRoot" class="sa-more">
+      <div v-if="brains.length || archivedBrain" class="sa-more" data-brain-menu>
         <button
           type="button"
           class="sa-more-button"
           :aria-label="t('More actions')"
           :title="t('More actions')"
-          :aria-expanded="menuOpen"
-          @click="menuOpen = !menuOpen"
+          :aria-expanded="menuOpen === 'group'"
+          @click="toggleMenu('group')"
         >
           <Icon name="more" :size="15" />
         </button>
-        <div v-if="menuOpen" class="sa-menu" role="menu">
+        <div v-if="menuOpen === 'group'" class="sa-menu" role="menu">
           <button
             v-if="owned.length"
             type="button"
@@ -120,22 +136,57 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
             <span class="sa-menu-check"><Icon v-if="showSessions" name="check" :size="14" /></span
             >{{ t("Show the super agent's sessions") }} ({{ owned.length }})
           </button>
-          <button type="button" role="menuitem" @click="((menuOpen = false), emit('open', null))">
+          <button
+            v-if="archivedBrain"
+            type="button"
+            role="menuitem"
+            @click="((menuOpen = undefined), emit('archived', archivedBrain))"
+          >
+            <span class="sa-menu-check" />{{ t("Archived sessions") }}
+          </button>
+          <button type="button" role="menuitem" @click="((menuOpen = undefined), emit('open', null))">
             <span class="sa-menu-check"><Icon name="plus" :size="14" /></span>{{ t("New super agent") }}
           </button>
         </div>
       </div>
     </div>
-    <template v-if="brains.length > 1">
-      <button v-for="brain in brains" :key="brain.session.id" class="sa-brain" @click="emit('open', brain.session.id)">
-        <span class="sa-brain-name">{{ nameOf(brain) }}</span><span
-          v-if="brain.waiting"
-          class="sa-count wait"
-          :title="t('Waiting for you')"
-          ><i />{{ brain.waiting }}</span
-        ><i v-else-if="brain.running" class="sa-running" :title="t('Running')" />
+    <div v-for="brain in brains" :key="brain.session.id" :class="['sa-row', { open: menuOpen === brain.session.id }]">
+      <button
+        class="sa-h sa-brain"
+        @click="emit('open', brain.session.id)"
+        @contextmenu.prevent="toggleMenu(brain.session.id)"
+      >
+        <span class="sa-brain-name">{{ nameOf(brain) }}</span>
+        <span v-if="brain.waiting" class="sa-count wait" :title="t('Waiting for you')"><i />{{ brain.waiting }}</span>
+        <i v-else-if="brain.running" class="sa-running" :title="t('Running')" />
       </button>
-    </template>
+      <div v-if="actions" class="sa-more" data-brain-menu>
+        <button
+          type="button"
+          class="sa-more-button"
+          :aria-label="t('More actions for {name}', { name: nameOf(brain) })"
+          :aria-expanded="menuOpen === brain.session.id"
+          @click="toggleMenu(brain.session.id)"
+        >
+          <Icon name="more" :size="15" />
+        </button>
+        <div v-if="menuOpen === brain.session.id" class="sa-menu" role="menu">
+          <button type="button" role="menuitem" @click="((menuOpen = undefined), actions.rename(brain.session.id))">
+            {{ t("Rename") }}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            @click="((menuOpen = undefined), actions.archive(sessionOf(brain), true))"
+          >
+            {{ t("Archive") }}
+          </button>
+          <button type="button" role="menuitem" @click="((menuOpen = undefined), actions.delete(sessionOf(brain)))">
+            {{ t("Delete session…") }}
+          </button>
+        </div>
+      </div>
+    </div>
   </nav>
 </template>
 
@@ -287,7 +338,7 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   width: 16px;
   color: var(--accent);
 }
-/* Several super agents: one quiet row each, its name where the title sits. */
+/* Each super agent has a row beneath the group. */
 .sa-brain {
   display: flex;
   align-items: center;

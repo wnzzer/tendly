@@ -14,6 +14,8 @@ export interface SessionActions {
   open(session: Session): void;
   keepBusy(id: string): boolean;
   rename(id: string): void;
+  archive(session: Session, archived: boolean): void;
+  delete(session: Session): void;
   environment(id: string): void;
   keep(id: string): void;
   info(id: string): void;

@@ -1231,6 +1231,10 @@ function attach(id: string, own: number) {
         updateSnapshot(message);
         return;
       }
+      if (message && typeof message === "object" && (message as { type?: string }).type === "session_renamed") {
+        emit("changed");
+        return;
+      }
       if (!isChatEvent(message)) throw Error("Invalid conversation response.");
       batch.push(message);
     },

@@ -579,7 +579,10 @@ pub async fn session(
             let title = crate::bounded_name(text(arguments, "title").unwrap_or(""))?;
             let id = me.id;
             let saved = title.clone();
-            db(state, move |s| s.update_session_title(id, &saved)).await?;
+            db(state, move |s| s.update_session_title(id, &saved))
+                .await?
+                .ok_or_else(|| ApiError::missing("Session"))?;
+            state.chats.session_renamed(id);
             Ok(json!({ "renamed": title }))
         }
         Some("keep") => {

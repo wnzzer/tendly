@@ -291,6 +291,7 @@ defineExpose({ revealSession });
     <SuperAgentNav
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
       @hidden="ids => (superAgentHidden = new Set(ids))"
+      @archived="id => emit('showInSessions', id, true)"
     />
     <div v-if="workspaces.length" class="workspace-group-search">
       <Icon name="search" :size="14" /><input

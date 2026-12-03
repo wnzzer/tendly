@@ -219,17 +219,24 @@ export const createBrain = (provider: ProviderKind, endpointId: string, title?: 
  * agent's pane rather than as a plain conversation.
  */
 export const knownBrains = ref<BrainSummary[]>([]);
+export const archivedBrainIds = ref<string[]>([]);
 export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
 let refreshingBrains: Promise<BrainSummary[]> | undefined;
 export function refreshBrains(): Promise<BrainSummary[]> {
-  return (refreshingBrains ??= request<{ brains: BrainSummary[]; managed_session_ids?: string[] }>(`${base}/brains`)
-    .then(({ brains, managed_session_ids }) => {
+  return (refreshingBrains ??= request<{
+    brains: BrainSummary[];
+    archived_brain_ids?: string[];
+    managed_session_ids?: string[];
+  }>(`${base}/brains`)
+    .then(({ brains, archived_brain_ids, managed_session_ids }) => {
+      archivedBrainIds.value = archived_brain_ids ?? [];
       managedTicketSessions.value = new Set(managed_session_ids ?? brains.flatMap(brain => brain.worker_session_ids));
       return (knownBrains.value = brains);
     })
     .finally(() => (refreshingBrains = undefined)));
 }
-export const isBrain = (sessionId: string) => knownBrains.value.some(brain => brain.session.id === sessionId);
+export const isBrain = (sessionId: string) =>
+  archivedBrainIds.value.includes(sessionId) || knownBrains.value.some(brain => brain.session.id === sessionId);
 export const listRequirements = (brainId: string) =>
   request<{ requirements: RequirementView[] }>(
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,

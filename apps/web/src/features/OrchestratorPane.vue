@@ -5,16 +5,18 @@
  * waits for the person above it, and the tickets in a drawer beside it.
  * State stays in compact rows the conversation cannot wash away.
  */
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { SESSION_ACTIONS } from "./session-actions-context";
 import TicketDetails from "./TicketDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { profileUsable } from "./profile-preferences";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import SlotStepper from "./SlotStepper.vue";
 import Icon from "./Icon.vue";
-import AcceptanceMeta from "./AcceptanceMeta.vue";
+import AcceptanceCondition from "./AcceptanceCondition.vue";
+import TicketAcceptanceButton from "./TicketAcceptanceButton.vue";
 import PermissionRequest from "./PermissionRequest.vue";
 import { permissionKey, permissionTarget } from "./chat-approvals";
 import TicketExecutor from "./TicketExecutor.vue";
@@ -23,8 +25,6 @@ import { errorMessage } from "./api";
 import { providerLabel } from "./clients";
 import {
   acceptTicket,
-  acceptanceDetail,
-  acceptanceStatus,
   approveRequirement,
   knownBrains,
   refreshBrains,
@@ -54,19 +54,19 @@ import {
   ticketFileReference,
   ticketNote,
   ticketAttention,
+  ticketAcceptanceActions,
   ticketOrder,
   ticketBranches,
   ticketStatus,
   unmetConditions,
   waitingOn,
-  type Acceptance,
   type AttentionItem,
   type Deliverable,
   type RequirementView,
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
-import { FileRefButton, InlineFileText } from "./MarkdownContent";
+import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
 import EndpointPicker from "./EndpointPicker.vue";
 import { PROFILE_CHOICE_REQUIRED, isProfileSelectionValid, preferredProfileSelection } from "./profile-preferences";
@@ -99,6 +99,7 @@ const emit = defineEmits<{
   ];
 }>();
 const { t } = useI18n();
+const sessionActions = inject(SESSION_ACTIONS);
 
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
 const views = ref<RequirementView[]>([]);
@@ -154,10 +155,14 @@ const runningCount = computed(() =>
 );
 
 let timer: ReturnType<typeof setInterval> | undefined;
+let refreshRevision = 0;
 async function refresh() {
   if (!props.brainSessionId) return;
+  const revision = ++refreshRevision;
   try {
-    views.value = await listRequirements(props.brainSessionId);
+    const next = await listRequirements(props.brainSessionId);
+    if (revision !== refreshRevision) return;
+    views.value = next;
     loadError.value = "";
     void listEndpointHolds()
       .then(holds => (endpointHolds.value = holds))
@@ -165,6 +170,7 @@ async function refresh() {
     // Another window may pause or resize the slots.
     void refreshSchedulerSettings().catch(() => undefined);
   } catch (error) {
+    if (revision !== refreshRevision) return;
     loadError.value = errorMessage(error);
   }
   now.value = Date.now();
@@ -277,14 +283,25 @@ function moveAttention(event: KeyboardEvent) {
   void nextTick(() => attRows[current.value]?.focus());
 }
 const acceptBlocked = ref<string | null>(null);
+function acceptFromRow(ticket: Ticket) {
+  const actions = ticketAcceptanceActions(ticket);
+  if (actions?.row === "details") showTicket(ticket.id);
+  else if (actions?.row === "accept") void handleAccept(ticket);
+}
+function recheck(id: string) {
+  void act(`recheck:${id}`, () => recheckTicket(id));
+}
 async function handleAccept(ticket: Ticket, force = false) {
+  if (busy.value || !ticketAcceptanceActions(ticket)) return;
   busy.value = `accept:${ticket.id}`;
   try {
     const view = await acceptTicket(ticket.id, force);
+    refreshRevision++;
+    views.value = views.value.map(current => (current.requirement.id === view.requirement.id ? view : current));
     const updated = view.tickets.find(item => item.id === ticket.id);
     if (updated && updated.stage !== "delivered") {
       acceptBlocked.value = updated.id;
-      detailId.value = updated.requirement_id;
+      showTicket(updated.id);
     } else if (acceptBlocked.value === ticket.id) {
       acceptBlocked.value = null;
     }
@@ -294,16 +311,6 @@ async function handleAccept(ticket: Ticket, force = false) {
   } finally {
     busy.value = "";
   }
-}
-function conditionBadge(condition: Acceptance): { tone: string; label: string } {
-  const status = acceptanceStatus(condition);
-  if (status === "running")
-    return { tone: "run", label: condition.kind === "review" ? t("Under review") : t("Checking…") };
-  if (status === "failed") return { tone: "danger", label: t("Failed") };
-  if (status === "passed") return { tone: "ok", label: condition.manual ? t("Manual") : t("Passed") };
-  if (condition.kind === "review") return { tone: "wait", label: t("Waiting for review") };
-  if (condition.kind === "person") return { tone: "idle", label: t("Waiting for confirmation") };
-  return { tone: "idle", label: t("Pending") };
 }
 /** The unmet conditions' names, for the one line under a ticket that cannot be delivered yet. */
 const unmetLabels = (ticket: Ticket) =>
@@ -820,6 +827,18 @@ async function setUp() {
               <button type="button" role="menuitem" @click="((moreOpen = false), emit('renameRequest', brain.id))">
                 <span class="orch-menu-check" />{{ t("Rename") }}
               </button>
+              <template v-if="sessionActions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  @click="((moreOpen = false), sessionActions.archive(brain, !brain.archived_at))"
+                >
+                  <span class="orch-menu-check" />{{ t(brain.archived_at ? "Restore" : "Archive") }}
+                </button>
+                <button type="button" role="menuitem" @click="((moreOpen = false), sessionActions.delete(brain))">
+                  <span class="orch-menu-check" />{{ t("Delete session…") }}
+                </button>
+              </template>
               <p class="orch-menu-note">{{ t("{keys} to move · no approve-all", { keys: MOVE_KEYS }) }}</p>
             </div>
           </div>
@@ -897,14 +916,12 @@ async function setUp() {
                     {{ t("Plan") }}
                   </button>
                 </template>
-                <button
-                  v-if="item.kind === 'ready'"
-                  class="orch-btn ok"
+                <TicketAcceptanceButton
+                  v-if="item.kind === 'ready' && item.ticket"
+                  :ticket="item.ticket"
                   :disabled="!!busy"
-                  @click="handleAccept(item.ticket!)"
-                >
-                  {{ t("Accept") }}
-                </button>
+                  @accept="handleAccept(item.ticket)"
+                />
                 <button
                   v-if="item.ticket?.stall"
                   type="button"
@@ -930,7 +947,7 @@ async function setUp() {
                   : t("Acceptance not passed: {labels}", { labels: unmetLabels(item.ticket) })
               }}</span>
               <span class="att-checks-act">
-                <button type="button" class="orch-link" @click="((drawerOpen = true), showDetail(item.requirement.id))">
+                <button type="button" class="orch-link" @click="showTicket(item.ticket.id)">
                   {{ t("Details") }}
                 </button>
                 <button
@@ -942,15 +959,12 @@ async function setUp() {
                 >
                   {{ t("Recheck") }}
                 </button>
-                <button
-                  v-if="unmetConditions(item.ticket.acceptance).length"
-                  type="button"
-                  class="orch-link"
+                <TicketAcceptanceButton
+                  :ticket="item.ticket"
                   :disabled="!!busy"
-                  @click="handleAccept(item.ticket!, true)"
-                >
-                  {{ t("Accept anyway") }}
-                </button>
+                  force
+                  @accept="handleAccept(item.ticket, true)"
+                />
                 <button
                   v-if="acceptBlocked === item.ticket.id"
                   type="button"
@@ -1166,37 +1180,20 @@ async function setUp() {
                 @decided="refreshApprovals"
               />
               <p v-if="ticketNote(selectedTicket)">{{ ticketNote(selectedTicket) }}</p>
-              <select
-                v-if="selectedTicket?.stall && restartOptions(selectedTicket).length"
-                class="orch-btn"
-                :aria-label="t('Continue on another endpoint')"
-                :disabled="!!busy"
-                @change="resumeOnEndpoint(selectedTicket, $event)"
-              >
-                <option value="" selected disabled>{{ t("Continue on another endpoint") }}</option>
-                <option v-for="profile in restartOptions(selectedTicket)" :key="profile.id" :value="profile.id">
-                  {{ providerLabel(profile.provider) }} · {{ profile.name }}
-                </option>
-              </select>
-              <TicketExecutor
-                v-if="selectedTicket.stage === 'queued'"
-                :ticket="selectedTicket"
-                :profiles="profiles"
-                :disabled="!!busy"
-                @change="
-                  (provider, endpoint) =>
-                    act(`executor:${selectedTicket!.id}`, () => setExecutor(selectedTicket!.id, provider, endpoint))
-                "
-              />
-              <button
-                v-if="ticketAttention(selectedTicket)?.kind === 'ready'"
-                type="button"
-                class="orch-btn primary"
-                :disabled="!!busy"
-                @click="handleAccept(selectedTicket)"
-              >
-                {{ t("Accept") }}
+              <button type="button" class="orch-btn" @click="showTicket(selectedTicket.id)">
+                {{ t("Details") }}
               </button>
+              <TicketAcceptanceButton
+                :ticket="selectedTicket"
+                :disabled="!!busy"
+                @accept="handleAccept(selectedTicket)"
+              />
+              <TicketAcceptanceButton
+                :ticket="selectedTicket"
+                :disabled="!!busy"
+                force
+                @accept="handleAccept(selectedTicket, true)"
+              />
               <button
                 v-if="sessionOf(selectedTicket)"
                 type="button"
@@ -1207,59 +1204,20 @@ async function setUp() {
               </button>
             </div>
             <div v-if="checklist.length" class="ac">
-              <div v-for="item in checklist" :key="`${item.target}:${item.targetId}:${item.index}`" class="ac-item">
-                <div class="ac-row">
-                  <label :class="{ met: item.condition.met }" :title="acceptanceDetail(item.condition)">
-                    <input
-                      type="checkbox"
-                      :checked="item.condition.met"
-                      :disabled="!!busy || !item.editable"
-                      @change="toggleCondition(item, ($event.target as HTMLInputElement).checked)"
-                    />
-                    <span class="ac-label"
-                      ><InlineFileText
-                        :text="item.condition.label"
-                        :open-file="refFor(item.ticket, item.condition.workspace)"
-                      /><template
-                        v-if="
-                          item.condition.kind === 'file' &&
-                          item.condition.path &&
-                          !item.condition.label.includes(item.condition.path)
-                        "
-                      >
-                        <FileRefButton
-                          :path="item.condition.path"
-                          :open-file="refFor(item.ticket, item.condition.workspace)" /></template
-                      ><template v-if="item.key"> ({{ item.key }})</template></span
-                    >
-                  </label>
-                  <span :class="['st', conditionBadge(item.condition).tone]">{{
-                    conditionBadge(item.condition).label
-                  }}</span>
-                  <button
-                    v-if="item.canRecheck"
-                    type="button"
-                    class="ac-recheck"
-                    :disabled="!!busy"
-                    :title="t('Recheck')"
-                    @click="act(`recheck:${item.targetId}`, () => recheckTicket(item.targetId))"
-                  >
-                    ↻
-                  </button>
-                  <span v-if="item.condition.met_at || item.condition.checked_at" class="ac-time">{{
-                    since(item.condition.met_at ?? item.condition.checked_at, now)
-                  }}</span>
-                </div>
-                <AcceptanceMeta :condition="item.condition" @open-verifier="openVerifier" />
-                <details
-                  v-if="item.condition.output"
-                  class="ac-out-wrap"
-                  :open="acceptanceStatus(item.condition) === 'failed'"
-                >
-                  <summary>{{ t("View output") }}</summary>
-                  <pre class="ac-out">{{ item.condition.output }}</pre>
-                </details>
-              </div>
+              <AcceptanceCondition
+                v-for="item in checklist"
+                :key="`${item.target}:${item.targetId}:${item.index}`"
+                :condition="item.condition"
+                :ticket-key="item.key"
+                :editable="item.editable"
+                :can-recheck="item.canRecheck"
+                :busy="!!busy"
+                :now="now"
+                :open-file="refFor(item.ticket, item.condition.workspace)"
+                @check="toggleCondition(item, $event)"
+                @recheck="recheck(item.targetId)"
+                @open-verifier="openVerifier"
+              />
             </div>
             <div class="ov-f">
               <span
@@ -1389,16 +1347,12 @@ async function setUp() {
                       ><InlineFileText v-if="drawerNote(ticket)" :text="drawerNote(ticket)" :open-file="refFor(ticket)"
                     /></span>
                   </div>
-                  <button
-                    v-if="ticket.permission_mode"
-                    class="icon-button ticket-details"
-                    type="button"
-                    :aria-label="t('Details') + ' · ' + ticket.key"
-                    :title="t('Details')"
-                    @click="showDetail(view.requirement.id, ticket.id)"
-                  >
-                    <Icon name="info" :size="14" />
-                  </button>
+                  <TicketAcceptanceButton
+                    class="tr-accept"
+                    :ticket="ticket"
+                    :disabled="!!busy"
+                    @accept="acceptFromRow(ticket)"
+                  />
                 </div>
                 <PermissionRequest
                   v-for="request in ticket.approvals"
@@ -1479,7 +1433,7 @@ async function setUp() {
       :destinations="destinations"
       :restarting="restartingTicket"
       :busy="!!busy"
-      :error="ticketDetailError"
+      :error="ticketDetailError || loadError"
       @close="ticketDetailId = ''"
       @save="saveTicketConfiguration"
       @restart="showTicket(ticketDetail.id, true)"
@@ -1487,7 +1441,58 @@ async function setUp() {
         openTicket(ticketDetail);
         ticketDetailId = '';
       "
-    />
+    >
+      <template #permissions>
+        <p v-if="ticketDetail.permission_mode">
+          {{
+            ticketDetail.permission_mode === "full_trust"
+              ? t("Worker permissions: Full trust")
+              : t("Worker permissions: {mode}", { mode: ticketDetail.permission_mode })
+          }}
+        </p>
+        <PermissionRequest
+          v-for="request in ticketDetail.approvals"
+          :key="permissionKey(request)"
+          :request="request"
+          :ticket-key="ticketDetail.key"
+          @decided="refreshApprovals"
+        />
+      </template>
+      <template #acceptance>
+        <AcceptanceCondition
+          v-for="(condition, index) in ticketDetail.acceptance"
+          :key="index"
+          :condition="condition"
+          :editable="condition.kind === 'person' && ticketAcceptanceActions(ticketDetail) !== undefined"
+          :busy="!!busy"
+          :now="now"
+          :open-file="refFor(ticketDetail, condition.workspace)"
+          @check="toggleCondition({ target: 'ticket', targetId: ticketDetail.id, index }, $event)"
+          @open-verifier="
+            openVerifier($event);
+            ticketDetailId = '';
+          "
+        />
+      </template>
+      <template #actions>
+        <TicketAcceptanceButton :ticket="ticketDetail" :disabled="!!busy" @accept="handleAccept(ticketDetail)" />
+        <TicketAcceptanceButton
+          :ticket="ticketDetail"
+          :disabled="!!busy"
+          force
+          @accept="handleAccept(ticketDetail, true)"
+        />
+        <button
+          v-if="ticketAcceptanceActions(ticketDetail) && hasAutoChecks(ticketDetail.acceptance)"
+          class="small-button"
+          type="button"
+          :disabled="!!busy"
+          @click="recheck(ticketDetail.id)"
+        >
+          {{ t("Recheck") }}
+        </button>
+      </template>
+    </TicketDetails>
   </Teleport>
 </template>
 
@@ -2159,46 +2164,10 @@ async function setUp() {
   margin-top: 6px;
   font-size: var(--text-xs);
 }
-.ac-item {
-  display: grid;
-  gap: 3px;
-}
-.ac-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.ac label {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  align-items: center;
-  gap: 7px;
-  color: var(--ink-soft);
-}
-.ac-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ac input {
-  flex: none;
-  width: 12px;
-  height: 12px;
-  margin: 0;
-  accent-color: var(--accent);
-}
 .att-what :deep(.chat-file-ref),
-.sub :deep(.chat-file-ref),
-.ac-label :deep(.chat-file-ref) {
+.sub :deep(.chat-file-ref) {
   padding: 0 4px;
   line-height: 1.25;
-}
-.ac-time {
-  flex: none;
-  color: var(--faint);
-  font-size: var(--text-xs);
 }
 .ac-recheck {
   flex: none;
@@ -2221,28 +2190,6 @@ async function setUp() {
 }
 .ov-recheck {
   margin-left: auto;
-}
-.ac-out-wrap {
-  margin-left: 19px;
-  color: var(--muted);
-}
-.ac-out-wrap summary {
-  cursor: pointer;
-  user-select: none;
-}
-.ac-out {
-  margin: 3px 0 0;
-  padding: 5px 7px;
-  max-height: 120px;
-  overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--fill);
-  color: var(--ink-soft);
-  font-family: var(--font-mono, monospace);
-  font-size: var(--text-xs);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 .ac-dismiss {
   border: 0;
@@ -2507,7 +2454,7 @@ async function setUp() {
   flex: 1;
   min-width: 0;
 }
-.ticket-details {
+.tr-accept {
   flex: none;
   align-self: center;
 }

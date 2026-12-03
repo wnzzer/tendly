@@ -475,3 +475,10 @@ Requires `self_update`. `GET` reports `current`, the `latest` release npm sees (
 `POST /api/update` installs the latest release over this npm install and verifies the binary now reports it; it answers with the new status. It is refused with 409 for a non-npm or unwritable install, when already current, or when that version is already installed; npm failures answer 502 with npm's last lines. Nothing restarts.
 
 `POST /api/update/restart` answers first and then restarts after a moment; 409 when `restart` is `manual`. The page then polls `/api/health` until it reports the new version. See [Configuration → Updating](configuration.md#updating).
+
+### 超级 agent 会话管理
+
+- `PATCH /api/sessions/{id}` 接受 `{"title":"New name"}`。超级 agent 也可调用 `tendly_session`，参数为 `{"action":"rename","title":"New name"}`，修改自己的标题。
+- `GET /api/orchestrator/brains/{id}/impact` 返回 `active_tickets`（运行中及排队中的工单数）与 `worktree_paths`（关联会话记录中的不同工作树路径数）。
+- `PATCH /api/sessions/{id}/archive` 接受 `{"archived":true,"ticket_action":"continue"}` 或 `ticket_action: "cancel"`。有运行中或排队中的工单且未指定选择时返回 409。选择取消会停止对应 worker。归档期间保留汇报，暂停向大脑自动投递。传入 `{"archived":false}` 可恢复并重新启用投递。超级 agent 列表的 `brains` 只含当前会话，`archived_brain_ids` 列出已归档的大脑会话 ID。
+- `DELETE /api/sessions/{id}` 可直接永久删除超级 agent。它先停止 worker，再级联删除需求和工单账本。相关 worker 会话、工作树、分支及未提交改动保留。

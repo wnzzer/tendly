@@ -103,7 +103,12 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
     sessions.value = sessions.value.filter(item => !gone.has(item.id));
     for (const id of ids) sessionConnections.ended(id);
   }
-  async function archiveSession(session: Session, archived: boolean, announce = true): Promise<boolean> {
+  async function archiveSession(
+    session: Session,
+    archived: boolean,
+    announce = true,
+    ticketAction?: "continue" | "cancel",
+  ): Promise<boolean> {
     if (!backendCapabilities.sessionArchive || archiveBusyIds.value.includes(session.id)) return false;
     archiveBusyIds.value = [...archiveBusyIds.value, session.id];
     touch();
@@ -111,7 +116,7 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
     try {
       const updated = await request<Session>(
         `/sessions/${encodeURIComponent(session.id)}/archive`,
-        json("PATCH", { archived }),
+        json("PATCH", { archived, ticket_action: ticketAction }),
       );
       touch();
       sessions.value = replaceSession(sessions.value, updated);
@@ -154,8 +159,10 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
    * archived ones, and stops anything still running first. Views bound to a
    * deleted session close with it, since there is nothing left to show.
    */
-  async function deleteSessions(list: Session[]) {
-    const targets = deletableSessions(list, deleteBusyIds.value);
+  async function deleteSessions(list: Session[], confirmedBrain = false) {
+    const targets = confirmedBrain
+      ? list.filter(session => !deleteBusyIds.value.includes(session.id))
+      : deletableSessions(list, deleteBusyIds.value);
     if (!targets.length) return;
     deleteBusyIds.value = [...deleteBusyIds.value, ...targets.map(session => session.id)];
     touch();
@@ -173,14 +180,17 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
       }),
     );
     deleteBusyIds.value = deleteBusyIds.value.filter(id => !targets.some(session => session.id === id));
-    if (!deleted.length) return;
+    if (!deleted.length) return false;
     touch();
     forget(deleted);
     // Removed from `sessions` first, so the close guard has no record left to discard again.
     const gone = new Set(deleted);
-    for (const pane of flattenPanes(layout.value.root).filter(pane => gone.has(paneString(pane, "session_id") ?? "")))
+    for (const pane of flattenPanes(layout.value.root).filter(pane =>
+      gone.has(paneString(pane, "session_id") ?? paneString(pane, "brain_session_id") ?? ""),
+    ))
       await canvas.value?.closePane(pane.id);
     notice(deleted.length === 1 ? "Session deleted." : "{count} sessions deleted.", { count: deleted.length });
+    return true;
   }
   /** The one place where closing a view ends a process — allowed only because the
    * user chose "temporary window" when the session was created. */
