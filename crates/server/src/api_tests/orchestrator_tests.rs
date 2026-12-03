@@ -3,6 +3,7 @@
 
 use super::agent_roles_tests::{agent_call, running};
 use super::*;
+use std::collections::HashMap;
 use tendly_domain::TicketStage;
 
 async fn brain_with_token(f: &Fixture) -> (Session, String) {
@@ -1209,5 +1210,396 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
     .await
     .expect("requirement checks ran and settled requirement to done");
 
+    f.state.chats.shutdown().await;
+}
+
+/// A running Codex brain whose workers start on the default Codex endpoint,
+/// with a second Codex endpoint to move them to.
+async fn stall_fixture() -> (Fixture, Uuid, String, Value, Value) {
+    use super::conversation_tests::{chat_fixture, codex_profile, new_chat};
+    let f = chat_fixture();
+    let first = codex_profile(&f).await;
+    let (code, second) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"Codex spare","provider":"codex"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{second}");
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
+    let brain = new_chat(&f).await;
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    // The first endpoint is the default: two would otherwise be ambiguous.
+    let (code, body) = call(
+        f.app(),
+        "PUT",
+        "/api/preferences",
+        json!({ "codex": { "endpoint_profile_id": first["id"] } }),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    let token = token_of(&f, brain);
+    (f, brain, token, first, second)
+}
+
+/// Plan and approve one requirement; its id and its tickets' ids by key.
+async fn approved(f: &Fixture, token: &str, tickets: Value) -> (String, HashMap<String, String>) {
+    let planned = tool_text(
+        &agent_call(
+            f,
+            token,
+            "tendly_ticket",
+            json!({ "action": "plan", "title": "Work", "tickets": tickets }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let ids = planned["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["key"].as_str().unwrap().to_owned(),
+                t["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    (requirement, ids)
+}
+
+/// The requirement's view once ticket `index` is held up.
+async fn wait_stalled(f: &Fixture, requirement: &str, index: usize) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            crate::scheduler::pass(&f.state).await;
+            let view = view_of(f, requirement).await;
+            if !view["tickets"][index]["stall"].is_null() {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ticket is held up")
+}
+
+fn brain_told(f: &Fixture, brain: Uuid, words: &str) -> bool {
+    f.state
+        .store
+        .conversation(brain)
+        .unwrap()
+        .events
+        .iter()
+        .any(|e| e["role"] == "user" && e["text"].as_str().is_some_and(|t| t.contains(words)))
+}
+
+async fn wait_told(f: &Fixture, brain: Uuid, words: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !brain_told(f, brain, words) {
+            crate::scheduler::pass(&f.state).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the brain is told {words:?}"));
+}
+
+#[tokio::test]
+async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_goes_on_in_its_worktree()
+ {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, first, second) = stall_fixture().await;
+    let first_id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    let second_id = second["id"].as_str().unwrap().to_owned();
+    let mut quota = ticket("A", &[], "code");
+    quota["task"] = json!("SIMULATE_QUOTA then do it");
+    let (requirement, ids) = approved(&f, &token, json!([quota])).await;
+
+    // The client answers its turn with Antigravity's quota message: the
+    // ticket is held up, with why and when it resets.
+    let view = wait_stalled(&f, &requirement, 0).await;
+    let a = &view["tickets"][0];
+    assert_eq!(a["stage"], "running", "{a}");
+    assert_eq!(a["stall"]["kind"], "quota");
+    let reason = a["stall"]["reason"].as_str().unwrap().to_owned();
+    assert!(
+        reason.contains("额度用尽") && reason.contains("3h51m"),
+        "{reason}"
+    );
+    assert!(a["stall"]["resets_at"].is_string());
+    assert_eq!(a["last_report"]["state"], "blocked");
+    assert_eq!(a["last_report"]["summary"], reason.as_str());
+    let old: Uuid = a["session_id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        !f.state
+            .store
+            .last_worker_turn(old)
+            .unwrap()
+            .unwrap()
+            .reminded,
+        "a worker out of quota is not asked to report"
+    );
+
+    // It waits for the person, and the brain is told.
+    let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    let entry = brains["brains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["session"]["id"] == brain.to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(entry["waiting"], 1, "{entry}");
+    assert_eq!(entry["running"], 1);
+    wait_told(&f, brain, &reason).await;
+    assert!(brain_told(&f, brain, "tendly_ticket restart"));
+
+    // The endpoint gets no new ticket until it resets.
+    let (_, holds) = call(
+        f.app(),
+        "GET",
+        "/api/orchestrator/endpoint-holds",
+        Value::Null,
+    )
+    .await;
+    let held = holds["holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hold| hold["endpoint_id"] == first["id"])
+        .cloned()
+        .expect("the endpoint is held");
+    assert_eq!(held["kind"], "quota");
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement, "ticket": ticket("B", &[], "conclusion") }),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][1]["stage"], "queued", "{view}");
+    assert_eq!(
+        view["tickets"][1]["held_endpoint"]["endpoint_id"],
+        first["id"]
+    );
+    let listed =
+        tool_text(&agent_call(&f, &token, "tendly_ticket", json!({ "action": "list" })).await);
+    assert_eq!(
+        listed["held_endpoints"][0]["endpoint_id"], first["id"],
+        "{listed}"
+    );
+
+    // A started ticket cannot be edited, but it can go on elsewhere.
+    let refused = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "update", "ticket_id": ids["A"], "changes": { "endpoint_id": second_id } }),
+    )
+    .await;
+    assert_eq!(refused["isError"], true);
+    let worktree = f.state.store.get_session(old).unwrap().unwrap();
+    // The next worker is not out of quota.
+    let a_id: Uuid = ids["A"].parse().unwrap();
+    let mut record = f.state.store.ticket(a_id).unwrap().unwrap();
+    record.task = "Do it".into();
+    f.state.store.update_ticket(&record).unwrap();
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": second_id }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    let a = &view["tickets"][0];
+    let new: Uuid = a["session_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(a["stage"], "running");
+    assert_eq!(a["stall"], Value::Null);
+    assert_eq!(a["endpoint_id"], second["id"]);
+    assert_eq!(a["restarts"][0]["from_session_id"], old.to_string());
+    assert_eq!(a["restarts"][0]["from_endpoint_id"], Value::Null);
+    assert_eq!(a["restarts"][0]["to_endpoint_id"], second["id"]);
+    assert_eq!(a["restarts"][0]["by"], "person");
+    assert_eq!(a["restarts"][0]["reason"], reason.as_str());
+    let session = f.state.store.get_session(new).unwrap().unwrap();
+    assert_eq!(
+        session.checkout_path, worktree.checkout_path,
+        "the same worktree"
+    );
+    assert_eq!(session.checkout_branch, worktree.checkout_branch);
+    assert_eq!(session.checkout_base, worktree.checkout_base);
+    assert_eq!(
+        session
+            .endpoint_profile_id
+            .map(|id| id.to_string())
+            .as_deref(),
+        second["id"].as_str()
+    );
+    assert_eq!(
+        f.state.store.session_role(new).unwrap(),
+        Some(tendly_domain::AgentRole::Worker)
+    );
+    assert!(
+        f.state.store.get_session(old).unwrap().is_some(),
+        "the old worker is kept"
+    );
+    let events = wait_event(&f, new, "turn", Some("completed")).await;
+    assert!(
+        events.iter().any(|e| e["role"] == "user"
+            && e["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Ticket A: Ticket A")
+                    && t.contains("take over")
+                    && t.contains("git status"))),
+        "the new worker is told to pick up where the last stopped"
+    );
+    // The brain's sessions include the replaced worker.
+    let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    let workers = brains["brains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["session"]["id"] == brain.to_string())
+        .unwrap()["worker_session_ids"]
+        .clone();
+    assert!(
+        workers
+            .as_array()
+            .unwrap()
+            .contains(&json!(old.to_string()))
+    );
+    // A draft or queued ticket is not restarted.
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!(
+            "/api/orchestrator/tickets/{}/restart",
+            view["tickets"][1]["id"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+
+    // Once the endpoint resets, it gets tickets again.
+    assert!(crate::stall::release(first_id));
+    crate::stall::hold(
+        first_id,
+        tendly_domain::StallKind::Quota,
+        "resets soon".into(),
+        chrono::Utc::now() + chrono::Duration::milliseconds(50),
+    );
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(
+        view_of(&f, &requirement).await["tickets"][1]["stage"],
+        "queued"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][1]["stage"], "running", "{view}");
+    assert!(crate::stall::held(first_id).is_none());
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_turn_or_a_client_that_exits_holds_up_the_ticket_but_not_the_endpoint() {
+    let (f, brain, token, first, _) = stall_fixture().await;
+    let first_id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    let mut failing = ticket("A", &[], "conclusion");
+    failing["task"] = json!("SIMULATE_FAIL");
+    let mut exiting = ticket("B", &[], "conclusion");
+    exiting["task"] = json!("SIMULATE_EXIT");
+    let (requirement, ids) = approved(&f, &token, json!([failing, exiting])).await;
+    let view = wait_stalled(&f, &requirement, 0).await;
+    let a = &view["tickets"][0];
+    assert_eq!(a["stall"]["kind"], "failed", "{a}");
+    assert!(
+        a["stall"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("回合失败") && r.contains("The model crashed")),
+        "{a}"
+    );
+    assert_eq!(a["last_report"]["state"], "blocked");
+    let view = wait_stalled(&f, &requirement, 1).await;
+    let b = &view["tickets"][1];
+    assert_eq!(b["stall"]["kind"], "exited", "{b}");
+    assert!(
+        crate::stall::held(first_id).is_none(),
+        "a failure is not the endpoint's"
+    );
+    let a_reason = view["tickets"][0]["stall"]["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_told(&f, brain, &a_reason).await;
+
+    // A report from the worker says it is at work again.
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let reported = agent_call(
+        &f,
+        &token_of(&f, worker),
+        "tendly_report",
+        json!({ "state": "progress", "summary": "Back at it" }),
+    )
+    .await;
+    assert_eq!(reported["isError"], false, "{reported}");
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stall"], Value::Null);
+
+    // The brain restarts the one whose client exited, on the same endpoint.
+    let b_id: Uuid = ids["B"].parse().unwrap();
+    let mut record = f.state.store.ticket(b_id).unwrap().unwrap();
+    record.task = "Do it".into();
+    f.state.store.update_ticket(&record).unwrap();
+    let restarted = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "restart", "ticket_id": ids["B"] }),
+    )
+    .await;
+    assert_eq!(restarted["isError"], false, "{restarted}");
+    let restarted = tool_text(&restarted);
+    assert_ne!(restarted["session_id"], b["session_id"]);
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][1]["restarts"][0]["by"], "brain");
+    assert_eq!(view["tickets"][1]["stall"], Value::Null);
     f.state.chats.shutdown().await;
 }

@@ -66,6 +66,7 @@ mod sensors;
 mod service;
 mod session_routes;
 mod settings;
+mod stall;
 mod tailscale;
 mod tasks;
 mod update;

@@ -79,6 +79,16 @@ test("what a ticket needs from the person follows its stage and its last report"
   assert.equal(ticketAttention(ticket("A", "running", { activity: "waiting_for_approval" })).kind, "approval");
   assert.equal(ticketAttention(ticket("A", "running", { last_report: report("failed", "No") })).kind, "stuck");
   assert.equal(ticketAttention(ticket("A", "running", { unreported: true })).kind, "unreported");
+  // A worker out of quota is held up, whatever it said last.
+  assert.deepEqual(
+    ticketAttention(
+      ticket("A", "running", {
+        last_report: report("progress", "Going"),
+        stall: { kind: "quota", reason: "Gemini 额度用尽，3h51m 后重置", session_id: "w", since: "" },
+      }),
+    ),
+    { kind: "stuck", text: "Gemini 额度用尽，3h51m 后重置" },
+  );
   assert.equal(ticketAttention(ticket("A", "running", { last_report: report("progress", "Going") })), undefined);
   assert.equal(ticketAttention(ticket("A", "delivered", { unreported: true })), undefined);
 });

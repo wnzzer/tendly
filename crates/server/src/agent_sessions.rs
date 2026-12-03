@@ -191,6 +191,17 @@ pub(crate) struct Start {
     pub(crate) keep: bool,
     pub(crate) endpoint_id: Option<String>,
     pub(crate) model: Option<String>,
+    /// Work in this checkout another session made, rather than the
+    /// workspace or a new worktree: a ticket restarted on a new worker.
+    pub(crate) checkout: Option<Reused>,
+}
+
+/// A checkout taken over from an earlier session: its path, branch and the
+/// base it was made from.
+pub(crate) struct Reused {
+    pub(crate) path: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) base: Option<String>,
 }
 
 /// Read a `tendly_spawn` call; `keep` is its default when the call says nothing.
@@ -232,6 +243,7 @@ pub(crate) fn start_of(arguments: &Value, keep: bool) -> Result<Start, ApiError>
             .unwrap_or(keep),
         endpoint_id: text(arguments, "endpoint_id").map(str::to_owned),
         model: text(arguments, "model").map(str::to_owned),
+        checkout: None,
     })
 }
 
@@ -370,6 +382,7 @@ where
         keep,
         endpoint_id,
         model,
+        checkout: reused,
     } = start;
     let endpoint_id = match endpoint_id {
         Some(id) => Some(id),
@@ -393,7 +406,34 @@ where
     let id = created.id;
     adopt(id).await?;
     let mut checkout = (None, None, None);
-    if isolated {
+    if let Some(reused) = reused {
+        let label = reused
+            .branch
+            .clone()
+            .unwrap_or_else(|| "Detached HEAD".into());
+        let moved = (
+            reused.path.clone(),
+            reused.branch.clone(),
+            reused.base.clone(),
+        );
+        let set = db(state, move |s| {
+            s.set_session_checkout(
+                id,
+                Some(&moved.0),
+                moved.1.as_deref(),
+                moved.2.as_deref(),
+                &label,
+            )
+        })
+        .await;
+        if !matches!(set, Ok(true)) {
+            let _ = db(state, move |s| s.delete_session(id)).await;
+            return Err(set.err().unwrap_or_else(|| {
+                ApiError::conflict("The new session could not take over the checkout")
+            }));
+        }
+        checkout = (Some(reused.path), reused.branch, reused.base);
+    } else if isolated {
         let moved = match crate::checkouts::isolate_child(state, id, branch, base).await {
             Ok(moved) => moved,
             Err(error) => {
