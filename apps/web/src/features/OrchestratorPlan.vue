@@ -132,11 +132,26 @@ td {
 td.ticket {
   white-space: normal;
 }
+/* In the drawer a planned ticket reads like any other row: its title, then who runs it. */
+.compact tbody tr {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 5px 4px;
+}
 .compact td {
-  padding: 4px 4px;
+  padding: 0;
+  white-space: normal;
 }
 .compact td.ticket {
-  width: 55%;
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+.compact td .text-button {
+  color: var(--faint);
+}
+.compact tbody tr + tr td {
+  border-top: 0;
 }
 td .text-button {
   color: inherit;

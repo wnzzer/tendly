@@ -66,18 +66,13 @@ const note = computed(() => props.condition.verifier ?? null);
   align-items: center;
   gap: 6px;
 }
-.acm-judge {
-  padding: 0 5px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-}
+/* Who judged it is a quiet word, not a chip. */
 .acm-judge.verifier {
-  border-color: var(--line-strong);
   color: var(--ink-soft);
 }
 .acm-run {
   overflow: hidden;
-  font-family: var(--font-mono, monospace);
+  font-family: var(--mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -90,17 +85,15 @@ const note = computed(() => props.condition.verifier ?? null);
 }
 .acm-open {
   margin-left: 6px;
-  padding: 0 5px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--ink-soft);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
   font: inherit;
   cursor: pointer;
 }
 .acm-open:hover {
-  border-color: var(--line-strong);
-  color: var(--ink);
+  text-decoration: underline;
 }
 .acm-issues {
   margin: 2px 0 0;

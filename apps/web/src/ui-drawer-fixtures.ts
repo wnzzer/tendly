@@ -1,0 +1,416 @@
+// What the ticket drawer preview (ui-drawer.ts) reads instead of a server:
+// several requirements with a ticket in every stage, long titles, command
+// output, a verifier's triage and a quota reserve hint.
+import type { EndpointProfile, Session, Workspace } from "@tendly/protocol";
+import type { Acceptance, Progress, RequirementView, Ticket } from "./features/orchestrator";
+
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+const WS = "ws-tendly";
+export const workspaces: Workspace[] = [
+  { id: WS, name: "agentdock", root_path: "/home/dev/agentdock", created_at: ago(90_000) },
+];
+const profile = (id: string, name: string, provider: EndpointProfile["provider"], model: string, effort?: string) =>
+  ({
+    id,
+    name,
+    provider,
+    endpoint_url: "https://api.example.com",
+    model,
+    effort: effort ?? null,
+    permission_mode: "trusted",
+    secret_ref: "keyring",
+    created_at: ago(50_000),
+    usable: true,
+  }) as EndpointProfile;
+export const profiles: EndpointProfile[] = [
+  profile("ep-max", "哈基米 Max", "claude_code", "claude-opus-4-6", "high"),
+  profile("ep-pro", "哈基米 Pro", "claude_code", "claude-sonnet-4-6"),
+  profile("ep-codex", "Codex 团队", "codex", "gpt-5.2-codex", "medium"),
+  profile("ep-pi", "DeepSeek 直连", "pi", "deepseek-v3.2"),
+];
+const session = (id: string, title: string, extra: Partial<Session> = {}) =>
+  ({
+    id,
+    workspace_id: WS,
+    provider: "claude_code",
+    title,
+    status: "stopped",
+    interaction_mode: "structured",
+    created_at: ago(600),
+    updated_at: ago(3),
+    endpoint_profile_id: "ep-max",
+    provider_session_id: null,
+    error: null,
+    ...extra,
+  }) as Session;
+export const brain = session("brain-1", "超级 agent");
+const WORKTREE = "/home/dev/agentdock.worktrees/tendly-ticket-drawer-acceptance-from-row-and-details";
+export const sessions: Session[] = [
+  brain,
+  session("s-2", "T-2 worker", { checkout_path: WORKTREE, checkout_branch: "tendly/ticketaccept" }),
+  session("s-3", "T-3 worker", {
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-reserve-20",
+    checkout_branch: "tendly/reserve-20",
+  }),
+  session("s-4", "T-4 worker", {
+    provider: "codex",
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-drawer",
+    checkout_branch: "tendly/drawer",
+  }),
+  session("s-5", "T-5 worker"),
+  session("s-10", "T-10 worker", { provider: "pi" }),
+];
+
+const cond = (label: string, extra: Partial<Acceptance> = {}): Acceptance => ({
+  label,
+  kind: "person",
+  met: false,
+  ...extra,
+});
+const CHECK = "cargo test --workspace && pnpm format:check && pnpm build:web && pnpm test";
+const passed = (label: string, minutes: number): Acceptance =>
+  cond(label, { kind: "command", run: CHECK, met: true, status: "passed", met_at: ago(minutes), judged_by: "tendly" });
+const FAIL_OUTPUT = `running 412 tests
+test api_tests::orchestrator_tests::quota_reserve_holds_dispatch_and_recovers_with_an_endpoint_override ... ok
+test api_tests::orchestrator_tests::stale_reserve_is_refreshed_and_missing_figures_do_not_block_dispatch ... FAILED
+
+failures:
+
+---- api_tests::orchestrator_tests::stale_reserve_is_refreshed_and_missing_figures_do_not_block_dispatch stdout ----
+thread 'api_tests::orchestrator_tests::stale_reserve_is_refreshed_and_missing_figures_do_not_block_dispatch' panicked at crates/server/src/api_tests/orchestrator_tests.rs:2611:5:
+assertion \`left == right\` failed: {"error":"endpoint balance unavailable","endpoint_id":"0b0f6c0e-55d1-4a9e-9d0e-7b3a1f3f4f0e","retry_after_seconds":300}
+  left: 503
+ right: 200
+note: run with \`RUST_BACKTRACE=1\` environment variable to display a backtrace
+
+failures:
+    api_tests::orchestrator_tests::stale_reserve_is_refreshed_and_missing_figures_do_not_block_dispatch
+
+test result: FAILED. 411 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.12s
+error: test failed, to rerun pass \`-p tendly-server --bin tendly-server\``;
+
+let n = 0;
+function ticket(key: string, title: string, stage: Ticket["stage"], extra: Partial<Ticket> = {}): Ticket {
+  n++;
+  return {
+    id: `t-${key}`,
+    requirement_id: "",
+    workspace_id: WS,
+    key,
+    title,
+    task: `仓库 /home/dev/agentdock（Tendly）。你在自己的 worktree 里工作。先 git fetch && git merge --no-edit origin/main。\n\n${title}。\n\n做法：\n1. 先读 apps/web/src/features/OrchestratorPane.vue 和 TicketDetails.vue，弄清楚现在的结构。\n2. 只改布局与展示，不改任何行为和 API。\n3. 跑 pnpm format:check、pnpm build:web、pnpm test；若动了 Rust 再跑 cargo 全套。\n4. 提交信息末尾加 Co-Authored-By 行注明你所用的模型。\n\n重要：截图和测试一律用单独端口起临时服务，绝不要停止或重启用户正在使用的 Tendly 服务。`,
+    deliverable: "code",
+    stage,
+    provider: "claude_code",
+    endpoint_id: "ep-max",
+    model: null,
+    effort: null,
+    isolated: true,
+    scope: ["apps/web/src"],
+    depends_on: [],
+    depends_on_keys: [],
+    acceptance: [],
+    session_id: null,
+    created_by: "brain",
+    created_at: ago(400 - n),
+    updated_at: ago(30 - n),
+    start_error: null,
+    permission_mode: "full_trust",
+    ...extra,
+  };
+}
+
+const usability: Ticket[] = [
+  ticket("T-1", "工单分派时可选模型和思考深度", "delivered", {
+    model: "claude-opus-4-6",
+    effort: "high",
+    effective_model: "claude-opus-4-6",
+    effective_effort: "high",
+    session_id: "s-1",
+    base: "main",
+    acceptance: [passed("全套检查", 190), cond("分派时能选模型", { met: true, met_at: ago(180), judged_by: "person" })],
+    last_report: { id: 1, state: "ready", summary: "分派表单里可选模型与思考深度，已合并。", created_at: ago(200) },
+  }),
+  ticket("T-2", "工单抽屉与详情里直接验收：行内「验收」按钮、详情底部主动作，不必回到顶部「等你处理」", "review", {
+    session_id: "s-2",
+    activity: "idle",
+    model: "claude-opus-4-6",
+    effort: "high",
+    effective_model: "claude-opus-4-6",
+    effective_effort: "high",
+    base: "main",
+    push_to: ["tendly/ticketaccept"],
+    checkout_path: WORKTREE,
+    checkout_branch: "tendly/ticketaccept",
+    acceptance: [passed("全套检查", 14), cond("抽屉里能直接验收", { met: true, met_at: ago(6), judged_by: "person" })],
+    last_report: {
+      id: 2,
+      state: "ready",
+      summary:
+        "抽屉行和详情里都能验收：条件全满足时一键交付，否则打开详情给出「仍然验收」。改动在 apps/web/src/features/OrchestratorPane.vue、TicketAcceptanceButton.vue。",
+      detail: "pnpm test 全过；cargo 未动。",
+      created_at: ago(15),
+    },
+    delivery_report: {
+      id: 2,
+      state: "ready",
+      summary:
+        "抽屉行和详情里都能验收：条件全满足时一键交付，否则打开详情给出「仍然验收」。改动在 apps/web/src/features/OrchestratorPane.vue、TicketAcceptanceButton.vue。",
+      created_at: ago(15),
+    },
+  }),
+  ticket("T-3", "分派工单前预留端点额度（低于保留线不再派新工单）", "review", {
+    session_id: "s-3",
+    activity: "idle",
+    provider: "claude_code",
+    endpoint_id: "ep-pro",
+    effective_model: "claude-sonnet-4-6",
+    base: "tendly/pickmodel",
+    push_to: ["tendly/reserve-20", "main"],
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-reserve-20",
+    checkout_branch: "tendly/reserve-20",
+    verifier_session_id: "s-v3",
+    acceptance: [
+      cond("全套检查", {
+        kind: "command",
+        run: CHECK,
+        status: "failed",
+        checked_at: ago(22),
+        output: FAIL_OUTPUT,
+        judged_by: "verifier",
+        reruns: 2,
+        verifier: {
+          session_id: "s-v3",
+          verdict: "real_failure",
+          summary: "余额接口不可用时没有回退到「未知」，分派被错误拦下；不是环境问题。",
+          issues: [
+            "crates/server/src/orchestrator.rs:1627 把 503 当成了低于保留线",
+            "缺少「数字缺失不拦分派」这条路径的处理",
+          ],
+          at: ago(20),
+        },
+      }),
+      cond("docs/super-agent.md 写明保留线", {
+        kind: "file",
+        path: "docs/super-agent.md",
+        met: true,
+        status: "passed",
+        met_at: ago(40),
+        judged_by: "tendly",
+      }),
+      cond("低于保留线时有清楚的提示"),
+    ],
+    last_report: {
+      id: 3,
+      state: "ready",
+      summary: "保留线按百分比或固定额度配置，低于时工单排队并在抽屉提示。",
+      created_at: ago(41),
+    },
+  }),
+  ticket(
+    "T-4",
+    "右侧工单抽屉/详情排版重理：统一工单行骨架、详情分区、长输出折叠、需求分组头进度，桌面与手机同样适配",
+    "running",
+    {
+      session_id: "s-4",
+      activity: "working",
+      provider: "codex",
+      endpoint_id: "ep-codex",
+      model: "gpt-5.2-codex",
+      effort: "high",
+      effective_model: "gpt-5.2-codex",
+      effective_effort: "high",
+      base: "main",
+      checkout_path: "/home/dev/agentdock.worktrees/tendly-drawer",
+      checkout_branch: "tendly/drawer",
+      acceptance: [cond("全套检查", { kind: "command", run: CHECK }), cond("工单抽屉排版清楚")],
+      last_report: {
+        id: 4,
+        state: "progress",
+        summary: "已合并三个分支并解决冲突，正在截 before 图。",
+        created_at: ago(4),
+      },
+    },
+  ),
+  ticket("T-5", "超级 agent 可重命名、归档、删除", "running", {
+    session_id: "s-5",
+    activity: "stopped",
+    endpoint_id: "ep-pro",
+    effective_model: "claude-sonnet-4-6",
+    stall: {
+      kind: "quota",
+      reason: "哈基米 Pro 额度用尽，3h51m 后重置",
+      detail: "You've hit your usage limit · resets 18:00",
+      session_id: "s-5",
+      endpoint_id: "ep-pro",
+      resets_at: new Date(Date.now() + 231 * 60_000).toISOString(),
+      since: ago(9),
+    },
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK }), cond("侧栏菜单里三项都可用")],
+    last_report: { id: 5, state: "progress", summary: "重命名和归档已接好，删除还差确认弹窗。", created_at: ago(35) },
+  }),
+  ticket("T-10", "手机上的工单抽屉：底部抽屉手势与安全区", "running", {
+    session_id: "s-10",
+    activity: "idle",
+    provider: "pi",
+    endpoint_id: "ep-pi",
+    effective_model: "deepseek-v3.2",
+    last_report: {
+      id: 10,
+      state: "waiting",
+      summary: "需要确认手势方向",
+      question: "抽屉下拉关闭的阈值用 40px 还是跟随系统的 sheet 手势？",
+      created_at: ago(12),
+    },
+    acceptance: [cond("手机上能单手操作")],
+  }),
+  ticket("T-6", "验收失败时的分诊输出在详情里可读", "queued", {
+    endpoint_id: "ep-pro",
+    model: "claude-sonnet-4-6",
+    effort: "medium",
+    quota_reserve: {
+      below_reserve: true,
+      unknown: false,
+      message: "哈基米 Pro 剩余 12%，低于 20% 保留线；可改派到其他端点或等额度恢复。",
+    },
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+  }),
+  ticket("T-7", "合并前回归：抽屉、详情、等你处理三处验收行为一致", "queued", {
+    provider: "codex",
+    endpoint_id: "ep-codex",
+    depends_on: ["t-T-4", "t-T-5"],
+    depends_on_keys: ["T-4", "T-5"],
+    base: "tendly/drawer",
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+  }),
+  ticket("T-8", "发布 0.1.143", "queued", {
+    endpoint_id: null,
+    isolated: false,
+    start_error: "无法创建 worktree：分支 tendly/release-0.1.143 已存在于 /home/dev/agentdock.worktrees/tendly-release",
+  }),
+  ticket("T-9", "把工单详情做成独立页面", "cancelled", {
+    session_id: "s-9",
+    activity: "stopped",
+    checkout_path: "/home/dev/agentdock.worktrees/tendly-ticket-page",
+    last_report: { id: 9, state: "progress", summary: "路由已加。", created_at: ago(300) },
+  }),
+];
+const mobile: Ticket[] = [
+  ticket("M-1", "浮动终端在手机上不遮挡输入框", "delivered", {
+    session_id: "s-m1",
+    acceptance: [passed("全套检查", 600)],
+    last_report: { id: 21, state: "ready", summary: "终端浮层避开了键盘。", created_at: ago(620) },
+  }),
+  ticket("M-2", "会话切换器的滑动手势", "running", {
+    session_id: "s-m2",
+    activity: "working",
+    endpoint_id: "ep-pro",
+    effective_model: "claude-sonnet-4-6",
+    last_report: { id: 22, state: "progress", summary: "左右滑动已能切换，正在调阻尼。", created_at: ago(2) },
+  }),
+  ticket("M-3", "代码块横向滚动", "queued", { depends_on: ["t-M-2"], depends_on_keys: ["M-2"] }),
+];
+const plan: Ticket[] = [
+  ticket("P-1", "端点用量看板：按天汇总", "draft", { provider: "codex", endpoint_id: "ep-codex" }),
+  ticket("P-2", "用量看板的图表", "draft", { depends_on: ["t-P-1"], depends_on_keys: ["P-1"] }),
+];
+const shipped: Ticket[] = [
+  ticket("S-1", "模型检查面板", "delivered", { acceptance: [passed("全套检查", 3000)] }),
+  ticket("S-2", "模型检查的并发与超时", "delivered", { acceptance: [passed("全套检查", 2900)] }),
+];
+
+function view(
+  id: string,
+  title: string,
+  status: RequirementView["requirement"]["status"],
+  tickets: Ticket[],
+  critical: string[],
+  acceptance: Acceptance[] = [],
+): RequirementView {
+  for (const item of tickets) item.requirement_id = id;
+  const live = tickets.filter(item => item.stage !== "cancelled");
+  const stages: Progress["stages"] = {};
+  for (const item of live) stages[item.stage] = (stages[item.stage] ?? 0) + 1;
+  const weight = { draft: 0, queued: 0, running: 0.4, review: 0.8, delivered: 1, cancelled: 0 };
+  const conditions = [...acceptance, ...live.flatMap(item => item.acceptance)];
+  return {
+    requirement: {
+      id,
+      brain_session_id: brain.id,
+      title,
+      goal: title,
+      priority: 0,
+      status,
+      acceptance,
+      created_at: ago(420),
+      updated_at: ago(3),
+    },
+    tickets,
+    progress: {
+      tickets: live.length,
+      delivered: stages.delivered ?? 0,
+      stages,
+      estimate: live.length ? live.reduce((sum, item) => sum + weight[item.stage], 0) / live.length : 0,
+      critical_path: critical,
+      off_path: critical.length
+        ? live.filter(item => item.stage !== "delivered" && !critical.includes(item.key)).map(item => item.key)
+        : [],
+      acceptance: { met: conditions.filter(item => item.met).length, total: conditions.length },
+      requirement_acceptance: { met: acceptance.filter(item => item.met).length, total: acceptance.length },
+    },
+  };
+}
+export const requirements: RequirementView[] = [
+  view(
+    "r-usability",
+    "超级 agent 易用性：工单处直接验收、超级 agent 可重命名/归档/删除",
+    "active",
+    usability,
+    ["T-4", "T-7", "T-8"],
+    [cond("人在工单抽屉/详情里就能验收"), cond("超级 agent 能重命名、归档、删除")],
+  ),
+  view("r-mobile", "手机端体验打磨", "active", mobile, ["M-2", "M-3"]),
+  view("r-usage", "端点用量看板", "draft", plan, []),
+  view("r-probe", "端点模型检查", "done", shipped, []),
+  view("r-page", "工单独立页面（放弃）", "cancelled", [], []),
+];
+
+const answers: [RegExp, unknown][] = [
+  [/^\/orchestrator\/requirements/, { requirements }],
+  [/^\/orchestrator\/endpoint-holds/, { holds: [] }],
+  [/^\/orchestrator\/settings/, { slots: 4 }],
+  [
+    /^\/orchestrator\/brains/,
+    { brains: [{ session: brain, running: 3, waiting: 5, requirements: [], worker_session_ids: [] }] },
+  ],
+  [
+    /^\/endpoint-profiles\/[^/]+\/ticket-options/,
+    {
+      models: [
+        { id: "claude-opus-4-6", name: "Claude Opus 4.6", efforts: ["low", "medium", "high"] },
+        { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", efforts: ["low", "medium", "high"] },
+      ],
+      default_model: "claude-sonnet-4-6",
+      efforts: ["low", "medium", "high"],
+    },
+  ],
+  [/^\/endpoint-profiles/, profiles],
+  [/^\/workspaces/, workspaces],
+  [/^\/sessions$/, sessions],
+];
+const reply = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+window.fetch = async input => {
+  const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
+  if (!url.pathname.startsWith("/api/")) return reply({ error: "preview" }, 404);
+  const path = url.pathname.slice(4);
+  const answer = answers.find(([pattern]) => pattern.test(path));
+  if (!answer) console.info("preview: unanswered", path);
+  return answer ? reply(answer[1]) : reply({ error: "Not in the preview" }, 404);
+};
+// The brain's conversation never connects: the drawer beside it is what is shown.
+window.WebSocket = class extends EventTarget {
+  readyState = 0;
+  send() {}
+  close() {}
+} as unknown as typeof WebSocket;
