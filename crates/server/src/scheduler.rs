@@ -291,6 +291,7 @@ pub fn spawn(state: AppState) {
 /// Start what can start, then tell brains what their workers reported.
 pub async fn pass(state: &AppState) -> Duration {
     let _pass = PASS.lock().await;
+    crate::conversations::drain_agent_queue(state).await;
     if let Err(error) = crate::stall::sweep(state).await {
         tracing::warn!(
             "scheduler could not look for stopped workers: {}",

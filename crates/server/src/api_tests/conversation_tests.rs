@@ -1576,3 +1576,112 @@ async fn every_conversation_is_searched_for_what_was_said() {
         "a % is a character, not a pattern"
     );
 }
+
+#[tokio::test]
+async fn agent_messages_merge_and_follow_the_active_turn() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    conversations::say(&fixture.state, id, "WAIT".into())
+        .await
+        .unwrap();
+    wait_event(&fixture, id, "turn", Some("running")).await;
+
+    let session = fixture.state.store.get_session(id).unwrap().unwrap();
+    let steered = agent_sessions::follow(
+        &fixture.state,
+        session.clone(),
+        "message",
+        &json!({"text":"During this turn","mode":"steer"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(steered["delivery"], "steered");
+    for text in ["First note", "Second note"] {
+        let result = agent_sessions::follow(
+            &fixture.state,
+            session.clone(),
+            "message",
+            &json!({"text":text}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["delivery"], "queued");
+    }
+    crate::scheduler::pass(&fixture.state).await;
+    let path = format!("/api/sessions/{id}/conversation/agent-queue");
+    let (status, queued) = call(fixture.app(), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(queued["text"], "First note\n\nSecond note");
+
+    let (status, _) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/interrupt"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    crate::scheduler::pass(&fixture.state).await;
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["role"] == "user" && e["text"] == queued["text"])
+            .count(),
+        1
+    );
+    assert_eq!(
+        call(fixture.app(), "GET", &path, Value::Null).await.1,
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn unsupported_agent_steer_is_delivered_after_reopening_state() {
+    let mut fixture = chat_fixture();
+    let database = fixture.path.join("restart.sqlite");
+    fixture.state.store = Arc::new(Store::open(&database).unwrap());
+    let workspace = fixture
+        .state
+        .store
+        .create_workspace(
+            "Gemini fixture",
+            fixture.path.join("repo").to_str().unwrap(),
+        )
+        .unwrap();
+    let (status, session) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/workspaces/{}/sessions", workspace.id),
+        json!({"provider":"gemini","title":"Queue restart fixture","interaction_mode":"structured","endpoint_profile_id":fixture.endpoint("gemini")}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let id = session["id"].as_str().unwrap().parse().unwrap();
+    conversations::say(&fixture.state, id, "WAIT".into())
+        .await
+        .unwrap();
+    wait_event(&fixture, id, "turn", Some("running")).await;
+    let target = fixture.state.store.get_session(id).unwrap().unwrap();
+    let result = agent_sessions::follow(
+        &fixture.state,
+        target,
+        "message",
+        &json!({"text":"After restart","mode":"steer"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["delivery"], "queued");
+    assert_eq!(result["reason"], "This client does not support steering");
+
+    fixture.state.chats.stop(id).await.unwrap();
+    fixture.state.chats = conversations::ChatManager::default();
+    fixture.state.store = Arc::new(Store::open(&database).unwrap());
+    crate::scheduler::pass(&fixture.state).await;
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["role"] == "user" && e["text"] == "After restart")
+    );
+}

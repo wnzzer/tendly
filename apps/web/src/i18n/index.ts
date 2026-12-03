@@ -303,6 +303,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   Close: "关闭",
   "Image preview": "图片预览",
   "Open original": "打开原图",
+  "Queued by Super Agent": "超级 agent 排队的消息",
   "Queued messages": "排队中的消息",
   Next: "下一条",
   "Interrupt the agent and send this now": "中断 Agent 并立即发送这条",

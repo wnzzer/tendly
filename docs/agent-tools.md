@@ -81,6 +81,15 @@ A session with a role always gets Tendly's tools, whatever the preference or its
 
 A worker's turn that ends without a report is noticed by its turn, not its words: each finished turn is recorded with whether a report came during it. After a turn that completed without one, Tendly asks once (a message telling it to report and start nothing new). It does not ask after a turn you interrupted or one that failed, nor again after the turn its own reminder started, so a worker that will not report is left as it is and shown as unreported.
 
+For `tendly_session` with `action: "message"`, `mode` defaults to `"queue"`. An idle
+session receives the message immediately. A busy session receives it on its next
+turn. Pending messages for the same session are joined in arrival order with blank
+lines, within the 32 KiB message limit. They survive a Tendly restart and appear in
+the worker's chat queue. `mode: "steer"` injects into a running turn on supported
+clients, or queues with a `reason` when steering is unavailable. The response's
+`delivery` is `"delivered"`, `"queued"`, or `"steered"`. A stopped structured session
+resumes through the normal message path, which reports any startup error.
+
 What each client can do in supervised work, and what it falls back to, is part of `GET /api/clients` and `tendly_list clients` (`capabilities`: `steer`, `approvals`, `role_prompt`, `coordinate` and plain-language `limits`). Gemini cannot be steered: a message sent while it works waits for the next turn, and its message box says so. Pi never asks before running a tool, which its chat says.
 
 ## Limits

@@ -35,6 +35,7 @@ use tendly_domain::{InteractionMode, ProviderKind, Session, SessionId, SessionSt
 use tendly_persistence::MessageSubmission;
 use tokio::sync::{Notify, broadcast, mpsc};
 
+mod agent_queue;
 mod commands;
 mod events;
 mod history;
@@ -43,6 +44,7 @@ mod supervisor;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agent_queue::{agent_message, drain_agent_queue};
 pub use commands::*;
 pub(crate) use events::*;
 pub use history::*;

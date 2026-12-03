@@ -7,6 +7,10 @@ use super::*;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(
+            "/api/sessions/{id}/conversation/agent-queue",
+            get(agent_queue::view),
+        )
+        .route(
             "/api/sessions/{id}/conversation/open",
             post(open_conversation),
         )
@@ -103,10 +107,10 @@ async fn open_conversation(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessageInput {
-    id: String,
-    content: String,
-    configuration_revision: Option<u64>,
+pub(super) struct MessageInput {
+    pub(super) id: String,
+    pub(super) content: String,
+    pub(super) configuration_revision: Option<u64>,
 }
 /// How much of the earlier conversation goes ahead of the first message after
 /// an endpoint or checkout change: the most recent turns, about 16k tokens.
@@ -132,6 +136,14 @@ async fn send_message(
     input: MessageInput,
     start_if_stopped: bool,
 ) -> Result<CommandAck> {
+    validate_message(&input)?;
+    crate::worktree_setup::ready_for(state, id).await;
+    let _guard = state.operations.lock().await;
+    let session = session_record(state, id).await?;
+    send_locked(state, &session, input, start_if_stopped).await
+}
+
+pub(super) fn validate_message(input: &MessageInput) -> Result<()> {
     if uuid::Uuid::parse_str(&input.id).is_err()
         || input.content.trim().is_empty()
         || input.content.len() > 32768
@@ -141,9 +153,16 @@ async fn send_message(
             "A message needs a UUID and 1–32768 bytes of text without NUL",
         ));
     }
-    crate::worktree_setup::ready_for(state, id).await;
-    let _guard = state.operations.lock().await;
-    let session = session_record(state, id).await?;
+    Ok(())
+}
+
+pub(super) async fn send_locked(
+    state: &AppState,
+    session: &Session,
+    input: MessageInput,
+    start_if_stopped: bool,
+) -> Result<CommandAck> {
+    let id = session.id;
     let mid = input.id.clone();
     let receipt_content = input.content.clone();
     if let Some(matches) = db(state, move |s| {
@@ -168,7 +187,7 @@ async fn send_message(
         ));
     }
     let runtime = if start_if_stopped {
-        start_locked(state, &session).await?
+        start_locked(state, session).await?
     } else {
         // Read under the same operations lock used to stop a session.
         let Some(runtime) = state.chats.get(id).filter(|runtime| runtime.running()) else {
@@ -227,49 +246,46 @@ async fn steer(
     Path(id): Path<SessionId>,
     Json(input): Json<MessageInput>,
 ) -> Result<CommandAck> {
-    if uuid::Uuid::parse_str(&input.id).is_err()
-        || input.content.trim().is_empty()
-        || input.content.len() > 32768
-        || input.content.contains('\0')
+    validate_message(&input)?;
     {
-        return Err(ApiError::bad(
-            "A message needs a UUID and 1–32768 bytes of text without NUL",
-        ));
-    }
-    let running = {
         let _guard = state.operations.lock().await;
         session_record(&state, id).await?;
-        let runtime = state.chats.get(id).filter(|r| r.running());
-        match runtime {
-            Some(runtime) if runtime.busy.load(Ordering::Acquire) => {
-                let mid = input.id.clone();
-                let content = input.content.clone();
-                match db(&state, move |s| {
-                    s.submit_chat_message_as(id, &mid, &content, true)
-                })
-                .await?
-                {
-                    MessageSubmission::Conflict => {
-                        return Err(ApiError::conflict(
-                            "This message ID was already used for different text",
-                        ));
-                    }
-                    MessageSubmission::Duplicate => return Ok(accepted(Some(&input.id), true)),
-                    MessageSubmission::New(event) => state.chats.publish(id, event),
-                }
-                runtime
-                    .send(json!({"type":"steer","id":input.id,"content":input.content}))
-                    .await?;
-                true
-            }
-            _ => false,
+        if let Some(runtime) = state
+            .chats
+            .get(id)
+            .filter(|r| r.running() && r.busy.load(Ordering::Acquire))
+        {
+            return steer_locked(&state, id, &runtime, input).await;
         }
-    };
-    if running {
-        Ok(accepted(Some(&input.id), false))
-    } else {
-        message(State(state), Path(id), Json(input)).await
     }
+    message(State(state), Path(id), Json(input)).await
+}
+
+pub(super) async fn steer_locked(
+    state: &AppState,
+    id: SessionId,
+    runtime: &ChatRuntime,
+    input: MessageInput,
+) -> Result<CommandAck> {
+    let mid = input.id.clone();
+    let content = input.content.clone();
+    match db(state, move |s| {
+        s.submit_chat_message_as(id, &mid, &content, true)
+    })
+    .await?
+    {
+        MessageSubmission::Conflict => {
+            return Err(ApiError::conflict(
+                "This message ID was already used for different text",
+            ));
+        }
+        MessageSubmission::Duplicate => return Ok(accepted(Some(&input.id), true)),
+        MessageSubmission::New(event) => state.chats.publish(id, event),
+    }
+    runtime
+        .send(json!({"type":"steer","id":input.id,"content":input.content}))
+        .await?;
+    Ok(accepted(Some(&input.id), false))
 }
 async fn interrupt(State(state): State<AppState>, Path(id): Path<SessionId>) -> Result<CommandAck> {
     let _guard = state.operations.lock().await;
