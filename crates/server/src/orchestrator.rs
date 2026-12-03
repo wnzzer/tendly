@@ -38,6 +38,11 @@ const TASK_LIMIT: usize = 20_000;
 const CONDITIONS_LIMIT: usize = 10;
 /// Maximum bytes of stdout+stderr tail retained per acceptance check.
 const CHECK_OUTPUT_TAIL: usize = 4_096;
+/// The exit code a POSIX shell gives a command it could not find.
+const COMMAND_NOT_FOUND: i32 = 127;
+const COMMAND_NOT_FOUND_HINT: &str = "Exit code 127 means the shell could not find a command. \
+That is usually the environment the check runs in (Tendly's shell and PATH), not the code: \
+make the command available there, or use Accept anyway if the work is otherwise done.";
 
 /// One change to the ledger at a time: each reads a requirement, decides and
 /// writes it back, and the brain and the person may act at once.
@@ -1290,6 +1295,8 @@ struct CheckContext {
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     env_remove: Vec<String>,
+    /// Directories added to the end of `PATH` once the shell's profile ran.
+    path_append: Vec<PathBuf>,
 }
 
 fn build_check_env(
@@ -1351,16 +1358,33 @@ fn build_check_env(
         )?;
         spec.env_remove.retain(|key| !spec.env.contains_key(key));
         return Ok(CheckContext {
+            path_append: corepack_path(state, &spec.cwd),
             cwd: spec.cwd,
             env: spec.env,
             env_remove: spec.env_remove,
         });
     }
     Ok(CheckContext {
+        path_append: corepack_path(state, cwd),
         cwd: cwd.to_path_buf(),
         env,
         env_remove,
     })
+}
+
+/// A project pinning pnpm or yarn through corepack runs it as `corepack pnpm`
+/// where nobody ran `corepack enable`, as the person's agents do; a check
+/// written as plain `pnpm` finds it through a shim at the end of `PATH`.
+fn corepack_path(state: &AppState, cwd: &FsPath) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    if let Some(name) = crate::user_shell::pinned_package_manager(cwd) {
+        match crate::user_shell::corepack_shims(&state.state_dir, name) {
+            Ok(dir) => return vec![dir],
+            Err(error) => tracing::warn!(%error, "could not write the corepack shim"),
+        }
+    }
+    let _ = (state, cwd);
+    Vec::new()
 }
 
 async fn ticket_check_context(state: &AppState, ticket: &Ticket) -> Result<CheckContext, ApiError> {
@@ -1469,18 +1493,23 @@ impl TailBuf {
         self.push(text.as_ref());
     }
     fn tail(&self) -> Option<String> {
-        let trimmed = self.0.trim();
+        let text: String = self
+            .0
+            .split_inclusive('\n')
+            .filter(|line| !crate::user_shell::is_job_control_notice(line))
+            .collect();
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if self.0.len() <= CHECK_OUTPUT_TAIL {
+        if text.len() <= CHECK_OUTPUT_TAIL {
             return Some(trimmed.to_owned());
         }
-        let mut cut = self.0.len() - CHECK_OUTPUT_TAIL;
-        while !self.0.is_char_boundary(cut) {
+        let mut cut = text.len() - CHECK_OUTPUT_TAIL;
+        while !text.is_char_boundary(cut) {
             cut += 1;
         }
-        Some(format!("…{}", self.0[cut..].trim_end()))
+        Some(format!("…{}", text[cut..].trim_end()))
     }
 }
 
@@ -1489,32 +1518,12 @@ async fn run_shell_check(
     ctx: &CheckContext,
     timeout: Duration,
 ) -> (bool, Option<String>) {
-    let shell = std::env::var("TENDLY_SHELL")
-        .ok()
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(tendly_runtime::default_shell);
-    let mut std_cmd = std::process::Command::new(&shell);
-    if cfg!(windows) {
-        let name = FsPath::new(&shell)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if name == "cmd.exe" || name == "cmd" {
-            std_cmd.args(["/C", run]);
-        } else {
-            std_cmd.args(["-Command", run]);
-        }
-    } else {
-        let name = FsPath::new(&shell)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if matches!(name.as_str(), "zsh" | "bash" | "fish") {
-            std_cmd.args(["-l", "-c", run]);
-        } else {
-            std_cmd.args(["-c", run]);
-        }
-    }
+    let shell = crate::user_shell::shell();
+    let run = format!(
+        "{}{run}",
+        crate::user_shell::append_path(&shell, &ctx.path_append)
+    );
+    let mut std_cmd = crate::user_shell::command(&shell, &run);
     tendly_runtime::process::own_group(&mut std_cmd);
     let mut process = tokio::process::Command::from(std_cmd);
     for key in &ctx.env_remove {
@@ -1572,6 +1581,9 @@ async fn run_shell_check(
             match status.code() {
                 Some(code) => buf.line(format!("Exited with code {code}.")),
                 None => buf.line(format!("Exited with {status}.")),
+            }
+            if status.code() == Some(COMMAND_NOT_FOUND) {
+                buf.line(COMMAND_NOT_FOUND_HINT);
             }
             (false, buf.tail())
         }

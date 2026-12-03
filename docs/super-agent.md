@@ -104,7 +104,7 @@
 验收条件也用通用格式：命令退出码（`command`）、文件存在（`file`）、你来确认（`person`）、审查确认（`review`）。
 
 - **判定时机**：worker 报告 `ready`（工单进入 `review`）时，Tendly 自动判定一次；你点「验收」时，会对尚未满足的 `command`/`file` 再判定一次；界面也提供「重新检查」随时重跑。需求级别的 `command`/`file` 条件在所有未取消工单都已交付后，按工作区目录自动判定，同样支持重新检查。
-- **`command`**：在工单 worker 的 checkout（隔离工单为其 worktree；非隔离为工作区目录）里用 shell 后台执行，环境变量与工作目录和 worker 会话一致（去除 Tendly 自身密钥与宿主机 `GIT_*`），退出码为 0 即通过；同一工单不并发跑两次；默认超时 15 分钟（`check_timeout_secs`，默认 `900`，可配置，超时会回收整个进程组）；保留输出末尾一段供界面查看，失败时连同哪条条件失败一起报给大脑。
+- **`command`**：在工单 worker 的 checkout（隔离工单为其 worktree；非隔离为工作区目录）里用 shell 后台执行，环境变量与工作目录和 worker 会话一致（去除 Tendly 自身密钥与宿主机 `GIT_*`），退出码为 0 即通过；Unix 上用你的 shell（`TENDLY_SHELL`，否则 `$SHELL`）以登录 + 交互方式运行（bash/zsh/fish 带 `-l -i`，和工作树初始化命令、你在终端里一样读取 profile 与 rc），所以 Tendly 以 systemd/launchd 服务启动、`PATH` 很精简时，nvm、pnpm、cargo 等写在 shell 配置里的工具也能找到；项目在 `package.json` 里用 `packageManager` 固定了 pnpm 或 yarn、而机器上没执行过 `corepack enable` 时，Tendly 会把一个转调 `corepack pnpm`/`corepack yarn` 的垫片目录（状态目录下的 `corepack-shims`）追加到 `PATH` 末尾（已安装的真实命令优先）；Windows 保持原样（PowerShell `-Command`，`cmd.exe` 用 `/C`）。命令以退出码 127 失败（找不到命令）时，失败说明会提示这多半是运行环境缺少该命令而不是代码问题，确认工作已完成可用「仍然验收」；同一工单不并发跑两次；默认超时 15 分钟（`check_timeout_secs`，默认 `900`，可配置，超时会回收整个进程组）；保留输出末尾一段供界面查看，失败时连同哪条条件失败一起报给大脑。
 - **`file`**：按该工单的 checkout 解析相对路径，拒绝绝对路径、`..` 遍历及指向 checkout 外的符号链接，存在即通过。
 - **`review`**：自动「另一家客户端审查」尚未实现；目前先作为可由人手动勾选/覆盖的条件，不无限阻塞交付。
 - **人的最终决定权**：抽屉与等你处理栏展示每条条件的状态（未检查 / 检查中 / 已通过 / 手动通过 / 未通过 + 输出末尾），你可以直接勾选任意条件；点「验收」时如果还有未满足条件，会明确列出未过条目并提供「重新检查」和「仍然验收」（手动覆盖并记录 `manual: true`），满足后立即进入 `delivered` 并唤起下游依赖工单。
