@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { batchSummary, isConversation, parseReportBatch, plannedRequirement } from "./orchestrator-chat.ts";
+import {
+  REPORT_STATE_LABEL,
+  batchSummary,
+  isConversation,
+  parseReportBatch,
+  plannedRequirement,
+} from "./orchestrator-chat.ts";
 
 const B = "11111111-2222-3333-4444-555555555555";
 const C = "66666666-7777-8888-9999-000000000000";
@@ -27,6 +33,8 @@ test("a batch of reports Tendly sent the brain is read back line by line", () =>
     { key: "C", title: "前端组件", client: "Claude Code", ticketId: C, state: "ready", summary: "+120 −8, tests pass" },
   ]);
   assert.equal(batchSummary(reports), "B waiting · C ready");
+  const label = state => ({ waiting: "等你回答", ready: "就绪" })[state] ?? state;
+  assert.equal(batchSummary(reports, label), "B 等你回答 · C 就绪");
   assert.equal(parseReportBatch("Please look at the reports"), undefined);
 });
 
@@ -67,4 +75,9 @@ test("only the conversation keeps what the person and the brain said", () => {
   assert.equal(isConversation({ type: "message", role: "assistant", text: "Split it in four." }), true);
   assert.equal(isConversation({ type: "tool_run" }), false);
   assert.equal(isConversation({ type: "error" }), true);
+});
+
+test("every report state a worker can send has an on-screen name", () => {
+  for (const state of ["progress", "waiting", "ready", "blocked", "failed", "no_action"])
+    assert.ok(REPORT_STATE_LABEL[state], state);
 });

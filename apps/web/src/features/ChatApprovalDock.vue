@@ -487,7 +487,7 @@ const acceptKey = formatChord(CHORDS.confirm),
 }
 .chat-approval.resolved .chat-approval-heading strong {
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink-soft);
 }
 .chat-approval-state {
@@ -641,7 +641,7 @@ const acceptKey = formatChord(CHORDS.confirm),
 }
 .chat-answer-copy strong {
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: 400;
   line-height: 1.4;
   color: var(--ink);
 }
@@ -713,7 +713,7 @@ const acceptKey = formatChord(CHORDS.confirm),
   background: var(--surface);
   color: var(--ink-soft);
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   transition:
     background var(--duration-fast),
     border-color var(--duration-fast),

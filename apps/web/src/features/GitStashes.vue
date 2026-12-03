@@ -207,7 +207,7 @@ function choose(stash: GitStash) {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .git-stash-text small {

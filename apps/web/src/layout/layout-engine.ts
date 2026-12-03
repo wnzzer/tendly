@@ -24,7 +24,7 @@ export type {
 /** Layout owns placement, never the lifetime of a session, editor, or process. */
 export const DEFAULT_LAYOUT_VERSION = 1;
 export const SNAP_RATIOS = [0.25, 1 / 3, 0.5, 2 / 3, 0.75] as const;
-export const SPLIT_GAP = 6;
+export const SPLIT_GAP = 8;
 export const MIN_PANE_WIDTH = 280;
 export const MIN_PANE_HEIGHT = 180;
 export type DockPosition = "center" | "left" | "right" | "top" | "bottom";

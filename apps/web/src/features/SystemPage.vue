@@ -82,7 +82,7 @@ interface CpuFrequency {
   mhz: number | null;
   max_mhz: number | null;
 }
-const props = defineProps<{ sessions: Session[] }>();
+const props = defineProps<{ sessions: Session[]; embedded?: boolean }>();
 const emit = defineEmits<{ back: []; openSession: [session: Session] }>();
 const { t } = useI18n();
 const detail = ref<SystemDetail>(),
@@ -256,7 +256,12 @@ const subtitle = computed(() => {
 </script>
 
 <template>
-  <PageShell :title="detail?.host.hostname || t('This host')" :subtitle="subtitle" @back="emit('back')">
+  <PageShell
+    :embedded="embedded"
+    :title="detail?.host.hostname || t('This host')"
+    :subtitle="subtitle"
+    @back="emit('back')"
+  >
     <div class="system-page">
       <p v-if="unsupported" class="inline-notice">
         {{ t("This backend does not report system details. Update Tendly on the host to see them.") }}
@@ -560,7 +565,7 @@ const subtitle = computed(() => {
 }
 .system-off a {
   color: var(--accent);
-  font-weight: 550;
+  font-weight: 600;
   text-decoration: none;
 }
 .system-off a:hover {
@@ -611,7 +616,7 @@ const subtitle = computed(() => {
   gap: var(--space-2);
   font-size: var(--text-sm);
   color: var(--ink-soft);
-  font-weight: 550;
+  font-weight: 600;
 }
 .system-tile header small {
   font-weight: 400;
@@ -623,7 +628,7 @@ const subtitle = computed(() => {
 }
 .system-tile strong {
   font-size: var(--text-2xl);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.5px;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
@@ -631,7 +636,7 @@ const subtitle = computed(() => {
 }
 .system-tile strong small {
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--muted);
   margin-left: 2px;
 }
@@ -642,7 +647,7 @@ const subtitle = computed(() => {
   display: block;
   font-size: var(--text-md);
   color: var(--ink-soft);
-  font-weight: 550;
+  font-weight: 600;
 }
 .system-tile footer {
   margin-top: auto;
@@ -797,7 +802,7 @@ const subtitle = computed(() => {
 }
 .table th {
   text-align: left;
-  font-weight: 500;
+  font-weight: 400;
   font-size: var(--text-xs);
   color: var(--muted);
   padding: 0 var(--space-2) 6px;

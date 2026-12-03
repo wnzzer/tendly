@@ -671,7 +671,7 @@ watch(filters, entries => {
   border-color: var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 .model-filter-count {
   font-size: var(--text-xs);
@@ -770,7 +770,7 @@ watch(filters, entries => {
 }
 .model-api.strong {
   color: var(--ink-soft);
-  font-weight: 550;
+  font-weight: 600;
   border-color: var(--accent-line);
   background: var(--accent-soft);
 }

@@ -954,11 +954,11 @@ onBeforeUnmount(close);
 .ws-branch[aria-expanded="true"] {
   background: var(--fill-hover);
   color: var(--ink);
-  border-color: var(--line);
 }
+/* In the sidebar a branch is a label on a pale ground, not a bordered pill. */
 .ws-branch.compact {
   font-size: var(--text-xs);
-  color: var(--ink-soft);
+  color: var(--muted);
   background: var(--fill);
   max-width: 110px;
 }

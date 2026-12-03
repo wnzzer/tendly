@@ -222,13 +222,19 @@ test("locatable tabs expose stable pane ids and accessible panel relationships i
   assert.ok(html.includes('id="dock-panel-right" aria-labelledby="dock-tab-right"'));
 });
 
-test("canvas keeps presets in a single compact footer menu without a duplicate heading or toolbar", async () => {
-  const html = await render(Canvas, { modelValue: { version: 1, root: pane("session-one") } });
+test("canvas keeps presets in one compact menu, teleported to the status bar rather than a row of its own", async () => {
+  const context = {};
+  const html = await renderToString(
+    createSSRApp(Canvas, { modelValue: { version: 1, root: pane("session-one") } }),
+    context,
+  );
   assert.ok(!html.includes("dock-canvas-toolbar"));
   assert.ok(!html.includes("dock-canvas-heading"));
-  assert.equal((html.match(/class="dock-layout-menu"/g) ?? []).length, 1);
-  const footer = html.slice(html.indexOf('class="dock-canvas-hint"'));
-  const menu = footer.slice(footer.indexOf("<details"), footer.indexOf("</details>"));
+  assert.ok(!html.includes("dock-canvas-hint"));
+  assert.ok(!html.includes("dock-layout-menu"));
+  const moved = context.teleports?.["#statusbar-layout"] ?? "";
+  assert.equal((moved.match(/class="dock-layout-menu"/g) ?? []).length, 1);
+  const menu = moved.slice(moved.indexOf("<details"), moved.indexOf("</details>"));
   for (const preset of ["1:1", "2×2", "1:2:1"])
     assert.equal((menu.match(new RegExp(`<small[^>]*>${preset}</small>`, "g")) ?? []).length, 1);
   assert.ok(menu.includes('data-icon="splitHorizontal"'));

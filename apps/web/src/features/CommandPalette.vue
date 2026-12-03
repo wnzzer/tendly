@@ -279,7 +279,7 @@ kbd {
 }
 .palette-copy strong {
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: 400;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

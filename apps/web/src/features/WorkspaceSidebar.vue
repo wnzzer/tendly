@@ -288,44 +288,33 @@ defineExpose({ revealSession });
 
 <template>
   <div ref="sidebarElement" class="workspace-sidebar" @keydown="escapeMenu">
-    <nav class="workspace-global-nav" :aria-label="t('Workspace navigation')">
-      <button
-        :class="['nav-item', { current: currentPage === 'canvas' }]"
-        :aria-current="currentPage === 'canvas' ? 'page' : undefined"
-        @click="emit('canvas')"
-      >
-        <Icon name="grid" :size="16" /><span>{{ t("Workspace canvas") }}</span>
-      </button>
-      <button
-        :class="['nav-item', { current: currentPage === 'sessions' }]"
-        :aria-current="currentPage === 'sessions' ? 'page' : undefined"
-        @click="emit('allSessions')"
-      >
-        <Icon name="clock" :size="16" /><span>{{ t("All sessions") }}</span
-        ><small class="count-badge">{{ sessionCount }}</small>
-      </button>
-      <button
-        :class="['nav-item', { current: currentPage === 'usage' }]"
-        :aria-current="currentPage === 'usage' ? 'page' : undefined"
-        @click="emit('usage')"
-      >
-        <Icon name="chart" :size="16" /><span>{{ t("Usage") }}</span>
-      </button>
-      <button
-        :class="['nav-item', { current: currentPage === 'system' }]"
-        :aria-current="currentPage === 'system' ? 'page' : undefined"
-        @click="emit('system')"
-      >
-        <Icon name="gauge" :size="16" /><span>{{ t("System") }}</span>
-      </button>
-    </nav>
     <SuperAgentNav
       :workspaces="workspaces"
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
       @hidden="ids => (superAgentHidden = new Set(ids))"
     />
+    <div v-if="workspaces.length" class="workspace-group-search">
+      <Icon name="search" :size="13" /><input
+        v-model="query"
+        data-sidebar-search
+        :aria-label="t('Search workspaces and sessions')"
+        @keydown.down.prevent="sidebarElement?.querySelector<HTMLElement>('[data-sidebar-row-focus]')?.focus()"
+        @keydown.esc="query && ($event.stopPropagation(), (query = ''))"
+        :placeholder="t('Find a workspace or session…')"
+      /><button v-if="query" class="icon-button" :aria-label="t('Clear navigation search')" @click="query = ''">
+        <Icon name="close" :size="12" />
+      </button>
+    </div>
     <header class="workspace-group-label">
       <span>{{ t("Workspaces") }}</span><small>{{ workspaces.length }}</small
+      ><button
+        :class="['icon-button', 'workspace-all-sessions-button', { selected: currentPage === 'sessions' }]"
+        :aria-current="currentPage === 'sessions' ? 'page' : undefined"
+        :aria-label="t('All sessions')"
+        :title="`${t('All sessions')} (${sessionCount})`"
+        @click="emit('allSessions')"
+      >
+        <Icon name="clock" :size="14" /></button
       ><!-- Finding the open session in the list belongs to the list, like an
          explorer's "select opened file": it acts on whichever view has focus. --><button
         class="icon-button workspace-locate-button"
@@ -344,18 +333,6 @@ defineExpose({ revealSession });
         <Icon name="plus" :size="15" />
       </button>
     </header>
-    <div v-if="workspaces.length" class="workspace-group-search">
-      <Icon name="search" :size="13" /><input
-        v-model="query"
-        data-sidebar-search
-        :aria-label="t('Search workspaces and sessions')"
-        @keydown.down.prevent="sidebarElement?.querySelector<HTMLElement>('[data-sidebar-row-focus]')?.focus()"
-        @keydown.esc="query && ($event.stopPropagation(), (query = ''))"
-        :placeholder="t('Find a workspace or session…')"
-      /><button v-if="query" class="icon-button" :aria-label="t('Clear navigation search')" @click="query = ''">
-        <Icon name="close" :size="12" />
-      </button>
-    </div>
     <nav class="workspace-groups" :aria-label="t('Workspaces and sessions')">
       <section
         v-for="group in groups"
@@ -427,7 +404,7 @@ defineExpose({ revealSession });
             class="workspace-active-count"
             :title="t('{count} active sessions', { count: group.activeCount })"
             :aria-label="t('{count} active sessions', { count: group.activeCount })"
-            ><i class="state-dot running" />{{ group.activeCount }}</span
+            >{{ group.activeCount }}</span
           >
           <button
             class="icon-button workspace-new-action"
@@ -622,37 +599,19 @@ defineExpose({ revealSession });
   flex: 1;
   overflow: hidden;
 }
-.workspace-global-nav {
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--fill-hover);
-}
-.workspace-global-nav .nav-item {
-  min-height: 36px;
-  padding: 8px 10px;
-  font-size: var(--text-md);
-  gap: 10px;
-  color: var(--ink);
-}
-.workspace-global-nav .count-badge {
-  font-size: var(--text-xs);
-  min-width: 20px;
-  padding: 1px 6px;
-  background: none;
-  color: var(--faint);
-  font-weight: 500;
-}
 .workspace-group-label {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 16px 8px 6px 10px;
+  gap: 6px;
+  padding: 4px 2px 6px 6px;
   font-size: var(--text-xs);
-  letter-spacing: 0.4px;
-  color: var(--muted);
+  letter-spacing: 0.3px;
+  color: var(--faint);
   flex-shrink: 0;
 }
 .workspace-group-label > span {
   font-weight: 600;
+  color: var(--muted);
 }
 .workspace-group-label > small {
   font-size: var(--text-xs);
@@ -665,8 +624,12 @@ defineExpose({ revealSession });
 .workspace-group-label > .icon-button:first-of-type {
   margin-left: auto;
 }
+.workspace-group-label > .workspace-all-sessions-button > svg,
 .workspace-group-label > .workspace-locate-button > svg {
   color: var(--muted);
+}
+.workspace-group-label > .workspace-all-sessions-button.selected > svg {
+  color: var(--accent);
 }
 .workspace-group-label > .workspace-locate-button:disabled {
   opacity: 0.4;
@@ -675,10 +638,10 @@ defineExpose({ revealSession });
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 10px;
-  margin: 2px 0 10px;
+  padding: 5px 10px;
+  margin: 0 0 8px;
   border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--fill);
   color: var(--faint);
   flex-shrink: 0;
@@ -721,14 +684,7 @@ defineExpose({ revealSession });
   min-width: 0;
 }
 .workspace-group + .workspace-group {
-  border-top: 1px solid var(--fill-hover);
-  padding-top: 8px;
-  margin-top: 4px;
-}
-.workspace-session-list {
-  margin: 2px 0 4px 8px;
-  padding: 0 0 0 7px;
-  border-left: 1px solid var(--border);
+  margin-top: 6px;
 }
 .workspace-group-header {
   display: flex;
@@ -768,7 +724,7 @@ defineExpose({ revealSession });
 }
 .workspace-group-name > strong {
   font-size: var(--text-md);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.015em;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -784,24 +740,16 @@ defineExpose({ revealSession });
 .workspace-group-name:hover {
   color: var(--ink);
 }
-.workspace-group.selected .workspace-group-name::before {
-  content: "";
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  margin-right: 1px;
-  border-radius: 50%;
-  background: var(--accent);
-}
+/* A count is a number on a pale ground; only "waiting for you" takes a colour. */
 .workspace-active-count {
   display: flex;
   align-items: center;
   gap: 4px;
   font-size: var(--text-xs);
-  padding: 1px 6px;
+  padding: 0 6px;
   border-radius: var(--radius-sm);
-  background: var(--ok-soft);
-  color: var(--accent-ink);
+  background: var(--fill);
+  color: var(--muted);
 }
 .workspace-active-count > .state-dot {
   width: 6px;
@@ -860,7 +808,7 @@ defineExpose({ revealSession });
 .workspace-more-panel p {
   font-size: var(--text-xs);
   line-height: 14px;
-  color: #a18e67;
+  color: var(--warn-ink);
   padding: 1px 6px 6px;
 }
 .workspace-session-list {
@@ -999,12 +947,6 @@ defineExpose({ revealSession });
   overflow-wrap: anywhere;
   line-height: 1.35;
 }
-/* The selected dot sits beside the name's first line. Inside the clamped
-   name it would be a line of its own: a -webkit-box stacks its children. */
-.workspace-group.selected .workspace-group-name::before {
-  align-self: flex-start;
-  margin-top: calc(var(--text-md) * 1.35 / 2 - 3px);
-}
 .workspace-group-title :deep(.ws-branch.compact) {
   max-width: 100%;
   margin-left: -2px;
@@ -1019,7 +961,7 @@ defineExpose({ revealSession });
   width: 24px;
   height: 24px;
   padding: 4px;
-  color: var(--teal);
+  color: var(--muted);
 }
 @media (pointer: coarse) {
   .workspace-group-header > .workspace-new-action {

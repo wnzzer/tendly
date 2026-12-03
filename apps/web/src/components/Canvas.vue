@@ -730,8 +730,8 @@ onBeforeUnmount(() => {
         <template #pane="scope"><slot name="pane" :pane="scope.pane" /></template>
       </LayoutNode>
     </div>
-    <div v-if="!compact" class="dock-canvas-hint">
-      <span class="dock-arrange-hint">{{ t("Drag tabs to arrange · edges split · center stacks") }}</span>
+    <!-- The layout tools sit in the status bar, not on a row of their own. -->
+    <Teleport v-if="!compact" defer to="#statusbar-layout">
       <div class="dock-layout-tools">
         <span
           v-if="collapsedCount && !maximized"
@@ -743,9 +743,11 @@ onBeforeUnmount(() => {
           <Icon name="minimize" :size="13" />{{ t("Restore layout") }}
         </button>
         <details ref="layoutMenu" class="dock-layout-menu" @keydown="layoutEscape">
-          <summary :title="t('Layout options')">
-            <Icon name="layout" :size="14" /><span>{{ t("Layout options") }}</span
-            ><Icon name="chevron" :size="11" />
+          <summary
+            :title="`${t('Layout options')} · ${t('Drag tabs to arrange · edges split · center stacks')}`"
+            :aria-label="t('Layout options')"
+          >
+            <Icon name="layout" :size="13" />
           </summary>
           <div class="dock-layout-options">
             <div class="dock-menu-label">{{ t("Layout presets") }}</div>
@@ -789,7 +791,7 @@ onBeforeUnmount(() => {
           </div>
         </details>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -808,7 +810,6 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 7px;
-  margin-left: auto;
   flex-shrink: 0;
 }
 .dock-adaptive-label {
@@ -834,20 +835,17 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 5px;
-  min-height: 25px;
-  padding: 2px 5px;
+  min-height: 20px;
+  padding: 1px 5px;
   border-radius: var(--radius-sm);
   list-style: none;
-  color: var(--ink-soft);
+  color: var(--muted);
   font-size: var(--text-xs);
   cursor: pointer;
   box-sizing: border-box;
 }
 .dock-layout-menu > summary::-webkit-details-marker {
   display: none;
-}
-.dock-layout-menu > summary > svg:last-child {
-  transform: rotate(-90deg);
 }
 .dock-layout-menu[open] > summary,
 .dock-layout-menu > summary:hover,
@@ -924,24 +922,6 @@ onBeforeUnmount(() => {
   min-height: 0;
   position: relative;
   overflow: hidden;
-}
-.dock-canvas-hint {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 27px;
-  color: var(--faint);
-  font-size: var(--text-xs);
-  line-height: 14px;
-  padding: 3px 1px 0;
-  box-sizing: border-box;
-}
-.dock-arrange-hint {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .dock-canvas-notice {
   display: flex;
@@ -1039,9 +1019,6 @@ onBeforeUnmount(() => {
 @media (max-width: 700px) {
   .dock-adaptive-label {
     display: none;
-  }
-  .dock-canvas-hint {
-    font-size: var(--text-xs);
   }
 }
 @media (pointer: coarse) {

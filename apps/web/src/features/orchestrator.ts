@@ -59,6 +59,9 @@ export interface Ticket {
   updated_at: string;
   start_error: string | null;
   last_report?: Report | null;
+  /** The newest report that handed the work over (`ready`), kept past later progress reports. */
+  delivery_report?: Report | null;
+  /** Its worker's last finished turn ended without a report; Tendly reminds it once on its own. */
   unreported?: boolean;
   /** What its worker does now: running, idle, waiting_for_approval, stopped… */
   activity?: string;
@@ -175,17 +178,14 @@ export const checkRequirement = (id: string, index: number, met: boolean) =>
 export const checkTicket = (id: string, index: number, met: boolean) =>
   post(`/tickets/${encodeURIComponent(id)}/acceptance/${index}`, { met });
 
-/** What waits for the person, most urgent first (docs/super-agent.md). */
-export type AttentionKind = "start_failed" | "question" | "approval" | "plan" | "ready" | "stuck" | "unreported";
-const ATTENTION_ORDER: readonly AttentionKind[] = [
-  "start_failed",
-  "question",
-  "approval",
-  "plan",
-  "ready",
-  "stuck",
-  "unreported",
-];
+/**
+ * What waits for the person, most urgent first (docs/super-agent.md). Only
+ * what the person has to act on: a failed start, a question, an approval, a
+ * plan, work to accept, a stuck worker. A worker whose turn ended without a
+ * report is not one: Tendly reminds it and the brain follows it up.
+ */
+export type AttentionKind = "start_failed" | "question" | "approval" | "plan" | "ready" | "stuck";
+const ATTENTION_ORDER: readonly AttentionKind[] = ["start_failed", "question", "approval", "plan", "ready", "stuck"];
 
 export interface AttentionItem {
   kind: AttentionKind;
@@ -195,18 +195,72 @@ export interface AttentionItem {
   text: string;
 }
 
+/** Whether a ticket's worker is in a turn now (or starting one). */
+export const isWorking = (ticket: Pick<Ticket, "activity">) =>
+  ticket.activity === "working" || ticket.activity === "starting";
+
 /** What a ticket needs from the person now, if anything. */
 export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
   if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
   const report = ticket.last_report;
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
-  if (ticket.stage === "review") return { kind: "ready", text: report?.summary ?? "" };
+  // Handed over, but the brain sent it back to work: nothing to accept until it hands over again.
+  if (ticket.stage === "review" && isWorking(ticket)) return undefined;
+  if (ticket.stage === "review")
+    return { kind: "ready", text: ticket.delivery_report?.summary ?? report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
   if (report?.state === "waiting") return { kind: "question", text: report.question ?? report.summary };
   if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
   if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };
-  if (ticket.unreported) return { kind: "unreported", text: report?.summary ?? "" };
   return undefined;
+}
+
+export type TicketTone = "wait" | "ask" | "danger" | "run" | "ok" | "idle";
+/** How a ticket's state reads in a row: a tone for its dot and text, and an English label to translate. */
+export interface TicketStatus {
+  tone: TicketTone;
+  label: string;
+  /** Whether it is one of the "for you" items. */
+  waiting: boolean;
+  /** Whether it counts as running in the drawer's filter. */
+  running: boolean;
+}
+const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string }> = {
+  start_failed: { tone: "danger", label: "Could not start" },
+  question: { tone: "ask", label: "Waiting for your answer" },
+  approval: { tone: "wait", label: "Waits for approval" },
+  plan: { tone: "wait", label: "Plan to approve" },
+  ready: { tone: "wait", label: "Waiting for your review" },
+  stuck: { tone: "danger", label: "Stuck" },
+};
+export function ticketStatus(ticket: Ticket): TicketStatus {
+  const need = ticketAttention(ticket);
+  if (need) return { ...ATTENTION_STATUS[need.kind], waiting: true, running: false };
+  const quiet = (label: string, tone: TicketTone = "idle") => ({ tone, label, waiting: false, running: false });
+  switch (ticket.stage) {
+    case "running":
+    case "review":
+      // A worker between turns that has not reported is idle, not "late": it is reminded on its own.
+      if (ticket.stage === "running" && ticket.unreported && !isWorking(ticket)) return quiet("Idle, no report");
+      return { tone: "run", label: "Running", waiting: false, running: true };
+    case "queued":
+      return quiet("Queued");
+    case "draft":
+      return quiet("Draft");
+    case "delivered":
+      return quiet("Delivered", "ok");
+    default:
+      return quiet("Cancelled");
+  }
+}
+
+/** Whitespace folded to one line: a summary is shown as one, the full text is a click away. */
+export const oneLine = (text: string | null | undefined) => (text ?? "").replace(/\s+/g, " ").trim();
+
+/** The line under a ticket: what needs the person, else what its worker last said. */
+export function ticketNote(ticket: Ticket): string {
+  if (ticket.start_error) return oneLine(ticket.start_error);
+  return oneLine(ticketAttention(ticket)?.text ?? ticket.last_report?.summary);
 }
 
 export function attention(views: readonly RequirementView[]): AttentionItem[] {
@@ -249,6 +303,7 @@ export function ticketOrder(tickets: readonly Ticket[]): Ticket[] {
   const rank = (ticket: Ticket) => {
     const need = ticketAttention(ticket);
     if (need) return ATTENTION_ORDER.indexOf(need.kind);
+    if (ticketStatus(ticket).running) return ATTENTION_ORDER.length;
     return (
       ATTENTION_ORDER.length + ["running", "queued", "draft", "review", "delivered", "cancelled"].indexOf(ticket.stage)
     );
@@ -394,4 +449,94 @@ export function acceptanceDetail(condition: Acceptance): string {
   if (condition.kind === "command") return condition.run ?? "";
   if (condition.kind === "file") return condition.path ?? "";
   return "";
+}
+
+export interface RequirementSummary {
+  count: number;
+  active: number;
+  draft: number;
+  label: string;
+  detail: string;
+  estimate: number | null;
+  segments: { stage: SegmentStage; count: number; share: number }[];
+}
+
+/**
+ * Single-line summary for the progress strip above the super agent's chat:
+ * empty state for 0, the requirement's own title for 1, and a compact count
+ * breakdown with aggregated progress for multiple open requirements.
+ */
+export function requirementSummary(
+  openViews: readonly RequirementView[],
+  t: (key: string, values?: Record<string, string | number>) => string,
+): RequirementSummary {
+  const count = openViews.length;
+  if (count === 0) {
+    return {
+      count: 0,
+      active: 0,
+      draft: 0,
+      label: t("No open requirements"),
+      detail: "",
+      estimate: null,
+      segments: [],
+    };
+  }
+  if (count === 1) {
+    const view = openViews[0];
+    const isDraft = view.requirement.status === "draft";
+    return {
+      count: 1,
+      active: isDraft ? 0 : 1,
+      draft: isDraft ? 1 : 0,
+      label: view.requirement.title,
+      detail: isDraft ? t("Draft") : `${Math.round(view.progress.estimate * 100)}%`,
+      estimate: isDraft ? null : view.progress.estimate,
+      segments: segments(view.progress),
+    };
+  }
+  let active = 0;
+  let draft = 0;
+  let totalTickets = 0;
+  let delivered = 0;
+  let weightedEstimate = 0;
+  let estimateWeight = 0;
+  const stages: Partial<Record<TicketStage, number>> = {};
+  for (const view of openViews) {
+    if (view.requirement.status === "draft") draft++;
+    else {
+      active++;
+      const weight = Math.max(1, view.progress.tickets);
+      weightedEstimate += view.progress.estimate * weight;
+      estimateWeight += weight;
+    }
+    totalTickets += view.progress.tickets;
+    delivered += view.progress.delivered;
+    for (const [stage, n] of Object.entries(view.progress.stages) as [TicketStage, number | undefined][]) {
+      if (n) stages[stage] = (stages[stage] ?? 0) + n;
+    }
+  }
+  const parts = [t("{count} requirements", { count })];
+  if (active > 0) parts.push(t("{count} in progress", { count: active }));
+  if (draft > 0) parts.push(t("{count} draft", { count: draft }));
+  const estimate = estimateWeight > 0 ? weightedEstimate / estimateWeight : null;
+  const aggregated: Progress = {
+    tickets: totalTickets,
+    delivered,
+    stages,
+    estimate: estimate ?? 0,
+    critical_path: [],
+    off_path: [],
+    acceptance: { met: 0, total: 0 },
+    requirement_acceptance: { met: 0, total: 0 },
+  };
+  return {
+    count,
+    active,
+    draft,
+    label: parts.join(" · "),
+    detail: estimate === null ? "" : `${Math.round(estimate * 100)}%`,
+    estimate,
+    segments: segments(aggregated),
+  };
 }
