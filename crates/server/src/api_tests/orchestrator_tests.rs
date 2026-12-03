@@ -1354,6 +1354,141 @@ async fn approved(f: &Fixture, token: &str, tickets: Value) -> (String, HashMap<
     (requirement, ids)
 }
 
+/// A local origin with an existing test branch that is one commit ahead of main.
+fn ticket_origin(f: &Fixture) -> PathBuf {
+    let repo = f.path.join("repo");
+    let origin = f.path.join("origin.git");
+    git(&f.path, &["init", "--bare", origin.to_str().unwrap()]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["switch", "-c", "test"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "test baseline"]);
+    git(&repo, &["push", "origin", "test", "main:other"]);
+    git(&repo, &["switch", "main"]);
+    git(&repo, &["update-ref", "-d", "refs/remotes/origin/test"]);
+    origin
+}
+
+fn revision(repo: &std::path::Path, name: &str) -> String {
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", name])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn rejected_push(repo: &std::path::Path, args: &[&str], reason: &str) {
+    let output = Command::new("git")
+        .arg("push")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains(reason),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn isolated_ticket_fetches_its_base_and_allows_only_authorized_fast_forward_pushes() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let repo = f.path.join("repo");
+    let origin = ticket_origin(&f);
+    let base = revision(&origin, "refs/heads/test");
+    let other = revision(&origin, "refs/heads/other");
+
+    std::fs::write(repo.join("fix.txt"), "a fix for test").unwrap();
+    git(&repo, &["add", "fix.txt"]);
+    git(&repo, &["commit", "-m", "fix on main"]);
+    let fix = revision(&repo, "HEAD");
+
+    let mut pick = ticket(&f, "pick", &[], "code");
+    pick["base"] = json!("origin/test");
+    pick["push_to"] = json!(["test"]);
+    let mut missing = ticket(&f, "missing", &[], "code");
+    missing["base"] = json!("origin/does-not-exist");
+    let (requirement, _) = approved(&f, &token, json!([missing, pick])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let missing = &view["tickets"][0];
+    assert_eq!(missing["stage"], "queued");
+    assert_eq!(missing["session_id"], Value::Null);
+    assert!(
+        missing["blocked"].as_str().is_some_and(|reason| {
+            reason.contains("origin/does-not-exist") && reason.contains("after fetch")
+        }),
+        "{view}"
+    );
+    let pick = &view["tickets"][1];
+    assert_eq!(pick["base"], "origin/test");
+    assert_eq!(pick["push_to"], json!(["test"]));
+    let worktree = PathBuf::from(pick["checkout_path"].as_str().unwrap());
+    assert_eq!(revision(&worktree, "HEAD"), base);
+    assert_eq!(revision(&repo, "HEAD"), fix);
+    git(&worktree, &["cherry-pick", &fix]);
+    let picked = revision(&worktree, "HEAD");
+    assert_eq!(revision(&worktree, "HEAD^"), base);
+
+    // A push with any unauthorized update is rejected as a whole.
+    rejected_push(
+        &worktree,
+        &["origin", "HEAD:test", "HEAD:other"],
+        "unauthorized branch",
+    );
+    assert_eq!(revision(&origin, "refs/heads/test"), base);
+    git(&worktree, &["push", "origin", "HEAD:test"]);
+    assert_eq!(revision(&origin, "refs/heads/test"), picked);
+    rejected_push(
+        &worktree,
+        &["--force", "origin", "HEAD^:test"],
+        "only fast-forward",
+    );
+    rejected_push(&worktree, &["origin", ":test"], "deletion is forbidden");
+    assert_eq!(revision(&origin, "refs/heads/test"), picked);
+    assert_eq!(revision(&origin, "refs/heads/other"), other);
+
+    // The policy belongs to the ticket worktree. The main checkout's hook path
+    // still lets its owner push an unrelated branch.
+    git(&repo, &["push", "origin", "HEAD:other"]);
+    assert_eq!(revision(&origin, "refs/heads/other"), fix);
+}
+
+#[tokio::test]
+async fn tickets_can_add_and_update_branch_options_before_start() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, _) =
+        approved(&f, &token, json!([ticket(&f, "first", &[], "conclusion")])).await;
+    let mut input = ticket(&f, "second", &["first"], "code");
+    input["base"] = json!("feature");
+    input["push_to"] = json!(["feature"]);
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement, "ticket": input }),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+    let added = view_of(&f, &requirement).await;
+    let added = &added["tickets"][1];
+    assert_eq!(added["base"], "feature");
+    assert_eq!(added["push_to"], json!(["feature"]));
+    let changed = agent_call(
+        &f, &token, "tendly_ticket",
+        json!({ "action": "update", "ticket_id": added["id"], "changes": { "base": "", "push_to": [] } }),
+    ).await;
+    assert_eq!(changed["isError"], false, "{changed}");
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][1]["base"], Value::Null);
+    assert_eq!(view["tickets"][1]["push_to"], json!([]));
+}
+
 /// The requirement's view once ticket `index` is held up.
 async fn wait_stalled(f: &Fixture, requirement: &str, index: usize) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1400,6 +1535,9 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     let second_id = second["id"].as_str().unwrap().to_owned();
     let mut quota = ticket(&f, "A", &[], "code");
     quota["task"] = json!("SIMULATE_QUOTA then do it");
+    ticket_origin(&f);
+    quota["base"] = json!("origin/test");
+    quota["push_to"] = json!(["test"]);
     let (requirement, ids) = approved(&f, &token, json!([quota])).await;
 
     // The client answers its turn with Antigravity's quota message: the
@@ -1523,6 +1661,8 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     assert_eq!(a["stage"], "running");
     assert_eq!(a["stall"], Value::Null);
     assert_eq!(a["endpoint_id"], second["id"]);
+    assert_eq!(a["base"], "origin/test");
+    assert_eq!(a["push_to"], json!(["test"]));
     assert_eq!(a["restarts"][0]["from_session_id"], old.to_string());
     assert_eq!(a["restarts"][0]["from_endpoint_id"], first["id"]);
     assert_eq!(a["restarts"][0]["to_endpoint_id"], second["id"]);
@@ -1557,7 +1697,8 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
                 .as_str()
                 .is_some_and(|t| t.starts_with("Ticket A: Ticket A")
                     && t.contains("take over")
-                    && t.contains("git status"))),
+                    && t.contains("git status")
+                    && t.contains("Authorized push targets on origin: test"))),
         "the new worker is told to pick up where the last stopped"
     );
     // The brain's sessions include the replaced worker.
@@ -2155,3 +2296,248 @@ async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_work
     assert_ne!(view["tickets"][0]["activity"], "waiting_for_approval");
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn ticket_model_and_effort_follow_the_endpoint_through_dispatch_and_restart() {
+    let (f, _, token, first, second) = stall_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_url = format!("http://{}", listener.local_addr().unwrap());
+    let catalog = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "data": [
+                    { "id": "fast", "supportedReasoningEfforts": ["low"] },
+                    { "id": "plain", "supportedReasoningEfforts": [] },
+                    { "id": "strong", "supportedReasoningEfforts": ["low", "high"] },
+                ] }))
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let configure = |id| {
+        let mut profile = f.state.store.get_endpoint_profile(id).unwrap().unwrap();
+        profile.endpoint_url = Some(endpoint_url.clone());
+        profile.model = Some("fast".into());
+        profile.effort = Some("low".into());
+        f.state.store.update_endpoint_profile(&profile).unwrap();
+    };
+    let spare: Uuid = second["id"].as_str().unwrap().parse().unwrap();
+    configure(spare);
+    let first: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    configure(first);
+    let clients = [
+        (
+            "codex",
+            first,
+            "strong",
+            "model_reasoning_effort=\"high\"",
+            None,
+        ),
+        (
+            "claude_code",
+            f.endpoint("claude_code"),
+            "strong",
+            "--effort",
+            Some("high"),
+        ),
+        (
+            "gemini",
+            f.endpoint("gemini"),
+            "strong",
+            "--effort",
+            Some("high"),
+        ),
+        (
+            "pi",
+            f.endpoint("pi"),
+            "tendly/strong",
+            "--thinking",
+            Some("high"),
+        ),
+    ];
+    let mut tickets = Vec::new();
+    for (provider, id, ..) in clients {
+        configure(id);
+        tickets.push(json!({
+            "key": provider, "title": provider, "task": "Do it", "provider": provider,
+            "endpoint_id": id, "deliverable": "conclusion", "model": "strong", "effort": "high",
+        }));
+    }
+    let mut invalid = tickets[0].clone();
+    invalid["model"] = json!("missing");
+    let rejected = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "plan", "title": "Invalid model", "tickets": [invalid],
+        }),
+    )
+    .await;
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    let error = rejected.to_string();
+    assert!(
+        error.contains("Available models: fast, plain, strong"),
+        "{error}"
+    );
+
+    let (requirement, ids) = approved(&f, &token, json!(tickets)).await;
+    let codex = &ids["codex"];
+    let update = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "update", "ticket_id": codex, "changes": { "model": "fast", "effort": "low" },
+        }),
+    )
+    .await;
+    assert_eq!(update["isError"], false, "{update}");
+    let invalid = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "update", "ticket_id": codex, "changes": { "model": "missing" },
+        }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true, "{invalid}");
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/tickets/{codex}/executor"),
+        json!({
+            "provider": "codex", "endpoint_id": first, "model": "strong", "effort": "high",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "add", "requirement_id": requirement, "ticket": {
+                "key": "defaults", "title": "Defaults", "task": "Do it", "provider": "codex",
+                "endpoint_id": spare, "deliverable": "conclusion",
+            }
+        }),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+
+    // Supply catalogs on loopback for any other profiles listed by the brain.
+    for profile in f.state.store.list_endpoint_profiles().unwrap() {
+        if profile.endpoint_url.is_none() {
+            configure(profile.id);
+        }
+    }
+    let listed = agent_call(&f, &token, "tendly_list", json!({"what": "endpoints"})).await;
+    assert_eq!(listed["isError"], false, "{listed}");
+    let listed = tool_text(&listed);
+    let entry = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == first.to_string())
+        .unwrap();
+    assert!(entry["models_fetched_at"].is_string());
+    assert_eq!(entry["models"][2]["efforts"], json!(["low", "high"]));
+    assert_eq!(entry["efforts"], json!(["low", "high"]));
+
+    // Free a slot after inspecting each non-Codex worker.
+    for (provider, _, model, effort_flag, effort_value) in clients {
+        crate::scheduler::pass(&f.state).await;
+        let ticket = f
+            .state
+            .store
+            .ticket(ids[provider].parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let session = f
+            .state
+            .store
+            .get_session(ticket.session_id.unwrap())
+            .unwrap()
+            .unwrap();
+        let args = crate::launch::prepare(&f.state, &session)
+            .await
+            .unwrap()
+            .args;
+        assert!(
+            args.windows(2).any(|pair| pair == ["--model", model]),
+            "{args:?}"
+        );
+        if let Some(value) = effort_value {
+            assert!(
+                args.windows(2).any(|pair| pair == [effort_flag, value]),
+                "{args:?}"
+            );
+        } else {
+            assert!(args.iter().any(|arg| arg == effort_flag), "{args:?}");
+        }
+        if provider != "codex" {
+            set_stage(&f, &json!(ticket.id), TicketStage::Delivered);
+        }
+    }
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let defaults = view["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "defaults")
+        .unwrap();
+    assert_eq!(defaults["model"], Value::Null);
+    assert_eq!(defaults["effort"], Value::Null);
+    assert_eq!(defaults["effective_model"], "fast");
+    assert_eq!(defaults["effective_effort"], "low");
+
+    let (status, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{codex}/restart"),
+        json!({
+            "endpoint_id": spare, "model": "fast", "effort": "low",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let restarted = &view["tickets"][0];
+    assert_eq!(restarted["model"], "fast");
+    assert_eq!(restarted["effort"], "low");
+    assert_eq!(restarted["effective_model"], "fast");
+    assert_eq!(restarted["effective_effort"], "low");
+    let restarted = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "restart", "ticket_id": codex, "model": "plain", "effort": "high" }),
+    )
+    .await;
+    assert_eq!(restarted["isError"], false, "{restarted}");
+    let view = view_of(&f, &requirement).await;
+    let plain = &view["tickets"][0];
+    assert_eq!(plain["model"], "plain");
+    assert_eq!(plain["effort"], "high");
+    assert_eq!(plain["effort_ignored"], true);
+    assert_eq!(plain["effective_effort"], "low");
+
+    let (status, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{codex}/restart"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let defaults = &view["tickets"][0];
+    assert_eq!(defaults["model"], Value::Null);
+    assert_eq!(defaults["effort"], Value::Null);
+    assert_eq!(defaults["effective_model"], "fast");
+    assert_eq!(defaults["effective_effort"], "low");
+    f.state.chats.shutdown().await;
+    catalog.abort();

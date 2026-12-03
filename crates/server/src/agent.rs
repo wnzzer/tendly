@@ -251,7 +251,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "tendly_list",
-            "List Tendly workspaces, sessions (metadata only), endpoint profiles, or installed agent clients.",
+            "List Tendly workspaces, sessions (metadata only), endpoint profiles, or installed agent clients. Endpoint entries include offered models, reasoning levels and the catalog fetch time.",
             json!({
                 "type": "object",
                 "properties": {
@@ -290,9 +290,18 @@ async fn list_tools(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let role = crate::agent_roles::role_of(&state, caller(&state, &headers)).await?;
+    let caller = caller(&state, &headers);
+    let role = crate::agent_roles::role_of(&state, caller).await?;
+    let mut instructions = crate::agent_roles::instructions_for(role).to_owned();
+    if role == Some(tendly_domain::AgentRole::Worker)
+        && let Caller::Session(id) = caller
+        && let Some(ticket) = db(&state, move |store| store.ticket_of_session(id)).await?
+    {
+        instructions.push_str("\n\n");
+        instructions.push_str(&crate::ticket_git::worker_policy(&ticket));
+    }
     Ok(Json(json!({
-        "instructions": crate::agent_roles::instructions_for(role),
+        "instructions": instructions,
         "tools": crate::agent_roles::tools_for(role, tools()),
     })))
 }
@@ -456,12 +465,14 @@ async fn checkout_view(
         })
         .map(|other| json!({ "id": other.id, "title": other.title, "status": other.status }))
         .collect();
-    let note = match (&session.checkout_base, shared.is_empty()) {
-        (Some(base), _) => format!(
+    let ticket = db(state, move |store| store.ticket_of_session(id)).await?;
+    let note = match (&session.checkout_base, shared.is_empty(), ticket.as_ref()) {
+        (Some(_), _, Some(ticket)) if !ticket.push_to.is_empty() => crate::ticket_git::worker_policy(ticket),
+        (Some(base), _, _) => format!(
             "An isolated task: this worktree and branch are yours alone, started from {base}. Commit your work here; the person reviews it and merges it into {base}."
         ),
-        (None, false) => "Other sessions work in this same directory and see every change you make. Do not switch branches, stash or rewrite history here.".to_owned(),
-        (None, true) => "No other session works in this directory now.".to_owned(),
+        (None, false, _) => "Other sessions work in this same directory and see every change you make. Do not switch branches, stash or rewrite history here.".to_owned(),
+        (None, true, _) => "No other session works in this directory now.".to_owned(),
     };
     Ok(json!({
         "directory": directory,
@@ -567,7 +578,18 @@ pub(crate) async fn list(
                 crate::accounts::list(axum::extract::State(state.clone())).await?;
             let mut listed = Vec::with_capacity(profiles.len());
             let judged = crate::endpoint_usability::all(state, &profiles).await?;
-            for profile in &profiles {
+            let choices = futures_util::future::join_all(profiles.iter().map(|profile| async {
+                if judged
+                    .get(&profile.id)
+                    .is_some_and(|usability| usability.usable())
+                {
+                    Some(crate::ticket_models::options(state, profile).await)
+                } else {
+                    None
+                }
+            }))
+            .await;
+            for (profile, choices) in profiles.iter().zip(choices) {
                 let mut view = endpoint_view(&state.state_dir, profile);
                 // Whether it can start a session now: a ticket or a spawn on
                 // one that cannot is refused or held (endpoint_usability.rs).
@@ -577,6 +599,16 @@ pub(crate) async fn list(
                     view["reason"] = fields["reason"].clone();
                     view["reason_text"] = fields["reason_text"].clone();
                 }
+                view["efforts"] = json!(
+                    choices
+                        .as_ref()
+                        .map_or_else(Vec::new, crate::ticket_models::Options::available_efforts)
+                );
+                let choices = json!(choices);
+                view["models"] = choices.get("models").cloned().unwrap_or_else(|| json!([]));
+                view["default_model"] = choices["default_model"].clone();
+                view["models_fetched_at"] = choices["fetched_at"].clone();
+                view["catalog_error"] = choices["catalog_error"].clone();
                 view["balance"] = crate::balances::summary(state, profile.id).await?;
                 view["quota"] = accounts
                     .iter()

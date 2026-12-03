@@ -101,3 +101,18 @@ Set `workspace` to a workspace name or id for each `tendly_ticket plan` or `add`
 Requirement-level `command` and `file` acceptance conditions each take their own `workspace` with the same selection rules. Each check runs at its named workspace root. Ticket-level checks use the ticket checkout.
 
 Use local ticket keys in `depends_on` or use ticket ids from `tendly_ticket get` to depend on another requirement's tickets. A dependency can cross workspace boundaries as long as both tickets belong to the same brain. Tendly dispatches the dependent ticket after the upstream ticket is delivered.
+
+
+### Choosing a ticket's model and thinking depth
+
+`tendly_list` with `what: "endpoints"` lists each usable endpoint's `models` (IDs, names and per-model `efforts`), the available `efforts` across those choices, and `models_fetched_at`. Discovery uses the same cached model catalog as ordinary sessions. A configured model list limits the choices. If discovery fails, the response includes `catalog_error` and retains the configured choices.
+
+Set optional `model` and `effort` on a `plan` or `add` ticket, in `update.changes`, or at the top level of `restart`. An unlisted model is rejected with the available IDs. Effort values are `low`, `medium`, `high`, `xhigh` and `max`. New tickets, endpoint changes and restarts use the destination endpoint's settings for omitted fields. For an update on the same endpoint, send an empty string to clear an override. A worker ignores the requested depth if its model exposes no depth control.
+
+Choose faster, cheaper models with low effort for mechanical tasks and stronger models with high effort for design, troubleshooting and merges.
+
+### Choosing a ticket's base and push targets
+
+For isolated tickets, `tendly_ticket plan`, `add` and `update.changes` accept `base` (a Git ref) and `push_to` (an array of existing branch names on `origin`). With a base, Tendly fetches before resolving the starting commit. A failed fetch or a missing base holds the ticket with a reason. Omit the base to start from the workspace's current local branch. To clear it before the worker starts, update it to an empty string. An empty `push_to` grants no push targets. The requirement API and `tendly_ticket get` show both fields. Restart keeps the worktree and push policy.
+
+To cherry-pick a fix into the test branch before testing, set `"base": "origin/test"` and `"push_to": ["test"]`. Tell the worker to run `git cherry-pick <sha>` in its worktree and stop and report if it conflicts. After a successful pick, it can run `git push origin HEAD:test` and hand off for testing. Pushes must be fast-forward updates to the named branches. Worker instructions forbid force options, deleting remote branches and bypassing Git hooks.
