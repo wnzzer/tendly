@@ -58,7 +58,7 @@ Anthropic 官方说明：未经批准，不允许第三方开发者为产品提�
 
 ## Gemini（Antigravity）：额度来自 `agy -p /quota`
 
-agy 自己管理 Google 登录；Tendly 只读 `antigravity-cli/antigravity-oauth-token` 里的邮箱判断是否已登录，不读 token。额度来自 `agy -p /quota` 的输出（每行「模型组 / 窗口 / 剩余百分比 / 重置时间」），取第一组（Gemini Models）的 5 小时与每周窗口；agy 对尚未开始的窗口报 `1970-01-01` 作为重置时间，按「没有重置时间」处理。这个查询不消耗模型额度。
+agy 自己管理 Google 登录；Tendly 只读 `antigravity-cli/antigravity-oauth-token` 里的邮箱判断是否已登录，不读 token。额度来自 `agy -p /quota` 的输出（每行「模型组 / 窗口 / 剩余百分比 / 重置时间」），取第一组（Gemini Models）的 5 小时与每周窗口；agy 对尚未开始的窗口报 `1970-01-01` 作为重置时间，按「没有重置时间」处理。这个查询不消耗模型额度，但每次都要联网做一次静默登录（约 5–8 秒）；本机到 Google 的网络偶发 TLS 握手超时时，agy 会超过 45 秒没有输出，此次查询记为失败并按退避重试，失败原因写进账号的 `error` 与 `quota_refresh.last_error`（排查时看 `~/.gemini/antigravity-cli/log/cli-*.log`）。
 
 ## 额度自动刷新、过旧标记与「已用尽」
 
