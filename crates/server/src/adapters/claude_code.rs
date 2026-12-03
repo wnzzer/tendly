@@ -182,11 +182,8 @@ impl ClientAdapter for ClaudeCode {
 
     // `--tools` names the built-in tools it keeps; MCP tools are not among
     // them, so the brain keeps Tendly's.
-    fn equip_role(&self, role: tendly_domain::AgentRole, args: &mut Vec<String>) {
-        args.extend([
-            "--append-system-prompt".to_owned(),
-            crate::agent_roles::preamble(role).to_owned(),
-        ]);
+    fn equip_role(&self, role: tendly_domain::AgentRole, prompt: &str, args: &mut Vec<String>) {
+        args.extend(["--append-system-prompt".to_owned(), prompt.to_owned()]);
         let builtin = match role {
             tendly_domain::AgentRole::Brain => Some(crate::agent_roles::BRAIN_READ_TOOLS),
             tendly_domain::AgentRole::Verifier => Some(crate::agent_roles::VERIFIER_TOOLS_BUILTIN),

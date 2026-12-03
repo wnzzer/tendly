@@ -122,3 +122,19 @@ To cherry-pick a fix into the test branch before testing, set `"base": "origin/t
 `tendly_list endpoints` 的 `below_reserve` 表示该端点是否低于保留线，`quota_reserve` 包含阈值、未知状态、提示及各窗口剩余和重置时间。选择 worker 端点时同时查看 `usable` 和 `below_reserve`。
 
 `tendly_ticket plan` 的 `warnings` 和 `add`、`update`、`restart` 的 `warning` 会提示低额度。工具接受这些选择，新 worker 等待额度恢复。已经运行的 worker 会继续执行，大脑收到提示后可用 `restart` 换端点并复用原工作树。
+
+### `tendly_note`
+
+A brain-only tool for preferences and decisions explicitly stated by the
+person or inferred by the brain and explicitly confirmed by the person.
+Omit `workspace_id` for global notes, or supply a registered workspace UUID
+for repository conventions.
+
+| Action | Additional arguments |
+| --- | --- |
+| `list` | None. Returns full records in the selected scope. |
+| `add` | `content` (one line), `reason`, `source` (`person` or `confirmed_inference`). |
+| `update` | The note `id` and the same fields as `add`. |
+| `remove` | The note `id`. |
+
+Use `list` for current values, including after a client compacts its history.

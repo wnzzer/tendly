@@ -48,6 +48,7 @@ mod model_probe;
 mod native_chat;
 mod native_config;
 mod native_history;
+mod notes;
 mod orchestrator;
 mod paths;
 mod peer_proxy;
@@ -486,6 +487,7 @@ fn router(state: AppState) -> Router {
         .merge(agent::routes())
         .merge(agent_roles::routes())
         .merge(orchestrator::routes())
+        .merge(notes::routes())
         .merge(activity::routes())
         .merge(conversations::routes())
         .merge(file_watch::routes())

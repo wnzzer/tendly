@@ -127,6 +127,7 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
             "tendly_balance",
             "tendly_endpoint",
             "tendly_list",
+            "tendly_note",
             "tendly_session",
             "tendly_status",
             "tendly_ticket",
@@ -784,4 +785,124 @@ async fn the_delivery_report_survives_later_progress_reports() {
         .unwrap()
         .unwrap();
     assert_eq!(delivery.summary, "Shipped the layout.");
+}
+
+#[tokio::test]
+async fn brain_notes_are_scoped_editable_and_injected_at_launch() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let store = &f.state.store;
+    let workspace = store
+        .create_workspace("notes", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let brain = store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "brain")
+        .unwrap();
+    let worker = store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "worker")
+        .unwrap();
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{}/role", brain.id),
+        json!({"role":"brain"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{}/role", worker.id),
+        json!({"role":"worker"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let token = running(&f, &brain).await;
+    let result = agent_call(&f, &token, "tendly_note", json!({
+        "action":"add","content":"Prefer warm colors","reason":"Consistent appearance","source":"person"
+    })).await;
+    assert_eq!(result["isError"], false, "{result}");
+    let created: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let (_, scoped) = call(
+        f.app(),
+        "POST",
+        "/api/notes",
+        json!({
+            "action":"add","workspace_id":workspace.id,"content":"Release from main",
+            "reason":"Release automation","source":"confirmed_inference"
+        }),
+    )
+    .await;
+    assert!(scoped["id"].is_string(), "{scoped}");
+    let brain_spec = launch::build(&f.state, &brain, f.path.join("repo")).unwrap();
+    let worker_spec = launch::build(&f.state, &worker, f.path.join("repo")).unwrap();
+    for phrase in ["Prefer warm colors", "Release from main"] {
+        assert!(brain_spec.args.iter().any(|arg| arg.contains(phrase)));
+        assert!(!worker_spec.args.iter().any(|arg| arg.contains(phrase)));
+    }
+
+    let neutral = store
+        .create_brain_directory(f.path.join("neutral").to_str().unwrap())
+        .unwrap();
+    let fresh_brain = store
+        .create_session(neutral.id, ProviderKind::Codex, "new brain")
+        .unwrap();
+    store
+        .set_session_role(fresh_brain.id, Some(AgentRole::Brain))
+        .unwrap();
+    let fresh_spec = launch::build(&f.state, &fresh_brain, f.path.join("repo")).unwrap();
+    let prompt = fresh_spec
+        .args
+        .iter()
+        .find(|arg| arg.starts_with("developer_instructions="))
+        .unwrap();
+    assert!(prompt.contains("Prefer warm colors"));
+    assert!(!prompt.contains("Release from main"));
+
+    let scoped_list = agent_call(
+        &f,
+        &token,
+        "tendly_note",
+        json!({
+            "action":"list", "workspace_id": workspace.id
+        }),
+    )
+    .await;
+    assert_eq!(tool_text(&scoped_list), json!([scoped]));
+
+    let (_, notes) = call(f.app(), "GET", "/api/notes", Value::Null).await;
+    assert_eq!(notes, json!([created]));
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        "/api/notes",
+        json!({
+            "action":"remove","id":scoped["id"]
+        }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (_, updated) = call(
+        f.app(),
+        "POST",
+        "/api/notes",
+        json!({
+            "action":"update","id":created["id"],"content":"Keep the dock palette",
+            "reason":"Personal preference","source":"person"
+        }),
+    )
+    .await;
+    assert_eq!(updated["content"], "Keep the dock palette");
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        "/api/notes",
+        json!({
+            "action":"remove","id":created["id"]
+        }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, notes) = call(f.app(), "GET", "/api/notes", Value::Null).await;
+    assert_eq!(notes, json!([]));
 }

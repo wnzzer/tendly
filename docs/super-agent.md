@@ -250,3 +250,24 @@ The slot count in the desktop ticket drawer and mobile ticket sheet expands the 
 归档会把超级 agent 从侧栏移到会话库的「已归档会话」，在那里可恢复。有运行中或排队中的工单时，可选「继续跑」或「全部取消后归档」。继续跑会让 worker 和队列正常推进。归档期间汇报仍会入账，自动投递会等到恢复。取消会停止对应的 worker。
 
 「删除会话…」会显示删除影响和涉及的工作树路径数量。确认永久删除后，Tendly 会停止 worker，并删除超级 agent、需求及工单账本。工作树、分支、未提交的改动及 worker 会话会保留。删除无法恢复。
+
+## Remembered preferences and decisions
+
+Global notes are shared by all brains on this Tendly host. Workspace notes
+store conventions for one registered repository. A note contains a one-line
+decision, its reason, its source and the time it was last edited. The brain
+records explicit preferences or decisions and inferences the person confirms.
+
+Open **Preferences → Super agent → Remembered preferences** to review, edit
+or delete global notes. Open **Workspace settings** from a workspace's menu
+to manage its notes.
+
+At launch, the brain receives global notes and notes for workspaces already
+associated with its ledger as part of its system instructions. If the records
+exceed 4 KiB of UTF-8 text, the instructions include short titles within that
+budget and point to `tendly_note list`. The launch snapshot is carried in
+Codex developer instructions or Claude Code's appended system prompt.
+Native compaction controls how the client carries those instructions forward.
+After a compaction, the brain can call `list` to get edits made since launch.
+It also uses `list` when starting work in a new workspace. Worker prompts
+contain only the notes the brain includes in the ticket.
