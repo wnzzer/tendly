@@ -339,6 +339,15 @@ const ticketTip = (ticket: Ticket) =>
   [ticket.task, `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`, branchOf(ticket)]
     .filter(Boolean)
     .join("\n");
+/** A cancelled ticket's worker is stopped; where the work it left stays. */
+function cancelledNote(ticket: Ticket) {
+  if (ticket.stage !== "cancelled" || !ticket.session_id) return "";
+  if (ticket.activity && ticket.activity !== "stopped") return t("Cancelled; its worker is still stopping");
+  const path = sessionOf(ticket)?.checkout_path ?? ticket.checkout_path;
+  return path
+    ? t("Worker stopped; its work directory is kept at {path}", { path })
+    : t("Worker stopped; its work stays in the workspace directory");
+}
 const branchOf = (ticket: Ticket) => sessionOf(ticket)?.checkout_branch ?? ticket.checkout_branch ?? "";
 const summary = computed(() => requirementSummary(open.value, t));
 
