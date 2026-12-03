@@ -48,6 +48,8 @@ test("important outcomes have short translated copy and actions matched to their
   const cases = [
     [{ stage: "review" }, "FIX2 等你验收", "验收", "clipboard"],
     [{ report: "blocked" }, "FIX2 受阻", "查看", "shield"],
+    [{ stall: "exited" }, "FIX2 受阻", "换端点", "shield"],
+    [{ stall: "quota" }, "FIX2 受阻：额度用尽", "换端点", "shield"],
     [{ report: "failed", quota: true }, "FIX2 受阻：额度用尽", "查看", "shield"],
     [{ stage: "queued", start_failed: true, quota: true }, "FIX2 受阻：额度用尽", "换端点", "shield"],
     [{ stage: "review", acceptance_failed: true }, "FIX2 验收失败", "查看", "close"],

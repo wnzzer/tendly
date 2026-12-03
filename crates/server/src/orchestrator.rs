@@ -1456,12 +1456,6 @@ async fn restart(
                 base: old.checkout_base.clone(),
             })
     });
-    let brain = crate::session_record(state, requirement.brain_session_id).await?;
-    let base = brain
-        .checkout_path
-        .is_some()
-        .then(|| brain.checkout_branch.clone())
-        .flatten();
     let mut next = ticket.clone();
     next.provider = provider;
     next.endpoint_id = Some(endpoint);
@@ -1491,15 +1485,14 @@ async fn restart(
         model: model.clone(),
         checkout: reused,
     };
-    let (brain_id, by) = (brain.id, by.to_owned());
-    let who = json!({ "kind": "session", "session_id": brain.id, "title": brain.title, "provider": brain.provider });
+    let (brain_id, by) = (requirement.brain_session_id, by.to_owned());
     let from = (ticket.session_id, ticket.provider, ticket.endpoint_id);
     let started = crate::agent_sessions::start_in(
         state,
         ticket.workspace_id,
         start,
-        base,
-        Some(who),
+        None,
+        None,
         |session| async move {
             db(state, move |store| {
                 store.set_session_role(session, Some(tendly_domain::AgentRole::Worker))?;
@@ -2783,7 +2776,7 @@ fn needs_person(
     start_failed: bool,
 ) -> bool {
     match ticket.stage {
-        TicketStage::Queued => start_failed || crate::scheduler::blocked(ticket.id).is_some(),
+        TicketStage::Queued => start_failed,
         TicketStage::Review => !matches!(activity, Some("working" | "starting")),
         TicketStage::Running if ticket.stall.is_some() => true,
         TicketStage::Running => {
@@ -2918,7 +2911,11 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                                 .is_some_and(|id| worker_quota_exhausted(&state, id));
                         let approvals = ticket_permissions(&state, ticket).await;
                         let has_approval = !approvals.is_empty();
-                        let start_error = crate::scheduler::start_error(ticket.id);
+                        let start_error = crate::scheduler::start_error(ticket.id).or_else(|| {
+                            (ticket.stage == TicketStage::Queued)
+                                .then(|| crate::scheduler::blocked(ticket.id))
+                                .flatten()
+                        });
                         if matches!(
                             ticket.stage,
                             TicketStage::Queued | TicketStage::Running | TicketStage::Review
@@ -2931,6 +2928,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                                 "key": ticket.key, "stage": ticket.stage, "activity": activity, "report": report_state,
                                 "start_failed": start_error.is_some(), "approvals": approvals,
                                 "worker_quota": worker_quota,
+                                "stall": ticket.stall.as_ref().map(|stall| stall.kind),
                                 "quota": start_error.as_deref().is_some_and(quota_error)
                                     || blocked_report.is_some_and(|report| quota_error(&report.summary) || report.detail.as_deref().is_some_and(quota_error)),
                                 "acceptance_failed": checks_failed(&ticket.acceptance) || ticket.acceptance.iter().any(|condition|

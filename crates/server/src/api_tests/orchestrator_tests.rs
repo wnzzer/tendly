@@ -1437,6 +1437,7 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
         .unwrap()
         .clone();
     assert_eq!(entry["waiting"], 1, "{entry}");
+    assert_eq!(entry["ticket_notices"][0]["stall"], "quota");
     assert_eq!(
         entry["running"], 0,
         "an endpoint hold leaves no running ticket"
@@ -2103,7 +2104,7 @@ async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
 async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_worker() {
     use super::conversation_tests::wait_event;
     let (f, brain, token, _, _) = stall_fixture().await;
-    let mut planned = ticket("AIR", &[], "code");
+    let mut planned = ticket(&f, "AIR", &[], "code");
     planned["task"] = json!("SIMULATE_APPROVAL");
     let (requirement, _) = approved(&f, &token, json!([planned])).await;
     crate::scheduler::pass(&f.state).await;

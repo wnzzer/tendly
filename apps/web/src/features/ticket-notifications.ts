@@ -1,6 +1,6 @@
 import { shallowRef, type InjectionKey, type Ref } from "vue";
 import { permissionKey, permissionTarget, type PermissionRequest } from "./chat-approvals";
-import type { BrainSummary, ReportState, RequirementStatus, TicketStage } from "./orchestrator";
+import type { BrainSummary, ReportState, RequirementStatus, StallKind, TicketStage } from "./orchestrator";
 
 export interface TicketNoticeState {
   approvals?: PermissionRequest[];
@@ -14,6 +14,7 @@ export interface TicketNoticeState {
   start_failed?: boolean;
   quota?: boolean;
   worker_quota?: boolean;
+  stall?: StallKind | null;
   acceptance_failed?: boolean;
   acceptance_running?: boolean;
 }
@@ -52,6 +53,7 @@ function ticketKind(ticket: TicketNoticeState): TicketUpdate["kind"] | undefined
   if (ticket.stage === "queued" && ticket.start_failed) return ticket.quota ? "endpointQuota" : "endpoint";
   if (ticket.stage !== "running" && ticket.stage !== "review") return;
   if (ticket.acceptance_failed) return "failed";
+  if (ticket.stall) return ticket.stall === "quota" ? "endpointQuota" : "endpoint";
   if (ticket.worker_quota) return "quota";
   if (ticket.report === "blocked" || ticket.report === "failed") return ticket.quota ? "quota" : "blocked";
   if (

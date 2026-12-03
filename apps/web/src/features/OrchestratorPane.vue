@@ -1141,6 +1141,18 @@ async function setUp() {
                 @decided="refreshApprovals"
               />
               <p v-if="ticketNote(selectedTicket)">{{ ticketNote(selectedTicket) }}</p>
+              <select
+                v-if="selectedTicket?.stall && restartOptions(selectedTicket).length"
+                class="orch-btn"
+                :aria-label="t('Continue on another endpoint')"
+                :disabled="!!busy"
+                @change="resumeOnEndpoint(selectedTicket, $event)"
+              >
+                <option value="" selected disabled>{{ t("Continue on another endpoint") }}</option>
+                <option v-for="profile in restartOptions(selectedTicket)" :key="profile.id" :value="profile.id">
+                  {{ providerLabel(profile.provider) }} · {{ profile.name }}
+                </option>
+              </select>
               <TicketExecutor
                 v-if="selectedTicket.stage === 'queued'"
                 :ticket="selectedTicket"

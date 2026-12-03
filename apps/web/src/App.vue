@@ -1479,8 +1479,9 @@ function ticketDecision(update: TicketUpdate) {
   ticketQueue.remove(update.id);
   void refreshBrains().catch(() => undefined);
 }
-watch(knownBrains, brains => {
-  if (!signedIn.value) return;
+// Wait for the saved canvas so an approval in its selected panel does not flash a toast.
+watch([knownBrains, loading], ([brains, bootstrapping]) => {
+  if (!signedIn.value || bootstrapping) return;
   const current = ticketUpdates(brains);
   const { channel, watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
   ticketQueue.reconcile(current, watchedBrain);
