@@ -87,6 +87,7 @@ jobs:
           key: >-
             release-v3-${{ matrix.target }}-${{ matrix.zig && format('{0}-{1}', env.ZIG_VERSION, env.ZIGBUILD_VERSION) || 'native' }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'crates/**/Cargo.toml') }}-${{ steps.dependencies.outputs.key }}
           cache-bin: false
+          lookup-only: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-if: ${{ github.ref_type == 'branch' }}
       - name: Plan build
         id: plan
@@ -216,19 +217,19 @@ jobs:
           publish_package() {
             local pkg="$1"
             local name="@wnzzer/${pkg}"
-            if [[ -z "$DRY_RUN" ]] && npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+            if [[ -z "$DRY_RUN" ]] && npm view "${name}@${VERSION}" version >/dev/null 2>&1 </dev/null; then
               echo "= ${name}@${VERSION} already published"
               return
             fi
             echo "+ publishing ${name}@${VERSION}"
-            npm publish "./dist-npm/${pkg}" --access public ${DRY_RUN:+--dry-run}
+            npm publish "./dist-npm/${pkg}" --access public ${DRY_RUN:+--dry-run} </dev/null
           }
 
           mapfile -t packages < dist-npm/publish-order.txt
           main_index=$(("${#packages[@]}" - 1))
           pids=()
           for pkg in "${packages[@]:0:main_index}"; do
-            publish_package "$pkg" </dev/null &
+            publish_package "$pkg" &
             pids+=("$!")
           done
           failed=0
@@ -239,7 +240,7 @@ jobs:
             echo "At least one platform package failed. Retry to publish missing packages." >&2
             exit 1
           fi
-          publish_package "${packages[main_index]}" </dev/null
+          publish_package "${packages[main_index]}"
 
   publish:
     needs: [check, build]

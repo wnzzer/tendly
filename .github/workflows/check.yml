@@ -15,6 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  CARGO_TERM_COLOR: always
   # Tests read panics, not a debugger: without debug info the compile and link
   # are faster and the cache below is a fraction of the size.
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -36,11 +37,11 @@ jobs:
           rustup set profile minimal
           rustc --version
       # Dependencies are most of every build and change rarely. Keyed on the
-      # lockfile and toolchain; saved from main only, so branches read it and
-      # do not each store their own.
+      # lockfile and toolchain. Manual release validation saves a branch-local
+      # copy on a miss so a repeat can exercise a warmed Check gate.
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') }}
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:

@@ -4,7 +4,7 @@ Building from source, the development loop and verification. Back to the [README
 
 ## Build from source (macOS / Linux / Windows)
 
-Requires Rust stable (1.89+), **Node.js 24+** and **pnpm 10.30.3**. `.nvmrc` / `.node-version` and CI use Node 24; an installed newer Node is also supported by the project engine range. Install Claude Code and/or Codex separately.
+Requires Rust via rustup (the repository pins the version in `rust-toolchain.toml`), **Node.js 24+** and **pnpm 10.30.3**. `.nvmrc` / `.node-version` and CI use Node 24; an installed newer Node is also supported by the project engine range. Install Claude Code and/or Codex separately.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -58,3 +58,34 @@ With the development frontend running, `http://127.0.0.1:5173/ui-preview.html` r
 Neither harness page is reachable from the built app: Vite only builds `index.html`, so `dist/` carries no copy of them. Verify layout claims by measuring the DOM (`getBoundingClientRect`, `scrollWidth > clientWidth`, a bounding-box check for escapes) rather than by describing a PNG.
 
 The existing 5173/8787 development installation has four user-owned active sessions; do not restart its backend or end those sessions merely to expose new capabilities. Use an explicitly separate state/database/port for feature previews (8788 is the designated preview port), and record what was actually verified there. Do not infer live OAuth success, a paid model turn, Linux deployment or mobile-device acceptance from compiled code, fixtures or the read-only preview.
+
+## Release
+
+Start on an up-to-date `main`. Update `[workspace.package].version` in `Cargo.toml`, run `cargo check --workspace --offline` to refresh the workspace versions in `Cargo.lock`, and review the lockfile diff. If the local Cargo cache lacks a dependency, fetch it before repeating the check. Preflight the version commit with the same checks the release gate runs:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm format:check
+pnpm build:web
+pnpm typecheck:bridge
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+pnpm test
+```
+
+Commit both Cargo files, create the tag for that commit, and push the commit and tag together. Replace the example version with the one in the manifest.
+
+```sh
+version=x.y.z
+git add Cargo.toml Cargo.lock
+git commit -m "Release ${version}"
+git tag "v${version}"
+git push --atomic origin HEAD:refs/heads/main "refs/tags/v${version}"
+```
+
+You can push immediately after preflight. The separate Check run on `main` can finish in parallel. Release runs its own three-platform Check on the tagged commit while building all five binaries. Both npm and GitHub Release wait for that Check and all builds to succeed, then start independently.
+
+If the Check or build fails before either destination publishes, delete the remote and local tag, fix the commit, rerun preflight, and tag and push the corrected commit. For example, with `version` still set, run `git push origin --delete "refs/tags/v${version}"` and `git tag -d "v${version}"`. If publication has started, keep the tag and rerun the failed jobs on the same commit. The npm job skips versions already in the registry and waits for all platform packages before publishing the main package.
+
+For Rust upgrades, change the pin in `rust-toolchain.toml` and land it on `main` ahead of the release. The push starts a cache-only build for each target. If a cache was evicted, `gh workflow run release.yml --ref main` can rebuild it. Manual runs build artifacts and exercise npm packaging with `--dry-run`.
