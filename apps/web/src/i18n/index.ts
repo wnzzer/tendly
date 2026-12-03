@@ -127,7 +127,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Type locally, explore tool cards, and resize the page. Send, approvals and endpoint changes are disabled.":
     "可以本地输入、展开工具卡片和调整页面大小。发送、审批与端点切换均已禁用。",
   "Show remaining quota in endpoint picker": "在端点选择中显示剩余额度",
-  "Profile created and set as the default endpoint in Preferences.": "端点已创建，并已设为首选项中的默认端点。",
   "Official quota reset completed.": "官方额度重置已完成。",
   "This reset credit was already redeemed. No new quota reset was performed.":
     "此次重置次数已使用，没有执行新的额度重置。",
@@ -184,12 +183,20 @@ export const zhCN: Readonly<Record<string, string>> = {
   Preferences: "首选项",
   "What a new session starts with. The new-session dialog and each session's own controls can still change it.":
     "新建会话时的默认设置。新建会话对话框和会话自己的控件仍然可以修改。",
-  "Default endpoint": "默认端点",
-  "Chosen in the new-session dialog, and used by one-click sessions.":
-    "新建会话对话框里默认选中它，一键新建会话也用它。",
-  "Last used": "上次使用的",
-  "The profile chosen before no longer exists; the last used one applies.":
-    "之前选的端点配置已不存在，将使用上次用过的。",
+  "No key saved": "没有保存密钥",
+  "Not configured · needs a separate sign-in": "未完成配置 · 需单独登录",
+  "Usage limit used up": "额度已用尽",
+  "Balance used up": "余额已用尽",
+  "None of {provider}'s endpoints can be used now. Fix one, or add another, in Endpoint profiles.":
+    "{provider} 的端点现在都不可用。请在端点配置里修好一个，或再添加一个。",
+  "Choose an endpoint. There is no default; the one you used last is chosen next time.":
+    "请选择一个端点。没有默认端点；下次会预选你这次用的。",
+  "Choose an endpoint": "选择端点",
+  "No endpoint chosen": "未选择端点",
+  "Endpoint unavailable": "端点不可用",
+  "Endpoint unavailable: {reason}": "端点不可用：{reason}",
+  "No endpoint · blank configuration needs a separate sign-in": "没有端点 · 空白配置需单独登录",
+  "Switch endpoint": "换端点",
   "Default thinking depth": "默认思考深度",
   "Only where the model offers it.": "仅在模型支持时生效。",
   "Deeper is slower and uses more of your quota.": "越深越慢，也更耗额度。",
@@ -1083,10 +1090,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "The backend returned an unreadable response. Check that the page and backend belong to the same Tendly instance.":
     "后端返回了无法读取的响应，请确认页面与后端连接的是同一个 Tendly 实例。",
   "Refreshing workspace data…": "正在刷新工作区数据…",
-  "Choose a session configuration": "请选择会话配置",
   "Isolated configuration · separate sign-in may be required": "独立配置 · 可能需要单独登录",
-  "Choose a configuration explicitly when several host accounts are available. No account will be selected silently.":
-    "存在多个宿主机配置，请明确选择；不会自动猜测要用哪个账号。",
   "This session will use {name} and its existing sign-in, if still valid.":
     "本会话将使用「{name}」，并复用其中仍有效的登录状态。",
   "Host configuration imported and selected for future new sessions in this browser. Existing sessions are unchanged.":

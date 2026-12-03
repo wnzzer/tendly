@@ -327,10 +327,7 @@ mod tests {
             mapping_basis: None,
         };
         assert_eq!(window_used(&window(Some(json!(1000))), 2000.0), None);
-        assert_eq!(
-            window_used(&window(Some(json!(3000))), 2000.0),
-            Some(100.0)
-        );
+        assert_eq!(window_used(&window(Some(json!(3000))), 2000.0), Some(100.0));
         assert_eq!(window_used(&window(None), 2000.0), Some(100.0));
     }
 }

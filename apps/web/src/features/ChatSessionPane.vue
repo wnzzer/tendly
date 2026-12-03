@@ -49,6 +49,7 @@ import ChipMenu from "./ChipMenu.vue";
 import ChatEffortChip from "./ChatEffortChip.vue";
 import ChatPermissionChip from "./ChatPermissionChip.vue";
 import ChatEndpointChoices from "./ChatEndpointChoices.vue";
+import { profileUsable, unusableReason } from "./profile-preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
 import ChatApprovalDock from "./ChatApprovalDock.vue";
@@ -413,6 +414,24 @@ const endpointName = computed(
     activeProfile.value?.name ??
     t(props.session.native_source_id ? "Original client configuration" : "Blank configuration · separate sign-in"),
 );
+/**
+ * Why this session's endpoint cannot run it, when it cannot: one it names
+ * that is no longer usable, or none at all (a blank home needing its own
+ * sign-in). Said in one line above the controls; clicking it opens the
+ * endpoint menu to switch (docs/endpoint-profiles.md).
+ */
+const endpointProblem = computed(() => {
+  if (isPreview.value || props.session.provider === "terminal") return "";
+  if (!props.session.endpoint_profile_id)
+    return props.session.native_source_id ? "" : t("No endpoint · blank configuration needs a separate sign-in");
+  const profile = matchingProfiles.value.find(item => item.id === props.session.endpoint_profile_id);
+  if (!profile || profileUsable(profile)) return "";
+  return t("Endpoint unavailable: {reason}", { reason: t(unusableReason(profile)) });
+});
+function openEndpointChoices() {
+  if (mobile.value) modelMenu.value?.toggle();
+  else endpointMenu.value?.toggle();
+}
 /** What this client's headless mode does differently from its terminal, said before the first message. */
 const chatNote = computed(() => agentClient(props.session.provider)?.chatNote);
 /** Whether Enter reaches the running turn, or waits for the next one. */
@@ -2826,6 +2845,16 @@ function keydown(event: KeyboardEvent) {
             </button>
           </li>
         </ul>
+        <button
+          v-if="endpointProblem"
+          type="button"
+          class="chat-endpoint-warning"
+          :disabled="!canOpenEndpoint"
+          @click="openEndpointChoices"
+        >
+          <Icon name="info" :size="13" /><span>{{ endpointProblem }}</span
+          ><strong>{{ t("Switch endpoint") }}</strong>
+        </button>
         <div class="chat-composer-controls">
           <input
             ref="fileInput"
@@ -3618,6 +3647,31 @@ function keydown(event: KeyboardEvent) {
 .chat-stop {
   background: var(--danger);
   font-size: var(--text-xl);
+}
+.chat-endpoint-warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font: inherit;
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.chat-endpoint-warning > span {
+  flex: 1;
+  min-width: 0;
+}
+.chat-endpoint-warning > strong {
+  flex: none;
+  font-weight: 600;
+  text-decoration: underline;
 }
 .chat-endpoint-confirm {
   padding: 12px;

@@ -6,11 +6,10 @@ import { sessionEffortOverride, sessionModelOverride } from "./native-profiles";
 import { effortLabel, modelEfforts } from "./reasoning-effort";
 import {
   PROFILE_CHOICE_REQUIRED,
-  PROFILE_NONE,
   isProfileSelectionValid,
-  preferredProfileSelection as rememberedSelection,
-  rememberProfileSelection,
+  preferredProfileSelection as lastUsedSelection,
 } from "./profile-preferences";
+import EndpointPicker from "./EndpointPicker.vue";
 import { loadPreferences, preferenceFor } from "./preferences";
 import { useI18n } from "../i18n";
 import { backendCapabilities } from "./backend-capabilities";
@@ -42,9 +41,12 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; created: [session: Session]; profiles: []; workspace: [workspace: Workspace] }>();
 const provider = ref<ProviderKind>(props.initialProvider ?? DEFAULT_CLIENT);
-/** Preferences choose the account and depth a new session starts with; the form can still change both. */
+/**
+ * There is no default endpoint: the form preselects the one this client last
+ * used while it is still usable, and otherwise waits for a choice.
+ */
 const preferredProfileSelection = (value: ProviderKind, profiles: typeof props.profiles) =>
-  rememberedSelection(value, profiles, undefined, preferenceFor(value)?.endpoint_profile_id);
+  lastUsedSelection(value, profiles, preferenceFor(value)?.last_endpoint_profile_id);
 const preferredEffort = () => preferenceFor(provider.value)?.effort ?? "";
 const title = ref(t("{provider} session", { provider: providerLabel(provider.value) }));
 const profileId = ref(preferredProfileSelection(provider.value, props.profiles)),
@@ -195,7 +197,9 @@ watch(
 );
 void loadPreferences().then(() => {
   if (busy.value) return;
-  if (!profileTouched.value) profileId.value = preferredProfileSelection(provider.value, props.profiles);
+  // Preselect the last-used endpoint once known, but never replace a valid choice already made.
+  if (!profileTouched.value && !validProfile.value)
+    profileId.value = preferredProfileSelection(provider.value, props.profiles);
   if (!effort.value) effort.value = selectedProfile.value?.effort ?? preferredEffort();
 });
 async function discover() {
@@ -280,7 +284,8 @@ async function create() {
         json("POST", { isolated: true, base: base.value, ...(branch ? { branch } : {}) }),
       );
     }
-    rememberProfileSelection(selectedProvider, selectedProfileId);
+    // The server remembered this endpoint as the client's last used.
+    void loadPreferences(true);
     emit("created", session);
   } catch (cause) {
     error.value = errorMessage(cause);
@@ -336,29 +341,20 @@ const dirty = computed(
           :placeholder="t('What are you working on?')"
       /></label>
       <template v-if="provider !== 'terminal'">
-        <div v-if="!available.length" class="inline-notice session-no-profile">
-          <span>{{
-            t(
-              "{provider} has no configuration yet. Link the account already signed in on this host, or add an endpoint, in Endpoint profiles.",
-              { provider: clientLabel(provider) },
-            )
-          }}</span><button type="button" class="text-button" :disabled="busy" @click="emit('profiles')">
-            {{ t("Open endpoint profiles") }}
-          </button>
-        </div>
-        <label v-else
-          >{{ t("Endpoint profile")
-          }}<select v-model="profileId" :disabled="busy" @change="profileTouched = true">
-            <option v-if="profileId === PROFILE_CHOICE_REQUIRED" :value="PROFILE_CHOICE_REQUIRED" disabled>
-              {{ t("Choose a session configuration") }}
-            </option>
-            <option v-for="profile in available" :key="profile.id" :value="profile.id">
-              {{ profile.name }} ·
-              {{
-                profile.native_config ? t("Host configuration · shared sign-in") : profile.model || t("default model")
-              }}
-            </option>
-          </select>
+        <div class="form-field">
+          <span>{{ t("Endpoint profile") }}</span><EndpointPicker
+            :model-value="profileId"
+            :profiles="available"
+            :client="clientLabel(provider)"
+            :disabled="busy"
+            @update:model-value="
+              id => {
+                profileId = id;
+                profileTouched = true;
+              }
+            "
+            @manage="emit('profiles')"
+          />
           <small v-if="nativeConfig" class="form-help">{{
             t("Shares sign-in with {path}", { path: nativeConfig.config_dir })
           }}</small>
@@ -366,14 +362,7 @@ const dirty = computed(
             >{{ selectedProfile.endpoint_url || t("Official endpoint") }} ·
             {{ t(selectedProfile.permission_mode) }}</small
           >
-        </label>
-        <p v-if="profileId === PROFILE_CHOICE_REQUIRED" class="inline-notice">
-          {{
-            t(
-              "Choose a configuration explicitly when several host accounts are available. No account will be selected silently.",
-            )
-          }}
-        </p>
+        </div>
         <div class="session-place">
           <span>{{ t("Works in") }}</span>
           <div class="session-place-options">
@@ -722,6 +711,18 @@ label > small.form-help {
 }
 .session-more[open] > summary .session-more-caret {
   transform: rotate(90deg);
+}
+.form-field {
+  display: grid;
+  gap: 6px;
+  color: var(--ink-soft);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.form-field > small {
+  font-weight: 400;
+  color: var(--muted);
+  font-size: var(--text-xs);
 }
 .session-more > .form-stack {
   margin-top: 12px;

@@ -76,7 +76,15 @@ export interface EndpointProfile {
   /** A live reference to native client configuration, not copied configuration contents. */
   native_config?: { source_id: string; config_dir: string; config_env?: string | null } | null;
   created_at: string;
+  /** From the endpoint list: whether it can start a session now. Absent from an older server: usable. */
+  usable?: boolean;
+  /** Why not, when it cannot. */
+  reason?: EndpointUnusableReason | null;
+  reason_text?: string | null;
 }
+
+/** Why an endpoint cannot start a session (endpoint_usability.rs). */
+export type EndpointUnusableReason = "no_key" | "incomplete" | "signed_out" | "quota_exhausted" | "balance_exhausted";
 
 /** One request header carrying an endpoint's key: `x-api-key: {key}`, `Authorization: Bearer {key}`, `X-Token: {key}`. */
 export interface KeyHeader { name: string; value: string }

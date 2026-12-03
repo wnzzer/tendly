@@ -227,7 +227,13 @@ async fn preferences_are_validated_per_provider_and_kept() {
         low["endpoint_profile_id"]
     );
     // A page that does not send it keeps it.
-    let (status, _) = call(f.app(), "PUT", "/api/preferences", json!({"claude_code":{"effort":"high"}})).await;
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/preferences",
+        json!({"claude_code":{"effort":"high"}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (_, preferences) = call(f.app(), "GET", "/api/preferences", Value::Null).await;
     assert_eq!(
@@ -270,7 +276,10 @@ async fn an_old_default_endpoint_becomes_the_last_used_only_when_usable() {
     );
     // And it is stored that way: the old field is gone for good.
     let stored = f.state.store.preferences().unwrap();
-    assert!(stored["codex"].get("endpoint_profile_id").is_none(), "{stored}");
+    assert!(
+        stored["codex"].get("endpoint_profile_id").is_none(),
+        "{stored}"
+    );
     assert_eq!(stored["codex"]["last_endpoint_profile_id"], json!(usable));
 }
 

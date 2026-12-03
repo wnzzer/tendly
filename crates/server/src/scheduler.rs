@@ -180,7 +180,13 @@ pub(crate) async fn endpoint_block(
     Ok(crate::endpoint_usability::of(state, &profile)
         .await?
         .0
-        .map(|reason| format!("Endpoint {} cannot be used: {}.", profile.name, reason.text())))
+        .map(|reason| {
+            format!(
+                "Endpoint {} cannot be used: {}.",
+                profile.name,
+                reason.text()
+            )
+        }))
 }
 
 /// Why a ticket's worker has not started, while it is being retried.

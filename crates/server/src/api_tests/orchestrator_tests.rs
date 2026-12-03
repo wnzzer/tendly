@@ -48,7 +48,10 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
 
     // Refused: a cycle, a key named twice, an unknown dependency, no tickets.
     for tickets in [
-        json!([ticket(&f, "A", &["B"], "code"), ticket(&f, "B", &["A"], "code")]),
+        json!([
+            ticket(&f, "A", &["B"], "code"),
+            ticket(&f, "B", &["A"], "code")
+        ]),
         json!([ticket(&f, "A", &[], "code"), ticket(&f, "A", &[], "file")]),
         json!([ticket(&f, "A", &["Z"], "code")]),
         json!([]),
@@ -124,7 +127,10 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
     let unnamed = agent_call(&f, &token, "tendly_ticket", json!({
         "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "task": "Look into it" } })).await;
     assert_eq!(unnamed["isError"], true, "{unnamed}");
-    assert!(unnamed.to_string().contains("names no endpoint_id"), "{unnamed}");
+    assert!(
+        unnamed.to_string().contains("names no endpoint_id"),
+        "{unnamed}"
+    );
     let changed = agent_call(&f, &token, "tendly_ticket", json!({
         "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "endpoint_id": f.endpoint("pi"), "task": "Look into it" } })).await;
     assert_eq!(changed["isError"], false, "{changed}");
@@ -173,7 +179,10 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
     .await;
     assert_eq!(code, StatusCode::OK, "{view}");
     assert_eq!(view["tickets"][3]["provider"], "codex");
-    assert_eq!(view["tickets"][3]["endpoint_id"], json!(f.endpoint("codex")));
+    assert_eq!(
+        view["tickets"][3]["endpoint_id"],
+        json!(f.endpoint("codex"))
+    );
 
     let (code, listed) = call(
         f.app(),
@@ -606,7 +615,10 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     )
     .await;
     assert_eq!(unnamed["isError"], true, "{unnamed}");
-    assert!(unnamed.to_string().contains("names no endpoint_id"), "{unnamed}");
+    assert!(
+        unnamed.to_string().contains("names no endpoint_id"),
+        "{unnamed}"
+    );
     let pi = f.endpoint("pi");
     let added = agent_call(
         &f,
@@ -706,7 +718,11 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
         json!({ "workspace_id": workspace.id }),
     )
     .await;
-    assert_eq!(code, StatusCode::BAD_REQUEST, "no default endpoint: {brain}");
+    assert_eq!(
+        code,
+        StatusCode::BAD_REQUEST,
+        "no default endpoint: {brain}"
+    );
     let (code, brain) = call(
         f.app(),
         "POST",

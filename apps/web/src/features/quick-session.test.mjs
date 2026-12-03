@@ -22,14 +22,27 @@ function storage(initial = {}) {
   return { getItem: key => map.get(key) ?? null, setItem: (key, value) => map.set(key, value), map };
 }
 
-test("a lone host account is created without asking, so one click is enough", () => {
-  const plan = planQuickSession("claude_code", [profile()], { structuredChat: true });
+test("the endpoint this client last used, still usable, is created without asking", () => {
+  const plan = planQuickSession("claude_code", [profile()], {
+    structuredChat: true,
+    lastProfileId: "11111111-1111-4111-8111-111111111111",
+  });
   assert.equal(plan.needsDialog, false);
   assert.equal(plan.body.provider, "claude_code");
   assert.equal(plan.body.endpoint_profile_id, "11111111-1111-4111-8111-111111111111");
   assert.equal(plan.body.interaction_mode, "structured");
   // Nothing is marked temporary unless it was asked for.
   assert.equal("ephemeral" in plan.body, false);
+});
+
+test("there is no default endpoint: without a last-used one, even a lone account opens the dialog", () => {
+  assert.equal(planQuickSession("claude_code", [profile()], {}).needsDialog, true);
+  // Nor is a last-used endpoint taken once it is no longer usable.
+  const spent = profile({ usable: false, reason: "quota_exhausted" });
+  assert.equal(
+    planQuickSession("claude_code", [spent], { lastProfileId: "11111111-1111-4111-8111-111111111111" }).needsDialog,
+    true,
+  );
 });
 
 test("several host accounts fall back to the dialog rather than picking one silently", () => {
@@ -98,16 +111,15 @@ test("the plain + button remembers the last provider and says which one it will 
   assert.equal(lastQuickProvider(denied), "terminal");
 });
 
-test("a default endpoint from Preferences settles several accounts without the dialog", () => {
+test("the last-used endpoint settles several accounts without the dialog", () => {
   const second = "22222222-2222-4222-8222-222222222222";
   const profiles = [profile(), profile({ id: second, name: "Second Claude" })];
-  const plan = planQuickSession("claude_code", profiles, { preferredProfileId: second });
+  const plan = planQuickSession("claude_code", profiles, { lastProfileId: second });
   assert.equal(plan.needsDialog, false);
   assert.equal(plan.body.endpoint_profile_id, second);
-  // A preference naming a profile that is gone is ignored, not trusted.
+  // One that is gone is ignored, not trusted.
   assert.equal(
-    planQuickSession("claude_code", profiles, { preferredProfileId: "33333333-3333-4333-8333-333333333333" })
-      .needsDialog,
+    planQuickSession("claude_code", profiles, { lastProfileId: "33333333-3333-4333-8333-333333333333" }).needsDialog,
     true,
   );
 });

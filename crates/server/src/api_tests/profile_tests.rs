@@ -34,12 +34,26 @@ async fn adding_an_endpoint_sets_no_default() {
 async fn the_list_marks_unusable_endpoints_and_creating_on_one_is_refused() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let workspace = register(&f).await;
-    let (_, blank) = call(f.app(), "POST", "/api/endpoint-profiles", json!({"name":"blank","provider":"codex"})).await;
+    let (_, blank) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"blank","provider":"codex"}),
+    )
+    .await;
     let (_, keyless) = call(f.app(), "POST", "/api/endpoint-profiles", json!({"name":"keyless","provider":"codex","endpoint_url":"https://example.test/v1","secret_ref":"env:TENDLY_SECRET_NEVER_SET"})).await;
     let usable = f.endpoint("codex");
     let (status, listed) = call(f.app(), "GET", "/api/endpoint-profiles", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    let row = |id: &Value| listed.as_array().unwrap().iter().find(|p| &p["id"] == id).unwrap().clone();
+    let row = |id: &Value| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| &p["id"] == id)
+            .unwrap()
+            .clone()
+    };
     assert_eq!(row(&blank["id"])["usable"], false);
     assert_eq!(row(&blank["id"])["reason"], "incomplete");
     assert_eq!(row(&keyless["id"])["usable"], false, "{listed}");
@@ -55,13 +69,36 @@ async fn the_list_marks_unusable_endpoints_and_creating_on_one_is_refused() {
         let (status, error) = call(f.app(), "POST", &path, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {error}");
     }
-    let (status, error) = call(f.app(), "POST", &path, json!({"title":"none","provider":"codex"})).await;
+    let (status, error) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"title":"none","provider":"codex"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(error.to_string().contains("endpoint_profile_id is required"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("endpoint_profile_id is required"),
+        "{error}"
+    );
     // A terminal takes none.
-    let (status, _) = call(f.app(), "POST", &path, json!({"title":"shell","provider":"terminal"})).await;
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"title":"shell","provider":"terminal"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = call(f.app(), "POST", &path, json!({"title":"ok","provider":"codex","endpoint_profile_id":usable})).await;
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"title":"ok","provider":"codex","endpoint_profile_id":usable}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     // A super agent the same way.
     for body in [
@@ -71,7 +108,13 @@ async fn the_list_marks_unusable_endpoints_and_creating_on_one_is_refused() {
         let (status, error) = call(f.app(), "POST", "/api/orchestrator/brains", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {error}");
     }
-    let (status, brain) = call(f.app(), "POST", "/api/orchestrator/brains", json!({"workspace_id":workspace,"provider":"codex","endpoint_profile_id":usable})).await;
+    let (status, brain) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({"workspace_id":workspace,"provider":"codex","endpoint_profile_id":usable}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{brain}");
 }
 

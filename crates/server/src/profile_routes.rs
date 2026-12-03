@@ -127,9 +127,7 @@ pub(super) async fn list_profiles(State(state): State<AppState>) -> Result<Json<
                 let mut view = serde_json::to_value(profile).unwrap_or_default();
                 if let (Some(view), Some(fields)) = (
                     view.as_object_mut(),
-                    judged
-                        .get(&profile.id)
-                        .map(|usability| usability.fields()),
+                    judged.get(&profile.id).map(|usability| usability.fields()),
                 ) && let Value::Object(fields) = fields
                 {
                     view.extend(fields);

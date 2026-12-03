@@ -440,7 +440,9 @@ async fn configuration(
             "Choose an endpoint profile to switch to; a session cannot switch to no endpoint",
         ));
     }
-    let switching = input.endpoint_profile_id.filter(|pid| Some(*pid) != session.endpoint_profile_id);
+    let switching = input
+        .endpoint_profile_id
+        .filter(|pid| Some(*pid) != session.endpoint_profile_id);
     if let Some(pid) = input.endpoint_profile_id {
         let profile = db(&state, move |s| s.get_endpoint_profile(pid))
             .await?

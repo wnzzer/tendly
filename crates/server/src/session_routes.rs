@@ -106,12 +106,9 @@ pub(super) async fn create_session(
         return Err(ApiError::bad("Profile and session providers must match"));
     }
     if input.provider != ProviderKind::Terminal {
-        let p = crate::endpoint_usability::require(
-            &state,
-            input.endpoint_profile_id,
-            input.provider,
-        )
-        .await?;
+        let p =
+            crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider)
+                .await?;
         let mut effective = p.environment.clone();
         effective.extend(input.environment.clone());
         environment::validate(&effective)?;
