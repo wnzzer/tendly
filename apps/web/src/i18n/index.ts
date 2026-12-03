@@ -2956,6 +2956,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Original task": "任务原文",
   "Work location": "工作位置",
   Properties: "属性",
+  Requirement: "需求",
+  "Critical path": "关键路径",
   Permissions: "权限",
   "Working directory": "工作目录",
   "Worker session": "Worker 会话",

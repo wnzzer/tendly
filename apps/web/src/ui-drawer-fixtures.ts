@@ -361,7 +361,11 @@ const mobile: Ticket[] = [
     effective_model: "claude-sonnet-4-6",
     last_report: { id: 22, state: "progress", summary: "左右滑动已能切换，正在调阻尼。", created_at: ago(2) },
   }),
-  ticket("M-3", "代码块横向滚动", "queued", { depends_on: ["t-M-2"], depends_on_keys: ["M-2"] }),
+  ticket("M-3", "代码块横向滚动", "queued", {
+    depends_on: ["t-M-2", "t-T-4"],
+    depends_on_keys: ["M-2", "T-4"],
+    acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+  }),
 ];
 const plan: Ticket[] = [
   ticket("P-1", "用量数据：按端点、按天汇总请求数与 token，落到 usage_daily 表", "draft", {
@@ -456,7 +460,24 @@ export const requirements: RequirementView[] = [
     ["T-4", "T-7", "T-8"],
     [cond("人在工单抽屉/详情里就能验收"), cond("超级 agent 能重命名、归档、删除")],
   ),
-  view("r-mobile", "手机端体验打磨", "active", mobile, ["M-2", "M-3"]),
+  view(
+    "r-mobile",
+    "手机端体验打磨",
+    "active",
+    mobile,
+    ["M-2", "M-3"],
+    [
+      cond("三个主题下手机截图都清楚", {
+        kind: "command",
+        run: "pnpm shots:mobile",
+        status: "failed",
+        checked_at: ago(50),
+        output: "Error: page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:5173/\n    at shots.mjs:12:14",
+      }),
+      cond("单手能完成切换会话和验收"),
+    ],
+    "手机上的终端、会话切换和代码块都要顺手：终端浮层不遮挡输入框，左右滑动切换会话，代码块能横向滚动而不撑破页面。",
+  ),
   view(
     "r-usage",
     "端点用量看板",

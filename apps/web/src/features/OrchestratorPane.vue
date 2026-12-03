@@ -7,6 +7,7 @@
  */
 import { SESSION_ACTIONS } from "./session-actions-context";
 import TicketDetails from "./TicketDetails.vue";
+import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { profileUsable } from "./profile-preferences";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
@@ -52,7 +53,6 @@ import {
   segments,
   since,
   ticketFileReference,
-  ticketNote,
   ticketAttention,
   ticketAcceptanceActions,
   ticketOrder,
@@ -124,7 +124,6 @@ const open = computed(() =>
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
 const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
 const endpointHolds = ref<EndpointHold[]>([]);
-const selectedTicket = computed(() => selected.value?.tickets.find(ticket => ticket.id === detailTicketId.value));
 const brainPermissions = computed(
   () => knownBrains.value.find(item => item.session.id === props.brainSessionId)?.approvals ?? [],
 );
@@ -239,13 +238,18 @@ async function saveTicketConfiguration(configuration: TicketConfiguration) {
   }
 }
 const sessionOf = (ticket: Ticket) => props.sessions.find(session => session.id === ticket.session_id);
+/** A session opens beside the drawer: the requirement's page, a modal, steps aside for it. */
 function openTicket(ticket: Ticket) {
   const session = sessionOf(ticket);
-  if (session) emit("openSession", session);
+  if (!session) return;
+  detailId.value = undefined;
+  emit("openSession", session);
 }
 function openVerifier(id: string) {
   const session = props.sessions.find(candidate => candidate.id === id);
-  if (session) emit("openSession", session);
+  if (!session) return;
+  detailId.value = undefined;
+  emit("openSession", session);
 }
 function openTicketFile(
   ticket: Ticket | undefined,
@@ -646,51 +650,6 @@ onMounted(() => {
 });
 onBeforeUnmount(() => observer?.disconnect());
 
-/** The overview's checklist: the requirement's own conditions, then each ticket's, marked with its key. */
-const checklist = computed(() => {
-  const view = selected.value;
-  if (!view) return [];
-  const reqEditable = view.requirement.status === "active";
-  return [
-    ...view.requirement.acceptance.map((condition, index) => ({
-      condition,
-      index,
-      target: "requirement" as const,
-      targetId: view.requirement.id,
-      key: "",
-      ticket: undefined as Ticket | undefined,
-      editable: reqEditable,
-      canRecheck: false,
-    })),
-    ...view.tickets
-      .filter(ticket => ticket.stage !== "cancelled")
-      .flatMap(ticket => {
-        const editable =
-          reqEditable && ticket.stage !== "draft" && ticket.stage !== "delivered" && ticket.stage !== "cancelled";
-        const firstAuto = ticket.acceptance.findIndex(c => c.kind === "command" || c.kind === "file");
-        return ticket.acceptance.map((condition, index) => ({
-          condition,
-          index,
-          target: "ticket" as const,
-          targetId: ticket.id,
-          key: ticket.key,
-          ticket,
-          editable,
-          canRecheck: editable && index === firstAuto,
-        }));
-      }),
-  ];
-});
-/** The checklist in groups: the requirement's own conditions, then each ticket's under its key and title. */
-const checklistGroups = computed(() => {
-  const groups: { key: string; title: string; items: typeof checklist.value }[] = [];
-  for (const item of checklist.value) {
-    const last = groups[groups.length - 1];
-    if (last && last.key === item.key) last.items.push(item);
-    else groups.push({ key: item.key, title: item.ticket?.title ?? t("Whole requirement"), items: [item] });
-  }
-  return groups;
-});
 const canRecheckSelectedRequirement = computed(
   () =>
     !!selected.value &&
@@ -1190,129 +1149,6 @@ async function setUp() {
             </div>
           </div>
 
-          <section v-if="selected" class="ov">
-            <div class="ov-h">
-              <span class="ov-title">{{ selected.requirement.title }}</span><span
-                class="ov-pct"
-                :title="t('estimated by stage')"
-                >{{ t("about") }} {{ Math.round(selected.progress.estimate * 100) }}%</span
-              ><button type="button" class="ov-close" :aria-label="t('Close')" @click="detailId = undefined">
-                <Icon name="close" :size="13" />
-              </button>
-            </div>
-            <span class="seg5 tall"
-              ><i
-                v-for="segment in barSegments(selected)"
-                :key="segment.stage"
-                :class="segment.stage"
-                :style="{ width: `${segment.share * 100}%` }"
-            /></span>
-            <div v-if="selected.requirement.status === 'done'" class="cp done">
-              ✓ {{ t("Done: every ticket delivered and every condition met") }}
-            </div>
-            <div v-else-if="selected.progress.critical_path.length" class="cp">
-              {{ t("Still to go") }}:
-              <template v-for="(key, index) in selected.progress.critical_path" :key="key"
-                ><b :class="{ now: index === 0 }">{{ key }}</b
-                ><span class="arr">→</span></template
-              ><b>{{ t("delivered") }}</b>
-              <div v-if="selected.progress.off_path.length" class="cp-off">
-                {{ t("{keys} off the critical path", { keys: selected.progress.off_path.join("、") }) }}
-              </div>
-            </div>
-            <div v-if="selectedTicket" class="ticket-focus">
-              <div class="tf-title">
-                <span :class="['dt', ticketStatus(selectedTicket).tone]" />
-                <strong>{{ selectedTicket.key }} {{ selectedTicket.title }}</strong>
-              </div>
-              <p class="tf-sub">
-                <span :class="['st', ticketStatus(selectedTicket).tone]">{{
-                  ticketStatusText(selectedTicket, t, now)
-                }}</span>
-                · {{ executorLine(selectedTicket) }}
-              </p>
-              <PermissionRequest
-                v-for="request in selectedTicket.approvals"
-                :key="permissionKey(request)"
-                :request="request"
-                :ticket-key="selectedTicket.key"
-                @decided="refreshApprovals"
-              />
-              <p v-if="ticketNote(selectedTicket)" class="tf-note">{{ ticketNote(selectedTicket) }}</p>
-              <div class="tf-act">
-                <TicketAcceptanceButton
-                  :ticket="selectedTicket"
-                  :disabled="!!busy"
-                  @accept="handleAccept(selectedTicket)"
-                />
-                <TicketAcceptanceButton
-                  :ticket="selectedTicket"
-                  :disabled="!!busy"
-                  force
-                  @accept="handleAccept(selectedTicket, true)"
-                />
-                <button
-                  type="button"
-                  class="small-button"
-                  :disabled="!!busy"
-                  @click="
-                    showTicket(
-                      selectedTicket.id,
-                      selectedTicket.stage === 'running' &&
-                        !!(selectedTicket.stall || selectedTicket.quota_reserve?.below_reserve),
-                    )
-                  "
-                >
-                  {{ t("Details") }}
-                </button>
-                <button
-                  v-if="sessionOf(selectedTicket)"
-                  type="button"
-                  class="small-button"
-                  @click="openTicket(selectedTicket)"
-                >
-                  {{ t("Open") }}
-                </button>
-              </div>
-            </div>
-            <div v-for="group in checklistGroups" :key="group.key" class="ac">
-              <h4 class="ac-h" :title="group.title">
-                <b v-if="group.key">{{ group.key }}</b>{{ group.title }}
-              </h4>
-              <AcceptanceCondition
-                v-for="item in group.items"
-                :key="`${item.target}:${item.targetId}:${item.index}`"
-                :condition="item.condition"
-                :editable="item.editable"
-                :can-recheck="item.canRecheck"
-                :busy="!!busy"
-                :now="now"
-                :open-file="refFor(item.ticket, item.condition.workspace)"
-                @check="toggleCondition(item, $event)"
-                @recheck="recheck(item.targetId)"
-                @open-verifier="openVerifier"
-              />
-            </div>
-            <div class="ov-f">
-              <span
-                >{{ t("Acceptance") }} {{ selected.progress.acceptance.met }}/{{
-                  selected.progress.acceptance.total
-                }}</span
-              ><span>{{ t("Started {time} ago", { time: since(selected.requirement.created_at, now) }) }}</span>
-              <button
-                v-if="canRecheckSelectedRequirement"
-                type="button"
-                class="ac-recheck ov-recheck"
-                :disabled="!!busy"
-                @click="
-                  act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))
-                "
-              >
-                {{ t("Recheck") }}
-              </button>
-            </div>
-          </section>
-
           <section
             v-for="view in open.filter(groupVisible)"
             :key="view.requirement.id"
@@ -1513,6 +1349,36 @@ async function setUp() {
     </template>
   </section>
   <Teleport to="body">
+    <RequirementDetails
+      v-if="selected"
+      :key="selected.requirement.id"
+      :view="selected"
+      :profiles="profiles"
+      :busy="!!busy"
+      :now="now"
+      :focus-id="detailTicketId"
+      :can-recheck="canRecheckSelectedRequirement"
+      :after="afterOf"
+      @close="detailId = undefined"
+      @open-ticket="showTicket"
+      @accept="acceptFromRow"
+      @approve="act(`approve:${selected.requirement.id}`, () => approveRequirement(selected!.requirement.id))"
+      @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
+    >
+      <template #acceptance>
+        <AcceptanceCondition
+          v-for="(condition, index) in selected.requirement.acceptance"
+          :key="index"
+          :condition="condition"
+          :editable="selected.requirement.status === 'active'"
+          :busy="!!busy"
+          :now="now"
+          :open-file="refFor(undefined, condition.workspace)"
+          @check="toggleCondition({ target: 'requirement', targetId: selected.requirement.id, index }, $event)"
+          @open-verifier="openVerifier"
+        />
+      </template>
+    </RequirementDetails>
     <TicketDetails
       v-if="ticketDetail"
       :key="`${ticketDetail.id}:${restartingTicket}`"
@@ -1616,37 +1482,6 @@ async function setUp() {
   z-index: 4;
   border: 0;
   background: color-mix(in srgb, var(--ink) 22%, transparent);
-}
-.ticket-focus {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-1);
-  margin-top: var(--space-2);
-  padding: var(--space-2) 0;
-  border-block: 1px solid var(--line);
-  font-size: var(--text-xs);
-  overflow-wrap: anywhere;
-}
-.tf-title {
-  display: grid;
-  grid-template-columns: 10px minmax(0, 1fr);
-  align-items: baseline;
-  gap: 7px;
-  font-size: var(--text-sm);
-}
-.tf-sub,
-.tf-note {
-  margin: 0 0 0 17px;
-  color: var(--faint);
-}
-.tf-note {
-  color: var(--ink-soft);
-}
-.tf-act {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1);
-  margin: var(--space-1) 0 0 9px;
 }
 .orch-main {
   position: relative;
@@ -2013,10 +1848,6 @@ async function setUp() {
   border-radius: var(--radius-xs);
   background: var(--fill);
 }
-.seg5.tall {
-  height: 8px;
-  margin-top: 7px;
-}
 .seg5.mini {
   width: 48px;
   height: 5px;
@@ -2197,123 +2028,9 @@ async function setUp() {
   overflow: auto;
   padding-bottom: 10px;
 }
-.ov {
-  margin: 4px 10px 6px;
-  padding: 10px 12px;
-  border-radius: var(--radius-lg);
-  background: var(--elevated);
-}
-.ov-h {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: var(--text-sm);
-  font-weight: 600;
-}
-.ov-close {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--faint);
-  cursor: pointer;
-}
-.ov-close:hover {
-  background: var(--fill);
-  color: var(--ink);
-}
-.ov-title {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.ov-pct {
-  flex: none;
-  margin-left: auto;
-  color: var(--muted);
-  font-size: var(--text-xs);
-  font-weight: 400;
-  white-space: nowrap;
-}
-.ov .seg5 {
-  width: 100%;
-}
-.cp {
-  padding: 6px 0 2px;
-  color: var(--ink-soft);
-  font-size: var(--text-xs);
-  line-height: 1.6;
-}
-.cp b {
-  color: var(--ink);
-  font-weight: 600;
-}
-.cp b.now {
-  color: var(--warn-ink);
-}
-.cp .arr {
-  margin: 0 3px;
-  color: var(--faint);
-}
-.cp.done {
-  color: var(--ok-ink);
-}
-.cp-off {
-  color: var(--muted);
-}
-.ac {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
-  margin-top: var(--space-2);
-  font-size: var(--text-xs);
-}
-.ac-h {
-  margin: 0;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: var(--text-xs);
-  font-weight: 400;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.ac-h b {
-  margin-right: 6px;
-  color: var(--ink-soft);
-  font-weight: 600;
-}
-.att-what :deep(.chat-file-ref),
 .sub :deep(.chat-file-ref) {
   padding: 0 4px;
   line-height: 1.25;
-}
-.ac-recheck {
-  flex: none;
-  padding: 0 5px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--ink-soft);
-  font: inherit;
-  font-size: var(--text-xs);
-  cursor: pointer;
-}
-.ac-recheck:hover:not(:disabled) {
-  border-color: var(--line-strong);
-  color: var(--ink);
-}
-.ac-recheck:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.ov-recheck {
-  margin-left: auto;
 }
 .ac-dismiss {
   border: 0;
@@ -2364,13 +2081,6 @@ async function setUp() {
 }
 .narrow .orch-link {
   height: 36px;
-}
-.ov-f {
-  display: flex;
-  gap: 12px;
-  margin-top: 8px;
-  color: var(--muted);
-  font-size: var(--text-xs);
 }
 .slots-paused {
   color: var(--warn-ink);
