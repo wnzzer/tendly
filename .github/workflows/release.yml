@@ -24,6 +24,9 @@ jobs:
     uses: ./.github/workflows/check.yml
 
   build:
+    env:
+      ZIG_VERSION: '0.14.1'
+      ZIGBUILD_VERSION: '0.24.1'
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -49,6 +52,30 @@ jobs:
           rustup set profile minimal
           rustc --version
           rustup target add ${{ matrix.target }}
+      - name: Fingerprint release dependencies
+        id: dependencies
+        shell: bash
+        run: |
+          # The runner supplies Node. Exclude workspace version bumps so a tag
+          # can use the cache warmed before its version commit.
+          node --input-type=module <<'JS' >> "$GITHUB_OUTPUT"
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+
+          const lock = readFileSync('Cargo.lock', 'utf8').replaceAll('\r\n', '\n');
+          const dependencyLock = lock.split(/(?=^\[\[package\]\]$)/m)
+            .map((section) => /^source = /m.test(section)
+              ? section
+              : section.replace(/^version = "[^"]+"$/m, 'version = "workspace"'))
+            .join('');
+          const manifest = readFileSync('Cargo.toml', 'utf8').replaceAll('\r\n', '\n');
+          const normalizedManifest = manifest.replace(
+            /(^\[workspace\.package\]\n[^[]*?^version = )"[^"]+"/m,
+            '$1"workspace"',
+          );
+          const hash = createHash('sha256').update(dependencyLock).update(normalizedManifest);
+          console.log(`key=${hash.digest('hex')}`);
+          JS
       # Main is visible to tags. Manual runs can also save on their own
       # branch so that a second run can validate an exact hit.
       - uses: Swatinem/rust-cache@v2
@@ -57,7 +84,8 @@ jobs:
           # Use the pinned compiler, independent of other Rust installations
           # on the runner image. Cargo still validates compilation fingerprints.
           add-rust-environment-hash-key: false
-          key: release-v2-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
+          key: >-
+            release-v3-${{ matrix.target }}-${{ matrix.zig && format('{0}-{1}', env.ZIG_VERSION, env.ZIGBUILD_VERSION) || 'native' }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'crates/**/Cargo.toml') }}-${{ steps.dependencies.outputs.key }}
           cache-bin: false
           save-if: ${{ github.ref_type == 'branch' }}
       - name: Plan build
@@ -82,12 +110,12 @@ jobs:
       - uses: mlugg/setup-zig@v2
         if: matrix.zig && steps.plan.outputs.build == 'true'
         with:
-          version: 0.14.1
+          version: ${{ env.ZIG_VERSION }}
           use-cache: false
       - uses: taiki-e/install-action@v2
         if: matrix.zig && steps.plan.outputs.build == 'true'
         with:
-          tool: cargo-zigbuild
+          tool: cargo-zigbuild@${{ env.ZIGBUILD_VERSION }}
 
       - name: Build
         if: steps.plan.outputs.build == 'true'
@@ -155,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tag="${GITHUB_REF_NAME#v}"
             if [ "$version" != "$tag" ]; then
               echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
@@ -163,7 +191,7 @@ jobs:
             fi
             echo "dry_run=" >> "$GITHUB_OUTPUT"
           else
-            echo "not a tag: building the packages and publishing nothing"
+            echo "dry run: building the packages and publishing nothing"
             echo "dry_run=--dry-run" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -215,7 +243,7 @@ jobs:
 
   publish:
     needs: [check, build]
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
       contents: write
     runs-on: ubuntu-latest
