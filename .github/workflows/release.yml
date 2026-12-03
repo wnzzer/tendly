@@ -5,17 +5,22 @@ name: Release
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths:
+      - '**/Cargo.lock'
+      - '**/Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  # The same check every push gets. Building does not wait for it, publishing
-  # does: a tag on a commit whose check failed (0.1.119, 0.1.120) used to ship
-  # anyway, because nothing here looked. The check is the shorter of the two,
-  # so the gate costs no time.
+  # The gate runs alongside builds for tags and manual validation.
   check:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     uses: ./.github/workflows/check.yml
 
   build:
@@ -39,37 +44,53 @@ jobs:
             os: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain and target
+        run: |
+          rustup set profile minimal
+          rustc --version
+          rustup target add ${{ matrix.target }}
+      # Main is visible to tags. Manual runs can also save on their own
+      # branch so that a second run can validate an exact hit.
+      - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
-          targets: ${{ matrix.target }}
+          # Use the pinned compiler, independent of other Rust installations
+          # on the runner image. Cargo still validates compilation fingerprints.
+          add-rust-environment-hash-key: false
+          key: release-v2-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
+          cache-bin: false
+          save-if: ${{ github.ref_type == 'branch' }}
+      - name: Plan build
+        id: plan
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: echo 'build=true' >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@v6
+        if: steps.plan.outputs.build == 'true'
       - uses: actions/setup-node@v7
+        if: steps.plan.outputs.build == 'true'
         with:
           node-version: 24
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      # The binary embeds apps/web/dist. Building it first is what makes the
-      # released executable a complete one rather than a server with no pages.
-      - run: pnpm build:web
+      - if: steps.plan.outputs.build == 'true'
+        run: pnpm --filter '@tendly/web...' install --frozen-lockfile
+      # The binary embeds apps/web/dist.
+      - if: steps.plan.outputs.build == 'true'
+        run: pnpm build:web
 
-      # musl links SQLite's bundled C, so these targets need a C cross compiler.
-      # zig is one, for every target, without a per-arch toolchain to install.
+      # musl links SQLite's bundled C and needs a C cross compiler.
       - uses: mlugg/setup-zig@v2
-        if: matrix.zig
+        if: matrix.zig && steps.plan.outputs.build == 'true'
         with:
           version: 0.14.1
-      # Per target. A tag's own cache is visible to that tag alone, so this is
-      # saved by the dry run from main and read by the release that follows.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          use-cache: false
       - uses: taiki-e/install-action@v2
-        if: matrix.zig
+        if: matrix.zig && steps.plan.outputs.build == 'true'
         with:
           tool: cargo-zigbuild
 
       - name: Build
+        if: steps.plan.outputs.build == 'true'
         shell: bash
         run: |
           if [ "${{ matrix.zig }}" = "true" ]; then
@@ -79,6 +100,7 @@ jobs:
           fi
 
       - name: Package
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
@@ -96,13 +118,16 @@ jobs:
           ls -la
 
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         with:
           name: ${{ matrix.target }}
           path: dist/*
+          compression-level: 0
           if-no-files-found: error
 
   npm:
     name: npm
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: [check, build]
     # Runs on workflow_dispatch too, publishing nothing. Putting a package on
     # the registry cannot be undone — unpublishing is allowed only briefly and
@@ -160,32 +185,39 @@ jobs:
           # everything except whether the credential works, and the first real
           # answer would arrive on a tag. Also catches the token's expiry.
           npm whoami </dev/null
-          # Read the list up front rather than piping it into the loop: npm
-          # inherits stdin, and a command that reads any of it swallows the
-          # packages still to come, publishing a partial release quietly. The
-          # names are a fixed [a-z0-9-] set, so word splitting is exact here,
-          # and unlike mapfile this runs on the bash 3.2 a macOS check would use.
-          packages=$(cat dist-npm/publish-order.txt)
-          for pkg in $packages; do
-            name="@wnzzer/${pkg}"
-            if npm view "${name}@${VERSION}" version >/dev/null 2>&1 </dev/null; then
+          publish_package() {
+            local pkg="$1"
+            local name="@wnzzer/${pkg}"
+            if [[ -z "$DRY_RUN" ]] && npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
               echo "= ${name}@${VERSION} already published"
-              continue
+              return
             fi
             echo "+ publishing ${name}@${VERSION}"
-            # ./ is load-bearing: "dist-npm/tendly-darwin-arm64" matches npm's
-            # owner/repo GitHub shorthand, so a bare path is fetched over ssh
-            # instead of published, failing with a public-key error about a
-            # repository nobody named.
-            npm publish "./dist-npm/${pkg}" --access public $DRY_RUN </dev/null
+            npm publish "./dist-npm/${pkg}" --access public ${DRY_RUN:+--dry-run}
+          }
+
+          mapfile -t packages < dist-npm/publish-order.txt
+          main_index=$(("${#packages[@]}" - 1))
+          pids=()
+          for pkg in "${packages[@]:0:main_index}"; do
+            publish_package "$pkg" </dev/null &
+            pids+=("$!")
           done
-          echo "processed $(echo "$packages" | wc -l | tr -d " ") packages at ${VERSION} ${DRY_RUN}"
-
-
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          if (( failed )); then
+            echo "At least one platform package failed. Retry to publish missing packages." >&2
+            exit 1
+          fi
+          publish_package "${packages[main_index]}" </dev/null
 
   publish:
     needs: [check, build]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       # Full history and tags: the notes are the commits since the last release.
