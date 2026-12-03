@@ -224,8 +224,6 @@
     var(--bg) 55%,
     var(--bg-accent) 100%
   );
-  --backdrop-art: url("./assets/backdrop.svg");
-  --backdrop-art-opacity: 0.4;
 
   --teal: var(--accent);
   --teal-soft: var(--accent-soft);
@@ -424,7 +422,6 @@
   --shade: #141c26;
   --grain-opacity: 0;
   --backdrop-glow: linear-gradient(var(--bg), var(--bg));
-  --backdrop-art-opacity: 0;
   --ink: #1b212b;
   --ink-soft: #5d6878;
   --muted: #5d6878;
@@ -487,7 +484,6 @@
       radial-gradient(1200px 680px at -6% -10%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 60%),
       radial-gradient(1000px 600px at 106% 110%, color-mix(in srgb, var(--violet) 8%, transparent), transparent 58%),
       linear-gradient(180deg, var(--bg), var(--bg-accent));
-    --backdrop-art-opacity: 0.55;
     --code-line: #1e2226;
     --ink: #e6eaef;
     --ink-soft: #aab4bf;
@@ -545,7 +541,6 @@
     radial-gradient(1200px 680px at -6% -10%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 60%),
     radial-gradient(1000px 600px at 106% 110%, color-mix(in srgb, var(--violet) 8%, transparent), transparent 58%),
     linear-gradient(180deg, var(--bg), var(--bg-accent));
-  --backdrop-art-opacity: 0.55;
   --code-line: #1e2226;
   --ink: #e6eaef;
   --ink-soft: #aab4bf;
