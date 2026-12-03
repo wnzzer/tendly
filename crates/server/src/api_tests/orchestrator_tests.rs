@@ -28,9 +28,9 @@ async fn brain_with_token(f: &Fixture) -> (Session, String) {
     (brain, token)
 }
 
-fn ticket(key: &str, depends_on: &[&str], deliverable: &str) -> Value {
+fn ticket(f: &Fixture, key: &str, depends_on: &[&str], deliverable: &str) -> Value {
     json!({ "key": key, "title": format!("Ticket {key}"), "task": "Do it", "provider": "codex",
-            "deliverable": deliverable, "depends_on": depends_on })
+            "endpoint_id": f.endpoint("codex"), "deliverable": deliverable, "depends_on": depends_on })
 }
 
 /// Move a ticket as the scheduler will, until it exists.
@@ -48,9 +48,9 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
 
     // Refused: a cycle, a key named twice, an unknown dependency, no tickets.
     for tickets in [
-        json!([ticket("A", &["B"], "code"), ticket("B", &["A"], "code")]),
-        json!([ticket("A", &[], "code"), ticket("A", &[], "file")]),
-        json!([ticket("A", &["Z"], "code")]),
+        json!([ticket(&f, "A", &["B"], "code"), ticket(&f, "B", &["A"], "code")]),
+        json!([ticket(&f, "A", &[], "code"), ticket(&f, "A", &[], "file")]),
+        json!([ticket(&f, "A", &["Z"], "code")]),
         json!([]),
     ] {
         let refused = agent_call(
@@ -71,10 +71,10 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
             "action": "plan", "title": "Onboarding", "goal": "Guide new writers",
             "acceptance": [{ "label": "Reads well", "kind": "person", "met": true }],
             "tickets": [
-                ticket("A", &[], "code"),
-                ticket("B", &["A"], "code"),
-                ticket("C", &["A"], "conclusion"),
-                ticket("D", &["B", "C"], "file"),
+                ticket(&f, "A", &[], "code"),
+                ticket(&f, "B", &["A"], "code"),
+                ticket(&f, "C", &["A"], "conclusion"),
+                ticket(&f, "D", &["B", "C"], "file"),
             ],
         }),
     )
@@ -120,20 +120,18 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
     )
     .await;
     assert_eq!(looped["isError"], true);
-    let changed = agent_call(&f, &token, "tendly_ticket", json!({
+    // A new client needs its own endpoint named: there is no default.
+    let unnamed = agent_call(&f, &token, "tendly_ticket", json!({
         "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "task": "Look into it" } })).await;
+    assert_eq!(unnamed["isError"], true, "{unnamed}");
+    assert!(unnamed.to_string().contains("names no endpoint_id"), "{unnamed}");
+    let changed = agent_call(&f, &token, "tendly_ticket", json!({
+        "action": "update", "ticket_id": id_of("C"), "changes": { "provider": "pi", "endpoint_id": f.endpoint("pi"), "task": "Look into it" } })).await;
     assert_eq!(changed["isError"], false, "{changed}");
 
     // The person picks who runs a ticket before it starts: a client and one
-    // of its endpoints, or its default; an endpoint of another client is refused.
-    let (code, profile) = call(
-        f.app(),
-        "POST",
-        "/api/endpoint-profiles",
-        json!({"name":"Claude","provider":"claude_code"}),
-    )
-    .await;
-    assert_eq!(code, StatusCode::CREATED, "{profile}");
+    // of its endpoints, always named; an endpoint of another client is refused.
+    let profile = json!(f.endpoint("claude_code"));
     let executor = |id: &Value| {
         format!(
             "/api/orchestrator/tickets/{}/executor",
@@ -165,13 +163,17 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
         json!({ "provider": "codex" }),
     )
     .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "no default endpoint: {view}");
+    let (code, view) = call(
+        f.app(),
+        "PUT",
+        &executor(&id_of("D")),
+        json!({ "provider": "codex", "endpoint_id": f.endpoint("codex") }),
+    )
+    .await;
     assert_eq!(code, StatusCode::OK, "{view}");
     assert_eq!(view["tickets"][3]["provider"], "codex");
-    assert_eq!(
-        view["tickets"][3]["endpoint_id"],
-        Value::Null,
-        "its default"
-    );
+    assert_eq!(view["tickets"][3]["endpoint_id"], json!(f.endpoint("codex")));
 
     let (code, listed) = call(
         f.app(),
@@ -295,7 +297,7 @@ async fn cancelling_leaves_delivered_work_and_closes_the_rest() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let (_, token) = brain_with_token(&f).await;
     let planned = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
-        "action": "plan", "title": "Small", "tickets": [ticket("A", &[], "external"), ticket("B", &[], "code")],
+        "action": "plan", "title": "Small", "tickets": [ticket(&f, "A", &[], "external"), ticket(&f, "B", &[], "code")],
     })).await);
     let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
     let a = planned["tickets"][0]["id"].clone();
@@ -440,7 +442,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             "tendly_ticket",
             json!({
                 "action": "plan", "title": "Fix", "goal": "It works",
-                "tickets": [ticket("A", &[], "code"), ticket("B", &["A"], "conclusion")],
+                "tickets": [ticket(&f, "A", &[], "code"), ticket(&f, "B", &["A"], "conclusion")],
             }),
         )
         .await,
@@ -594,8 +596,8 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     );
     assert_eq!(view["tickets"][1]["checkout_path"], Value::Null);
 
-    // A ticket that cannot start says why and stays queued.
-    let added = agent_call(
+    // Every ticket names its endpoint: one without is refused, saying so.
+    let unnamed = agent_call(
         &f,
         &token,
         "tendly_ticket",
@@ -603,7 +605,22 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
                 "ticket": { "key": "C", "title": "Docs", "task": "Write", "provider": "pi", "deliverable": "file" } }),
     )
     .await;
+    assert_eq!(unnamed["isError"], true, "{unnamed}");
+    assert!(unnamed.to_string().contains("names no endpoint_id"), "{unnamed}");
+    let pi = f.endpoint("pi");
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement,
+                "ticket": { "key": "C", "title": "Docs", "task": "Write", "provider": "pi", "endpoint_id": pi, "deliverable": "file" } }),
+    )
+    .await;
     assert_eq!(added["isError"], false, "{added}");
+    // Its endpoint then stops being usable: a blank home, nothing to sign in with.
+    let mut profile = f.state.store.get_endpoint_profile(pi).unwrap().unwrap();
+    profile.environment.clear();
+    f.state.store.update_endpoint_profile(&profile).unwrap();
     // Paused, the scheduler does not even try: no start, no error.
     let (code, set) = call(
         f.app(),
@@ -617,6 +634,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][2]["stage"], "queued");
     assert_eq!(view["tickets"][2]["start_error"], Value::Null, "{view}");
+    assert_eq!(view["tickets"][2]["blocked"], Value::Null, "{view}");
     let (code, set) = call(
         f.app(),
         "PUT",
@@ -626,13 +644,32 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     .await;
     assert_eq!(code, StatusCode::OK, "{set}");
     assert_eq!(set["paused"], false);
+    // A ticket whose endpoint cannot run it is held, saying why, and never
+    // started on it.
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][2]["stage"], "queued");
+    assert_eq!(view["tickets"][2]["session_id"], Value::Null);
     assert!(
-        view["tickets"][2]["start_error"]
+        view["tickets"][2]["blocked"]
             .as_str()
-            .is_some_and(|error| error.contains("no endpoint profile")),
+            .is_some_and(|why| why.contains("cannot be used") && why.contains("not configured")),
+        "{view}"
+    );
+    // One planned before endpoints were required still reads, and is held
+    // until someone chooses, not started on a default.
+    let c: Uuid = view["tickets"][2]["id"].as_str().unwrap().parse().unwrap();
+    let mut old = f.state.store.ticket(c).unwrap().unwrap();
+    old.endpoint_id = None;
+    f.state.store.update_ticket(&old).unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][2]["stage"], "queued");
+    assert_eq!(view["tickets"][2]["endpoint_id"], Value::Null);
+    assert!(
+        view["tickets"][2]["blocked"]
+            .as_str()
+            .is_some_and(|why| why.contains("No endpoint chosen")),
         "{view}"
     );
     f.state.chats.shutdown().await;
@@ -669,6 +706,14 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
         json!({ "workspace_id": workspace.id }),
     )
     .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "no default endpoint: {brain}");
+    let (code, brain) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({ "workspace_id": workspace.id, "endpoint_profile_id": f.endpoint("claude_code") }),
+    )
+    .await;
     assert_eq!(code, StatusCode::CREATED, "{brain}");
     assert_eq!(brain["provider"], "claude_code");
     assert_eq!(brain["interaction_mode"], "structured");
@@ -685,7 +730,7 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
         f.app(),
         "POST",
         "/api/orchestrator/brains",
-        json!({ "workspace_id": workspace.id, "title": "  Docs  " }),
+        json!({ "workspace_id": workspace.id, "title": "  Docs  ", "endpoint_profile_id": f.endpoint("claude_code") }),
     )
     .await;
     assert_eq!(code, StatusCode::CREATED, "{second}");
@@ -830,6 +875,7 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
                     "title": "Matrix",
                     "task": "Verify checks",
                     "provider": "codex",
+                    "endpoint_id": f.endpoint("codex"),
                     "deliverable": "file",
                     "isolated": false,
                     "acceptance": checks,
@@ -1045,6 +1091,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
                         "title": "Build",
                         "task": "Produce artifact",
                         "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
                         "deliverable": "code",
                         "acceptance": [
                             { "label": "Artifact cmd", "kind": "command", "run": WT_DONE_CHECK },
@@ -1058,6 +1105,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
                         "title": "Followup",
                         "task": "Use artifact",
                         "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
                         "deliverable": "conclusion",
                         "depends_on": ["A"],
                     },

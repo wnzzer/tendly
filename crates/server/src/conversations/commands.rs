@@ -432,6 +432,15 @@ async fn configuration(
     }
     let model = input.model.filter(|s| !s.trim().is_empty());
     let effort = input.effort.filter(|s| !s.trim().is_empty());
+    // No switching to "no endpoint" -- a blank home with no sign-in. A
+    // session that never had one (loaded from the client's own history, or
+    // made before endpoints were required) keeps running as it is.
+    if input.endpoint_profile_id.is_none() && session.endpoint_profile_id.is_some() {
+        return Err(ApiError::bad(
+            "Choose an endpoint profile to switch to; a session cannot switch to no endpoint",
+        ));
+    }
+    let switching = input.endpoint_profile_id.filter(|pid| Some(*pid) != session.endpoint_profile_id);
     if let Some(pid) = input.endpoint_profile_id {
         let profile = db(&state, move |s| s.get_endpoint_profile(pid))
             .await?
@@ -440,6 +449,10 @@ async fn configuration(
             return Err(ApiError::bad("Choose an endpoint for the same CLI"));
         }
         crate::providers::validate_profile(&profile)?;
+        // Moving to another endpoint: only to one that can run it now.
+        if switching.is_some() {
+            crate::endpoint_usability::refuse_unusable(&state, &profile).await?;
+        }
         if let Some(reference) = &profile.native_config {
             // A model and a depth are launch choices the client still resolves
             // against its own account, so an official account accepts them —
@@ -477,6 +490,9 @@ async fn configuration(
         return Err(ApiError::conflict(
             "The session must be idle or stopped before changing its endpoint",
         ));
+    }
+    if let Some(pid) = switching {
+        crate::preferences::remember_endpoint(&state, session.provider, pid).await;
     }
     state.chats.publish(id, snapshot(&state, id).await?);
     Ok(Json(session_record(&state, id).await?))

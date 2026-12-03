@@ -185,7 +185,7 @@ async fn workspace_file_git_layout_workflow() {
         f.app(),
         "POST",
         &format!("{base}/sessions"),
-        json!({"provider":"claude_code","title":"On a branch"}),
+        json!({"provider":"claude_code","title":"On a branch","endpoint_profile_id":f.endpoint("claude_code")}),
     )
     .await;
     let sid = session["id"].as_str().unwrap().to_owned();

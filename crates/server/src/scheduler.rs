@@ -141,6 +141,48 @@ fn failed<T>(use_it: impl FnOnce(&mut HashMap<TicketId, Failed>) -> T) -> T {
     )
 }
 
+/// Queued tickets held back because their endpoint cannot run them: why.
+/// Looked at again on every pass, so a key saved, an account signed in or a
+/// quota reset lets the ticket start without anyone touching it.
+static BLOCKED: Mutex<Option<HashMap<TicketId, String>>> = Mutex::new(None);
+
+fn blocked_map<T>(use_it: impl FnOnce(&mut HashMap<TicketId, String>) -> T) -> T {
+    use_it(
+        BLOCKED
+            .lock()
+            .expect("blocked tickets")
+            .get_or_insert_with(HashMap::new),
+    )
+}
+
+/// Why a queued ticket is held instead of started, if it is.
+pub fn blocked(ticket: TicketId) -> Option<String> {
+    blocked_map(|all| all.get(&ticket).cloned())
+}
+
+/// Why this ticket's endpoint cannot start its worker now, if it cannot.
+/// There is no default endpoint: a ticket planned before endpoints were
+/// required, without one, waits for the person to choose.
+pub(crate) async fn endpoint_block(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<Option<String>, ApiError> {
+    let Some(id) = ticket.endpoint_id else {
+        return Ok(Some(
+            "No endpoint chosen. Choose a usable endpoint for this ticket.".to_owned(),
+        ));
+    };
+    let Some(profile) = db(state, move |store| store.get_endpoint_profile(id)).await? else {
+        return Ok(Some(
+            "Its endpoint no longer exists. Choose another endpoint for this ticket.".to_owned(),
+        ));
+    };
+    Ok(crate::endpoint_usability::of(state, &profile)
+        .await?
+        .0
+        .map(|reason| format!("Endpoint {} cannot be used: {}.", profile.name, reason.text())))
+}
+
 /// Why a ticket's worker has not started, while it is being retried.
 pub fn start_error(ticket: TicketId) -> Option<String> {
     failed(|all| all.get(&ticket).map(|failed| failed.error.clone()))
@@ -225,6 +267,13 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             }) {
                 continue;
             }
+            // Never started on an endpoint that cannot run it: held, saying why.
+            if let Some(reason) = endpoint_block(state, ticket).await? {
+                tracing::info!(ticket = %ticket.id, "held: {reason}");
+                blocked_map(|all| all.insert(ticket.id, reason));
+                continue;
+            }
+            blocked_map(|all| all.remove(&ticket.id));
             if start(state, &requirement, ticket.id).await? {
                 total += 1;
                 *by_requirement.entry(id).or_default() += 1;

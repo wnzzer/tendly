@@ -99,13 +99,19 @@ pub(super) async fn create_session(
     if input.provider == ProviderKind::Terminal && model.is_some() {
         return Err(ApiError::bad("Terminal sessions do not use a model"));
     }
-    if let Some(pid) = input.endpoint_profile_id {
-        let p = db(&state, move |s| s.get_endpoint_profile(pid))
-            .await?
-            .ok_or_else(|| ApiError::missing("Profile"))?;
-        if p.provider != input.provider || input.provider == ProviderKind::Terminal {
-            return Err(ApiError::bad("Profile and session providers must match"));
-        }
+    // There is no default endpoint: an agent session names a usable one, or
+    // it is refused here rather than started in a blank home with no sign-in
+    // (endpoint_usability.rs). A terminal takes none.
+    if input.provider == ProviderKind::Terminal && input.endpoint_profile_id.is_some() {
+        return Err(ApiError::bad("Profile and session providers must match"));
+    }
+    if input.provider != ProviderKind::Terminal {
+        let p = crate::endpoint_usability::require(
+            &state,
+            input.endpoint_profile_id,
+            input.provider,
+        )
+        .await?;
         let mut effective = p.environment.clone();
         effective.extend(input.environment.clone());
         environment::validate(&effective)?;
@@ -151,6 +157,21 @@ pub(super) async fn create_session(
             .await?,
         ),
     ))
+}
+
+/// `POST /api/workspaces/{id}/sessions`: a session the person starts, whose
+/// endpoint is then what its client's next form preselects.
+pub(super) async fn create_session_route(
+    State(state): State<AppState>,
+    Path(id): Path<WorkspaceId>,
+    Json(input): Json<CreateSession>,
+) -> Result<(StatusCode, Json<Session>)> {
+    let (status, Json(session)) =
+        create_session(State(state.clone()), Path(id), Json(input)).await?;
+    if let Some(profile) = session.endpoint_profile_id {
+        preferences::remember_endpoint(&state, session.provider, profile).await;
+    }
+    Ok((status, Json(session)))
 }
 
 /// Open the conversation a structured session owns in a real terminal client.
@@ -511,7 +532,7 @@ pub(super) async fn send_message(
 /// The routes this module serves.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/workspaces/{id}/sessions", post(create_session))
+        .route("/api/workspaces/{id}/sessions", post(create_session_route))
         .route("/api/sessions", get(list_sessions))
         .route(
             "/api/sessions/{id}",

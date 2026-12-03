@@ -73,13 +73,13 @@ pub fn tool_definition() -> Value {
             "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) },
             "deliverable": { "type": "string", "enum": ["code", "file", "conclusion", "external"], "description": "What it hands over. Default code." },
             "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Keys of tickets in the same requirement that must be delivered first." },
-            "endpoint_id": { "type": "string", "description": "Endpoint profile for its client, chosen by balance (tendly_list endpoints). Default: the person's default." },
+            "endpoint_id": { "type": "string", "description": "Required. Endpoint profile for its client: one tendly_list endpoints shows as usable, chosen by balance or quota. A ticket without one is refused." },
             "model": { "type": "string" },
             "isolated": { "type": "boolean", "description": "A worktree and branch of its own. Default true for code." },
             "scope": { "type": "array", "items": { "type": "string" }, "description": "Paths it expects to change." },
             "acceptance": acceptance
         },
-        "required": ["key", "title", "task", "provider"]
+        "required": ["key", "title", "task", "provider", "endpoint_id"]
     });
     tool(
         "tendly_ticket",
@@ -218,24 +218,23 @@ fn provider(name: &str) -> Result<ProviderKind, ApiError> {
         .ok_or_else(|| ApiError::bad(format!("provider must be {}", ProviderKind::agent_names())))
 }
 
+/// A ticket's endpoint: named, for its client, and usable now. There is no
+/// default endpoint to fall back on (endpoint_usability.rs).
 async fn check_endpoint(
     state: &AppState,
     endpoint: Option<Uuid>,
     provider: ProviderKind,
+    key: &str,
 ) -> Result<(), ApiError> {
-    let Some(id) = endpoint else { return Ok(()) };
-    let profile = db(state, move |store| store.get_endpoint_profile(id))
-        .await?
-        .ok_or_else(|| ApiError::bad(format!("No endpoint profile {id}")))?;
-    if profile.provider != provider {
+    if endpoint.is_none() {
         return Err(ApiError::bad(format!(
-            "Endpoint {} is for {}, not {}",
-            profile.name,
-            profile.provider.label(),
+            "Ticket {key} names no endpoint_id. Every ticket needs one: pick a usable {} endpoint from tendly_list endpoints.",
             provider.label()
         )));
     }
-    Ok(())
+    crate::endpoint_usability::require(state, endpoint, provider)
+        .await
+        .map(|_| ())
 }
 
 /// A new ticket from what the plan says, its dependencies already resolved.
@@ -251,7 +250,7 @@ async fn new_ticket(
     bounded("title", &input.title, TITLE_LIMIT)?;
     bounded("task", &input.task, TASK_LIMIT)?;
     let provider = provider(&input.provider)?;
-    check_endpoint(state, input.endpoint_id, provider).await?;
+    check_endpoint(state, input.endpoint_id, provider, input.key.trim()).await?;
     let deliverable = input.deliverable.unwrap_or(Deliverable::Code);
     let now = Utc::now();
     Ok(Ticket {
@@ -454,6 +453,12 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
     view["start_error"] = json!(crate::scheduler::start_error(ticket.id));
+    // Held because its endpoint cannot run it (or it names none): why.
+    view["blocked"] = json!(
+        (ticket.stage == TicketStage::Queued)
+            .then(|| crate::scheduler::blocked(ticket.id))
+            .flatten()
+    );
     view["depends_on_keys"] = json!(
         ticket
             .depends_on
@@ -799,9 +804,10 @@ async fn update(
         bounded("task", &task, TASK_LIMIT)?;
         ticket.task = task;
     }
+    let executor_changed = changes.provider.is_some() || changes.endpoint_id.is_some();
     if let Some(name) = changes.provider {
         ticket.provider = provider(&name)?;
-        // An endpoint is for one client.
+        // An endpoint is for one client: a new client needs its own named.
         if changes.endpoint_id.is_none() {
             ticket.endpoint_id = None;
         }
@@ -809,7 +815,9 @@ async fn update(
     if let Some(endpoint) = changes.endpoint_id {
         ticket.endpoint_id = Some(endpoint);
     }
-    check_endpoint(state, ticket.endpoint_id, ticket.provider).await?;
+    if executor_changed {
+        check_endpoint(state, ticket.endpoint_id, ticket.provider, &ticket.key).await?;
+    }
     if let Some(deliverable) = changes.deliverable {
         if changes.acceptance.is_none() && deliverable != ticket.deliverable {
             ticket.acceptance = Acceptance::defaults(deliverable);
@@ -1006,7 +1014,7 @@ async fn cancel_ticket_route(
 #[serde(deny_unknown_fields)]
 struct ExecutorInput {
     provider: String,
-    /// None: the person's default endpoint for that client.
+    /// Required: there is no default endpoint.
     #[serde(default)]
     endpoint_id: Option<Uuid>,
 }
@@ -1028,7 +1036,7 @@ async fn set_executor(
         )));
     }
     let provider = provider(&input.provider)?;
-    check_endpoint(&state, input.endpoint_id, provider).await?;
+    check_endpoint(&state, input.endpoint_id, provider, &ticket.key).await?;
     if provider != ticket.provider {
         ticket.model = None;
     }
@@ -2318,10 +2326,11 @@ async fn create_brain(
             input.provider.label()
         )));
     }
-    let endpoint = match input.endpoint_profile_id {
-        Some(id) => id,
-        None => crate::agent_sessions::default_endpoint(&state, input.provider).await?,
-    };
+    // Named, and usable now: there is no default endpoint to fall back on.
+    let endpoint =
+        crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider)
+            .await?
+            .id;
     let title = input
         .title
         .as_deref()
@@ -2344,5 +2353,6 @@ async fn create_brain(
         store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))
     })
     .await?;
+    crate::preferences::remember_endpoint(&state, input.provider, endpoint).await;
     Ok((axum::http::StatusCode::CREATED, Json(json!(session))))
 }

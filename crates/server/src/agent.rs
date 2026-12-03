@@ -543,8 +543,17 @@ pub(crate) async fn list(
             let axum::Json(accounts) =
                 crate::accounts::list(axum::extract::State(state.clone())).await?;
             let mut listed = Vec::with_capacity(profiles.len());
+            let judged = crate::endpoint_usability::all(state, &profiles).await?;
             for profile in &profiles {
                 let mut view = endpoint_view(&state.state_dir, profile);
+                // Whether it can start a session now: a ticket or a spawn on
+                // one that cannot is refused or held (endpoint_usability.rs).
+                if let Some(usability) = judged.get(&profile.id) {
+                    let fields = usability.fields();
+                    view["usable"] = fields["usable"].clone();
+                    view["reason"] = fields["reason"].clone();
+                    view["reason_text"] = fields["reason_text"].clone();
+                }
                 view["balance"] = crate::balances::summary(state, profile.id).await?;
                 view["quota"] = accounts
                     .iter()

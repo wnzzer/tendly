@@ -26,6 +26,7 @@ mod conversations;
 mod daemon;
 mod directories;
 mod embedded;
+mod endpoint_usability;
 mod environment;
 mod file_routes;
 mod file_search;

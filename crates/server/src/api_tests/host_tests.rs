@@ -149,7 +149,7 @@ async fn preferences_are_validated_per_provider_and_kept() {
     for bad in [
         json!({"codex":{"permission":"plan"}}),
         json!({"claude_code":{"effort":"extreme"}}),
-        json!({"claude_code":{"endpoint_profile_id":Uuid::new_v4()}}),
+        json!({"claude_code":{"last_endpoint_profile_id":Uuid::new_v4()}}),
     ] {
         assert_ne!(
             call(f.app(), "PUT", "/api/preferences", bad).await.0,
@@ -170,13 +170,13 @@ async fn preferences_are_validated_per_provider_and_kept() {
             f.app(),
             "PUT",
             "/api/preferences",
-            json!({"claude_code":{"endpoint_profile_id":pid}})
+            json!({"claude_code":{"last_endpoint_profile_id":pid}})
         )
         .await
         .0,
         StatusCode::BAD_REQUEST
     );
-    let chosen = json!({"claude_code":{"effort":"high","permission":"plan"},"codex":{"endpoint_profile_id":pid,"permission":"ask"}});
+    let chosen = json!({"claude_code":{"effort":"high","permission":"plan"},"codex":{"last_endpoint_profile_id":pid,"permission":"ask"}});
     let (status, _) = call(f.app(), "PUT", "/api/preferences", chosen.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -194,7 +194,7 @@ async fn preferences_are_validated_per_provider_and_kept() {
         f.app(),
         "POST",
         &path,
-        json!({"title":"a","provider":"claude_code"}),
+        json!({"title":"a","provider":"claude_code","endpoint_profile_id":f.endpoint("claude_code")}),
     )
     .await;
     assert_eq!(
@@ -205,7 +205,7 @@ async fn preferences_are_validated_per_provider_and_kept() {
         f.app(),
         "POST",
         &path,
-        json!({"title":"b","provider":"claude_code","effort":null}),
+        json!({"title":"b","provider":"claude_code","effort":null,"endpoint_profile_id":f.endpoint("claude_code")}),
     )
     .await;
     assert!(
@@ -216,10 +216,62 @@ async fn preferences_are_validated_per_provider_and_kept() {
         f.app(),
         "POST",
         &path,
-        json!({"title":"c","provider":"claude_code","effort":"low"}),
+        json!({"title":"c","provider":"claude_code","effort":"low","endpoint_profile_id":f.endpoint("claude_code")}),
     )
     .await;
     assert_eq!(low["endpoint_snapshot"]["effort"], "low");
+    // Starting one is what remembers an endpoint: the last one used.
+    let (_, preferences) = call(f.app(), "GET", "/api/preferences", Value::Null).await;
+    assert_eq!(
+        preferences["claude_code"]["last_endpoint_profile_id"],
+        low["endpoint_profile_id"]
+    );
+    // A page that does not send it keeps it.
+    let (status, _) = call(f.app(), "PUT", "/api/preferences", json!({"claude_code":{"effort":"high"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, preferences) = call(f.app(), "GET", "/api/preferences", Value::Null).await;
+    assert_eq!(
+        preferences["claude_code"]["last_endpoint_profile_id"],
+        low["endpoint_profile_id"]
+    );
+}
+
+/// Up to 0.1.140 each client had a default endpoint. A usable one becomes
+/// what the client last used; an unusable one is dropped, not preselected.
+#[tokio::test]
+async fn an_old_default_endpoint_becomes_the_last_used_only_when_usable() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let usable = f.endpoint("codex");
+    let blank: tendly_domain::EndpointProfile = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "name": "Blank", "provider": "claude_code", "endpoint_url": null,
+        "model": null, "permission_mode": "native", "secret_ref": null,
+        "created_at": "2026-11-11T00:00:00Z",
+    }))
+    .unwrap();
+    f.state.store.create_endpoint_profile(&blank).unwrap();
+    f.state
+        .store
+        .set_preferences(&json!({
+            "codex": {"endpoint_profile_id": usable, "permission": "ask"},
+            "claude_code": {"endpoint_profile_id": blank.id},
+            "pi": {"endpoint_profile_id": Uuid::new_v4()},
+        }))
+        .unwrap();
+    let (status, preferences) = call(f.app(), "GET", "/api/preferences", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        preferences,
+        json!({
+            "codex": {"last_endpoint_profile_id": usable, "permission": "ask"},
+            "claude_code": {},
+            "pi": {},
+            "gemini": {},
+        })
+    );
+    // And it is stored that way: the old field is gone for good.
+    let stored = f.state.store.preferences().unwrap();
+    assert!(stored["codex"].get("endpoint_profile_id").is_none(), "{stored}");
+    assert_eq!(stored["codex"]["last_endpoint_profile_id"], json!(usable));
 }
 
 #[tokio::test]
