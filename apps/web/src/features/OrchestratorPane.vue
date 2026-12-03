@@ -9,6 +9,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } f
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import SlotStepper from "./SlotStepper.vue";
 import Icon from "./Icon.vue";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
 import { errorMessage } from "./api";
@@ -28,8 +29,11 @@ import {
   oneLine,
   recheckRequirement,
   recheckTicket,
-  getSettings,
-  saveSettings,
+  refreshSchedulerSettings,
+  schedulerSettings as settings,
+  schedulerReady,
+  schedulerSaving,
+  updateSchedulerSettings,
   setExecutor,
   listRequirements,
   listEndpointHolds,
@@ -48,7 +52,6 @@ import {
   type AttentionItem,
   type Deliverable,
   type RequirementView,
-  type SchedulerSettings,
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
@@ -87,13 +90,13 @@ const { t } = useI18n();
 
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
 const views = ref<RequirementView[]>([]);
-const settings = ref<SchedulerSettings>({ slots: 4 });
+
 const slots = computed(() => settings.value.slots);
+const slotMarkers = computed(() => Math.min(slots.value, 8));
 const paused = computed(() => !!settings.value.paused);
 /** Stop starting new workers, or start again; running ones are left alone. */
 function togglePause() {
-  const next = { ...settings.value, paused: !paused.value };
-  void act("pause", async () => (settings.value = await saveSettings(next)));
+  void act("pause", () => updateSchedulerSettings(current => ({ paused: !current.paused })));
 }
 const loadError = ref("");
 const busy = ref("");
@@ -150,9 +153,7 @@ async function refresh() {
       .then(holds => (endpointHolds.value = holds))
       .catch(() => undefined);
     // Another window may pause or resize the slots.
-    void getSettings()
-      .then(value => (settings.value = value))
-      .catch(() => undefined);
+    void refreshSchedulerSettings().catch(() => undefined);
   } catch (error) {
     loadError.value = errorMessage(error);
   }
@@ -430,6 +431,30 @@ function toggleGroup(id: string) {
 const root = ref<HTMLElement>();
 const narrow = ref(false);
 const drawerOpen = ref(true);
+const slotEditor = ref<HTMLElement>();
+const slotToggle = ref<HTMLButtonElement>();
+const slotEditorOpen = ref(false);
+
+function dismissSlotEditor(event: MouseEvent) {
+  const target = event.target;
+  if (!(target instanceof Node) || slotToggle.value?.contains(target) || slotEditor.value?.contains(target)) return;
+  slotEditorOpen.value = false;
+}
+
+function closeSlotEditor() {
+  slotEditorOpen.value = false;
+  slotToggle.value?.focus();
+}
+
+watch(slotEditorOpen, (open, _, onCleanup) => {
+  if (!open) return;
+  document.addEventListener("click", dismissSlotEditor, true);
+  onCleanup(() => document.removeEventListener("click", dismissSlotEditor, true));
+});
+watch(drawerOpen, open => {
+  if (!open) slotEditorOpen.value = false;
+});
+
 /**
  * "Waiting for you" opened out. Folded to one line by default, on every
  * width: nothing stacks above the conversation unless the person opens it,
@@ -949,27 +974,52 @@ async function setUp() {
           <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
           </p>
-          <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
-            <span>{{ t("Slots") }}</span><span class="slot-bar"
-              ><i v-for="n in slots" :key="n" :class="['slot', { used: n <= running }]" /></span
-            ><span class="slot-num">{{ running }}/{{ slots }}</span>
-            <b v-if="paused" class="slots-paused">{{ t("Dispatch paused") }}</b>
-            <button
-              type="button"
-              :class="['slots-pause', { paused }]"
-              :disabled="busy === 'pause'"
-              :aria-pressed="paused"
-              :title="
-                paused
-                  ? t('Queued tickets start again as slots allow')
-                  : t('Start no new workers; those running go on and still report')
-              "
-              @click="togglePause"
-            >
-              <Icon :name="paused ? 'play' : 'stop'" :size="12" />{{
-                paused ? t("Resume dispatch") : t("Pause dispatch")
-              }}
-            </button>
+          <div>
+            <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
+              <button
+                ref="slotToggle"
+                type="button"
+                class="slot-toggle"
+                :aria-expanded="slotEditorOpen"
+                @click="slotEditorOpen = !slotEditorOpen"
+                @keydown.esc.stop="closeSlotEditor"
+              >
+                <span>{{ t("Slots") }}</span>
+                <span class="slot-bar" aria-hidden="true">
+                  <i
+                    v-for="n in slotMarkers"
+                    :key="n"
+                    :class="['slot', { used: n <= Math.ceil((running * slotMarkers) / slots) }]"
+                  />
+                </span>
+                <span class="slot-num">{{ running }}/{{ slots }}</span>
+                <Icon class="slot-chevron" name="chevron" :size="12" />
+              </button>
+              <b v-if="paused" class="slots-paused">{{ t("Dispatch paused") }}</b>
+              <button
+                type="button"
+                :class="['slots-pause', { paused }]"
+                :disabled="busy === 'pause' || schedulerSaving || !schedulerReady"
+                :aria-pressed="paused"
+                :title="
+                  paused
+                    ? t('Queued tickets start again as slots allow')
+                    : t('Start no new workers; those running go on and still report')
+                "
+                @click="togglePause"
+              >
+                <Icon :name="paused ? 'play' : 'stop'" :size="12" />{{
+                  paused ? t("Resume dispatch") : t("Pause dispatch")
+                }}
+              </button>
+            </div>
+            <div v-if="slotEditorOpen" ref="slotEditor" class="slot-inline" @keydown.esc.stop="closeSlotEditor">
+              <span>{{ t("Running at once") }}</span>
+              <SlotStepper />
+              <RouterLink class="slot-more" to="/settings/preferences#super-agent" :aria-label="t('More settings')">
+                {{ t("More options") }} <Icon name="chevron" :size="12" />
+              </RouterLink>
+            </div>
           </div>
 
           <section v-if="selected" class="ov">
@@ -2045,6 +2095,61 @@ async function setUp() {
   color: var(--muted);
   font-size: var(--text-xs);
   white-space: nowrap;
+}
+.slot-toggle,
+.slot-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding-inline: 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+.slot-toggle {
+  margin-inline-start: -8px;
+}
+.slot-toggle:hover,
+.slot-toggle[aria-expanded="true"],
+.slot-more:hover {
+  background: var(--fill);
+  color: var(--ink);
+}
+.slot-chevron {
+  transform: rotate(90deg);
+}
+.slot-toggle[aria-expanded="true"] .slot-chevron {
+  transform: rotate(-90deg);
+}
+.slot-inline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 10px 8px;
+  padding: 6px;
+  padding-inline-start: 10px;
+  background: var(--surface);
+  border-radius: var(--radius-md);
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+.slot-inline > span {
+  font-weight: 600;
+}
+.slot-more {
+  gap: 3px;
+  white-space: nowrap;
+}
+.narrow .slot-toggle,
+.narrow .slot-more {
+  min-height: 44px;
 }
 .slot-bar {
   display: inline-flex;

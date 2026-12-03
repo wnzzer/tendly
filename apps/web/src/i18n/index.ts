@@ -8,6 +8,19 @@ export const DEFAULT_LOCALE: Locale = "zh-CN";
 /** Only application-owned copy is translated. File names, session titles,
  * commands, provider messages, model IDs and API diagnostics remain untouched. */
 export const zhCN: Readonly<Record<string, string>> = {
+  "Concurrent workers": "同时运行的 worker",
+  "Reducing the limit lets running workers finish.": "调小后，已在运行的 worker 会继续完成。",
+  "Maximum per endpoint": "每个端点最多",
+  "Limit concurrent workers on accounts with less quota to avoid using it all at once.":
+    "给额度少的账号限流，避免同时启动太多 worker 耗尽额度。",
+  Unlimited: "不限",
+  "No endpoint profiles": "暂无端点",
+  "Increase worker slots": "增加 worker 槽位",
+  "Decrease worker slots": "减少 worker 槽位",
+  "Could not save worker slots": "无法保存 worker 槽位",
+  "Could not load worker slots": "无法加载 worker 槽位",
+  "Running at once": "同时运行",
+  "More options": "更多",
   "Change…": "修改…",
   "Prepare new worktrees": "准备新 worktree",
   "A new worktree has only the files Git tracks. Before a session starts in one Tendly made for it, this fills in the rest.":

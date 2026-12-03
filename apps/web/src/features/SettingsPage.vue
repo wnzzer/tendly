@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import type { EndpointProfile, Session, Workspace } from "@tendly/protocol";
 import PageShell from "./PageShell.vue";
 import Icon from "./Icon.vue";
@@ -15,7 +15,7 @@ import MachinesPanel from "./MachinesPanel.vue";
 import { backendCapabilities } from "./backend-capabilities";
 import { useI18n } from "../i18n";
 
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import type { SettingsSection } from "../router";
 
 /**
@@ -63,6 +63,16 @@ const SECTIONS = computed(() =>
 
 const section = computed(() =>
   SECTIONS.value.some(entry => entry.id === props.section) ? props.section : "preferences",
+);
+const route = useRoute();
+watch(
+  [section, () => route.hash],
+  async ([section, hash]) => {
+    if (section !== "preferences" || hash !== "#super-agent") return;
+    await nextTick();
+    document.getElementById("super-agent")?.scrollIntoView({ block: "nearest" });
+  },
+  { immediate: true, flush: "post" },
 );
 const profilesPage = ref<{ requestLeave: (action: () => void) => void }>();
 

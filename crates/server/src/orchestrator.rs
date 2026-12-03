@@ -2667,15 +2667,17 @@ pub async fn evaluate_requirement(
     Ok(())
 }
 
-async fn get_settings(State(state): State<AppState>) -> Json<Value> {
-    Json(json!(crate::scheduler::settings(&state)))
+async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(
+        crate::scheduler::configured_settings(&state).await?
+    )))
 }
 
 async fn put_settings(
     State(state): State<AppState>,
     Json(settings): Json<crate::scheduler::Settings>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::scheduler::save_settings(&state, &settings)?;
+    crate::scheduler::save_settings(&state, &settings).await?;
     // Resuming, or a slot more, can start what waits now rather than at the next tick.
     crate::scheduler::wake();
     Ok(Json(json!(settings)))

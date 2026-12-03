@@ -205,3 +205,9 @@ worker 停下来却没有汇报的情况，Tendly 自己检测出来，而不是
 2. **`tendly_ticket`**（大脑，已实现）：plan / add / update / restart / cancel / list / get。大脑建的单默认是草案，你批准开工后排队；已开工的单不能再改，只能给执行者发消息、用 `restart` 换客户端或端点在同一 worktree 里续做，或取消（取消会停掉它的 worker，保留 worktree）。验收条件由 Tendly 自动判定（`command` / `file`）或由你手动确认/覆盖（`person` / `review` / 任意条件覆盖），满足全部条件即交付并唤起下游，需求全部交付且自身条件满足才算完成。
 3. **调度器**（已实现：起会话、槽位三层上限、失败退避重试、就绪转待验收、汇报按批投给空闲的大脑；投递游标落库，重启不丢。还没做：合并检查、按端点余额自动换端点）：server 内常驻任务。依赖完成且有空槽时，准备 worktree、以 `worker` 角色和 `trusted` 权限起会话、投递首条任务说明、记录派工；汇报回来更新工单，并按批合并后投给大脑。槽位限的是同时运行的执行会话，不是工单数：一个需求可以拆任意多张单，槽位满了就排队，有空槽时按依赖和优先级补上。上限分三层：全局默认 4 个（设置里可改）、每个需求的上限（免得一个大需求占满）、每个端点的上限（比如某个 key 只允许并发 2，大脑选端点时会避开占满的）。另给人留 1 个槽，你自己开的会话不会被派出去的活挡住。执行者内部自己开的子 agent 不计入。
 4. **UI**（已按原型实现：侧栏卡片和徽标、等你处理栏（批准开工、验收、回答 / 打开）、需求进度行、需求概览卡片（分段进度条、按阶段估算、还差的关键路径、验收条件勾选）、工单抽屉（按等谁排序、两行一条）、执行会话默认不进工作区列表、对话区里汇报按批折成一行（点开逐条，带 [打开]）、计划渲染成小表（草案带批准开工）、"只看对话"开关、抽屉里勾选工单后批量发送 / 引导 / 中断（发送只发给空闲的执行者，不支持引导的客户端下一轮收到，跳过的逐个说明原因）、等你处理栏的 ⌥↑ / ⌥↓ 切换和回车执行主操作、窄屏和手机上抽屉是底部面板、暂停派发（只是不再起新的执行者，在跑的照常进行和汇报，大脑查工单时会看到已暂停）；还没做：行内的轮次和改动量）：按上面的划分和原型实现，先做侧栏入口、等你处理栏、需求进度行、需求概览卡片和工单抽屉（只读），再做对话区的事件折叠、小表渲染和批量指令。
+
+### Adjust worker slots
+
+Open **Settings → Preferences → Super agent** to set the global number of concurrent workers (1–16 in the interface). Lowering the limit leaves active workers running and delays new dispatch until a slot is free. Expand **Maximum per endpoint** to cap concurrent workers for a lower-quota account. **Unlimited** applies only the global scheduler limits to that endpoint.
+
+The slot count in the desktop ticket drawer and mobile ticket sheet expands the same total-slot control inline, above the ticket list. Changes save immediately. The drawer also provides **Pause dispatch**. The brain can inspect the configured total and endpoint limits in the `scheduler` section of `tendly_status`. The API supports legacy limits up to 32 and rejects zero, values above 32, and caps for unknown endpoint profile IDs.

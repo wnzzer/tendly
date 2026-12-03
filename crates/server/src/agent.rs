@@ -512,7 +512,13 @@ async fn status(state: &AppState, caller: Caller) -> Result<Value, ApiError> {
             })
         }
     };
-    Ok(json!({ "tendly": { "version": env!("CARGO_PKG_VERSION") }, "you": you }))
+    let mut result = json!({ "tendly": { "version": env!("CARGO_PKG_VERSION") }, "you": you });
+    if crate::agent_roles::role_of(state, caller).await? == Some(tendly_domain::AgentRole::Brain) {
+        let settings = crate::scheduler::configured_settings(state).await?;
+        result["scheduler"] =
+            json!({ "slots": settings.slots, "per_endpoint": settings.per_endpoint });
+    }
+    Ok(result)
 }
 
 pub(crate) async fn list(
