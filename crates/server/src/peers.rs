@@ -1537,6 +1537,9 @@ pub async fn forward(
                     list.retain(|entry| entry["id"].as_str().is_some_and(mine));
                 }
             }
+            "tendly_session" if value["last_reply_full"].is_object() => {
+                value["last_reply_full"]["machine"] = json!(peer.name);
+            }
             _ => {}
         }
     }
