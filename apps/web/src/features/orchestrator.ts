@@ -115,6 +115,8 @@ export interface Ticket {
   created_at: string;
   updated_at: string;
   start_error: string | null;
+  /** Held instead of started: its endpoint cannot run it now, or it names none. Why. */
+  blocked?: string | null;
   last_report?: Report | null;
   /** The newest report that handed the work over (`ready`), kept past later progress reports. */
   delivery_report?: Report | null;
@@ -184,13 +186,14 @@ export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] 
 
 const base = "/orchestrator";
 export const listBrains = () => request<{ brains: BrainSummary[] }>(`${base}/brains`).then(body => body.brains);
-export const createBrain = (workspaceId: string, provider: ProviderKind, endpointId?: string | null, title?: string) =>
+/** A new super agent, always on an endpoint named for it: there is no default. */
+export const createBrain = (workspaceId: string, provider: ProviderKind, endpointId: string, title?: string) =>
   request<Session>(
     `${base}/brains`,
     json("POST", {
       workspace_id: workspaceId,
       provider,
-      ...(endpointId && { endpoint_profile_id: endpointId }),
+      endpoint_profile_id: endpointId,
       ...(title?.trim() && { title: title.trim() }),
     }),
   );
@@ -234,7 +237,7 @@ export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
 /** Who runs a ticket not yet started: a client and its endpoint, or its default (`null`). */
-export const setExecutor = (id: string, provider: string, endpointId: string | null) =>
+export const setExecutor = (id: string, provider: string, endpointId: string) =>
   request<RequirementView>(
     `${base}/tickets/${encodeURIComponent(id)}/executor`,
     json("PUT", { provider, endpoint_id: endpointId }),
@@ -270,8 +273,16 @@ export const checkTicket = (id: string, index: number, met: boolean) =>
  * plan, work to accept, a stuck worker. A worker whose turn ended without a
  * report is not one: Tendly reminds it and the brain follows it up.
  */
-export type AttentionKind = "start_failed" | "question" | "approval" | "plan" | "ready" | "stuck";
-const ATTENTION_ORDER: readonly AttentionKind[] = ["start_failed", "question", "approval", "plan", "ready", "stuck"];
+export type AttentionKind = "start_failed" | "held" | "question" | "approval" | "plan" | "ready" | "stuck";
+const ATTENTION_ORDER: readonly AttentionKind[] = [
+  "start_failed",
+  "held",
+  "question",
+  "approval",
+  "plan",
+  "ready",
+  "stuck",
+];
 
 export interface AttentionItem {
   kind: AttentionKind;
@@ -290,6 +301,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
   const report = ticket.last_report;
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
+  if (ticket.stage === "queued" && ticket.blocked) return { kind: "held", text: ticket.blocked };
   // Handed over, but the brain sent it back to work: nothing to accept until it hands over again.
   if (ticket.stage === "review" && isWorking(ticket)) return undefined;
   if (ticket.stage === "review")
@@ -314,6 +326,7 @@ export interface TicketStatus {
 }
 const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string }> = {
   start_failed: { tone: "danger", label: "Could not start" },
+  held: { tone: "danger", label: "Endpoint unavailable" },
   question: { tone: "ask", label: "Waiting for your answer" },
   approval: { tone: "wait", label: "Waits for approval" },
   plan: { tone: "wait", label: "Plan to approve" },

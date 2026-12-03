@@ -880,7 +880,7 @@ async function quickSession(
   if (!workspaces.value.some(workspace => workspace.id === id) || quickBusy.value) return;
   await loadPreferences();
   const plan = planQuickSession(provider, profiles.value, {
-    preferredProfileId: preferenceFor(provider)?.endpoint_profile_id,
+    lastProfileId: preferenceFor(provider)?.last_endpoint_profile_id,
     ephemeral,
     structuredChat: backendCapabilities.structuredChat,
     ephemeralSupported: backendCapabilities.ephemeralSessions,
@@ -893,6 +893,8 @@ async function quickSession(
   quickBusy.value = true;
   try {
     const session = await request<Session>(`${workspacePath(id)}/sessions`, json("POST", plan.body));
+    // The server remembers the endpoint it started on as this client's last used.
+    void loadPreferences(true);
     rememberQuickProvider(provider);
     sessionsRevision++;
     sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)];

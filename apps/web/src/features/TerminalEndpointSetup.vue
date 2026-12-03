@@ -4,6 +4,7 @@ import type { EndpointProfile, Session } from "@tendly/protocol";
 import { backendCapabilities } from "./backend-capabilities";
 import { errorMessage, json, request } from "./api";
 import { useI18n } from "../i18n";
+import { profileUsable, unusableReason } from "./profile-preferences";
 const props = defineProps<{ session: Session; profiles: EndpointProfile[]; disabled?: boolean }>();
 const emit = defineEmits<{ profiles: []; changed: [] }>();
 const { t } = useI18n();
@@ -65,7 +66,14 @@ defineExpose({ prepare, busy });
         <option v-if="!session.endpoint_profile_id" value="" disabled>
           {{ t("Blank configuration · separate sign-in") }}
         </option>
-        <option v-for="profile in matching" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
+        <option
+          v-for="profile in matching"
+          :key="profile.id"
+          :value="profile.id"
+          :disabled="!profileUsable(profile) && profile.id !== session.endpoint_profile_id"
+        >
+          {{ profile.name }}{{ profileUsable(profile) ? "" : ` · ${t(unusableReason(profile))}` }}
+        </option>
         <option
           v-if="session.endpoint_profile_id && !matching.some(profile => profile.id === session.endpoint_profile_id)"
           :value="session.endpoint_profile_id"

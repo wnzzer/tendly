@@ -91,7 +91,7 @@ export interface OrchestratorChat {
   busy: Ref<string>;
   /** The endpoints a ticket's executor may be given. */
   profiles: Ref<readonly EndpointProfile[]>;
-  setExecutor: (ticketId: string, provider: string, endpointId: string | null) => void;
+  setExecutor: (ticketId: string, provider: string, endpointId: string) => void;
 }
 export const ORCHESTRATOR_CHAT: InjectionKey<OrchestratorChat> = Symbol("orchestrator-chat");
 

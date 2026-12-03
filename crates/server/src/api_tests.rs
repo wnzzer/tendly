@@ -112,6 +112,32 @@ impl Fixture {
         router(self.state.clone())
     }
 
+    /// An endpoint profile that can start a session of this client
+    /// (endpoint_usability.rs): it carries an environment of its own, so it is
+    /// not a blank home. There is no default endpoint; every session names one.
+    fn endpoint(&self, provider: &str) -> Uuid {
+        let name = format!("{provider} fixture");
+        if let Some(existing) = self
+            .state
+            .store
+            .list_endpoint_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.name == name)
+        {
+            return existing.id;
+        }
+        let profile: tendly_domain::EndpointProfile = serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "name": format!("{provider} fixture"), "provider": provider,
+            "endpoint_url": null, "model": null, "permission_mode": "native", "secret_ref": null,
+            "environment": { "FIXTURE_ENDPOINT": { "kind": "literal", "value": "1" } },
+            "created_at": "2026-11-11T00:00:00Z",
+        }))
+        .unwrap();
+        self.state.store.create_endpoint_profile(&profile).unwrap();
+        profile.id
+    }
+
     /// The test bridge reads only this fixture's static JSON. It never imports
     /// a provider SDK, launches a native client, or inspects the user's history.
     fn native_source(&mut self, provider: ProviderKind, items: Vec<Value>) -> (String, PathBuf) {

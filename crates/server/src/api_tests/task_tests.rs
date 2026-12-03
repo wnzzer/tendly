@@ -30,7 +30,7 @@ async fn task_fixture(f: &Fixture, title: &str) -> (String, String) {
         f.app(),
         "POST",
         &format!("/api/workspaces/{workspace}/sessions"),
-        json!({"provider":"codex","title":title}),
+        json!({"provider":"codex","title":title,"endpoint_profile_id":f.endpoint("codex")}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
@@ -70,7 +70,7 @@ async fn an_isolated_task_gets_a_new_branch_and_worktree_of_its_own() {
         f.app(),
         "POST",
         &format!("/api/workspaces/{workspace}/sessions"),
-        json!({"provider":"codex","title":"Fix the login page"}),
+        json!({"provider":"codex","title":"Fix the login page","endpoint_profile_id":f.endpoint("codex")}),
     )
     .await;
     let other = other["id"].as_str().unwrap();
@@ -86,7 +86,7 @@ async fn an_isolated_task_gets_a_new_branch_and_worktree_of_its_own() {
             f.app(),
             "POST",
             &format!("/api/workspaces/{workspace}/sessions"),
-            json!({"provider":"codex","title":"Third"}),
+            json!({"provider":"codex","title":"Third","endpoint_profile_id":f.endpoint("codex")}),
         )
         .await;
         let (status, refused) = isolate(
@@ -410,7 +410,7 @@ async fn a_task_that_never_started_goes_with_its_temporary_session() {
         f.app(),
         "POST",
         &format!("/api/workspaces/{workspace}/sessions"),
-        json!({"provider":"codex","title":"Throwaway","ephemeral":true}),
+        json!({"provider":"codex","title":"Throwaway","ephemeral":true,"endpoint_profile_id":f.endpoint("codex")}),
     )
     .await;
     let temp = temp["id"].as_str().unwrap();
@@ -458,7 +458,7 @@ async fn a_merge_into_a_branch_other_than_head_still_puts_the_task_away() {
         f.app(),
         "POST",
         &format!("/api/workspaces/{workspace}/sessions"),
-        json!({"provider":"codex","title":"Second"}),
+        json!({"provider":"codex","title":"Second","endpoint_profile_id":f.endpoint("codex")}),
     )
     .await;
     let other = other["id"].as_str().unwrap();

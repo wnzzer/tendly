@@ -52,7 +52,7 @@ import { useI18n } from "../i18n";
  * started; the dialog and the session's own chips can still change it.
  * A change saves at once -- there is nothing to lose by not asking.
  */
-const props = defineProps<{ profiles: EndpointProfile[] }>();
+defineProps<{ profiles: EndpointProfile[] }>();
 const { t, locale, setLocale } = useI18n();
 const PERMISSION_LABELS: Record<string, string> = {
   ask: "Ask every time",
@@ -95,27 +95,12 @@ watch(error, message => {
     error.value = "";
   }
 });
-const profilesFor = (provider: PreferenceProvider) => props.profiles.filter(profile => profile.provider === provider);
-/** A preference naming a deleted profile reads as none, and says so. */
-const staleProfile = computed(() =>
-  Object.fromEntries(
-    AGENT_CLIENTS.map(provider => {
-      const id = preferences.value[provider].endpoint_profile_id;
-      return [provider, !!id && !profilesFor(provider).some(profile => profile.id === id)];
-    }),
-  ),
-);
-
 onMounted(async () => {
   await loadPreferences(true);
   loaded.value = true;
 });
 
-async function update(
-  provider: PreferenceProvider,
-  field: "endpoint_profile_id" | "effort" | "permission",
-  value: string,
-) {
+async function update(provider: PreferenceProvider, field: "effort" | "permission", value: string) {
   const next: Preferences = JSON.parse(JSON.stringify(preferences.value));
   if (value) next[provider][field] = value;
   else delete next[provider][field];
@@ -171,7 +156,7 @@ async function clearHistory() {
     clearing.value = false;
   }
 }
-const pick = (provider: PreferenceProvider, field: "endpoint_profile_id" | "effort" | "permission") => (event: Event) =>
+const pick = (provider: PreferenceProvider, field: "effort" | "permission") => (event: Event) =>
   update(provider, field, (event.target as HTMLSelectElement).value);
 /** Desktop notifications need a secure page and the browser's permission; the row says which is missing. */
 const support = ref(notificationSupport());
@@ -479,25 +464,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
             ><ProviderIcon :provider="provider" :size="17" /></span
           ><strong>{{ providerLabel(provider) }}</strong>
         </header>
-        <label class="preference-row">
-          <span
-            ><strong>{{ t("Default endpoint") }}</strong
-            ><small>{{ t("Chosen in the new-session dialog, and used by one-click sessions.") }}</small></span
-          >
-          <select
-            :value="staleProfile[provider] ? '' : (preferences[provider].endpoint_profile_id ?? '')"
-            :disabled="saving"
-            @change="pick(provider, 'endpoint_profile_id')($event)"
-          >
-            <option value="">{{ t("Last used") }}</option>
-            <option v-for="profile in profilesFor(provider)" :key="profile.id" :value="profile.id">
-              {{ profile.name }}
-            </option>
-          </select>
-        </label>
-        <p v-if="staleProfile[provider]" class="preference-note">
-          {{ t("The profile chosen before no longer exists; the last used one applies.") }}
-        </p>
         <label class="preference-row">
           <span
             ><strong>{{ t("Default thinking depth") }}</strong

@@ -54,6 +54,9 @@ import {
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { FileRefButton, InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
+import EndpointPicker from "./EndpointPicker.vue";
+import { PROFILE_CHOICE_REQUIRED, isProfileSelectionValid, preferredProfileSelection } from "./profile-preferences";
+import { loadPreferences, preferenceFor } from "./preferences";
 import { formatChord } from "./shortcuts";
 import { batchPlan, reachable, runBatch, type BatchAction, type BatchOutcome } from "./orchestrator-batch";
 import { useI18n } from "../i18n";
@@ -344,6 +347,7 @@ provide(ORCHESTRATOR_CHAT, {
 /** The mark, tone and label each kind of waiting item gets. */
 const ATTENTION: Record<AttentionItem["kind"], { mark: string; tone: string; label: string }> = {
   start_failed: { mark: "×", tone: "danger", label: "Could not start" },
+  held: { mark: "‖", tone: "danger", label: "Endpoint unavailable" },
   question: { mark: "?", tone: "ask", label: "Waiting for your answer" },
   approval: { mark: "!", tone: "wait", label: "Waits for approval" },
   plan: { mark: "▤", tone: "wait", label: "Plan to approve" },
@@ -542,22 +546,50 @@ const barSegments = (view: RequirementView) => segments(view.progress).filter(se
 const BRAIN_CLIENTS: ProviderKind[] = ["claude_code", "codex"];
 const setupWorkspace = ref(props.workspaceId ?? props.workspaces[0]?.id ?? "");
 const setupClient = ref<ProviderKind>("claude_code");
-/** Empty: the person's default endpoint for that client. */
-const setupEndpoint = ref("");
+/**
+ * Always an explicit, usable endpoint: there is no default. The one this
+ * client last used is preselected while it can still run; otherwise none is.
+ */
+const lastUsedEndpoint = () =>
+  preferredProfileSelection(
+    setupClient.value,
+    props.profiles,
+    preferenceFor(setupClient.value)?.last_endpoint_profile_id,
+  );
+const setupEndpoint = ref(lastUsedEndpoint());
+const setupTouched = ref(false);
 const setupProfiles = computed(() => props.profiles.filter(profile => profile.provider === setupClient.value));
-watch(setupClient, () => (setupEndpoint.value = ""));
+const setupEndpointValid = computed(() =>
+  isProfileSelectionValid(setupClient.value, setupEndpoint.value, props.profiles),
+);
+watch(setupClient, () => {
+  setupTouched.value = false;
+  setupEndpoint.value = lastUsedEndpoint();
+});
+// Preferences and the endpoint list arrive after the form: preselect once they do,
+// and drop a choice that is no longer usable.
+watch(
+  () => props.profiles,
+  () => {
+    if (!setupTouched.value) setupEndpoint.value = lastUsedEndpoint();
+    else if (!setupEndpointValid.value) setupEndpoint.value = PROFILE_CHOICE_REQUIRED;
+  },
+);
+void loadPreferences().then(() => {
+  if (!setupTouched.value) setupEndpoint.value = lastUsedEndpoint();
+});
 const setupName = ref("");
 const setupWorkspaceName = computed(() => props.workspaces.find(w => w.id === setupWorkspace.value)?.name ?? "");
 const setupError = ref("");
 async function setUp() {
-  if (!setupWorkspace.value) return;
+  if (!setupWorkspace.value || !setupEndpointValid.value) return;
   busy.value = "setup";
   setupError.value = "";
   try {
-    emit(
-      "brainCreated",
-      await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value || null, setupName.value),
-    );
+    const created = await createBrain(setupWorkspace.value, setupClient.value, setupEndpoint.value, setupName.value);
+    // The server remembered this endpoint as the client's last used.
+    void loadPreferences(true);
+    emit("brainCreated", created);
   } catch (error) {
     setupError.value = errorMessage(error);
   } finally {
@@ -608,14 +640,27 @@ async function setUp() {
           <ProviderIcon :provider="client" :size="13" />{{ providerLabel(client) }}
         </button>
       </div>
-      <label
-        >{{ t("Endpoint") }}
-        <select v-model="setupEndpoint">
-          <option value="">{{ t("Default endpoint") }}</option>
-          <option v-for="profile in setupProfiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
-        </select></label
+      <div class="orch-setup-endpoint">
+        <span>{{ t("Endpoint") }}</span>
+        <EndpointPicker
+          :model-value="setupEndpoint"
+          :profiles="setupProfiles"
+          :client="providerLabel(setupClient)"
+          :disabled="busy === 'setup'"
+          @update:model-value="
+            id => {
+              setupEndpoint = id;
+              setupTouched = true;
+            }
+          "
+          @manage="emit('profiles')"
+        />
+      </div>
+      <button
+        class="primary-button"
+        :disabled="!setupWorkspace || !setupEndpointValid || busy === 'setup'"
+        @click="setUp"
       >
-      <button class="primary-button" :disabled="!setupWorkspace || busy === 'setup'" @click="setUp">
         {{ t("Start the super agent") }}
       </button>
       <p v-if="setupError" class="orch-error">{{ setupError }}</p>
@@ -2346,6 +2391,14 @@ async function setUp() {
   outline: none;
   border-color: var(--focus);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.orch-setup-endpoint {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: left;
 }
 .orch-error {
   margin: 4px 16px;

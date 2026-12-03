@@ -38,6 +38,25 @@ ClaudeCodeAdapter  -> session env / temporary settings
 CodexAdapter       -> temporary CODEX_HOME + config.toml / -c overrides
 ```
 
+## 没有「默认端点」：处处明确选择可用端点
+
+Tendly 不再有「默认端点」这个概念（0.1.141 起）。新建普通会话、新建超级 agent、从会话里换端点，都走同一套规则：
+
+1. **明确选择。** 每处选端点都是人（或大脑）明确选一个；不会因为某个客户端只有一个端点、或者偏好里写着某个端点，就悄悄用它。
+2. **可用性。** 服务端对每个端点给出 `usable` 和 `reason`（`crates/server/src/endpoint_usability.rs`），端点列表接口 `GET /api/endpoint-profiles`、`tendly_list endpoints` 和前端共用同一份判断。只看 Tendly 已有的数据，不额外请求供应商：
+   - `no_key`：引用的密钥既没存在 Tendly 也没在服务端环境里，或者有端点 URL 却没有密钥；
+   - `incomplete`：既不是宿主机配置、也没有密钥、账号或任何环境变量——就是「空白配置·需单独登录」；
+   - `signed_out`：关联的官方账号报告已退出登录；
+   - `quota_exhausted`：官方账号上次读到的额度窗口已到 100% 且还没到重置时间；
+   - `balance_exhausted`：余额查询上次读数 ≤ 0。
+   下拉/列表里不可用的端点置灰、写明原因、不能选；可用的带余额/额度读数。
+3. **预选 = 上次用过的、现在仍可用的。** 人每成功新建一个会话或超级 agent、或把会话换到另一个端点，服务端就把这个端点记为该客户端的 `last_endpoint_profile_id`（偏好文档里，不是一个设置项）。表单只预选它；它不存在或不可用就什么都不预选，让人选；这个客户端一个可用端点都没有时，给出去端点配置的入口。
+4. **已有会话用着不可用的端点**：输入框上方一行提示原因，点击直接打开换端点菜单（复用已有的换端点能力）。没有端点的旧会话（空白配置）同样提示；从客户端自己的历史接管的会话（`native_source_id`）按原配置运行，不提示。
+5. **服务端拒绝。** 创建 agent 会话（`POST /api/workspaces/:id/sessions`）和超级 agent（`POST /api/orchestrator/brains`）缺 `endpoint_profile_id`、端点属于别的客户端、或端点不可用时返回 400 并说明原因；终端会话不需要端点。官方账号类宿主机配置端点（`host_configuration`）同样必须明确选，按账号的登录状态和额度判断可用。换端点（`PATCH /api/sessions/:id/configuration`）不能换成「没有端点」，换到另一个端点时它必须可用；没有端点的旧会话 / 原生接管会话只改模型时仍可传 `null` 保持原样。
+6. **工单。** `tendly_ticket` 的 plan/add 要求每张工单都有 `endpoint_id`，缺了或端点不可用就拒绝；调度器启动 worker 前再查一次，不可用（或旧工单没有 `endpoint_id`）就不启动，把工单标为阻塞（`blocked` 写原因，界面显示「端点不可用」），每轮重查，端点恢复后自动开工。`tendly_spawn` 不写 `endpoint_id` 时只在该客户端恰好只有一个可用端点时用它，否则拒绝。
+
+**迁移。** 0.1.140 及以前每个客户端可以在偏好里设「默认端点」（`endpoint_profile_id`）。读到旧文档时：仍可用的转成 `last_endpoint_profile_id`，不可用或已删除的丢弃，并写回。已有会话各自记着自己的端点，不受影响。新增端点也不再自动设为默认。
+
 ## 会话隔离策略
 
 1. 用户在启动会话时选择 `Provider + Endpoint Profile + Model`。

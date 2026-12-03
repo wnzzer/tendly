@@ -224,6 +224,8 @@ test("the create payload carries ephemeral only when the user opted in on a back
   const supported = await createDialogRequests(
     { ok: true, api_version: 2, capabilities: ["ephemeral_sessions"] },
     async state => {
+      // There is no default endpoint: the person picks one.
+      state.profileId.value = "11111111-2222-4333-8444-555555555555";
       state.title.value = "Permanent";
       await state.create();
       state.title.value = "Scratch";
@@ -241,6 +243,7 @@ test("the create payload carries ephemeral only when the user opted in on a back
 
 test("an old backend hides the choice and never sends the field, even if the box was somehow checked", async () => {
   const legacy = await createDialogRequests({ ok: true }, async state => {
+    state.profileId.value = "11111111-2222-4333-8444-555555555555";
     state.title.value = "Legacy";
     state.ephemeral.value = true;
     await state.create();
@@ -251,6 +254,7 @@ test("an old backend hides the choice and never sends the field, even if the box
 
   // An api_version-2 backend that does not advertise the capability is equally old here.
   const unadvertised = await createDialogRequests({ ok: true, api_version: 2, capabilities: [] }, async state => {
+    state.profileId.value = "11111111-2222-4333-8444-555555555555";
     state.title.value = "Unadvertised";
     state.ephemeral.value = true;
     await state.create();

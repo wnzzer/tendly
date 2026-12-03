@@ -1,11 +1,12 @@
-//! What a new session starts with, per provider: which endpoint profile, how
-//! deeply it thinks, and which permission mode it runs in; and how the
+//! What a new session starts with, per provider: how deeply it thinks and
+//! which permission mode it runs in, plus the endpoint it last started on
+//! (remembered, not set: there is no default endpoint); and how the
 //! interface and its terminals look.
 //!
 //! Stored by the server rather than the browser, so a phone and a laptop open
 //! sessions the same way, and an agent can change them like any other setting. Each value is a default, not a rule: the new-session
-//! dialog still shows and can change the first two, and the permission chip in
-//! a running session changes the third.
+//! dialog still shows and can change the depth, and the permission chip in a
+//! running session changes the mode.
 use crate::{ApiError, AppState, Result, db, providers};
 use axum::{Json, Router, extract::State, routing::get};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,16 @@ use uuid::Uuid;
 #[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderPreference {
+    /// The endpoint this client last started a session on, remembered by
+    /// Tendly whenever the person starts one (not a setting): what the
+    /// new-session and new-super-agent forms preselect while it is still
+    /// usable. There is no default endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_endpoint_profile_id: Option<Uuid>,
+    /// Up to 0.1.140, a default endpoint the person set. Only read, so an
+    /// older document still parses; `load` turns a usable one into
+    /// `last_endpoint_profile_id` and drops it.
+    #[serde(default, skip_serializing)]
     pub endpoint_profile_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -139,10 +149,66 @@ pub async fn load(state: &AppState) -> Result<Preferences> {
     let stored = db(state, |s| s.preferences()).await?;
     // A document that no longer parses -- written by a later version, say --
     // is treated as no preferences rather than failing every new session.
-    Ok(serde_json::from_value::<Preferences>(stored)
+    let mut preferences = serde_json::from_value::<Preferences>(stored)
         .map(Preferences::complete)
-        .unwrap_or_default())
+        .unwrap_or_default();
+    if migrate_default_endpoints(state, &mut preferences).await? {
+        let value = serde_json::to_value(&preferences).map_err(ApiError::internal)?;
+        db(state, move |s| s.set_preferences(&value)).await?;
+    }
+    Ok(preferences)
 }
+
+/// The default endpoints a person set up to 0.1.140 become what the client
+/// last used, where still usable; an unusable one is dropped rather than
+/// preselected. True when anything changed and the document needs saving.
+pub(crate) async fn migrate_default_endpoints(
+    state: &AppState,
+    preferences: &mut Preferences,
+) -> Result<bool> {
+    let mut changed = false;
+    for (&provider, preference) in preferences.clients.iter_mut() {
+        let Some(id) = preference.endpoint_profile_id.take() else {
+            continue;
+        };
+        changed = true;
+        if preference.last_endpoint_profile_id.is_some() {
+            continue;
+        }
+        let Some(profile) = db(state, move |s| s.get_endpoint_profile(id)).await? else {
+            continue;
+        };
+        if profile.provider == provider
+            && crate::endpoint_usability::of(state, &profile)
+                .await?
+                .usable()
+        {
+            preference.last_endpoint_profile_id = Some(id);
+        }
+    }
+    Ok(changed)
+}
+
+/// Remember the endpoint the person just started a session of this client
+/// on, so the next form preselects it. Never fails the start it follows.
+pub async fn remember_endpoint(state: &AppState, provider: ProviderKind, id: Uuid) {
+    if !provider.is_agent() {
+        return;
+    }
+    let _guard = REMEMBER.lock().await;
+    let Ok(mut preferences) = load(state).await else {
+        return;
+    };
+    let entry = preferences.clients.entry(provider).or_default();
+    if entry.last_endpoint_profile_id == Some(id) {
+        return;
+    }
+    entry.last_endpoint_profile_id = Some(id);
+    if let Ok(value) = serde_json::to_value(&preferences) {
+        let _ = db(state, move |s| s.set_preferences(&value)).await;
+    }
+}
+static REMEMBER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn read(State(state): State<AppState>) -> Result<Json<Preferences>> {
     Ok(Json(load(&state).await?))
@@ -152,7 +218,19 @@ async fn write(
     State(state): State<AppState>,
     Json(input): Json<Preferences>,
 ) -> Result<Json<Preferences>> {
-    let input = input.complete();
+    let mut input = input.complete();
+    // What each client last used is Tendly's to remember, not the page's to
+    // set: a page that does not send it (or one loaded before it was
+    // remembered) keeps it.
+    let current = load(&state).await?;
+    for (provider, preference) in input.clients.iter_mut() {
+        preference.endpoint_profile_id = None;
+        if preference.last_endpoint_profile_id.is_none() {
+            preference.last_endpoint_profile_id = current
+                .for_provider(provider)
+                .and_then(|p| p.last_endpoint_profile_id);
+        }
+    }
     save(&state, &input).await?;
     Ok(Json(input))
 }
@@ -180,7 +258,7 @@ pub async fn save(state: &AppState, input: &Preferences) -> Result<()> {
         {
             return Err(ApiError::bad("Unsupported permission mode."));
         }
-        if let Some(id) = preference.endpoint_profile_id {
+        if let Some(id) = preference.last_endpoint_profile_id {
             let profile = db(state, move |s| s.get_endpoint_profile(id))
                 .await?
                 .ok_or_else(|| ApiError::missing("Profile"))?;
