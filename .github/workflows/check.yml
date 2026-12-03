@@ -15,6 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  CARGO_TERM_COLOR: always
   # Tests read panics, not a debugger: without debug info the compile and link
   # are faster and the cache below is a fraction of the size.
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -31,15 +32,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust toolchain
+        run: |
+          rustup set profile minimal
+          rustc --version
       # Dependencies are most of every build and change rarely. Keyed on the
-      # lockfile and toolchain; saved from main only, so branches read it and
-      # do not each store their own.
+      # lockfile and toolchain. Manual release validation saves a branch-local
+      # copy on a miss so a repeat can exercise a warmed Check gate.
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') }}
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
@@ -47,14 +49,17 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       # The web app's layout is Prettier's, as the Rust side's is rustfmt's.
-      - run: pnpm format:check
+      - if: runner.os == 'Linux'
+        run: pnpm format:check
       # The server embeds apps/web/dist, and rust-embed against a folder that
       # does not exist compiles to a struct with no iter/get rather than to an
       # error naming the folder. So the web build comes before anything cargo,
       # and what the Rust tests link is the real bundle.
       - run: pnpm build:web
-      - run: pnpm typecheck:bridge
-      - run: cargo fmt --all -- --check
+      - if: runner.os == 'Linux'
+        run: pnpm typecheck:bridge
+      - if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: pnpm test

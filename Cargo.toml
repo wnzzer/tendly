@@ -34,11 +34,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
-# A release is downloaded by everyone who installs or updates, and the gateway
-# spends its time waiting on agents and the network, not computing: size wins.
-# Measured on aarch64-apple-darwin, 0.1.73: 26.7 MB → 10.7 MB.
+# Keep binaries small while allowing parallel code generation and ThinLTO.
 [profile.release]
 opt-level = "z"
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 strip = "symbols"
