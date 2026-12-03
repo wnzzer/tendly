@@ -32,6 +32,9 @@ import {
   saveSettings,
   setExecutor,
   listRequirements,
+  listEndpointHolds,
+  restartTicket,
+  type EndpointHold,
   requirementSummary,
   segments,
   since,
@@ -105,9 +108,10 @@ const open = computed(() =>
 );
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
 const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
+const endpointHolds = ref<EndpointHold[]>([]);
 const waiting = computed(() => attention(views.value));
 const running = computed(() =>
-  views.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticket.stage === "running").length, 0),
+  views.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
 );
 const ticketCount = computed(() => open.value.reduce((sum, view) => sum + view.progress.tickets, 0));
 /** Tickets that read as running in the drawer: the same ones its "Running" filter lists. */
@@ -123,6 +127,9 @@ async function refresh() {
   try {
     views.value = await listRequirements(props.brainSessionId);
     loadError.value = "";
+    void listEndpointHolds()
+      .then(holds => (endpointHolds.value = holds))
+      .catch(() => undefined);
     // Another window may pause or resize the slots.
     void getSettings()
       .then(value => (settings.value = value))
@@ -155,6 +162,23 @@ async function act(key: string, action: () => Promise<unknown>) {
   } finally {
     busy.value = "";
   }
+}
+function restartOptions(ticket: Ticket) {
+  return props.profiles.filter(
+    profile =>
+      profile.provider !== "terminal" &&
+      profile.id !== (ticket.stall?.endpoint_id ?? ticket.endpoint_id) &&
+      !endpointHolds.value.some(hold => hold.endpoint_id === profile.id),
+  );
+}
+function resumeOnEndpoint(ticket: Ticket, event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const profile = restartOptions(ticket).find(option => option.id === select.value);
+  select.value = "";
+  if (profile && !busy.value)
+    void act(`restart:${ticket.id}`, () =>
+      restartTicket(ticket.id, { provider: profile.provider, endpointId: profile.id }),
+    );
 }
 const sessionOf = (ticket: Ticket) => props.sessions.find(session => session.id === ticket.session_id);
 function openTicket(ticket: Ticket) {
@@ -223,7 +247,8 @@ async function handleAccept(ticket: Ticket, force = false) {
 }
 function conditionBadge(condition: Acceptance): { tone: string; label: string } {
   const status = acceptanceStatus(condition);
-  if (status === "running") return { tone: "run", label: condition.kind === "review" ? t("Under review") : t("Checking…") };
+  if (status === "running")
+    return { tone: "run", label: condition.kind === "review" ? t("Under review") : t("Checking…") };
   if (status === "failed") return { tone: "danger", label: t("Failed") };
   if (status === "passed") return { tone: "ok", label: condition.manual ? t("Manual") : t("Passed") };
   if (condition.kind === "review") return { tone: "wait", label: t("Waiting for review") };
@@ -353,6 +378,7 @@ function cancelledNote(ticket: Ticket) {
     ? t("Worker stopped; its work directory is kept at {path}", { path })
     : t("Worker stopped; its work stays in the workspace directory");
 }
+const drawerNote = (ticket: Ticket) => cancelledNote(ticket) || ticket.held_endpoint?.reason || ticketNote(ticket);
 const branchOf = (ticket: Ticket) => sessionOf(ticket)?.checkout_branch ?? ticket.checkout_branch ?? "";
 const summary = computed(() => requirementSummary(open.value, t));
 
@@ -700,6 +726,18 @@ async function setUp() {
                 >
                   {{ t("Accept") }}
                 </button>
+                <select
+                  v-if="item.ticket?.stall && restartOptions(item.ticket).length"
+                  class="orch-btn"
+                  :aria-label="t('Continue on another endpoint')"
+                  :disabled="!!busy"
+                  @change="resumeOnEndpoint(item.ticket, $event)"
+                >
+                  <option value="" selected disabled>{{ t("Continue on another endpoint") }}</option>
+                  <option v-for="profile in restartOptions(item.ticket)" :key="profile.id" :value="profile.id">
+                    {{ providerLabel(profile.provider) }} · {{ profile.name }}
+                  </option>
+                </select>
                 <button v-if="item.ticket && sessionOf(item.ticket)" class="orch-btn" @click="openTicket(item.ticket)">
                   {{ item.kind === "question" ? t("Answer") : item.kind === "ready" ? t("Review") : t("Open") }}
                 </button>
@@ -1059,10 +1097,10 @@ async function setUp() {
                       since(ticket.last_report?.created_at ?? ticket.updated_at, now)
                     }}</span></span
                   >
-                  <span v-if="ticketNote(ticket) || afterOf(ticket, view.tickets)" class="sub"
+                  <span v-if="drawerNote(ticket) || afterOf(ticket, view.tickets)" class="sub"
                     ><template v-if="afterOf(ticket, view.tickets)"
-                      >{{ afterOf(ticket, view.tickets) }}<template v-if="ticketNote(ticket)"> · </template></template
-                    ><InlineFileText v-if="ticketNote(ticket)" :text="ticketNote(ticket)" :open-file="refFor(ticket)"
+                      >{{ afterOf(ticket, view.tickets) }}<template v-if="drawerNote(ticket)"> · </template></template
+                    ><InlineFileText v-if="drawerNote(ticket)" :text="drawerNote(ticket)" :open-file="refFor(ticket)"
                   /></span>
                 </div>
               </div>

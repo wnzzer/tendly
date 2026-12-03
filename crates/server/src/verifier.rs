@@ -143,6 +143,10 @@ async fn choose(
             .and_then(|preference| preference.endpoint_profile_id);
         let mut best: Option<((bool, i64, bool), uuid::Uuid)> = None;
         for profile in profiles.iter().filter(|p| p.provider == provider) {
+            if crate::stall::held(profile.id).is_some() {
+                empty.push(format!("{} ({})", profile.name, provider.label()));
+                continue;
+            }
             let Some((known, left)) = room(state, profile, &accounts).await else {
                 empty.push(format!("{} ({})", profile.name, provider.label()));
                 continue;
@@ -164,7 +168,7 @@ async fn choose(
         )
     } else {
         format!(
-            "every endpoint of a client other than {} is out of balance or quota: {}",
+            "every endpoint of a client other than {} is paused or out of balance or quota: {}",
             worker.label(),
             empty.join(", ")
         )
@@ -224,6 +228,7 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         keep: true,
         endpoint_id: Some(endpoint.to_string()),
         model: None,
+        checkout: None,
     };
     let who = json!({ "kind": "session", "session_id": worker.id, "title": worker.title, "provider": worker.provider });
     let (worker_id, path, branch) = (

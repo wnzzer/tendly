@@ -1262,6 +1262,9 @@ async fn restart(
         },
     };
     check_endpoint(state, Some(endpoint), provider).await?;
+    if let Some(hold) = crate::stall::held(endpoint) {
+        return Err(ApiError::conflict(hold.reason));
+    }
     let same = provider == ticket.provider && Some(endpoint) == ticket.endpoint_id;
     let model = match to.model {
         Some(model) => Some(model).filter(|model| !model.trim().is_empty()),
@@ -1339,6 +1342,10 @@ async fn restart(
             .await?;
             let _change = CHANGES.lock().await;
             let mut current = ticket_record(state, id).await?;
+            if current.stage != TicketStage::Running || current.session_id != from.0 {
+                db(state, move |store| store.delete_session(session)).await?;
+                return Err(ApiError::conflict("The ticket changed while restarting"));
+            }
             current.restarts.push(tendly_domain::Restart {
                 from_session_id: from.0,
                 from_provider: from.1,
@@ -2723,6 +2730,12 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
             let rid = requirement.id;
             let tickets = db(&state, move |store| store.tickets_of(rid)).await?;
             workers.extend(tickets.iter().filter_map(|ticket| ticket.session_id));
+            workers.extend(
+                tickets
+                    .iter()
+                    .flat_map(|ticket| ticket.restarts.iter())
+                    .filter_map(|restart| restart.from_session_id),
+            );
             let mut here = 0;
             match requirement.status {
                 RequirementStatus::Draft => here += 1,
