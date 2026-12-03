@@ -367,12 +367,14 @@ function toggleGroup(id: string) {
 const root = ref<HTMLElement>();
 const narrow = ref(false);
 const drawerOpen = ref(true);
-const slotControls = ref<HTMLElement>();
+const slotEditor = ref<HTMLElement>();
 const slotToggle = ref<HTMLButtonElement>();
 const slotEditorOpen = ref(false);
 
 function dismissSlotEditor(event: MouseEvent) {
-  if (event.target instanceof Node && !slotControls.value?.contains(event.target)) slotEditorOpen.value = false;
+  const target = event.target;
+  if (!(target instanceof Node) || slotToggle.value?.contains(target) || slotEditor.value?.contains(target)) return;
+  slotEditorOpen.value = false;
 }
 
 function closeSlotEditor() {
@@ -854,7 +856,7 @@ async function setUp() {
           <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
           </p>
-          <div ref="slotControls">
+          <div>
             <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
               <button
                 ref="slotToggle"
@@ -893,7 +895,7 @@ async function setUp() {
                 }}
               </button>
             </div>
-            <div v-if="slotEditorOpen" class="slot-inline" @keydown.esc.stop="closeSlotEditor">
+            <div v-if="slotEditorOpen" ref="slotEditor" class="slot-inline" @keydown.esc.stop="closeSlotEditor">
               <span>{{ t("Running at once") }}</span>
               <SlotStepper />
               <RouterLink class="slot-more" to="/settings/preferences#super-agent" :aria-label="t('More settings')">
