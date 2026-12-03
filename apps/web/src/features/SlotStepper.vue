@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 import {
   MAX_WORKER_SLOTS,
@@ -28,7 +29,7 @@ function step(delta: number) {
       :disabled="disabled || schedulerSettings.slots <= 1"
       @click="step(-1)"
     >
-      −
+      <Icon name="minus" :size="18" />
     </button>
     <output>{{ schedulerReady ? schedulerSettings.slots : "–" }}</output>
     <button
@@ -37,7 +38,7 @@ function step(delta: number) {
       :disabled="disabled || schedulerSettings.slots >= MAX_WORKER_SLOTS"
       @click="step(1)"
     >
-      +
+      <Icon name="plus" :size="18" />
     </button>
   </div>
 </template>
@@ -45,30 +46,54 @@ function step(delta: number) {
 <style scoped>
 .slot-stepper {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
+  flex-shrink: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
+  background: var(--sunken);
   color: var(--ink);
 }
 .slot-stepper button {
-  min-width: 34px;
-  min-height: 34px;
+  --icon-color: currentColor;
+  display: grid;
+  place-items: center;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
   border: 0;
   background: transparent;
   color: inherit;
   cursor: pointer;
 }
+.slot-stepper button:first-child {
+  border-radius: var(--radius-md) 0 0 var(--radius-md);
+}
+.slot-stepper button:last-child {
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+}
 .slot-stepper button:hover:enabled {
-  background: var(--surface);
+  background: var(--fill-hover);
 }
 .slot-stepper button:disabled {
-  color: var(--muted);
-  opacity: 0.5;
+  color: var(--faint);
   cursor: default;
 }
 .slot-stepper output {
-  min-width: 2ch;
+  display: grid;
+  place-items: center;
+  min-width: 36px;
+  padding-inline: 6px;
+  border-inline: 1px solid var(--line);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: var(--text-md);
+  font-weight: 600;
   text-align: center;
-  font-variant-numeric: tabular-nums;
+}
+@media (pointer: coarse), (max-width: 600px) {
+  .slot-stepper button {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 </style>

@@ -19,7 +19,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Decrease worker slots": "减少 worker 槽位",
   "Could not save worker slots": "无法保存 worker 槽位",
   "Could not load worker slots": "无法加载 worker 槽位",
-  "More settings →": "更多设置 →",
+  "Running at once": "同时运行",
+  "More options": "更多",
   "Change…": "修改…",
   "Prepare new worktrees": "准备新 worktree",
   "A new worktree has only the files Git tracks. Before a session starts in one Tendly made for it, this fills in the rest.":

@@ -5,6 +5,7 @@ withDefaults(defineProps<{ name: string; size?: number }>(), { size: 18 });
 const paths: Record<string, string> = {
   grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   plus: "M12 5v14 M5 12h14",
+  minus: "M5 12h14",
   close: "M6 6l12 12 M18 6 6 18",
   closeOthers: "M9 4h6v16H9z M2 9l4 6 M6 9l-4 6 M18 9l4 6 M22 9l-4 6",
   closeLeft: "M15 4h6v16h-6z M3 8l7 8 M10 8l-7 8",
