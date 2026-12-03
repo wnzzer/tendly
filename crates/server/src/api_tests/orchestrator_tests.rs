@@ -722,16 +722,24 @@ async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
 }
 
 async fn wait_checks_settled(f: &Fixture, requirement: &str, ticket_index: usize) -> Value {
+    let running = |view: &Value| {
+        view["tickets"][ticket_index]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["status"] == "running")
+    };
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let view = view_of(f, requirement).await;
-            let running = view["tickets"][ticket_index]["acceptance"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["status"] == "running");
-            if !running {
-                return view;
+            // A view can read a check as running from the store just before
+            // the runner saves its result and lets go, and then show it as
+            // pending. Once one view shows nothing running, the runner has
+            // saved, so a second read holds the final result.
+            if !running(&view_of(f, requirement).await) {
+                let view = view_of(f, requirement).await;
+                if !running(&view) {
+                    return view;
+                }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
