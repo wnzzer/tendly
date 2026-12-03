@@ -3,9 +3,12 @@
  * The super agent's place at the top of the sidebar: an entry with how many
  * of its tickets run and how many wait for the person, and a row per super
  * agent when there is more than one. Requirements and their progress are not
- * listed here: the super agent's ticket drawer shows them, once.
+ * listed here: the super agent's ticket drawer shows them, once. Showing its
+ * sessions in their workspaces and starting another super agent are rarely
+ * needed, so they wait behind the row's "⋯".
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import Icon from "./Icon.vue";
 import type { Workspace } from "@tendly/protocol";
 import { knownBrains, refreshBrains, superAgentName, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
@@ -60,6 +63,22 @@ function toggleSessions() {
 }
 const owned = computed(() => superAgentSessionIds(brains.value));
 watch([owned, showSessions], () => emit("hidden", showSessions.value ? [] : owned.value), { immediate: true });
+// The row's "⋯": closes on a pointer outside it or Escape.
+const menuOpen = ref(false);
+const menuRoot = ref<HTMLElement>();
+function closeMenu(event: Event) {
+  if (!menuOpen.value) return;
+  if (event instanceof KeyboardEvent ? event.key === "Escape" : !menuRoot.value?.contains(event.target as Node))
+    menuOpen.value = false;
+}
+onMounted(() => {
+  document.addEventListener("pointerdown", closeMenu, true);
+  document.addEventListener("keydown", closeMenu);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", closeMenu, true);
+  document.removeEventListener("keydown", closeMenu);
+});
 const workspaceName = (id: string) => props.workspaces.find(workspace => workspace.id === id)?.name ?? "";
 const nameOf = (brain: (typeof brains.value)[number]) =>
   superAgentName(brain.session, workspaceName(brain.session.workspace_id)) || t("Super agent");
@@ -67,15 +86,44 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
 
 <template>
   <nav class="sa" :aria-label="t('Super agent')">
-    <button class="sa-h" @click="emit('open', brains[0]?.session.id)">
-      <span class="sa-star">★</span><span class="sa-name">{{ t("Super agent") }}</span>
-      <span v-if="waiting" class="badge wait" :title="t('Waiting for you')"
-        ><i class="sa-dot-wait" />{{ t("{count} waiting", { count: waiting }) }}</span
-      >
-      <span v-if="running" class="badge run" :title="t('Running')"
-        ><i class="sa-dot-run" />{{ t("{count} running", { count: running }) }}</span
-      >
-    </button>
+    <div :class="['sa-row', { open: menuOpen }]">
+      <button class="sa-h" @click="emit('open', brains[0]?.session.id)">
+        <span class="sa-star">★</span><span class="sa-name">{{ t("Super agent") }}</span>
+        <span v-if="waiting" class="badge wait" :title="t('Waiting for you')"
+          ><i class="sa-dot-wait" />{{ t("{count} waiting", { count: waiting }) }}</span
+        >
+        <span v-if="running" class="badge run" :title="t('Running')"
+          ><i class="sa-dot-run" />{{ t("{count} running", { count: running }) }}</span
+        >
+      </button>
+      <div v-if="brains.length" ref="menuRoot" class="sa-more">
+        <button
+          type="button"
+          class="sa-more-button"
+          :aria-label="t('More actions')"
+          :title="t('More actions')"
+          :aria-expanded="menuOpen"
+          @click="menuOpen = !menuOpen"
+        >
+          <Icon name="more" :size="15" />
+        </button>
+        <div v-if="menuOpen" class="sa-menu" role="menu">
+          <button
+            v-if="owned.length"
+            type="button"
+            role="menuitemcheckbox"
+            :aria-checked="showSessions"
+            @click="toggleSessions"
+          >
+            <span class="sa-menu-check"><Icon v-if="showSessions" name="check" :size="14" /></span
+            >{{ t("Show the super agent's sessions") }} ({{ owned.length }})
+          </button>
+          <button type="button" role="menuitem" @click="((menuOpen = false), emit('open', null))">
+            <span class="sa-menu-check"><Icon name="plus" :size="14" /></span>{{ t("New super agent") }}
+          </button>
+        </div>
+      </div>
+    </div>
     <template v-for="brain in brains" :key="brain.session.id">
       <button v-if="brains.length > 1" class="sa-brain" @click="emit('open', brain.session.id)">
         <span class="sa-req-name">{{ nameOf(brain) }}</span>
@@ -85,14 +133,6 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
         >
       </button>
     </template>
-    <div v-if="brains.length" class="sa-foot">
-      <button v-if="owned.length" class="sa-toggle" role="switch" :aria-checked="showSessions" @click="toggleSessions">
-        <span :class="['sa-switch', { on: showSessions }]" />{{ t("Show the super agent's sessions") }} ({{
-          owned.length
-        }})
-      </button>
-      <button class="sa-new" :title="t('New super agent')" @click="emit('open', null)">+ {{ t("New") }}</button>
-    </div>
   </nav>
 </template>
 
@@ -113,23 +153,91 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   text-align: left;
   cursor: pointer;
 }
-.sa-foot {
+.sa-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.sa-row > .sa-h {
+  flex: 1;
+  min-width: 0;
+}
+/* Room for the "⋯" only while it shows, so the name is not cut for a button
+   that is hidden most of the time. */
+.sa-row:hover > .sa-h,
+.sa-row:focus-within > .sa-h,
+.sa-row.open > .sa-h {
+  padding-right: 36px;
+}
+@media (hover: none) {
+  .sa-row > .sa-h {
+    padding-right: 36px;
+  }
+}
+.sa-more {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+}
+.sa .sa-more-button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  color: var(--muted);
+  opacity: 0;
+}
+/* Shown on hover or focus; a touch screen has no hover, so it stays. */
+.sa-row:hover .sa-more-button,
+.sa-row:focus-within .sa-more-button,
+.sa-row.open .sa-more-button {
+  opacity: 1;
+}
+@media (hover: none) {
+  .sa .sa-more-button {
+    opacity: 1;
+    background: transparent;
+  }
+}
+.sa .sa-more-button:hover {
+  color: var(--ink);
+}
+.sa-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--elevated);
+  box-shadow: var(--shadow-lg);
+}
+.sa .sa-menu button {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 8px 0;
-}
-.sa-new {
-  flex: none;
-  margin-left: auto;
-  padding: 1px 6px;
+  height: 32px;
+  padding: 0 8px;
   border-radius: var(--radius-sm);
-  color: var(--muted) !important;
-  font-size: var(--text-xs) !important;
+  color: var(--ink);
+  font-size: var(--text-sm);
+  white-space: nowrap;
 }
-.sa-new:hover {
-  background: var(--fill) !important;
-  color: var(--accent-ink) !important;
+.sa .sa-menu button:hover {
+  background: var(--fill);
+}
+.sa-menu-check {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  color: var(--accent);
 }
 .sa-counts {
   display: flex;
@@ -213,39 +321,5 @@ const nameOf = (brain: (typeof brains.value)[number]) =>
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.sa-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 2px 0;
-  color: var(--faint) !important;
-  font-size: var(--text-xs) !important;
-}
-.sa-switch {
-  position: relative;
-  flex: none;
-  width: 22px;
-  height: 12px;
-  border-radius: var(--radius-sm);
-  background: var(--line);
-}
-.sa-switch::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--on-accent);
-  transition: left var(--duration-fast, 0.12s);
-}
-.sa-switch.on {
-  background: var(--accent);
-}
-.sa-switch.on::after {
-  left: 12px;
 }
 </style>

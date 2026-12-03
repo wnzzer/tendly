@@ -225,6 +225,11 @@ function conditionBadge(condition: Acceptance): { tone: string; label: string } 
   if (condition.kind === "person") return { tone: "idle", label: t("Waiting for confirmation") };
   return { tone: "idle", label: t("Pending") };
 }
+/** The unmet conditions' names, for the one line under a ticket that cannot be delivered yet. */
+const unmetLabels = (ticket: Ticket) =>
+  unmetConditions(ticket.acceptance)
+    .map(entry => entry.condition.label)
+    .join("、");
 function showAttentionChecks(ticket: Ticket): boolean {
   return (
     acceptBlocked.value === ticket.id || hasFailedChecks(ticket.acceptance) || isAcceptanceRunning(ticket.acceptance)
@@ -250,6 +255,8 @@ function pick(ticket: Ticket, on: boolean) {
 }
 const batchText = ref("");
 const batchOutcome = ref<BatchOutcome[]>([]);
+let outcomeTimer: ReturnType<typeof setTimeout> | undefined;
+onBeforeUnmount(() => clearTimeout(outcomeTimer));
 async function batch(action: BatchAction) {
   const content = batchText.value.trim();
   if (action !== "interrupt" && !content) return;
@@ -257,6 +264,10 @@ async function batch(action: BatchAction) {
   try {
     batchOutcome.value = await runBatch(batchPlan(action, pickedTickets.value), content);
     if (action !== "interrupt" && batchOutcome.value.some(step => step.call && !step.error)) batchText.value = "";
+    // Done with them: the bar goes, and what happened shows for a moment in the drawer's head.
+    if (batchOutcome.value.every(step => !step.error)) picked.value = new Set();
+    clearTimeout(outcomeTimer);
+    outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
     await refresh();
   } finally {
     busy.value = "";
@@ -355,8 +366,27 @@ function toggleGroup(id: string) {
 const root = ref<HTMLElement>();
 const narrow = ref(false);
 const drawerOpen = ref(true);
-/** "Waiting for you" opened out: on a wide pane by default, one folded line on a phone. */
-const attOpen = ref(true);
+/**
+ * "Waiting for you" opened out. Folded to one line by default, on every
+ * width: nothing stacks above the conversation unless the person opens it,
+ * and the choice is remembered.
+ */
+const ATT_KEY = "tendly.orchestrator.waiting-open";
+const attOpen = ref(readAttOpen());
+function readAttOpen() {
+  try {
+    return localStorage.getItem(ATT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+watch(attOpen, open => {
+  try {
+    localStorage.setItem(ATT_KEY, open ? "1" : "0");
+  } catch {
+    /* Still folds for this window. */
+  }
+});
 const drawerScroll = ref<HTMLElement>();
 function toggleDetail(id: string) {
   detailId.value = detailId.value === id ? undefined : id;
@@ -408,10 +438,7 @@ onMounted(() => {
   if (!root.value || typeof ResizeObserver === "undefined") return;
   observer = new ResizeObserver(([entry]) => {
     const isNarrow = entry.contentRect.width < 860;
-    if (isNarrow !== narrow.value) {
-      drawerOpen.value = !isNarrow;
-      attOpen.value = !isNarrow;
-    }
+    if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow;
     narrow.value = isNarrow;
   });
   observer.observe(root.value);
@@ -664,55 +691,45 @@ async function setUp() {
                 </button>
               </span>
             </div>
+            <!-- One line: what keeps it from being delivered. The conditions and their output are in the drawer. -->
             <div v-if="item.kind === 'ready' && item.ticket && showAttentionChecks(item.ticket)" class="att-checks">
-              <div class="att-checks-head">
-                <span class="att-checks-msg">{{
-                  t("Cannot deliver yet — {count} unmet", { count: unmetConditions(item.ticket.acceptance).length })
-                }}</span>
-                <span class="att-checks-act">
-                  <button
-                    v-if="hasAutoChecks(item.ticket.acceptance)"
-                    type="button"
-                    class="orch-btn"
-                    :disabled="!!busy"
-                    @click="act(`recheck:${item.ticket!.id}`, () => recheckTicket(item.ticket!.id))"
-                  >
-                    {{ t("Recheck") }}
-                  </button>
-                  <button
-                    v-if="unmetConditions(item.ticket.acceptance).length"
-                    type="button"
-                    class="orch-btn"
-                    :disabled="!!busy"
-                    @click="handleAccept(item.ticket!, true)"
-                  >
-                    {{ t("Accept anyway") }}
-                  </button>
-                  <button
-                    v-if="acceptBlocked === item.ticket.id"
-                    type="button"
-                    class="ac-dismiss"
-                    :aria-label="t('Dismiss')"
-                    @click="acceptBlocked = null"
-                  >
-                    ×
-                  </button>
-                </span>
-              </div>
-              <div v-for="entry in unmetConditions(item.ticket.acceptance)" :key="entry.index" class="att-check-item">
-                <div class="att-check-row">
-                  <span :class="['st', conditionBadge(entry.condition).tone]">{{
-                    conditionBadge(entry.condition).label
-                  }}</span>
-                  <span class="att-check-label" :title="acceptanceDetail(entry.condition)">{{
-                    entry.condition.label
-                  }}</span>
-                  <code v-if="acceptanceDetail(entry.condition)" class="ac-detail">{{
-                    acceptanceDetail(entry.condition)
-                  }}</code>
-                </div>
-                <pre v-if="entry.condition.output" class="ac-out">{{ entry.condition.output }}</pre>
-              </div>
+              <span class="att-checks-msg" :title="unmetLabels(item.ticket)">{{
+                isAcceptanceRunning(item.ticket.acceptance)
+                  ? t("Checking acceptance: {labels}", { labels: unmetLabels(item.ticket) })
+                  : t("Acceptance not passed: {labels}", { labels: unmetLabels(item.ticket) })
+              }}</span>
+              <span class="att-checks-act">
+                <button type="button" class="orch-link" @click="((drawerOpen = true), showDetail(item.requirement.id))">
+                  {{ t("Details") }}
+                </button>
+                <button
+                  v-if="hasAutoChecks(item.ticket.acceptance)"
+                  type="button"
+                  class="orch-link"
+                  :disabled="!!busy"
+                  @click="act(`recheck:${item.ticket!.id}`, () => recheckTicket(item.ticket!.id))"
+                >
+                  {{ t("Recheck") }}
+                </button>
+                <button
+                  v-if="unmetConditions(item.ticket.acceptance).length"
+                  type="button"
+                  class="orch-link"
+                  :disabled="!!busy"
+                  @click="handleAccept(item.ticket!, true)"
+                >
+                  {{ t("Accept anyway") }}
+                </button>
+                <button
+                  v-if="acceptBlocked === item.ticket.id"
+                  type="button"
+                  class="ac-dismiss"
+                  :aria-label="t('Dismiss')"
+                  @click="acceptBlocked = null"
+                >
+                  ×
+                </button>
+              </span>
             </div>
           </template>
         </section>
@@ -811,6 +828,9 @@ async function setUp() {
         </header>
 
         <div ref="drawerScroll" class="drawer-scroll">
+          <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
+            {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
+          </p>
           <div class="slots" :title="t('Worker sessions running at once; your own sessions do not count')">
             <span>{{ t("Slots") }}</span><span class="slot-bar"
               ><i v-for="n in slots" :key="n" :class="['slot', { used: n <= running }]" /></span
@@ -1059,7 +1079,8 @@ async function setUp() {
             {{ t("No requirements yet. Tell the super agent what you want done.") }}
           </p>
         </div>
-        <footer v-if="pickedTickets.length || batchLine" class="orch-bar">
+        <!-- Only while tickets are picked: otherwise it takes no room. -->
+        <footer v-if="pickedTickets.length" class="orch-bar">
           <p v-if="batchLine" class="orch-bar-line" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
           </p>
@@ -1327,15 +1348,16 @@ async function setUp() {
   font-size: var(--text-xs);
 }
 /* waiting for you, opened out: a row each, its summary one line */
+/* A block in the column, not a card over the conversation: the conversation
+   starts below it, and no shadow suggests it floats. */
 .orch-att {
   flex: none;
   max-height: 36%;
   overflow: auto;
-  margin: 0 12px 4px;
+  margin: 0 12px 8px;
   padding: 2px;
   border-radius: var(--radius-lg);
-  background: var(--elevated);
-  box-shadow: var(--shadow-sm);
+  background: var(--sunken);
 }
 .narrow .orch-att {
   max-height: 46%;
@@ -1356,7 +1378,7 @@ async function setUp() {
   font-size: var(--text-sm);
 }
 .att-row.first {
-  background: var(--sunken);
+  background: var(--elevated);
 }
 .att-mark {
   display: grid;
@@ -1521,6 +1543,12 @@ async function setUp() {
 .orch-chat :deep(.chat-tool-run > summary small) {
   color: var(--faint);
   font-family: inherit;
+}
+/* Where the conversation scrolls out under the top line it fades, so a message
+   cut there reads as scrolled, not as covered. */
+.orch-chat :deep(.chat-timeline) {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 40px);
+  mask-image: linear-gradient(to bottom, transparent 0, black 40px);
 }
 .orch-chat {
   position: relative;
@@ -1806,14 +1834,6 @@ async function setUp() {
   white-space: pre-wrap;
   word-break: break-word;
 }
-.ac-detail {
-  overflow: hidden;
-  color: var(--muted);
-  font-family: var(--font-mono, monospace);
-  font-size: var(--text-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .ac-dismiss {
   border: 0;
   background: transparent;
@@ -1822,43 +1842,47 @@ async function setUp() {
   cursor: pointer;
 }
 .att-checks {
-  display: grid;
-  gap: 5px;
-  padding: 6px 12px 8px 38px;
-  border-top: 1px dashed color-mix(in srgb, var(--warn-line) 60%, transparent);
-  background: color-mix(in srgb, var(--surface) 75%, var(--warn-soft));
-  font-size: var(--text-xs);
-}
-.att-checks-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
+  padding: 0 8px 4px 36px;
+  font-size: var(--text-xs);
 }
 .att-checks-msg {
+  min-width: 0;
+  overflow: hidden;
   color: var(--danger-ink);
-  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .att-checks-act {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
   margin-left: auto;
 }
-.att-check-item {
-  display: grid;
-  gap: 3px;
-}
-.att-check-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.att-check-label {
-  color: var(--ink);
-  font-weight: 600;
+.orch-link {
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent-ink);
+  font: inherit;
   white-space: nowrap;
+  cursor: pointer;
+}
+.orch-link:hover:not(:disabled) {
+  background: var(--fill);
+}
+.orch-link:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.narrow .orch-link {
+  height: 36px;
 }
 .ov-f {
   display: flex;
@@ -2033,6 +2057,10 @@ async function setUp() {
   padding: 8px 12px;
   border-top: 1px solid var(--border);
   background: var(--surface);
+  font-size: var(--text-xs);
+}
+.orch-bar-line.loose {
+  margin: 6px 14px 0;
   font-size: var(--text-xs);
 }
 .orch-bar-line {

@@ -111,7 +111,6 @@ import { layoutInTrouble, useCanvasPersistence } from "./features/canvas-persist
 import { opensOnArrival, useSessionChanges } from "./features/session-changes";
 import { paletteItems as buildPaletteItems, shortcutHint } from "./features/palette-items";
 import { WORKSPACE_GIT, useWorkspaceGit } from "./features/workspace-git";
-import { headerBranches } from "./features/session-header";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 
@@ -129,8 +128,6 @@ const canvas = ref<InstanceType<typeof Canvas>>(),
   explorer = ref<InstanceType<typeof FileExplorer>>();
 const workspaceSidebar = ref<InstanceType<typeof WorkspaceSidebar>>();
 const focusedPane = computed(() => flattenPanes(layout.value.root).find(pane => pane.id === selectedPaneId.value));
-/** The branch the focused session works on, named in a phone's top bar (session-header.ts). */
-const focusedBranch = computed(() => (focusedPane.value ? headerBranches.get(focusedPane.value.id) : undefined));
 const focusedWorkspace = computed(() =>
   focusedPane.value ? paneWorkspace(focusedPane.value, workspaces.value, sessions.value) : undefined,
 );
@@ -1688,34 +1685,7 @@ onUnmounted(() => {
           ><strong>{{ focusedPane ? paneTitle(focusedPane) : contextWorkspace?.name || "Tendly" }}</strong
           ><small v-if="focusedPane && paneDetail(focusedPane)">{{ paneDetail(focusedPane) }}</small></span
         >
-        <span v-if="openPanes.length > 1" class="mobile-title-count">{{ openPanes.length }}</span><Icon
-          name="chevron"
-          :size="14"
-          class="mobile-title-chevron"
-        />
-      </button>
-      <!-- Its own pointerdown stays here: the open card would otherwise take it as a tap outside, close, and be reopened by the click. -->
-      <!-- Not on the super agent: its branch is the brain's, not the work's, and the top bar stays to menu, title and a tool or two. -->
-      <button
-        v-if="mobile && focusedBranch && focusedPane?.kind !== 'orchestrator'"
-        v-show="!page"
-        type="button"
-        :class="['mobile-branch', { worktree: focusedBranch.worktree }]"
-        :disabled="focusedBranch.disabled"
-        :aria-label="t('Branch for this session')"
-        :title="focusedBranch.label"
-        @pointerdown.stop
-        @click="focusedBranch.toggle()"
-      >
-        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-          <path
-            d="M5 3v7M5 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0-7a2 2 0 1 0 0-.01M11 5a2 2 0 1 0 0-.01M11 7c0 2-2 3-6 3"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-          /></svg
-        ><span>{{ focusedBranch.label }}</span>
+        <Icon name="chevron" :size="14" class="mobile-title-chevron" />
       </button>
       <span
         v-if="mobile && focusedPane?.metadata?.session_id"
