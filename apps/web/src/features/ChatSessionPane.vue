@@ -119,7 +119,6 @@ import { CHORDS, formatChord, matches } from "./shortcuts";
 import { suggestionKey } from "./chat-keyboard";
 import { deliveryUncertain, pendingMessage, settleAccepted, settleFailed } from "./message-delivery";
 import { useSessionMenuPosition } from "./session-menu-position";
-import { headerBranches } from "./session-header";
 import { canReopenInTerminal, terminalReopen } from "./terminal-reopen";
 import { randomId } from "./random-id";
 import CopyButton from "./CopyButton.vue";
@@ -351,10 +350,16 @@ onMounted(() => {
   void nextTick(measureRowsMargin);
 });
 let widthObserver: ResizeObserver | undefined;
-/** The "latest message" button floats just above where the timeline ends. A
- * fixed offset from the pane's foot lands on the composer whenever something
- * grows it -- a confirmation, a queue, a docked approval. */
+/** The "latest message" button sits on the composer's top edge, straddling
+ * where the timeline ends, so it never covers the conversation. Measured, as a
+ * fixed offset from the pane's foot lands wrong whenever something grows the
+ * composer -- a confirmation, a queue, a docked approval. */
 const latestBottom = ref<number>();
+/** Whether the timeline has more than it shows: with nothing to scroll there is no "latest" to go to. */
+const overflowing = ref(false);
+const measureOverflow = (el: HTMLElement) => (overflowing.value = el.scrollHeight > el.clientHeight + 1);
+/** How far below the timeline's end the button sits: of its 24px, only 4 overlap the timeline. */
+const LATEST_DROP = 20;
 watch(
   viewport,
   element => {
@@ -362,13 +367,14 @@ watch(
     widthObserver = undefined;
     if (!element || typeof ResizeObserver !== "function") return;
     widthObserver = new ResizeObserver(() => {
+      measureOverflow(element);
       const width = element.clientWidth;
       if (width && Math.abs(width - timelineWidth.value) >= 8) timelineWidth.value = width;
       const pane = element.closest(".chat-pane");
       if (pane)
         latestBottom.value = Math.max(
-          12,
-          pane.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom + 12,
+          4,
+          pane.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom - LATEST_DROP,
         );
     });
     widthObserver.observe(element);
@@ -643,6 +649,21 @@ watch(
   },
   { immediate: true },
 );
+/** How the keys work here, as the message box's tooltip rather than a line under it. */
+const keyHint = computed(() =>
+  [
+    t(
+      view.value.turn === "running"
+        ? steers.value
+          ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
+          : "Enter sends after this turn · Shift+Enter for a new line"
+        : "Enter to send · Shift+Enter for a new line · Esc to dismiss or cancel",
+    ),
+    t(
+      "Ctrl / ⌘ Enter also sends. Esc closes menus first; in the message box it cancels the active reply, not the session.",
+    ),
+  ].join("\n"),
+);
 const ringUsage = computed(() => measuredUsage(view.value.usage, modelContext.value));
 const currentModelEntry = computed(() => models.value.find(entry => entry.id === currentModel.value));
 const canPickModel = computed(
@@ -685,8 +706,8 @@ const livePermission = computed(() => view.value.permissionMode ?? "");
 /**
  * On a phone the composer keeps one row: attach, approval, model, depth and
  * send, each opening one card above the composer (ChipMenu). The endpoint is
- * chosen in the model's card, where its models are, and the branch from the
- * top bar (session-header.ts).
+ * chosen in the model's card, where its models are. The branch chip stays in
+ * the row too, so the top bar keeps to the title.
  */
 const mobile = useMobile();
 /** A touch-first device: its keyboard has no Shift+Enter, and Enter is how a
@@ -986,37 +1007,6 @@ function pickEndpoint(id: string) {
   endpointMenu.value?.close(true);
   modelMenu.value?.close();
 }
-/** A phone names the branch in its top bar, and opens this pane's picker from there. */
-watch(
-  () => props.paneId,
-  (_, previous) => {
-    if (previous) headerBranches.delete(previous);
-  },
-);
-watch(
-  () => {
-    const id = props.paneId;
-    if (!id || !mobile.value || !repoState.value || isPreview.value) return { id };
-    return {
-      id,
-      branch: {
-        label: sessionBranch.value || t("Detached HEAD"),
-        worktree: !!props.session.checkout_path,
-        disabled: actionBusy.value || turnBusy.value,
-        toggle: () => branchMenu.value?.toggle(),
-      },
-    };
-  },
-  ({ id, branch }) => {
-    if (!id) return;
-    if (branch) headerBranches.set(id, branch);
-    else headerBranches.delete(id);
-  },
-  { immediate: true },
-);
-onBeforeUnmount(() => {
-  if (props.paneId) headerBranches.delete(props.paneId);
-});
 /** The chip opens even while this session is busy: changing its endpoint waits,
  * but moving to another client opens a new session and never has to. */
 const canOpenEndpoint = computed(() => !isPreview.value && (canConfigure.value || handoffChoices.value.length > 0));
@@ -1090,6 +1080,7 @@ function atBottom() {
     followBottom.value = true;
     return;
   }
+  measureOverflow(el);
   const movedUp = el.scrollTop < lastScrollTop - 1;
   lastScrollTop = el.scrollTop;
   followBottom.value = followsAfterScroll({
@@ -2287,7 +2278,12 @@ function keydown(event: KeyboardEvent) {
         <OrchestratorReports v-if="item.type === 'message' && reportBatch(item)" :text="item.text" />
         <article v-else-if="item.type === 'message'" :class="['chat-message', item.role]">
           <div class="chat-message-label">
-            <ProviderIcon v-if="item.role === 'assistant'" :provider="authorOf(item)" :size="15" /><span>{{
+            <Icon
+              v-if="item.role === 'assistant' && orchestrator"
+              class="chat-super-agent-mark"
+              name="superAgent"
+              :size="15"
+            /><ProviderIcon v-else-if="item.role === 'assistant'" :provider="authorOf(item)" :size="15" /><span>{{
               item.role === "user" ? t("You") : orchestrator ? t("Super agent") : providerLabel(authorOf(item))
             }}</span
             ><em
@@ -2614,7 +2610,7 @@ function keydown(event: KeyboardEvent) {
       </ul>
     </section>
     <button
-      v-if="!followBottom"
+      v-if="!followBottom && overflowing"
       class="chat-latest"
       :style="latestBottom !== undefined ? { bottom: latestBottom + 'px' } : undefined"
       @click="scrollToLatest(true)"
@@ -2634,395 +2630,388 @@ function keydown(event: KeyboardEvent) {
       @update:index="approvalIndex = $event"
       @approve="approve"
     />
-    <form :class="['chat-composer', { 'is-phone': mobile }]" @submit.prevent="send()">
-      <div v-if="branchConfirm" class="chat-endpoint-confirm">
-        <strong>{{ t("Move this session to {branch}?", { branch: branchConfirm }) }}</strong>
-        <p>
-          {{
-            t(
-              "It restarts in that branch's worktree with a new native context; the conversation so far goes with the next message.",
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="actionBusy" @click="moveToBranch(branchConfirm)">
-            {{ t("Move to {branch}", { branch: branchConfirm }) }}</button><button
-            type="button"
-            @click="branchConfirm = ''"
-          >
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
-        <strong>{{
-          t("Continue this conversation in {provider}?", { provider: providerLabel(handoffTarget.provider) })
-        }}</strong>
-        <p>
-          {{
-            t(
-              "A new {provider} session saves this conversation and includes it with your next message. Tool output and files it opened are not carried over.",
-              { provider: providerLabel(handoffTarget.provider) },
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="actionBusy" @click="confirmHandoff">
-            {{ t("Open in {provider}", { provider: providerLabel(handoffTarget.provider) }) }}</button><button
-            type="button"
-            @click="handoffTarget = undefined"
-          >
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="launchFallback" class="chat-endpoint-confirm">
-        <strong>{{ t("{model} could not be switched to mid-conversation", { model: launchFallbackName }) }}</strong>
-        <p>
-          {{
-            t(
-              "This endpoint refuses the availability check the client makes when switching models live. Starting the session on this model works instead, but begins a new native context: the conversation so far goes with the next message, without tool output.",
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="!canConfigure" @click="applyModelAtLaunch">
-            {{ t("Start a new context on this model") }}</button><button type="button" @click="launchFallback = ''">
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="endpointConfirm" class="chat-endpoint-confirm">
-        <strong
-          >{{ t("Apply this configuration change?")
-          }}<span v-if="selectedProfile !== (session.endpoint_profile_id ?? '')" class="chat-endpoint-target"
-            >→
+    <div :class="['chat-composer-wrap', { 'has-dock': !!$slots['before-composer'] }]">
+      <slot name="before-composer" />
+      <form :class="['chat-composer', { 'is-phone': mobile }]" @submit.prevent="send()">
+        <div v-if="branchConfirm" class="chat-endpoint-confirm">
+          <strong>{{ t("Move this session to {branch}?", { branch: branchConfirm }) }}</strong>
+          <p>
             {{
-              selectedProfile
-                ? profiles.find(p => p.id === selectedProfile)?.name
-                : t("Blank configuration · separate sign-in")
-            }}<BalanceBadge :profile-id="selectedProfile" /></span
-        ></strong>
-        <p>
-          {{
-            t(
-              "Only an idle session can switch. Its current bridge will close, and the next message starts a new native context with the conversation so far written ahead of it. Tool output is not carried over.",
-            )
-          }}
-        </p>
-        <div>
-          <button type="button" :disabled="!canConfigure" @click="configure">
-            {{ t("Confirm endpoint change") }}</button><button
-            type="button"
-            @click="
-              endpointConfirm = false;
-              selectedProfile = session.endpoint_profile_id ?? '';
-              selectedEffort = '';
-            "
-          >
-            {{ t("Cancel") }}
-          </button>
-        </div>
-      </div>
-      <div v-if="mentionsOpen" class="chat-commands chat-mentions" role="listbox" :aria-label="t('Workspace files')">
-        <button
-          v-for="(hit, index) in mentionHits"
-          :key="hit.path"
-          type="button"
-          role="option"
-          :aria-selected="index === mentionIndex"
-          :class="{ highlighted: index === mentionIndex }"
-          @mousedown.prevent="chooseMention(hit)"
-          @mouseenter="mentionIndex = index"
-        >
-          <strong>{{ hit.name }}</strong><small>{{ hit.path }}</small></button
-        ><small>{{ t("Files in this workspace · Enter or Tab to insert") }}</small>
-      </div>
-      <div v-if="commandsOpen" class="chat-commands" role="listbox" :aria-label="t('Native client commands')">
-        <button
-          v-for="(command, index) in commandMatches"
-          :key="command"
-          type="button"
-          role="option"
-          :aria-selected="index === commandIndex"
-          :class="{ highlighted: index === commandIndex }"
-          @mousedown.prevent="chooseCommand(command)"
-          @mouseenter="commandIndex = index"
-        >
-          /{{ command }}</button
-        ><small>{{ t("From this client · Enter or Tab to complete") }}</small>
-      </div>
-      <div v-if="queued.length" class="chat-queue" role="list" :aria-label="t('Queued messages')">
-        <div v-for="(item, index) in queued" :key="item.id" class="chat-queued" role="listitem">
-          <span class="chat-queued-mark">{{ index === 0 ? t("Next") : index + 1 }}</span>
-          <p :title="item.text">
-            {{ item.text.trim() || item.attachments?.map(file => file.name).join(", ")
-            }}<small v-if="item.text.trim() && item.attachments?.length" class="chat-queued-files">
-              · {{ t("{count} attached", { count: item.attachments.length }) }}</small
-            >
+              t(
+                "It restarts in that branch's worktree with a new native context; the conversation so far goes with the next message.",
+              )
+            }}
           </p>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="moveToBranch(branchConfirm)">
+              {{ t("Move to {branch}", { branch: branchConfirm }) }}</button><button
+              type="button"
+              @click="branchConfirm = ''"
+            >
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
+          <strong>{{
+            t("Continue this conversation in {provider}?", { provider: providerLabel(handoffTarget.provider) })
+          }}</strong>
+          <p>
+            {{
+              t(
+                "A new {provider} session saves this conversation and includes it with your next message. Tool output and files it opened are not carried over.",
+                { provider: providerLabel(handoffTarget.provider) },
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="confirmHandoff">
+              {{ t("Open in {provider}", { provider: providerLabel(handoffTarget.provider) }) }}</button><button
+              type="button"
+              @click="handoffTarget = undefined"
+            >
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="launchFallback" class="chat-endpoint-confirm">
+          <strong>{{ t("{model} could not be switched to mid-conversation", { model: launchFallbackName }) }}</strong>
+          <p>
+            {{
+              t(
+                "This endpoint refuses the availability check the client makes when switching models live. Starting the session on this model works instead, but begins a new native context: the conversation so far goes with the next message, without tool output.",
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="!canConfigure" @click="applyModelAtLaunch">
+              {{ t("Start a new context on this model") }}</button><button type="button" @click="launchFallback = ''">
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="endpointConfirm" class="chat-endpoint-confirm">
+          <strong
+            >{{ t("Apply this configuration change?")
+            }}<span v-if="selectedProfile !== (session.endpoint_profile_id ?? '')" class="chat-endpoint-target"
+              >→
+              {{
+                selectedProfile
+                  ? profiles.find(p => p.id === selectedProfile)?.name
+                  : t("Blank configuration · separate sign-in")
+              }}<BalanceBadge :profile-id="selectedProfile" /></span
+          ></strong>
+          <p>
+            {{
+              t(
+                "Only an idle session can switch. Its current bridge will close, and the next message starts a new native context with the conversation so far written ahead of it. Tool output is not carried over.",
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="!canConfigure" @click="configure">
+              {{ t("Confirm endpoint change") }}</button><button
+              type="button"
+              @click="
+                endpointConfirm = false;
+                selectedProfile = session.endpoint_profile_id ?? '';
+                selectedEffort = '';
+              "
+            >
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="mentionsOpen" class="chat-commands chat-mentions" role="listbox" :aria-label="t('Workspace files')">
           <button
+            v-for="(hit, index) in mentionHits"
+            :key="hit.path"
+            type="button"
+            role="option"
+            :aria-selected="index === mentionIndex"
+            :class="{ highlighted: index === mentionIndex }"
+            @mousedown.prevent="chooseMention(hit)"
+            @mouseenter="mentionIndex = index"
+          >
+            <strong>{{ hit.name }}</strong><small>{{ hit.path }}</small></button
+          ><small>{{ t("Files in this workspace · Enter or Tab to insert") }}</small>
+        </div>
+        <div v-if="commandsOpen" class="chat-commands" role="listbox" :aria-label="t('Native client commands')">
+          <button
+            v-for="(command, index) in commandMatches"
+            :key="command"
+            type="button"
+            role="option"
+            :aria-selected="index === commandIndex"
+            :class="{ highlighted: index === commandIndex }"
+            @mousedown.prevent="chooseCommand(command)"
+            @mouseenter="commandIndex = index"
+          >
+            /{{ command }}</button
+          ><small>{{ t("From this client · Enter or Tab to complete") }}</small>
+        </div>
+        <div v-if="queued.length" class="chat-queue" role="list" :aria-label="t('Queued messages')">
+          <div v-for="(item, index) in queued" :key="item.id" class="chat-queued" role="listitem">
+            <span class="chat-queued-mark">{{ index === 0 ? t("Next") : index + 1 }}</span>
+            <p :title="item.text">
+              {{ item.text.trim() || item.attachments?.map(file => file.name).join(", ")
+              }}<small v-if="item.text.trim() && item.attachments?.length" class="chat-queued-files">
+                · {{ t("{count} attached", { count: item.attachments.length }) }}</small
+              >
+            </p>
+            <button
+              v-if="view.turn === 'running'"
+              type="button"
+              :title="t('Hand this to the running turn; the agent reads it at its next step')"
+              :disabled="steering"
+              @click="steerQueued(item.id)"
+            >
+              {{ t("Steer") }}</button><button
+              type="button"
+              :title="t('Interrupt the agent and send this now')"
+              @click="sendQueuedNow(item.id)"
+            >
+              {{ t("Send now") }}</button
+            ><button type="button" :title="t('Move back into the message box')" @click="editQueued(item.id)">
+              {{ t("Edit") }}</button
+            ><button
+              type="button"
+              class="chat-queued-remove"
+              :aria-label="t('Remove from queue')"
+              @click="messageQueue.remove(session.id, item.id)"
+            >
+              ×
+            </button>
+          </div>
+          <small>{{ t("Sent in order when the agent finishes.") }}</small>
+        </div>
+        <textarea
+          ref="composerInput"
+          data-pane-input
+          :enterkeyhint="touchFirst ? 'enter' : undefined"
+          v-model="draft.text"
+          :aria-label="t('Message your agent')"
+          :title="keyHint"
+          :placeholder="
+            booting
+              ? t('{provider} is starting — you can already type…', { provider: providerLabel(session.provider) })
+              : view.turn === 'running'
+                ? steers
+                  ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
+                  : t('Agent is working — what you send goes after this turn')
+                : orchestrator
+                  ? t('Tell the super agent… a new requirement, a change of priority, a question about a ticket')
+                  : mobile
+                    ? t('Message {provider}…', { provider: providerLabel(session.provider) })
+                    : t('Ask your agent to build, explore, or fix something…')
+          "
+          rows="2"
+          :disabled="!supported || !structuredSession || !!draft.pending"
+          @focus="wake"
+          @paste="pasteFiles"
+          @dragover.prevent
+          @drop="dropFiles"
+          @compositionstart="composing = true"
+          @compositionend="composing = false"
+          @keydown="keydown"
+          @keyup="syncCaret"
+          @click="syncCaret"
+          @input="syncCaret"
+        />
+        <ul v-if="attachments.length" class="chat-attachments" :aria-label="t('Attached files')">
+          <li v-for="file in attachments" :key="file.path">
+            <Icon name="file" :size="13" /><span class="chat-attachment-name" :title="file.path">{{ file.name }}</span
+            ><small>{{ formatBytes(file.bytes) }}</small
+            ><button
+              type="button"
+              :aria-label="t('Remove {name}', { name: file.name })"
+              @click="removeAttachment(file.path)"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </li>
+        </ul>
+        <div class="chat-composer-controls">
+          <input
+            ref="fileInput"
+            class="sr-only"
+            type="file"
+            multiple
+            :disabled="isPreview || uploading"
+            @change="pickAttachments"
+          /><button
+            type="button"
+            class="chat-attach"
+            :aria-label="t(uploading ? 'Uploading…' : 'Attach files')"
+            :title="t('Attach files to this workspace')"
+            :disabled="isPreview || uploading || !supported"
+            @click="fileInput?.click()"
+          >
+            <Icon name="plus" :size="18" />
+          </button>
+          <div class="chat-chip-strip">
+            <ChatBranchChip
+              v-if="repoState"
+              ref="branchMenu"
+              :session="session"
+              :branch="sessionBranch"
+              :directory-branch="directoryBranch"
+              :choices="branchChoices"
+              :busy="actionBusy || turnBusy"
+              :isolated-base="isolatedBase"
+              :can-open-git="!!workspaceGit && !isPreview"
+              @opened="!isPreview && loadRepo()"
+              @pick="pickBranch"
+              @review="reviewing = true"
+              @open-git="openWorkspaceGit"
+            /><ChipMenu
+              v-if="!mobile"
+              ref="endpointMenu"
+              class="chat-endpoint"
+              :caption="t('Endpoint profile')"
+              :label="endpointName"
+              :disabled="!canOpenEndpoint"
+              :title="t('Endpoint profile')"
+              ><template #mark><ProviderIcon :provider="session.provider" :size="14" /></template
+              ><template #badge
+                ><BalanceBadge v-if="!isPreview" :profile-id="session.endpoint_profile_id" compact
+              /></template>
+              <ChatEndpointChoices
+                :session="session"
+                :profiles="matchingProfiles"
+                :selected="selectedProfile"
+                :configurable="canConfigure"
+                :name="endpointName"
+                :handoffs="handoffChoices"
+                :preview="isPreview"
+                @pick="pickEndpoint"
+                @handoff="pickHandoff"
+                @manage="
+                  endpointMenu?.close(true);
+                  emit('profiles');
+                " /></ChipMenu
+            ><span v-if="booting" class="chat-boot-chip" role="status"
+              ><ProviderIcon
+                class="chat-working-mark"
+                :data-motion="workingMotion"
+                :provider="session.provider"
+                :size="12"
+              />{{ t("Starting…") }}</span
+            ><ChatModelChip
+              v-if="tunableModel || (mobile && !isPreview)"
+              ref="modelMenu"
+              :session="session"
+              :models="models"
+              :current="currentModel"
+              :tunable="tunableModel"
+              :pickable="canPickModel"
+              :openable="canOpenEndpoint"
+              :endpoint-name="endpointName"
+              :endpoint-catalog="endpointCatalog"
+              :from-endpoint="profileCatalog.length > 0"
+              @pick="pickModel"
+              ><ChatEndpointChoices
+                v-if="mobile"
+                card
+                :session="session"
+                :profiles="matchingProfiles"
+                :selected="selectedProfile"
+                :configurable="canConfigure"
+                :name="endpointName"
+                :handoffs="handoffChoices"
+                :preview="isPreview"
+                @pick="pickEndpoint"
+                @handoff="pickHandoff"
+                @manage="
+                  modelMenu?.close();
+                  emit('profiles');
+                " /></ChatModelChip
+            ><ChatEffortChip
+              v-if="effortChoices.length"
+              :choices="effortChoices"
+              :live="liveEffort"
+              :manual="manualEffort"
+              :configurable="canConfigure"
+              :adjustable="canPickModel"
+              @pick="pickEffort"
+            /><ChatPermissionChip
+              v-if="permissionChoices.length"
+              :choices="permissionChoices"
+              :live="livePermission"
+              :changeable="canChangePermission"
+              @pick="pickPermission"
+            />
+          </div>
+          <span class="chat-usage"
+            ><ContextRing :usage="ringUsage" /><span
+              v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined"
+              >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
+            ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
+              t("{count} input tokens", { count: view.usage.input_tokens })
+            }}</span></span
+          ><template v-if="view.turn === 'running' && canQueue"
+            ><button
+              type="button"
+              class="chat-send chat-steer-send"
+              :aria-label="t('Steer the running turn')"
+              :title="t('Steer the running turn (Enter)')"
+              :disabled="steering"
+              @click="steerDraft"
+            >
+              ↪</button
+            ><ChipMenu ref="steerMenu" class="chat-steer-more" :label="''" :title="t('Other ways to send')"
+              ><nav :aria-label="t('Other ways to send')">
+                <button
+                  type="button"
+                  @click="
+                    steerMenu?.close(true);
+                    steerDraft();
+                  "
+                >
+                  <strong>{{ t("Steer") }}</strong><small>{{
+                    t("The agent reads it at its next step, without stopping. Enter")
+                  }}</small></button
+                ><button
+                  type="button"
+                  @click="
+                    steerMenu?.close(true);
+                    queueDraft();
+                  "
+                >
+                  <strong>{{ t("After this turn") }}</strong><small>{{
+                    t("Sent as its own turn when this one ends. ⌥/Alt+Enter")
+                  }}</small></button
+                ><button type="button" class="danger" @click="interruptWithDraft">
+                  <strong>{{ t("Interrupt and send") }}</strong><small>{{
+                    t("Stops the current turn; its unfinished work stops too.")
+                  }}</small>
+                </button>
+              </nav></ChipMenu
+            ></template
+          ><button
             v-if="view.turn === 'running'"
             type="button"
-            :title="t('Hand this to the running turn; the agent reads it at its next step')"
-            :disabled="steering"
-            @click="steerQueued(item.id)"
+            class="chat-send chat-stop"
+            :aria-label="t('Cancel turn')"
+            :disabled="isPreview || actionBusy"
+            @click="interrupt"
           >
-            {{ t("Steer") }}</button><button
-            type="button"
-            :title="t('Interrupt the agent and send this now')"
-            @click="sendQueuedNow(item.id)"
-          >
-            {{ t("Send now") }}</button
-          ><button type="button" :title="t('Move back into the message box')" @click="editQueued(item.id)">
-            {{ t("Edit") }}</button
-          ><button
-            type="button"
-            class="chat-queued-remove"
-            :aria-label="t('Remove from queue')"
-            @click="messageQueue.remove(session.id, item.id)"
-          >
-            ×
+            ■</button
+          ><button v-else class="chat-send" type="submit" :aria-label="t('Send message')" :disabled="!canSend">
+            ↑
           </button>
         </div>
-        <small>{{ t("Sent in order when the agent finishes.") }}</small>
-      </div>
-      <textarea
-        ref="composerInput"
-        data-pane-input
-        :enterkeyhint="touchFirst ? 'enter' : undefined"
-        v-model="draft.text"
-        :aria-label="t('Message your agent')"
-        :placeholder="
-          booting
-            ? t('{provider} is starting — you can already type…', { provider: providerLabel(session.provider) })
-            : view.turn === 'running'
-              ? steers
-                ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
-                : t('Agent is working — what you send goes after this turn')
-              : orchestrator
-                ? t('Tell the super agent… a new requirement, a change of priority, a question about a ticket')
-                : mobile
-                  ? t('Message {provider}…', { provider: providerLabel(session.provider) })
-                  : t('Ask your agent to build, explore, or fix something…')
-        "
-        rows="2"
-        :disabled="!supported || !structuredSession || !!draft.pending"
-        @focus="wake"
-        @paste="pasteFiles"
-        @dragover.prevent
-        @drop="dropFiles"
-        @compositionstart="composing = true"
-        @compositionend="composing = false"
-        @keydown="keydown"
-        @keyup="syncCaret"
-        @click="syncCaret"
-        @input="syncCaret"
-      />
-      <ul v-if="attachments.length" class="chat-attachments" :aria-label="t('Attached files')">
-        <li v-for="file in attachments" :key="file.path">
-          <Icon name="file" :size="13" /><span class="chat-attachment-name" :title="file.path">{{ file.name }}</span
-          ><small>{{ formatBytes(file.bytes) }}</small
-          ><button
-            type="button"
-            :aria-label="t('Remove {name}', { name: file.name })"
-            @click="removeAttachment(file.path)"
-          >
-            <Icon name="close" :size="12" />
-          </button>
-        </li>
-      </ul>
-      <div class="chat-composer-controls">
-        <input
-          ref="fileInput"
-          class="sr-only"
-          type="file"
-          multiple
-          :disabled="isPreview || uploading"
-          @change="pickAttachments"
-        /><button
-          type="button"
-          class="chat-attach"
-          :aria-label="t(uploading ? 'Uploading…' : 'Attach files')"
-          :title="t('Attach files to this workspace')"
-          :disabled="isPreview || uploading || !supported"
-          @click="fileInput?.click()"
-        >
-          <Icon name="plus" :size="18" />
-        </button>
-        <div class="chat-chip-strip">
-          <ChatBranchChip
-            v-if="repoState"
-            ref="branchMenu"
-            :session="session"
-            :branch="sessionBranch"
-            :directory-branch="directoryBranch"
-            :choices="branchChoices"
-            :busy="actionBusy || turnBusy"
-            :isolated-base="isolatedBase"
-            :can-open-git="!!workspaceGit && !isPreview"
-            @opened="!isPreview && loadRepo()"
-            @pick="pickBranch"
-            @review="reviewing = true"
-            @open-git="openWorkspaceGit"
-          /><ChipMenu
-            v-if="!mobile"
-            ref="endpointMenu"
-            class="chat-endpoint"
-            :caption="t('Endpoint profile')"
-            :label="endpointName"
-            :disabled="!canOpenEndpoint"
-            :title="t('Endpoint profile')"
-            ><template #mark><ProviderIcon :provider="session.provider" :size="14" /></template
-            ><template #badge
-              ><BalanceBadge v-if="!isPreview" :profile-id="session.endpoint_profile_id" compact
-            /></template>
-            <ChatEndpointChoices
-              :session="session"
-              :profiles="matchingProfiles"
-              :selected="selectedProfile"
-              :configurable="canConfigure"
-              :name="endpointName"
-              :handoffs="handoffChoices"
-              :preview="isPreview"
-              @pick="pickEndpoint"
-              @handoff="pickHandoff"
-              @manage="
-                endpointMenu?.close(true);
-                emit('profiles');
-              " /></ChipMenu
-          ><span v-if="booting" class="chat-boot-chip" role="status"
-            ><ProviderIcon
-              class="chat-working-mark"
-              :data-motion="workingMotion"
-              :provider="session.provider"
-              :size="12"
-            />{{ t("Starting…") }}</span
-          ><ChatModelChip
-            v-if="tunableModel || (mobile && !isPreview)"
-            ref="modelMenu"
-            :session="session"
-            :models="models"
-            :current="currentModel"
-            :tunable="tunableModel"
-            :pickable="canPickModel"
-            :openable="canOpenEndpoint"
-            :endpoint-name="endpointName"
-            :endpoint-catalog="endpointCatalog"
-            :from-endpoint="profileCatalog.length > 0"
-            @pick="pickModel"
-            ><ChatEndpointChoices
-              v-if="mobile"
-              card
-              :session="session"
-              :profiles="matchingProfiles"
-              :selected="selectedProfile"
-              :configurable="canConfigure"
-              :name="endpointName"
-              :handoffs="handoffChoices"
-              :preview="isPreview"
-              @pick="pickEndpoint"
-              @handoff="pickHandoff"
-              @manage="
-                modelMenu?.close();
-                emit('profiles');
-              " /></ChatModelChip
-          ><ChatEffortChip
-            v-if="effortChoices.length"
-            :choices="effortChoices"
-            :live="liveEffort"
-            :manual="manualEffort"
-            :configurable="canConfigure"
-            :adjustable="canPickModel"
-            @pick="pickEffort"
-          /><ChatPermissionChip
-            v-if="permissionChoices.length"
-            :choices="permissionChoices"
-            :live="livePermission"
-            :changeable="canChangePermission"
-            @pick="pickPermission"
-          />
-        </div>
-        <template v-if="view.turn === 'running' && canQueue"
-          ><button
-            type="button"
-            class="chat-send chat-steer-send"
-            :aria-label="t('Steer the running turn')"
-            :title="t('Steer the running turn (Enter)')"
-            :disabled="steering"
-            @click="steerDraft"
-          >
-            ↪</button
-          ><ChipMenu ref="steerMenu" class="chat-steer-more" :label="''" :title="t('Other ways to send')"
-            ><nav :aria-label="t('Other ways to send')">
-              <button
-                type="button"
-                @click="
-                  steerMenu?.close(true);
-                  steerDraft();
-                "
-              >
-                <strong>{{ t("Steer") }}</strong><small>{{
-                  t("The agent reads it at its next step, without stopping. Enter")
-                }}</small></button
-              ><button
-                type="button"
-                @click="
-                  steerMenu?.close(true);
-                  queueDraft();
-                "
-              >
-                <strong>{{ t("After this turn") }}</strong><small>{{
-                  t("Sent as its own turn when this one ends. ⌥/Alt+Enter")
-                }}</small></button
-              ><button type="button" class="danger" @click="interruptWithDraft">
-                <strong>{{ t("Interrupt and send") }}</strong><small>{{
-                  t("Stops the current turn; its unfinished work stops too.")
-                }}</small>
-              </button>
-            </nav></ChipMenu
-          ></template
-        ><button
-          v-if="view.turn === 'running'"
-          type="button"
-          class="chat-send chat-stop"
-          :aria-label="t('Cancel turn')"
-          :disabled="isPreview || actionBusy"
-          @click="interrupt"
-        >
-          ■</button
-        ><button v-else class="chat-send" type="submit" :aria-label="t('Send message')" :disabled="!canSend">↑</button>
-      </div>
-      <footer>
-        <span
-          :title="
-            t(
-              'Ctrl / ⌘ Enter also sends. Esc closes menus first; in the message box it cancels the active reply, not the session.',
-            )
-          "
-          >{{
-            t(
-              view.turn === "running"
-                ? steers
-                  ? "Enter steers · ⌥/Alt+Enter after this turn · Shift+Enter for a new line"
-                  : "Enter sends after this turn · Shift+Enter for a new line"
-                : "Enter to send · Shift+Enter for a new line · Esc to dismiss or cancel",
-            )
-          }}</span><span class="chat-usage"
-          ><ContextRing :usage="ringUsage" /><span
-            v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined"
-            >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
-          ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
-            t("{count} input tokens", { count: view.usage.input_tokens })
-          }}</span></span
-        >
-      </footer>
-    </form>
+      </form>
+    </div>
     <TaskReviewDialog v-if="reviewing" :session="session" @close="reviewing = false" @done="taskDone" />
   </section>
 </template>
 
 <style scoped>
+/* In the super agent's pane the brain speaks as the super agent, under its mark. */
+.chat-super-agent-mark {
+  --icon-color: var(--accent);
+}
 .chat-pane {
   height: 100%;
   min-height: 0;
@@ -3156,7 +3145,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-welcome h3 {
   font-size: var(--text-2xl);
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: -0.6px;
   margin: 0 0 10px;
 }
@@ -3242,7 +3231,7 @@ function keydown(event: KeyboardEvent) {
   display: none;
 }
 .chat-tool strong {
-  font: 500 var(--text-xs)/1.4 var(--mono);
+  font: 400 var(--text-xs)/1.4 var(--mono);
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -3519,23 +3508,28 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-pane.is-phone .chat-latest {
   align-self: flex-end;
-  right: 12px;
-  min-height: 36px;
-  padding: 6px 12px;
-  font-size: var(--text-xs);
+  right: 16px;
 }
 .chat-latest {
   position: absolute;
+  z-index: 3;
   bottom: 180px;
   align-self: center;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--teal);
-  box-shadow: var(--shadow-md);
-  border-radius: 30px;
-  min-height: 44px;
-  padding: 8px 14px;
-  font-size: var(--text-sm);
+  height: 24px;
+  border: 0;
+  background: var(--elevated);
+  color: var(--accent-ink);
+  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-full);
+  padding: 0 10px;
+  font-size: var(--text-xs);
+  line-height: 24px;
+}
+/* A small pill, with a finger-sized target around it. */
+.chat-latest::after {
+  content: "";
+  position: absolute;
+  inset: -10px -4px;
 }
 .chat-composer {
   flex-shrink: 0;
@@ -3634,15 +3628,6 @@ function keydown(event: KeyboardEvent) {
   background: var(--danger);
   font-size: var(--text-xl);
 }
-.chat-composer footer {
-  display: flex;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: var(--text-xs);
-  color: var(--muted);
-  margin: 7px 4px 0;
-}
 .chat-endpoint-confirm {
   padding: 12px;
   border: 1px solid var(--warn-line);
@@ -3702,9 +3687,6 @@ function keydown(event: KeyboardEvent) {
   .chat-endpoint {
     max-width: 52%;
   }
-  .chat-composer footer {
-    font-size: var(--text-xs);
-  }
   .chat-message :deep(.chat-markdown) {
     font-size: var(--text-base);
   }
@@ -3734,7 +3716,6 @@ function keydown(event: KeyboardEvent) {
   margin-top: 16px;
   line-height: 1.8;
 }
-.chat-composer footer,
 .chat-tool small,
 .chat-history-notice,
 .chat-heading small {
@@ -3745,6 +3726,16 @@ function keydown(event: KeyboardEvent) {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.chat-composer-controls > .chat-usage:has(*) ~ .chat-send {
+  margin-left: 0;
+}
+.chat-composer.is-phone .chat-usage {
+  display: none;
 }
 .chat-commands {
   display: flex;
@@ -3786,20 +3777,18 @@ function keydown(event: KeyboardEvent) {
   height: 40px;
   display: grid;
   place-items: center;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--radius-full);
-  background: var(--surface);
+  background: transparent;
   color: var(--ink-soft);
   cursor: pointer;
   transition:
     background var(--duration-fast),
-    color var(--duration-fast),
-    border-color var(--duration-fast);
+    color var(--duration-fast);
 }
 .chat-attach:hover:not(:disabled) {
   background: var(--fill);
   color: var(--ink);
-  border-color: var(--line-strong);
 }
 .chat-attachments {
   list-style: none;
@@ -3885,7 +3874,7 @@ function keydown(event: KeyboardEvent) {
   gap: 8px;
 }
 .chat-mentions strong {
-  font-weight: 550;
+  font-weight: 600;
   flex-shrink: 0;
 }
 .chat-mentions small {
@@ -4235,12 +4224,9 @@ function keydown(event: KeyboardEvent) {
   line-height: 1.7;
 }
 
+/* Focus is a slightly firmer edge, not an accent ring: the caret already says where typing goes. */
 .chat-composer:focus-within {
-  border-color: var(--focus);
-  box-shadow:
-    0 0 0 3px var(--accent-soft),
-    var(--shadow-lg),
-    inset 0 1px 0 var(--card-highlight);
+  border-color: var(--line-strong);
 }
 .chat-composer > textarea {
   font-size: var(--text-md);
@@ -4395,11 +4381,6 @@ function keydown(event: KeyboardEvent) {
 .chat-stop {
   font-size: var(--text-md);
 }
-.chat-composer footer {
-  margin: 3px 2px 0;
-  font-size: var(--text-xs);
-  line-height: 1.25;
-}
 
 /* Width controls layout; it does not decide how the controls are pointed at. A
    narrow pane on a desktop is still a mouse, so only spacing changes here. */
@@ -4418,11 +4399,6 @@ function keydown(event: KeyboardEvent) {
 
   .chat-endpoint {
     max-width: 52%;
-  }
-  .chat-composer footer {
-    margin-top: 5px;
-    font-size: var(--text-xs);
-    line-height: 1.4;
   }
 }
 
@@ -4576,6 +4552,10 @@ function keydown(event: KeyboardEvent) {
 .chat-timeline {
   overflow-anchor: none;
   contain: strict;
+  /* What scrolls out at the top fades instead of ending in a hard cut, so a
+     half-visible bubble there reads as scrolled past, not pinned. */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 24px);
+  mask-image: linear-gradient(to bottom, transparent 0, black 24px);
 }
 /* Clicked, the conversation takes focus, so ⌘/Ctrl+F and the arrow keys reach it; it shows no ring for that. */
 .chat-timeline:focus {
@@ -4616,7 +4596,7 @@ function keydown(event: KeyboardEvent) {
   position: relative;
   background: linear-gradient(140deg, var(--surface) 0%, var(--accent-soft) 55%, var(--violet-soft) 100%);
   box-shadow:
-    0 10px 30px #0c837622,
+    0 10px 30px var(--accent-glow),
     inset 0 0 0 1px #ffffffb0;
   animation: chat-float 6s ease-in-out infinite;
 }
@@ -4657,31 +4637,25 @@ function keydown(event: KeyboardEvent) {
   margin: 24px auto 0;
   text-align: left;
 }
+/* Starters sit on a tier of their own, no edge or lift: a fill says "pick me". */
 .chat-starters button {
   display: flex;
   align-items: flex-start;
   gap: 11px;
   padding: 12px 13px;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
-  backdrop-filter: blur(4px);
+  background: var(--sunken);
   color: var(--ink);
   cursor: pointer;
   font: inherit;
   text-align: left;
-  box-shadow: var(--shadow-sm);
-  transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease,
-    border-color 0.18s ease;
+  transition: background 0.18s ease;
   animation: chat-starter-in 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
   animation-delay: var(--starter-delay);
 }
 .chat-starters button:hover {
-  transform: translateY(-2px);
-  border-color: var(--teal-line);
-  box-shadow: var(--shadow-lg);
+  background: var(--fill);
 }
 .chat-starters strong {
   display: block;
@@ -4747,7 +4721,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-endpoint-target {
   margin-left: 8px;
-  font-weight: 500;
+  font-weight: 400;
 }
 .chat-endpoint-target > .balance-badge {
   margin-left: 6px;
@@ -5080,7 +5054,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-steer-more nav strong {
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .chat-steer-more nav small {
@@ -5139,9 +5113,6 @@ function keydown(event: KeyboardEvent) {
   .chat-chip-strip > .chat-endpoint:has(.balance-badge) {
     max-width: 230px !important;
   }
-  .chat-composer footer {
-    display: none;
-  }
   .chat-composer-controls > .chat-send {
     margin-left: 0;
   }
@@ -5151,6 +5122,20 @@ function keydown(event: KeyboardEvent) {
    and one row beneath it -- attach, approval, model, depth, send -- like a
    phone chat app. Each control opens one card above the composer (ChipMenu);
    the branch is opened from the top bar. */
+.chat-composer-wrap:not(.has-dock) {
+  display: contents;
+}
+.chat-composer-wrap.has-dock {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  background: var(--sunken);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  box-shadow: var(--shadow-lg);
+}
+.chat-composer-wrap.has-dock > .chat-composer {
+  margin: 0 8px 8px;
+}
 .chat-composer.is-phone {
   margin: 0 10px 8px;
   padding: 6px 6px max(6px, env(safe-area-inset-bottom));
@@ -5173,9 +5158,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer.is-phone .chat-composer-controls {
   gap: 4px;
   align-items: center;
-}
-.chat-composer.is-phone footer {
-  display: none;
 }
 .chat-composer.is-phone .chat-attach {
   width: 40px;
@@ -5337,7 +5319,7 @@ function keydown(event: KeyboardEvent) {
 .chat-pane.is-phone .chat-tool > summary strong,
 .chat-pane.is-phone .chat-tool-run > summary strong {
   font-size: var(--text-md);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink-soft);
   white-space: nowrap;
   overflow: hidden;
@@ -5443,7 +5425,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-pane:not(.is-phone) .chat-tool-run > summary strong {
   font-size: var(--text-sm);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--ink-soft);
 }
 .chat-pane:not(.is-phone) .chat-tool[open],
@@ -5471,13 +5453,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer:not(.is-phone) {
   margin-inline: max(16px, calc((100% - 860px) / 2));
 }
-.chat-composer:not(.is-phone) footer > span:first-child {
-  opacity: 0;
-  transition: opacity var(--duration-normal);
-}
-.chat-composer:not(.is-phone):focus-within footer > span:first-child {
-  opacity: 1;
-}
 .chat-native-note {
   display: flex;
   flex-wrap: wrap;
@@ -5499,7 +5474,7 @@ function keydown(event: KeyboardEvent) {
   min-height: 36px;
   padding: 0 16px;
   border-radius: var(--radius-md);
-  font-weight: 550;
+  font-weight: 600;
 }
 .chat-approval-record {
   display: flex;

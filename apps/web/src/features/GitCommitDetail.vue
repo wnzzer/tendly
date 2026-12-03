@@ -320,7 +320,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
   color: var(--muted);
 }
 .git-commit-files > header strong {
-  font-weight: 550;
+  font-weight: 600;
 }
 .git-commit-file {
   display: flex;
@@ -360,23 +360,10 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
   flex: none;
   font: var(--text-xs) var(--mono);
 }
-.git-pane b.add {
-  color: var(--ok-ink);
-  font-weight: 500;
-}
+.git-pane b.add,
 .git-pane b.del {
-  color: var(--danger-ink);
-  font-weight: 500;
-}
-.git-file-code.status-A {
-  color: var(--ok-ink);
-}
-.git-file-code.status-D {
-  color: var(--danger-ink);
-}
-.git-file-code.status-R,
-.git-file-code.status-C {
-  color: var(--violet);
+  color: var(--muted);
+  font-weight: 400;
 }
 .git-commit-diff {
   display: flex;

@@ -26,6 +26,7 @@ import {
   restoreCollapsed,
   selectionGroups,
   snapRatio,
+  SPLIT_GAP,
   splitPane,
   updatePane,
   validateLayout,
@@ -296,13 +297,13 @@ test("grid fills empty slots and uses true 1:2:1 widths", () => {
 test("responsive projection collapses at minimum dimensions without mutating canonical document", () => {
   const original = split("s", pane("a"), pane("b"));
   const before = JSON.stringify(original);
-  const narrow = projectLayout(original, 565, 500, { selectedPaneId: "b" });
+  const narrow = projectLayout(original, 560 + SPLIT_GAP - 1, 500, { selectedPaneId: "b" });
   assert.equal(narrow.type, "stack");
   assert.equal(narrow.collapsedFrom, "s");
   assert.equal(narrow.activePaneId, "b");
   assert.deepEqual(sortedIds(narrow), ["a", "b"]);
   assert.equal(JSON.stringify(original), before);
-  assert.equal(projectLayout(original, 566, 500).type, "split");
+  assert.equal(projectLayout(original, 560 + SPLIT_GAP, 500).type, "split");
   assert.equal(projectLayout(original, 1200, 179).type, "stack");
 });
 

@@ -10,6 +10,8 @@ const CLIENT_TABS = Object.fromEntries(
 export const TAB_ICON_PALETTE = {
   ...CLIENT_TABS,
   agent: { color: "#6958A6", background: "#F1ECFA" },
+  // The super agent follows the palette's accent rather than a hue of its own.
+  superAgent: { color: "var(--accent)", background: "var(--accent-soft)" },
   git: { color: ICON_PALETTE.orange, background: "#FFF0E5" },
   text: { color: ICON_PALETTE.blue, background: "#E8F1FD" },
   image: { color: "#9053B0", background: "#F4E9FB" },
@@ -22,7 +24,7 @@ export const TAB_ICON_PALETTE = {
 export type TabIconType = keyof typeof TAB_ICON_PALETTE;
 export interface TabIconAppearance {
   type: TabIconType;
-  icon: "spark" | "git" | "file" | "image" | "play" | "terminal";
+  icon: "spark" | "superAgent" | "git" | "file" | "image" | "play" | "terminal";
   provider?: ProviderKind;
   color: string;
   background: string;
@@ -55,7 +57,7 @@ export function resolveTabIcon(
     return kind === "terminal" ? appearance("terminal", "terminal") : appearance("agent", "spark");
   }
   if (kind === "git_diff") return appearance("git", "git");
-  if (kind === "orchestrator") return appearance("agent", "spark");
+  if (kind === "orchestrator") return appearance("superAgent", "superAgent");
   const path = typeof metadata?.path === "string" ? metadata.path : "";
   const media = mediaKind(path);
   if (media === "image" || media === "converted") return appearance("image", "image");

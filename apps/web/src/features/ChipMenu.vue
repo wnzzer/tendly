@@ -229,10 +229,10 @@ onBeforeUnmount(() => {
   gap: 5px;
   min-height: 28px;
   max-width: 100%;
-  padding: 0 8px;
+  padding: 0 7px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  background: var(--fill);
+  background: transparent;
   font-size: var(--text-xs);
   color: var(--ink-soft);
   cursor: pointer;
@@ -242,10 +242,11 @@ onBeforeUnmount(() => {
   display: none;
 }
 .chip-menu > summary:hover {
-  background: var(--fill-hover);
+  background: var(--fill);
+  color: var(--ink);
 }
 .chip-menu[open] > summary {
-  background: var(--border);
+  background: var(--fill-hover);
   color: var(--ink);
 }
 .chip-menu.is-disabled > summary {
@@ -257,18 +258,16 @@ onBeforeUnmount(() => {
 .chip-menu.is-active > summary {
   color: var(--accent-ink);
   font-weight: 600;
-  background: var(--fill);
-  border-color: var(--line);
 }
 .chip-menu.is-danger > summary,
 .chip-menu.is-danger.is-active > summary {
-  color: #a85c4e;
+  color: var(--danger-ink);
   background: var(--danger-soft);
-  border-color: #e6b5ad;
+  border-color: var(--danger-line);
 }
 .chip-menu.is-danger[open] > summary {
   background: var(--danger-soft);
-  color: #8f4b3e;
+  color: var(--danger-ink);
 }
 /* The mark names the control; the label says what it is set to. Together they
    are what tells four chips apart at a glance. */

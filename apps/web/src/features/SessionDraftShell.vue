@@ -93,7 +93,7 @@ function requestClose() {
   background: var(--accent-soft);
   color: var(--accent-ink);
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
 }
 .session-draft .confirmation-bar {
   margin: 10px 16px 0;

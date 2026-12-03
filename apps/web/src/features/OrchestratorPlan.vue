@@ -134,7 +134,7 @@ td small {
 }
 th {
   color: var(--faint);
-  font-weight: 500;
+  font-weight: 400;
   font-size: var(--text-xs);
 }
 tbody tr + tr td {

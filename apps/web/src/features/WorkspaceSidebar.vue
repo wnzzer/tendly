@@ -288,44 +288,33 @@ defineExpose({ revealSession });
 
 <template>
   <div ref="sidebarElement" class="workspace-sidebar" @keydown="escapeMenu">
-    <nav class="workspace-global-nav" :aria-label="t('Workspace navigation')">
-      <button
-        :class="['nav-item', { current: currentPage === 'canvas' }]"
-        :aria-current="currentPage === 'canvas' ? 'page' : undefined"
-        @click="emit('canvas')"
-      >
-        <Icon name="grid" :size="16" /><span>{{ t("Workspace canvas") }}</span>
-      </button>
-      <button
-        :class="['nav-item', { current: currentPage === 'sessions' }]"
-        :aria-current="currentPage === 'sessions' ? 'page' : undefined"
-        @click="emit('allSessions')"
-      >
-        <Icon name="clock" :size="16" /><span>{{ t("All sessions") }}</span
-        ><small class="count-badge">{{ sessionCount }}</small>
-      </button>
-      <button
-        :class="['nav-item', { current: currentPage === 'usage' }]"
-        :aria-current="currentPage === 'usage' ? 'page' : undefined"
-        @click="emit('usage')"
-      >
-        <Icon name="chart" :size="16" /><span>{{ t("Usage") }}</span>
-      </button>
-      <button
-        :class="['nav-item', { current: currentPage === 'system' }]"
-        :aria-current="currentPage === 'system' ? 'page' : undefined"
-        @click="emit('system')"
-      >
-        <Icon name="gauge" :size="16" /><span>{{ t("System") }}</span>
-      </button>
-    </nav>
     <SuperAgentNav
       :workspaces="workspaces"
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
       @hidden="ids => (superAgentHidden = new Set(ids))"
     />
+    <div v-if="workspaces.length" class="workspace-group-search">
+      <Icon name="search" :size="14" /><input
+        v-model="query"
+        data-sidebar-search
+        :aria-label="t('Search workspaces and sessions')"
+        @keydown.down.prevent="sidebarElement?.querySelector<HTMLElement>('[data-sidebar-row-focus]')?.focus()"
+        @keydown.esc="query && ($event.stopPropagation(), (query = ''))"
+        :placeholder="t('Find a workspace or session…')"
+      /><button v-if="query" class="icon-button" :aria-label="t('Clear navigation search')" @click="query = ''">
+        <Icon name="close" :size="12" />
+      </button>
+    </div>
     <header class="workspace-group-label">
       <span>{{ t("Workspaces") }}</span><small>{{ workspaces.length }}</small
+      ><button
+        :class="['icon-button', 'workspace-all-sessions-button', { selected: currentPage === 'sessions' }]"
+        :aria-current="currentPage === 'sessions' ? 'page' : undefined"
+        :aria-label="t('All sessions')"
+        :title="`${t('All sessions')} (${sessionCount})`"
+        @click="emit('allSessions')"
+      >
+        <Icon name="clock" :size="14" /></button
       ><!-- Finding the open session in the list belongs to the list, like an
          explorer's "select opened file": it acts on whichever view has focus. --><button
         class="icon-button workspace-locate-button"
@@ -344,18 +333,6 @@ defineExpose({ revealSession });
         <Icon name="plus" :size="15" />
       </button>
     </header>
-    <div v-if="workspaces.length" class="workspace-group-search">
-      <Icon name="search" :size="13" /><input
-        v-model="query"
-        data-sidebar-search
-        :aria-label="t('Search workspaces and sessions')"
-        @keydown.down.prevent="sidebarElement?.querySelector<HTMLElement>('[data-sidebar-row-focus]')?.focus()"
-        @keydown.esc="query && ($event.stopPropagation(), (query = ''))"
-        :placeholder="t('Find a workspace or session…')"
-      /><button v-if="query" class="icon-button" :aria-label="t('Clear navigation search')" @click="query = ''">
-        <Icon name="close" :size="12" />
-      </button>
-    </div>
     <nav class="workspace-groups" :aria-label="t('Workspaces and sessions')">
       <section
         v-for="group in groups"
@@ -377,11 +354,11 @@ defineExpose({ revealSession });
             :aria-controls="`workspace-sessions-${group.workspace.id}`"
             @click="setExpanded(group.workspace.id, !group.expanded)"
           >
-            <Icon name="chevron" :size="11" />
+            <Icon name="chevron" :size="12" />
           </button>
-          <!-- One row: a long name takes a second line, and the branch sits under
-               it when there is one, rather than every workspace giving a row to
-               a lone "+". -->
+          <!-- One line: the name leads, its branch trails in a quieter tone, and
+               the counts sit at the end until the row is pointed at, when its
+               + and ⋯ take their place. -->
           <div class="workspace-group-title">
             <button
               class="workspace-group-name"
@@ -427,31 +404,33 @@ defineExpose({ revealSession });
             class="workspace-active-count"
             :title="t('{count} active sessions', { count: group.activeCount })"
             :aria-label="t('{count} active sessions', { count: group.activeCount })"
-            ><i class="state-dot running" />{{ group.activeCount }}</span
+            >{{ group.activeCount }}</span
           >
-          <button
-            class="icon-button workspace-new-action"
-            :title="
-              t('New {provider} session in {workspace}', { provider: quickLabel, workspace: group.workspace.name })
-            "
-            :aria-label="
-              t('New {provider} session in {workspace}', { provider: quickLabel, workspace: group.workspace.name })
-            "
-            @click="quick(group.workspace.id, quickProvider)"
-          >
-            <Icon name="plus" :size="15" />
-          </button>
-          <button
-            :ref="element => recordMenuButton(group.workspace.id, element)"
-            class="icon-button workspace-more-button"
-            :class="{ selected: openMenuId === group.workspace.id }"
-            :aria-label="t('Workspace actions for {workspace}', { workspace: group.workspace.name })"
-            :aria-expanded="openMenuId === group.workspace.id"
-            :aria-controls="`workspace-menu-${group.workspace.id}`"
-            @click="openMenuId = openMenuId === group.workspace.id ? undefined : group.workspace.id"
-          >
-            <Icon name="more" :size="15" />
-          </button>
+          <div class="workspace-group-actions" :class="{ open: openMenuId === group.workspace.id }">
+            <button
+              class="icon-button workspace-new-action"
+              :title="
+                t('New {provider} session in {workspace}', { provider: quickLabel, workspace: group.workspace.name })
+              "
+              :aria-label="
+                t('New {provider} session in {workspace}', { provider: quickLabel, workspace: group.workspace.name })
+              "
+              @click="quick(group.workspace.id, quickProvider)"
+            >
+              <Icon name="plus" :size="15" />
+            </button>
+            <button
+              :ref="element => recordMenuButton(group.workspace.id, element)"
+              class="icon-button workspace-more-button"
+              :class="{ selected: openMenuId === group.workspace.id }"
+              :aria-label="t('Workspace actions for {workspace}', { workspace: group.workspace.name })"
+              :aria-expanded="openMenuId === group.workspace.id"
+              :aria-controls="`workspace-menu-${group.workspace.id}`"
+              @click="openMenuId = openMenuId === group.workspace.id ? undefined : group.workspace.id"
+            >
+              <Icon name="more" :size="15" />
+            </button>
+          </div>
         </div>
         <div
           v-if="openMenuId === group.workspace.id"
@@ -614,6 +593,10 @@ defineExpose({ revealSession });
 </template>
 
 <style scoped>
+/* One grid for the whole sidebar: rows are --sidebar-row high, icons and
+   chevrons sit in a 16px column 6px in, and a workspace's sessions start
+   under its name. Secondary facts (branch, counts) are quieter text, never
+   pills; row actions appear only while the row is pointed at. */
 .workspace-sidebar {
   display: flex;
   flex-direction: column;
@@ -622,71 +605,31 @@ defineExpose({ revealSession });
   flex: 1;
   overflow: hidden;
 }
-.workspace-global-nav {
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--fill-hover);
-}
-.workspace-global-nav .nav-item {
-  min-height: 36px;
-  padding: 8px 10px;
-  font-size: var(--text-md);
-  gap: 10px;
-  color: var(--ink);
-}
-.workspace-global-nav .count-badge {
-  font-size: var(--text-xs);
-  min-width: 20px;
-  padding: 1px 6px;
-  background: none;
-  color: var(--faint);
-  font-weight: 500;
-}
-.workspace-group-label {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 16px 8px 6px 10px;
-  font-size: var(--text-xs);
-  letter-spacing: 0.4px;
-  color: var(--muted);
-  flex-shrink: 0;
-}
-.workspace-group-label > span {
-  font-weight: 600;
-}
-.workspace-group-label > small {
-  font-size: var(--text-xs);
-  color: var(--faint);
-}
-.workspace-group-label > .icon-button {
-  width: 24px;
-  height: 24px;
-}
-.workspace-group-label > .icon-button:first-of-type {
-  margin-left: auto;
-}
-.workspace-group-label > .workspace-locate-button > svg {
-  color: var(--muted);
-}
-.workspace-group-label > .workspace-locate-button:disabled {
-  opacity: 0.4;
-}
 .workspace-group-search {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 10px;
-  margin: 2px 0 10px;
-  border: 1px solid transparent;
+  gap: 8px;
+  height: var(--sidebar-row);
+  padding: 0 8px 0 6px;
+  margin: 0 0 var(--space-3);
   border-radius: var(--radius-sm);
   background: var(--fill);
   color: var(--faint);
   flex-shrink: 0;
+  transition:
+    background var(--duration-fast),
+    box-shadow var(--duration-fast);
+}
+.workspace-group-search > svg {
+  flex: none;
+  width: 16px;
+  color: var(--faint);
 }
 .workspace-group-search:focus-within {
   background: var(--surface);
-  border-color: var(--line-strong);
-  box-shadow: var(--shadow-sm);
+  box-shadow:
+    var(--shadow-sm),
+    0 0 0 1px var(--line-strong);
 }
 .workspace-group-search > input {
   width: 100%;
@@ -703,74 +646,126 @@ defineExpose({ revealSession });
   color: var(--faint);
 }
 .workspace-group-search > .icon-button {
-  width: 17px;
-  height: 17px;
-  padding: 2px;
+  width: 18px;
+  height: 18px;
+  padding: 3px;
 }
+
+/* The section heading: small and quiet; its tools show when it is pointed at. */
+.workspace-group-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 2px 0 6px;
+  font-size: var(--text-xs);
+  color: var(--faint);
+  flex-shrink: 0;
+}
+.workspace-group-label > span {
+  font-weight: 600;
+  color: var(--muted);
+}
+.workspace-group-label > small {
+  font-size: var(--text-xs);
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+.workspace-group-label > .icon-button {
+  width: 24px;
+  height: 24px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity var(--duration-fast);
+}
+.workspace-group-label > .icon-button > svg {
+  color: var(--muted);
+}
+.workspace-group-label > .icon-button:first-of-type {
+  margin-left: auto;
+}
+.workspace-group-label:hover > .icon-button,
+.workspace-group-label:focus-within > .icon-button,
+.workspace-group-label > .icon-button.selected {
+  opacity: 1;
+}
+.workspace-group-label > .workspace-all-sessions-button.selected > svg {
+  color: var(--accent);
+}
+.workspace-group-label:hover > .workspace-locate-button:disabled {
+  opacity: 0.4;
+}
+
 .workspace-groups {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 0 1px 10px;
-} /* Each workspace reads as its own block: a hairline and some air between
-   them, and its sessions hang off a guide line under its name, so a session
-   row is not mistaken for the next workspace's header (or the reverse). */
+  padding: 0 0 var(--space-3);
+}
 .workspace-group {
-  margin: 0 0 4px;
-  padding-top: 4px;
   min-width: 0;
 }
 .workspace-group + .workspace-group {
-  border-top: 1px solid var(--fill-hover);
-  padding-top: 8px;
-  margin-top: 4px;
-}
-.workspace-session-list {
-  margin: 2px 0 4px 8px;
-  padding: 0 0 0 7px;
-  border-left: 1px solid var(--border);
+  margin-top: var(--space-2);
 }
 .workspace-group-header {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
-  min-height: 32px;
-  padding-right: 2px;
+  height: var(--sidebar-row);
+  padding: 0 8px 0 6px;
   border-radius: var(--radius-sm);
+  transition: background var(--duration-fast);
 }
-.workspace-group-header:hover {
+.workspace-group-header:hover,
+.workspace-group-header:focus-within {
   background: var(--fill);
 }
 .workspace-disclosure {
-  width: 17px;
+  flex: none;
+  width: 16px;
   height: 24px;
-  padding: 2px;
+  padding: 0;
   color: var(--faint);
 }
+.workspace-disclosure:hover {
+  background: none;
+  color: var(--ink);
+}
 .workspace-disclosure > svg {
-  transition: transform 120ms ease;
+  transition: transform var(--duration-fast) var(--ease-out);
 }
 .workspace-disclosure.expanded > svg {
   transform: rotate(90deg);
 }
+.workspace-group-title {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
 .workspace-group-name {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex: 1;
+  gap: 5px;
+  flex: 0 1 auto;
   min-width: 0;
-  padding: 6px 0;
+  max-width: 100%;
+  padding: 0;
   border: 0;
   background: none;
   text-align: left;
   color: var(--ink);
 }
 .workspace-group-name > strong {
-  font-size: var(--text-md);
-  font-weight: 650;
-  letter-spacing: -0.015em;
   overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 18px;
+  letter-spacing: -0.01em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -778,47 +773,91 @@ defineExpose({ revealSession });
   flex-shrink: 0;
   color: var(--faint);
 }
-.workspace-group.selected .workspace-group-name {
-  color: var(--ink);
+/* The branch is a fact about the workspace, read after its name: plain faint
+   text that only lifts when pointed at, as it opens the branch menu. */
+.workspace-group-title :deep(.ws-branch.compact) {
+  flex: 0 10000 auto;
+  gap: 3px;
+  min-width: 24px;
+  max-width: none;
+  margin: 0;
+  padding: 0 3px;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--faint);
+  font-size: var(--text-xs);
+  line-height: 18px;
 }
-.workspace-group-name:hover {
-  color: var(--ink);
+.workspace-group-title :deep(.ws-branch.compact > svg) {
+  flex: none;
+  opacity: 0.8;
 }
-.workspace-group.selected .workspace-group-name::before {
-  content: "";
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  margin-right: 1px;
-  border-radius: 50%;
-  background: var(--accent);
+.workspace-group-title :deep(.ws-branch.compact:hover),
+.workspace-group-title :deep(.ws-branch.compact[aria-expanded="true"]) {
+  background: var(--fill-hover);
+  color: var(--ink-soft);
 }
+/* Counts are numbers in the text's own tone; only "waiting for you" is coloured. */
 .workspace-active-count {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  min-width: 16px;
+  justify-content: flex-end;
   font-size: var(--text-xs);
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--ok-soft);
-  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+  color: var(--faint);
+}
+.workspace-active-count.waiting {
+  color: var(--warn-ink);
+  font-weight: 600;
 }
 .workspace-active-count > .state-dot {
   width: 6px;
   height: 6px;
+  box-shadow: none;
 }
-.workspace-more-button {
-  width: 21px;
-  height: 23px;
-  padding: 2px;
-  font-size: var(--text-xl);
-  line-height: 18px;
+.workspace-group-actions {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding-left: 12px;
+  transform: translateY(-50%);
+  background: linear-gradient(90deg, transparent, var(--fill) 12px);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  opacity: 0;
+  pointer-events: none;
 }
+.workspace-group-header:hover > .workspace-group-actions,
+.workspace-group-header:focus-within > .workspace-group-actions,
+.workspace-group-actions.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+.workspace-group-header:hover > .workspace-active-count,
+.workspace-group-header:focus-within > .workspace-active-count {
+  visibility: hidden;
+}
+.workspace-group-actions > .icon-button {
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  color: var(--muted);
+}
+.workspace-group-actions > .icon-button:hover,
+.workspace-group-actions > .icon-button.selected {
+  background: var(--fill-hover);
+  color: var(--ink);
+}
+
 .workspace-more-panel {
-  margin: 2px 4px 8px 19px;
-  padding: 5px;
-  border: 1px solid var(--accent-soft);
-  border-radius: var(--radius-sm);
+  margin: 2px 4px 8px 22px;
+  padding: 4px;
+  border-radius: var(--radius-md);
   background: var(--surface);
   box-shadow: var(--shadow-md);
 }
@@ -827,12 +866,12 @@ defineExpose({ revealSession });
 .workspace-more-panel :deep(.menu-flyout-trigger) {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   border: 0;
   background: none;
   border-radius: var(--radius-xs);
-  padding: 6px 5px;
+  padding: 6px 6px;
   text-align: left;
   font-size: var(--text-xs);
   line-height: 15px;
@@ -845,11 +884,15 @@ defineExpose({ revealSession });
   background: var(--fill);
   color: var(--ink);
 }
+.workspace-more-panel > button > svg,
+.workspace-more-panel > span > button > svg,
+.workspace-more-panel :deep(.menu-flyout-trigger > svg:first-child) {
+  color: var(--muted);
+}
 .workspace-menu-label {
-  padding: 5px 5px 2px;
+  padding: 5px 6px 2px;
   font-size: var(--text-xs);
   font-weight: 600;
-  letter-spacing: 0.3px;
   color: var(--faint);
 }
 .workspace-menu-label:not(:first-child) {
@@ -860,21 +903,26 @@ defineExpose({ revealSession });
 .workspace-more-panel p {
   font-size: var(--text-xs);
   line-height: 14px;
-  color: #a18e67;
+  color: var(--warn-ink);
   padding: 1px 6px 6px;
 }
+
+/* Sessions hang under the workspace's name: their icons start where it does. */
 .workspace-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
   list-style: none;
-  margin: 2px 0 0 12px;
+  margin: 1px 0 0 18px;
   padding: 0;
 }
 .workspace-older-toggle > button {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  margin: 2px 0;
-  padding: 5px 8px;
+  height: var(--sidebar-row);
+  padding: 0 8px;
   border: 0;
   border-radius: var(--radius-sm);
   background: none;
@@ -887,7 +935,8 @@ defineExpose({ revealSession });
   color: var(--muted);
 }
 .workspace-older-toggle > button > svg {
-  transition: transform 120ms ease;
+  width: 16px;
+  transition: transform var(--duration-fast) var(--ease-out);
 }
 .workspace-older-toggle > button[aria-expanded="true"] > svg {
   transform: rotate(90deg);
@@ -895,19 +944,21 @@ defineExpose({ revealSession });
 .workspace-older-toggle small {
   font-size: var(--text-xs);
   color: var(--faint);
+  font-variant-numeric: tabular-nums;
 }
 .workspace-session-list > .older {
   opacity: 0.78;
 }
 .workspace-group-empty {
-  padding: 6px 8px 8px;
-  font-size: var(--text-sm);
+  padding: 4px 8px 6px 32px;
+  font-size: var(--text-xs);
   color: var(--faint);
   line-height: 18px;
 }
 .workspace-group-empty > .text-button {
-  font-size: var(--text-sm);
   margin-top: 2px;
+  padding: 0;
+  font-size: var(--text-xs);
 }
 .workspace-nav-empty {
   padding: 25px 8px;
@@ -923,43 +974,54 @@ defineExpose({ revealSession });
   font-size: var(--text-xs);
   padding: 5px 8px;
 }
-.workspace-global-nav {
-  flex-shrink: 0;
-}
-.workspace-global-nav .nav-item > .count-badge {
-  margin-left: auto;
-}
-.workspace-global-nav .nav-item > svg:first-child {
-  color: var(--muted);
-}
-.workspace-global-nav .nav-item.current > svg:first-child {
-  color: var(--accent);
-}
-.workspace-more-panel > button > svg,
-.workspace-more-panel > span > button > svg,
-.workspace-more-panel :deep(.menu-flyout-trigger > svg:first-child) {
-  color: var(--violet);
-}
-.workspace-group-label > .icon-button > svg {
-  color: var(--muted);
-}
-.workspace-group-search > svg {
-  color: var(--muted);
+@media (hover: none) {
+  .workspace-group-label > .icon-button,
+  .workspace-group-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .workspace-group-actions {
+    position: static;
+    transform: none;
+    padding: 0;
+    background: none;
+  }
+  .workspace-group-actions > .icon-button {
+    color: var(--faint);
+  }
+  .workspace-group-header:hover > .workspace-active-count,
+  .workspace-group-header:focus-within > .workspace-active-count {
+    visibility: visible;
+  }
+  .workspace-group-header:hover {
+    background: none;
+  }
 }
 @media (pointer: coarse) {
-  .workspace-global-nav .nav-item {
-    min-height: 44px;
-  }
   .workspace-group-search > input {
     font-size: var(--input-text);
   }
-  .workspace-group-header {
-    min-height: 44px;
+  .workspace-group-name > strong {
+    font-size: var(--text-md);
   }
-  .workspace-disclosure,
-  .workspace-more-button {
-    width: 32px;
+  .workspace-disclosure {
+    width: 28px;
     height: 44px;
+    margin-left: -6px;
+  }
+  .workspace-group-actions > .icon-button {
+    width: 36px;
+    height: 44px;
+  }
+  .workspace-group-label {
+    height: 36px;
+  }
+  .workspace-group-label > .icon-button {
+    width: 36px;
+    height: 36px;
+  }
+  .workspace-session-list {
+    margin-left: 16px;
   }
   .workspace-more-panel button {
     min-height: 44px;
@@ -967,67 +1029,9 @@ defineExpose({ revealSession });
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .workspace-disclosure > svg {
+  .workspace-disclosure > svg,
+  .workspace-older-toggle > button > svg {
     transition: none;
-  }
-}
-.workspace-active-count.waiting {
-  color: var(--warn-ink);
-  font-weight: 600;
-}
-
-/* The name may take two lines rather than lose its end, and the branch sits
-   under it; the controls stay centred on the row beside them either way. */
-.workspace-group-title {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 4px 0;
-}
-.workspace-group-title > .workspace-group-name {
-  width: 100%;
-  padding: 2px 0;
-}
-.workspace-group-name > strong {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  line-height: 1.35;
-}
-/* The selected dot sits beside the name's first line. Inside the clamped
-   name it would be a line of its own: a -webkit-box stacks its children. */
-.workspace-group.selected .workspace-group-name::before {
-  align-self: flex-start;
-  margin-top: calc(var(--text-md) * 1.35 / 2 - 3px);
-}
-.workspace-group-title :deep(.ws-branch.compact) {
-  max-width: 100%;
-  margin-left: -2px;
-}
-.workspace-disclosure,
-.workspace-more-button,
-.workspace-active-count {
-  flex-shrink: 0;
-}
-.workspace-group-header > .workspace-new-action {
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  padding: 4px;
-  color: var(--teal);
-}
-@media (pointer: coarse) {
-  .workspace-group-header > .workspace-new-action {
-    width: 36px;
-    height: 44px;
-  }
-  .workspace-group-title {
-    padding: 6px 0;
   }
 }
 </style>

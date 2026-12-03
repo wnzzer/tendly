@@ -718,7 +718,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
 .preference-row strong {
   display: block;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
 }
 .preference-row small {
@@ -828,7 +828,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   color: var(--ink);
 }
 .palette-name {
-  font-weight: 550;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -840,15 +840,16 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   height: 44px;
   border-radius: var(--radius-sm);
   overflow: hidden;
-  --sw-bg: #f2f0eb;
-  --sw-surface: #fff;
+  --sw-bg: #e7e2d8;
+  --sw-surface: #fdfcfa;
   --sw-accent: #0f7f70;
-  --sw-side: #ebe8e1;
+  --sw-side: #f5f2ec;
 }
 .palette-choice[data-palette="slate"] .palette-swatch {
-  --sw-bg: #f1f3f6;
-  --sw-side: #e9ecf1;
-  --sw-accent: #2f6fdb;
+  --sw-bg: #dde2ea;
+  --sw-side: #f3f5f8;
+  --sw-surface: #fff;
+  --sw-accent: #2f6bea;
 }
 .palette-choice[data-palette="ember"] .palette-swatch {
   --sw-bg: #0e1015;

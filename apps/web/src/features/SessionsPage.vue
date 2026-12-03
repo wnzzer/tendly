@@ -514,7 +514,7 @@ function relative(at?: string | null) {
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow-sm);
-  font-weight: 550;
+  font-weight: 600;
 }
 .sessions-filters {
   display: flex;
@@ -569,7 +569,7 @@ function relative(at?: string | null) {
 .sessions-row.head {
   min-height: 38px;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 600;
   color: var(--muted);
   background: var(--sunken);
 }
@@ -608,7 +608,7 @@ function relative(at?: string | null) {
   min-width: 0;
 }
 .sessions-title strong {
-  font-weight: 550;
+  font-weight: 600;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
