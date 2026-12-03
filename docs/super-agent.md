@@ -264,3 +264,11 @@ The slot count in the desktop ticket drawer and mobile ticket sheet expands the 
 归档会把超级 agent 从侧栏移到会话库的「已归档会话」，在那里可恢复。有运行中或排队中的工单时，可选「继续跑」或「全部取消后归档」。继续跑会让 worker 和队列正常推进。归档期间汇报仍会入账，自动投递会等到恢复。取消会停止对应的 worker。
 
 「删除会话…」会显示删除影响和涉及的工作树路径数量。确认永久删除后，Tendly 会停止 worker，并删除超级 agent、需求及工单账本。工作树、分支、未提交的改动及 worker 会话会保留。删除无法恢复。
+
+### 大脑按需读取详情
+
+大脑用 `tendly_ticket list` 查看在办需求和工单摘要。已完成的需求默认只计数，用 `include_done: true` 展开，已取消工单只计数。`get` 可按需求或单张工单查看任务和验收输出的前 200 字及总长度，同时查看验收状态和分诊结论。默认查询最多返回 12,000 字节的 JSON，收到 `next` 时可用它继续取下一页。
+
+需要全文时，用 `tendly_ticket get` 传 `ticket_id` 和 `fields`，按需选择 `task`、`acceptance_output`、`report`、`acceptance` 或 `details`。需求级验收详情可传 `requirement_id` 并选择相应字段。
+
+`tendly_session result`、`wait`、`message` 可以直接使用本地工单 ID 找到当前 worker。用明确的会话 ID 可查看重启前的 worker，结果会关联需求、工单及相邻的 worker 会话。长回复默认截取尾部，需要全文时使用返回的 `last_reply_full` 参数。

@@ -63,11 +63,6 @@ pub(crate) async fn say_to_running(
     .await
     .map(|response| response.1["id"].is_string())
 }
-/// For the agent tools: the stored conversation.
-pub(crate) async fn stored(state: &AppState, id: SessionId) -> Result<Value> {
-    snapshot(state, id).await
-}
-
 async fn open_conversation(
     State(state): State<AppState>,
     Path(id): Path<SessionId>,

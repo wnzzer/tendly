@@ -43,6 +43,157 @@ fn set_stage(f: &Fixture, id: &Value, stage: TicketStage) {
 }
 
 #[tokio::test]
+async fn brain_queries_page_large_plans_and_fetch_selected_full_text() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let task = "完整任务\"\n".repeat(500);
+    let output = "长输出\n".repeat(800);
+    let mut inputs = Vec::new();
+    for index in 0..11 {
+        let mut input = ticket(&f, &format!("T{index}"), &[], "conclusion");
+        input["task"] = json!(task);
+        input["acceptance"] =
+            json!([{ "kind": "command", "label": "Results confirmed", "run": "true" }]);
+        inputs.push(input);
+    }
+    let planned = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "plan", "title": "Large plan", "tickets": inputs,
+        }),
+    )
+    .await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    let plan = tool_text(&planned);
+    let id = &plan["tickets"][0]["id"];
+    let store = &f.state.store;
+    for row in plan["tickets"].as_array().unwrap() {
+        let mut record = store
+            .ticket(row["id"].as_str().unwrap().parse().unwrap())
+            .unwrap()
+            .unwrap();
+        record.acceptance[0].output = Some(output.clone());
+        record.acceptance[0].status = tendly_domain::AcceptanceStatus::Failed;
+        record.acceptance[0].verifier = Some(tendly_domain::VerifierNote {
+            session_id: brain.id,
+            verdict: tendly_domain::Verdict::RealFailure,
+            summary: "A check failed".into(),
+            issues: vec!["Check the result".into()],
+            at: chrono::Utc::now(),
+        });
+        store.update_ticket(&record).unwrap();
+    }
+    let cancelled = &plan["tickets"][10]["id"];
+    set_stage(&f, cancelled, TicketStage::Cancelled);
+
+    let mut arguments = json!({ "action": "get", "requirement_id": plan["requirement_id"] });
+    let mut seen = Vec::new();
+    loop {
+        let page = agent_call(&f, &token, "tendly_ticket", arguments).await;
+        let raw = page["content"][0]["text"].as_str().unwrap();
+        assert!(raw.len() <= 12_000, "page was {} bytes", raw.len());
+        assert!(raw.contains("ticket_id") && raw.contains("acceptance_output"));
+        let page = tool_text(&page);
+        let tickets = page["tickets"].as_array().unwrap();
+        assert!(!tickets.is_empty());
+        assert_eq!(page["cancelled_count"], 1);
+        for row in tickets {
+            assert_eq!(row["task_chars"], task.chars().count());
+            assert_eq!(row["task"].as_str().unwrap().chars().count(), 200);
+            assert_eq!(row["acceptance"][0]["output_chars"], output.chars().count());
+            assert_eq!(row["acceptance"][0]["status"], "failed");
+            assert_eq!(row["acceptance"][0]["verifier"]["verdict"], "real_failure");
+            seen.push(row["id"].clone());
+        }
+        if page["next"].is_null() {
+            break;
+        }
+        assert_eq!(page["next"]["offset"], seen.len());
+        arguments = page["next"].clone();
+    }
+    assert_eq!(seen.len(), 10);
+    assert!(!seen.contains(cancelled));
+
+    let worker = store
+        .create_session(brain.workspace_id, ProviderKind::Codex, "Worker")
+        .unwrap();
+    store.set_agent_parent(worker.id, brain.id).unwrap();
+    let mut record = store
+        .ticket(id.as_str().unwrap().parse().unwrap())
+        .unwrap()
+        .unwrap();
+    record.session_id = Some(worker.id);
+    store.update_ticket(&record).unwrap();
+    store
+        .add_report(
+            worker.id,
+            tendly_persistence::NewReport {
+                state: tendly_domain::ReportState::Progress,
+                summary: "Review underway\nSecond line",
+                detail: Some(&output),
+                question: None,
+            },
+        )
+        .unwrap();
+    let listed =
+        tool_text(&agent_call(&f, &token, "tendly_ticket", json!({ "action": "list" })).await);
+    assert_eq!(listed["requirements"][0]["cancelled_count"], 1);
+    assert_eq!(
+        listed["requirements"][0]["tickets"][0]["last_report"]["summary"],
+        "Review underway"
+    );
+
+    let full = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "get", "ticket_id": id, "fields": ["task", "acceptance_output", "report"],
+            }),
+        )
+        .await,
+    );
+    assert_eq!(full["ticket_id"], *id);
+    assert_eq!(full["task"], task);
+    assert_eq!(full["acceptance_output"][0]["output"], output);
+    assert_eq!(full["report"]["detail"], output);
+
+    let chunk = "回答回答回答";
+    let reply = chunk.repeat(1_001);
+    for index in 0..1_001 {
+        store.append_conversation_event(worker.id, json!({
+            "type": "message", "id": "reply", "role": "assistant", "text": chunk, "delta": index > 0,
+        })).unwrap();
+    }
+    let result = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_session",
+            json!({ "action": "result", "id": id }),
+        )
+        .await,
+    );
+    assert_eq!(result["id"], json!(worker.id));
+    assert_eq!(result["ticket_id"], *id);
+    assert_eq!(result["last_reply_chars"], reply.chars().count());
+    assert!(result["last_reply"].as_str().unwrap().starts_with('…'));
+    let full = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_session",
+            result["last_reply_full"].clone(),
+        )
+        .await,
+    );
+    assert_eq!(full["last_reply"], reply);
+}
+
+#[tokio::test]
 async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let (brain, token) = brain_with_token(&f).await;
@@ -294,6 +445,17 @@ async fn a_plan_is_a_draft_until_approved_and_done_only_when_delivered_and_met()
     // The brain lists its own requirements; tasks stay out of the list.
     let listed =
         tool_text(&agent_call(&f, &token, "tendly_ticket", json!({ "action": "list" })).await);
+    assert_eq!(listed["requirements"], json!([]));
+    assert_eq!(listed["done_count"], 1);
+    let listed = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({ "action": "list", "include_done": true }),
+        )
+        .await,
+    );
     assert_eq!(listed["requirements"][0]["status"], "done");
     assert!(
         listed["requirements"][0]["tickets"][0]
@@ -1820,6 +1982,25 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     let a = &view["tickets"][0];
     let new: Uuid = a["session_id"].as_str().unwrap().parse().unwrap();
     assert_ne!(new, old);
+    for (id, expected, link, neighbor) in [
+        (ids["A"].clone(), new, "previous_session_id", old),
+        (old.to_string(), old, "next_session_id", new),
+    ] {
+        let result = tool_text(
+            &agent_call(
+                &f,
+                &token,
+                "tendly_session",
+                json!({ "action": "result", "id": id }),
+            )
+            .await,
+        );
+        assert_eq!(result["id"], json!(expected));
+        assert_eq!(result["ticket_id"], ids["A"]);
+        assert_eq!(result["requirement_id"], json!(requirement));
+        assert_eq!(result["current_session_id"], json!(new));
+        assert_eq!(result[link], json!(neighbor));
+    }
     assert_eq!(a["permission_mode"], "full_trust");
     assert!(
         wait_event(&f, new, "settings", None)

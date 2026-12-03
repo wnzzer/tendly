@@ -49,11 +49,12 @@ pub fn tools() -> Vec<Value> {
         ),
         crate::agent::tool(
             "tendly_session",
-            "Follow the sessions you started (list, result, wait until its turn ends, message it), or manage your own session (rename, keep). You cannot read sessions you did not start.",
+            "Follow the sessions you started (list, result, wait until its turn ends, message it), or manage your own session (rename, keep). Result and wait return a bounded last_reply by default. Set full_reply: true to read it in full. For a local ticket, pass its ticket id to result, wait or message to target its current worker. You cannot read sessions you did not start.",
             object(
                 json!({
                     "action": { "type": "string", "enum": ["list", "result", "wait", "message", "rename", "keep"] },
-                    "id": { "type": "string", "description": "A session you started, for result, wait and message." },
+                    "id": { "type": "string", "description": "A session you started or a local ticket you own, for result, wait and message." },
+                    "full_reply": { "type": "boolean", "description": "For result or wait: return the entire last_reply." },
                     "seconds": { "type": "integer", "minimum": 1, "maximum": LONGEST_WAIT, "description": "For wait. Default 60." },
                     "text": { "type": "string", "description": "For message." },
                     "title": { "type": "string", "description": "For rename: your own session's new title." }
@@ -98,7 +99,7 @@ pub(crate) fn session_id(arguments: &Value) -> Result<SessionId, ApiError> {
         .or_else(|| text(arguments, "session_id"))
         .ok_or_else(|| ApiError::bad("id is required"))?
         .parse()
-        .map_err(|_| ApiError::bad("id is not a session id"))
+        .map_err(|_| ApiError::bad("id is not a session or ticket id"))
 }
 
 /// A session the caller started, or an error that says it is not one.
@@ -118,52 +119,55 @@ pub(crate) fn activity(state: &AppState, id: SessionId) -> &'static str {
         .map_or("stopped", |runtime| runtime.activity())
 }
 
-/// The last thing the session's agent said, stitched from its streamed parts.
-fn last_reply(events: &[Value]) -> Option<String> {
-    let mut reply: Option<(String, String)> = None;
-    for event in events {
-        if event["type"] != "message" || event["role"] != "assistant" {
-            continue;
-        }
-        let id = event["id"].as_str().unwrap_or_default().to_owned();
-        let text = event["text"].as_str().unwrap_or_default();
-        match &mut reply {
-            Some((current, body)) if *current == id && event["delta"] == true => {
-                body.push_str(text)
+/// Read backward until the latest reply's first part and the latest turn are found.
+async fn latest_conversation(
+    state: &AppState,
+    session: SessionId,
+) -> Result<(Option<String>, Option<String>), ApiError> {
+    db(state, move |store| {
+        let mut before = None;
+        let mut turn = None;
+        let mut message_id = None;
+        let mut parts = Vec::new();
+        let mut complete = false;
+        loop {
+            let page = store.conversation_page(session, before, 1_000)?;
+            for event in page.events.into_iter().rev() {
+                if turn.is_none() && event["type"] == "turn" {
+                    turn = event["status"].as_str().map(str::to_owned);
+                }
+                if !complete && event["type"] == "message" && event["role"] == "assistant" {
+                    let id = event["id"].as_str().unwrap_or_default();
+                    if message_id.as_deref().is_some_and(|latest| latest != id) {
+                        complete = true;
+                    } else {
+                        message_id.get_or_insert_with(|| id.to_owned());
+                        parts.push(event["text"].as_str().unwrap_or_default().to_owned());
+                        complete = event["delta"] != true;
+                    }
+                }
+                if complete && turn.is_some() {
+                    break;
+                }
             }
-            _ => reply = Some((id, text.to_owned())),
+            if (complete && turn.is_some()) || page.older.is_none() {
+                break;
+            }
+            before = page.older;
         }
-    }
-    reply.map(|(_, body)| {
-        if body.chars().count() > REPLY_CHARS {
-            let tail: String = body
-                .chars()
-                .rev()
-                .take(REPLY_CHARS)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("…{tail}")
-        } else {
-            body
-        }
+        parts.reverse();
+        Ok((turn, message_id.map(|_| parts.concat())))
     })
+    .await
 }
 
-async fn summary(state: &AppState, session: &Session) -> Result<Value, ApiError> {
-    let conversation = crate::conversations::stored(state, session.id).await?;
-    let events = conversation["events"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let turn = events
-        .iter()
-        .rev()
-        .find(|event| event["type"] == "turn")
-        .and_then(|event| event["status"].as_str())
-        .map(str::to_owned);
-    Ok(json!({
+async fn summary(
+    state: &AppState,
+    session: &Session,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
+    let (turn, mut reply) = latest_conversation(state, session.id).await?;
+    let mut result = json!({
         "id": session.id,
         "title": session.title,
         "provider": session.provider,
@@ -171,8 +175,35 @@ async fn summary(state: &AppState, session: &Session) -> Result<Value, ApiError>
         "branch": session.checkout_branch,
         "activity": activity(state, session.id),
         "last_turn": turn,
-        "last_reply": last_reply(&events),
-    }))
+    });
+    if arguments["full_reply"] != true
+        && let Some(reply) = &mut reply
+    {
+        let total = reply.chars().count();
+        let mut escaped_bytes = 0;
+        let start = reply
+            .char_indices()
+            .rev()
+            .take(REPLY_CHARS)
+            .take_while(|&(_, ch)| {
+                escaped_bytes += match ch {
+                    '"' | '\\' => 2,
+                    '\0'..='\u{1f}' => 6,
+                    _ => ch.len_utf8(),
+                };
+                escaped_bytes <= 8_000
+            })
+            .last()
+            .map_or(0, |(index, _)| index);
+        if start > 0 {
+            *reply = format!("…{}", &reply[start..]);
+            result["last_reply_chars"] = json!(total);
+            result["last_reply_full"] =
+                json!({ "action": "result", "id": session.id, "full_reply": true });
+        }
+    }
+    result["last_reply"] = json!(reply);
+    Ok(result)
 }
 
 fn provider_of(arguments: &Value) -> Result<ProviderKind, ApiError> {
@@ -532,7 +563,7 @@ pub(crate) async fn follow(
     arguments: &Value,
 ) -> Result<Value, ApiError> {
     match action {
-        "result" => summary(state, &target).await,
+        "result" => summary(state, &target, arguments).await,
         "wait" => {
             let seconds = arguments
                 .get("seconds")
@@ -554,7 +585,7 @@ pub(crate) async fn follow(
                 }
                 tokio::time::sleep(Duration::from_millis(750)).await;
             }
-            let mut result = summary(state, &target).await?;
+            let mut result = summary(state, &target, arguments).await?;
             result["finished_waiting"] = json!(done);
             Ok(result)
         }
@@ -566,6 +597,75 @@ pub(crate) async fn follow(
         _ => Err(ApiError::bad(
             "action must be list, result, wait or message",
         )),
+    }
+}
+
+/// Resolve either an owned ticket's current worker or an explicit child session.
+async fn follow_target(
+    state: &AppState,
+    parent: SessionId,
+    id: SessionId,
+) -> Result<(Session, Option<tendly_domain::Ticket>), ApiError> {
+    let (target, ticket) = db(state, move |store| {
+        if let Some(ticket) = store.ticket(id)?
+            && store
+                .requirement(ticket.requirement_id)?
+                .is_some_and(|requirement| requirement.brain_session_id == parent)
+        {
+            return Ok((ticket.session_id, Some(ticket)));
+        }
+        if store.agent_parent(id)? != Some(parent) {
+            return Ok((Some(id), None));
+        }
+        Ok((Some(id), worker_ticket(store, parent, id)?))
+    })
+    .await?;
+    let target =
+        target.ok_or_else(|| ApiError::conflict("That ticket has no worker session yet"))?;
+    Ok((child(state, parent, target).await?, ticket))
+}
+
+fn worker_ticket(
+    store: &tendly_persistence::Store,
+    parent: SessionId,
+    id: SessionId,
+) -> Result<Option<tendly_domain::Ticket>, tendly_persistence::DbError> {
+    let current = store.ticket_of_session(id)?;
+    if current.is_some() || store.session_role(id)? != Some(tendly_domain::AgentRole::Worker) {
+        return Ok(current);
+    }
+    // Old worker ids remain in the restart ledger.
+    for requirement in store.requirements_of(parent)? {
+        for ticket in store.tickets_of(requirement.id)? {
+            if ticket
+                .restarts
+                .iter()
+                .any(|restart| restart.from_session_id == Some(id))
+            {
+                return Ok(Some(ticket));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn add_ticket_links(view: &mut Value, ticket: &tendly_domain::Ticket, session: SessionId) {
+    view["ticket_id"] = json!(ticket.id);
+    view["requirement_id"] = json!(ticket.requirement_id);
+    view["current_session_id"] = json!(ticket.session_id);
+    if let Some(restart) = ticket
+        .restarts
+        .iter()
+        .find(|restart| restart.to_session_id == session)
+    {
+        view["previous_session_id"] = json!(restart.from_session_id);
+    }
+    if let Some(restart) = ticket
+        .restarts
+        .iter()
+        .find(|restart| restart.from_session_id == Some(session))
+    {
+        view["next_session_id"] = json!(restart.to_session_id);
     }
 }
 
@@ -581,14 +681,25 @@ pub async fn session(
             let mut list = Vec::new();
             for id in db(state, move |s| s.agent_children(parent)).await? {
                 if let Some(session) = db(state, move |s| s.get_session(id)).await? {
-                    list.push(child_view(state, &session));
+                    let mut view = child_view(state, &session);
+                    if let Some(ticket) =
+                        db(state, move |store| worker_ticket(store, parent, id)).await?
+                    {
+                        add_ticket_links(&mut view, &ticket, id);
+                    }
+                    list.push(view);
                 }
             }
             Ok(json!(list))
         }
         Some(action @ ("result" | "wait" | "message")) => {
-            let target = child(state, me.id, session_id(arguments)?).await?;
-            follow(state, target, action, arguments).await
+            let (target, ticket) = follow_target(state, me.id, session_id(arguments)?).await?;
+            let session = target.id;
+            let mut view = follow(state, target, action, arguments).await?;
+            if let Some(ticket) = ticket {
+                add_ticket_links(&mut view, &ticket, session);
+            }
+            Ok(view)
         }
         Some("rename") => {
             let title = crate::bounded_name(text(arguments, "title").unwrap_or(""))?;

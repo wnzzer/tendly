@@ -122,3 +122,13 @@ To cherry-pick a fix into the test branch before testing, set `"base": "origin/t
 `tendly_list endpoints` 的 `below_reserve` 表示该端点是否低于保留线，`quota_reserve` 包含阈值、未知状态、提示及各窗口剩余和重置时间。选择 worker 端点时同时查看 `usable` 和 `below_reserve`。
 
 `tendly_ticket plan` 的 `warnings` 和 `add`、`update`、`restart` 的 `warning` 会提示低额度。工具接受这些选择，新 worker 等待额度恢复。已经运行的 worker 会继续执行，大脑收到提示后可用 `restart` 换端点并复用原工作树。
+
+### Brain query summaries
+
+`tendly_ticket` with `action: "list"` returns open requirements and brief ticket rows with their IDs, stage, provider, endpoint, model, current worker ID and latest report summary. Done requirements are counted and can be included with `include_done: true`. Cancelled tickets are counted in their requirement. If a response contains `next`, pass that object to `tendly_ticket` for the next page.
+
+`tendly_ticket` with `action: "get"` and a `requirement_id` or `ticket_id` returns summaries. Task text and acceptance output show up to 200 characters and their original character counts. Acceptance includes status and the verifier's conclusion when available. Default list and get responses fit within 12,000 bytes of JSON. Use `next` for omitted rows.
+
+Request the full stored text for one ticket with `{"action":"get","ticket_id":"…","fields":["task","acceptance_output","report"]}`. Select only the fields needed. `report` returns the ticket's latest report, `acceptance` returns the full conditions and triage records, and `details` returns the ticket record. For requirement-level acceptance, output or details, pass `requirement_id` without `ticket_id`. Explicit full-field responses can exceed the default budget.
+
+`tendly_session` with `action: "result"`, `"wait"` or `"message"` accepts a session ID or a locally owned ticket ID. A ticket ID follows its current worker. An explicit session ID can follow a previous worker. The response links the session, ticket and requirement, including the previous or next session when applicable. `result` and `wait` return a bounded `last_reply`. When clipped, pass the returned `last_reply_full` arguments to `tendly_session` to read the full reply.

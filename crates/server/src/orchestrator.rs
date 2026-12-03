@@ -21,9 +21,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, AcceptanceStatus, Deliverable, Judge, ProviderKind, ReportState,
-    Requirement, RequirementId, RequirementStatus, Session, SessionId, Ticket, TicketId,
-    TicketStage,
+    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, Deliverable, Judge, ProviderKind,
+    ReportState, Requirement, RequirementId, RequirementStatus, Session, SessionId, Ticket,
+    TicketId, TicketStage,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -88,7 +88,7 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: your requirements, how far each is, and endpoints held after running out of quota. get: one requirement with its tickets. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
         json!({
             "type": "object",
             "properties": {
@@ -100,7 +100,10 @@ pub fn tool_definition() -> Value {
                 "tickets": { "type": "array", "maxItems": TICKETS_LIMIT, "items": ticket, "description": "plan: the tickets." },
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
-                "ticket_id": { "type": "string", "description": "update, restart, cancel." },
+                "ticket_id": { "type": "string", "description": "update, restart, cancel, get." },
+                "include_done": { "type": "boolean", "description": "list: include done requirements." },
+                "offset": { "type": "integer", "minimum": 0, "description": "list or requirement get: use the offset from next." },
+                "fields": { "type": "array", "items": { "type": "string", "enum": ["task", "acceptance_output", "report", "acceptance", "details"] }, "description": "get: full selected fields for one ticket. With only requirement_id, use acceptance, acceptance_output or details for the requirement itself." },
                 "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "restart: the client to go on with. Default: the ticket's." },
                 "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
@@ -144,9 +147,19 @@ enum Call {
         ticket_id: Option<TicketId>,
         requirement_id: Option<RequirementId>,
     },
-    List,
+    List {
+        #[serde(default)]
+        include_done: bool,
+        #[serde(default)]
+        offset: usize,
+    },
     Get {
-        requirement_id: RequirementId,
+        requirement_id: Option<RequirementId>,
+        ticket_id: Option<TicketId>,
+        #[serde(default)]
+        fields: Vec<DetailField>,
+        #[serde(default)]
+        offset: usize,
     },
 }
 
@@ -774,19 +787,351 @@ async fn ticket_permissions(state: &AppState, ticket: &Ticket) -> Vec<Value> {
     requests
 }
 
-/// The short form the brain lists: no tasks, no conditions.
-fn summary_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
-    json!({
-        "id": requirement.id,
-        "title": requirement.title,
-        "status": requirement.status,
-        "priority": requirement.priority,
-        "tickets": tickets.iter().map(|t| json!({
-            "id": t.id, "key": t.key, "title": t.title, "stage": t.stage,
-            "provider": t.provider, "session_id": t.session_id,
-        })).collect::<Vec<_>>(),
-        "progress": progress(requirement, tickets),
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DetailField {
+    Task,
+    AcceptanceOutput,
+    Report,
+    Acceptance,
+    Details,
+}
+
+const QUERY_BUDGET: usize = 12_000;
+const PREVIEW_CHARS: usize = 200;
+
+fn preview(text: &str) -> &str {
+    &text[..text
+        .char_indices()
+        .nth(PREVIEW_CHARS)
+        .map_or(text.len(), |(index, _)| index)]
+}
+
+fn serialized_size(value: &Value) -> usize {
+    // Match the JSON text shown to the MCP client, including escaping and indentation.
+    serde_json::to_string_pretty(value)
+        .expect("JSON value serializes")
+        .len()
+}
+
+fn push_query_row(view: &mut Value, name: &str, row: Value, next: Value) -> bool {
+    view[name].as_array_mut().expect("query rows").push(row);
+    if serialized_size(view) <= QUERY_BUDGET - 400 {
+        return true;
+    }
+    view[name].as_array_mut().expect("query rows").pop();
+    view["truncated"] = json!(true);
+    view["next"] = next;
+    false
+}
+
+fn acceptance_preview(conditions: &[Acceptance]) -> Value {
+    json!(
+        conditions
+            .iter()
+            .map(|condition| {
+                let mut entry = json!({
+                    "label": preview(&condition.label),
+                    "status": condition.status,
+                    "met": condition.met,
+                });
+                if let Some(output) = &condition.output {
+                    entry["output"] = json!(preview(output));
+                    entry["output_chars"] = json!(output.chars().count());
+                }
+                if let Some(note) = &condition.verifier {
+                    entry["verifier"] = json!({
+                        "session_id": note.session_id,
+                        "verdict": note.verdict,
+                        "summary": preview(&note.summary),
+                    });
+                }
+                entry
+            })
+            .collect::<Vec<_>>()
+    )
+}
+
+fn acceptance_outcomes(conditions: &[Acceptance]) -> Value {
+    json!(
+        conditions
+            .iter()
+            .enumerate()
+            .map(|(index, condition)| json!({
+                "index": index,
+                "status": condition.status,
+                "verdict": condition.verifier.as_ref().map(|note| note.verdict),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
+    let mut row = json!({
+        "id": ticket.id, "requirement_id": ticket.requirement_id,
+        "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
+        "provider": ticket.provider, "endpoint_id": ticket.endpoint_id,
+        "model": ticket.model, "session_id": ticket.session_id,
+    });
+    if let Some(restart) = ticket.restarts.last() {
+        row["previous_session_id"] = json!(restart.from_session_id);
+    }
+    if let Some(report) = report {
+        row["last_report"] = json!({
+            "id": report.id, "session_id": report.session_id, "state": report.state,
+            "summary": preview(report.summary.lines().next().unwrap_or_default()),
+        });
+    }
+    row
+}
+
+async fn latest_ticket_report(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<Option<AgentReport>, ApiError> {
+    let sessions = ticket
+        .session_id
+        .into_iter()
+        .chain(
+            ticket
+                .restarts
+                .iter()
+                .rev()
+                .filter_map(|restart| restart.from_session_id),
+        )
+        .collect::<Vec<_>>();
+    if sessions.is_empty() {
+        return Ok(None);
+    }
+    db(state, move |store| {
+        for session in sessions {
+            if let Some(report) = store.reports(session, 1)?.pop() {
+                return Ok(Some(report));
+            }
+        }
+        Ok(None)
     })
+    .await
+}
+
+async fn brain_list(
+    state: &AppState,
+    brain: SessionId,
+    include_done: bool,
+    offset: usize,
+) -> Result<Value, ApiError> {
+    let requirements = db(state, move |store| store.requirements_of(brain)).await?;
+    let mut view = json!({
+        "requirements": [],
+        "done_count": requirements.iter().filter(|r| r.status == RequirementStatus::Done).count(),
+        "cancelled_count": requirements.iter().filter(|r| r.status == RequirementStatus::Cancelled).count(),
+    });
+    if crate::scheduler::settings(state).paused {
+        view["dispatch"] =
+            json!("paused by the person: queued tickets do not start until they resume it");
+    }
+    let held = crate::stall::holds();
+    if !held.is_empty() {
+        view["held_endpoints"] = json!(held);
+        if serialized_size(&view) > 1_500 {
+            view.as_object_mut()
+                .expect("list view")
+                .remove("held_endpoints");
+            view["held_endpoint_count"] = json!(held.len());
+            view["held_endpoints_hint"] = json!("Use tendly_list with what: endpoints.");
+        }
+    }
+    for (index, requirement) in requirements
+        .iter()
+        .filter(|r| {
+            r.status != RequirementStatus::Cancelled
+                && (include_done || r.status != RequirementStatus::Done)
+        })
+        .enumerate()
+        .skip(offset)
+    {
+        let id = requirement.id;
+        let tickets = db(state, move |store| store.tickets_of(id)).await?;
+        let mut progress = progress(requirement, &tickets);
+        let summary = progress.as_object_mut().expect("requirement progress");
+        summary.remove("critical_path");
+        summary.remove("off_path");
+        let mut row = json!({
+            "id": id, "brain_session_id": brain, "title": requirement.title,
+            "status": requirement.status, "priority": requirement.priority,
+            "progress": progress, "tickets": [],
+            "cancelled_count": tickets.iter().filter(|ticket| !live(ticket)).count(),
+        });
+        for ticket in tickets.iter().filter(|ticket| live(ticket)) {
+            let report = latest_ticket_report(state, ticket).await?;
+            let next = json!({ "action": "get", "requirement_id": id, "offset": row["tickets"].as_array().unwrap().len() });
+            row["tickets"]
+                .as_array_mut()
+                .unwrap()
+                .push(ticket_summary(ticket, report.as_ref()));
+            if serialized_size(&row) > 7_500 {
+                row["tickets"].as_array_mut().unwrap().pop();
+                row["truncated"] = json!(true);
+                row["next"] = next;
+                break;
+            }
+        }
+        let next = json!({ "action": "list", "include_done": include_done, "offset": index });
+        if !push_query_row(&mut view, "requirements", row, next) {
+            break;
+        }
+    }
+    Ok(view)
+}
+
+async fn brain_ticket_summary(
+    state: &AppState,
+    ticket: &Ticket,
+    keys: &HashMap<TicketId, String>,
+) -> Result<Value, ApiError> {
+    let report = latest_ticket_report(state, ticket).await?;
+    let mut row = ticket_view(ticket, keys);
+    row["task"] = json!(preview(&ticket.task));
+    row["task_chars"] = json!(ticket.task.chars().count());
+    let mut conditions = ticket.acceptance.clone();
+    normalize_conditions(&mut conditions, CheckTarget::Ticket(ticket.id));
+    row["acceptance"] = acceptance_preview(&conditions);
+    row["last_report"] = ticket_summary(ticket, report.as_ref())["last_report"].clone();
+    if let Some(session) = ticket.session_id
+        && let Some(worker) = db(state, move |store| store.get_session(session)).await?
+    {
+        row["checkout_path"] = json!(worker.checkout_path);
+        row["checkout_branch"] = json!(worker.checkout_branch);
+    }
+    row["quota_reserve"] = json!(
+        crate::quota_reserve::for_ticket(state, ticket, &crate::scheduler::settings(state), false)
+            .await?
+    );
+    if serialized_size(&row) > 6_000 {
+        row = ticket_summary(ticket, report.as_ref());
+        row["task"] = json!(preview(&ticket.task));
+        row["task_chars"] = json!(ticket.task.chars().count());
+        row["acceptance"] = acceptance_outcomes(&conditions);
+        row["truncated"] = json!(true);
+        row["details"] = json!({ "action": "get", "ticket_id": ticket.id, "fields": ["details"] });
+    }
+    Ok(row)
+}
+
+async fn brain_get(
+    state: &AppState,
+    brain: SessionId,
+    requirement_id: Option<RequirementId>,
+    ticket_id: Option<TicketId>,
+    fields: Vec<DetailField>,
+    offset: usize,
+) -> Result<Value, ApiError> {
+    let id = match (requirement_id, ticket_id) {
+        (Some(id), _) => id,
+        (None, Some(ticket)) => ticket_record(state, ticket).await?.requirement_id,
+        (None, None) => return Err(ApiError::bad("get takes requirement_id or ticket_id")),
+    };
+    let (mut requirement, tickets) = owned(state, brain, id).await?;
+    let selected = ticket_id
+        .map(|id| {
+            tickets
+                .iter()
+                .find(|ticket| ticket.id == id)
+                .ok_or_else(|| ApiError::missing("Ticket"))
+        })
+        .transpose()?;
+    normalize_conditions(&mut requirement.acceptance, CheckTarget::Requirement(id));
+    let keys = tickets
+        .iter()
+        .map(|ticket| (ticket.id, ticket.key.clone()))
+        .collect();
+
+    if !fields.is_empty() {
+        let mut ticket_conditions = selected.map(|ticket| ticket.acceptance.clone());
+        if let (Some(ticket), Some(conditions)) = (selected, &mut ticket_conditions) {
+            normalize_conditions(conditions, CheckTarget::Ticket(ticket.id));
+        }
+        let conditions = ticket_conditions
+            .as_deref()
+            .unwrap_or(&requirement.acceptance);
+        let mut view = json!({
+            "requirement_id": id,
+            "brain_session_id": brain,
+        });
+        if let Some(ticket) = selected {
+            view["ticket_id"] = json!(ticket.id);
+            view["session_id"] = json!(ticket.session_id);
+        }
+        for field in fields {
+            match field {
+                DetailField::Task => {
+                    let ticket =
+                        selected.ok_or_else(|| ApiError::bad("task requires ticket_id"))?;
+                    view["task"] = json!(ticket.task);
+                }
+                DetailField::Report => {
+                    let ticket =
+                        selected.ok_or_else(|| ApiError::bad("report requires ticket_id"))?;
+                    view["report"] = json!(latest_ticket_report(state, ticket).await?);
+                }
+                DetailField::Acceptance => view["acceptance"] = json!(conditions),
+                DetailField::AcceptanceOutput => {
+                    view["acceptance_output"] = json!(
+                        conditions
+                            .iter()
+                            .map(|condition| json!({
+                                "label": condition.label, "output": condition.output,
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                DetailField::Details => {
+                    if let Some(ticket) = selected {
+                        view["ticket"] = ticket_view(ticket, &keys);
+                    } else {
+                        view["requirement"] = json!(requirement);
+                    }
+                }
+            }
+        }
+        return Ok(view);
+    }
+
+    let mut header = json!(requirement);
+    header["goal"] = json!(preview(&requirement.goal));
+    header["goal_chars"] = json!(requirement.goal.chars().count());
+    header["acceptance"] = acceptance_preview(&requirement.acceptance);
+    let mut view = json!({
+        "requirement": header,
+        "tickets": [],
+        "progress": progress(&requirement, &tickets),
+        "cancelled_count": tickets.iter().filter(|ticket| !live(ticket)).count(),
+        "full_text": "Call tendly_ticket with action: get, ticket_id and fields: [task, acceptance_output, report] (select only what you need). For requirement-level text use requirement_id and fields: [details] or [acceptance_output].",
+    });
+    if serialized_size(&view) > 3_500 {
+        view["requirement"]["acceptance"] = acceptance_outcomes(&requirement.acceptance);
+        view["requirement"]["acceptance_details"] = json!({
+            "action": "get", "requirement_id": id, "fields": ["acceptance"],
+        });
+        if serialized_size(&view) > 3_500 {
+            view["progress"]
+                .as_object_mut()
+                .unwrap()
+                .remove("critical_path");
+            view["progress"].as_object_mut().unwrap().remove("off_path");
+        }
+    }
+    let visible = tickets
+        .iter()
+        .filter(|ticket| selected.map_or(live(ticket), |one| one.id == ticket.id));
+    for (index, ticket) in visible.enumerate().skip(offset) {
+        let row = brain_ticket_summary(state, ticket, &keys).await?;
+        let next = json!({ "action": "get", "requirement_id": id, "offset": index });
+        if !push_query_row(&mut view, "tickets", row, next) {
+            break;
+        }
+    }
+    Ok(view)
 }
 
 pub(crate) async fn load(
@@ -899,6 +1244,7 @@ async fn brain_call(
         let restarted = restart(state, ticket_id, to, "brain", false).await?;
         return Ok(json!({
             "restarted": restarted.id, "key": restarted.key, "session_id": restarted.session_id,
+            "requirement_id": restarted.requirement_id, "previous_session_id": ticket.session_id,
             "provider": restarted.provider, "endpoint_id": restarted.endpoint_id,
             "model": restarted.model, "effort": restarted.effort, "stage": restarted.stage,
             "warning": crate::quota_reserve::ticket_warning(state, &restarted).await,
@@ -985,43 +1331,16 @@ async fn brain_call(
             )
         }
         Call::Cancel { .. } => Err(ApiError::internal("cancel is handled before the lock")),
-        Call::List => {
-            let requirements = db(state, move |store| store.requirements_of(brain)).await?;
-            let mut views = Vec::new();
-            for requirement in requirements {
-                let id = requirement.id;
-                let tickets = db(state, move |store| store.tickets_of(id)).await?;
-                views.push(summary_view(&requirement, &tickets));
-            }
-            let mut listed = json!({ "requirements": views });
-            if crate::scheduler::settings(state).paused {
-                listed["dispatch"] =
-                    json!("paused by the person: queued tickets do not start until they resume it");
-            }
-            let held = crate::stall::holds();
-            if !held.is_empty() {
-                listed["held_endpoints"] = json!(held);
-            }
-            Ok(listed)
-        }
-        Call::Get { requirement_id } => {
-            let (requirement, tickets) = owned(state, brain, requirement_id).await?;
-            let mut view = requirement_view(&requirement, &tickets);
-            let settings = crate::scheduler::settings(state);
-            for (index, ticket) in tickets.iter().enumerate() {
-                view["tickets"][index]["quota_reserve"] =
-                    json!(crate::quota_reserve::for_ticket(state, ticket, &settings, false).await?);
-                let Some(session) = ticket.session_id else {
-                    continue;
-                };
-                if let Some(worker) = db(state, move |store| store.get_session(session)).await? {
-                    let entry = &mut view["tickets"][index];
-                    entry["checkout_path"] = json!(worker.checkout_path);
-                    entry["checkout_branch"] = json!(worker.checkout_branch);
-                }
-            }
-            Ok(view)
-        }
+        Call::List {
+            include_done,
+            offset,
+        } => brain_list(state, brain, include_done, offset).await,
+        Call::Get {
+            requirement_id,
+            ticket_id,
+            fields,
+            offset,
+        } => brain_get(state, brain, requirement_id, ticket_id, fields, offset).await,
     }
 }
 
