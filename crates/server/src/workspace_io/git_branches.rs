@@ -342,6 +342,15 @@ pub async fn git_worktree_add_from(
     worktree_add(root, branch, Some(start)).await
 }
 
+/// Start a ticket's branch at a resolved commit, without setting an upstream.
+pub(crate) async fn git_worktree_add_at(
+    root: &Path,
+    branch: &str,
+    commit: &str,
+) -> Result<PathBuf, IoError> {
+    worktree_add(root, branch, Some(commit)).await
+}
+
 /// `start`: make the branch, from there; `None` checks out an existing one.
 async fn worktree_add(root: &Path, branch: &str, start: Option<&str>) -> Result<PathBuf, IoError> {
     let root = dunce::canonicalize(root).map_err(IoError::from)?;

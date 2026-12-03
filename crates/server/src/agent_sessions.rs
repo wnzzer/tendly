@@ -194,6 +194,7 @@ pub(crate) struct Start {
     /// Work in this checkout another session made, rather than the
     /// workspace or a new worktree: a ticket restarted on a new worker.
     pub(crate) checkout: Option<Reused>,
+    pub(crate) ticket_git: Option<crate::checkouts::TicketCheckout>,
 }
 
 /// A checkout taken over from an earlier session: its path, branch and the
@@ -244,6 +245,7 @@ pub(crate) fn start_of(arguments: &Value, keep: bool) -> Result<Start, ApiError>
         endpoint_id: text(arguments, "endpoint_id").map(str::to_owned),
         model: text(arguments, "model").map(str::to_owned),
         checkout: None,
+        ticket_git: None,
     })
 }
 
@@ -378,6 +380,7 @@ where
         endpoint_id,
         model,
         checkout: reused,
+        ticket_git,
     } = start;
     let endpoint_id = match endpoint_id {
         Some(id) => Some(id),
@@ -429,7 +432,8 @@ where
         }
         checkout = (Some(reused.path), reused.branch, reused.base);
     } else if isolated {
-        let moved = match crate::checkouts::isolate_child(state, id, branch, base).await {
+        let moved = match crate::checkouts::isolate_child(state, id, branch, base, ticket_git).await
+        {
             Ok(moved) => moved,
             Err(error) => {
                 let _ = db(state, move |s| s.delete_session(id)).await;

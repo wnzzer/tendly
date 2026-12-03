@@ -265,6 +265,10 @@ pub struct Ticket {
     pub workspace_id: WorkspaceId,
     /// A worktree and branch of its own.
     pub isolated: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub push_to: Vec<String>,
     /// Paths it expects to change, to warn when two running tickets overlap.
     pub scope: Vec<String>,
     pub depends_on: Vec<TicketId>,

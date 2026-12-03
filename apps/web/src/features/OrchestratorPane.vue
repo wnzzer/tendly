@@ -52,6 +52,7 @@ import {
   ticketNote,
   ticketAttention,
   ticketOrder,
+  ticketBranches,
   ticketStatus,
   unmetConditions,
   waitingOn,
@@ -400,7 +401,12 @@ function afterOf(ticket: Ticket) {
 }
 /** A row's hover: its task, what it delivers and where it works; none of it needs a column. */
 const ticketTip = (ticket: Ticket) =>
-  [ticket.task, `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`, branchOf(ticket)]
+  [
+    ticket.task,
+    `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`,
+    branchOf(ticket),
+    ticketBranches(ticket, t),
+  ]
     .filter(Boolean)
     .join("\n");
 /** A cancelled ticket's worker is stopped; where the work it left stays. */
@@ -851,7 +857,11 @@ async function setUp() {
                 <span :class="['att-state', ATTENTION[item.kind].tone]">{{
                   item.kind === "plan"
                     ? t("Plan to approve: {count} tickets", { count: Number(item.text) })
-                    : t(ATTENTION[item.kind].label)
+                    : t(
+                        item.kind === "held" && item.ticket?.base_error
+                          ? "Base unavailable"
+                          : ATTENTION[item.kind].label,
+                      )
                 }}</span><template v-if="item.kind !== 'plan' && item.text">
                   ·
                   <InlineFileText :text="oneLine(item.text)" :open-file="refFor(item.ticket)" /></template
@@ -1339,6 +1349,7 @@ async function setUp() {
                     @keydown.enter.self="openTicket(ticket)"
                     @keydown.space.self.prevent="openTicket(ticket)"
                   >
+<<<<<<< HEAD
                     <span :class="['dt', ticketStatus(ticket).tone]" />
                     <ProviderIcon :provider="ticket.provider" :size="14" />
                     <span class="nm"
@@ -1356,6 +1367,7 @@ async function setUp() {
                         since(ticket.last_report?.created_at ?? ticket.updated_at, now)
                       }}</span></span
                     >
+                    <span v-if="ticketBranches(ticket, t)" class="sub">{{ ticketBranches(ticket, t) }}</span>
                     <span v-if="drawerNote(ticket) || afterOf(ticket)" class="sub"
                       ><template v-if="afterOf(ticket)"
                         >{{ afterOf(ticket) }}<template v-if="drawerNote(ticket)"> · </template></template
@@ -1372,6 +1384,15 @@ async function setUp() {
                   >
                     <Icon name="info" :size="14" />
                   </button>
+=======
+                  <span v-if="ticketBranches(ticket, t)" class="sub">{{ ticketBranches(ticket, t) }}</span>
+                    <span v-if="ticketBranches(ticket, t)" class="sub">{{ ticketBranches(ticket, t) }}</span>
+                  <span v-if="drawerNote(ticket) || afterOf(ticket)" class="sub"
+                    ><template v-if="afterOf(ticket)"
+                      >{{ afterOf(ticket) }}<template v-if="drawerNote(ticket)"> · </template></template
+                    ><InlineFileText v-if="drawerNote(ticket)" :text="drawerNote(ticket)" :open-file="refFor(ticket)"
+                  /></span>
+>>>>>>> tendly/branchflow-cherry-pick-test
                 </div>
                 <PermissionRequest
                   v-for="request in ticket.approvals"
