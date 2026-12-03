@@ -800,7 +800,7 @@ async fn acceptance_checks_evaluate_command_file_escape_and_timeout() {
         #[cfg(unix)]
         json!({ "label": "File symlink escape", "kind": "file", "path": "escape-link.txt" }),
         #[cfg(unix)]
-        json!({ "label": "Cmd not found", "kind": "command", "run": "tendly-no-such-command-xyz" }),
+        json!({ "label": "Cmd not found", "kind": "command", "run": "unset -f command_not_found_handle 2>/dev/null; tendly-no-such-command-xyz" }),
         #[cfg(unix)]
         json!({
             "label": "Corepack shim",

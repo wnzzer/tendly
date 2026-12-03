@@ -63,6 +63,7 @@ pub(crate) fn is_job_control_notice(line: &str) -> bool {
 
 /// The package manager a project pins through corepack (`"packageManager":
 /// "pnpm@10.1.0"` in its `package.json`), when it is one corepack provides.
+#[cfg(unix)]
 pub(crate) fn pinned_package_manager(checkout: &Path) -> Option<&'static str> {
     let text = std::fs::read_to_string(checkout.join("package.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -160,6 +161,7 @@ mod tests {
         assert!(!is_job_control_notice("pnpm: command not found"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn pinned_package_manager_reads_package_json() {
         let dir = scratch();
