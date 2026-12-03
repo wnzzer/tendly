@@ -11,8 +11,9 @@ import { backLabel } from "./page-back";
  * Esc) has already used it.
  */
 // `namedAbove`: on a phone the top bar already shows this title, so the page
-// does not say it a second time.
-defineProps<{ title: string; subtitle?: string; namedAbove?: boolean }>();
+// does not say it a second time. `embedded`: rendered inside another page
+// (Settings), which owns the chrome, scrolling and Esc.
+const props = defineProps<{ title: string; subtitle?: string; namedAbove?: boolean; embedded?: boolean }>();
 const emit = defineEmits<{ back: [] }>();
 const { t } = useI18n();
 const page = ref<HTMLElement>();
@@ -39,20 +40,29 @@ function onKey(event: KeyboardEvent) {
   emit("back");
 }
 onMounted(() => {
+  if (props.embedded) return;
   document.addEventListener("keydown", onKey);
   page.value?.focus({ preventScroll: true });
 });
-onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
+onBeforeUnmount(() => {
+  if (!props.embedded) document.removeEventListener("keydown", onKey);
+});
 </script>
 
 <template>
-  <section ref="page" class="page-shell" tabindex="-1" :aria-label="title">
+  <section
+    ref="page"
+    :class="['page-shell', { 'is-embedded': embedded }]"
+    :tabindex="embedded ? undefined : -1"
+    :aria-label="title"
+  >
     <header class="page-header">
-      <button type="button" class="page-back" :title="back + ' · Esc'" @click="emit('back')">
+      <button v-if="!embedded" type="button" class="page-back" :title="back + ' · Esc'" @click="emit('back')">
         <Icon name="back" :size="16" /><span>{{ back }}</span>
       </button>
-      <div class="page-heading" :class="{ 'named-above': namedAbove }">
-        <h1>{{ title }}</h1>
+      <div class="page-heading" :class="{ 'named-above': namedAbove && !embedded }">
+        <h2 v-if="embedded">{{ title }}</h2>
+        <h1 v-else>{{ title }}</h1>
         <p v-if="subtitle">{{ subtitle }}</p>
       </div>
       <div class="page-actions"><slot name="actions" /></div>
@@ -135,6 +145,32 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 .page-body > :deep(*) {
   max-width: 1180px;
   margin-inline: auto;
+}
+.page-shell.is-embedded {
+  position: static;
+  inset: auto;
+  z-index: auto;
+  background: none;
+  animation: none;
+}
+.page-shell.is-embedded .page-header {
+  padding: 0 0 var(--space-3);
+  max-width: none;
+  margin: 0;
+}
+.page-shell.is-embedded .page-heading h2 {
+  font-size: var(--text-xl);
+  font-weight: 650;
+  letter-spacing: -0.2px;
+  color: var(--ink);
+}
+.page-shell.is-embedded .page-body {
+  overflow: visible;
+  padding: 0;
+}
+.page-shell.is-embedded .page-body > :deep(*) {
+  max-width: none;
+  margin-inline: 0;
 }
 @keyframes page-in {
   from {

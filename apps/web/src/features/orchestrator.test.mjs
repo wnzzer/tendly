@@ -6,9 +6,13 @@ import {
   acceptanceSummary,
   attention,
   counts,
+<<<<<<< HEAD
   hasAutoChecks,
   hasFailedChecks,
   isAcceptanceRunning,
+=======
+  requirementSummary,
+>>>>>>> tendly/layout
   segments,
   since,
   superAgentSessionIds,
@@ -18,6 +22,7 @@ import {
   ticketOrder,
   unmetConditions,
 } from "./orchestrator.ts";
+import { zhCN } from "../i18n/index.ts";
 
 const requirement = (status, id = "r1") => ({
   id,
@@ -143,6 +148,7 @@ test("the super agent's own sessions are its brains and their workers", () => {
   assert.deepEqual(superAgentSessionIds([brain("b1", ["w1", "w2"]), brain("b2", [])]), ["b1", "w1", "w2", "b2"]);
 });
 
+<<<<<<< HEAD
 test("relative file paths in worker reports and tickets resolve against the worker's worktree", () => {
   const sessions = [
     { id: "w1", checkout_path: "/work/app.worktrees/ticket-a" },
@@ -258,4 +264,80 @@ test("acceptance summary, unmet list, auto checks and detail helpers classify mi
   assert.equal(acceptanceDetail(conditions[0]), "cargo test");
   assert.equal(acceptanceDetail(conditions[1]), "docs/api.md");
   assert.equal(acceptanceDetail(conditions[3]), "");
+=======
+const formatWith =
+  (dict = {}) =>
+  (key, values = {}) =>
+    (dict[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? ""));
+
+test("requirementSummary covers 0, 1, and multiple open requirements including drafts", () => {
+  const tEn = formatWith();
+  const tZh = formatWith(zhCN);
+
+  // 0 open requirements
+  const empty = requirementSummary([], tEn);
+  assert.equal(empty.count, 0);
+  assert.equal(empty.label, "No open requirements");
+  assert.equal(empty.detail, "");
+  assert.equal(empty.estimate, null);
+  assert.deepEqual(empty.segments, []);
+  assert.equal(requirementSummary([], tZh).label, "暂无进行中的需求");
+
+  // 1 active requirement
+  const singleActive = {
+    requirement: { ...requirement("active", "r1"), title: "Onboarding flow" },
+    tickets: [ticket("A", "delivered"), ticket("B", "running")],
+    progress: { ...progress({ delivered: 1, running: 1 }, 2), estimate: 0.55 },
+  };
+  const oneActive = requirementSummary([singleActive], tEn);
+  assert.equal(oneActive.count, 1);
+  assert.equal(oneActive.active, 1);
+  assert.equal(oneActive.draft, 0);
+  assert.equal(oneActive.label, "Onboarding flow");
+  assert.equal(oneActive.detail, "55%");
+  assert.equal(oneActive.estimate, 0.55);
+  assert.equal(oneActive.segments.length, 2);
+
+  // 1 draft requirement
+  const singleDraft = {
+    requirement: { ...requirement("draft", "r2"), title: "Points discount" },
+    tickets: [ticket("C", "draft")],
+    progress: progress({ draft: 1 }, 1),
+  };
+  const oneDraft = requirementSummary([singleDraft], tZh);
+  assert.equal(oneDraft.count, 1);
+  assert.equal(oneDraft.active, 0);
+  assert.equal(oneDraft.draft, 1);
+  assert.equal(oneDraft.label, "Points discount");
+  assert.equal(oneDraft.detail, "草稿");
+  assert.equal(oneDraft.estimate, null);
+
+  // Multiple requirements: 2 active + 1 draft
+  const secondActive = {
+    requirement: { ...requirement("active", "r3"), title: "IP library sync" },
+    tickets: [ticket("D", "delivered"), ticket("E", "queued")],
+    progress: { ...progress({ delivered: 1, queued: 1 }, 2), estimate: 0.45 },
+  };
+  const mixedEn = requirementSummary([singleActive, secondActive, singleDraft], tEn);
+  assert.equal(mixedEn.count, 3);
+  assert.equal(mixedEn.active, 2);
+  assert.equal(mixedEn.draft, 1);
+  assert.equal(mixedEn.label, "3 requirements · 2 in progress · 1 draft");
+  assert.equal(mixedEn.detail, "50%");
+  assert.equal(
+    requirementSummary([singleActive, secondActive, singleDraft], tZh).label,
+    "3 个需求 · 2 进行中 · 1 草稿",
+  );
+
+  // Multiple draft-only requirements
+  const secondDraft = {
+    requirement: { ...requirement("draft", "r4"), title: "Second draft" },
+    tickets: [ticket("F", "draft")],
+    progress: progress({ draft: 1 }, 1),
+  };
+  const draftsOnly = requirementSummary([singleDraft, secondDraft], tZh);
+  assert.equal(draftsOnly.label, "2 个需求 · 2 草稿");
+  assert.equal(draftsOnly.detail, "");
+  assert.equal(draftsOnly.estimate, null);
+>>>>>>> tendly/layout
 });

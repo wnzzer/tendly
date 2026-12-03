@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
-import type { EndpointProfile } from "@tendly/protocol";
+import type { EndpointProfile, Session, Workspace } from "@tendly/protocol";
 import PageShell from "./PageShell.vue";
 import Icon from "./Icon.vue";
 import AgentClientsPanel from "./AgentClientsPanel.vue";
 import ProfilesDialog from "./ProfilesDialog.vue";
 import AccountsDialog from "./AccountsDialog.vue";
 import PreferencesPanel from "./PreferencesPanel.vue";
+import UsagePage from "./UsagePage.vue";
+import SystemPage from "./SystemPage.vue";
 import UpdatePanel from "./UpdatePanel.vue";
 import RemoteAccessPanel from "./RemoteAccessPanel.vue";
 import MachinesPanel from "./MachinesPanel.vue";
@@ -21,8 +23,21 @@ import type { SettingsSection } from "../router";
  * was a dialog holding two other dialogs; it is a place you go now, so the
  * browser's back button, a reload and a link all work.
  */
-const props = defineProps<{ profiles: EndpointProfile[]; section: SettingsSection }>();
-const emit = defineEmits<{ back: []; navigate: [section: SettingsSection]; changed: [profile?: EndpointProfile] }>();
+const props = withDefaults(
+  defineProps<{
+    profiles: EndpointProfile[];
+    section: SettingsSection;
+    sessions?: Session[];
+    workspaces?: Workspace[];
+  }>(),
+  { sessions: () => [], workspaces: () => [] },
+);
+const emit = defineEmits<{
+  back: [];
+  navigate: [section: SettingsSection];
+  changed: [profile?: EndpointProfile];
+  openSession: [session: Session];
+}>();
 const { t } = useI18n();
 
 const ALL_SECTIONS = [
@@ -30,6 +45,8 @@ const ALL_SECTIONS = [
   { id: "agents", icon: "spark", label: "Agent clients" },
   { id: "endpoints", icon: "settings", label: "Endpoint profiles" },
   { id: "accounts", icon: "account", label: "Official accounts" },
+  { id: "usage", icon: "chart", label: "Usage" },
+  { id: "system", icon: "monitor", label: "System" },
   { id: "remote", icon: "globe", label: "Remote access" },
   { id: "machines", icon: "monitor", label: "Machines" },
   { id: "updates", icon: "download", label: "Updates" },
@@ -82,7 +99,7 @@ function select(next: SettingsSection) {
           <strong>{{ t(entry.label) }}</strong>
         </button>
       </nav>
-      <div class="settings-page">
+      <div :class="['settings-page', { wide: section === 'usage' || section === 'system' }]">
         <PreferencesPanel v-if="section === 'preferences'" :profiles="profiles" />
         <AgentClientsPanel v-else-if="section === 'agents'" />
         <ProfilesDialog
@@ -93,6 +110,21 @@ function select(next: SettingsSection) {
           @close="emit('back')"
           @changed="emit('changed', $event)"
           @accounts="select('accounts')"
+        />
+        <UsagePage
+          v-else-if="section === 'usage'"
+          embedded
+          :sessions="sessions"
+          :workspaces="workspaces"
+          @back="emit('back')"
+          @open-session="emit('openSession', $event)"
+        />
+        <SystemPage
+          v-else-if="section === 'system'"
+          embedded
+          :sessions="sessions"
+          @back="emit('back')"
+          @open-session="emit('openSession', $event)"
         />
         <UpdatePanel v-else-if="section === 'updates'" />
         <RemoteAccessPanel v-else-if="section === 'remote'" />
@@ -157,6 +189,9 @@ function select(next: SettingsSection) {
 .settings-page {
   min-width: 0;
   max-width: 820px;
+}
+.settings-page.wide {
+  max-width: none;
 }
 @media (max-width: 760px) {
   .settings-layout {

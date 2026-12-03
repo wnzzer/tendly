@@ -959,24 +959,18 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-sizing: border-box;
-  box-shadow:
-    var(--shadow-card),
-    inset 0 1px 0 var(--card-highlight);
+  box-shadow: var(--shadow-card);
   container: dock-pane / inline-size;
-  transition:
-    border-color var(--duration-normal),
-    box-shadow var(--duration-normal);
+  transition: box-shadow var(--duration-normal);
 }
 .dock-pane.is-selected {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   box-shadow:
-    var(--shadow-lg),
-    0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent),
-    inset 0 1px 0 var(--card-highlight);
+    var(--shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
 }
 .dock-pane.is-entering {
   animation: rise var(--duration-slow) var(--ease-out) backwards;
@@ -1022,19 +1016,19 @@ onBeforeUnmount(() => {
 }
 .dock-header {
   display: flex;
-  align-items: center;
-  gap: 3px;
+  align-items: flex-end;
+  gap: 4px;
   min-width: 0;
-  height: 38px;
-  min-height: 38px;
-  padding: 0 5px 0 0;
-  background: linear-gradient(180deg, var(--sunken), color-mix(in srgb, var(--sunken) 55%, var(--surface)));
-  border-bottom: 1px solid var(--border);
-  box-shadow: inset 0 1px 0 var(--card-highlight);
+  height: 40px;
+  min-height: 40px;
+  padding: 0 var(--space-2);
+  background: var(--sunken);
+  border-bottom: 0;
 }
 .dock-tabs {
   display: flex;
-  align-items: stretch;
+  align-items: flex-end;
+  gap: 2px;
   flex: 1;
   min-width: 0;
   height: 100%;
@@ -1043,37 +1037,48 @@ onBeforeUnmount(() => {
 /* Tabs are reached by clicking, not by dragging a bar, so this one only has to
    show that more exist. A full-width scrollbar would take a quarter of the strip. */
 .dock-tabs::-webkit-scrollbar {
-  height: 5px;
+  height: 4px;
 }
 .dock-tabs::-webkit-scrollbar-thumb {
   border-width: 1px;
 }
-/* The transparent top border balances the indicator below, so the tab's content
-   sits on the strip's true middle rather than 1px above it. */
+/* Browser-style tabs: inactive tabs rest on --sunken, and the active tab lifts
+   into --surface so it merges seamlessly into the pane content below. */
 .dock-tab {
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: 220px;
+  height: 34px;
+  max-width: 210px;
   min-width: 96px;
   flex-shrink: 0;
-  padding: 0 6px 0 11px;
+  padding: 0 7px 0 11px;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
   color: var(--muted);
   font-size: var(--text-sm);
   cursor: grab;
-  border-top: 2px solid transparent;
-  border-bottom: 2px solid transparent;
+  border: 0;
   outline: none;
   user-select: none;
+  transition:
+    background var(--duration-fast),
+    color var(--duration-fast);
+}
+.dock-tab:hover:not(.is-active) {
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
+  color: var(--ink-soft);
 }
 .dock-tab.is-active {
   max-width: 300px;
   color: var(--ink);
   background: var(--surface);
-  border-bottom-color: var(--accent);
+  box-shadow:
+    0 -1px 0 var(--border),
+    1px 0 0 var(--border),
+    -1px 0 0 var(--border);
 }
 .dock-tab:focus-visible {
-  box-shadow: inset 0 0 0 2px #53b9b0;
+  box-shadow: inset 0 0 0 2px var(--focus);
 }
 .dock-tab-title {
   min-width: 48px;
@@ -1113,10 +1118,10 @@ onBeforeUnmount(() => {
   color: var(--muted);
 }
 .dock-tab.is-ephemeral {
-  border-bottom-style: dashed;
+  border-top: 2px dashed var(--line-strong);
 }
 .dock-tab.is-ephemeral.is-active {
-  border-bottom-color: var(--violet);
+  border-top-color: var(--violet);
 }
 .dock-tab-ephemeral {
   flex-shrink: 0;
@@ -1174,6 +1179,7 @@ onBeforeUnmount(() => {
 .dock-actions {
   display: flex;
   align-items: center;
+  align-self: center;
   gap: 1px;
   flex-shrink: 0;
 }
