@@ -348,12 +348,15 @@ pub async fn spawn(state: &AppState, caller: Caller, arguments: &Value) -> Resul
     } else {
         None
     };
+    let notice_from = (crate::agent_roles::role_of(state, caller).await?
+        != Some(tendly_domain::AgentRole::Brain))
+    .then_some(who);
     start_in(
         state,
         parent.workspace_id,
         start,
         base,
-        who,
+        notice_from,
         |id| async move { db(state, move |s| s.set_agent_parent(id, parent_id)).await },
     )
     .await
@@ -366,7 +369,7 @@ pub(crate) async fn start_in<F, Fut>(
     workspace: tendly_domain::WorkspaceId,
     start: Start,
     base: Option<String>,
-    who: Value,
+    notice_from: Option<Value>,
     adopt: F,
 ) -> Result<Value, ApiError>
 where
@@ -474,13 +477,15 @@ where
         crate::conversations::open(state, id).await?;
         crate::conversations::say(state, id, prompt).await?;
     }
-    state.activity.notify_with(
-        who,
-        "Started session “{title}”",
-        json!({ "title": created.title }),
-        None,
-        Some(json!({ "session_id": id })),
-    );
+    if let Some(who) = notice_from {
+        state.activity.notify_with(
+            who,
+            "Started session “{title}”",
+            json!({ "title": created.title }),
+            None,
+            Some(json!({ "session_id": id })),
+        );
+    }
     Ok(json!({
         "started": {
             "id": id, "title": created.title, "provider": created.provider, "temporary": !keep,

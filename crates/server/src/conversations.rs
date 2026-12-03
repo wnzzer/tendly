@@ -74,6 +74,7 @@ pub struct ChatRuntime {
     finished: AtomicBool,
     ready: AtomicBool,
     busy: AtomicBool,
+    quota_exhausted: AtomicBool,
     approvals: Mutex<HashMap<String, HashSet<String>>>,
     /// The process this conversation owns: the bridge, with the native client
     /// beneath it, or the native client itself. Known once it has started.
@@ -85,6 +86,10 @@ pub struct ChatRuntime {
 impl ChatRuntime {
     pub fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+    pub(crate) fn quota_exhausted(&self) -> bool {
+        self.quota_exhausted.load(Ordering::Acquire)
+            && (!self.running() || !self.busy.load(Ordering::Acquire))
     }
     pub(crate) fn idle(&self) -> bool {
         self.ready.load(Ordering::Acquire)
@@ -212,6 +217,7 @@ impl ChatRuntime {
             finished: AtomicBool::new(false),
             ready: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            quota_exhausted: AtomicBool::new(false),
             approvals: Mutex::new(HashMap::new()),
             pid: Mutex::new(None),
             worker: Mutex::default(),

@@ -3001,6 +3001,14 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Verifier: real failure": "验收 agent：真实失败",
   "reran {count} time(s)": "已重跑 {count} 次",
   "Open verifier": "打开验收 agent",
+  "{key} ready for acceptance": "{key} 等你验收",
+  "{key} blocked": "{key} 受阻",
+  "{key} blocked: quota exhausted": "{key} 受阻：额度用尽",
+  "{key} acceptance failed": "{key} 验收失败",
+  "Acceptance failed": "验收失败",
+  "Requirement complete": "需求完成",
+  "Change endpoint": "换端点",
+  "{count} ticket updates": "{count} 条更新",
 };
 
 export function normalizeLocale(value: unknown): Locale {

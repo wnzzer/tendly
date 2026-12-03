@@ -5,12 +5,14 @@
  * waits for the person above it, and the tickets in a drawer beside it.
  * State stays in compact rows the conversation cannot wash away.
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
+import TicketExecutor from "./TicketExecutor.vue";
+import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
 import { providerLabel } from "./clients";
 import {
@@ -40,6 +42,7 @@ import {
   since,
   ticketFileReference,
   ticketNote,
+  ticketAttention,
   ticketOrder,
   ticketStatus,
   unmetConditions,
@@ -62,6 +65,7 @@ const props = defineProps<{
   paneId: string;
   brainSessionId?: string;
   requirementId?: string;
+  ticketId?: string;
   workspaces: Workspace[];
   sessions: Session[];
   profiles: EndpointProfile[];
@@ -96,19 +100,13 @@ const busy = ref("");
 const now = ref(Date.now());
 /** The requirement whose details (what is left, its conditions) the drawer shows; none until asked. */
 const detailId = ref<string | undefined>(props.requirementId);
-watch(
-  () => props.requirementId,
-  id => {
-    if (id) detailId.value = id;
-  },
-);
-
 const open = computed(() =>
   views.value.filter(view => view.requirement.status === "draft" || view.requirement.status === "active"),
 );
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
 const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
 const endpointHolds = ref<EndpointHold[]>([]);
+const selectedTicket = computed(() => selected.value?.tickets.find(ticket => ticket.id === props.ticketId));
 const waiting = computed(() => attention(views.value));
 const running = computed(() =>
   views.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
@@ -406,6 +404,23 @@ function toggleGroup(id: string) {
 const root = ref<HTMLElement>();
 const narrow = ref(false);
 const drawerOpen = ref(true);
+const toastAnchor = ref<HTMLElement>();
+const layer = inject(ticketToastTarget, undefined);
+watch(toastAnchor, node => {
+  if (layer) layer.value = node;
+});
+onBeforeUnmount(() => {
+  if (layer && layer.value === toastAnchor.value) layer.value = undefined;
+});
+watch(
+  () => [props.brainSessionId, props.requirementId, props.ticketId],
+  () => {
+    if (props.requirementId) {
+      drawerOpen.value = true;
+      showDetail(props.requirementId);
+    } else detailId.value = undefined;
+  },
+);
 /**
  * "Waiting for you" opened out. Folded to one line by default, on every
  * width: nothing stacks above the conversation unless the person opens it,
@@ -478,7 +493,7 @@ onMounted(() => {
   if (!root.value || typeof ResizeObserver === "undefined") return;
   observer = new ResizeObserver(([entry]) => {
     const isNarrow = entry.contentRect.width < 860;
-    if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow;
+    if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow || !!props.requirementId;
     narrow.value = isNarrow;
   });
   observer.observe(root.value);
@@ -622,7 +637,7 @@ async function setUp() {
     </div>
 
     <template v-else>
-      <div class="orch-main">
+      <div ref="toastAnchor" class="orch-main">
         <!-- One line: what waits for the person (folds on a phone), the drawer when it is shut, and a menu. -->
         <div class="orch-top">
           <button
@@ -936,6 +951,37 @@ async function setUp() {
                 {{ t("{keys} off the critical path", { keys: selected.progress.off_path.join("、") }) }}
               </div>
             </div>
+            <div v-if="selectedTicket" class="ticket-focus">
+              <strong>{{ selectedTicket.key }} {{ selectedTicket.title }}</strong>
+              <p v-if="ticketNote(selectedTicket)">{{ ticketNote(selectedTicket) }}</p>
+              <TicketExecutor
+                v-if="selectedTicket.stage === 'queued'"
+                :ticket="selectedTicket"
+                :profiles="profiles"
+                :disabled="!!busy"
+                @change="
+                  (provider, endpoint) =>
+                    act(`executor:${selectedTicket!.id}`, () => setExecutor(selectedTicket!.id, provider, endpoint))
+                "
+              />
+              <button
+                v-if="ticketAttention(selectedTicket)?.kind === 'ready'"
+                type="button"
+                class="orch-btn primary"
+                :disabled="!!busy"
+                @click="handleAccept(selectedTicket)"
+              >
+                {{ t("Accept") }}
+              </button>
+              <button
+                v-if="sessionOf(selectedTicket)"
+                type="button"
+                class="orch-btn"
+                @click="openTicket(selectedTicket)"
+              >
+                {{ t("Open") }}
+              </button>
+            </div>
             <div v-if="checklist.length" class="ac">
               <div v-for="item in checklist" :key="`${item.target}:${item.targetId}:${item.index}`" class="ac-item">
                 <div class="ac-row">
@@ -1201,7 +1247,17 @@ async function setUp() {
   border: 0;
   background: color-mix(in srgb, var(--ink) 22%, transparent);
 }
+.ticket-focus {
+  padding: var(--space-2) var(--space-3);
+  border-block-end: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.ticket-focus p {
+  margin-block: var(--space-1);
+  color: var(--muted);
+}
 .orch-main {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;

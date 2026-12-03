@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, watch } from "vue";
 import { useKeyboardFit } from "./features/viewport-height";
 import type {
   EndpointProfile,
@@ -28,7 +28,7 @@ import HostFilePreview from "./features/HostFilePreview.vue";
 import HostUsage from "./features/HostUsage.vue";
 import { requestJump } from "./features/file-jumps";
 import { requestFind, searchConversations } from "./features/conversation-finds";
-import { isBrain, knownBrains, refreshBrains } from "./features/orchestrator";
+import { isBrain, knownBrains, managedTicketSessions, refreshBrains } from "./features/orchestrator";
 import { resolveWithTerminalCwd } from "./features/terminal-links";
 import { announceFilesChanged, createFileWatch } from "./features/file-watch";
 import { onPageReturn } from "./features/page-return";
@@ -45,6 +45,16 @@ import TabIcon from "./features/TabIcon.vue";
 import BottomSheet from "./features/BottomSheet.vue";
 import AgentActivity, { type ShowTarget } from "./features/AgentActivity.vue";
 import ToastHost from "./features/ToastHost.vue";
+import TicketToastHost from "./features/TicketToastHost.vue";
+import {
+  createTicketNoticeQueue,
+  newTicketUpdates,
+  ticketBatchCopy,
+  ticketNotificationContext,
+  ticketToastTarget,
+  ticketUpdates,
+  type TicketUpdate,
+} from "./features/ticket-notifications";
 import CommandPalette from "./features/CommandPalette.vue";
 import ShortcutsDialog from "./features/ShortcutsDialog.vue";
 import {
@@ -60,7 +70,7 @@ import {
 import type { PaletteItem } from "./features/CommandPalette.vue";
 import { setThemePreference } from "./features/theme";
 import { isSessionArchived } from "./features/session-list";
-import { attentionTitle, trackSessions, waitingIds } from "./features/attention";
+import { attentionTitle, desktopNotifications, notifyDesktop, trackSessions, waitingIds } from "./features/attention";
 import { useMobile } from "./features/mobile";
 import { useI18n } from "./i18n";
 import {
@@ -843,14 +853,14 @@ async function newSessionCreated(session: Session) {
   canvas.value?.focusSelected();
 }
 /** The super agent's pane, opened or focused; on one requirement when named. */
-function openOrchestrator(brainId?: string | null, requirementId?: string) {
+function openOrchestrator(brainId?: string | null, requirementId?: string, ticketId?: string) {
   if (route.name !== "canvas") void router.push({ name: "canvas" });
   sidebarOpen.value = false;
   const existing = flattenPanes(layout.value.root).find(pane => pane.id === ORCHESTRATOR_PANE_ID);
   // `null` asks for a new one: the pane shows its setup.
   const brain =
     brainId === null ? undefined : (brainId ?? (existing ? paneString(existing, "brain_session_id") : undefined));
-  canvas.value?.openPane(orchestratorPane(brain, requirementId));
+  canvas.value?.openPane(orchestratorPane(brain, requirementId, ticketId));
 }
 /** A super agent just made from its pane: the pane shows it from now on. */
 function brainCreated(_paneId: string, session: Session) {
@@ -1442,7 +1452,47 @@ onUnmounted(() => {
 });
 onMounted(() => window.addEventListener("keydown", onGlobalKey));
 // Whether a session is a brain decides where it opens; the sidebar keeps this fresh.
-onMounted(() => void refreshBrains().catch(() => undefined));
+const ticketLayer = shallowRef<HTMLElement>();
+provide(ticketToastTarget, ticketLayer);
+const ticketQueue = createTicketNoticeQueue();
+const pendingTicketUpdates = ticketQueue.pending;
+const activeBrain = computed(() =>
+  route.name === "canvas" && focusedPane.value?.kind === "orchestrator"
+    ? paneString(focusedPane.value, "brain_session_id")
+    : undefined,
+);
+let lastTicketUpdates: TicketUpdate[] | undefined;
+function openTicketUpdate(update: TicketUpdate) {
+  ticketQueue.remove(update.id);
+  openOrchestrator(update.brainId, update.requirementId, update.ticketId);
+}
+watch(knownBrains, brains => {
+  if (!signedIn.value) return;
+  const current = ticketUpdates(brains);
+  const { channel, watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
+  ticketQueue.reconcile(current, watchedBrain);
+  const updates = lastTicketUpdates ? newTicketUpdates(lastTicketUpdates, current, watchedBrain) : [];
+  lastTicketUpdates = current;
+  if (!updates.length) return;
+  if (channel === "desktop") {
+    const notice = ticketBatchCopy(updates, t);
+    notifyDesktop(notice.title, notice.subtitle, "tendly-ticket-updates", () => openTicketUpdate(updates[0]!));
+    return;
+  }
+  ticketQueue.add(updates);
+});
+function reconcileTicketView() {
+  const { watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
+  ticketQueue.reconcile(lastTicketUpdates ?? [], watchedBrain);
+}
+watch(activeBrain, reconcileTicketView);
+watch(signedIn, signed => {
+  if (signed) void refreshBrains().catch(() => undefined);
+  else {
+    lastTicketUpdates = undefined;
+    ticketQueue.clear();
+  }
+});
 onUnmounted(() => window.removeEventListener("keydown", onGlobalKey));
 
 /**
@@ -1450,7 +1500,14 @@ onUnmounted(() => window.removeEventListener("keydown", onGlobalKey));
  * which sessions are waiting on you and says so: a toast, a desktop
  * notification in the background, and a count in the page title.
  */
-watch(sessions, list => trackSessions(list, { focusedSessionId: selectedSessionId.value, open: openSession, t }));
+watch(sessions, list =>
+  trackSessions(list, {
+    focusedSessionId: selectedSessionId.value,
+    managedSessions: managedTicketSessions.value,
+    open: openSession,
+    t,
+  }),
+);
 const baseTitle = typeof document === "undefined" ? "Tendly" : document.title;
 watch(
   () => waitingIds.value.length,
@@ -1583,6 +1640,9 @@ onMounted(() => {
   void bootstrap();
   void pingHost();
   pollTimer = setInterval(() => {
+    if (signedIn.value && (!document.hidden || desktopNotifications.value)) {
+      void refreshBrains().catch(() => undefined);
+    }
     if (!document.hidden && !showAuth.value) {
       void refreshSessions();
       void pingHost();
@@ -1591,12 +1651,16 @@ onMounted(() => {
   }, 5000);
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("resize", adaptDrawers);
-  stopPageReturn = onPageReturn(stale => fileWatch.wake(stale));
+  stopPageReturn = onPageReturn(stale => {
+    reconcileTicketView();
+    fileWatch.wake(stale);
+  });
 });
 onUnmounted(() => {
   disposeCanvas();
   disposed = true;
   clearInterval(pollTimer);
+  ticketQueue.clear();
   fileWatch.dispose();
   stopPageReturn?.();
   window.removeEventListener("beforeunload", beforeUnload);
@@ -2257,6 +2321,13 @@ onUnmounted(() => {
   />
   <ImageLightbox />
   <ToastHost />
+  <TicketToastHost
+    :updates="pendingTicketUpdates"
+    :target="!mobile && route.name === 'canvas' ? ticketLayer : undefined"
+    :mobile="mobile"
+    @open="openTicketUpdate"
+    @dismiss="ticketQueue.clear"
+  />
   <div v-if="prefixActive" class="prefix-hint">
     <div v-if="prefixMap && !prefixRepeating" class="prefix-map" aria-hidden="true">
       <section v-for="group in PREFIX_GROUPS" :key="group">

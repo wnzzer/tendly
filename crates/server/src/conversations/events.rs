@@ -279,15 +279,26 @@ pub(super) async fn handle_event(
         }
         Some("turn") => match event["status"].as_str() {
             Some("running") => {
+                runtime.quota_exhausted.store(false, Ordering::Release);
                 runtime.busy.store(true, Ordering::Release);
                 crate::agent_roles::turn_started(runtime);
             }
             Some(status @ ("completed" | "failed" | "interrupted")) => {
+                if status == "completed" {
+                    runtime.quota_exhausted.store(false, Ordering::Release);
+                }
                 runtime.busy.store(false, Ordering::Release);
                 crate::agent_roles::turn_ended(state, id, runtime, status).await;
             }
             _ => return Err(ApiError::bad("Invalid turn state")),
         },
+        Some("error")
+            if event["message"]
+                .as_str()
+                .is_some_and(crate::orchestrator::quota_error) =>
+        {
+            runtime.quota_exhausted.store(true, Ordering::Release);
+        }
         Some("approval") => {
             let request = event["id"]
                 .as_str()

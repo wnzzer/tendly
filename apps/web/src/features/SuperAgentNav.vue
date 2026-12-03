@@ -22,7 +22,6 @@ const emit = defineEmits<{
 }>();
 const { t } = useI18n();
 const brains = knownBrains;
-let timer: ReturnType<typeof setInterval> | undefined;
 async function refresh() {
   try {
     await refreshBrains();
@@ -30,13 +29,6 @@ async function refresh() {
     // An older server has no super agent; the entry still opens its setup.
   }
 }
-onMounted(() => {
-  void refresh();
-  timer = setInterval(() => {
-    if (document.visibilityState === "visible") void refresh();
-  }, 5000);
-});
-onBeforeUnmount(() => clearInterval(timer));
 defineExpose({ refresh });
 
 const running = computed(() => brains.value.reduce((sum, brain) => sum + brain.running, 0));
