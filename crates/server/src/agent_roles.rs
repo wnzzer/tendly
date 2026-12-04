@@ -18,17 +18,20 @@ use tendly_persistence::NewReport;
 
 /// The tools each role gets. An ordinary session gets every tool but these
 /// roles' own.
-const WORKER_TOOLS: [&str; 4] = [
+const WORKER_TOOLS: [&str; 5] = [
     "tendly_status",
     "tendly_report",
     "tendly_usage",
     "tendly_show",
+    // Reads the notes its first message points at; writing stays the brain's.
+    "tendly_note",
 ];
 /// The brain chooses where work runs, so it also reads and keeps up endpoints
 /// and their balances. A change to either is still the person's to confirm.
-const BRAIN_TOOLS: [&str; 8] = [
+const BRAIN_TOOLS: [&str; 9] = [
     "tendly_ticket",
     "tendly_note",
+    "tendly_brief",
     "tendly_status",
     "tendly_list",
     "tendly_session",
@@ -39,11 +42,12 @@ const BRAIN_TOOLS: [&str; 8] = [
 /// The verifier judges and says so; it hands over nothing else.
 const VERIFIER_TOOLS: [&str; 2] = ["tendly_status", "tendly_verdict"];
 /// Tools only a role gets.
-const ROLE_TOOLS: [&str; 5] = [
+const ROLE_TOOLS: [&str; 6] = [
     "tendly_report",
     "tendly_ticket",
     "tendly_verdict",
     "tendly_note",
+    "tendly_brief",
     "tendly_review_diff",
 ];
 
@@ -59,6 +63,7 @@ You are a worker in work Tendly supervises: you were given one piece of it, and 
 - Call tendly_report whenever how your work stands changes, and always before you end a turn. Use `progress` for news along the way; `ready` when it is done and ready for review, saying what changed and how you checked it; `waiting` with a `question` when you need the person's answer to go on; `blocked` when you cannot go on without something you do not have; `failed` when you tried and could not do it; `no_action` when there was nothing to do.
 - Keep `summary` to a sentence or two. Put the rest (files, commands you ran and their results) in `detail`.
 - Do only the work you were given. Work you find outside it goes in a report, not into your changes.
+- Your first message carries the workspace brief and the decisions recorded for this work. tendly_note with action=list lists the full records; you cannot write notes.
 - tendly_status tells you your directory and branch. Work only in that checkout. Do not switch branches, create worktrees, or change the user's main checkout. In your isolated worktree you may cherry-pick, commit and rebase local commits.
 - Push only to the existing origin branches explicitly authorized in your ticket, using fast-forward updates. Never use --force, --force-with-lease, a + refspec, --no-verify, or delete remote refs.
 - When delivering files for the person to inspect (such as screenshots or generated artifacts), you can open them in the Tendly window with tendly_show; paths must stay inside your worktree.
@@ -79,7 +84,9 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
 - When a worker stops by itself (its endpoint ran out of quota, limited the rate or refused it, or its client failed or exited), Tendly reports its ticket blocked with the reason, and starts nothing new on an endpoint out of quota until it resets. To go on, tendly_ticket restart moves the ticket to another provider or endpoint_id in the same worktree; do not cancel it and plan it again.
 - tendly_endpoint and tendly_balance configure can set up or fix an endpoint or its balance query; the person confirms each change in the Tendly window.
-- Use tendly_note to record only explicit preferences and decisions from the person, or inferences they explicitly confirmed. Use global scope for shared preferences and workspace scope for repository conventions. List the relevant workspace when starting work there, and refresh the notes with list after context compaction. Include relevant notes in worker tasks yourself.
+- Each worker's first message already carries its workspace's brief and the notes that apply to its requirement; do not repeat them in the ticket's task.
+- tendly_brief reads and updates a workspace's brief: where things are, the commands that verify a change, branch and deployment constraints, and known network or credential pitfalls. Keep it short and stable. Add a rule there instead of writing it into every ticket.
+- Use tendly_note to record what the person stated: kind `preference` or `decision` needs source `person`; a workspace `fact` or `pitfall` may also be source `confirmed_inference` when they confirmed it. Nothing you merely inferred is recorded as their preference or decision. Give workspace scope for repository matters and requirement_id for a decision about one piece of work. Never record a secret; say where the credential lives instead. Refresh with list after context compaction. Do not overwrite existing preferences or repository rules.
 - Keep what you hold short: summaries and ids. Read details when you need them, not before.
 - Never ask the person to paste an API key into the conversation.";
 
@@ -132,6 +139,7 @@ pub fn allowed(role: Option<AgentRole>, name: &str) -> bool {
 pub fn tools_for(role: Option<AgentRole>, mut every: Vec<Value>) -> Vec<Value> {
     every.push(report_tool());
     every.push(crate::notes::tool_definition());
+    every.push(crate::brief::tool_definition());
     every.push(crate::orchestrator::tool_definition());
     every.push(crate::verifier::tool_definition());
     every.push(crate::verifier::diff_tool());

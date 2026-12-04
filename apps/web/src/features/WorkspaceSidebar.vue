@@ -65,6 +65,8 @@ const emit = defineEmits<{
   renameSession: [session: Session, title: string];
   openFiles: [id: string];
   openChanges: [id: string];
+  /** The brief every ticket in this workspace starts with. */
+  workspaceBrief: [id: string];
   newSession: [id: string, provider?: ProviderKind];
   quickSession: [id: string, provider: ProviderKind, ephemeral: boolean];
   loadHistory: [id: string];
@@ -509,6 +511,14 @@ defineExpose({ revealSession });
           >
           <p v-if="!historySupported">{{ t("Upgrade the backend to load native session history.") }}</p>
           <div class="workspace-menu-label">{{ t("Workspace") }}</div>
+          <button
+            @click="
+              openMenuId = undefined;
+              emit('workspaceBrief', group.workspace.id);
+            "
+          >
+            <Icon name="file" :size="13" />{{ t("Brief…") }}
+          </button>
           <button @click="togglePin(group)">
             <Icon name="check" :size="13" />{{ t(group.pinned ? "Unpin workspace" : "Pin workspace") }}
           </button>

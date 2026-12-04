@@ -3159,6 +3159,30 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Earlier conversation carried as text": "上文已作为文本移交",
   "This super agent has not changed clients yet.": "这个超级 agent 还没有换过客户端。",
   "Unnamed endpoint": "未命名端点",
+  "Brief…": "工作区须知…",
+  "Brief for {workspace}": "{workspace} 的工作区须知",
+  "Every ticket in this workspace starts with this: Tendly puts it in the worker's first message, so nobody has to repeat the ground rules. Keep it short, and never put a secret in it — say where the credential lives instead.":
+    "这个工作区的每张工单都会从这里开始：Tendly 会把它放进 worker 的首条消息，不必每张票重复背景。请保持简短，不要写入密钥——写清凭证放在哪里即可。",
+  Directories: "目录",
+  "Where the parts that matter live, and what to leave alone.": "重要代码在哪里，哪些目录不必看。",
+  "crates/ for the server; apps/web for the interface. Generated: dist/, target/":
+    "服务端在 crates/，前端在 apps/web。生成目录：dist/、target/",
+  "Verification commands": "验证命令",
+  "What counts as having checked a change here.": "在这里，怎样算验证过一次改动。",
+  "cargo fmt --check && cargo test --workspace && pnpm check":
+    "cargo fmt --check && cargo test --workspace && pnpm check",
+  "Branch and deployment rules": "分支与部署约束",
+  "How changes travel, and what never to do.": "改动如何流转，以及绝对不能做什么。",
+  "Never switch branches in the main checkout. Release from release6 only.":
+    "不要在主编检目录切换分支。只从 release6 发布。",
+  "Known pitfalls": "已知坑",
+  "Network, credential and tooling traps that have cost time before.": "以前踩过的网络、凭证和工具链坑。",
+  "pnpm needs corepack enable first. The jump host only answers on the office network.":
+    "pnpm 需要先 corepack enable。跳板机只在公司网络可登录。",
+  "{bytes} of {limit} bytes used.": "已用 {bytes}/{limit} 字节。",
+  "Last changed by {who}{when}.": "最后修改：{who}{when}。",
+  "the person": "你",
+  "the super agent": "超级 agent",
 };
 
 export function normalizeLocale(value: unknown): Locale {

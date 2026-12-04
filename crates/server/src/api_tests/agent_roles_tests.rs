@@ -125,6 +125,7 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
         listed,
         [
             "tendly_balance",
+            "tendly_brief",
             "tendly_endpoint",
             "tendly_list",
             "tendly_note",
@@ -212,6 +213,7 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
     assert_eq!(
         listed,
         [
+            "tendly_note",
             "tendly_report",
             "tendly_show",
             "tendly_status",
@@ -860,7 +862,7 @@ async fn brain_notes_are_scoped_editable_and_injected_at_launch() {
         "tendly_note",
         json!({
             "action":"add","workspace_id":workspace.id,"content":"Release from main",
-            "reason":"Release automation","source":"confirmed_inference"
+            "reason":"Release automation","source":"confirmed_inference","kind":"fact"
         }),
     )
     .await;

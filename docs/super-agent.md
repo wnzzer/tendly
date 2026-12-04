@@ -322,13 +322,20 @@ The slot count in the desktop ticket drawer and mobile ticket sheet expands the 
 ## Remembered preferences and decisions
 
 Global notes are shared by all brains on this Tendly host. Workspace notes
-store conventions for one registered repository. A note contains a one-line
-decision, its reason, its source and the time it was last edited. The brain
-records explicit preferences or decisions and inferences the person confirms.
+store conventions for one registered repository, and a note may also name the
+requirement it is a decision about. A note records its kind (`preference`,
+`decision`, `fact` or `pitfall`), one line of content, its reason, its source
+and when it was last edited.
+
+A `preference` or a `decision` must come from the person (`source: person`).
+A `fact` or a `pitfall` may also be `source: confirmed_inference`: the brain
+noticed it and the person confirmed it. Anything the brain merely inferred is
+never stored as the person's preference or decision. A note that looks like it
+carries a secret is refused; record where the credential lives instead.
 
 Tell the super agent in chat what to remember, change or forget. Specify the
-workspace when the decision applies to one repository. The brain makes the
-change with `tendly_note`.
+workspace when the decision applies to one repository, or the requirement when
+it applies to one piece of work. The brain makes the change with `tendly_note`.
 
 At launch, the brain receives global notes and notes for workspaces already
 associated with its ledger as part of its system instructions. If the records
@@ -337,8 +344,29 @@ budget and point to `tendly_note list`. The launch snapshot is carried in
 Codex developer instructions or Claude Code's appended system prompt.
 Native compaction controls how the client carries those instructions forward.
 After a compaction, the brain can call `list` to get edits made since launch.
-It also uses `list` when starting work in a new workspace. Worker prompts
-contain only the notes the brain includes in the ticket.
+It also uses `list` when starting work in a new workspace.
+
+Every worker's first message carries the notes that apply to it — global, its
+workspace, and its requirement's — in a compact list (at most 900 bytes and 12
+entries, decisions and pitfalls first) with a `tendly_note action=list`
+reference for the rest. Workers may list notes but never write them.
+
+### Workspace brief
+
+A brief holds what every ticket in a workspace would otherwise repeat: where
+the parts that matter live (`directories`), the commands that verify a change
+(`verify`), branch and deployment rules (`constraints`), and the network,
+credential or tooling traps already paid for (`pitfalls`). The person edits it
+from the workspace menu (工作区须知…) in the Tendly window; the brain reads and
+updates it with `tendly_brief`. The brain never gets a free file write.
+
+The brief is capped at 4,000 bytes, 1,200 per section, and writes that look
+like a secret are refused. Every write keeps its author and time in a bounded
+audit trail (`GET /api/workspaces/{id}/brief/revisions`). Each worker's first
+message carries up to 1,200 bytes of it, and the brain's launch instructions
+carry its workspaces' briefs so it does not repeat them in tickets. A
+workspace with neither brief nor notes produces exactly the worker message
+Tendly sent before memory existed.
 
 ### Worker 进展巡检
 

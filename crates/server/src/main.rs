@@ -12,6 +12,7 @@ mod app;
 mod balances;
 mod brain_clients;
 mod bridge;
+mod brief;
 mod canvas;
 mod chat_adapter;
 #[cfg(test)]
@@ -490,6 +491,7 @@ fn router(state: AppState) -> Router {
         .merge(secrets::routes())
         .merge(agent::routes())
         .merge(agent_roles::routes())
+        .merge(brief::routes())
         .merge(orchestrator::routes())
         .merge(brain_clients::routes())
         .merge(activity::routes())

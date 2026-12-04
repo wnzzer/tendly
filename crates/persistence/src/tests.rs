@@ -2,6 +2,7 @@ use super::*;
 use tendly_domain::EnvironmentValue;
 mod archive_tests;
 mod ledger_tests;
+mod memory_tests;
 mod session_query_tests;
 
 #[test]

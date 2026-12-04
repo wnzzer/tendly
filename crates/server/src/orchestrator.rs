@@ -2246,7 +2246,11 @@ async fn restart(
     next.model = model.clone();
     next.effort = effort.clone();
     let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
-    let mut prompt = crate::scheduler::task_message(&requirement, &next);
+    let mut prompt = crate::scheduler::task_message(
+        &requirement,
+        &next,
+        &crate::scheduler::task_context(state, &requirement, &next).await?,
+    );
     prompt.push_str(&format!(
         "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
         reason.as_deref().map(|reason| format!(" ({reason})")).unwrap_or_default(),

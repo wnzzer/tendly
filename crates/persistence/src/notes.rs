@@ -1,7 +1,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+use tendly_domain::{NoteKind, RequirementId};
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteSource {
     Person,
@@ -15,6 +16,14 @@ impl NoteSource {
             Self::ConfirmedInference => "confirmed_inference",
         }
     }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "person" => Some(Self::Person),
+            "confirmed_inference" => Some(Self::ConfirmedInference),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -22,6 +31,12 @@ pub struct NoteInput {
     pub content: String,
     pub reason: String,
     pub source: NoteSource,
+    #[serde(default)]
+    pub kind: NoteKind,
+    /// The requirement this note belongs to, when it is a decision about one
+    /// piece of work rather than about the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_id: Option<RequirementId>,
 }
 
 #[derive(Serialize)]
@@ -37,24 +52,11 @@ impl Store {
     pub fn notes(&self, workspace: Option<WorkspaceId>) -> Result<Vec<Note>> {
         let connection = self.connection.lock().expect("sqlite lock");
         let mut stmt = connection.prepare(
-            "SELECT id, content, reason, source, updated_at FROM notes
+            "SELECT id, content, reason, source, kind, requirement_id, updated_at FROM notes
              WHERE workspace_id IS ?1 ORDER BY updated_at DESC, id",
         )?;
         stmt.query_map([workspace.map(|id| id.to_string())], |row| {
-            Ok(Note {
-                id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(conversion_error)?,
-                workspace_id: workspace,
-                input: NoteInput {
-                    content: row.get(1)?,
-                    reason: row.get(2)?,
-                    source: match row.get::<_, String>(3)?.as_str() {
-                        "person" => NoteSource::Person,
-                        "confirmed_inference" => NoteSource::ConfirmedInference,
-                        _ => return Err(rusqlite::Error::InvalidQuery),
-                    },
-                },
-                updated_at: row.get(4)?,
-            })
+            note_row(row, workspace)
         })?
         .collect()
     }
@@ -73,11 +75,13 @@ impl Store {
             updated_at: Utc::now().to_rfc3339(),
         };
         let sql = if id.is_some() {
-            "UPDATE notes SET content=?3, reason=?4, source=?5, updated_at=?6
+            "UPDATE notes SET content=?3, reason=?4, source=?5, kind=?6,
+                requirement_id=?7, updated_at=?8
              WHERE id=?1 AND workspace_id IS ?2"
         } else {
-            "INSERT INTO notes(id, workspace_id, content, reason, source, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            "INSERT INTO notes
+                (id, workspace_id, content, reason, source, kind, requirement_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
         };
         let count = connection.execute(
             sql,
@@ -87,6 +91,10 @@ impl Store {
                 note.input.content,
                 note.input.reason,
                 note.input.source.as_str(),
+                note.input.kind.as_str(),
+                note.input
+                    .requirement_id
+                    .map(|requirement| requirement.to_string()),
                 note.updated_at,
             ],
         )?;
@@ -121,4 +129,24 @@ impl Store {
         })?
         .collect()
     }
+}
+
+fn note_row(row: &rusqlite::Row<'_>, workspace: Option<WorkspaceId>) -> rusqlite::Result<Note> {
+    let source = row.get::<_, String>(3)?;
+    let kind = row.get::<_, String>(4)?;
+    Ok(Note {
+        id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(conversion_error)?,
+        workspace_id: workspace,
+        input: NoteInput {
+            content: row.get(1)?,
+            reason: row.get(2)?,
+            source: NoteSource::parse(&source).ok_or(rusqlite::Error::InvalidQuery)?,
+            kind: NoteKind::parse(&kind).ok_or(rusqlite::Error::InvalidQuery)?,
+            requirement_id: row
+                .get::<_, Option<String>>(5)?
+                .map(|id| Uuid::parse_str(&id).map_err(conversion_error))
+                .transpose()?,
+        },
+        updated_at: row.get(6)?,
+    })
 }

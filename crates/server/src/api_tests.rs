@@ -10,6 +10,7 @@ mod git_ops_tests;
 mod history_tests;
 mod host_tests;
 mod launch_tests;
+mod memory_tests;
 mod orchestrator_tests;
 mod peer_tests;
 mod profile_tests;

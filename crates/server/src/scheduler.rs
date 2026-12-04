@@ -521,7 +521,11 @@ async fn launch(
     .await;
     let start = crate::agent_sessions::Start {
         provider: ticket.provider,
-        prompt: task_message(requirement, ticket),
+        prompt: task_message(
+            requirement,
+            ticket,
+            &task_context(state, requirement, ticket).await?,
+        ),
         title: format!("{} · {}", ticket.key, ticket.title),
         isolated: ticket.isolated,
         branch: None,
@@ -570,7 +574,7 @@ async fn launch(
 
 /// The first message a worker gets: its ticket, whole, and what counts as
 /// done. It sees nothing else of the plan.
-pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
+pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &TicketContext) -> String {
     let mut message = format!(
         "Ticket {key}: {title}\nPart of: {requirement}\n",
         key = ticket.key,
@@ -579,6 +583,18 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
     );
     if !requirement.goal.trim().is_empty() {
         message.push_str(&format!("Goal of the whole: {}\n", requirement.goal.trim()));
+    }
+    // The ground rules and decisions the person already settled, so a ticket
+    // does not carry them again. Both are capped when they are rendered.
+    if let Some(brief) = &context.brief {
+        message
+            .push_str("\nWorkspace brief (kept by the person; it holds for every ticket here):\n");
+        message.push_str(brief);
+        message.push('\n');
+    }
+    if let Some(notes) = &context.notes {
+        message.push('\n');
+        message.push_str(notes);
     }
     message.push_str(&format!("\n{}\n", ticket.task.trim()));
     message.push('\n');
@@ -619,6 +635,44 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket) -> String {
         "\nReport with tendly_report as you go, and with state ready when it is done. When delivering files for the person to inspect, you can open them in Tendly with tendly_show.",
     );
     message
+}
+
+/// What a ticket's worker is told about the workspace and the person's
+/// earlier decisions, beyond the ticket itself.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TicketContext {
+    /// The workspace brief, already cut to its budget.
+    pub brief: Option<String>,
+    /// The notes that apply to this requirement, already cut to theirs.
+    pub notes: Option<String>,
+}
+
+/// Read what applies to one ticket. A workspace with no brief and no notes
+/// gives an empty context, and the message is exactly what it was before
+/// there was memory.
+pub async fn task_context(
+    state: &AppState,
+    requirement: &Requirement,
+    ticket: &Ticket,
+) -> Result<TicketContext, ApiError> {
+    let (requirement_id, workspace) = (requirement.id, ticket.workspace_id);
+    let read = db(state, move |store| {
+        Ok((
+            crate::brief::worker_text(store, workspace)?,
+            crate::notes::worker_text(store, requirement_id, workspace)?,
+        ))
+    })
+    .await;
+    match read {
+        Ok((brief, notes)) => Ok(TicketContext { brief, notes }),
+        // Memory is extra: a record Tendly cannot read must not keep a worker
+        // from starting. It is logged, and the ticket goes out as it did
+        // before there was memory.
+        Err(error) => {
+            tracing::warn!(ticket = %ticket.id, "could not read workspace memory: {}", error.message);
+            Ok(TicketContext::default())
+        }
+    }
 }
 
 /// One failed acceptance condition to tell the brain about.

@@ -10,7 +10,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 35 {
+        if version > 36 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = connection.transaction()?;
@@ -227,16 +227,33 @@ impl Store {
         {
             tx.execute_batch(include_str!("../../../migrations/0034_ticket_review.sql"))?;
         }
-        if version < 35
-            && !tx
-                .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='brain_client_switches'")?
-                .exists([])?
-        {
+        // Both feature branches wrote version 35. Apply both idempotent
+        // migrations to either preview database before marking it version 36.
+        if version < 36 {
             tx.execute_batch(include_str!(
                 "../../../migrations/0035_brain_client_switches.sql"
             ))?;
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name='kind'")?
+                .exists([])?
+            {
+                tx.execute_batch(
+                    "ALTER TABLE notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'preference';
+                     UPDATE notes SET kind = CASE WHEN source='person' THEN 'preference' ELSE 'fact' END;",
+                )?;
+            }
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name='requirement_id'")?
+                .exists([])?
+            {
+                tx.execute(
+                    "ALTER TABLE notes ADD COLUMN requirement_id TEXT REFERENCES requirements(id) ON DELETE CASCADE",
+                    [],
+                )?;
+            }
+            tx.execute_batch(include_str!("../../../migrations/0036_memory.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 35)?;
+        tx.pragma_update(None, "user_version", 36)?;
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),
