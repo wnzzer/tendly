@@ -1930,6 +1930,77 @@ async fn events_queued_during_a_brain_turn_send_together_at_turn_end() {
 }
 
 #[tokio::test]
+async fn a_report_from_a_worker_replaced_by_a_restart_still_reaches_the_brain() {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, _, second) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    inbox_report(
+        &f,
+        &token_of(&f, old),
+        "blocked",
+        "Stuck before the restart",
+    )
+    .await;
+
+    // Hold delivery while the worker is replaced, so the blocked report is
+    // still waiting when its session stops owning the ticket.
+    let archive = format!("/api/sessions/{brain}/archive");
+    let (code, _) = call(
+        f.app(),
+        "PATCH",
+        &archive,
+        json!({ "archived": true, "ticket_action": "continue" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": second["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{restarted}");
+    let new: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(new, old);
+    wait_event(&f, new, "turn", Some("completed")).await;
+    inbox_report(
+        &f,
+        &token_of(&f, new),
+        "ready",
+        "Finished after the restart",
+    )
+    .await;
+
+    let (code, _) = call(f.app(), "PATCH", &archive, json!({ "archived": false })).await;
+    assert_eq!(code, StatusCode::OK);
+    wait_told(&f, brain, "Stuck before the restart").await;
+    let messages = inbox_messages(&f, brain);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    for words in [
+        "Stuck before the restart",
+        "Finished after the restart",
+        "From an earlier worker",
+    ] {
+        assert!(messages[0].contains(words), "{words:?}: {}", messages[0]);
+    }
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_failed_worker_launch_reaches_the_brain() {
     let (f, brain, token, _, _) = stall_fixture().await;
     set_brain_window(&f, 0).await;

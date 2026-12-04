@@ -1,6 +1,7 @@
 use super::*;
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, Deliverable, Requirement, RequirementStatus, Ticket, TicketStage,
+    Acceptance, AcceptanceCheck, Deliverable, ReportState, Requirement, RequirementStatus, Restart,
+    Ticket, TicketStage,
 };
 
 fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticket {
@@ -129,4 +130,242 @@ fn a_plan_round_trips_and_its_tickets_keep_their_order() {
     assert!(store.delete_session(brain.id).unwrap());
     assert_eq!(store.requirement(requirement.id).unwrap(), None);
     assert_eq!(store.ticket(first.id).unwrap(), None);
+}
+
+/// One active requirement with a running ticket, its brain and its worker.
+fn brain_fixture(store: &Store, key: &str) -> (Session, Requirement, Ticket, Session) {
+    let workspace = store.create_workspace("fixture", "/fixture").unwrap();
+    let brain = store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "Brain")
+        .unwrap();
+    let now = Utc::now();
+    let requirement = Requirement {
+        id: Uuid::new_v4(),
+        brain_session_id: brain.id,
+        title: format!("Requirement {key}"),
+        goal: String::new(),
+        priority: 0,
+        status: RequirementStatus::Active,
+        acceptance: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let planned = ticket(&requirement, workspace.id, key);
+    store
+        .create_plan(&requirement, std::slice::from_ref(&planned))
+        .unwrap();
+    let worker = store
+        .create_session(workspace.id, ProviderKind::Codex, "Worker")
+        .unwrap();
+    let mut running = planned;
+    running.stage = TicketStage::Running;
+    running.session_id = Some(worker.id);
+    store.update_ticket(&running).unwrap();
+    (brain, requirement, running, worker)
+}
+
+fn report(
+    store: &Store,
+    worker: SessionId,
+    state: ReportState,
+    summary: &str,
+    question: Option<&str>,
+) -> tendly_domain::AgentReport {
+    store
+        .add_report(
+            worker,
+            NewReport {
+                state,
+                summary,
+                detail: None,
+                question,
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn the_brain_inbox_folds_progress_and_keeps_what_needs_a_decision() {
+    let store = Store::open(":memory:").unwrap();
+    let (brain, _requirement, _ticket, worker) = brain_fixture(&store, "A");
+    report(
+        &store,
+        worker.id,
+        ReportState::Progress,
+        "Old progress",
+        None,
+    );
+    report(
+        &store,
+        worker.id,
+        ReportState::Progress,
+        "Latest progress",
+        None,
+    );
+    report(
+        &store,
+        worker.id,
+        ReportState::NoAction,
+        "Nothing to do",
+        None,
+    );
+    // Progress and no_action are news, not decisions: nobody to wake. The
+    // reports stay in the ledger for the ticket's detail view, and the inbox
+    // holds only the latest progress line, ready to ride along with a real
+    // decision.
+    assert!(store.brains_with_pending_decisions().unwrap().is_empty());
+    let inbox = store.brain_inbox(brain.id).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].report.summary, "Latest progress");
+    assert_eq!(store.pending_reports(brain.id, 10).unwrap().len(), 3);
+
+    // Waiting without a question is waiting on work the scheduler owns, so
+    // it does not wake the brain either.
+    report(
+        &store,
+        worker.id,
+        ReportState::Waiting,
+        "Waiting for the other ticket",
+        None,
+    );
+    assert!(store.brains_with_pending_decisions().unwrap().is_empty());
+    assert_eq!(store.brain_inbox(brain.id).unwrap().len(), 1);
+
+    // Waiting with a question needs the person, so it does.
+    report(
+        &store,
+        worker.id,
+        ReportState::Waiting,
+        "Needs a choice",
+        Some("Which key?"),
+    );
+    assert_eq!(
+        store.brains_with_pending_decisions().unwrap(),
+        vec![brain.id]
+    );
+    let inbox = store.brain_inbox(brain.id).unwrap();
+    let summaries: Vec<_> = inbox
+        .iter()
+        .map(|item| item.report.summary.as_str())
+        .collect();
+    assert_eq!(summaries, ["Latest progress", "Needs a choice"]);
+    assert!(inbox.iter().all(|item| !item.superseded));
+    // The full report stream, not the folded inbox, keeps every progress row.
+    assert_eq!(store.pending_reports(brain.id, 10).unwrap().len(), 5);
+
+    // A terminal report still wakes, and carries the latest progress beside it.
+    report(
+        &store,
+        worker.id,
+        ReportState::Ready,
+        "Ready to review",
+        None,
+    );
+    let inbox = store.brain_inbox(brain.id).unwrap();
+    let summaries: Vec<_> = inbox
+        .iter()
+        .map(|item| item.report.summary.as_str())
+        .collect();
+    assert_eq!(
+        summaries,
+        ["Latest progress", "Needs a choice", "Ready to review"]
+    );
+}
+
+#[test]
+fn a_report_still_waiting_when_its_worker_is_replaced_still_reaches_the_brain() {
+    let store = Store::open(":memory:").unwrap();
+    let (brain, _requirement, ticket, old) = brain_fixture(&store, "A");
+    let blocked = report(
+        &store,
+        old.id,
+        ReportState::Blocked,
+        "Stuck on OSS credentials",
+        None,
+    );
+    let replacement = store
+        .create_session(ticket.workspace_id, ProviderKind::ClaudeCode, "Replacement")
+        .unwrap();
+    let mut restarted = store.ticket(ticket.id).unwrap().unwrap();
+    restarted.restarts.push(Restart {
+        from_session_id: Some(old.id),
+        from_provider: ProviderKind::Codex,
+        from_endpoint_id: None,
+        to_session_id: replacement.id,
+        to_provider: ProviderKind::ClaudeCode,
+        to_endpoint_id: None,
+        by: "person".to_owned(),
+        reason: Some("stuck".to_owned()),
+        at: Utc::now(),
+    });
+    restarted.session_id = Some(replacement.id);
+    restarted.provider = ProviderKind::ClaudeCode;
+    store.update_ticket(&restarted).unwrap();
+
+    // The old session no longer owns the ticket, but its undelivered report
+    // must not fall out of the inbox.
+    assert_eq!(
+        store.brains_with_pending_decisions().unwrap(),
+        vec![brain.id]
+    );
+    let inbox = store.brain_inbox(brain.id).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].report.id, blocked.id);
+    assert_eq!(inbox[0].ticket_id, ticket.id);
+    assert!(inbox[0].superseded);
+    // The report names the client that made it, not the ticket's new one.
+    assert_eq!(inbox[0].provider, ProviderKind::Codex);
+    assert!(store.pending_reports(brain.id, 10).unwrap()[0].superseded);
+}
+
+#[test]
+fn delivery_cursor_survives_reopening_and_undelivered_reports_are_not_lost() {
+    let path = std::env::temp_dir().join(format!("tendly-inbox-{}.db", Uuid::new_v4()));
+    let (brain, ticket, worker, blocked) = {
+        let store = Store::open(&path).unwrap();
+        let (brain, _requirement, ticket, worker) = brain_fixture(&store, "A");
+        report(
+            &store,
+            worker.id,
+            ReportState::Progress,
+            "Old progress",
+            None,
+        );
+        let blocked = report(
+            &store,
+            worker.id,
+            ReportState::Blocked,
+            "Blocked before the restart",
+            None,
+        );
+        let inbox = store.brain_inbox(brain.id).unwrap();
+        assert_eq!(inbox.len(), 2, "latest progress and the decision");
+        store
+            .mark_reports_delivered(brain.id, inbox.last().unwrap().report.id)
+            .unwrap();
+        (brain.id, ticket, worker.id, blocked)
+    };
+
+    // A new process: the cursor is in the ledger, so nothing is repeated.
+    let store = Store::open(&path).unwrap();
+    assert!(store.brain_inbox(brain).unwrap().is_empty());
+    assert!(store.brains_with_pending_decisions().unwrap().is_empty());
+
+    // Reports made after the cursor still wait for the brain, without the
+    // progress and decision it already got.
+    report(
+        &store,
+        worker,
+        ReportState::Waiting,
+        "Needs a choice",
+        Some("Which?"),
+    );
+    assert_eq!(store.brains_with_pending_decisions().unwrap(), vec![brain]);
+    let inbox = store.brain_inbox(brain).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].report.summary, "Needs a choice");
+    assert_ne!(inbox[0].report.id, blocked.id);
+    assert_eq!(store.ticket(ticket.id).unwrap().unwrap().id, ticket.id);
+    drop(store);
+    let _ = std::fs::remove_file(path);
 }

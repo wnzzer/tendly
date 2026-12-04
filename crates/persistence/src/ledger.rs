@@ -283,9 +283,15 @@ pub struct PendingReport {
     pub ticket_id: TicketId,
     pub key: String,
     pub title: String,
+    /// The client of the worker that reported, which is not the ticket's
+    /// current one when a restart has replaced it since.
     pub provider: ProviderKind,
     /// The worktree the reporting worker runs in, if any.
     pub checkout_path: Option<String>,
+    /// The ticket has moved on to a worker started by a restart since this
+    /// report was made. It is still delivered, so nothing is lost, and the
+    /// brain is told not to treat it as the current worker's word.
+    pub superseded: bool,
 }
 
 // Native approvals historically use a progress row with this server-owned
@@ -297,6 +303,16 @@ pub const WATCHDOG_NOTICE_PREFIX: &str = "Tendly watchdog: ";
 
 const DECISION_REPORT: &str =
     "(r.state IN ('ready','blocked','failed') OR (r.state='waiting' AND r.question IS NOT NULL))";
+
+/// Which ticket a report belongs to. Its current worker session owns the
+/// ticket's reports, and so do the sessions each restart replaced: a restart
+/// keeps the old session, so a report still waiting to be delivered then must
+/// not fall out of the brain's inbox.
+const REPORT_TICKET_SESSION: &str = "t.session_id = r.session_id OR EXISTS (
+    SELECT 1 FROM json_each(t.restarts) j
+    WHERE json_extract(j.value, '$.from_session_id') = r.session_id
+       OR json_extract(j.value, '$.to_session_id') = r.session_id
+)";
 
 impl Store {
     /// Requirements under way, the ones to start tickets for first first.
@@ -322,7 +338,7 @@ impl Store {
         let connection = self.connection.lock().expect("sqlite lock");
         let mut statement = connection.prepare(&format!(
             "SELECT DISTINCT q.brain_session_id FROM agent_reports r
-             JOIN tickets t ON t.session_id=r.session_id
+             JOIN tickets t ON ({REPORT_TICKET_SESSION})
              JOIN requirements q ON q.id=t.requirement_id
              LEFT JOIN brain_deliveries d ON d.brain_session_id=q.brain_session_id
              WHERE r.id > COALESCE(d.delivered_report_id, 0)
@@ -340,16 +356,16 @@ impl Store {
     /// at most `limit`.
     pub fn pending_reports(&self, brain: SessionId, limit: usize) -> Result<Vec<PendingReport>> {
         let connection = self.connection.lock().expect("sqlite lock");
-        let mut statement = connection.prepare(
-            "SELECT r.id, r.session_id, r.state, r.summary, r.detail, r.question, r.created_at, t.id, t.key, t.title, t.provider, s.checkout_path
+        let mut statement = connection.prepare(&format!(
+            "SELECT r.id, r.session_id, r.state, r.summary, r.detail, r.question, r.created_at, t.id, t.key, t.title, COALESCE(s.provider, t.provider), s.checkout_path, (r.session_id <> t.session_id)
              FROM agent_reports r
-             JOIN tickets t ON t.session_id=r.session_id
+             JOIN tickets t ON ({REPORT_TICKET_SESSION})
              JOIN requirements q ON q.id=t.requirement_id
              LEFT JOIN sessions s ON s.id=r.session_id
              WHERE q.brain_session_id=?1
                AND r.id > COALESCE((SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=?1), 0)
              ORDER BY r.id LIMIT ?2",
-        )?;
+        ))?;
         statement
             .query_map(params![brain.to_string(), limit as i64], pending_report_row)?
             .collect()
@@ -366,18 +382,20 @@ impl Store {
                            WHEN r.state IN ('waiting', 'blocked')
                              AND instr(r.summary, :watchdog) = 1 THEN r.detail
                       END AS detail,
-                      r.question, r.created_at, t.id AS ticket_id, t.key, t.title, t.provider,
+                      r.question, r.created_at, t.id AS ticket_id, t.key, t.title,
+                      COALESCE(s.provider, t.provider) AS provider,
                       s.checkout_path,
+                      (r.session_id <> t.session_id) AS superseded,
                       ({DECISION_REPORT} OR COALESCE({APPROVAL_REPORT}, 0)) AS decision
                FROM requirements q
                JOIN tickets t ON t.requirement_id=q.id
-               JOIN agent_reports r ON r.session_id=t.session_id
+               JOIN agent_reports r ON ({REPORT_TICKET_SESSION})
                LEFT JOIN sessions s ON s.id=r.session_id
                WHERE q.brain_session_id=:brain
                  AND r.id > COALESCE((SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=:brain), 0)
                  AND ({DECISION_REPORT} OR r.state='progress')
              )
-             SELECT id, session_id, state, summary, detail, question, created_at, ticket_id, key, title, provider, checkout_path
+             SELECT id, session_id, state, summary, detail, question, created_at, ticket_id, key, title, provider, checkout_path, superseded
              FROM pending
              WHERE decision OR id IN (
                  SELECT MAX(id) FROM pending WHERE NOT decision GROUP BY ticket_id
@@ -422,5 +440,6 @@ fn pending_report_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingReport
         title: row.get(9)?,
         provider: from_name(row.get(10)?)?,
         checkout_path: row.get(11)?,
+        superseded: row.get::<_, i64>(12)? != 0,
     })
 }

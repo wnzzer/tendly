@@ -759,12 +759,12 @@ fn approval(item: &tendly_persistence::PendingReport) -> bool {
 }
 
 fn decision(item: &tendly_persistence::PendingReport) -> bool {
-    match item.report.state {
-        ReportState::Ready | ReportState::Blocked | ReportState::Failed => true,
-        ReportState::Waiting => item.report.question.is_some(),
-        ReportState::Progress => approval(item),
-        ReportState::NoAction => false,
-    }
+    // Native approvals are a server-owned `progress` row, the one exception
+    // to the progress rule; see `approval`.
+    item.report
+        .state
+        .needs_decision(item.report.question.as_deref())
+        || approval(item)
 }
 
 /// Keep the delivery cursor behind suppressed progress until there is a decision.
@@ -830,6 +830,7 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         let (mut decisions, progress): (Vec<_>, Vec<_>) = pending.into_iter().partition(decision);
         decisions.sort_by_key(|item| !approval(item));
         let checks: Vec<_> = checks.into_iter().map(|(_, notice)| notice).collect();
+        let (decision_count, progress_count) = (decisions.len(), progress.len());
         let mut message = reports_message_with_failures(&decisions, &checks);
         for notice in &lifecycle {
             append_line(&mut message, &notice.text);
@@ -854,6 +855,13 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         }
         match crate::conversations::say_to_running(state, brain, message).await {
             Ok(true) => {
+                tracing::debug!(
+                    session = %brain,
+                    decisions = decision_count,
+                    progress = progress_count,
+                    checks = checks.len(),
+                    "handed the brain one batched wake"
+                );
                 crate::quota_reserve::delivered(state, &quota);
                 if let Some(last) = last {
                     db(state, move |store| {
@@ -981,6 +989,11 @@ pub fn reports_message_with_failures(
         }
         if let Some(question) = &item.report.question {
             line.push_str(&format!("\n  Asks the person: {question}"));
+        }
+        if item.superseded {
+            line.push_str(
+                "\n  From an earlier worker, since replaced by a restart; tendly_ticket get shows the current one.",
+            );
         }
         if matches!(
             item.report.state,

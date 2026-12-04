@@ -246,6 +246,23 @@ impl ReportState {
     pub fn parse(name: &str) -> Option<ReportState> {
         Self::ALL.into_iter().find(|state| state.as_str() == name)
     }
+
+    /// Whether a report in this state waits on a decision from the brain,
+    /// rather than only carrying news.
+    ///
+    /// `waiting` is a decision only when the worker asks a question: without
+    /// one it is waiting on work outside this worker (a dependency of the
+    /// ticket, something slow elsewhere), which the scheduler already
+    /// handles, so the brain stays quiet. `progress` and `no_action` never
+    /// wake it. Native approvals are a server-owned `progress` report and
+    /// are handled where they are recognised, not here.
+    pub fn needs_decision(self, question: Option<&str>) -> bool {
+        match self {
+            ReportState::Ready | ReportState::Blocked | ReportState::Failed => true,
+            ReportState::Waiting => question.is_some(),
+            ReportState::Progress | ReportState::NoAction => false,
+        }
+    }
 }
 
 /// One report a worker made, as stored.
@@ -589,6 +606,33 @@ mod environment_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod report_state_tests {
+    use super::ReportState;
+
+    #[test]
+    fn only_states_that_need_a_decision_wake_the_brain() {
+        // progress, no_action: news only, however they are submitted.
+        for state in [ReportState::Progress, ReportState::NoAction] {
+            assert!(!state.needs_decision(None), "{state:?}");
+            assert!(!state.needs_decision(Some("anything")), "{state:?}");
+        }
+        // ready, blocked, failed: always.
+        for state in [
+            ReportState::Ready,
+            ReportState::Blocked,
+            ReportState::Failed,
+        ] {
+            assert!(state.needs_decision(None), "{state:?}");
+            assert!(state.needs_decision(Some("anything")), "{state:?}");
+        }
+        // waiting: only with a question. Without one it waits on work the
+        // scheduler owns, not on the person.
+        assert!(!ReportState::Waiting.needs_decision(None));
+        assert!(ReportState::Waiting.needs_decision(Some("Which branch?")));
     }
 }
 
