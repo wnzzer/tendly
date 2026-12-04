@@ -9,6 +9,13 @@ pub(super) fn non_negative(value: Option<&Value>) -> Option<i64> {
 
 /// `contextTokens`: the input tokens in the window, cache reads and writes
 /// included, from the client's own fields.
+///
+/// All three counted and zero is no reading at all, not an empty window. Claude
+/// Code sends `{"input_tokens":0,"output_tokens":0}` as a placeholder when its
+/// `message_start` carried no counts, which is what a gateway that reports
+/// usage only at the end of the stream leaves there; a request that read the
+/// model always has prompt tokens. Rejecting the placeholder here keeps it from
+/// becoming a confident-looking "0%".
 pub(super) fn context_tokens(usage: Option<&Value>) -> Option<Value> {
     let parts = [
         "input_tokens",
@@ -19,7 +26,22 @@ pub(super) fn context_tokens(usage: Option<&Value>) -> Option<Value> {
     if parts.iter().all(Option::is_none) {
         return None;
     }
-    Some(json!(parts.iter().map(|p| p.unwrap_or(0)).sum::<i64>()))
+    let total = parts.iter().map(|p| p.unwrap_or(0)).sum::<i64>();
+    (total != 0).then(|| json!(total))
+}
+
+/// Whether a usage object says anything: some count above zero. A placeholder of
+/// zeros is how Claude Code names usage it has not been given, and passing it on
+/// as a reading would overwrite a real one.
+pub(super) fn reports_usage(usage: Option<&Value>) -> bool {
+    [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .any(|key| non_negative(usage.and_then(|u| u.get(key))).is_some_and(|count| count > 0))
 }
 
 /// Whether a replayed user message is what a local command printed (or the

@@ -7,6 +7,8 @@ import { useI18n } from "../i18n";
 const props = withDefaults(defineProps<{ usage?: ContextUsage; size?: number }>(), { size: 14 });
 const { t } = useI18n();
 const meter = computed(() => contextMeter(props.usage));
+/** A window the client filled in itself, not one the model publishes. */
+const estimated = computed(() => props.usage?.context_window_estimated === true);
 const geometry = computed(() => {
   // Sized to the text beside it, and thick enough at that size to read as a
   // meter: at 22px with a 2px line it looked like a loading spinner.
@@ -17,10 +19,11 @@ const geometry = computed(() => {
 });
 const label = computed(() =>
   meter.value
-    ? t("Context {percent}% · {used} of {window} tokens", {
+    ? t("Context {percent}% · {used} of {window} tokens{estimate}", {
         percent: meter.value.percent,
         used: compactTokens(meter.value.used),
-        window: compactTokens(meter.value.window),
+        window: (estimated.value ? "~" : "") + compactTokens(meter.value.window),
+        estimate: estimated.value ? t(" (the client's own estimate)") : "",
       })
     : "",
 );
@@ -52,8 +55,12 @@ const label = computed(() =>
     </svg>
     <span class="context-ring-text">{{ meter.percent }}%</span>
     <!-- The share alone reads as arbitrary when the window is unusual: 143k of a
-         1M model is 14%, which looks wrong until the denominator is visible. -->
-    <span class="context-ring-scale">{{ compactTokens(meter.used) }}/{{ compactTokens(meter.window) }}</span>
+         1M model is 14%, which looks wrong until the denominator is visible.
+         A window the client assumed rather than read is marked, so it is not
+         mistaken for one the endpoint declared. -->
+    <span class="context-ring-scale"
+      >{{ compactTokens(meter.used) }}/{{ estimated ? "~" : "" }}{{ compactTokens(meter.window) }}</span
+    >
   </span>
 </template>
 

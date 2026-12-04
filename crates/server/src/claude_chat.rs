@@ -457,6 +457,29 @@ impl Claude {
     }
 }
 
+/// A client nothing has started yet, for the adapter and for what it makes of
+/// a stream on its own.
+fn client(core: Core<Then, Responder, ()>) -> Claude {
+    Claude {
+        core,
+        launch: None,
+        full_trust: false,
+        models: None,
+        model: None,
+        effort: None,
+        assistant_id: None,
+        final_assistant: false,
+        tools: IndexMap::new(),
+        unconsumed: IndexSet::new(),
+        tasks: IndexMap::new(),
+        background: IndexSet::new(),
+        summary_of: HashMap::new(),
+        origins: IndexMap::new(),
+        resumed: HashMap::new(),
+        ended: IndexSet::new(),
+    }
+}
+
 /// Claude Code, run in this process (see the module documentation).
 pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeAdapter {
     NativeAdapter::new(
@@ -469,24 +492,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             exited: "Claude Code exited.",
             permission_modes: Some(&["ask", "plan", "accept_edits", "danger"]),
         },
-        |core| Claude {
-            core,
-            launch: None,
-            full_trust: false,
-            models: None,
-            model: None,
-            effort: None,
-            assistant_id: None,
-            final_assistant: false,
-            tools: IndexMap::new(),
-            unconsumed: IndexSet::new(),
-            tasks: IndexMap::new(),
-            background: IndexSet::new(),
-            summary_of: HashMap::new(),
-            origins: IndexMap::new(),
-            resumed: HashMap::new(),
-            ended: IndexSet::new(),
-        },
+        client,
     )
 }
 

@@ -173,6 +173,17 @@ impl Claude {
                 {
                     let block = event.get("content_block").cloned().unwrap_or(Value::Null);
                     self.tool(&block, "running", None);
+                } else if event_type == "message_delta" {
+                    // Official Anthropic counts the prompt in `message_start`, so
+                    // the delta carries output tokens only. A gateway that counts
+                    // at the end of the stream states the prompt here instead, and
+                    // that is the only place its real context ever appears. Only a
+                    // delta that sizes the prompt is a reading; the zeros of a
+                    // client that never got counts are not.
+                    let usage = event.get("usage").filter(|u| !u.is_null());
+                    if let Some(context) = context_tokens(usage) {
+                        self.core.usage(usage, Some(&context), None);
+                    }
                 }
             }
             "assistant" => {
@@ -205,8 +216,14 @@ impl Claude {
                     }
                 }
                 let usage = body.get("usage").filter(|u| !u.is_null());
-                let context = context_tokens(usage);
-                self.core.usage(usage, context.as_ref(), None);
+                // A placeholder of zeros says the client has no counts yet
+                // (a gateway that reports them at the end of the stream leaves
+                // it there). Passing it on would report an empty context and
+                // erase a real reading the delta already gave.
+                if reports_usage(usage) {
+                    let context = context_tokens(usage);
+                    self.core.usage(usage, context.as_ref(), None);
+                }
             }
             "user" => {
                 if let Some(content) = message

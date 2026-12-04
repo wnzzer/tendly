@@ -15,6 +15,7 @@ import {
   sessionConfigurationPayload,
 } from "./chat-model.ts";
 import { markdownBlocks, markdownInline, safeWebUrl } from "./markdown-model.ts";
+import { contextMeter, measuredUsage, unreportedContext } from "./context-meter.ts";
 
 const session = { id: "session", provider: "codex", status: "stopped" };
 const profiles = [
@@ -970,6 +971,37 @@ test("a turn's cost sits under that turn's last reply, and never moves the conte
   assert.deepEqual(events, [{ type: "usage", context_tokens: 1 }]);
   assert.ok(isChatEvent({ type: "usage", turn: spent }));
   assert.ok(!isChatEvent({ type: "usage", turn: { cost: 1 } }));
+});
+
+test("a placeholder context of zero is no reading and never takes a real one back", () => {
+  // Claude Code reports the assistant message before a gateway that counts only
+  // at the end of the stream has said anything, and stores the placeholder as
+  // zeros. Kept, it showed "0%" against the window the client also reports.
+  const placeholder = conversationView([
+    { type: "usage", input_tokens: 0, output_tokens: 0, context_tokens: 0 },
+    { type: "usage", context_window: 1000000 },
+  ]);
+  assert.equal(placeholder.usage.context_tokens, undefined);
+  assert.equal(placeholder.usage.context_window, 1000000);
+  assert.equal(placeholder.usage.input_tokens, 0);
+  const after = conversationView([
+    { type: "usage", context_tokens: 88635, context_window: 1000000 },
+    { type: "usage", input_tokens: 0, output_tokens: 0, context_tokens: 0 },
+  ]);
+  assert.equal(after.usage.context_tokens, 88635, "the real reading stands");
+  // A stored reading the delta gave, then the window the result stated: what a
+  // page shows for a gateway turn, and what it shows when nothing was counted.
+  const measured = contextMeter(
+    measuredUsage(
+      conversationView([
+        { type: "usage", context_tokens: 88635 },
+        { type: "usage", context_window: 1000000 },
+      ]).usage,
+      undefined,
+    ),
+  );
+  assert.equal(measured.percent, 9);
+  assert.equal(unreportedContext({ context_window: 1000000 }), true);
 });
 
 test("message usage stays with its own Pi reply inside a multi-reply turn", () => {

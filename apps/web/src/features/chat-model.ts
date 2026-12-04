@@ -387,6 +387,11 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
         }
     } else if (event.type === "usage") {
       const { seq: _seq, type: _type, turn: _turn, ...values } = event;
+      // A context of zero tokens is not a reading of anything: every request
+      // has prompt tokens. It is what a client stores before the endpoint has
+      // counted (a gateway that reports usage only when the stream ends leaves
+      // that placeholder there), and shown as-is it reads "0%".
+      if (values.context_tokens === 0) delete values.context_tokens;
       usage = { ...usage, ...values };
     }
     // A new endpoint means a new native client: its command list is whatever it

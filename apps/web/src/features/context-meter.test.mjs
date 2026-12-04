@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { compactTokens, contextMeter, measuredUsage } from "./context-meter.ts";
+import { compactTokens, contextMeter, measuredUsage, unreportedContext } from "./context-meter.ts";
 
 test("a share of context needs a window the client actually reported", () => {
   // No window means no denominator, so no percentage is invented from a
@@ -80,6 +80,58 @@ test("otherwise the client's window stands, and the published one fills in for i
   assert.equal(measuredUsage({ context_tokens: 10 }, undefined).context_window, undefined);
 });
 
+test("a window the client assumed rather than read is marked as its own estimate", () => {
+  // Claude Code gives a model it does not recognise its own 1M default; the
+  // model is published at 922k, so the client's figure is an estimate, not a
+  // window the endpoint ever stated.
+  const assumed = measuredUsage(
+    { context_tokens: 88_635, context_window: 1_000_000 },
+    { context_window: 922_000, source: "published", published: 922_000 },
+  );
+  assert.equal(assumed.context_window, 1_000_000, "the client's figure is what it is running against");
+  assert.equal(assumed.context_window_estimated, true);
+  // Agreement is no estimate, and neither is a window the user set.
+  assert.equal(
+    measuredUsage(
+      { context_tokens: 10, context_window: 200_000 },
+      { context_window: 200_000, source: "published", published: 200_000 },
+    ).context_window_estimated,
+    undefined,
+  );
+  assert.equal(
+    measuredUsage(
+      { context_tokens: 10, context_window: 1_000_000 },
+      { context_window: 800_000, source: "yours", published: 922_000 },
+    ).context_window_estimated,
+    undefined,
+  );
+  // Nothing published to weigh it against: the figure stands unmarked.
+  assert.equal(
+    measuredUsage({ context_tokens: 10, context_window: 200_000 }, { context_window: 200_000, source: "published" })
+      .context_window_estimated,
+    undefined,
+  );
+  // Only a window the client reported can be its estimate.
+  assert.equal(
+    measuredUsage({ context_tokens: 10 }, { context_window: 922_000, source: "published", published: 922_000 })
+      .context_window_estimated,
+    undefined,
+  );
+});
+
 test("with no usage there is nothing to measure", () => {
   assert.equal(measuredUsage(undefined, { context_window: 1, source: "yours" }), undefined);
+});
+
+test("a window with no reading of what fills it is said to be unreported, never 0%", () => {
+  // What a gateway that counts only at the end of the stream leaves behind: the
+  // window the client assumed, and no prompt it could see.
+  assert.equal(unreportedContext({ context_window: 1_000_000 }), true);
+  assert.equal(unreportedContext({ context_window: 1_000_000, input_tokens: 0 }), true);
+  // A real reading, or nothing said at all, is not this case.
+  assert.equal(unreportedContext({ context_tokens: 88_635, context_window: 1_000_000 }), false);
+  assert.equal(unreportedContext({ context_tokens: 0, context_window: 1_000_000 }), false);
+  assert.equal(unreportedContext({ context_tokens: 4000 }), false);
+  assert.equal(unreportedContext({}), false);
+  assert.equal(unreportedContext(undefined), false);
 });

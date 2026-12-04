@@ -1,4 +1,147 @@
 use super::*;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// A client writing into a channel, for what it makes of a stream with no
+/// process behind it.
+fn stream() -> (Claude, mpsc::UnboundedReceiver<Value>) {
+    let (events, received) = mpsc::unbounded_channel();
+    let (inputs, _inputs_rx) = mpsc::unbounded_channel();
+    let protocol = Protocol {
+        frame: control_frame,
+        reply: control_reply,
+        client_name: "Claude Code",
+        exited: "Claude Code exited.",
+        permission_modes: None,
+    };
+    let core = Core::new(
+        &BTreeMap::new(),
+        &[],
+        &protocol,
+        events,
+        inputs,
+        Arc::new(Mutex::new(None)),
+    );
+    (client(core), received)
+}
+
+/// The usage events a stream has produced so far.
+fn usage_events(received: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
+    let mut seen = Vec::new();
+    while let Ok(event) = received.try_recv() {
+        if event["type"] == "usage" && event.get("turn").is_none() {
+            seen.push(event);
+        }
+    }
+    seen
+}
+
+/// A gateway that counts only at the end of the stream: `message_start` has no
+/// counts, the assistant message arrives with a placeholder of zeros, and
+/// `message_delta` carries the real prompt. The context has to come from there.
+#[test]
+fn a_stream_that_counts_only_at_its_end_is_measured_from_the_delta() {
+    let (mut claude, mut received) = stream();
+    claude.begin_turn("turn".into());
+    claude.on_notification(json!({
+        "type":"assistant",
+        "message":{"id":"msg-1","content":[{"type":"text","text":"Hello"}],
+            "usage":{"input_tokens":0,"output_tokens":0,"service_tier":"standard"}}
+    }));
+    assert!(
+        usage_events(&mut received).is_empty(),
+        "a placeholder of zeros is no reading"
+    );
+    claude.on_notification(json!({
+        "type":"stream_event",
+        "event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"input_tokens":187,"cache_creation_input_tokens":0,
+                "cache_read_input_tokens":88448,"output_tokens":5}}
+    }));
+    let events = usage_events(&mut received);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["context_tokens"], 88635);
+}
+
+/// Official Anthropic counts the prompt in `message_start`, so its delta states
+/// output tokens only. Nothing about that may change.
+#[test]
+fn official_usage_still_comes_from_the_assistant_message() {
+    let (mut claude, mut received) = stream();
+    claude.begin_turn("turn".into());
+    claude.on_notification(json!({
+        "type":"assistant",
+        "message":{"id":"msg-1","content":[{"type":"text","text":"Hello"}],
+            "usage":{"input_tokens":12,"cache_read_input_tokens":30,"output_tokens":4}}
+    }));
+    claude.on_notification(json!({
+        "type":"stream_event",
+        "event":{"type":"message_delta","usage":{"output_tokens":4}}
+    }));
+    let events = usage_events(&mut received);
+    assert_eq!(
+        events.len(),
+        1,
+        "only the message reports a context: {events:?}"
+    );
+    assert_eq!(events[0]["context_tokens"], 42);
+    assert_eq!(events[0]["input_tokens"], 12);
+}
+
+/// The client sends its messages in either order. A placeholder that arrives
+/// after the delta must not take the reading back.
+#[test]
+fn a_placeholder_after_the_delta_does_not_clear_it() {
+    let (mut claude, mut received) = stream();
+    claude.begin_turn("turn".into());
+    claude.on_notification(json!({
+        "type":"stream_event",
+        "event":{"type":"message_delta","usage":{"input_tokens":187,"cache_read_input_tokens":88448}}
+    }));
+    claude.on_notification(json!({
+        "type":"assistant",
+        "message":{"id":"msg-1","content":[],"usage":{"input_tokens":0,"output_tokens":0}}
+    }));
+    let events = usage_events(&mut received);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["context_tokens"], 88635);
+}
+
+/// A repeated delta says the same thing twice; a cancelled turn says nothing more.
+#[test]
+fn repeated_and_missing_deltas_leave_the_reading_alone() {
+    let (mut claude, mut received) = stream();
+    claude.begin_turn("turn".into());
+    let delta = json!({
+        "type":"stream_event",
+        "event":{"type":"message_delta","usage":{"input_tokens":5,"cache_read_input_tokens":95}}
+    });
+    claude.on_notification(delta.clone());
+    claude.on_notification(delta);
+    // An interrupted turn ends without another reading.
+    claude.on_notification(
+        json!({"type":"result","subtype":"error_during_execution","is_error":true}),
+    );
+    let events = usage_events(&mut received);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().all(|event| event["context_tokens"] == 100));
+}
+
+/// A subagent runs its own requests; its deltas are not the main context.
+#[test]
+fn a_subagent_delta_is_not_the_conversations_context() {
+    let (mut claude, mut received) = stream();
+    claude.begin_turn("turn".into());
+    claude.on_notification(json!({
+        "type":"assistant",
+        "message":{"id":"lead","content":[{"type":"tool_use","id":"task-1","name":"Task","input":{}}]}
+    }));
+    claude.on_notification(json!({
+        "type":"stream_event","parent_tool_use_id":"task-1",
+        "event":{"type":"message_delta","usage":{"input_tokens":10,"cache_read_input_tokens":90}}
+    }));
+    assert!(usage_events(&mut received).is_empty());
+}
 
 /// How a launch argument list is read: `--flag value` or `--flag=value`.
 /// Claude Code accepts an empty value; Codex and Pi do not.
@@ -217,6 +360,23 @@ fn usage_and_tokens_are_counted_as_the_bridge_counts_them() {
         Some(json!(10))
     );
     assert_eq!(context_tokens(Some(&json!({"output_tokens":4}))), None);
+    // A placeholder of zeros is no reading, and neither is a usage that only
+    // names a tier: Claude Code sends both before any endpoint has counted.
+    assert_eq!(
+        context_tokens(Some(
+            &json!({"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"service_tier":"standard"})
+        )),
+        None
+    );
+    assert!(!reports_usage(Some(
+        &json!({"input_tokens":0,"output_tokens":0,"service_tier":"standard"})
+    )));
+    assert!(!reports_usage(Some(&json!({}))));
+    assert!(!reports_usage(None));
+    assert!(reports_usage(Some(&json!({"input_tokens":1}))));
+    assert!(reports_usage(Some(
+        &json!({"cache_read_input_tokens":88448})
+    )));
     assert_eq!(result_tokens("abcd"), 1);
     assert_eq!(result_tokens("abcdef"), 2);
     assert_eq!(result_tokens("你好"), 2);

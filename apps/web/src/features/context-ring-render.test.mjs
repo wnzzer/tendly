@@ -67,3 +67,24 @@ test("the share is shown with the window it is a share of", async () => {
   assert.match(narrow, /71%/);
   assert.match(narrow, /143k\/200k/);
 });
+
+test("a window the client assumed is marked, so it does not pass as the model's own", async () => {
+  i18n.useI18n().setLocale("en");
+  const assumed = await render({
+    usage: { context_tokens: 88635, context_window: 1000000, context_window_estimated: true },
+  });
+  assert.match(assumed, /9%/);
+  assert.match(assumed, /89k\/~1M/);
+  assert.match(assumed, /89k of ~1M tokens \(the client&#39;s own estimate\)/);
+  i18n.useI18n().setLocale("zh-CN");
+  const chinese = await render({
+    usage: { context_tokens: 88635, context_window: 1000000, context_window_estimated: true },
+  });
+  assert.match(chinese, /上下文已用 9%/);
+  assert.match(chinese, /客户端自己的估算值/);
+  i18n.useI18n().setLocale("en");
+  // A window the client read, or one the user set, carries no mark.
+  const read = await render({ usage: { context_tokens: 88635, context_window: 1000000 } });
+  assert.match(read, /89k\/1M/);
+  assert.equal(read.includes("estimate"), false);
+});

@@ -65,7 +65,7 @@ import { describeModel, resolvedDefaultName } from "./model-description";
 import ContextRing from "./ContextRing.vue";
 import BalanceBadge from "./BalanceBadge.vue";
 import { accountFor, balanceFor, refreshBalanceIfStale } from "./balance-store";
-import { measuredUsage, type KnownWindow } from "./context-meter";
+import { measuredUsage, unreportedContext, type KnownWindow } from "./context-meter";
 import { modelEfforts } from "./reasoning-effort";
 import {
   attachmentError,
@@ -3117,6 +3117,9 @@ function keydown(event: KeyboardEvent) {
               >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
             ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
               t("{count} input tokens", { count: view.usage.input_tokens })
+            }}</span
+            ><span v-else-if="unreportedContext(view.usage)" class="chat-usage-unknown">{{
+              t("Context not reported")
             }}</span></span
           ><template v-if="view.turn === 'running' && canQueue"
             ><button
@@ -3923,6 +3926,9 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-composer-controls > .chat-usage:has(*) ~ .chat-send {
   margin-left: 0;
+}
+.chat-usage-unknown {
+  color: var(--faint);
 }
 .chat-composer.is-phone .chat-usage {
   display: none;

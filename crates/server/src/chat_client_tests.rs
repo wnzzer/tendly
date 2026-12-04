@@ -1088,6 +1088,66 @@ async fn claude_a_turn_with_its_reply_usage_and_settings() {
     );
 }
 
+/// A gateway that reports usage only when the stream ends: the assistant message
+/// arrives with a placeholder of zeros, and `message_delta` carries the prompt.
+/// The context comes from there, against the window the client assumed.
+#[tokio::test]
+async fn claude_a_gateway_that_counts_at_its_end_still_reports_the_context() {
+    let events = scenario_for(
+        &CLAUDE,
+        "claude-gateway-usage",
+        &[],
+        &[send_message(1, "gateway-usage"), finished(1, "completed")],
+    )
+    .await;
+    // The delta states the prompt; the result that ends the turn states the
+    // window, as it does for the official endpoint. A page merges the two.
+    let readings: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "usage" && e.get("turn").is_none())
+        .collect();
+    assert!(
+        readings.iter().any(|e| e["context_tokens"] == 88635),
+        "{readings:?}"
+    );
+    assert!(
+        readings.iter().any(|e| e["context_window"] == 1000000),
+        "{readings:?}"
+    );
+    assert!(
+        !readings.iter().any(|e| e["context_tokens"] == 0),
+        "a placeholder of zeros is no reading: {readings:?}"
+    );
+}
+
+/// The same endpoint, whose stream never states the prompt: the reading is
+/// absent, and the window alone stands rather than an invented zero.
+#[tokio::test]
+async fn claude_a_gateway_that_never_counts_reports_no_context_at_all() {
+    let events = scenario_for(
+        &CLAUDE,
+        "claude-gateway-usage-none",
+        &[],
+        &[
+            send_message(1, "gateway-usage-none"),
+            finished(1, "completed"),
+        ],
+    )
+    .await;
+    let readings: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "usage" && e.get("turn").is_none())
+        .collect();
+    assert!(
+        readings.iter().any(|e| e["context_window"] == 1000000),
+        "{readings:?}"
+    );
+    assert!(
+        !readings.iter().any(|e| e.get("context_tokens").is_some()),
+        "{readings:?}"
+    );
+}
+
 #[tokio::test]
 async fn claude_tools_and_their_results() {
     let events = scenario_for(

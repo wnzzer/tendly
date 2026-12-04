@@ -689,7 +689,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Enter for a new line · Ctrl / ⌘ Enter to send": "Enter 换行 · Ctrl / ⌘ Enter 发送",
   "{count} context tokens": "{count} 上下文 tokens",
   "{count} input tokens": "{count} 输入 tokens",
-  "Context {percent}% · {used} of {window} tokens": "上下文已用 {percent}% · {used}/{window} tokens",
+  "Context {percent}% · {used} of {window} tokens{estimate}":
+    "上下文已用 {percent}% · {used}/{window} tokens{estimate}",
+  " (the client's own estimate)": "（客户端自己的估算值）",
+  "Context not reported": "上下文未上报",
   "Attach files": "添加附件",
   "Attach files to this workspace": "上传附件到该工作区",
   "Uploading…": "上传中…",

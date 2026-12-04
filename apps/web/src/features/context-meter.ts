@@ -9,6 +9,12 @@
 export interface ContextUsage {
   context_tokens?: number;
   context_window?: number;
+  /**
+   * The window is the client's own figure rather than one the model publishes.
+   * Claude Code fills in a default (1M) for a model it does not recognise, and
+   * that default is not a window the endpoint ever stated.
+   */
+  context_window_estimated?: boolean;
 }
 export interface ContextMeter {
   /** 0–1, clamped. A model may exceed its own reported window. */
@@ -49,10 +55,23 @@ export function compactTokens(value: number): string {
   return `${millions < 10 ? millions.toFixed(1).replace(/\.0$/, "") : Math.round(millions)}M`;
 }
 
+/**
+ * Whether the pane should say the context was not reported: the client stated
+ * a window but no reading of what fills it. A gateway that counts only when the
+ * stream ends leaves the assistant message's placeholder zeros alone, and those
+ * are not a reading -- showing them as "0%" would claim something no endpoint
+ * said.
+ */
+export function unreportedContext(usage?: ContextUsage): boolean {
+  return usage?.context_tokens === undefined && usage?.context_window !== undefined;
+}
+
 /** The server's answer for a model's window: one the user set, or the published one. */
 export interface KnownWindow {
   context_window: number | null;
   source: "yours" | "published" | null;
+  /** The window the model is published with, for weighing a client's own figure. */
+  published?: number | null;
 }
 
 /**
@@ -65,9 +84,17 @@ export function measuredUsage<T extends ContextUsage>(
   known: KnownWindow | undefined,
 ): T | undefined {
   if (!usage) return usage;
-  const window =
-    known?.source === "yours"
-      ? (known.context_window ?? undefined)
-      : (usage.context_window ?? known?.context_window ?? undefined);
-  return { ...usage, context_window: window };
+  const yours = known?.source === "yours";
+  const window = yours
+    ? (known.context_window ?? undefined)
+    : (usage.context_window ?? known?.context_window ?? undefined);
+  // A client's own figure stays the denominator -- it is what the client is
+  // really running against -- but where the published window is known and says
+  // otherwise, the figure is the client's estimate and is marked as one.
+  const published = known?.published ?? undefined;
+  const estimated =
+    !yours && usage.context_window !== undefined && published !== undefined && published !== usage.context_window
+      ? true
+      : undefined;
+  return { ...usage, context_window: window, ...(estimated ? { context_window_estimated: true } : {}) };
 }

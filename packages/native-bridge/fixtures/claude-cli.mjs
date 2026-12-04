@@ -31,7 +31,10 @@ const permission=(name,input,extra={})=>{
 
 function begin(text){
   turn++;mode=text;
-  send({type:'system',subtype:'init',session_id:session,model:process.argv.includes('resumed-fable-session')?'claude-fable-5-2':'claude-sonnet-5-fixture',slash_commands:['review','compact']});
+  // A gateway scenario runs a model Claude Code does not recognise, which is
+  // where it fills in its own 1M window.
+  const resolved=text.startsWith('gateway-usage')?'gpt-6.2-sol':process.argv.includes('resumed-fable-session')?'claude-fable-5-2':'claude-sonnet-5-fixture';
+  send({type:'system',subtype:'init',session_id:session,model:resolved,slash_commands:['review','compact']});
   switch(text){
     case 'hold':holding=true;send({type:'tool_progress',tool_use_id:'hold-'+turn,tool_name:'Fixture wait'});return;
     case 'tools':
@@ -114,6 +117,30 @@ function begin(text){
       send({type:'assistant',message:{id:'tools-'+turn,content:[{type:'tool_use',id:'read-'+turn,name:'Read',input:{file_path:'src/lib.rs'}},{type:'tool_use',id:'bash-'+turn,name:'Bash',input:{command:'cargo test'}}]}});
       send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'read-'+turn,content:'fn lib() {}\n'.repeat(40)},{type:'tool_result',tool_use_id:'bash-'+turn,content:'test result: ok. 12 passed'}]}});
       reply(text);result();return;
+    }
+    // A gateway that counts only when the stream ends: `message_start` has no
+    // usage, the assistant message carries a placeholder of zeros, and the real
+    // numbers arrive in `message_delta`. Anthropic's own delta states output
+    // tokens only, so this is the one place such a gateway reports a prompt.
+    case 'gateway-usage':{
+      const id='msg-'+turn;
+      send({type:'stream_event',event:{type:'message_start',message:{id}}});
+      send({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'Hello '}}});
+      send({type:'assistant',message:{id,content:[{type:'text',text:'Hello 🦊'}],usage:{input_tokens:0,output_tokens:0,service_tier:'standard'}}});
+      send({type:'stream_event',event:{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{input_tokens:187,cache_creation_input_tokens:0,cache_read_input_tokens:88448,output_tokens:5}}});
+      send({type:'result',subtype:'success',is_error:false,result:'Hello 🦊',usage:{input_tokens:187,cache_read_input_tokens:88448,output_tokens:5},modelUsage:{'gpt-6.2-sol':{contextWindow:1000000}}});
+      return;
+    }
+    // The same endpoint, whose stream ends without ever stating the prompt: the
+    // client kept its zeros, and those are no reading of anything.
+    case 'gateway-usage-none':{
+      const id='msg-'+turn;
+      send({type:'stream_event',event:{type:'message_start',message:{id}}});
+      send({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'Hello '}}});
+      send({type:'stream_event',event:{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:5}}});
+      send({type:'assistant',message:{id,content:[{type:'text',text:'Hello 🦊'}],usage:{input_tokens:0,output_tokens:0,service_tier:'standard'}}});
+      send({type:'result',subtype:'success',is_error:false,result:'Hello 🦊',usage:{output_tokens:5},modelUsage:{'gpt-6.2-sol':{contextWindow:1000000}}});
+      return;
     }
     case 'mode-change':send({type:'system',subtype:'status',permissionMode:'acceptEdits'});done();return;
     default:
