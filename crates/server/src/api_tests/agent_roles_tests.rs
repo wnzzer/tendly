@@ -330,11 +330,13 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
         assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
     }
     let (_, refused) = set(pi.id, "brain").await;
+    let reason = refused["error"].as_str().expect("brain role refusal");
+    assert!(reason.contains("Pi cannot be the brain"), "{reason}");
     assert!(
-        refused["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("Claude Code, Codex or Antigravity")),
-        "{refused}"
+        ["Claude Code", "Codex", "Antigravity"]
+            .iter()
+            .all(|name| reason.contains(name)),
+        "{reason}"
     );
 
     // The tools come with a role even where the preference turns them off.
