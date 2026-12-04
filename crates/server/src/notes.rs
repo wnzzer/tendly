@@ -292,9 +292,8 @@ pub(crate) fn worker_text(
     });
     let header = "Already decided or known for this work (recorded by the person; more with tendly_note action=list):\n";
     let mut text = header.to_owned();
-    let mut listed = 0;
     let mut omitted = false;
-    for note in &notes {
+    for (listed, note) in notes.iter().enumerate() {
         if listed >= WORKER_NOTES {
             omitted = true;
             break;
@@ -305,7 +304,6 @@ pub(crate) fn worker_text(
             break;
         }
         text.push_str(&line);
-        listed += 1;
     }
     if omitted {
         text.push_str("- more records: tendly_note action=list\n");

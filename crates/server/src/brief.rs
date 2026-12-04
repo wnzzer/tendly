@@ -240,6 +240,13 @@ pub(super) async fn brief_revisions(
     )))
 }
 
+/// The routes this module serves: the person's side of the brief.
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/workspaces/{id}/brief", get(get_brief).put(put_brief))
+        .route("/api/workspaces/{id}/brief/revisions", get(brief_revisions))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,11 +275,4 @@ mod tests {
         assert!(text.contains("cargo test --workspace"), "{text}");
         assert!(text.is_char_boundary(text.len()));
     }
-}
-
-/// The routes this module serves: the person's side of the brief.
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/workspaces/{id}/brief", get(get_brief).put(put_brief))
-        .route("/api/workspaces/{id}/brief/revisions", get(brief_revisions))
 }
