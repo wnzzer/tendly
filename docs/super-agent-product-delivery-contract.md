@@ -6,15 +6,16 @@
 
 ## 0. 一页结论
 
-**一句话定义**：产品级 Done Contract 是**需求级、运行时、可机器判定**的「可直接使用」承诺；它不是 spec 验收文档，也不是每张工单都要走的固定流水线。Tendly 在需求被批准时选定一个 **outcome profile（轻量 / 标准 / 高风险）**，只对 profile 要求的维度生成检查，证据由账本绑定，主 Agent 负责交付而不负责亲自核实。
+**一句话定义**：产品级 Done Contract 是**需求级、运行时、可机器判定**的「可直接使用」承诺；它不是 spec 验收文档，也不是每张工单都要走的固定流水线。Tendly 在需求被批准时选定一个 **outcome profile（轻量 / 标准 / 高风险）**，只对 profile 要求的维度生成检查，证据由账本绑定，主 Agent 负责交付而不负责亲自核实；内部对象与对话有稳定引用，不靠自然语言猜「它」。
 
-五个机制：
+六个机制：
 
 1. **契约在需求层，不在工单层**：requirement 拥有交付契约（可用范围、必需维度、证据策略、已知限制、回滚）。工单仍只有自己那组验收条件，不默认升级成完整验收链。
 2. **三档 outcome profile**：轻量（调研、结论、本地文档小改）、标准（普通代码功能、UI、共享写入）、高风险（部署、生产操作、外部副作用、扣费、跨仓库/迁移/回滚敏感）。代码与非代码共用三档；非代码不默认 review/E2E，但外部写入/部署/生产/扣费强制独立核验与回读。档位由需求类型 + 副作用等级 + 风险信号决定，不由模型自由发挥。
 3. **风险触发、按需升级**：默认轻量；出现风险信号、用户明确要求、worker 失败/不确定、证据过期时，沿固定阶梯追加 review / smoke / E2E / rollback / capability probe，而不是一开始全开。
 4. **证据绑定与置信度**：worker 自述只是 `asserted`，Tendly 执行的命令、独立 review、person 确认才可能满足必需维度；`unknown` / `stale` / `skipped` 不能算通过，必须显式出现在交付卡上。
 5. **信息流是「事件 → 决策 → 卡片」**：worker 只发结构化短事件；只有需要行动的事件唤醒主 Agent；主 Agent 对用户只给结论、可用范围、证据摘要、风险、未完成项、回滚/操作入口，禁止拼接 worker 原文。
+6. **对象与指代是核心产品能力**：requirement / ticket / worker session / report / evidence / external operation 都有稳定 ID；内部事件必带 `target_ref`、`source_ref`、`caused_by`、`supersedes`；聊天框在发送前解析候选并显示预览 chip，低置信度先澄清；busy worker 消息排队/steer 并回执；用户默认只看「对象名称 + 状态」，详情展开。
 
 ### 三个直接回答
 
@@ -32,15 +33,16 @@
 | Done Contract 定义、不是 spec、触发时机、是否所有工单、三档模板、状态机、验收矩阵 | §4 |
 | 非代码 outcome profiles（调研/文档/部署运维/外部操作/产品决策）、二次检查、回读 | §5 |
 | 可靠性策略：契约与实现分离、检查生成、证据绑定、失败/不确定 | §6；另见 §4.4、§4.9 |
-| 信息流：结构化事件、唤醒矩阵、摘要、用户交付格式 | §7 |
-| 持久化的「全局」边界、notes/brief 关系、产品级 profile/决策日志 | §8 |
-| 「全局/全能」的界定、capability registry、新鲜度、置信度、escalation | §9 |
-| UX / 交付卡字段与折叠 | §10 |
-| 性能目标、可观测指标、基线 | §11 |
-| 最小实现切分 | §12 |
-| 测试与迁移计划 | §13 |
-| 必须由用户确认的产品决策 | §14 |
-| 未解决与非目标 | §15 |
+| 对象/指代模型：稳定 ID、父子/替换、引用信封、指代解析、对话路由、聊天框预览 chip、busy 消息 | §7 |
+| 信息流：结构化事件、唤醒矩阵、摘要、用户交付格式 | §8 |
+| 持久化的「全局」边界、notes/brief 关系、产品级 profile/决策日志 | §9 |
+| 「全局/全能」的界定、capability registry、新鲜度、置信度、escalation | §10 |
+| UX / 交付卡字段与折叠 | §11 |
+| 性能目标、可观测指标、基线 | §12 |
+| 最小实现切分 | §13 |
+| 测试与迁移计划 | §14 |
+| 必须由用户确认的产品决策 | §15 |
+| 未解决与非目标 | §16 |
 
 三条不变量（本设计不改变）：
 
@@ -105,6 +107,7 @@
 | G7 | 最终交付没有统一卡片 | 需求完成只发一条「all tickets delivered」给大脑；人看到的是阶段行，不是可用范围/证据/限制/回滚 | `settle`、`RequirementDetails.vue` |
 | G8 | 没有产品级 profile / 能力登记 | 每次需求重新推断环境会不会构建、有没有测试环境、有没有只读权限 | 无对应表；`notes` 只是自由文本 |
 | G9 | 唤醒仍以「事件」为中心，不以「是否需要决策」为中心 | 仅剩 `person` 验收的 `ready` 也会唤醒大脑；检查通过也会唤醒 | `scheduler::decision` / `deliver` |
+| G10 | 对象/指代模型缺失 | `ticket.key` 跨需求重复；「它/这张票/刚才那个」靠模型猜；输入框没有候选/预览；worker 忙时 409；重启后排队消息可能断链 | `ticket.key`、`conversations::message`、无 focus/ref 信封/composer resolver |
 
 在途分支（不应在本设计中重复实现）：
 
@@ -119,6 +122,7 @@
 **目标**
 
 - 让「可以直接用」变成需求级、可测、可追溯的契约，而不是口号。
+- 让每个内部事件/消息都能指向唯一对象；聊天框在发送前解析并预览目标，消除「它/这张票」的猜测、错发与丢消息。
 - 把主 Agent 从「反复核实 worker」中解放出来：核实由账本、独立检查和证据完成。
 - 默认轻量；有风险才升级，避免所有需求过度拆单。
 - 降低主 Agent 唤醒、用户可见消息、重复转述和单次工具返回体积。
@@ -149,6 +153,8 @@
 | 场景 | 允许 | 禁止 |
 | --- | --- | --- |
 | 读需求/工单状态 | `tendly_ticket list/get`、阶段、验收状态、证据引用 | 把 `get` 的 `task` 全文或 worker `detail` 原样贴给用户 |
+| 跨对象引用 | 用 `target_ref` 或显式选择对象，并显示绑定来源 | 用「它/刚才那个」推断；猜同名 ticket |
+| 给人转消息 | 由路由直接送达并回执 | 让主 Agent 代发/重述；把 409 当结果 |
 | 写工单任务 | 为写「自包含任务」读必要的文件（计划期） | 交付后为了「再确认一下」读实现文件、跑命令、看全量 diff |
 | 判断是否通过 | 依据账本条件状态与证据摘要 | 自己重跑 `command`、自己下 `pass` 结论、用「我看了一下」替代证据 |
 | 处理不确定 | 升级：追加检查工单 / 能力探测 / 问人 | 用措辞弱化（「应该没问题」「基本可用」）后仍标可用 |
@@ -205,7 +211,7 @@
 
 | 层 | 决定什么 | 例子 |
 | --- | --- | --- |
-| 产品层（文档 + 配置） | 档位定义、模板、卡片字段、措辞、默认预算、哪些风险必须升级 | 本文件的 §4、§5、§10、§14 |
+| 产品层（文档 + 配置） | 档位定义、模板、卡片字段、措辞、默认预算、哪些风险必须升级 | 本文件的 §4、§5、§11、§15 |
 | 代码层（Rust / 账本） | 事实与强制：证据绑定、新鲜度、状态机守卫、唤醒过滤、字节预算、计划外检查需批准 | `orchestrator`、`scheduler`、`persistence`、migrations |
 | 模型层（brain/worker 提示） | 在约束内做选择与表达：怎么拆、怎么措辞、读哪条证据 | `BRAIN_INSTRUCTIONS`、`tendly_ticket` 描述 |
 
@@ -586,6 +592,8 @@ L6 阻止 usable（partial_accepted 或 blocked）
 - 主 Agent 自己打开文档读一遍，然后宣布「我看过了，没问题」。
 - 为了保险，让第二个 worker 重做一遍同样的调研。
 
+聊天框的指代解析不属于某个非代码 profile，但它是**聊天框作为非代码交付的验收项**：发送前候选、预览 chip、低置信度澄清、改投/撤销，见 §7.6.7。
+
 ---
 
 ## 6. 可靠性策略
@@ -669,24 +677,387 @@ Evidence {
 
 ---
 
-## 7. 信息流：事件 → 决策 → 卡片
+## 7. 对象与指代模型（核心产品问题）
 
-### 7.1 worker → 调度器：结构化短事件
+这一章不是验收流程的附属。**超级 Agent 迭代当前最弱的一环，是「说的是哪个对象」**：需求、工单、worker、汇报、证据在对话里都靠自然语言指代，主 Agent 只能靠猜或重新读一遍账本；用户说「它 / 这张票 / 刚才那个任务」时，系统没有稳定的绑定；worker 忙时消息被拒，主 Agent 只好重述；worker 被替换后，旧汇报和新会话的关系也容易断。结果是错发、丢消息、重复核实和重复转述。
+
+产品原则只有一句：**系统里没有「它」。** 内部事件和消息一律携带结构化引用；自然语言只属于人，由系统做显式解析与确认，不交给模型猜。
+
+### 7.1 现状为什么不够
+
+| 现象 | 根因 | 后果 |
+| --- | --- | --- |
+| 「A 票」在不同需求里重复 | `ticket.key` 只在 requirement 内唯一 | 主 Agent 可能把消息/验收发到另一个需求的 A |
+| 「刚才那个任务」 | 对话没有持久焦点，只有消息顺序 | 主 Agent 重新 `list/get`，或按最近一条汇报猜 |
+| worker 被 `restart` 后 | 当前 `session_id` 变了，旧汇报仍挂在旧会话 | 新 worker 收不到排队消息；旧汇报被当成当前状态 |
+| worker 忙时发消息 | `message` 在非 idle 时返回 409 | 用户重试、主 Agent 重述，消息可能丢 |
+| 证据/回读挂在条件上 | 只靠数组下标或文字描述 | 条件重排后证据错位；无法判断哪条证据被替代 |
+| 外部操作没有对象 | 只有 ticket + 文字回执 | 无法回读、撤销、去重，也无法判断「哪一次操作」 |
+
+### 7.2 对象清单与稳定 ID
+
+所有对象都有不可复用的稳定 ID；人类可读的名称只是标签，**不能用于路由**。
+
+| 对象 | 规范引用 | 稳定 ID | 父对象 | 说明 |
+| --- | --- | --- | --- | --- |
+| 超级 agent（大脑） | `session:<uuid>` | 现有 `SessionId`，`role=brain` | 无（host 级） | 全局协调会话 |
+| 需求 | `requirement:<uuid>` | 现有 `RequirementId` | 大脑 session | 交付契约的宿主 |
+| 工单 | `ticket:<uuid>` | 现有 `TicketId` | requirement | `key` 仅在需求内唯一 |
+| 检查工单 | `ticket:<uuid>` | 同上，`kind=check` | requirement | 通过 `covers` 绑定维度 |
+| worker 会话（当前） | `session:<uuid>` | 现有 `SessionId`，`role=worker` | ticket | `ticket.session_id` |
+| worker 会话（历史） | `session:<uuid>` | 同上，`role=worker` | ticket | `ticket.restarts[].from_session_id` |
+| 验收条件 | `condition:<uuid>` | 新增稳定 id | ticket / requirement | 证据的绑定目标 |
+| 汇报 / 事件 | `report:<id>` / `event:<uuid>` | 现有 report id；新事件用 uuid | ticket + session | 不可变，可被 `supersedes` |
+| 证据 | `evidence:<uuid>` | 新增 | condition | 绑定主体与新鲜度 |
+| 外部操作 | `operation:<uuid>` | 新增 | ticket（或 requirement） | 目标系统、回执、回读 |
+| 交付卡 | `delivery:<requirement-uuid>:<version>` | 需求版本 | requirement | 每次交付一个版本 |
+| 消息 | `message:<uuid>` | 新增 | 会话 / 目标对象 | 路由、确认、幂等 |
+| 审批请求 | `approval:<uuid>` | 现有事件派生 | ticket / session | 人的决定绑定它 |
+| 用户（本机） | `person:<uuid/local>` | 本地登录用户；本机为 `person:local` | 无 | 消息 `source_ref`，不是 session |
+| 验收 agent 会话 | `session:<uuid>` | 现有 `SessionId`，`role=reviewer/verifier` | ticket | 不是 worker 的替换关系 |
+
+ID 规则：
+
+- 规范引用是 `kind:uuid` 的字符串形式，内部同时保留 `Ref { kind, id }` 结构；API 两者都接受，返回以结构为准。
+- ID 永不复用；删除/归档留下 tombstone（`archived`），引用仍可解析到「已归档」而不是 404。
+- 展示名：`R3/A · 后端接口`（需求短名 + 工单 key + 标题）；跨需求时必须带需求限定。
+- `ticket.key`、标题、`session` 标题都只是 label；同名/同 key 不是同一对象。
+
+### 7.3 父子、替换与依赖
+
+```text
+session:<brain>
+└── requirement:<uuid>                     （交付契约、交付卡）
+    ├── ticket:<uuid> (implementation)     （实现工单）
+    │   ├── session:<uuid>  current worker
+    │   ├── session:<uuid>  previous worker ── replaces ──▶ current
+    │   ├── report:<id> / event:<uuid>
+    │   ├── condition:<uuid> ── evidence:<uuid>
+    │   └── operation:<uuid>               （外部操作）
+    └── ticket:<uuid> (check)              （检查工单，covers D1..D7）
+        ├── session:<uuid> reviewer/verifier（不是 worker 替换）
+        └── condition:<uuid> ── evidence:<uuid>
+```
+
+| 关系 | 字段 | 规则 |
+| --- | --- | --- |
+| 父子 | `requirement_id` / `ticket_id` / `condition_id` | 每个对象只有一个父；父被归档时子仍可解析 |
+| 当前 worker | `ticket.session_id` | 只指向当前会话；为空表示没有当前 worker |
+| worker 替换 | `ticket.restarts[]`：`from_session_id → to_session_id`、`by`、`reason`、`at` | 形成可追溯的替换链；`to` 必须是 `session_id` 的祖先链 |
+| 依赖 | `ticket.depends_on[]` | 是**跨对象边**，不是父子；可以指向同一大脑下其他需求的 ticket |
+| 汇报归属 | `report.session_id` + `ticket_of_session` | 旧 worker 的汇报仍归属该 ticket，标记 `superseded` 后不再参与当前状态 |
+| 证据归属 | `condition_id` + `subject` | 条件重排不改变证据归属；新旧证据用 `supersedes` 串联 |
+| 检查工单 | `kind=check` + `covers` | 它不替换 worker；它的 reviewer/verifier 会话不是当前 worker |
+| 外部操作 | `operation.ticket_id` / `operation.requirement_id` | 一次操作一个 ID；重试/补偿是新的 operation，用 `caused_by` 指向前一次 |
+
+**替换不等于删除**：旧 worker 的会话、汇报、diff 都保留；只是当前状态以 `ticket.session_id` 为准。任何「发给 worker」的消息先绑定到 **ticket**，再由系统解析到当前 session；这样 worker 被换掉时消息不会丢。
+
+### 7.4 引用信封：所有内部事件/消息必须携带
+
+```json
+{
+  "event_id": "event:01J...",
+  "kind": "report | check_verdict | approval | evidence | external_operation | delivery | message",
+  "at": "2026-12-04T17:20:00Z",
+  "target_ref": { "kind": "ticket", "id": "..." },
+  "source_ref": { "kind": "session", "id": "..." },
+  "caused_by": { "kind": "condition", "id": "..." },
+  "supersedes": { "kind": "report", "id": "..." },
+  "replaces": { "kind": "session", "id": "..." },
+  "correlation_id": "requirement:...",
+  "payload": { }
+}
+```
+
+| 事件 | `target_ref` | `source_ref` | `caused_by` | `supersedes` / `replaces` |
+| --- | --- | --- | --- | --- |
+| worker `progress` | ticket | worker session | 可选（上一次汇报/命令） | `supersedes` 上一条 progress |
+| worker `ready/blocked/failed` | ticket | worker session | 可选（触发它的条件/事件） | 可选 |
+| worker 被替换 | ticket | 人 / 主 Agent | stall、额度、人工决定 | **`replaces`** 旧 session |
+| 检查结论 | check ticket / condition | reviewer/verifier session | 被检查的 ticket/condition | `supersedes` 上次结论 |
+| 证据 | condition | Tendly / 检查者 / 人 | 触发它的命令/检查/回读 | `supersedes` 旧证据 |
+| 外部操作 | operation | 执行 session | 发起它的 ticket | 重试时 `caused_by` 指前一次 |
+| 交付卡 | requirement | Tendly（生成）/ 主 Agent（附注） | 契约进入 `usable/partial` 的事件 | 新版本 `supersedes` 旧卡 |
+| 审批请求 | approval / ticket | 客户端 session | 原生权限事件 | 可选 |
+| 系统提醒（额度/看门狗/启动失败） | ticket / requirement | Tendly | 额度事件、无进展事件、启动错误 | 可选；同一原因折叠时 `supersedes` 上一条 |
+| 人对 worker 的消息 | ticket | 人 | 会话/上一条消息 | 不适用 |
+| 主 Agent 对 worker 的消息 | ticket | 主 Agent session | 决策事件 | 不适用 |
+
+硬规则：
+
+1. **四个字段都必须在信封中出现**：`target_ref`、`source_ref`、`caused_by`、`supersedes`。其中 `target_ref` / `source_ref` 不可为空；`caused_by` / `supersedes` 允许为 `null`，但必须显式写出，不能省略字段。
+2. `target_ref` 指向**最具体的对象**（能指 ticket 就不指 requirement）；父对象由系统沿父子关系推导，不靠文字。
+3. 上表标注必填的 `caused_by`（检查工单、审批、证据、外部操作、交付卡）不可为 `null`；否则无法回答「为什么会有这条」。
+4. `supersedes` 用于信息替代（progress、证据、结论、交付卡），上表要求时不可为 `null`；`replaces` 只用于 worker 会话替换，两者不能混用。
+5. `correlation_id` 统一为 requirement 引用（对话场景可为 conversation/message），用于把一批事件归到同一需求。
+6. 旧数据没有这些字段时，由服务端按现有外键**派生**（report → session → ticket），并标 `refs_derived=true`；派生值也必须出现在信封里，不允许长期缺失。
+
+### 7.5 指代解析：系统解析，模型不猜
+
+解析顺序（从强到弱）：
+
+```text
+1. 显式 ID / 规范引用            → exact
+2. 带需求限定的 key（R3/A）      → qualified
+3. 当前焦点（focus）内唯一名称    → unique
+4. 当前对话最近 3 个对象（recent） → recent（必须唯一且标注）
+5. 以上都不唯一                   → 返回候选，needs_selection
+```
+
+规则：
+
+- **焦点（focus）** 是会话/pane 级状态：当前 requirement、当前 ticket、当前 worker session。用户点开某个需求/工单/会话时写入；切换对象必须可见（面包屑/芯片）。不同 pane 不共享焦点，避免一个窗口的选择影响另一个窗口的消息。
+- **最近对象（recent_refs）** 只保留当前对话最近 3 个，带时间与需求限定，不跨会话、不跨大脑。
+- 用户说「它 / 这张票 / 刚才那个」时，**不允许模型从文本推断**。系统按 focus → recent 尝试；只要不唯一，就返回候选并暂停路由。
+- 候选回执必须包含：名称、类型、状态、父需求、稳定 ID；例如「找到 2 张叫『接口』的工单：R1/B（运行中）、R2/C（已交付）。请选择。」
+- 用户明确点名需求/工单时，绑定并更新 focus；如果点名的是历史 worker，解析到该 ticket 的**当前** worker，并提示「原 worker 已被替换」。
+- 目标已交付/取消/归档时，返回终态，**不得**静默改投到另一个需求或新建一张票。
+- 每次解析记录 `binding_source`（explicit / qualified / focus / recent / unique）与 `resolved_ref`，供审计与指标。
+- 跨对象引用（「把 B 的结论发给 D」「对比 R1 和 R2」）必须显式选择/携带多个 `target_ref`；不允许一个 `target_ref` 承载多个对象。
+
+### 7.6 Composer Reference Resolution（聊天框指代解析）
+
+聊天框是用户进入系统的第一入口，也是指代问题最高频的地方。**解析必须发生在发送之前**：用户在输入框里打「继续 / 它 / 刚才那个 / 这个任务」时，系统先给出确定的候选与预览，再让消息带上引用；不能等主 Agent 收到一句模糊的话再去猜。**这是聊天框的核心产品能力，也是非代码交付的验收项，不是后端路由的附属功能。**
+
+#### 7.6.1 目标与边界
+
+- **发送前解析**：在 composer 里完成候选、预览、确认；发送后不再依赖主 Agent 解释。
+- **确定性优先**：能从 pane 焦点、最近显式提及、最近活跃对象、类型/状态唯一确定的，不用模型。
+- **轻量模型兜底**：只有确定性候选为空或多个、或出现未登记的别名时，才调用轻量解析；**不唤醒主 Agent**。
+- **低置信度先澄清**：多个候选冲突或模型不确定时，不发送、不执行，展示候选让人点选。
+- **消息可回放**：发送包携带 `target_ref`、`source_ref`、`resolution_confidence`、`resolution_basis`，路由与审计都能解释「为什么发给它」。
+
+#### 7.6.2 确定性候选（按优先级）
+
+| 优先级 | 来源 | 例子 | 规则 |
+| --- | --- | --- | --- |
+| P0 | 用户显式选择 / `@` 提及 | `@R3/A`、点选 chip、点候选 | 直接绑定，最高置信度 |
+| P1 | 当前 pane 焦点 | 打开着「剧本难度评估 › E2E」 | 焦点唯一且状态可发送时直接绑定 |
+| P2 | 最近一次**用户显式提及**的对象 | 上一条消息里打了 `@R3/A` | 只认显式引用，不认泛称 |
+| P3 | 最近活跃对象（最多 3 个） | 刚汇报过的 ticket、刚打开的 session | 必须唯一、未归档、未取消 |
+| P4 | 类型 / 状态匹配 | 「这个任务」→ 运行中的 ticket；「整个需求」→ requirement | 仍不唯一则进入澄清 |
+| P5 | 轻量模型解析 | 新别名、自然语言描述 | 只能从候选集中选，不能新建对象 |
+
+具体规则：
+
+- **「继续」**：当前 pane 有运行中/排队中/待验收的 ticket → 绑它；否则绑最近活跃 requirement；都没有 → 澄清。
+- **「它 / 这个」**：焦点里**恰好一个**可发送对象时才绑定；焦点里有多个（例如需求 + 工单 + worker）→ 澄清，不能默认取最具体的那个。
+- **「刚才那个」**：从最近活跃对象里找；必须唯一，且未被 `superseded`、未归档；有两个以上 → 澄清。
+- **「这个任务」**：有 ticket 焦点时绑 ticket，不绑 requirement；只有 requirement 焦点时才绑 requirement。
+- **「这个需求 / 整个」**：绑 requirement，不绑单张 ticket。
+- **已完成 / 已取消 / 已归档**：默认不进入候选；用户明确说「上次那个已完成的」时才纳入，并标注终态。
+- 同一优先级出现多个候选 → **不排序猜**，直接进入澄清。
+
+#### 7.6.3 轻量模型兜底（只在必要时）
+
+触发条件（满足任一）：
+
+1. 确定性候选为空；
+2. 确定性候选多于一个且无法用状态/类型收敛；
+3. 用户用了未登记的名称/别名，且没有 `@` 或显式选择。
+
+约束：
+
+- 用的是**轻量分类/解析模型**（与主 Agent 不同的端点或更低成本模型），输入只有：用户这句话、候选对象列表（名称/key/类型/状态/父需求）、当前焦点；不接工具、不读代码、不产生副作用。
+- 输出必须是严格 schema：`{ choice: ref | null, confidence, reason }`；`choice` 必须落在候选集合内，否则视为 `null`。
+- 置信度低于阈值、或输出不在候选集、或超时 → **澄清**，不发送。
+- 不因为「继续」这种短句每条都唤醒主 Agent；模型调用次数与成本单独计量。
+- 记录 `resolution_basis=model`、模型标识、耗时；用户可看到「由模型建议」并改选。
+
+#### 7.6.4 置信度与澄清
+
+| 置信度 | 判定 | 动作 |
+| --- | --- | --- |
+| `exact` | 显式 ID / `@` / 用户点选 | 直接发送 |
+| `high` | 唯一焦点、qualified key（`R3/A`）、唯一最近对象 | 显示预览，可直接发送 |
+| `low` | 模型建议、或同优先级多个候选 | **不发送**，先澄清 |
+| `none` | 没有候选 | **不发送**，提示选择或新建 |
+
+澄清交互：
+
+- 保留用户草稿，不丢输入。
+- 列出候选 chip：`名称 · 类型 · 状态 · 父需求`；点一个即绑定并回到发送。
+- 提供「选择其他需求/工单/会话」与「发给大脑」两个明确出口。
+- 不写「哪张票？」这种反问；直接给可点的候选。
+- 多候选冲突（同名、同状态）时按名称+父需求+时间区分，不按「最近」静默选。
+
+#### 7.6.5 UI：解析预览 chip
+
+输入框上方常驻一行解析预览（未解析时不占位，解析后出现）：
+
+```text
+发送到：剧本难度评估 › E2E › 当前 worker（Claude Code · 运行中）   [更改]
+```
+
+- **点击 chip** 打开选择器：当前焦点、最近 3 个对象、`@` 搜索、显式选择 Requirement / Ticket / Session、「发给大脑」。
+- **未确定**：chip 显示「未确定目标 · 选择（2 个候选）」，发送按钮禁用或点击即打开澄清。
+- **`@` 补全**：输入 `@` 搜索工单/会话；支持 `@R3/A`、`@session:<id>`；选中后插入引用 chip，不靠文本匹配。
+- **最近对象快捷入口**：最近 3 个对象 + 状态，一键绑定。
+- **发送后**：chip 变成消息头；悬停显示规范引用；点开可看解析依据。
+- **改投 / 撤销**：发送后短窗口内（默认 10 秒，或消息尚未送达前）提供「改投 / 撤销」；已送达则给出「已送达，无法静默撤回」并提供转发/补偿，不假装撤回。
+- **对象已完成 / 已替换**：发送前 chip 警告「B 已交付，将发给当前 worker 或另开工单？」；发送后若 worker 被替换，回执注明「已转给当前 worker（替换了 X）」；对象已完结则 `parked` 并给选项。
+
+#### 7.6.6 消息包与审计
+
+```json
+{
+  "message_id": "message:...",
+  "target_ref": { "kind": "ticket", "id": "..." },
+  "source_ref": { "kind": "person", "id": "local" },
+  "resolution_confidence": "exact | high | low | none",
+  "resolution_basis": "explicit | at_mention | focus | recent | qualified | model | user_selected",
+  "resolution": {
+    "candidates": [{ "ref": "...", "name": "...", "status": "..." }],
+    "model": "cheap-parser@..."
+  },
+  "caused_by": { "kind": "message", "id": "..." },
+  "supersedes": null
+}
+```
+
+- `target_ref` 是路由依据；`source_ref` 是发送者（本机人为 `person:local`，其他为对应引用）。
+- `resolution_confidence` / `resolution_basis` / `resolution.candidates` 随消息持久化；审计回放能看到当时有哪些候选、为什么选它。
+- `low` / `none` 的消息**永不进入发送队列**；只作为澄清会话存在。
+- 用户改选后 `basis=user_selected`，覆盖原解析；原候选保留在审计里。
+
+#### 7.6.7 验收（聊天框作为非代码交付项）
+
+以下场景全部通过，才算聊天框指代能力交付：
+
+1. pane 里只有一张运行中的票，输入「继续」→ chip 指向该票；发送后消息带 `target_ref`，主 Agent 未被唤醒。
+2. pane 里有两张活跃票，输入「它」→ 出现候选，不发送；点选后才发送。
+3. 最近只有一个对象时「刚才那个」→ 直接绑定；有两个 → 澄清。
+4. 输入 `@R3/A` 或从 `@` 补全选择 → 精确绑定跨需求 key，不混淆同名。
+5. 轻量模型低置信度 → 澄清，不执行；模型不可用时同样澄清。
+6. 发送前点 chip 改目标 → 消息发往新目标，审计记录 `user_selected`。
+7. 发送后 10 秒内撤销 → 未送达则取消；已送达则明确提示，不静默撤回。
+8. 目标已完成 / 被替换 → 发送前警告；发送后回执注明当前 worker 或 `parked`。
+9. 任意一条已发送消息都能用 `target_ref`/`source_ref`/`resolution` 回放，回答「为什么发给它」。
+
+| 指标 | 定义 | 目标 |
+| --- | --- | --- |
+| `composer_resolution_coverage` | 发送前已解析出唯一目标的消息占比 | ≥95% |
+| `clarify_rate` | 需要澄清的消息占比 | ≤10%（歧义真实存在时允许更高） |
+| `wrong_target_rate` | 发错对象的比例 | 0 |
+| `resolution_latency` | 从停止输入到 chip 出现的 p95 | <500 ms（确定性）/ <2 s（模型） |
+| `model_resolution_share` | 需要轻量模型的消息占比 | ≤15% |
+| `undo_rate` | 发送后改投/撤销的比例 | 观测项，异常升高说明候选策略有问题 |
+
+#### 7.6.8 反模式
+
+- 发送后让主 Agent 去猜「它」。
+- 低置信度先发给「最像的」再补救。
+- 每条「继续」都唤醒主 Agent 或调用大模型。
+- 解析 chip 可选/隐藏，用户不知道发给了谁。
+- 没有改投/撤销入口，或已送达还假装能撤回。
+- 忽略「已完成/已替换」状态，把消息发给旧 worker。
+- 把候选列表藏起来，只给一个「请明确对象」的空反问。
+
+### 7.7 对话路由
+
+| 对话 | 默认绑定 | 跨对象 | worker 忙时 | 回执 |
+| --- | --- | --- | --- | --- |
+| 人 → 大脑 | 当前 focus requirement；无 focus 则大脑全局 | 必须显式选需求/工单 | 大脑忙：排队到回合结束（现有） | `message_id` + `target_ref` + `delivery` + `resolution` |
+| 人 → worker | composer 预览/选中的 ticket + 当前 worker session | 必须显式选 ticket/需求 | **steer（支持时）否则排队** | `message_id` + `target_ref` + `delivery` + `apply_at` + `resolution` |
+| 大脑 → worker | ticket 引用；系统解析当前 session | 必须显式 ticket 引用 | steer / 排队 | 同上；替换时带 `replaces_session` |
+| 大脑 → 人 | requirement（交付卡） | 不适用 | 不适用 | 卡片版本 |
+| 人 → 审批 | approval / ticket | 必须显式 | 立即 | 决定回执 |
+| 检查者 → 大脑 | check ticket / condition | 不适用 | 不适用 | 证据引用 |
+
+Composer 的解析结果直接成为消息的 `target_ref`；路由**不再二次解析**。低置信度/未确定的消息不进入路由，只在聊天框里澄清。
+
+**busy worker 的消息语义（核心修复）**：
+
+- 人对 worker 发消息**永不返回 409**；立即返回确认：
+  `{ message_id, target_ref, delivery: "steered" | "queued" | "delivered" | "parked", apply_at?, replaces_session? }`
+- 客户端支持 steer → 插入当前回合；不支持 → 排队到下一回合；会话已停 → `parked`，提示「可重启/换端点后续发」，消息保留。
+- 消息**先落库再投递**；相同 `message_id` 重试返回同一确认（幂等）；worker 替换后，ticket 绑定的消息重新投给当前 worker，内容不改。
+- 若用户明确选的是旧 worker 会话，提示并给两个选项：「发给当前 worker」或「只查看旧会话」；不静默改投。
+- 主 Agent **不被要求转述或代发**人的消息；它只看到「人已直接发给 B」的事件，避免重复。
+
+### 7.8 用户可见的指代
+
+- 默认只显示**对象名称 + 状态**，不显示 UUID：
+  `关于：积分零头 9 折 › B 后端接口 · 运行中`
+- 详情可展开：点名称打开对象；UUID/规范引用只在「复制引用」或调试视图出现。
+- 跨对象对话在消息头显示两个对象：
+  `关于：R1/B 的结论 → R2/D 的实现`
+- 歧义时不猜：直接列候选（名称 + 状态 + 需求），让人点选；不写「哪张票？」这种反问。
+- 交付卡首行是「对象名 + 状态 + 可用范围」，而不是 ID 或长标题（见 §11）。
+- 手机端使用同样的面包屑；长标题截断时保留需求短名 + ticket key，保证可区分。
+
+### 7.9 与现有实现的映射与缺口
+
+| 能力 | 现状 | 本设计要求 |
+| --- | --- | --- |
+| 稳定 ID | requirement/ticket/session/report 已有 UUID/整数 id | 增加规范引用与 `condition_id`、`evidence_id`、`operation_id` |
+| 父子 | 外键已存在 | 事件信封显式带 refs，不再靠查询推导 |
+| worker 替换 | `ticket.restarts[]` 已有 | 增加 `replaces` 边；消息/汇报按 ticket 绑定 |
+| 汇报归属 | report → session → ticket 查询 | report 信封带 `target_ref`/`source_ref`；旧汇报标 `superseded` |
+| 证据绑定 | `Acceptance.verifier`、`output` | `evidence` 表 + `condition_id` + `supersedes` |
+| 对话焦点 | UI 有选中工单，无持久 focus | 会话级 `focus` + `recent_refs`；消息带 `binding_source` |
+| busy 消息 | `message` 非 idle 返回 409（review 已指出） | steer/排队 + 确认 + 幂等；不再 409 |
+| 聊天框指代 | 只有选中工单/文本发送，无候选与预览 | Composer Reference Resolution：确定性候选、预览 chip、`@`、改投/撤销 |
+| 外部操作 | 只有 ticket + 文字 | `operation` 对象 + 回执 + 回读 |
+| 歧义处理 | 主 Agent 自行 `list/get` 猜 | 解析器返回候选；模型不得猜 |
+
+### 7.10 对象模型自身的验收与指标
+
+对象/指代是核心产品能力，必须独立验收，而不是只验收交付流程。
+
+| 指标 | 定义 | 目标 |
+| --- | --- | --- |
+| `ref_coverage` | 带 `target_ref`/`source_ref` 的内部事件占比 | 100% |
+| `misroute_rate` | 发错对象的比例（回放 + 线上） | 0 |
+| `unresolved_ref_rate` | 无法解析且未返回候选的比例 | <2%，且必须返回候选 |
+| `message_loss_rate` | 已确认但未送达的 worker 消息比例 | 0 |
+| `restatement_rate` | 主 Agent 因指代不清而重述/重问的比例 | <5% |
+| `time_to_bind` | 从发送到绑定正确对象的耗时 p95 | <2 秒 |
+
+验收场景（必须全部通过）：
+
+1. 两个需求各有一张 key 为 `A` 的工单：不带需求限定的「A」返回候选，不投递。
+2. worker 运行中收到消息：返回 `steered` 或 `queued` 确认，最终送达；无 409、无丢失。
+3. worker 在消息排队期间被 `restart`：消息仍投给新 worker，回执带 `replaces_session`。
+4. 用户说「刚才那个任务」且 recent 有 2 个对象：返回候选，不猜。
+5. 旧 worker 的 `ready` 在替换后才到：归属原 ticket，标 `superseded`，不覆盖新状态。
+6. 跨需求引用：必须显式选择两个对象，事件里有两个 refs 或明确的 `caused_by`。
+7. 对象归档/取消后：引用可解析到终态，不静默改投。
+
+Composer 的 9 个验收场景见 §7.6.7；两组场景一起构成「对象/指代」能力的验收，不能只做后端引用而跳过聊天框。
+
+### 7.11 反模式
+
+- 让模型从「它 / 这张票 / 刚才那个」里推断对象。
+- 只用 `ticket.key` 路由（跨需求必错）。
+- 只用 session 路由，不带 ticket（替换后断链）。
+- worker 忙就返回「等回合结束」，让用户/主 Agent 重试。
+- 消息只存在内存队列，进程重启即丢。
+- 用新的 ticket 表示「同一个活换了个 worker」。
+- 界面上暴露 UUID，或只显示标题导致同名无法区分。
+- 主 Agent 用「我已经转告它了」代替直接路由与回执。
+
+## 8. 信息流：事件 → 决策 → 卡片
+
+### 8.1 worker → 调度器：结构化短事件
 
 worker 仍用 `tendly_report`，但事件在进入收件箱前被规范化为信封：
 
 ```json
 {
-  "v": 1,
+  "event_id": "event:01J...",
   "kind": "ticket_event",
   "at": "2026-12-04T17:20:00Z",
-  "requirement": "R",
-  "ticket": "B",
+  "target_ref": { "kind": "ticket", "id": "..." },
+  "source_ref": { "kind": "session", "id": "..." },
+  "caused_by": { "kind": "condition", "id": "..." },
+  "supersedes": { "kind": "report", "id": "..." },
+  "correlation_id": "requirement:...",
   "state": "ready",
   "needs": "person | brain | none",
   "decision": "accept | replan | answer | approve | restart | escalate | deliver | none",
   "one_line": "接口已实现并通过单测；待 smoke",
-  "evidence": ["ev_01J..."],
+  "evidence": ["evidence:..."],
   "unknown": ["D6"],
   "question": null,
   "since": "2026-12-04T17:05:00Z"
@@ -699,11 +1070,13 @@ worker 仍用 `tendly_report`，但事件在进入收件箱前被规范化为信
 - 信封由 **Tendly 生成**，不是 worker 自由文本；worker 的 `detail` 永不直接进收件箱。
 - 同一工单的多条 `progress` 只保留最新一条，且只在同批有终态事件时附带（现有折叠逻辑延续）。
 - 信封必须能回答「需要谁做什么」，否则不投递。
+- `target_ref` / `source_ref` / `caused_by` / `supersedes` 的语义与必填规则见 §7.4；缺引用的事件不进入收件箱。
 
-### 7.2 唤醒矩阵（谁真的需要被叫醒）
+### 8.2 唤醒矩阵（谁真的需要被叫醒）
 
 | 事件 | 写账本 | 唤醒大脑 | 人的队列 | 载荷 |
 | --- | --- | --- | --- | --- |
+| 人对 worker 的消息（composer 解析后） | 是 | **否**（直接路由） | 否 | `message_id` + `target_ref` + `resolution` |
 | `progress` | 是 | **否** | 否（工单行可见） | 最新一行折叠 |
 | `no_action` | 是 | 否 | 否 | — |
 | `waiting`（无提问） | 是 | 否 | 是（等待/处理） | 状态摘要 |
@@ -726,9 +1099,9 @@ worker 仍用 `tendly_report`，但事件在进入收件箱前被规范化为信
 - **「需要人」不再等于「需要大脑」**。只剩 `person` 验收的 `ready` 不唤醒大脑，直接进人的「等你处理」；人接受后账本自动交付并唤起下游。这是减少无谓唤醒的最大一项。
 - **检查通过不唤醒**；只有检查失败/不确定才唤醒。
 - 需求完成只唤醒**一次**，带上预制交付卡；主 Agent 不再从零汇总。
-- 唤醒次数可观测（§11），并按需求类型设预算。
+- 唤醒次数可观测（§12），并按需求类型设预算。
 
-### 7.3 收件箱摘要格式
+### 8.3 收件箱摘要格式
 
 给主 Agent 的消息不是 worker 原文拼接，而是「决定清单」：
 
@@ -745,9 +1118,9 @@ Tendly: 2 件事需要你决定。工单、证据与输出在账本里，不要�
 - 每条必须给出「建议动作」与「证据引用」，否则不算可决策事件。
 - 同一需求同批最多 5 条；更多时折叠成「还有 N 条，见需求页」。
 
-### 7.4 主 Agent → 用户：交付卡与消息
+### 8.4 主 Agent → 用户：交付卡与消息
 
-固定字段（详见 §10）：
+固定字段（详见 §11）：
 
 ```text
 结论：<一句话>
@@ -762,7 +1135,7 @@ Tendly: 2 件事需要你决定。工单、证据与输出在账本里，不要�
 
 消息预算：卡片由界面渲染；聊天里主 Agent 最多 2 行补充（风险/建议），不得重复卡片字段。多个 worker 的 progress 绝不进入用户消息。
 
-### 7.5 示例：不合格 vs 合格
+### 8.5 示例：不合格 vs 合格
 
 **不合格（转述 + 无证据）**
 
@@ -786,7 +1159,7 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 —— 建议先观察 1 小时错误率再决定是否上生产。
 ```
 
-### 7.6 用户提问与升级
+### 8.6 用户提问与升级
 
 - 主 Agent 提问必须带：**问题、为什么现在问、可选项、默认建议、不回答的后果**。
 - 一个问题只问一次；答案进入决策日志（有作用域），同类问题不再重复问。
@@ -794,9 +1167,9 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 
 ---
 
-## 8. 持久化的「全局」边界
+## 9. 持久化的「全局」边界
 
-### 8.1 五层作用域
+### 9.1 五层作用域
 
 | 层 | 生命期 | 典型内容 | 谁能读 |
 | --- | --- | --- | --- |
@@ -806,7 +1179,7 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 | **requirement** | 需求生命期 + 审计期 | 目标、假设、需求内决策、契约、证据、交付卡、限制 | 该 brain + 人 |
 | **ticket / session** | 工单生命期 | 任务、汇报、命令输出、diff、截图 | 该 brain + 人 + 检查者 |
 
-### 8.2 分类表
+### 9.2 分类表
 
 | 内容 | 作用域 | 写入者 | 确认者 | 失效/复审 | 存储 |
 | --- | --- | --- | --- | --- | --- |
@@ -815,15 +1188,18 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 | 发布/回滚约束（「生产必须两人确认」「回滚用 build N-1」） | global 或 workspace | 人 | **人** | 环境变更时复审 | `notes` / `brief` |
 | 环境坑（跳板机网络、缺 OSS 凭证、corepack） | workspace | brain 提议/人 | **人**（推断需确认） | 环境变更或 90 天 | `brief` / `notes(kind=pitfall)` |
 | 仓库约定、构建/验证命令 | workspace | 人/brain | 人（首次） | 命令失效时 | `workspace_brief`（在途） |
-| 能力（能否部署、只读权限、浏览器） | workspace / environment | Tendly probe / 人 | 人 | 见 §9 新鲜度 | `capabilities` 新表 |
+| 能力（能否部署、只读权限、浏览器） | workspace / environment | Tendly probe / 人 | 人 | 见 §10 新鲜度 | `capabilities` 新表 |
 | 需求内决策与假设 | requirement | brain | 人（改变范围/验收时） | 需求结束；保留审计 | `notes(requirement_id)` 或 requirement JSON |
 | 契约（profile、维度、检查计划） | requirement | brain | **人（批准计划）** | 批准后冻结；变更需批准 | `requirements.delivery` JSON |
 | 证据（命令、文件、review、回读） | ticket/requirement | Tendly/检查者 | 规则判定 | 主体变化/TTL | `acceptance_evidence` 新表 + 脱敏产物 |
 | 交付卡 | requirement | Tendly 生成 | 人阅读 | 证据失效时标 `stale` | requirement JSON + 只读快照 |
+| 对话焦点与最近对象 | conversation / pane | UI / 系统 | — | 会话结束或 7 天 | `conversation_focus` |
+| 消息与投递回执 | ticket / conversation | 人 / 主 Agent / 系统 | — | 送达 + 审计期 | `messages` |
+| 对象引用与 tombstone | 全局 | 系统 | — | 对象生命期 | refs / tombstone |
 | 临时测试账号/数据 | **session / ephemeral** | worker | — | 会话结束即废弃 | **不持久化** |
 | token / 密码 / Cookie / 私钥 | **绝不** | — | — | — | **不写入任何表、日志、事件、报告** |
 
-### 8.3 跨需求可复用 vs 只能限定
+### 9.3 跨需求可复用 vs 只能限定
 
 **可跨需求复用（需人确认或已有证据）**
 
@@ -839,6 +1215,7 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 - 需求内证据与交付卡（不能拿去证明另一个需求可用）。
 - 仓库特定的临时绕行（例如「这次先跳过 X，等 Y 修好」）。
 - 某个分支/构建的验证结果（绑定 SHA，不可跨版本复用）。
+- 对话焦点、最近对象与消息队列只属于当前会话/工单；不跨会话、不跨大脑复用。
 
 **绝不能持久化**
 
@@ -849,7 +1226,7 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 - 模型自评的可靠性（「我觉得没问题」）当作事实。
 - 原始大段日志/输出中的敏感内容；只保留脱敏摘要与可追溯引用。
 
-### 8.4 与现有 notes / workspace brief 的关系
+### 9.4 与现有 notes / workspace brief 的关系
 
 | 现有机制 | 本设计中的角色 | 需要补什么 |
 | --- | --- | --- |
@@ -862,7 +1239,7 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 
 结论：**需要产品级 profile，但不需要一个新的「全局记忆库」**。profile = 代码模板 + preferences 默认值 + notes 决策；capability 单独建表，因为它需要证据、新鲜度和结构化查询。
 
-### 8.5 写入、确认与失效规则
+### 9.5 写入、确认与失效规则
 
 1. **决策/偏好/坑**：brain 可提议，`source=person` 必须由人确认；`confirmed_inference` 必须是人明确确认过的推断。未确认的只能留在 requirement 的假设里。
 2. **能力**：Tendly probe 或检查工单产生 `verified`；人可手工登记；brain 只能提议。过期自动降为 `unknown`，不静默沿用。
@@ -873,9 +1250,9 @@ A 说接口写完了，B 说前端也好了，C 说测试通过。
 
 ---
 
-## 9. 「全局/全能」的界定：capability registry 与置信度
+## 10. 「全局/全能」的界定：capability registry 与置信度
 
-### 9.1 系统能声称什么
+### 10.1 系统能声称什么
 
 > **Tendly 不是无限全能。它只在「已登记的能力 + 当前有效的证据 + 已授权的环境/数据范围」内，声称某个需求「可直接使用」。**
 
@@ -895,7 +1272,7 @@ usable(requirement) ⇔
 
 任何一项不满足，就只能输出 `partial_accepted`、`blocked` 或 `stale`，并在卡片上写明缺哪一项。
 
-### 9.2 capability registry
+### 10.2 capability registry
 
 **capability 是环境事实，不是模型能力。** 它回答「这台机器/这个工作区/这个环境现在能不能做 X」，而不是「模型会不会 X」。
 
@@ -924,7 +1301,7 @@ Capability {
 | 凭证存在性 | 「有 OSS 凭证」只记存在，不记值 | 人/probe | 24 小时 |
 | 文档发布 | 目标空间、权限、版本能力 | 人登记 + 回读 | 24 小时 |
 
-### 9.3 证据新鲜度（freshness）
+### 10.3 证据新鲜度（freshness）
 
 | 证据类型 | 失效条件 | 默认 TTL |
 | --- | --- | --- |
@@ -942,7 +1319,7 @@ Capability {
 - 续期只能通过重新产生证据，不能手动「续期」一个旧证据。
 - 证据过期不删除，保留审计与对比。
 
-### 9.4 置信度与 unknown
+### 10.4 置信度与 unknown
 
 | 置信度 | 来源 | 能否满足必需维度 | 卡片展示 |
 | --- | --- | --- | --- |
@@ -953,7 +1330,7 @@ Capability {
 
 `unknown` 不是错误，而是必须被看见的状态。禁止把它隐藏成「基本没问题」。
 
-### 9.5 升级阶梯（escalation）
+### 10.5 升级阶梯（escalation）
 
 | 级别 | 动作 | 成本 | 何时用 |
 | --- | --- | --- | --- |
@@ -967,7 +1344,7 @@ Capability {
 
 升级必须记录：触发原因、追加了什么、结果、是否改变档位。**不允许静默升级**（悄悄多派工单），也不允许静默降级。
 
-### 9.6 反模式：模型自行宣称可靠
+### 10.6 反模式：模型自行宣称可靠
 
 - 「我已经检查过了」但没有证据条目。
 - 从上一个需求的成功推断这次环境也可用（能力必须重新 probe/未过期）。
@@ -980,12 +1357,13 @@ Capability {
 
 ---
 
-## 10. UX 与交付格式
+## 11. UX 与交付格式
 
-### 10.1 交付卡字段（用户默认看到的东西）
+### 11.1 交付卡字段（用户默认看到的东西）
 
 | 字段 | 内容 | 来源 | 必填 | 长度预算 |
 | --- | --- | --- | --- | --- |
+| `object` | 对象名称 + 状态：需求 › 工单 · 状态；不显示 UUID | 账本 | 是 | 1 行 |
 | `conclusion` | 一句话结论：能不能用、用在哪 | 账本 + 主 Agent 一句话 | 是 | ≤120 字 |
 | `profile` / `class` | 轻量/标准/高风险；需求类型 | 契约 | 是 | 标签 |
 | `usable_scope` | 环境、人群、时效、前置条件 | 契约 + D5 | 是 | ≤3 行 |
@@ -999,14 +1377,16 @@ Capability {
 | `receipt` | 外部操作回执/单号 + 回读结果 | 回读证据 | 外部操作必填 | ≤2 行 |
 | `artifacts` | 文件/截图/报告入口 | 证据 | 可选 | 链接 |
 
-### 10.2 默认折叠与按需展开
+### 11.2 默认折叠与按需展开
 
 **默认（列表/聊天卡片）**
 
 ```text
-✓ 积分零头 9 折 · 可直接使用（测试环境）      [标准]
+✓ 积分零头 9 折（需求） · 可直接使用（测试环境）      [标准]
   证据 5/7 · 已知限制 2 · 回滚已验证 · 内部账号 7 天
 ```
+
+首行永远是**对象名称 + 状态**；工单卡片用「需求 › 工单 · 状态」，需求卡片用「需求名 · 状态」。UUID 只在「复制引用」或调试视图出现。
 
 **展开（点卡片）**
 
@@ -1017,7 +1397,7 @@ Capability {
 
 **聊天渠道**：只发「结论 + 置信度 + 1 行差异」，完整卡片留在需求页；除非用户明确要求展开。
 
-### 10.3 不同状态的卡片
+### 11.3 不同状态的卡片
 
 | 状态 | 卡片标题 | 必显内容 |
 | --- | --- | --- |
@@ -1028,7 +1408,7 @@ Capability {
 | `draft` | 草案（未开工） | 契约档位、预计检查、需要人批准 |
 | `withdrawn` | 已取消 | 保留的分支/worktree、未完成项 |
 
-### 10.4 非代码交付卡的额外字段
+### 11.4 非代码交付卡的额外字段
 
 | 类型 | 额外必显 |
 | --- | --- |
@@ -1038,16 +1418,18 @@ Capability {
 | `external_action` | 目标系统/对象 ID、回执/单号、回读结果、撤销方式、幂等说明 |
 | `product_decision` | 决策、理由、备选、影响面、确认人/时间、复审条件 |
 
-### 10.5 文案与交互规则
+### 11.5 文案与交互规则
 
 - 状态词固定：`可直接使用` / `部分可用` / `暂不可用` / `可能已失效`；不用「应该可以」「基本完成」。
 - `asserted` 固定显示「自述，未独立验证」；`unknown` 固定显示「未知」+ 原因。
 - 证据引用可点击；不把命令输出直接渲染在卡片里。
 - 卡片可复制为 Markdown（便于贴到飞书/工单），字段顺序固定。
+- 输入框上方常驻解析 chip；未确定时显示候选并禁用发送，不把「哪张票？」丢回给用户。
+- 消息头显示目标对象名称+状态；发送后短窗口可改投/撤销，已送达则明确说明。
 - 手机：卡片默认三行（结论、证据、限制），展开为全屏 sheet。
 - i18n：字段名走现有 i18n，不硬编码中文；`profile` 标签用「轻量 / 标准 / 高风险」。
 
-### 10.6 示例
+### 11.6 示例
 
 **调研（light）**
 
@@ -1084,9 +1466,9 @@ Capability {
 
 ---
 
-## 11. 性能目标与可观测指标
+## 12. 性能目标与可观测指标
 
-### 11.1 指标定义
+### 12.1 指标定义
 
 | 指标 | 定义 | 数据来源 | 现状 |
 | --- | --- | --- | --- |
@@ -1102,14 +1484,17 @@ Capability {
 | **W10 证据失效率** | 交付后 7 天内变 `stale` 的比例 | 交付卡 + 证据 | 未统计 |
 | **W11 假可用率** | 标 `usable` 后 7 天内发现回归/返工的比例 | 人工标注/回归单 | 未统计 |
 
-### 11.2 基线采集
+对象/指代的指标（`ref_coverage`、`misroute_rate`、`message_loss_rate`、`restatement_rate`、`time_to_bind`）定义在 §7.10，作为核心产品指标单独看，不和交付时长混在一起。
+Composer 的 `composer_resolution_coverage`、`clarify_rate`、`wrong_target_rate`、`resolution_latency`、`model_resolution_share`、`undo_rate` 定义在 §7.6.7，同样单独看。
+
+### 12.2 基线采集
 
 1. **历史回放**：从现有账本导出最近 10–20 个已完成需求（含工单、汇报、验收时间），计算 W2/W3/W6/W7/W8 的近似值；W1 只能从对话事件近似（brain 回合数）。
 2. **在线基线**：在指标埋点上线后，先只观测 2 周，不改行为，得到当前基线。
 3. **分组**：按需求类型（代码/UI/部署/调研/文档）与档位分组，避免平均值掩盖差异。
 4. **对照目标**：DeepSeek 报告的 p50 12.4 min / p95 15.7 min 是外部多任务实验，不可直接当 Tendly 目标；只作为「减少唤醒与等待有量级收益」的旁证。
 
-### 11.3 目标（初稿，需人确认）
+### 12.3 目标（初稿，需人确认）
 
 | 指标 | 目标 | 理由 |
 | --- | --- | --- |
@@ -1124,7 +1509,7 @@ Capability {
 | W9 | 标准档 ≤1 次升级；高风险 ≤3 次 | 风险触发而非默认全开 |
 | W11 | 假可用率 <5% | 质量护栏；高于此值说明证据或 review 失效 |
 
-### 11.4 护栏指标（不能为了快而牺牲）
+### 12.4 护栏指标（不能为了快而牺牲）
 
 - **假可用率**（W11）不得上升。
 - **人的覆盖/重开率**：因证据不足被人「仍然验收」的比例不得上升。
@@ -1132,7 +1517,7 @@ Capability {
 - **需求返工次数**：同一需求重新打开的次数。
 - **审批延迟**：人等待批准的时间（不因减少唤醒而变长）。
 
-### 11.5 埋点与存储
+### 12.5 埋点与存储
 
 - 新增 `brain_wakes(id, brain_session_id, requirement_id, at, kind, events, bytes, outcome)`：只记元数据，不记消息正文。
 - 交付卡写入 requirement JSON 时记录 `delivery.generated_at` / `state` / `profile`，作为 W6/W7 的时间戳。
@@ -1142,7 +1527,7 @@ Capability {
 
 ---
 
-## 12. 最小实现切分
+## 13. 最小实现切分
 
 原则：先把「契约 + 证据 + 卡片」做成账本的一部分，再改唤醒与 UI；每一步都可独立上线、可回退，不要求一次做完。
 
@@ -1157,6 +1542,8 @@ Capability {
 | **S6** | 非代码 profile 落地（research/doc/deploy/external/decision） | S0 模板 + S2 回读 + S3 检查模板 | S0–S3 | M |
 | **S7** | capability registry 与 probe | migration、`capabilities.rs`、`tendly_list`、notes/brief 去重 | S2 | M |
 | **S8** | 指标与基线 | `brain_wakes`、`GET /api/orchestrator/metrics`、离线脚本 | S4 | S–M |
+| **S9** | 对象引用与对话路由（refs/focus/queue/ack） | migration（message/operation/focus）、`orchestrator.rs`、`conversations`、`agent_sessions.rs`、UI 面包屑 | S1/S2（建议先于 S4 摘要改造） | M–L |
+| **S10** | Composer Reference Resolution（候选/chip/@/改投/撤销） | `apps/web` composer、`orchestrator.ts`、`conversations`、轻量解析器 | S9 | M |
 
 ### S0 领域模型与模板
 
@@ -1171,7 +1558,7 @@ Capability {
 - `tendly_ticket plan` 接受可选 `class`、`profile`、`side_effect`、`checks`、`rollback`；缺省由 S0 模板填；非法组合拒绝（例如 research + high_risk 需理由）。
 - 批准计划时冻结契约（`frozen_at`、`version`）；之后修改 profile/必需维度必须走人批准，并记决策日志。
 - `requirement_view` 暴露 `delivery`；`settle` 增加契约守卫（不满足 → 不能 `Done`）。
-- 兼容：无 `delivery` 的历史需求按 `legacy` 处理（见 §13）。
+- 兼容：无 `delivery` 的历史需求按 `legacy` 处理（见 §14）。
 
 ### S2 证据表与新鲜度
 
@@ -1193,13 +1580,13 @@ Capability {
 
 - `ReportState` 增加 `needs_brain()` 与 `needs_person()` 的区分；`persistence::ledger` 的收件箱查询按此过滤。
 - 只剩 `person` 条件的 `ready` 不投 brain；检查通过不投 brain；需求 `usable/partial` 只投一次交付事件。
-- 收件箱摘要按 §7.3 生成（一行 + 证据引用 + 建议动作），总长 ≤2 KiB。
+- 收件箱摘要按 §8.3 生成（一行 + 证据引用 + 建议动作），总长 ≤2 KiB。
 - 新增 `tendly_ticket action=deliver {requirement_id, note?}`：只允许在 `usable/partial_accepted` 时调用；`note` ≤2 行；不能改证据/状态/限制；返回生成后的卡片。
 - `BRAIN_INSTRUCTIONS` 更新：计划期可读、交付后不得自行核实；不复述；卡片字段由账本给。
 
 ### S5 交付卡 UI
 
-- `RequirementDetails.vue` 增加交付卡区域（折叠/展开），字段见 §10。
+- `RequirementDetails.vue` 增加交付卡区域（折叠/展开），字段见 §11。
 - `OrchestratorPane.vue` 的需求行显示 `usable/partial/stale` 徽标；`等你处理` 区分「验收」「决策」「回读确认」。
 - 聊天卡片复用现有事件折叠；交付卡作为系统卡 + 主 Agent 两行。
 - i18n、Markdown 复制、手机 sheet；空状态与 `legacy` 文案。
@@ -1213,7 +1600,7 @@ Capability {
 
 ### S7 capability registry
 
-- 新表 `capabilities`（见 §9.2）；写入只允许 Tendly probe、检查工单、人。
+- 新表 `capabilities`（见 §10.2）；写入只允许 Tendly probe、检查工单、人。
 - `tendly_list` 增加 `what=capabilities`（按 workspace/environment 过滤）。
 - 计划时把相关能力注入 brain 的任务说明；能力 `unknown/unavailable` 时禁止把该维度标为 `verified`。
 - 与 `workspace_brief` 去重：brief 写「怎么做」，capability 写「现在能不能」。
@@ -1222,7 +1609,25 @@ Capability {
 
 - `brain_wakes` 表 + `GET /api/orchestrator/metrics`；W6/W7 直接从账本算；W8 从 `tickets.kind` + token 统计。
 - 离线脚本算 W4（3-gram 重合），不进入运行时。
-- 灰度期只观测，不改行为；基线稳定后再启用 §11.3 的目标。
+- 灰度期只观测，不改行为；基线稳定后再启用 §12.3 的目标。
+
+### S9 对象引用与对话路由
+
+- 在 API / MCP 边界引入 `Ref { kind, id }` 与 `Envelope`（`target_ref`、`source_ref`、`caused_by`、`supersedes`、`replaces`）；旧数据由外键派生并标 `refs_derived`。
+- 新增 `condition_id`、`evidence`、`operation`、`message` 表/列；`message` 先落库再投递，按 `message_id` 幂等。
+- 会话级 `focus`（requirement/ticket/session）与 `recent_refs`（最近 3 个）；解析器按 §7.5 顺序，歧义返回候选，不猜。
+- `conversations` 路由：人对 worker 永不 409；支持 steer 则插入，否则排队；会话停止则 `parked` 并保留；worker 替换后按 ticket 重新投递，回执带 `replaces_session`。
+- UI：面包屑/绑定芯片、跨对象选择器、候选列表；默认只显示名称+状态。
+- 测试：跨需求同名 key、busy/steer/queue、restart 中排队、旧 worker 迟到汇报、归档对象引用。
+
+### S10 Composer Reference Resolution
+
+- 候选构建：pane 焦点、最近显式提及、最近活跃对象（≤3）、类型/状态；不依赖模型即可确定唯一目标。
+- 轻量解析器：只在候选为空/冲突/新别名时调用；严格 schema、只能选候选、超时降级为澄清；不接工具、不唤醒主 Agent。
+- UI：输入框上方预览 chip、`@ticket`/`@session` 补全、最近对象快捷入口、候选澄清、改目标/撤销窗口。
+- 消息包增加 `resolution_confidence` / `resolution_basis` / `candidates`；持久化后可回放。
+- 完成/替换提示：发送前警告，发送后回执注明当前 worker 或 `parked`。
+- 测试：§7.6.7 的 9 个场景 + 轻量解析器缺失/超时/低置信度降级。
 
 ### 与在途分支的衔接
 
@@ -1232,9 +1637,9 @@ Capability {
 
 ---
 
-## 13. 测试与迁移计划
+## 14. 测试与迁移计划
 
-### 13.1 测试矩阵
+### 14.1 测试矩阵
 
 | 层 | 测试 | 覆盖点 |
 | --- | --- | --- |
@@ -1245,6 +1650,8 @@ Capability {
 | 账本 API | 证据判定 | 命令通过/失败、review 跳过/blocking、person、回读不一致 |
 | 账本 API | 守卫 | unknown/skipped/stale 不能 usable；partial 需人确认；stale 不改 Done 但卡片标失效 |
 | 调度 API | 唤醒矩阵 | 只有 person 的 ready 不唤醒；检查通过不唤醒；需求完成只唤醒一次 |
+| 对象/路由 | 引用与对话路由 | 同名 ticket 候选；跨对象显式选择；busy steer/queue；restart 中排队；旧 worker 迟到汇报 |
+| Composer | 指代解析 | 「继续/它/刚才那个」；候选冲突；`@` 跨需求；chip 改目标；撤销；完成/替换提示 |
 | 调度 API | 摘要预算 | 收件箱 ≤2 KiB、单条 ≤2 行、无 detail 全文 |
 | 调度 API | 交付动作 | `deliver` 只在终态可用；`note` ≤2 行；不能改字段 |
 | 安全 | 凭证/账号/临时数据 | 不落表、不进事件、不进卡片；回读产物脱敏 |
@@ -1253,7 +1660,7 @@ Capability {
 | 端到端 | 三档各一条 | light 调研 0 检查；standard 代码 1 检查；high 部署含回读+回滚 |
 | 指标 | 计算 | W1/W2/W3/W6/W7 从账本可复现；W4 脚本稳定 |
 
-### 13.2 迁移与回填
+### 14.2 迁移与回填
 
 1. **加列/加表，不破坏现有行**：`requirements.delivery`、`tickets.kind/covers`、`acceptance_evidence`、`capabilities`、`brain_wakes`。
 2. **历史需求**：`delivery.state = legacy_done`（若原 `Done`），`profile = legacy`；卡片显示「历史交付，证据不完整」，不追溯标 `usable`。
@@ -1262,8 +1669,9 @@ Capability {
 5. **schema 版本**：在途 mem-brief 已占用 `0035`；本设计的迁移从下一个可用编号开始，合并时按实际顺序重排；同步更新归档迁移测试的版本断言。
 6. **API 兼容**：新增字段均为可选/只读；旧前端忽略；`GET /api/orchestrator/requirements/:id` 保持原有字段不变，新增 `delivery` 与 `evidence`。
 7. **回滚**：功能开关关闭后，契约字段与证据表保留但不再参与判定；`tickets.kind` 默认 `implementation`，旧逻辑按实现票处理；无数据删除。
+8. **对象引用**：新增 `condition_id`、`evidence`、`operation`、`message`、`conversation_focus`；`message` 保存 `resolution_confidence`、`resolution_basis`、候选与模型标识；旧 report/acceptance 由外键派生 `target_ref`/`source_ref` 并标 `refs_derived`；归档对象保留 tombstone，引用可解析。
 
-### 13.3 灰度与开关
+### 14.3 灰度与开关
 
 | 开关 | 默认 | 作用 |
 | --- | --- | --- |
@@ -1275,15 +1683,15 @@ Capability {
 
 灰度顺序：卡片只读展示 → 证据绑定 → 检查工单（仅 standard/high）→ 唤醒调整 → 非代码 profile → 能力探测。
 
-### 13.4 文档与验收
+### 14.4 文档与验收
 
 - 更新 `docs/super-agent.md`（角色、验收、交付卡、profile）、`docs/agent-tools.md`（`tendly_ticket deliver`、`tendly_list capabilities`）、`docs/api.md`（新增字段/路由）。
 - 本文档作为设计依据；实现完成前不修改 `docs/super-agent.md` 的「已实现」表述。
-- 验收本设计：三档各一条真实需求走通；调研类需求 0 检查工单且卡片可引用；部署类需求含回读+回滚；唤醒指标达到 §11.3 初稿。
+- 验收本设计：三档各一条真实需求走通；调研类需求 0 检查工单且卡片可引用；部署类需求含回读+回滚；对象模型 §7.10 的 7 个场景与聊天框 §7.6.7 的 9 个场景全部通过；唤醒指标达到 §12.3 初稿。
 
 ---
 
-## 14. 必须由用户确认的产品决策
+## 15. 必须由用户确认的产品决策
 
 | 编号 | 决策 | 推荐 | 备选 | 影响 |
 | --- | --- | --- | --- | --- |
@@ -1300,14 +1708,21 @@ Capability {
 | **D11** | capability 的写入/确认权 | **Tendly probe/检查工单产生；人可登记；brain 只能提议** | brain 可直接写 | 防模型自宣能力 |
 | **D12** | `partial_accepted` 的语义 | **人明确接受限制才算；记 manual + 原因 + D7；不等于 usable** | 允许主 Agent 自行标部分可用 | 质量口径 |
 | **D13** | 交付后证据失效如何处理 | **卡片标 `stale` + 一键重核；不自动改回 active** | 自动重开需求 | 审计 vs 打扰 |
-| **D14** | 指标目标与基线采集 | **先只观测 2 周，再确认 §11.3 目标；只本地统计** | 直接设目标 | 目标合理性 |
+| **D14** | 指标目标与基线采集 | **先只观测 2 周，再确认 §12.3 目标；只本地统计** | 直接设目标 | 目标合理性 |
 | **D15** | 历史需求如何呈现 | **标 `legacy`，不追溯 usable，不重算完成度** | 回填证据并重判 | 数据可信度 |
+| **D16** | 内部事件是否强制携带对象引用 | **强制 `target_ref`/`source_ref`；检查/证据/审批/外部操作/交付卡另需 `caused_by`；信息替代用 `supersedes`** | 允许纯文字事件 | 决定错发与审计能力 |
+| **D17** | 指代解析与歧义处理 | **系统解析：ID > 限定 key > focus > recent；不唯一返回候选，模型不得猜** | 模型从上下文推断 | 决定「它/这张票」是否可靠 |
+| **D18** | 对话默认绑定与跨对象引用 | **人→大脑默认当前 requirement；人→worker 默认 ticket+当前 session；跨对象必须显式选择** | 全部按最近消息推断 | 决定消息准确率与操作步骤 |
+| **D19** | busy worker 消息语义 | **永不 409；steer 优先，否则排队/park；立即回执、幂等、替换后续投** | 保留 409 + 重试 | 决定丢消息与主 Agent 重述 |
+| **D20** | 用户可见对象标识 | **默认名称+状态；UUID 仅复制/调试；同名必须列候选** | 显示 UUID 或只显示标题 | 决定可读性与可区分性 |
+| **D21** | 聊天框指代解析策略 | **确定性优先（pane/显式提及/最近活跃/类型状态）；仅必要时用轻量模型；不唤醒主 Agent；低置信度先澄清** | 每条消息都让主 Agent 解析；或直接按最近对象发送 | 决定错发率与主 Agent 负担 |
+| **D22** | 聊天框解析 UI 是否强制 | **强制预览 chip + `@`/最近对象 + 改目标/撤销；完成/替换必须提示** | 解析隐藏在发送后；或只做后端 | 决定用户是否知道发给了谁 |
 
-> 建议先确认 D1–D5、D8、D12：它们决定契约形态、默认成本与主 Agent 行为；其余可在实现前逐项确认。
+> 建议先确认 D1–D5、D8、D12、D16–D22：它们决定契约形态、默认成本与主 Agent 行为；其余可在实现前逐项确认。
 
 ---
 
-## 15. 未解决问题与非目标
+## 16. 未解决问题与非目标
 
 **未解决**
 
@@ -1319,6 +1734,7 @@ Capability {
 - 长期记忆：仍不做向量检索；notes/brief/capability 的容量与噪音需要观察。
 - 证据产物的保留期与磁盘占用：需要与 `.tendly-files` 清理策略一起定。
 - 非代码需求「可用」的时效：调研结论可能几周后过期，TTL 需按类型配置。
+- Composer 轻量解析的准确率与成本：优先确定性候选，模型只在歧义时兜底；需要持续观察误选率、澄清率与模型调用占比。
 
 **非目标（再次明确）**
 
@@ -1338,6 +1754,7 @@ Capability {
 | 完成度、关键路径、settle | `crates/server/src/orchestrator.rs`（`progress`、`critical_path`、`settle`） |
 | 条件判定、命令执行、review/verifier | `crates/server/src/orchestrator.rs`（`evaluate_ticket`、`evaluate_requirement`）、`crates/server/src/verifier.rs` |
 | 唤醒矩阵、收件箱、摘要 | `crates/server/src/scheduler.rs`（`deliver`、`reports_message_with_failures`、`decision`） |
+| 对象引用/对话路由 | `crates/server/src/agent_sessions.rs`、`crates/server/src/conversations/commands.rs`、`crates/persistence/src/conversations.rs`；选择态在 `OrchestratorPane.vue` |
 | 待投递查询 | `crates/persistence/src/ledger.rs` |
 | 角色与提示 | `crates/server/src/agent_roles.rs` |
 | notes / brief | `crates/server/src/notes.rs`、`crates/persistence/src/notes.rs`；brief 在途 `tendly-mem-brief` |
