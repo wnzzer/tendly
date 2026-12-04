@@ -124,3 +124,67 @@ fn a_session_page_filters_counts_and_continues_where_it_stopped() {
     let every = store.list_sessions(Some(here.id)).unwrap();
     assert_eq!(every.len(), 4);
 }
+
+#[test]
+fn title_and_preview_matches_must_satisfy_the_other_session_filters() {
+    let fixture = TempProfileDatabase::new();
+    let store = Store::open(&fixture.path).unwrap();
+    let here = store.create_workspace("here", "/fixture/here").unwrap();
+    let elsewhere = store
+        .create_workspace("elsewhere", "/fixture/elsewhere")
+        .unwrap();
+    let title_match = store
+        .create_session(here.id, ProviderKind::Codex, "Fix the API")
+        .unwrap();
+    store
+        .set_session_status(title_match.id, SessionStatus::Running)
+        .unwrap();
+    let mut preview_matches = Vec::new();
+    for (workspace, status, archived) in [
+        (here.id, SessionStatus::Running, false),
+        (elsewhere.id, SessionStatus::Running, false),
+        (here.id, SessionStatus::Running, true),
+        (here.id, SessionStatus::Stopped, false),
+    ] {
+        let session = store
+            .create_session(workspace, ProviderKind::Codex, "Maintenance")
+            .unwrap();
+        store
+            .update_session_title(session.id, "Maintenance")
+            .unwrap();
+        store
+            .append_conversation_event(
+                session.id,
+                serde_json::json!({"type":"message","role":"user","text":"Fix the API"}),
+            )
+            .unwrap();
+        store.set_session_status(session.id, status).unwrap();
+        store.set_session_archived(session.id, archived).unwrap();
+        preview_matches.push(session.id);
+    }
+
+    let query = SessionQuery {
+        workspace: Some(here.id),
+        status: Some(SessionStatus::Running),
+        matching: Some("API".into()),
+        ..SessionQuery::default()
+    };
+    let page = store.query_sessions(&query).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.sessions.len(), 2);
+    assert!(page.sessions.iter().any(|row| row.id == title_match.id));
+    assert!(page.sessions.iter().any(|row| {
+        row.id == preview_matches[0]
+            && row.title == "Maintenance"
+            && row.preview.as_deref() == Some("Fix the API")
+    }));
+
+    let future = store
+        .query_sessions(&SessionQuery {
+            since: Some(Utc::now() + chrono::Duration::hours(1)),
+            ..query
+        })
+        .unwrap();
+    assert_eq!(future.total, 0);
+    assert!(future.sessions.is_empty());
+}

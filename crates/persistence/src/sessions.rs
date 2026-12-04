@@ -323,7 +323,7 @@ impl Store {
             // `lower` folds ASCII only, which is what a title search needs;
             // the preview is the person's last line, one more way to find it.
             clauses.push(
-                "instr(lower(title), lower(?))>0 OR instr(lower(COALESCE(preview,'')), lower(?))>0",
+                "(instr(lower(title), lower(?))>0 OR instr(lower(COALESCE(preview,'')), lower(?))>0)",
             );
             arguments.push(SqlValue::Text(matching.clone()));
             arguments.push(SqlValue::Text(matching.clone()));
