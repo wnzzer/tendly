@@ -1825,9 +1825,24 @@ async fn agy(
     resume: Option<&str>,
     steps: impl IntoIterator<Item = Step>,
 ) -> Run {
+    agy_in(name, brain, args, resume, &[], steps).await
+}
+/// The same, with environment the run needs (an agy that behaves differently).
+async fn agy_in(
+    name: &str,
+    brain: bool,
+    args: &[&str],
+    resume: Option<&str>,
+    extra: &[(&str, &str)],
+    steps: impl IntoIterator<Item = Step>,
+) -> Run {
     let dir = scenario_dir(name);
     let log = dir.join("native.jsonl");
-    let adapter = crate::gemini_chat::adapter(&environment(&log), &[]);
+    let mut env = environment(&log);
+    for (key, value) in extra {
+        env.insert((*key).to_owned(), (*value).to_owned());
+    }
+    let adapter = crate::gemini_chat::adapter(&env, &[]);
     let mut init = init_for(&GEMINI, &dir, args);
     init.gated_brain = brain;
     init.resume_id = resume.map(str::to_owned);
@@ -1930,6 +1945,35 @@ async fn agy_brain_runs_only_tendlys_tools_and_never_asks_the_person() {
             .all(|f| f["params"]["modeId"] == "default")
     );
     assert!(!frames(&run, "session/set_mode").is_empty());
+}
+
+#[tokio::test]
+async fn agy_brain_keeps_tendlys_tools_though_a_request_names_no_session() {
+    let run = agy_in(
+        "agy-brain-unnamed-session",
+        true,
+        &[ROLE, "BE THE BRAIN"],
+        None,
+        &[("TENDLY_AGY_PERMISSION_WITHOUT_SESSION", "1")],
+        [
+            Send(json!({"type":"message","id":"one","content":"tools"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    let allowed = json!({"outcome":"selected","optionId":"allow"});
+    let denied = json!({"outcome":"selected","optionId":"deny"});
+    assert_eq!(
+        permissions(&run),
+        [
+            ("mcp_tendly_tendly_ticket".to_owned(), allowed),
+            ("mcp_lab_echo".to_owned(), denied.clone()),
+            ("write_file".to_owned(), denied.clone()),
+            ("run_command".to_owned(), denied.clone()),
+            ("read_url_content".to_owned(), denied.clone()),
+            ("invoke_subagent".to_owned(), denied),
+        ]
+    );
 }
 
 #[tokio::test]

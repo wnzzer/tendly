@@ -1640,7 +1640,7 @@ async fn agent_messages_merge_and_follow_the_active_turn() {
 }
 
 #[tokio::test]
-async fn unsupported_agent_steer_is_delivered_after_reopening_state() {
+async fn a_queued_agent_message_is_delivered_after_reopening_state() {
     let mut fixture = chat_fixture();
     let database = fixture.path.join("restart.sqlite");
     fixture.state.store = Arc::new(Store::open(&database).unwrap());
@@ -1669,12 +1669,11 @@ async fn unsupported_agent_steer_is_delivered_after_reopening_state() {
         &fixture.state,
         target,
         "message",
-        &json!({"text":"After restart","mode":"steer"}),
+        &json!({"text":"After restart","mode":"queue"}),
     )
     .await
     .unwrap();
     assert_eq!(result["delivery"], "queued");
-    assert_eq!(result["reason"], "This client does not support steering");
 
     fixture.state.chats.stop(id).await.unwrap();
     // The supervisor persists the final session status after the client exits.

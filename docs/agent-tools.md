@@ -53,7 +53,7 @@ Everything an agent changes without asking is shown as a notice, with **Undo** f
 
 ## Roles
 
-These roles are the ground the [super agent](super-agent.md) is built on. A session can be given a part in supervised work (`PUT /api/sessions/:id/role`, while it is stopped), which changes the tools it is offered and what it is told when it connects. Every client reads both from the MCP server, so this works the same for all four, including Gemini, which has no way to add to its system prompt.
+These roles are the ground the [super agent](super-agent.md) is built on. A session can be given a part in supervised work (`PUT /api/sessions/:id/role`, while it is stopped), which changes the tools it is offered and what it is told when it connects. Every client is offered both by the MCP server. Antigravity (Gemini) files the MCP instructions away instead of reading them, so a worker on it learns its part from the task itself, and its brain is told through its system prompt (below).
 
 | Role | Tools | Told to |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ Where a client has the flags, a launch with a role also says so in the client's 
 | Claude Code | `--append-system-prompt` | `--tools Read,Grep,Glob`: no shell, no edits (a verifier gets `Read,Grep,Glob,Bash`: a shell to prepare the environment, no edit tools) |
 | Codex | `-c developer_instructions=…` | shell tools off (`features.shell_tool`, `features.unified_exec`); it keeps its patch tool and may change code, within the sandbox and approvals of its permission mode |
 | Pi | `--append-system-prompt` | cannot be the brain: its tools cannot be taken away |
-| Gemini | the MCP server's instructions only (no prompt flag) | cannot be the brain |
+| Gemini (Antigravity) | the brain only: ACP `_meta.antigravity.systemPrompt.append` on each new conversation, with the full brain instructions | its own tools stay (agy cannot remove them): it runs in agy's `default` mode and Tendly declines every permission request except Tendly's own tools (`mcp_tendly_*`); tools agy runs without asking (reading its own folder, `list_resources`, `read_resource`, `manage_task`, anything the person's `permissions.allow` covers) cannot be declined; structured chat only |
 
 A session with a role always gets Tendly's tools, whatever the preference or its own switch says: a worker without them could not report. The brain keeps any MCP servers of your own; they are not Tendly's to take away.
 
@@ -95,7 +95,7 @@ clients, or queues with a `reason` when steering is unavailable. The response's
 `delivery` is `"delivered"`, `"queued"`, or `"steered"`. A stopped structured session
 resumes through the normal message path, which reports any startup error.
 
-What each client can do in supervised work, and what it falls back to, is part of `GET /api/clients` and `tendly_list clients` (`capabilities`: `steer`, `approvals`, `role_prompt`, `coordinate` and plain-language `limits`). Gemini cannot be steered: a message sent while it works waits for the next turn, and its message box says so. Pi never asks before running a tool, which its chat says.
+What each client can do in supervised work, and what it falls back to, is part of `GET /api/clients` and `tendly_list clients` (`capabilities`: `steer`, `approvals`, `role_prompt`, `coordinate`, `brain_gate` and plain-language `limits`). Every client can be steered: a message sent while Antigravity works is another ACP prompt, which agy joins to the running turn. `brain_gate` marks a client whose brain keeps its own tools and has them declined when it asks (Antigravity). Pi never asks before running a tool, which its chat says.
 
 ## Limits
 

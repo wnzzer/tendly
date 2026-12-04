@@ -29,7 +29,9 @@ const opened=()=>({sessionId:session,
     {id:'mode',currentValue:'default',options:[{value:'default'},{value:'accept-edits'},{value:'auto'},{value:'plan'}]}],
   models:{availableModels:[{modelId:'gemini-4-neon-high'},{modelId:'gemini-4-neon-low'}]}});
 const options=[{optionId:'allow',name:'Allow',kind:'allow_once'},{optionId:'deny',name:'Deny',kind:'reject_once'}];
-const permission=(toolCallId,name,kind,title,rawInput)=>ask('session/request_permission',{sessionId:session,
+// An agy that names no conversation in what it asks for.
+const namesSession=process.env.TENDLY_AGY_PERMISSION_WITHOUT_SESSION!=='1';
+const permission=(toolCallId,name,kind,title,rawInput)=>ask('session/request_permission',{...(namesSession?{sessionId:session}:{}),
   toolCall:{sessionUpdate:'tool_call',toolCallId,name,status:'pending',kind,title,rawInput},options});
 async function turn(id,text){
   if(text==='hold'){held=id;return;}

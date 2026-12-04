@@ -64,7 +64,7 @@ test("client-specific behaviour is read from the registry", () => {
   assert.deepEqual(clientInfo("codex").permissionModes, ["ask", "danger"]);
   assert.deepEqual(clientInfo("pi").permissionModes, []);
   assert.equal(clientInfo("pi").approvals, false);
-  assert.equal(clientInfo("gemini").steers, false);
+  assert.equal(clientInfo("gemini").steers, true);
   assert.equal(clientInfo("codex").steers, true);
   assert.equal(clientInfo("claude_code").profilePlan, true);
   assert.equal(clientInfo("codex").profilePlan, false);

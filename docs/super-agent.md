@@ -6,18 +6,28 @@
 
 | 角色 | 能用的客户端 | Tendly 工具 | 原生工具 |
 | --- | --- | --- | --- |
-| 大脑 `brain` | Claude Code、Codex | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码 |
+| 大脑 `brain` | Claude Code、Codex、Antigravity（agy） | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码；Antigravity 的原生工具去不掉，只能“问了再拒”（见下文「Antigravity 当大脑」） |
 | 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage`、`tendly_show`（仅限自己 worktree 内的文件与自身会话/Git 变更） | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
 
 细节见 [Agent tools · Roles](agent-tools.md#roles)。角色只能在会话停止时设置（`PUT /api/sessions/:id/role`）。
+
+## Antigravity 当大脑
+
+依据 2026-12-04 对 agy 1.5.23 的隔离实验。大脑和其他 agy 会话一样使用统一架构下的 gemini 目录（端点指向的账号目录或用户自己的 `~/.gemini`），Tendly 不另开私有目录，也不改用户的 agy 配置。
+
+- **角色**：完整的大脑说明（含 MCP instructions，agy 不会把它读进提示词）和备忘快照，通过 ACP `session/new` 的 `_meta.antigravity.systemPrompt.append` 写入；`/clear` 新开会话时再写一次，`session/resume` 不带（再带会叠加、不会替换）。`initialize` 没有宣告 `systemPrompt.append` 时拒绝以大脑启动。
+- **权限闸**：固定 agy 的 `default` 模式（问了再做），忽略端点和偏好的权限模式、`--dangerously-skip-permissions` 和 worktree 全信任；模式被切走会切回。每个 `session/request_permission` 都由 Tendly 回答：`toolCall.name` 以 `mcp_tendly_` 开头的放行，其余一律选 `reject_once`，不弹给人。agy 的提问（`elicitation/create`）回 `decline`。被拒后 agy 会立即结束回合，Tendly 在对话里写明原因。只能在结构化对话里当大脑。
+- **降级（永久）**：做不到“工具根本不存在”的硬白名单（自定义 agent 白名单实测会静默回退或丢掉 MCP 工具）。不发权限请求的工具拦不到：工作区内读文件、`list_resources`、`read_resource`、`manage_task`；用户 `permissions.allow` 命中的命令也不发请求。用户的全局 MCP 会被带进来，调用时被拒。
+- **提示**：新建时选 Antigravity，以及大脑运行时（头部“工具收窄有限”标记），显示同一个提示：权限风险（含只读检测到的 allow 规则条数、按类型计数和全局 MCP 名称，检测失败退回通用说法）和效果预期。`GET /api/orchestrator/brain-exposure?provider=&endpoint_profile_id=` 或 `?session_id=` 返回检测结果，只给计数和名称，不给规则原文。
+- **插话**：回合进行中再发 `session/prompt`，agy 会把它并入当前回合，并立即以不带 usage 的 `end_turn` 回答之前的 prompt；只有最新一个 prompt 的回答才结束回合。agy 拒绝并入时，这条消息改为下一轮发出。
 
 ## 已定的决策
 
 | 问题 | 决定 |
 | --- | --- |
 | 执行会话权限 | 执行者在自己的 worktree 里用 `trusted`（已实现：启动时切到不询问模式），不隔离的执行者按你的默认设置；大脑保持各自的权限模式。Pi 本来就不问。 |
-| 大脑默认客户端 | Claude Code；每个调度台可改成 Codex。 |
-| 几个超级 agent | 任意多个，各有名字、一段对话和自己的需求与工单；槽位全局共用。界面上大脑就叫超级 agent，它只跑在 Claude Code 或 Codex 上，输入框里只能换同一客户端的端点，不能交给 Pi / Gemini。 |
+| 大脑默认客户端 | Claude Code；每个调度台可改成 Codex 或 Antigravity（Antigravity 会显示工具收窄的权限风险与效果提示，见下文）。 |
+| 几个超级 agent | 任意多个，各有名字、一段对话和自己的需求与工单；槽位全局共用。界面上大脑就叫超级 agent，它跑在 Claude Code、Codex 或 Antigravity 上，输入框里只能换同一客户端的端点，不能交给别的客户端（换客户端要新建超级 agent）。 |
 | 选端点 | 没有默认端点。新建超级 agent 必须明确选一个可用端点（预选这个客户端上次用过且仍可用的；不可用的置灰写原因）。大脑给每张工单写 `endpoint_id`（缺了 `tendly_ticket` 拒绝），按 `tendly_list endpoints` 里的 `usable`、余额和额度选；读数过期先刷新。调度器遇到不可用端点不启动 worker，把工单标为「端点不可用」阻塞并写明原因，端点恢复后自动开工。见 [端点配置](endpoint-profiles.md)。 |
 | 没汇报 | 一轮正常结束却没 `tendly_report`：提醒一次；再不报就在工单行里标"空闲·未汇报"（灰字，不进等你处理栏，由超级 agent 跟进）（已实现）。 |
 | worker 中断 | 额度用尽、被限流、认证失败、回合失败或进程自己退出：工单仍是 `running`，但标为受阻（`stall`，带原因和重置时间），以 `blocked` 汇报进「等你处理」并投给大脑，不再提醒它汇报，也不占槽位；额度、限流、认证这三类还会暂停该端点派新工单，到重置时间为止（没给时间就分别暂停 1 小时、5 分钟、30 分钟）（已实现，见下文「Worker 中断与换端点续做」）。 |
@@ -124,7 +134,7 @@
    - 派工、汇报等事件折成单行：状态点、工单、摘要、时间、[打开]。连续的事件合并成一组（"▸ 5 条事件"），点开展开。
    - "⋯"菜单里切换：**含事件**（默认）/ **只看对话**。每条回复的 token 统计平时隐藏，鼠标移上才显示（手机上不显示）。
    - 大脑的说明要求它回话简短：状态交给工单和汇报，不复述。
-4. **工单抽屉**（右侧常驻栏，约 360px）：宽屏默认展开，窄屏收起（手机上是底部面板）。按需求分组，组内按"等谁"排序（见上面的优先级），每行一条：勾选框、状态点、客户端图标、标题、状态（圆点 + 彩色文字，不用胶囊）、距上次汇报多久；第二行灰字是依赖（"等 X"）和摘要（等验收的显示交付汇报，不是之后的进展）。交付类型、分支、任务全文在悬停提示里。抽屉顶部是槽位和"暂停派发"。勾选后可以对选中的工单发送、插话或中断；不支持插话的客户端（Gemini）自动改为排队，并在行上说明。
+4. **工单抽屉**（右侧常驻栏，约 360px）：宽屏默认展开，窄屏收起（手机上是底部面板）。按需求分组，组内按"等谁"排序（见上面的优先级），每行一条：勾选框、状态点、客户端图标、标题、状态（圆点 + 彩色文字，不用胶囊）、距上次汇报多久；第二行灰字是依赖（"等 X"）和摘要（等验收的显示交付汇报，不是之后的进展）。交付类型、分支、任务全文在悬停提示里。抽屉顶部是槽位和"暂停派发"。勾选后可以对选中的工单发送、插话或中断；不支持插话的客户端自动改为排队，并在行上说明。
 
 不做单独页面（会脱离画布，没法和执行会话并排），也不做纯聊天（状态会被对话冲走）。
 

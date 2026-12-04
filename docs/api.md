@@ -53,6 +53,7 @@ GET  /api/orchestrator/endpoint-holds                     -> {holds:[{endpoint_i
 DELETE /api/orchestrator/endpoint-holds/:endpoint_id      -> {released}
 GET  /api/orchestrator/brains                             -> {brains:[{session,running,waiting,requirements,worker_session_ids}]}
 POST /api/orchestrator/brains {provider?,endpoint_profile_id,title?}  -> 201 session (role brain; claude_code by default; several may run, sharing the slots; 400 without a usable endpoint_profile_id)
+GET  /api/orchestrator/brain-exposure?provider=&endpoint_profile_id= | ?session_id=  -> {gated,exposure} (read only: `gated` says the client's own tools are declined when it asks rather than taken away, `exposure` is `{status:"detected",source,allow_rules,allow_kinds,mcp_servers,disabled_mcp_servers}` or `{status:"unavailable"}`, counts and names only)
 GET  /api/orchestrator/settings                           -> {slots,per_requirement,per_endpoint,paused,check_timeout_secs}
 PUT  /api/orchestrator/settings {slots,per_requirement?,per_endpoint?,paused?,check_timeout_secs?}
 ```

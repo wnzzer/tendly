@@ -38,6 +38,14 @@ export interface ClientInfo {
   approvals: boolean;
   /** Whether a message can reach a turn already running; one that cannot holds it for the next turn (server adapters `steers`). */
   steers: boolean;
+  /** Whether it can be the super agent's brain (server adapters `can_coordinate`). */
+  coordinates: boolean;
+  /**
+   * As the brain, whether its own tools stay and Tendly declines each when it
+   * asks, rather than taking them away (server adapters `gates_brain_tools`):
+   * the super agent then shows its risk notice (BrainNotice.vue).
+   */
+  brainGate: boolean;
   /** Whether a profile can ask for `plan` as its permission intent. */
   profilePlan: boolean;
   /** For a model that advertises no levels: every level (depth is a client option), or none (levels belong to the model). */
@@ -79,6 +87,8 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     permissionModes: ["ask", "plan", "accept_edits", "danger"],
     approvals: true,
     steers: true,
+    coordinates: true,
+    brainGate: false,
     profilePlan: true,
     effortLadder: true,
     modelSlots: true,
@@ -112,6 +122,8 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     permissionModes: ["ask", "danger"],
     approvals: true,
     steers: true,
+    coordinates: true,
+    brainGate: false,
     profilePlan: false,
     effortLadder: false,
     modelSlots: false,
@@ -147,6 +159,8 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     permissionModes: [],
     approvals: false,
     steers: true,
+    coordinates: false,
+    brainGate: false,
     profilePlan: false,
     effortLadder: false,
     modelSlots: false,
@@ -181,8 +195,10 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     // `danger` runs agy in its auto mode and Tendly approves what it still asks (server gemini_chat.rs).
     permissionModes: ["ask", "plan", "accept_edits", "danger"],
     approvals: true,
-    // ACP has no steering: a message sent while it works waits for the next turn.
-    steers: false,
+    // A prompt sent while it works joins the running turn (server gemini_chat.rs).
+    steers: true,
+    coordinates: true,
+    brainGate: true,
     profilePlan: true,
     effortLadder: false,
     modelSlots: false,
@@ -191,8 +207,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
       source: "agy://models",
       note: "Loaded from agy for this Google account. Quota and access follow the account's plan.",
     },
-    chatNote:
-      "Antigravity runs here through Google's agy CLI (agy acp). Messages sent while it works wait and go as the next turn.",
+    chatNote: "Antigravity runs here through Google's agy CLI (agy acp).",
     account: { loginDomains: ["accounts.google.com"], order: 3 },
     reservedEnvironment: ["TENDLY_GEMINI_DIR"],
     installNote:

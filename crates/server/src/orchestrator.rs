@@ -3836,6 +3836,11 @@ async fn brain_exposure(
                     .filter(|profile| profile.provider == provider),
                 None => None,
             };
+            let gated = crate::adapters::adapter(provider).is_some_and(|c| c.gates_brain_tools());
+            // No endpoint of this client chosen yet: nothing to read.
+            if profile.is_none() {
+                return Ok(Json(json!({ "gated": gated, "exposure": null })));
+            }
             (provider, profile)
         }
         (None, None) => return Err(ApiError::bad("Name a provider or a session")),

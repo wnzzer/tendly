@@ -80,4 +80,6 @@ Git 只向 hook 提供推送涉及的 ref 和提交，命令行上的 force 标�
 | Gemini / Antigravity | 使用 ACP，创建或接续会话后在首次 prompt 前发送 `session/set_mode`，`modeId` 为 `auto`。仍发到 Tendly 的原生请求交给人处理。 |
 | Pi | 使用 `--mode rpc`，工具默认直接运行，无独立的权限模式参数。扩展发起的原生确认仍可显示。 |
 
+Antigravity 大脑不受全信任影响：固定 agy 的 `default` 模式，Tendly 只放行 `mcp_tendly_*`，其余权限请求一律拒绝，见 [超级 agent · Antigravity 当大脑](super-agent.md#antigravity-当大脑)。
+
 worktree 指定工作目录和 Git 隔离范围。客户端的全信任模式可能允许其访问该目录以外的文件，Tendly 不会为每条命令独立实施文件系统沙箱。原生客户端仍发出审批请求时，Tendly 保留其操作、参数和可用决定，用普通会话的审批 API 把人的选择传回客户端。大脑只收到待审批的报告，它的工具没有批准权限。

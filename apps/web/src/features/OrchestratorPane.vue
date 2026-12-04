@@ -23,7 +23,8 @@ import { permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
 import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
-import { providerLabel } from "./clients";
+import { AGENT_CLIENTS, agentClient, clientInfo, providerLabel } from "./clients";
+import BrainNotice from "./BrainNotice.vue";
 import {
   acceptTicket,
   approveRequirement,
@@ -695,7 +696,10 @@ function toggleCondition(
 const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
 // No brain yet: choose where it lives and which client it is.
-const BRAIN_CLIENTS: ProviderKind[] = ["claude_code", "codex"];
+const BRAIN_CLIENTS: ProviderKind[] = AGENT_CLIENTS.filter(client => clientInfo(client).coordinates);
+/** A brain whose client keeps its own tools: Tendly declines them when asked (BrainNotice.vue). */
+const setupGated = computed(() => !!agentClient(setupClient.value)?.brainGate);
+const brainGated = computed(() => !!brain.value && !!agentClient(brain.value.provider)?.brainGate);
 const setupClient = ref<ProviderKind>("claude_code");
 /**
  * Always an explicit, usable endpoint: there is no default. The one this
@@ -782,6 +786,13 @@ async function setUp() {
           <ProviderIcon :provider="client" :size="13" />{{ providerLabel(client) }}
         </button>
       </div>
+      <BrainNotice
+        v-if="setupGated"
+        class="orch-setup-notice"
+        :provider="setupClient"
+        :endpoint-id="setupEndpointValid ? setupEndpoint : undefined"
+        notice-key="new-super-agent"
+      />
       <div class="orch-setup-endpoint">
         <span>{{ t("Endpoint") }}</span>
         <EndpointPicker
@@ -833,6 +844,14 @@ async function setUp() {
             <Icon :class="['att-chevron', { open: attOpen }]" name="chevron" :size="14" />
           </button>
           <span v-else class="orch-calm">{{ t("Nothing waits for you") }}</span>
+          <BrainNotice
+            v-if="brainGated"
+            layout="marker"
+            :provider="brain.provider"
+            :session-id="brain.id"
+            :notice-key="brain.id"
+            persist
+          />
           <span class="orch-spacer" />
           <button
             v-if="!drawerOpen && !narrow"
@@ -884,6 +903,15 @@ async function setUp() {
           </div>
         </div>
 
+        <BrainNotice
+          v-if="brainGated"
+          class="orch-brain-notice"
+          layout="panel"
+          :provider="brain.provider"
+          :session-id="brain.id"
+          :notice-key="brain.id"
+          persist
+        />
         <section
           v-if="attOpen && (brainPermissions.length || waiting.length)"
           class="orch-att"
@@ -1598,6 +1626,14 @@ async function setUp() {
 }
 .att-chevron.open {
   transform: rotate(-90deg);
+}
+.orch-setup-notice {
+  width: 100%;
+  max-width: 520px;
+}
+.orch-brain-notice {
+  flex: none;
+  margin: 0 12px 8px;
 }
 .orch-calm {
   overflow: hidden;

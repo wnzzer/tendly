@@ -952,6 +952,10 @@ async fn an_antigravity_brain_is_made_and_says_what_it_carries_over() {
     assert_eq!(seen["gated"], true);
     assert_eq!(seen["exposure"], json!({"status": "unavailable"}));
 
+    // No endpoint chosen yet: nothing read, and nothing claimed.
+    let (_, seen) = exposure("provider=gemini".into()).await;
+    assert_eq!(seen, json!({"gated": true, "exposure": null}));
+
     // A client whose brain loses its own tools has nothing to warn of.
     let (_, seen) = exposure(format!(
         "provider=claude_code&endpoint_profile_id={}",

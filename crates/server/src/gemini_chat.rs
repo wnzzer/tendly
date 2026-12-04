@@ -1275,10 +1275,12 @@ impl Gemini {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let params = message.get("params").cloned().unwrap_or_default();
-        let ours = params.get("sessionId").and_then(Value::as_str)
-            == self.core.native_session_id.as_deref();
+        let named = params.get("sessionId").and_then(Value::as_str);
+        let ours = named == self.core.native_session_id.as_deref();
         if self.gated_brain {
-            return self.brain_request(&id, method, &params, ours);
+            // A request that names no conversation is still the one the brain
+            // runs: declining Tendly's own tools would stop it working.
+            return self.brain_request(&id, method, &params, ours || named.is_none());
         }
         if method != "session/request_permission" {
             let reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Tendly does not offer this to Antigravity."}});

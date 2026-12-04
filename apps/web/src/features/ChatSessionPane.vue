@@ -926,8 +926,8 @@ function useStarter(prompt: string) {
  */
 /** Who wrote a reply: this session's client, or the one a carried-over reply came from. */
 const authorOf = (item: { provider?: string }) => (item.provider ?? props.session.provider) as ProviderKind;
-// A super agent stays on its client: handing it to Pi or Gemini would leave a
-// conversation that cannot run the ledger's tools.
+// A super agent stays on its client: its role and tool gate are set for that
+// client at launch, so another client means a new super agent.
 const handoffChoices = computed(() =>
   orchestrator ? [] : handoffChoicesFor(props.session.provider, endpointMenuProfiles.value ?? props.profiles, t),
 );

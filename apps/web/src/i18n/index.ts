@@ -651,8 +651,8 @@ export const zhCN: Readonly<Record<string, string>> = {
     "会按模型写进 Tendly 为该端点生成的 models.json 告诉 Pi。留空则由 Pi 自行判断。",
   "Pi runs its tools without asking. Send messages only for work you are happy for it to carry out in this directory.":
     "Pi 运行工具前不会询问。只发送你愿意让它在这个目录里直接执行的任务。",
-  "Antigravity runs here through Google's agy CLI (agy acp). Messages sent while it works wait and go as the next turn.":
-    "Antigravity 在这里通过 Google 的 agy CLI（agy acp）运行。它工作时发送的消息会排队，作为下一轮发出。",
+  "Antigravity runs here through Google's agy CLI (agy acp).":
+    "Antigravity 在这里通过 Google 的 agy CLI（agy acp）运行。",
   "agy decides the context window itself; Tendly has no way to tell it one.":
     "上下文窗口由 agy 自己决定，Tendly 无法替它设定。",
   "Loaded from agy for this Google account. Quota and access follow the account's plan.":
@@ -2904,6 +2904,40 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Terminal copied text": "终端已复制文本",
   "Tap Copy to place it on your clipboard": "点击「复制」写入系统剪贴板",
   "Super agent": "超级 agent",
+  "{client} as the super agent": "{client} 作为超级 agent",
+  "{client} as the super agent: its tools are declined, not removed. Show the notice.":
+    "{client} 作为超级 agent：它自带的工具只能被拒绝，不能移除。点击查看提示。",
+  "Limited tool gate": "工具收窄有限",
+  "Permission risk": "权限风险",
+  "What to expect": "效果预期",
+  "Got it": "我知道了",
+  "Its own tools cannot be removed, only declined: when it asks to run a command, change a file, use git, read outside its folder, go on the web or the browser, schedule a task, start a subagent or make an image, Tendly says no. Only Tendly's own tools (mcp_tendly_*) are allowed. This limit is permanent.":
+    "它自带的工具无法移除，只能在它请求时拒绝：执行命令、改文件、用 git、读工作区外的文件、联网、用浏览器、建定时任务、开子 agent、生成图片，Tendly 一律拒绝，只放行 Tendly 自己的工具（mcp_tendly_*）。这是永久性限制。",
+  "Some tools never ask, so Tendly cannot decline them: reading files in its own folder, list_resources, read_resource and manage_task.":
+    "有些工具从不发权限请求，Tendly 拦不到：读它自己目录里的文件、list_resources、read_resource、manage_task。",
+  "This endpoint runs in a configuration Tendly keeps: none of your own Antigravity allow rules or MCP servers come with it.":
+    "这个端点使用 Tendly 自己维护的配置：不会带上你自己的 Antigravity allow 规则和 MCP。",
+  "Commands your own Antigravity settings allow (permissions.allow) run without asking, and Tendly never sees them.":
+    "你自己的 Antigravity 设置里 permissions.allow 放行的命令会直接执行、不发权限请求，Tendly 拦不到。",
+  "Your global Antigravity MCP servers come with it; Tendly declines their calls.":
+    "你的全局 Antigravity MCP 会被带进来；调用时会被 Tendly 拒绝。",
+  "Tendly could not read your Antigravity settings, so this cannot say how many there are.":
+    "Tendly 没能读取你的 Antigravity 设置，无法给出具体条数。",
+  "Your Antigravity settings allow {count} rules ({kinds}): what they cover runs without asking, and Tendly never sees it.":
+    "你的 Antigravity 设置里有 {count} 条 allow 规则（{kinds}）：命中的操作会直接执行、不发权限请求，Tendly 拦不到。",
+  "Your Antigravity settings allow nothing without asking: every other tool asks first.":
+    "你的 Antigravity 设置里没有 allow 规则：其余工具都会先发权限请求。",
+  "Your global MCP servers come with it: {names}. Tendly declines their calls.":
+    "你的全局 MCP 会被带进来：{names}。调用时会被 Tendly 拒绝。",
+  "You have no global MCP servers switched on.": "你没有启用全局 MCP。",
+  "How well Antigravity coordinates (splitting a requirement into tickets, handing them out, reading reports, keeping to the rules) has not been proven over time and may be less steady than Claude Code or Codex. Try it on a small requirement first; you can go back to a super agent on Claude Code or Codex at any time.":
+    "agy 当大脑的调度效果（拆单、派工、读汇报、遵守规则）没有经过长期验证，可能不如 Claude Code / Codex 稳定。建议先在小需求上试用；发现问题可以随时切回 Claude Code 或 Codex 的超级 agent。",
+  "In Tendly's trial run it tried a command it was not asked to run (ls). A declined tool ends its turn at once, with no reply.":
+    "Tendly 的试验中，它曾在没被要求时尝试执行命令（ls）。工具被拒后它会立即结束本回合，不给回复。",
+  "Each call to a Tendly tool waits 1.5–5 seconds for Antigravity's own safety check.":
+    "每次调用 Tendly 工具前，Antigravity 自身的安全审查要多等 1.5–5 秒。",
+  "Its role held after context compaction, but it is set once per conversation: notes added later reach it through tendly_note.":
+    "压缩上下文后角色提示仍然有效，但每个会话只在开始时写入一次：之后新增的备忘要靠它调用 tendly_note 读取。",
   "Could not start": "起不来",
   "Asks you": "问你",
   "Waits for approval": "等你审批",

@@ -26,11 +26,11 @@ test("send reaches idle workers only, and says which were busy", () => {
   ]);
 });
 
-test("steer reaches a running turn; a client that cannot steer gets it next turn", () => {
+test("steer reaches a running turn, Antigravity's too (agy joins the prompt to it)", () => {
   const tickets = [ticket("A", { activity: "running" }), ticket("G", { provider: "gemini", activity: "running" })];
   assert.deepEqual(plan("steer", tickets), [
     ["A", "steer", false],
-    ["G", "steer", true],
+    ["G", "steer", false],
   ]);
 });
 
