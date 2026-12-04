@@ -3814,16 +3814,22 @@ async fn switching_a_brains_client_moves_it_in_place_and_keeps_its_work() {
 
     // The new client answers in the same conversation.
     say(&f, brain.id, "HELLO AGAIN").await;
-    wait_event(&f, brain.id, "turn", Some("completed")).await;
-    let events = f.state.store.conversation(brain.id).unwrap().events;
-    assert!(
-        events
+    wait_until("the new client's reply in the same conversation", || {
+        f.state
+            .store
+            .conversation(brain.id)
+            .unwrap()
+            .events
             .iter()
             .filter(|event| event["type"] == "message" && event["role"] == "assistant")
             .count()
-            >= 2,
-        "the new client's replies join the same conversation"
-    );
+            >= 2
+            && f.state
+                .chats
+                .get(brain.id)
+                .is_some_and(|runtime| runtime.idle())
+    })
+    .await;
 
     // The record: one row, and the brain list carries the latest.
     let (status, record) = call(
@@ -3858,6 +3864,38 @@ async fn switching_a_brains_client_moves_it_in_place_and_keeps_its_work() {
             && !coordinators.iter().any(|entry| entry["provider"] == "pi"),
         "{brains}"
     );
+    assert!(
+        coordinators
+            .iter()
+            .any(|entry| entry["provider"] == "gemini"
+                && entry["capabilities"]["coordinate"] == true),
+        "{brains}"
+    );
+    let (status, moved) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/brains/{}/client", brain.id),
+        json!({
+            "provider": "gemini",
+            "endpoint_profile_id": f.endpoint("gemini"),
+            "confirmed": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["session"]["id"], json!(brain.id));
+    assert_eq!(moved["session"]["provider"], "gemini");
+    assert_eq!(moved["started"], true, "{moved}");
+    let (status, exposure) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/brain-exposure?session_id={}", brain.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exposure}");
+    assert_eq!(exposure["gated"], true);
+    assert_eq!(exposure["exposure"]["source"], "tendly");
     f.state.chats.shutdown().await;
 }
 

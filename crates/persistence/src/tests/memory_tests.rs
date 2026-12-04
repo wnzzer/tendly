@@ -203,6 +203,7 @@ fn a_legacy_note_and_database_are_brought_forward_without_losing_anything() {
                  ALTER TABLE notes DROP COLUMN kind;
                  DROP TABLE workspace_brief_revisions;
                  DROP TABLE workspace_briefs;
+                 DROP TABLE brain_client_switches;
                  PRAGMA user_version=34;",
             )
             .unwrap();
@@ -228,4 +229,77 @@ fn a_legacy_note_and_database_are_brought_forward_without_losing_anything() {
         .save_brief(workspace.id, &WorkspaceBrief::default(), "person")
         .unwrap();
     assert!(store.brief(workspace.id).unwrap().is_some());
+}
+
+#[test]
+fn either_version_35_preview_gains_the_missing_schema_and_keeps_its_data() {
+    for has_memory in [false, true] {
+        let fixture = TempProfileDatabase::new();
+        let workspace;
+        let session;
+        {
+            let store = Store::open(&fixture.path).unwrap();
+            workspace = store.create_workspace("fixture", "/fixture").unwrap();
+            session = store
+                .create_session(workspace.id, ProviderKind::ClaudeCode, "Brain")
+                .unwrap();
+            if has_memory {
+                let brief = WorkspaceBrief {
+                    verify: "pnpm check".into(),
+                    ..WorkspaceBrief::default()
+                };
+                store.save_brief(workspace.id, &brief, "person").unwrap();
+                note(
+                    &store,
+                    Some(workspace.id),
+                    "Keep this",
+                    NoteKind::Decision,
+                    None,
+                );
+            }
+            let connection = store.connection.lock().unwrap();
+            if has_memory {
+                connection
+                    .execute("DROP TABLE brain_client_switches", [])
+                    .unwrap();
+            } else {
+                connection
+                    .execute(
+                        "INSERT INTO brain_client_switches (session_id, from_provider, to_provider, by, result, at)
+                         VALUES (?1, 'codex', 'claude_code', 'person', 'switched', '2026-12-01T00:00:00Z')",
+                        [session.id.to_string()],
+                    )
+                    .unwrap();
+                connection
+                    .execute_batch(
+                        "DROP INDEX notes_requirement;
+                         ALTER TABLE notes DROP COLUMN requirement_id;
+                         ALTER TABLE notes DROP COLUMN kind;
+                         DROP TABLE workspace_brief_revisions;
+                         DROP TABLE workspace_briefs;",
+                    )
+                    .unwrap();
+            }
+            connection.pragma_update(None, "user_version", 35).unwrap();
+        }
+        for _ in 0..2 {
+            let store = Store::open(&fixture.path).unwrap();
+            let switches = store.brain_client_switches(session.id, 10).unwrap();
+            let brief = store.brief(workspace.id).unwrap();
+            if has_memory {
+                assert!(switches.is_empty());
+                assert_eq!(brief.unwrap().body.verify, "pnpm check");
+                assert_eq!(store.brief_revisions(workspace.id, 10).unwrap().len(), 1);
+                assert_eq!(
+                    store.notes(Some(workspace.id)).unwrap()[0].input.kind,
+                    NoteKind::Decision
+                );
+            } else {
+                assert_eq!(switches.len(), 1);
+                assert_eq!(switches[0].from_provider, ProviderKind::Codex);
+                assert!(brief.is_none());
+                assert!(store.notes(Some(workspace.id)).unwrap().is_empty());
+            }
+        }
+    }
 }

@@ -1,5 +1,7 @@
 # 超级 Agent 产品级交付契约与调度职责边界
 
+> 本文件记录产品设计。对象引用、结构化事件路由和 Composer Reference Resolution 尚未实现。本测试版实际支持的能力见[超级 Agent 使用说明](super-agent.md)。
+
 > 性质：产品 / 架构设计稿。只读分析，不改业务代码，不建外部文档，不 push，不部署。
 > 基线：`origin/main` @ `e2a64d3`（Release 0.1.145）。文中「现状」均指该提交；「在途」指同日其他 worktree 上已提交但尚未合入 main 的分支，会单独标注。
 > 上游输入：`/Users/kl/cursor/sky-production/.tendly-files/2026-12-03-super-agent-tendly-review.md`、`docs/super-agent.md`、`docs/agent-tools.md`、`docs/permission-boundary.md`、`docs/product-boundary.md`，以及 `crates/{domain,persistence,server}` 中账本、验收、调度、汇报、notes 的实现。
