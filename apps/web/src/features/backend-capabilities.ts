@@ -37,6 +37,7 @@ export function capabilitiesFor(health: BackendHealth) {
     tailnet: has("tailnet", false),
     peers: has("peers", false),
     hostRoots: has("host_roots", false),
+    brainClientSwitch: has("brain_client_switch", false),
   };
 }
 export const backendCapabilities = reactive(capabilitiesFor({ ok: false }));

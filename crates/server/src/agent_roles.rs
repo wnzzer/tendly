@@ -381,9 +381,9 @@ async fn set_role(
         }
         if role == AgentRole::Brain && !client.is_some_and(|client| client.can_coordinate()) {
             return Err(ApiError::bad(format!(
-                "{} cannot be the brain: its own tools cannot be taken away. Use {}.",
+                "{} cannot be the brain: its own tools cannot be taken away. {} can coordinate.",
                 session.provider.label(),
-                crate::orchestrator::coordinating_clients()
+                crate::adapters::coordinating_names(),
             )));
         }
         // Its own tools are declined where Tendly answers what it asks: in a

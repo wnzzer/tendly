@@ -13,6 +13,8 @@ pub use conversations::{ConversationPage, MessageSubmission, SearchHit, StoredCo
 pub use ledger::{APPROVAL_DETAIL_PREFIX, PendingReport, WATCHDOG_NOTICE_PREFIX};
 pub use roles::NewReport;
 mod balances;
+mod brain_clients;
+pub use brain_clients::BrainClientSwitchRequest;
 mod canvas;
 mod ledger;
 mod notes;

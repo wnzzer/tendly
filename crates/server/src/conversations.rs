@@ -140,7 +140,7 @@ impl ChatRuntime {
                 if self.ready.load(Ordering::Acquire){return Ok(());}changed.await;}
         }).await.map_err(|_|ApiError::conflict("Native chat initialization timed out"))?
     }
-    async fn send(&self, value: Value) -> Result<()> {
+    pub(crate) async fn send(&self, value: Value) -> Result<()> {
         if !self.running() {
             return Err(ApiError::conflict(
                 "Native chat is disconnected; reconnect before sending",

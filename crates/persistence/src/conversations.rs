@@ -675,7 +675,7 @@ impl Store {
             ""
         };
         Ok(Some(format!(
-            "[The conversation so far in this session, from before it moved to a new endpoint or checkout. Take it as context; do not redo what is already done.]\n\n{omitted}{}\n\n[End of the earlier conversation. The new message follows.]\n\n",
+            "[The conversation so far in this session, carried as text from before it moved to a new endpoint, checkout or client. Earlier tool calls, native sessions and permission decisions are not included. Take it as context; do not redo what is already done.]\n\n{omitted}{}\n\n[End of the earlier conversation. The new message follows.]\n\n",
             kept.join("\n\n")
         )))
     }

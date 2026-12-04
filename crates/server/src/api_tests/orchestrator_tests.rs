@@ -2,9 +2,12 @@
 //! approves and accepts, and how far the work is comes from the ledger.
 
 use super::agent_roles_tests::{agent_call, running};
+use super::conversation_tests::wait_event;
 use super::*;
 use std::collections::HashMap;
+use tendly_domain::ReportState;
 use tendly_domain::TicketStage;
+use tendly_persistence::NewReport;
 
 async fn brain_with_token(f: &Fixture) -> (Session, String) {
     let workspace = f
@@ -3502,6 +3505,587 @@ async fn brain_attachment_is_stored_previewed_and_sent_from_the_client_directory
         events
             .iter()
             .any(|event| event["role"] == "user" && event["text"] == content)
+    );
+    f.state.chats.shutdown().await;
+}
+
+// ---- Switching a super agent's client in place (docs/super-agent.md) ----
+
+/// A super agent created the way the page creates one: a coordinating client
+/// and an endpoint named for it.
+async fn new_brain(f: &Fixture, provider: &str) -> Session {
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({"provider": provider, "endpoint_profile_id": f.endpoint(provider), "title": "Coordinator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    serde_json::from_value(body).unwrap()
+}
+
+async fn open_chat(f: &Fixture, id: uuid::Uuid) {
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/open"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn say(f: &Fixture, id: uuid::Uuid, content: &str) -> Value {
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/message"),
+        json!({"id": Uuid::new_v4(), "content": content}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    body
+}
+
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// An endpoint profile nothing can start: no key, no account, no environment.
+fn unusable_endpoint(f: &Fixture, provider: &str) -> uuid::Uuid {
+    let profile: EndpointProfile = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "name": format!("{provider} blank"), "provider": provider,
+        "endpoint_url": null, "model": null, "permission_mode": "native", "secret_ref": null,
+        "environment": {}, "created_at": "2026-11-11T00:00:00Z",
+    }))
+    .unwrap();
+    let id = profile.id;
+    f.state.store.create_endpoint_profile(&profile).unwrap();
+    id
+}
+
+#[tokio::test]
+async fn switching_a_brains_client_moves_it_in_place_and_keeps_its_work() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let brain = new_brain(&f, "claude_code").await;
+    register(&f).await;
+    // A requirement and a ticket, so the ledger has something to keep. The
+    // agent tools are reached the way a launched session reaches them.
+    let token = running(&f, &brain).await;
+    let planned = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({"action": "plan", "title": "Guide", "tickets": [ticket(&f, "A", &[], "conclusion")]}),
+    )
+    .await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    f.state.runtime.stop(&brain.id.to_string()).await.unwrap();
+    wait_until("the terminal to stop", || {
+        !f.state
+            .runtime
+            .get(&brain.id.to_string())
+            .is_some_and(|runtime| runtime.running())
+    })
+    .await;
+    let requirement = f.state.store.requirements_of(brain.id).unwrap().remove(0);
+    let mut planned_ticket = f.state.store.tickets_of(requirement.id).unwrap().remove(0);
+    // A worker, a delivered report and a child session: all hung off the id.
+    let worker = f
+        .state
+        .store
+        .create_session(planned_ticket.workspace_id, ProviderKind::Codex, "worker")
+        .unwrap();
+    planned_ticket.session_id = Some(worker.id);
+    f.state.store.update_ticket(&planned_ticket).unwrap();
+    let report = f
+        .state
+        .store
+        .add_report(
+            worker.id,
+            NewReport {
+                state: ReportState::Progress,
+                summary: "one",
+                detail: None,
+                question: None,
+            },
+        )
+        .unwrap();
+    f.state
+        .store
+        .mark_reports_delivered(brain.id, report.id)
+        .unwrap();
+    let child = f
+        .state
+        .store
+        .create_session(
+            planned_ticket.workspace_id,
+            ProviderKind::ClaudeCode,
+            "child",
+        )
+        .unwrap();
+    f.state.store.set_agent_parent(child.id, brain.id).unwrap();
+
+    // The brain talks in one native context, then rests.
+    open_chat(&f, brain.id).await;
+    say(&f, brain.id, "Hello earlier").await;
+    wait_event(&f, brain.id, "turn", Some("completed")).await;
+    // A native id from the old client, to show the switch drops it.
+    f.state
+        .store
+        .set_native_conversation_id(brain.id, "old-native-thread")
+        .unwrap();
+    let before = f.state.store.get_session(brain.id).unwrap().unwrap();
+
+    let (status, body) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/brains/{}/client", brain.id),
+        json!({
+            "provider": "codex",
+            "endpoint_profile_id": f.endpoint("codex"),
+            "reason": "Try Codex for planning",
+            "confirmed": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session: Session = serde_json::from_value(body["session"].clone()).unwrap();
+    assert_eq!(session.provider, ProviderKind::Codex);
+    assert_eq!(session.endpoint_profile_id, Some(f.endpoint("codex")));
+    assert_eq!(
+        session.configuration_revision,
+        before.configuration_revision + 1,
+        "a switch is a new native context"
+    );
+    assert_eq!(
+        session.workspace_id, before.workspace_id,
+        "the working directory stays"
+    );
+    assert_eq!(session.id, brain.id, "the same session, not a new one");
+    assert_eq!(
+        serde_json::to_value(&session.status).unwrap(),
+        json!("running"),
+        "the new client was started"
+    );
+    assert_eq!(body["started"], true, "{body}");
+    assert_ne!(
+        session.provider_session_id.as_deref(),
+        Some("old-native-thread"),
+        "the old client's native session is not reused"
+    );
+    assert_eq!(
+        body["switch"]["from_provider"], "claude_code",
+        "the audit says where it came from: {body}"
+    );
+    assert_eq!(body["switch"]["to_provider"], "codex");
+    assert_eq!(body["switch"]["by"], "person");
+    assert_eq!(body["switch"]["reason"], "Try Codex for planning");
+    assert_eq!(body["switch"]["carried"], true);
+    assert_eq!(body["switch"]["result"], "switched");
+
+    // Still a brain, and its ledger is untouched.
+    let (status, role) = call(
+        f.app(),
+        "GET",
+        &format!("/api/sessions/{}/role", brain.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(role["role"], "brain");
+    assert_eq!(
+        f.state.store.requirements_of(brain.id).unwrap(),
+        vec![requirement.clone()],
+        "requirements still belong to the same session"
+    );
+    assert_eq!(
+        f.state.store.tickets_of(requirement.id).unwrap(),
+        vec![planned_ticket]
+    );
+    assert_eq!(
+        f.state.store.agent_children(brain.id).unwrap(),
+        vec![child.id]
+    );
+    assert_eq!(
+        f.state.store.pending_reports(brain.id, 10).unwrap().len(),
+        0,
+        "the delivery cursor still marks the earlier report as told"
+    );
+
+    // The conversation carries a boundary line and the text of what was said.
+    let events = f.state.store.conversation(brain.id).unwrap().events;
+    assert!(
+        events.iter().any(|event| event["type"] == "configuration"
+            && event["profile_name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Codex · "))),
+        "{events:?}"
+    );
+    let carried = f
+        .state
+        .store
+        .carried_transcript(brain.id, 65536)
+        .unwrap()
+        .expect("the earlier conversation is carried into the new context");
+    assert!(carried.contains("Hello earlier"), "{carried}");
+    assert!(
+        carried.contains("tool calls"),
+        "the boundary says what is not carried: {carried}"
+    );
+
+    // The new client answers in the same conversation.
+    say(&f, brain.id, "HELLO AGAIN").await;
+    wait_event(&f, brain.id, "turn", Some("completed")).await;
+    let events = f.state.store.conversation(brain.id).unwrap().events;
+    assert!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "message" && event["role"] == "assistant")
+            .count()
+            >= 2,
+        "the new client's replies join the same conversation"
+    );
+
+    // The record: one row, and the brain list carries the latest.
+    let (status, record) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/brains/{}/client-switches", brain.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["switches"].as_array().unwrap().len(), 1, "{record}");
+    assert_eq!(record["switches"][0]["from_provider"], "claude_code");
+    assert_eq!(record["switches"][0]["to_effort"], Value::Null);
+    let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    assert_eq!(
+        brains["brains"][0]["client_switches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        brains["brains"][0]["session"]["provider"], "codex",
+        "the list names the current client"
+    );
+    // What can be switched to comes from the registry, never a list here.
+    let coordinators = brains["coordinators"].as_array().unwrap();
+    assert!(
+        coordinators
+            .iter()
+            .any(|entry| entry["provider"] == "codex")
+            && !coordinators.iter().any(|entry| entry["provider"] == "pi"),
+        "{brains}"
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_client_switch_is_refused_for_what_cannot_be_done_safely() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let brain = new_brain(&f, "claude_code").await;
+    let client = |body: Value| {
+        let app = f.app();
+        let path = format!("/api/orchestrator/brains/{}/client", brain.id);
+        async move { call(app, "PUT", &path, body).await }
+    };
+    // Confirmation gates the new native context.
+    let (status, body) = client(json!({
+        "provider": "codex", "endpoint_profile_id": f.endpoint("codex"),
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("Confirm"),
+        "{body}"
+    );
+    // A client that cannot coordinate, whatever the endpoint.
+    let (status, body) = client(json!({
+        "provider": "pi", "endpoint_profile_id": f.endpoint("pi"), "confirmed": true,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be the brain"),
+        "{body}"
+    );
+    // An endpoint of another client.
+    let (status, body) = client(json!({
+        "provider": "codex", "endpoint_profile_id": f.endpoint("claude_code"), "confirmed": true,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // An endpoint that cannot start a session now, and why.
+    let (status, body) = client(json!({
+        "provider": "codex", "endpoint_profile_id": unusable_endpoint(&f, "codex"), "confirmed": true,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("cannot be used"),
+        "{body}"
+    );
+    // Nothing to change.
+    let (status, body) = client(json!({
+        "provider": "claude_code", "endpoint_profile_id": f.endpoint("claude_code"), "confirmed": true,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("already runs"),
+        "{body}"
+    );
+    // A session that is not a brain: an ordinary one keeps its client.
+    let workspace = f
+        .state
+        .store
+        .get_session(brain.id)
+        .unwrap()
+        .unwrap()
+        .workspace_id;
+    let ordinary = f
+        .state
+        .store
+        .create_session(workspace, ProviderKind::ClaudeCode, "ordinary")
+        .unwrap();
+    let (status, body) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/brains/{}/client", ordinary.id),
+        json!({"provider": "codex", "endpoint_profile_id": f.endpoint("codex"), "confirmed": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("super agent"),
+        "{body}"
+    );
+    // An archived brain is restored first.
+    assert_eq!(
+        call(
+            f.app(),
+            "PATCH",
+            &format!("/api/sessions/{}/archive", brain.id),
+            json!({"archived": true})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, body) = client(json!({
+        "provider": "codex", "endpoint_profile_id": f.endpoint("codex"), "confirmed": true,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("Restore"),
+        "{body}"
+    );
+    assert_eq!(
+        call(
+            f.app(),
+            "PATCH",
+            &format!("/api/sessions/{}/archive", brain.id),
+            json!({"archived": false})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // A turn that is running is not moved under: it is interrupted first, by
+    // the person saying so.
+    open_chat(&f, brain.id).await;
+    say(&f, brain.id, "WAIT").await;
+    wait_until("the turn to start", || {
+        f.state
+            .chats
+            .get(brain.id)
+            .is_some_and(|runtime| !runtime.idle())
+    })
+    .await;
+    let (status, body) = client(json!({
+        "provider": "codex", "endpoint_profile_id": f.endpoint("codex"), "confirmed": true,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("middle of a turn"),
+        "{body}"
+    );
+    assert_eq!(
+        f.state
+            .store
+            .get_session(brain.id)
+            .unwrap()
+            .unwrap()
+            .provider,
+        ProviderKind::ClaudeCode,
+        "a refused switch changes nothing"
+    );
+    // An approval waits for the person, even when the switch would interrupt.
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{}/conversation/interrupt", brain.id),
+        json!({}),
+    )
+    .await;
+    wait_until("the interrupted turn to rest", || {
+        f.state
+            .chats
+            .get(brain.id)
+            .is_some_and(|runtime| runtime.idle())
+    })
+    .await;
+    say(&f, brain.id, "APPROVAL").await;
+    wait_until("the approval to arrive", || {
+        !crate::conversations::pending_permissions(&f.state, brain.id).is_empty()
+    })
+    .await;
+    let (status, body) = client(json!({
+        "provider": "codex", "endpoint_profile_id": f.endpoint("codex"), "confirmed": true, "interrupt": true,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("approvals"),
+        "{body}"
+    );
+    assert_eq!(
+        f.state
+            .store
+            .get_session(brain.id)
+            .unwrap()
+            .unwrap()
+            .provider,
+        ProviderKind::ClaudeCode
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_running_turn_is_interrupted_only_when_the_switch_asks_and_the_queue_survives() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let brain = new_brain(&f, "claude_code").await;
+    open_chat(&f, brain.id).await;
+    say(&f, brain.id, "WAIT").await;
+    wait_until("the turn to start", || {
+        f.state
+            .chats
+            .get(brain.id)
+            .is_some_and(|runtime| !runtime.idle())
+    })
+    .await;
+    // A message that waits for the current turn is durable, and stays.
+    let queued = crate::conversations::agent_message(
+        &f.state,
+        brain.id,
+        "queued while busy".to_owned(),
+        "message",
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["delivery"], "queued", "{queued}");
+    let queue_file = f
+        .state
+        .state_dir
+        .join("agent-message-queue")
+        .join(brain.id.to_string());
+    assert!(queue_file.exists(), "the queue is on disk");
+
+    let (status, body) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/brains/{}/client", brain.id),
+        json!({
+            "provider": "codex",
+            "endpoint_profile_id": f.endpoint("codex"),
+            "confirmed": true,
+            "interrupt": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        f.state
+            .store
+            .get_session(brain.id)
+            .unwrap()
+            .unwrap()
+            .provider,
+        ProviderKind::Codex
+    );
+    // The turn was interrupted, not lost quietly: the conversation says so.
+    let events = f.state.store.conversation(brain.id).unwrap().events;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "turn" && event["status"] == "interrupted"),
+        "{events:?}"
+    );
+    // The message queued for the next turn is still there, for the new client.
+    let pending: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&queue_file).unwrap()).unwrap();
+    assert_eq!(pending["text"], "queued while busy");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_switches_at_once_move_the_brain_once() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let brain = new_brain(&f, "claude_code").await;
+    let body = json!({
+        "provider": "codex",
+        "endpoint_profile_id": f.endpoint("codex"),
+        "confirmed": true,
+    });
+    let path = format!("/api/orchestrator/brains/{}/client", brain.id);
+    let first = call(f.app(), "PUT", &path, body.clone());
+    let second = call(f.app(), "PUT", &path, body);
+    let ((one, one_body), (two, two_body)) = tokio::join!(first, second);
+    let statuses = [one, two];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "{one_body} / {two_body}"
+    );
+    let refused = if one == StatusCode::OK {
+        two_body
+    } else {
+        one_body
+    };
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "the other is refused while one is switching: {refused}"
+    );
+    assert_eq!(
+        f.state
+            .store
+            .brain_client_switches(brain.id, 10)
+            .unwrap()
+            .len(),
+        1,
+        "one move is recorded"
     );
     f.state.chats.shutdown().await;
 }

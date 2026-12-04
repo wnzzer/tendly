@@ -336,6 +336,22 @@ pub fn all() -> impl Iterator<Item = &'static dyn ClientAdapter> {
     ProviderKind::AGENTS.into_iter().filter_map(adapter)
 }
 
+/// The clients that can be the brain -- and so the ones a super agent may be
+/// moved to -- in the interface's order. One judgement for the create call,
+/// the role route, the page's coordinator list and the switch.
+pub fn coordinating() -> impl Iterator<Item = &'static dyn ClientAdapter> {
+    all().filter(|client| client.can_coordinate())
+}
+
+/// Their names, for a message that has to say what is possible instead of
+/// carrying a list of its own.
+pub fn coordinating_names() -> String {
+    coordinating()
+        .map(|client| client.kind().label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Quote a string as TOML and JSON both write one.
 pub(crate) fn encode(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")

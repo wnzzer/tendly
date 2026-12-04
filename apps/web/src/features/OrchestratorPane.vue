@@ -23,11 +23,13 @@ import { permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
 import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
-import { AGENT_CLIENTS, agentClient, clientInfo, providerLabel } from "./clients";
+import { agentClient, providerLabel } from "./clients";
 import BrainNotice from "./BrainNotice.vue";
 import {
   acceptTicket,
   approveRequirement,
+  coordinatingClients,
+  coordinators,
   knownBrains,
   refreshBrains,
   attention,
@@ -70,7 +72,10 @@ import {
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
+import BrainClientSwitchDialog from "./BrainClientSwitchDialog.vue";
+import BrainClientHistoryDialog from "./BrainClientHistoryDialog.vue";
 import EndpointPicker from "./EndpointPicker.vue";
+import { backendCapabilities } from "./backend-capabilities";
 import { PROFILE_CHOICE_REQUIRED, isProfileSelectionValid, preferredProfileSelection } from "./profile-preferences";
 import { loadPreferences, preferenceFor } from "./preferences";
 import { formatChord } from "./shortcuts";
@@ -636,13 +641,17 @@ function showRequirement(id: string) {
     drawerScroll.value?.querySelector(`[data-requirement="${id}"]`)?.scrollIntoView({ block: "start" }),
   );
 }
-// The menu behind "⋯": closes on a pointer outside it or Escape.
+// The menu behind "⋯" and the client chip's menu: close on a pointer outside
+// them or on Escape.
 const moreOpen = ref(false);
 const moreRoot = ref<HTMLElement>();
+const clientMenuOpen = ref(false);
+const clientRoot = ref<HTMLElement>();
 function closeMore(event: Event) {
-  if (!moreOpen.value) return;
-  if (event instanceof KeyboardEvent ? event.key === "Escape" : !moreRoot.value?.contains(event.target as Node))
-    moreOpen.value = false;
+  const outside = (root?: HTMLElement) => !root?.contains(event.target as Node);
+  const escaping = event instanceof KeyboardEvent && event.key === "Escape";
+  if (moreOpen.value && (escaping || outside(moreRoot.value))) moreOpen.value = false;
+  if (clientMenuOpen.value && (escaping || outside(clientRoot.value))) clientMenuOpen.value = false;
 }
 onMounted(() => {
   document.addEventListener("pointerdown", closeMore, true);
@@ -695,12 +704,12 @@ function toggleCondition(
 }
 const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
-// No brain yet: choose where it lives and which client it is.
-const BRAIN_CLIENTS: ProviderKind[] = AGENT_CLIENTS.filter(client => clientInfo(client).coordinates);
+// The creation and switch forms share the server's coordinator registry.
+const brainClients = coordinatingClients;
+const setupClient = ref<ProviderKind>("claude_code");
 /** A brain whose client keeps its own tools: Tendly declines them when asked (BrainNotice.vue). */
 const setupGated = computed(() => !!agentClient(setupClient.value)?.brainGate);
 const brainGated = computed(() => !!brain.value && !!agentClient(brain.value.provider)?.brainGate);
-const setupClient = ref<ProviderKind>("claude_code");
 /**
  * Always an explicit, usable endpoint: there is no default. The one this
  * client last used is preselected while it can still run; otherwise none is.
@@ -721,6 +730,13 @@ watch(setupClient, () => {
   setupTouched.value = false;
   setupEndpoint.value = lastUsedEndpoint();
 });
+// The registry arrives after the empty pane does: keep the chosen client one
+// the server actually coordinates.
+watch(brainClients, clients => {
+  if (clients.length && !clients.includes(setupClient.value)) {
+    setupClient.value = clients[0];
+  }
+});
 // Preferences and the endpoint list arrive after the form: preselect once they do,
 // and drop a choice that is no longer usable.
 watch(
@@ -733,6 +749,16 @@ watch(
 void loadPreferences().then(() => {
   if (!setupTouched.value) setupEndpoint.value = lastUsedEndpoint();
 });
+// Moving this super agent to another client in place, and the record of it.
+const switchClientOpen = ref(false);
+const clientHistoryOpen = ref(false);
+const clientSwitchSupported = computed(() => !!backendCapabilities.brainClientSwitch);
+/** A switch moves the session and starts a new native context: refresh both. */
+function clientSwitched() {
+  void loadPreferences(true);
+  void refreshBrains().catch(() => undefined);
+  emit("changed");
+}
 const setupName = ref("");
 const setupError = ref("");
 async function setUp() {
@@ -775,7 +801,7 @@ async function setUp() {
       /></label>
       <div class="orch-seg" role="radiogroup" :aria-label="t('Client')">
         <button
-          v-for="client in BRAIN_CLIENTS"
+          v-for="client in brainClients"
           :key="client"
           type="button"
           role="radio"
@@ -853,6 +879,28 @@ async function setUp() {
             persist
           />
           <span class="orch-spacer" />
+          <div v-if="clientSwitchSupported" ref="clientRoot" class="orch-client">
+            <button
+              type="button"
+              class="orch-client-chip"
+              :aria-expanded="clientMenuOpen"
+              :aria-label="t('Client: {client}', { client: providerLabel(brain.provider) })"
+              :title="t('Change the client that coordinates this super agent')"
+              @click="clientMenuOpen = !clientMenuOpen"
+            >
+              <ProviderIcon :provider="brain.provider" :size="13" />
+              <span>{{ providerLabel(brain.provider) }}</span>
+              <Icon :class="['att-chevron', { open: clientMenuOpen }]" name="chevron" :size="12" />
+            </button>
+            <div v-if="clientMenuOpen" class="orch-menu" role="menu">
+              <button type="button" role="menuitem" @click="((clientMenuOpen = false), (switchClientOpen = true))">
+                <span class="orch-menu-check" />{{ t("Switch client…") }}
+              </button>
+              <button type="button" role="menuitem" @click="((clientMenuOpen = false), (clientHistoryOpen = true))">
+                <span class="orch-menu-check" />{{ t("Client changes…") }}
+              </button>
+            </div>
+          </div>
           <button
             v-if="!drawerOpen && !narrow"
             type="button"
@@ -885,6 +933,14 @@ async function setUp() {
               </button>
               <button type="button" role="menuitem" @click="((moreOpen = false), emit('renameRequest', brain.id))">
                 <span class="orch-menu-check" />{{ t("Rename") }}
+              </button>
+              <button
+                v-if="clientSwitchSupported"
+                type="button"
+                role="menuitem"
+                @click="((moreOpen = false), (clientHistoryOpen = true))"
+              >
+                <span class="orch-menu-check" />{{ t("Client changes…") }}
               </button>
               <template v-if="sessionActions">
                 <button
@@ -1476,6 +1532,22 @@ async function setUp() {
       </template>
     </TicketDetails>
   </Teleport>
+  <BrainClientSwitchDialog
+    v-if="switchClientOpen && brain"
+    :session="brain"
+    :profiles="profiles"
+    :coordinators="coordinators"
+    @close="switchClientOpen = false"
+    @switched="clientSwitched"
+    @profiles="emit('profiles')"
+  />
+  <BrainClientHistoryDialog
+    v-if="clientHistoryOpen && brain"
+    :session="brain"
+    :profiles="profiles"
+    :recent="knownBrains.find(item => item.session.id === brain?.id)?.client_switches"
+    @close="clientHistoryOpen = false"
+  />
 </template>
 
 <style scoped>
@@ -1518,6 +1590,26 @@ async function setUp() {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+}
+.orch-client {
+  position: relative;
+}
+.orch-client-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.orch-client-chip:hover {
+  color: var(--text);
+  border-color: var(--line-strong, var(--line));
 }
 .orch-spacer {
   flex: 1;

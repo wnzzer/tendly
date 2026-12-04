@@ -3778,31 +3778,21 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
         workers.dedup();
         managed_sessions.push(id);
         managed_sessions.extend(workers.iter().copied());
+        let client_switches = crate::brain_clients::recent_switches(&state, id).await?;
         brains.push(json!({
             "session": session, "running": running, "waiting": waiting,
             "requirements": open, "worker_session_ids": workers,
             "approvals": crate::conversations::pending_permissions(&state, id),
             "ticket_notices": ticket_notices, "requirement_notices": requirement_notices,
+            "client_switches": client_switches,
         }));
     }
     managed_sessions.sort();
     managed_sessions.dedup();
     Ok(Json(
-        json!({ "brains": brains, "archived_brain_ids": archived_ids, "managed_session_ids": managed_sessions }),
+        json!({ "brains": brains, "archived_brain_ids": archived_ids, "managed_session_ids": managed_sessions,
+                "coordinators": crate::brain_clients::coordinators(&state) }),
     ))
-}
-
-/// The clients that can be the brain, as one phrase: "Claude Code, Codex or Antigravity".
-pub(crate) fn coordinating_clients() -> String {
-    let names: Vec<&str> = crate::adapters::all()
-        .filter(|client| client.can_coordinate())
-        .map(|client| client.kind().label())
-        .collect();
-    match names.split_last() {
-        Some((last, [])) => (*last).to_owned(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-        None => String::new(),
-    }
 }
 
 #[derive(Deserialize)]
@@ -3893,9 +3883,9 @@ async fn create_brain(
 ) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
     if !crate::adapters::adapter(input.provider).is_some_and(|client| client.can_coordinate()) {
         return Err(ApiError::bad(format!(
-            "{} cannot be the brain. Use {}.",
+            "{} cannot be the brain. {} can coordinate.",
             input.provider.label(),
-            coordinating_clients()
+            crate::adapters::coordinating_names(),
         )));
     }
     // Named, and usable now: there is no default endpoint to fall back on.

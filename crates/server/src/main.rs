@@ -10,6 +10,7 @@ mod agent_sessions;
 mod api_tests;
 mod app;
 mod balances;
+mod brain_clients;
 mod bridge;
 mod canvas;
 mod chat_adapter;
@@ -490,6 +491,7 @@ fn router(state: AppState) -> Router {
         .merge(agent::routes())
         .merge(agent_roles::routes())
         .merge(orchestrator::routes())
+        .merge(brain_clients::routes())
         .merge(activity::routes())
         .merge(conversations::routes())
         .merge(file_watch::routes())
@@ -596,7 +598,7 @@ fn compressible(
 async fn health() -> Json<Value> {
     Json(
         json!({"ok":true,"service":"tendly-server","platform":env::consts::OS,"mode":"trusted-single-user","api_version":2,"capabilities":["shared_canvas","native_configurations","native_history","host_directories","endpoint_models","model_probe",
-            "model_probe_plan","session_environment","structured_chat","official_accounts","session_configuration","session_archive","account_import_native","agent_clients","ephemeral_sessions","session_model","workspace_file_search","session_terminal_escape","stored_secrets","custom_balances","agent_tools","self_update","resource_monitoring","tailnet","peers","host_roots"],"instance_label":env::var("TENDLY_INSTANCE_LABEL").ok(),"version":env!("CARGO_PKG_VERSION")}),
+            "model_probe_plan","session_environment","structured_chat","official_accounts","session_configuration","session_archive","account_import_native","agent_clients","ephemeral_sessions","session_model","workspace_file_search","session_terminal_escape","stored_secrets","custom_balances","agent_tools","self_update","resource_monitoring","tailnet","peers","host_roots","brain_client_switch"],"instance_label":env::var("TENDLY_INSTANCE_LABEL").ok(),"version":env!("CARGO_PKG_VERSION")}),
     )
 }
 

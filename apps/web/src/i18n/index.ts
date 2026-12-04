@@ -3124,6 +3124,41 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Requirement complete": "需求完成",
   "Change endpoint": "换端点",
   "{count} ticket updates": "{count} 条更新",
+
+  // Moving a super agent to another client in place.
+  "Switch client": "切换客户端",
+  "Switch client…": "切换客户端…",
+  "Client changes": "客户端变更记录",
+  "Client changes…": "客户端变更记录…",
+  "Client: {client}": "客户端：{client}",
+  "Change the client that coordinates this super agent": "更换协调这个超级 agent 的客户端",
+  "This super agent keeps its session, its requirements and its tickets. The client that coordinates it changes.":
+    "超级 agent 的会话、需求和工单都不变，只更换协调它的客户端。",
+  "Not installed on this host": "本机未安装",
+  "No usable endpoint for {client}": "没有 {client} 可用的端点",
+  "No other client can coordinate work here.": "没有其他可协调的客户端。",
+  Why: "原因",
+  "Optional, for the record": "可选，记入变更记录",
+  "What changes": "会变什么",
+  "A new native conversation starts in {client}. The conversation above goes to it as text (about 16k tokens); earlier tool calls, native sessions and permission decisions do not.":
+    "{client} 会开一段新的原生对话；上面的对话会作为文本（约 16k token）交给它，之前的工具调用、原生会话和权限决定不会带过去。",
+  "Tools, the permission mode, the model and the thinking depth follow {client}'s own settings.":
+    "工具、权限模式、模型和思考深度改用 {client} 的设置。",
+  "Requirements, tickets, the record and queued reports stay. Running workers are not affected.":
+    "需求、工单、记录和排队中的汇报都保留；正在运行的执行者不受影响。",
+  "The new endpoint's balance and usage readings replace the current ones.": "新的端点余额与额度读数会替换现在的。",
+  "Interrupt the turn that is running now and switch. Pending approvals are never skipped: resolve them first.":
+    "中断当前正在跑的回合再切换。待审批不会跳过：先处理审批。",
+  "Interrupt and switch": "中断并切换",
+  "Switching…": "切换中…",
+  "The super agent now runs on {client}.": "超级 agent 已切到 {client}。",
+  "It moved, but the new client did not start: {reason}": "已切换，但新客户端没有启动：{reason}",
+  "The endpoint's own depth": "端点自身的深度",
+  "By you": "由你发起",
+  "By the super agent": "由超级 agent 发起",
+  "Earlier conversation carried as text": "上文已作为文本移交",
+  "This super agent has not changed clients yet.": "这个超级 agent 还没有换过客户端。",
+  "Unnamed endpoint": "未命名端点",
 };
 
 export function normalizeLocale(value: unknown): Locale {

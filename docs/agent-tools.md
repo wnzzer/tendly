@@ -76,6 +76,8 @@ Where a client has the flags, a launch with a role also says so in the client's 
 
 A session with a role always gets Tendly's tools, whatever the preference or its own switch says: a worker without them could not report. The brain keeps any MCP servers of your own; they are not Tendly's to take away.
 
+A brain's client is the person's choice, not the brain's: `PUT /api/orchestrator/brains/:id/client` moves an existing super agent in place (same session, same ledger, a new native context with the earlier conversation carried as text). There is deliberately no MCP tool for it, so a brain cannot move itself, and the role's tool list above does not change when its client does.
+
 New `tendly_ticket` code tickets get a cross-review condition unless they already specify `kind: "review"` in `acceptance`. Set `review: false` on a ticket to disable review. Preferences controls the default. When no usable endpoint on a different client has known quota above its reserve, Tendly skips the review and continues evaluating the other conditions.
 
 `tendly_review_diff` reads the assigned ticket's diff against its recorded baseline. Call it with no arguments for the first page, then pass the returned `next_offset` as `offset` until it is null. Tendly sets the review depth from the diff size.
