@@ -2,6 +2,31 @@
 //! lifecycle, title, archive, environment and agent-tree changes after.
 
 use super::*;
+use rusqlite::types::Value as SqlValue;
+
+/// Which sessions a page is drawn from, and where in them to start.
+#[derive(Debug, Clone, Default)]
+pub struct SessionQuery {
+    pub workspace: Option<WorkspaceId>,
+    /// Archived sessions are left out unless this is set.
+    pub include_archived: bool,
+    pub status: Option<SessionStatus>,
+    /// A substring of the title or of the person's last line, in any case.
+    pub matching: Option<String>,
+    /// Only sessions created at or after this.
+    pub since: Option<DateTime<Utc>>,
+    /// At most this many rows; `None` is every match.
+    pub limit: Option<usize>,
+    pub offset: usize,
+}
+
+/// The rows of one page, and how many sessions match in all -- so a caller
+/// can tell a short answer from the end of the list.
+#[derive(Debug, Clone, Default)]
+pub struct SessionPage {
+    pub sessions: Vec<Session>,
+    pub total: usize,
+}
 
 impl Store {
     pub fn create_session(
@@ -267,10 +292,75 @@ impl Store {
     }
 
     pub fn list_sessions(&self, workspace_id: Option<WorkspaceId>) -> Result<Vec<Session>> {
+        Ok(self
+            .query_sessions(&SessionQuery {
+                workspace: workspace_id,
+                include_archived: true,
+                ..SessionQuery::default()
+            })?
+            .sessions)
+    }
+
+    /// One page of sessions: which ones, from where, how many, and how many
+    /// match in all. Reading a list through a filter and a bound keeps the
+    /// answer small and lets a caller stop where it wants (agent.rs).
+    pub fn query_sessions(&self, query: &SessionQuery) -> Result<SessionPage> {
         let conn = self.connection.lock().expect("sqlite lock");
-        let mut stmt = conn.prepare(&format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE (?1 IS NULL OR workspace_id=?1) ORDER BY created_at DESC,id"))?;
-        stmt.query_map([workspace_id.map(|v| v.to_string())], session_row)?
-            .collect()
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut arguments: Vec<SqlValue> = Vec::new();
+        if let Some(workspace) = query.workspace {
+            clauses.push("workspace_id=?");
+            arguments.push(SqlValue::Text(workspace.to_string()));
+        }
+        if !query.include_archived {
+            clauses.push("archived_at IS NULL");
+        }
+        if let Some(status) = &query.status {
+            clauses.push("status=?");
+            arguments.push(SqlValue::Text(status_name(status).to_owned()));
+        }
+        if let Some(matching) = &query.matching {
+            // `lower` folds ASCII only, which is what a title search needs;
+            // the preview is the person's last line, one more way to find it.
+            clauses.push(
+                "instr(lower(title), lower(?))>0 OR instr(lower(COALESCE(preview,'')), lower(?))>0",
+            );
+            arguments.push(SqlValue::Text(matching.clone()));
+            arguments.push(SqlValue::Text(matching.clone()));
+        }
+        if let Some(since) = query.since {
+            // `datetime` reads the stored RFC 3339 in any offset or precision
+            // and compares whole seconds, so the bound means the same to both.
+            clauses.push("datetime(created_at)>=datetime(?)");
+            arguments.push(SqlValue::Text(since.to_rfc3339()));
+        }
+        let filter = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM sessions{filter}"),
+            rusqlite::params_from_iter(arguments.iter()),
+            |row| row.get(0),
+        )?;
+        let limit = query.limit.map_or(-1, |limit| limit as i64);
+        let mut statement = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions{filter} ORDER BY created_at DESC,id LIMIT ? OFFSET ?"
+        ))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(arguments.iter().cloned().chain([
+                    SqlValue::Integer(limit),
+                    SqlValue::Integer(query.offset as i64),
+                ])),
+                session_row,
+            )?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(SessionPage {
+            sessions: rows,
+            total: total as usize,
+        })
     }
 
     pub fn get_session(&self, id: SessionId) -> Result<Option<Session>> {

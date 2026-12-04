@@ -27,6 +27,7 @@ mod profiles;
 mod roles;
 mod rows;
 mod sessions;
+pub use sessions::{SessionPage, SessionQuery};
 #[cfg(test)]
 mod tests;
 mod workspaces;

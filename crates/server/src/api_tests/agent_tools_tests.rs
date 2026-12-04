@@ -1,5 +1,6 @@
 //! Tendly's agent tools: who may call them, session tokens, approvals and the canvas tabs an agent manages.
 
+use super::agent_roles_tests::agent_call;
 use super::*;
 
 #[tokio::test]
@@ -307,7 +308,9 @@ async fn agent_tools_know_their_caller_and_a_session_token_opens_nothing_else() 
         json!({"name":"tendly_list","arguments":{"what":"sessions"}}),
     )
     .await;
-    assert_eq!(tool_text(&sessions)[0]["title"], "worker");
+    let listed = tool_text(&sessions);
+    assert_eq!(listed["count"], 1, "{sessions}");
+    assert_eq!(listed["sessions"][0]["title"], "worker");
 
     // Once the process ends, so does the token.
     f.state.runtime.stop(&session.id.to_string()).await.unwrap();
@@ -872,4 +875,298 @@ async fn a_pending_approval_marks_the_session_waiting_until_the_last_is_resolved
             "after {event}"
         );
     }
+}
+
+/// `tendly_list`, called the way an external agent's MCP client does.
+async fn list_tool(f: &Fixture, arguments: Value) -> Value {
+    let (code, result) = agent_request(
+        f.app(),
+        "POST",
+        "/api/agent/call",
+        None,
+        Some("agent"),
+        json!({ "name": "tendly_list", "arguments": arguments }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    result
+}
+
+#[tokio::test]
+async fn status_names_a_few_of_the_sessions_sharing_a_directory_and_the_rest_only_when_asked() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let root = f.path.join("repo");
+    let workspace = f
+        .state
+        .store
+        .create_workspace("shared", root.to_str().unwrap())
+        .unwrap();
+    let caller = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::Terminal, "caller")
+        .unwrap();
+    // A directory with a history in it: the reason status must stay small.
+    for index in 0..30 {
+        f.state
+            .store
+            .create_session(
+                workspace.id,
+                ProviderKind::Terminal,
+                &format!("other {index}"),
+            )
+            .unwrap();
+    }
+    let token = agent_roles_tests::running(&f, &caller).await;
+
+    // The first call of most turns: who I am, where, and how many others are
+    // here -- three of them named, the rest counted.
+    let summary = agent_call(&f, &token, "tendly_status", json!({})).await;
+    assert_eq!(summary["isError"], false, "{summary}");
+    let small = summary["content"][0]["text"].as_str().unwrap().len();
+    let status = tool_text(&summary);
+    let checkout = &status["you"]["checkout"];
+    assert_eq!(checkout["shared_count"], 30);
+    assert_eq!(checkout["shared_with"].as_array().unwrap().len(), 3);
+    assert_eq!(checkout["shared_more"]["count"], 27);
+    assert!(
+        checkout["shared_more"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("include_sessions")
+    );
+    assert!(
+        checkout["note"]
+            .as_str()
+            .unwrap()
+            .contains("Do not switch branches")
+    );
+    // The identity, workspace, directory and branch are unchanged.
+    assert_eq!(status["you"]["kind"], "session");
+    assert_eq!(status["you"]["session"]["id"], caller.id.to_string());
+    assert_eq!(status["you"]["workspace"]["name"], "shared");
+    assert_eq!(checkout["directory"], json!(root.to_str().unwrap()));
+    assert_eq!(checkout["worktree"], false);
+    assert!(status["you"].get("endpoint").is_some());
+    assert_eq!(status["tendly"]["version"], env!("CARGO_PKG_VERSION"));
+
+    // Every one of them on request, by either name.
+    for arguments in [json!({"include_sessions": true}), json!({"full": true})] {
+        let listed = agent_call(&f, &token, "tendly_status", arguments).await;
+        assert_eq!(listed["isError"], false, "{listed}");
+        let full = tool_text(&listed);
+        let checkout = &full["you"]["checkout"];
+        assert_eq!(checkout["shared_count"], 30);
+        assert_eq!(checkout["shared_with"].as_array().unwrap().len(), 30);
+        assert!(checkout.get("shared_more").is_none());
+        let width = listed["content"][0]["text"].as_str().unwrap().len();
+        assert!(width > small, "the whole list is longer than the summary");
+        println!(
+            "tendly_status: {small} bytes by default, {width} bytes with every session that shares the directory"
+        );
+    }
+}
+
+#[tokio::test]
+async fn listing_sessions_pages_filters_and_no_longer_stops_silently_at_two_hundred() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let here = f
+        .state
+        .store
+        .create_workspace("here", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let elsewhere = f
+        .state
+        .store
+        .create_workspace("elsewhere", "/tmp/tendly-elsewhere")
+        .unwrap();
+    let mut jobs = Vec::new();
+    for index in 0..200 {
+        jobs.push(
+            f.state
+                .store
+                .create_session(here.id, ProviderKind::Terminal, &format!("job {index}"))
+                .unwrap()
+                .id,
+        );
+    }
+    let api_rework = f
+        .state
+        .store
+        .create_session(here.id, ProviderKind::Terminal, "API rework")
+        .unwrap();
+    f.state
+        .store
+        .create_session(here.id, ProviderKind::Terminal, "api tests")
+        .unwrap();
+    let archived = f
+        .state
+        .store
+        .create_session(here.id, ProviderKind::Terminal, "old work")
+        .unwrap();
+    f.state
+        .store
+        .set_session_archived(archived.id, true)
+        .unwrap();
+    for index in 0..3 {
+        f.state
+            .store
+            .create_session(
+                elsewhere.id,
+                ProviderKind::Terminal,
+                &format!("elsewhere {index}"),
+            )
+            .unwrap();
+    }
+    f.state
+        .store
+        .set_session_status(api_rework.id, SessionStatus::Running)
+        .unwrap();
+    f.state
+        .store
+        .set_session_status(jobs[7], SessionStatus::Waiting)
+        .unwrap();
+
+    // A page, its count, and the call that continues it. 205 sessions match:
+    // 203 here without the archived one, and 3 elsewhere.
+    let first_result = list_tool(&f, json!({"what":"sessions"})).await;
+    let first_bytes = first_result["content"][0]["text"].as_str().unwrap().len();
+    let first = tool_text(&first_result);
+    assert_eq!(first["count"], 20);
+    assert_eq!(first["total"], 205);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["next"]["what"], "sessions");
+    // Metadata only: a title and a state, never a conversation.
+    assert!(first["sessions"][0].get("preview").is_none());
+    assert!(!first["sessions"][0].get("messages").is_some());
+    assert_eq!(first["sessions"][0]["provider"], "terminal");
+
+    // The old cap of 200 was silent about itself; this one says where it stopped.
+    let big_result = list_tool(&f, json!({"what":"sessions","limit":200})).await;
+    let big_bytes = big_result["content"][0]["text"].as_str().unwrap().len();
+    let big = tool_text(&big_result);
+    println!(
+        "tendly_list sessions: {first_bytes} bytes for the default 20 rows, {big_bytes} bytes for the 200-row page it used to return in one answer"
+    );
+    assert_eq!(big["count"], 200);
+    assert_eq!(big["total"], 205);
+    assert_eq!(big["has_more"], true);
+    assert_eq!(big["next"]["cursor"], "200");
+    let rest = tool_text(&list_tool(&f, big["next"].clone()).await);
+    assert_eq!(rest["count"], 5);
+    assert_eq!(rest["has_more"], false);
+    assert!(rest.get("next").is_none());
+    let first_ids: Vec<&str> = big["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        rest["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| !first_ids.contains(&row["id"].as_str().unwrap()))
+    );
+
+    // Filters: a workspace, a state, a title in any case, a start date.
+    let one =
+        tool_text(&list_tool(&f, json!({"what":"sessions","workspace_id":elsewhere.id})).await);
+    assert_eq!(one["total"], 3);
+    assert_eq!(one["has_more"], false);
+    let running = tool_text(&list_tool(&f, json!({"what":"sessions","status":"running"})).await);
+    assert_eq!(running["total"], 1);
+    assert_eq!(running["sessions"][0]["id"], json!(api_rework.id));
+    let waiting = tool_text(&list_tool(&f, json!({"what":"sessions","status":"waiting"})).await);
+    assert_eq!(waiting["sessions"][0]["id"], json!(jobs[7]));
+    let named = tool_text(&list_tool(&f, json!({"what":"sessions","query":"api"})).await);
+    assert_eq!(named["total"], 2);
+    let later = tool_text(&list_tool(&f, json!({"what":"sessions","since":"2999-01-01"})).await);
+    assert_eq!(later["total"], 0);
+    let earlier = tool_text(&list_tool(&f, json!({"what":"sessions","since":"2000-01-01"})).await);
+    assert_eq!(earlier["total"], 205);
+
+    // Arguments from before paging still work.
+    let together = tool_text(
+        &list_tool(
+            &f,
+            json!({"what":"sessions","workspace_id":here.id,"include_archived":true}),
+        )
+        .await,
+    );
+    assert_eq!(together["total"], 203);
+
+    // A page it cannot honour is refused, not quietly cut; a wrong filter says so.
+    for (arguments, expected) in [
+        (json!({"what":"sessions","limit":0}), "limit"),
+        (json!({"what":"sessions","limit":201}), "limit"),
+        (json!({"what":"sessions","cursor":"later"}), "cursor"),
+        (json!({"what":"sessions","status":"paused"}), "status"),
+        (json!({"what":"sessions","since":"yesterday"}), "since"),
+    ] {
+        let refused = list_tool(&f, arguments.clone()).await;
+        assert_eq!(refused["isError"], true, "{arguments}: {refused}");
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{arguments}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_over_the_byte_cap_is_marked_partial_and_names_the_call_that_reads_the_rest() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    for index in 0..400 {
+        f.state
+            .store
+            .create_workspace(
+                &format!("workspace {index}"),
+                &format!("/tmp/tendly-workspace-{index}"),
+            )
+            .unwrap();
+    }
+    let result = list_tool(&f, json!({"what":"workspaces"})).await;
+    assert_eq!(result["isError"], false, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.len() <= agent::RESULT_BYTES,
+        "the answer was {} bytes",
+        text.len()
+    );
+    let value = tool_text(&result);
+    assert_eq!(value["truncated"], true);
+    assert_eq!(value["tool"], "tendly_list");
+    assert_eq!(value["limit_bytes"], agent::RESULT_BYTES);
+    assert!(value["bytes"].as_u64().unwrap() > agent::RESULT_BYTES as u64);
+    // A prefix of the JSON text, cut at a character, and said to be partial.
+    assert!(value["preview"].as_str().unwrap().starts_with('['));
+    assert!(
+        value["preview_is_partial"]
+            .as_str()
+            .unwrap()
+            .contains("cut mid-value")
+    );
+    assert!(value["continue"].as_str().unwrap().contains("tendly_list"));
+
+    // Small answers are untouched: no marking, no extra fields.
+    let small = list_tool(&f, json!({"what":"sessions"})).await;
+    let small = tool_text(&small);
+    assert!(small.get("truncated").is_none());
+    assert_eq!(small["sessions"], json!([]));
+    let status = agent_request(
+        f.app(),
+        "POST",
+        "/api/agent/call",
+        None,
+        Some("agent"),
+        json!({"name":"tendly_status"}),
+    )
+    .await
+    .1;
+    assert_eq!(status["isError"], false);
+    assert!(tool_text(&status).get("truncated").is_none());
 }

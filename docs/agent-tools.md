@@ -23,8 +23,8 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 
 | Tool | What it does | Asks you first |
 | --- | --- | --- |
-| `tendly_status` | Which session, workspace, directory, branch and endpoint is calling, and which other sessions share that directory | — |
-| `tendly_list` | Workspaces, sessions (metadata only), endpoint profiles (whether a key is set, never the key; each with its last balance reading and an official account's last quota), installed clients | — |
+| `tendly_status` | Which session, workspace, directory, branch and endpoint is calling, and how many other sessions share that directory (the three most recent are named; `include_sessions: true` names them all) | — |
+| `tendly_list` | Workspaces, sessions (metadata only, one page of 20 at a time with filters and a cursor), endpoint profiles (whether a key is set, never the key; each with its last balance reading and an official account's last quota), installed clients | — |
 | `tendly_endpoint` | Create, change, delete, test, or import a host configuration as an endpoint profile | Yes, except `test` |
 | `tendly_preferences` | New-session defaults per client: endpoint, effort, permission; the interface and terminal theme | Only a switch to running tools without asking |
 | `tendly_workspace` | Add a directory as a workspace | — |
@@ -49,7 +49,13 @@ Everything an agent changes without asking is shown as a notice, with **Undo** f
 
 `tendly_spawn` with `isolated: true` (or a `branch` name) gives the new session a worktree and branch of its own, started from the branch the caller is on: the two never edit the same files. The card asking you says so. The worktree is prepared as the workspace's setup says before the task is sent (the call returns at once and says it is preparing). The new branch must be checked out nowhere else; agents are told not to make worktrees or switch branches themselves for this. Merging the task back, or throwing it away, is yours: the session's branch chip opens **Review and finish**.
 
-`tendly_status` reports `checkout`: the directory, branch, `isolated_from` (the base, for an isolated task) and `shared_with`, the other sessions working in the same directory, with a note on what not to do there.
+`tendly_status` reports `checkout`: the directory, branch, `isolated_from` (the base, for an isolated task), `shared_count` and `shared_with`, the three most recently created of the other sessions working in the same directory, with a note on what not to do there. `shared_more` says how many were left out; `include_sessions: true` (or `full: true`) names them all. The note is what decides whether a branch may be switched, so it is always there.
+
+`tendly_list` with `what: "sessions"` returns one page: `sessions`, `count`, `total` and `has_more`, plus a `next` when there is more. Pass `next` back for the following page. `limit` is 20 by default and at most 200; `cursor` (from `next`) or `offset` says where to start; `workspace_id`, `status`, `query` (a title substring, any case) and `since` (a date like `2026-12-01`, or an RFC 3339 time) narrow it. A list is never silently cut: `total` is every match, not the page.
+
+### Return size limits
+
+Every tool answer is capped so one call cannot bury the conversation: 32 KiB of JSON by default, or 512 KiB when the caller asked for the full text — `tendly_ticket get` with `fields`, `tendly_status` with `include_sessions`/`full`, `tendly_list` with its own `limit`/`cursor`/`offset`, `tendly_session` with `full_reply` or an `offset`, `tendly_review_diff` with an `offset`. An answer over the cap comes back as `{truncated: true, tool, bytes, limit_bytes, preview, preview_is_partial, continue}`: the start of the JSON text, marked as cut mid-value, and the call that reads the rest. Nothing is quietly shortened, and no field of a full read is clipped.
 
 ## Roles
 

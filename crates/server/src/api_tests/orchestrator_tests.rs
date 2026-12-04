@@ -4160,3 +4160,188 @@ async fn two_switches_at_once_move_the_brain_once() {
     );
     f.state.chats.shutdown().await;
 }
+
+/// A ticket read costs what it returns: the brain gets a summary by default,
+/// and the whole stored text only from the call that names the parts it needs.
+#[tokio::test]
+async fn a_ticket_reads_small_by_default_and_whole_only_when_asked() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_brain, token) = brain_with_token(&f).await;
+    // The longest task the ledger takes, in Chinese: three bytes a character.
+    let task = "详细任务说明。".repeat(2_800);
+    let output = "检查输出。".repeat(4_000);
+    let planned = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "plan", "title": "One large ticket",
+            "tickets": [{
+                "key": "A", "title": "Ticket A", "task": task,
+                "provider": "codex", "endpoint_id": f.endpoint("codex"),
+                "deliverable": "conclusion",
+                "acceptance": [{ "kind": "command", "label": "Results", "run": "true" }],
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    let plan = tool_text(&planned);
+    let requirement = plan["requirement_id"].clone();
+    let ticket = plan["tickets"][0]["id"].clone();
+    {
+        let id = ticket.as_str().unwrap().parse().unwrap();
+        let mut record = f.state.store.ticket(id).unwrap().unwrap();
+        record.acceptance[0].output = Some(output.clone());
+        f.state.store.update_ticket(&record).unwrap();
+    }
+    assert!(
+        task.len() > agent::RESULT_BYTES,
+        "the task alone is {} bytes",
+        task.len()
+    );
+
+    let summary = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "get", "ticket_id": ticket }),
+    )
+    .await;
+    let summary_bytes = summary["content"][0]["text"].as_str().unwrap().len();
+    assert!(
+        summary_bytes < 4_000,
+        "a ticket read was {summary_bytes} bytes"
+    );
+    let row = tool_text(&summary);
+    assert_eq!(row["tickets"][0]["key"], "A");
+    assert_eq!(row["tickets"][0]["stage"], "draft");
+    assert_eq!(row["tickets"][0]["task_chars"], task.chars().count());
+    assert_eq!(
+        row["tickets"][0]["task"].as_str().unwrap().chars().count(),
+        200
+    );
+    assert_eq!(row["tickets"][0]["acceptance"][0]["status"], "pending");
+    assert!(row["full_text"].as_str().unwrap().contains("fields"));
+
+    let wide = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "get", "requirement_id": requirement }),
+    )
+    .await;
+    let wide_bytes = wide["content"][0]["text"].as_str().unwrap().len();
+    assert!(
+        wide_bytes <= crate::orchestrator::QUERY_BUDGET,
+        "a requirement read was {wide_bytes} bytes"
+    );
+
+    // Over the everyday cap, and exactly as it was written: what a caller
+    // names in `fields` is never clipped.
+    let full = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "get", "ticket_id": ticket, "fields": ["task", "acceptance_output"] }),
+    )
+    .await;
+    let full_bytes = full["content"][0]["text"].as_str().unwrap().len();
+    assert_eq!(full["isError"], false, "{}", full["content"][0]["text"]);
+    let text = tool_text(&full);
+    assert!(text.get("truncated").is_none(), "a full read was clipped");
+    assert_eq!(text["task"], task);
+    assert_eq!(text["acceptance_output"][0]["output"], output);
+    assert!(full_bytes > task.len() + output.len());
+
+    let details = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "get", "ticket_id": ticket, "fields": ["details"] }),
+    )
+    .await;
+    let details_bytes = details["content"][0]["text"].as_str().unwrap().len();
+    assert!(details_bytes > agent::RESULT_BYTES);
+    assert!(tool_text(&details).get("truncated").is_none());
+
+    println!(
+        "tendly_ticket get: {summary_bytes} bytes for one ticket, {wide_bytes} bytes for its requirement, \
+{full_bytes} bytes for the full task and acceptance output, {details_bytes} bytes for the whole record"
+    );
+}
+
+/// Reading details is per brain: no field, page or filter reaches another
+/// brain's ledger.
+#[tokio::test]
+async fn another_brains_requirement_is_not_readable_however_it_is_asked() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let planned = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "plan", "title": "Mine",
+            "tickets": [{
+                "key": "A", "title": "Ticket A", "task": "Do it",
+                "provider": "codex", "endpoint_id": f.endpoint("codex"),
+            }],
+        }),
+    )
+    .await;
+    let plan = tool_text(&planned);
+    let requirement = plan["requirement_id"].clone();
+    let ticket = plan["tickets"][0]["id"].clone();
+
+    let other = f
+        .state
+        .store
+        .create_session(brain.workspace_id, ProviderKind::ClaudeCode, "other brain")
+        .unwrap();
+    let (code, _) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{}/role", other.id),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let other_token = running(&f, &other).await;
+
+    for arguments in [
+        json!({ "action": "get", "requirement_id": requirement }),
+        json!({ "action": "get", "ticket_id": ticket }),
+        json!({ "action": "get", "ticket_id": ticket, "fields": ["task"] }),
+        json!({ "action": "get", "ticket_id": ticket, "fields": ["details"] }),
+    ] {
+        let refused = agent_call(&f, &other_token, "tendly_ticket", arguments.clone()).await;
+        assert_eq!(refused["isError"], true, "{arguments}: {refused}");
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Requirement not found"),
+            "{arguments}: {refused}"
+        );
+    }
+    let listed = tool_text(
+        &agent_call(
+            &f,
+            &other_token,
+            "tendly_ticket",
+            json!({ "action": "list" }),
+        )
+        .await,
+    );
+    assert_eq!(listed["requirements"], json!([]));
+
+    // The brain that planned it still reads it, in both shapes.
+    for arguments in [
+        json!({ "action": "get", "requirement_id": requirement }),
+        json!({ "action": "get", "ticket_id": ticket, "fields": ["task"] }),
+    ] {
+        let read = agent_call(&f, &token, "tendly_ticket", arguments.clone()).await;
+        assert_eq!(read["isError"], false, "{arguments}: {read}");
+    }
+}

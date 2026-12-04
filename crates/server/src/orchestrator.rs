@@ -878,7 +878,7 @@ enum DetailField {
     Details,
 }
 
-const QUERY_BUDGET: usize = 12_000;
+pub(crate) const QUERY_BUDGET: usize = 12_000;
 const PREVIEW_CHARS: usize = 200;
 
 fn preview(text: &str) -> &str {
