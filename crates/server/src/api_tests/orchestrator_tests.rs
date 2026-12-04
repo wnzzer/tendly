@@ -860,6 +860,108 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
 }
 
 #[tokio::test]
+async fn an_antigravity_brain_is_made_and_says_what_it_carries_over() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (code, brain) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({ "provider": "gemini", "endpoint_profile_id": f.endpoint("gemini") }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{brain}");
+    assert_eq!(brain["provider"], "gemini");
+    assert_eq!(brain["interaction_mode"], "structured");
+    let id: Uuid = brain["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        f.state.store.session_role(id).unwrap(),
+        Some(tendly_domain::AgentRole::Brain)
+    );
+    let exposure = |query: String| {
+        let app = f.app();
+        async move {
+            call(
+                app,
+                "GET",
+                &format!("/api/orchestrator/brain-exposure?{query}"),
+                Value::Null,
+            )
+            .await
+        }
+    };
+    // Its endpoint keeps no configuration of the person's own: Tendly's home
+    // for the session carries none of their rules or servers.
+    let (code, seen) = exposure(format!("session_id={id}")).await;
+    assert_eq!(code, StatusCode::OK, "{seen}");
+    assert_eq!(seen["gated"], true);
+    assert_eq!(seen["exposure"]["status"], "detected");
+    assert_eq!(seen["exposure"]["source"], "tendly");
+    assert_eq!(seen["exposure"]["allow_rules"], 0);
+
+    // An endpoint on the person's own agy home: what its settings let run
+    // without asking, by kind and count only, and its MCP servers by name.
+    let home = f.path.join("gemini-home");
+    std::fs::create_dir_all(home.join("antigravity-cli")).unwrap();
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    let settings = json!({"permissions": {"allow": [
+        "command(ls)", "command(curl -H 'Authorization: Bearer sk-fixture-secret')",
+        "mcp(mcp-db/query)", "write_file(/tmp)"
+    ]}});
+    std::fs::write(
+        home.join("antigravity-cli/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+    let mcp = json!({"mcpServers": {
+        "mcp-db": {"url": "https://db.example/mcp", "headers": {"X-Key": "fixture-header-secret"}},
+        "playwright": {"command": "npx", "disabled": true}
+    }});
+    std::fs::write(home.join("config/mcp_config.json"), mcp.to_string()).unwrap();
+    let own: tendly_domain::EndpointProfile = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "name": "Own agy", "provider": "gemini",
+        "endpoint_url": null, "model": null, "permission_mode": "native", "secret_ref": null,
+        "native_config": {"source_id": "fixture-gemini", "config_dir": home},
+        "created_at": "2026-12-04T00:00:00Z",
+    }))
+    .unwrap();
+    f.state.store.create_endpoint_profile(&own).unwrap();
+    let query = format!("provider=gemini&endpoint_profile_id={}", own.id);
+    let (code, seen) = exposure(query.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{seen}");
+    let found = &seen["exposure"];
+    assert_eq!(found["status"], "detected");
+    assert_eq!(found["source"], "own");
+    assert_eq!(found["allow_rules"], 4);
+    assert_eq!(
+        found["allow_kinds"],
+        json!({"command": 2, "mcp": 1, "write_file": 1})
+    );
+    assert_eq!(found["mcp_servers"], json!(["mcp-db"]));
+    assert_eq!(found["disabled_mcp_servers"], json!(["playwright"]));
+    let text = seen.to_string();
+    assert!(!text.contains("secret") && !text.contains("curl") && !text.contains("example"));
+    // Read, never written.
+    assert_eq!(
+        std::fs::read_to_string(home.join("antigravity-cli/settings.json")).unwrap(),
+        settings.to_string()
+    );
+
+    // Settings it cannot read leave only the general warning.
+    std::fs::write(home.join("config/mcp_config.json"), "{not json").unwrap();
+    let (_, seen) = exposure(query).await;
+    assert_eq!(seen["gated"], true);
+    assert_eq!(seen["exposure"], json!({"status": "unavailable"}));
+
+    // A client whose brain loses its own tools has nothing to warn of.
+    let (_, seen) = exposure(format!(
+        "provider=claude_code&endpoint_profile_id={}",
+        f.endpoint("claude_code")
+    ))
+    .await;
+    assert_eq!(seen, json!({"gated": false, "exposure": null}));
+}
+
+#[tokio::test]
 async fn a_brain_is_made_listed_and_opened_in_its_own_pane() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let (code, _) = call(

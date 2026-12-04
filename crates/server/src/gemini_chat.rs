@@ -10,9 +10,18 @@
 //! arrives (`prompt`).
 //!
 //! A conversation opens with the first message, as Codex's thread does, so a
-//! chat left empty leaves nothing in agy's own history. Messages sent while a
-//! turn runs wait for it and go as the next one: ACP has no steering.
-use crate::adapters::gemini::GEMINI_DIR;
+//! chat left empty leaves nothing in agy's own history. A message sent while a
+//! turn runs is another `session/prompt`: agy joins it to the running turn and
+//! answers the earlier prompt at once, so only the latest one's answer ends
+//! the turn.
+//!
+//! The brain (`ChatInit::gated_brain`) keeps agy's own tools, since agy has no
+//! way to take them away; it runs in agy's `default` mode, which asks before
+//! each of them, and Tendly allows Tendly's own MCP tools and declines the
+//! rest. Its role goes with each new conversation as
+//! `_meta.antigravity.systemPrompt.append`, never with a resumed one, which
+//! keeps the one it began with: a second would be added to it, not replace it.
+use crate::adapters::gemini::{GEMINI_DIR, ROLE_PROMPT};
 use crate::chat_adapter::{Answers, ChatInit, Decision};
 use crate::native_chat::{
     Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, approval_scope,
@@ -33,7 +42,14 @@ pub struct Launch {
     /// agy's own mode name: `accept-edits`, `auto` or `plan`.
     pub mode: Option<String>,
     pub resume: Option<String>,
+    /// The role a new conversation is told (adapters/gemini.rs `equip_role`).
+    pub role_prompt: Option<String>,
 }
+
+/// agy's name for a tool Tendly's own MCP server offers: `mcp_<server>_<tool>`.
+const TENDLY_TOOL: &str = "mcp_tendly_";
+/// What agy says instead of a reply when its agent could not be built.
+const BROKEN_AGENT: &str = "\u{26a0} failed to construct executor";
 
 /// `agy acp`, in the home the session's launch names, from the flags a
 /// terminal run of agy takes.
@@ -59,6 +75,7 @@ pub fn gemini_launch(init: &ChatInit, gemini_dir: Option<&str>) -> Result<Launch
             "--dangerously-skip-permissions" => {
                 launch.args.push(flag.to_owned());
             }
+            _ if flag == ROLE_PROMPT => launch.role_prompt = Some(value()?),
             "--conversation" | "--resume" | "-r" => {
                 if !take_resume(&mut launch.resume, value()?) {
                     return Err("Invalid or conflicting Antigravity conversation ID.".into());
@@ -72,6 +89,13 @@ pub fn gemini_launch(init: &ChatInit, gemini_dir: Option<&str>) -> Result<Launch
             .args
             .retain(|arg| arg != "--dangerously-skip-permissions");
         launch.mode = Some("plan".into());
+    } else if init.gated_brain {
+        // Asks before every tool it has, whatever the person's preference or
+        // the endpoint's mode: the asking is where Tendly declines them.
+        launch
+            .args
+            .retain(|arg| arg != "--dangerously-skip-permissions");
+        launch.mode = Some("default".into());
     } else if init.trusted_worktree {
         launch.mode = Some("auto".into());
     }
@@ -241,6 +265,7 @@ struct Tool {
 struct Gemini {
     trusted_worktree: bool,
     read_only_review: bool,
+    gated_brain: bool,
     core: Core<Then, Responder, ()>,
     program: String,
     /// The home the launch names (`--gemini-dir`), else agy's own.
@@ -260,10 +285,22 @@ struct Gemini {
     pending_model: bool,
     pending_mode: bool,
     commands: Vec<String>,
-    /// The running turn's `session/prompt`: its id and the turn.
+    /// The running turn's latest `session/prompt`: its id and the turn.
     prompt: Option<(String, usize)>,
+    /// Earlier prompts of the running turn, joined by a later one; agy
+    /// answers each at once, and the turn goes on.
+    joined: Vec<String>,
+    /// The message the latest prompt carried into a running turn, which goes
+    /// as the next turn if agy refuses it.
+    steered: Option<Written>,
     prompts: u64,
     deferred: Vec<Written>,
+    /// The tool calls Tendly declined for the brain in the running turn, and
+    /// whether agy said anything after the last of them.
+    declined: Vec<(String, String)>,
+    replied: bool,
+    /// agy's agent could not be built: what it said in place of a reply.
+    broken: bool,
     tools: HashMap<String, Tool>,
     assistant: Option<String>,
     messages: u64,
@@ -359,6 +396,7 @@ impl Gemini {
         };
         self.trusted_worktree = init.trusted_worktree;
         self.read_only_review = init.read_only_review;
+        self.gated_brain = init.gated_brain;
         self.model = self.launch.model.clone();
         self.effort = self.launch.effort.clone();
         self.pending_model = self.model.is_some() || self.effort.is_some();
@@ -487,18 +525,26 @@ impl Gemini {
             self.core.finish("completed");
             return;
         }
-        let params = self.session_params();
+        let params = self.session_params(true);
         self.rpc("session/new", params, Then::Clear { turn }, false);
     }
-    fn session_params(&self) -> Value {
-        json!({"cwd": self.core.cwd, "mcpServers": self.tools_server})
+    /// What a conversation opens with: its directory, Tendly's tools and, for
+    /// a new one, the role. A resumed conversation keeps the role it began
+    /// with; agy would add a second rather than replace it.
+    fn session_params(&self, new: bool) -> Value {
+        let mut params = json!({"cwd": self.core.cwd, "mcpServers": self.tools_server});
+        if new && let Some(prompt) = &self.launch.role_prompt {
+            params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": prompt}}});
+        }
+        params
     }
     fn run_turn(&mut self, turn: usize, content: String) {
         if self.session().is_some() {
             return self.prepare(turn, content);
         }
-        let mut params = self.session_params();
-        let method = match &self.launch.resume {
+        let resume = self.launch.resume.clone();
+        let mut params = self.session_params(resume.is_none());
+        let method = match resume {
             Some(resume) => {
                 params["sessionId"] = json!(resume);
                 "session/resume"
@@ -562,19 +608,82 @@ impl Gemini {
             self.core.finish("interrupted");
             return;
         }
+        // Messages written while the conversation was still opening go with
+        // the turn's own.
+        let mut content = content;
+        for written in std::mem::take(&mut self.deferred) {
+            content.push_str("\n\n");
+            content.push_str(&written.content);
+        }
+        self.joined.clear();
+        self.steered = None;
+        self.declined.clear();
+        self.replied = false;
+        self.broken = false;
+        self.assistant = None;
+        match self.send_prompt(&content) {
+            Ok(id) => self.prompt = Some((id, turn)),
+            Err(message) => self.turn_failed(turn, message),
+        }
+    }
+    fn send_prompt(&mut self, content: &str) -> Result<String, &'static str> {
         self.prompts += 1;
         let id = format!("gemini-prompt-{}", self.prompts);
         let params = json!({
             "sessionId": self.session(),
             "prompt": [{"type": "text", "text": content}],
         });
-        self.assistant = None;
-        match self.core.send(acp_frame(&id, "session/prompt", params)) {
-            Ok(()) => self.prompt = Some((id, turn)),
-            Err(message) => self.turn_failed(turn, message),
+        self.core.send(acp_frame(&id, "session/prompt", params))?;
+        Ok(id)
+    }
+    /// A prompt of the running turn answered. The latest one ends the turn;
+    /// an earlier one was joined by a later prompt and the turn goes on. A
+    /// later prompt agy refuses goes as the next turn instead.
+    fn answered(&mut self, id: &str, result: Result<Value, String>) {
+        if let Some(at) = self.joined.iter().position(|joined| joined == id) {
+            self.joined.remove(at);
+            if let Ok(result) = &result {
+                self.turn_usage(result);
+            }
+            return;
+        }
+        let Some((latest, turn)) = self.prompt.clone() else {
+            return;
+        };
+        if latest != id {
+            return;
+        }
+        if result.is_err()
+            && let Some(earlier) = self.joined.pop()
+        {
+            self.prompt = Some((earlier, turn));
+            if let Some(written) = self.steered.take() {
+                self.core.error(
+                    "Antigravity did not take the message into the running turn; it goes as the next turn.",
+                );
+                self.deferred.push(written);
+            }
+            return;
+        }
+        self.ended(turn, result);
+    }
+    fn turn_usage(&mut self, result: &Value) {
+        if let Some(usage) = result.get("usage") {
+            let input = count(usage.get("inputTokens"));
+            let output = count(usage.get("outputTokens")) + count(usage.get("thoughtTokens"));
+            let cached = count(usage.get("cachedReadTokens"));
+            if input != 0 || output != 0 {
+                self.core.emit(
+                    json!({"type":"usage","turn":{"input":input,"output":output,"cached":cached}}),
+                );
+            }
         }
     }
     fn turn_failed(&mut self, turn: usize, message: &str) {
+        self.joined.clear();
+        if let Some(written) = self.steered.take() {
+            self.deferred.push(written);
+        }
         if self.core.active == Some(turn) {
             self.core.error(&explain(message));
             let status = if self.core.turns[turn].interrupted {
@@ -589,6 +698,8 @@ impl Gemini {
     /// The turn's `session/prompt` answered: the turn is over.
     fn ended(&mut self, turn: usize, result: Result<Value, String>) {
         self.prompt = None;
+        self.joined.clear();
+        self.steered = None;
         self.assistant = None;
         let result = match result {
             Ok(result) => result,
@@ -597,16 +708,7 @@ impl Gemini {
         if self.core.active != Some(turn) {
             return;
         }
-        if let Some(usage) = result.get("usage") {
-            let input = count(usage.get("inputTokens"));
-            let output = count(usage.get("outputTokens")) + count(usage.get("thoughtTokens"));
-            let cached = count(usage.get("cachedReadTokens"));
-            if input != 0 || output != 0 {
-                self.core.emit(
-                    json!({"type":"usage","turn":{"input":input,"output":output,"cached":cached}}),
-                );
-            }
-        }
+        self.turn_usage(&result);
         let status = match result.get("stopReason").and_then(Value::as_str) {
             Some("cancelled") => "interrupted",
             _ if self.core.turns[turn].interrupted => "interrupted",
@@ -615,8 +717,23 @@ impl Gemini {
                     .error("Antigravity declined to answer this message.");
                 "failed"
             }
+            _ if self.broken => "failed",
             _ => "completed",
         };
+        // agy ends the turn the moment a tool is declined, with nothing said:
+        // say why rather than leave an empty turn.
+        if status == "completed" && !self.replied && !self.declined.is_empty() {
+            let names: Vec<&str> = self
+                .declined
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect();
+            self.core.error(&format!(
+                "Tendly declined {} for the super agent, which may use only Tendly's own tools; Antigravity then ended the turn without a reply.",
+                names.join(", ")
+            ));
+        }
+        self.declined.clear();
         self.core.finish(status);
         if status == "interrupted" {
             self.deferred.clear();
@@ -624,12 +741,28 @@ impl Gemini {
             self.continue_deferred();
         }
     }
+    /// A message for the running turn: another prompt, which agy joins to
+    /// it. Before the turn's own prompt is out it waits and goes with it.
     fn steer_turn(&mut self, id: String, content: String) {
         if self.core.active.is_none() {
             return self.send_message(id, content);
         }
-        if self.core.accept_steer(&id, &content) {
+        if !self.core.accept_steer(&id, &content) {
+            return;
+        }
+        let Some((previous, turn)) = self.prompt.clone() else {
             self.deferred.push(Written { id, content });
+            return;
+        };
+        match self.send_prompt(&content) {
+            Ok(prompt) => {
+                self.joined.push(previous);
+                self.prompt = Some((prompt, turn));
+                self.steered = Some(Written { id, content });
+                // What follows answers the new message.
+                self.assistant = None;
+            }
+            Err(_) => self.deferred.push(Written { id, content }),
         }
     }
     /// Messages written while a turn ran, together, as the next turn.
@@ -688,7 +821,7 @@ impl Gemini {
         self.report();
     }
     fn choose_permission(&mut self, mode: String) {
-        if self.read_only_review || agy_mode(&mode).is_none() {
+        if self.read_only_review || self.gated_brain || agy_mode(&mode).is_none() {
             self.core.raw_error("Unsupported permission mode.");
             return;
         }
@@ -741,6 +874,21 @@ impl Gemini {
     fn after(&mut self, then: Then, result: Result<Value, String>) {
         match then {
             Then::Initialize => match result {
+                // The brain is told its role only through this; an agy that no
+                // longer says it takes one is not started as the brain.
+                Ok(result)
+                    if self.launch.role_prompt.is_some()
+                        && result
+                            .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+                            .and_then(Value::as_bool)
+                            != Some(true) =>
+                {
+                    self.core.initializing = false;
+                    self.core.raw_error(
+                        "This version of Antigravity does not take a system prompt (agentCapabilities._meta.antigravity.systemPrompt.append), so it cannot be told it is the super agent. Update agy, or use Claude Code or Codex as the brain.",
+                    );
+                    self.shutdown();
+                }
                 Ok(_) if self.api_key => self.rpc(
                     "authenticate",
                     json!({"methodId": "gemini-api-key"}),
@@ -850,11 +998,13 @@ impl Gemini {
             return self.request(&message);
         }
         if method.is_empty() {
-            // The running turn's prompt, answered.
-            let id = message.get("id").and_then(Value::as_str);
-            if let Some((prompt, turn)) = self.prompt.clone()
-                && id == Some(prompt.as_str())
-            {
+            // One of the running turn's prompts, answered.
+            let Some(id) = message.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let ours = self.prompt.as_ref().is_some_and(|(latest, _)| latest == id)
+                || self.joined.iter().any(|joined| joined == id);
+            if ours {
                 let result = match acp_reply(&message) {
                     Some((_, Ok(result))) => Ok(result),
                     Some((_, Err(stated))) => Err(format!(
@@ -863,7 +1013,8 @@ impl Gemini {
                     )),
                     None => Ok(Value::Null),
                 };
-                self.ended(turn, result);
+                let id = id.to_owned();
+                self.answered(&id, result);
             }
             return;
         }
@@ -908,17 +1059,19 @@ impl Gemini {
             Some("config_option_update") => {
                 self.adopt(update);
                 self.report();
+                let mode = current(&self.options, "mode");
+                self.hold_brain_mode(mode.as_deref());
             }
             Some("current_mode_update") => {
-                if let Some(mode) = update
-                    .get("currentModeId")
-                    .and_then(Value::as_str)
-                    .and_then(tendly_mode)
+                let agy = update.get("currentModeId").and_then(Value::as_str);
+                if let Some(mode) = agy.and_then(tendly_mode)
                     && self.mode.as_deref() != Some("danger")
+                    && !self.gated_brain
                 {
                     self.mode = Some(mode.to_owned());
                     self.report();
                 }
+                self.hold_brain_mode(agy);
             }
             Some("usage_update") => {
                 self.core
@@ -929,6 +1082,19 @@ impl Gemini {
                 let Some(text) = update.pointer("/content/text").and_then(Value::as_str) else {
                     return;
                 };
+                // Said in place of a reply, with the turn still ending as if
+                // it went well.
+                if self.assistant.is_none() && text.trim_start().starts_with(BROKEN_AGENT) {
+                    self.broken = true;
+                    self.core.error(&format!(
+                        "Antigravity could not start its agent: {}",
+                        clip(text.trim(), 400)
+                    ));
+                    return;
+                }
+                if !text.trim().is_empty() {
+                    self.replied = true;
+                }
                 let id = match &self.assistant {
                     Some(id) => id.clone(),
                     None => {
@@ -1003,6 +1169,11 @@ impl Gemini {
         if !described.is_empty() {
             tool.text = clip(&described, MAX_TEXT);
         }
+        if self.declined.iter().any(|(declined, _)| declined == id)
+            && !tool.text.starts_with(DECLINED)
+        {
+            tool.text = clip(&format!("{DECLINED}\n{}", tool.text), MAX_TEXT);
+        }
         let status = match update.get("status").and_then(Value::as_str) {
             Some("completed") => "completed",
             Some("failed") => "failed",
@@ -1020,6 +1191,84 @@ impl Gemini {
         }
     }
 
+    /// The brain stays in agy's `default` mode, where it asks before each
+    /// tool: agy or its model switching away from it is switched back.
+    fn hold_brain_mode(&mut self, agy: Option<&str>) {
+        if !self.gated_brain || agy.is_none_or(|mode| mode == "default") {
+            return;
+        }
+        if let Some(session) = self.session() {
+            self.rpc(
+                "session/set_mode",
+                json!({"sessionId": session, "modeId": "default"}),
+                Then::Setting,
+                false,
+            );
+        }
+    }
+
+    /// The brain's answer to what agy asks: Tendly's own tools are allowed,
+    /// every other is declined, and nothing reaches the person. A question
+    /// agy would put to the person is declined too: the brain asks in its
+    /// reply.
+    fn brain_request(&mut self, id: &Value, method: &str, params: &Value, ours: bool) {
+        if method == "elicitation/create" {
+            let _ = self
+                .core
+                .send(json!({"jsonrpc":"2.0","id":id,"result":{"action":"decline"}}));
+            return;
+        }
+        if method != "session/request_permission" {
+            let reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Tendly does not offer this to Antigravity."}});
+            let _ = self.core.send(reply);
+            return;
+        }
+        let call = params.get("toolCall").cloned().unwrap_or_default();
+        let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+        let allowed = ours && brain_allows(name);
+        let wanted: &[&str] = if allowed {
+            &["allow_once", "allow_always"]
+        } else {
+            &["reject_once", "reject_always"]
+        };
+        let option = wanted.iter().find_map(|kind| {
+            params
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
+                .and_then(|o| o.get("optionId").cloned())
+        });
+        let reply = match option {
+            Some(option) => {
+                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"selected","optionId":option}}})
+            }
+            None => cancelled(id),
+        };
+        let _ = self.core.send(reply);
+        if allowed {
+            return;
+        }
+        let shown = [call.get("name"), call.get("title")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|name| !name.trim().is_empty())
+            .map_or_else(|| "a tool".to_owned(), |name| clip(name, 120));
+        let Some(tool) = call.get("toolCallId").and_then(Value::as_str) else {
+            self.declined.push((String::new(), shown));
+            return;
+        };
+        self.declined.push((tool.to_owned(), shown));
+        self.replied = false;
+        if self.core.active.is_some() {
+            let mut update = call.clone();
+            update["status"] = json!("failed");
+            self.tool(&update);
+        }
+    }
+
     /// A request agy makes of Tendly: a permission it needs, shown as an
     /// approval; anything else it cannot be given here.
     fn request(&mut self, message: &Value) {
@@ -1028,6 +1277,9 @@ impl Gemini {
         let params = message.get("params").cloned().unwrap_or_default();
         let ours = params.get("sessionId").and_then(Value::as_str)
             == self.core.native_session_id.as_deref();
+        if self.gated_brain {
+            return self.brain_request(&id, method, &params, ours);
+        }
         if method != "session/request_permission" {
             let reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Tendly does not offer this to Antigravity."}});
             let _ = self.core.send(reply);
@@ -1148,6 +1400,16 @@ impl Gemini {
     }
 }
 
+/// What the tool row of a call Tendly declined for the brain starts with.
+const DECLINED: &str = "Declined by Tendly: the super agent may use only Tendly's own tools.";
+
+/// Whether the brain may run a tool agy asks about: one of Tendly's own,
+/// named by agy as `mcp_tendly_<tool>`.
+fn brain_allows(name: &str) -> bool {
+    name.strip_prefix(TENDLY_TOOL)
+        .is_some_and(|tool| !tool.is_empty())
+}
+
 fn cancelled(id: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
 }
@@ -1244,6 +1506,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
         |core| Gemini {
             trusted_worktree: false,
             read_only_review: false,
+            gated_brain: false,
             core,
             program: String::new(),
             gemini_dir,
@@ -1259,8 +1522,13 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             pending_mode: false,
             commands: Vec::new(),
             prompt: None,
+            joined: Vec::new(),
+            steered: None,
             prompts: 0,
             deferred: Vec::new(),
+            declined: Vec::new(),
+            replied: false,
+            broken: false,
             tools: HashMap::new(),
             assistant: None,
             messages: 0,
@@ -1326,6 +1594,7 @@ mod tests {
     fn init(args: &[&str], resume: Option<&str>) -> ChatInit {
         ChatInit {
             read_only_review: false,
+            gated_brain: false,
             trusted_worktree: false,
             provider: "gemini".into(),
             program: "agy".into(),
@@ -1360,6 +1629,54 @@ mod tests {
         assert_eq!(launch.resume.as_deref(), Some("abc-1"));
         assert!(gemini_launch(&init(&["--sandbox"], None), None).is_err());
         assert!(gemini_launch(&init(&["--conversation", "b"], Some("a")), None).is_err());
+    }
+
+    #[test]
+    fn the_brain_asks_before_every_tool_and_carries_its_role_to_the_chat() {
+        let args = [
+            ROLE_PROMPT,
+            "BE THE BRAIN",
+            "--dangerously-skip-permissions",
+            "--mode",
+            "accept-edits",
+        ];
+        let mut brain = init(&args, None);
+        brain.gated_brain = true;
+        // Even a worktree's trust does not reach the brain.
+        brain.trusted_worktree = true;
+        let launch = gemini_launch(&brain, None).unwrap();
+        assert_eq!(launch.args, ["acp"]);
+        assert_eq!(launch.mode.as_deref(), Some("default"));
+        assert_eq!(launch.role_prompt.as_deref(), Some("BE THE BRAIN"));
+        // Any other session keeps its mode and skip-permissions.
+        let launch = gemini_launch(&init(&args, None), None).unwrap();
+        assert_eq!(launch.args, ["acp", "--dangerously-skip-permissions"]);
+        assert_eq!(launch.mode.as_deref(), Some("accept-edits"));
+    }
+
+    #[test]
+    fn the_brain_may_run_tendlys_tools_alone() {
+        assert!(brain_allows("mcp_tendly_tendly_ticket"));
+        assert!(brain_allows("mcp_tendly_tendly_note"));
+        for name in [
+            "mcp_tendly_",
+            "mcp_lab_echo",
+            "mcp_tendlyx_tool",
+            "tendly_ticket",
+            "write_file",
+            "run_command",
+            "read_file",
+            "read_url_content",
+            "search_web",
+            "browser_open",
+            "schedule",
+            "invoke_subagent",
+            "generate_image",
+            "ask_question",
+            "",
+        ] {
+            assert!(!brain_allows(name), "{name}");
+        }
     }
 
     #[test]

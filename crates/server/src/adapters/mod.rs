@@ -239,6 +239,20 @@ pub trait ClientAdapter: Sync {
     fn can_coordinate(&self) -> bool {
         false
     }
+    /// Whether its brain keeps its own tools and Tendly refuses each one it
+    /// asks to run, but Tendly's own (gemini_chat.rs): the tools cannot be
+    /// taken away, only declined when asked, and only in a structured chat,
+    /// where Tendly answers its requests.
+    fn gates_brain_tools(&self) -> bool {
+        false
+    }
+    /// What the brain's launch would carry over from the person's own
+    /// configuration in `home` (its configuration home), read and never
+    /// written: rules that let tools run without asking, and the MCP servers
+    /// it would bring along. `None` for a client that keeps none of it.
+    fn brain_exposure(&self, _home: &Path) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
     /// Whether a message can reach a turn already running. One that cannot
     /// holds the message for the next turn instead.
     fn steers(&self) -> bool {
@@ -354,6 +368,8 @@ pub struct Capabilities {
     pub approvals: bool,
     pub role_prompt: bool,
     pub coordinate: bool,
+    /// As the brain, its own tools are declined when asked, not removed.
+    pub brain_gate: bool,
     pub limits: &'static [&'static str],
 }
 
@@ -364,6 +380,7 @@ pub fn capabilities(kind: ProviderKind) -> Option<Capabilities> {
         approvals: client.asks_approval(),
         role_prompt: client.takes_role_prompt(),
         coordinate: client.can_coordinate(),
+        brain_gate: client.gates_brain_tools(),
         limits: client.limits(),
     })
 }

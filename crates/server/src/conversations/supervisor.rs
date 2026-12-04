@@ -54,9 +54,14 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         ));
     }
     let spec = crate::launch::prepare(state, session).await?;
+    let role = db(state, move |store| store.session_role(id)).await?;
     let init = ChatInit {
-        read_only_review: db(state, move |store| store.session_role(id)).await?
-            == Some(tendly_domain::AgentRole::Reviewer),
+        read_only_review: role == Some(tendly_domain::AgentRole::Reviewer),
+        // A brain whose client keeps its own tools gets Tendly's answer to
+        // each of them instead (gemini_chat.rs), and a mode that asks.
+        gated_brain: role == Some(tendly_domain::AgentRole::Brain)
+            && crate::adapters::adapter(session.provider)
+                .is_some_and(|client| client.gates_brain_tools()),
         trusted_worktree: crate::preferences::trusted_worktree(state, session).await?,
         #[cfg(test)]
         provider: session.provider.as_str().to_owned(),
@@ -98,7 +103,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
     init: ChatInit,
 ) -> Result<Arc<ChatRuntime>> {
     let id = session.id;
-    let managed_permissions = init.trusted_worktree || init.read_only_review;
+    let managed_permissions = init.trusted_worktree || init.read_only_review || init.gated_brain;
     let (commands, receiver) = mpsc::channel(8);
     let runtime = Arc::new(ChatRuntime {
         commands,
@@ -145,8 +150,9 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         .await?;
         return Err(error);
     }
-    // Managed worktrees already got their permission policy before startup.
-    // For other sessions, reapply the last chosen mode or client preference.
+    // Managed worktrees, reviewers and a gated brain already got their
+    // permission policy before startup. For other sessions, reapply the last
+    // chosen mode or client preference.
     let mode = if managed_permissions {
         None
     } else if let Some(mode) = state.chats.chosen_permission(session.id) {

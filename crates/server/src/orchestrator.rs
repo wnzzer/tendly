@@ -1952,6 +1952,7 @@ pub fn routes() -> Router<AppState> {
             get(list_brains).post(create_brain),
         )
         .route("/api/orchestrator/brains/{id}/impact", get(brain_impact))
+        .route("/api/orchestrator/brain-exposure", get(brain_exposure))
         .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
@@ -3791,6 +3792,80 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
     ))
 }
 
+/// The clients that can be the brain, as one phrase: "Claude Code, Codex or Antigravity".
+pub(crate) fn coordinating_clients() -> String {
+    let names: Vec<&str> = crate::adapters::all()
+        .filter(|client| client.can_coordinate())
+        .map(|client| client.kind().label())
+        .collect();
+    match names.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposureQuery {
+    provider: Option<ProviderKind>,
+    endpoint_profile_id: Option<Uuid>,
+    session_id: Option<SessionId>,
+}
+
+/// What a brain on this client and endpoint (or this brain session) would
+/// carry over from the person's own configuration: read only, as counts and
+/// names. `gated` says the client's own tools are declined when asked rather
+/// than taken away; `exposure` is `detected` with what was found, or
+/// `unavailable` where it could not be read, for the general warning alone.
+async fn brain_exposure(
+    State(state): State<AppState>,
+    Query(query): Query<ExposureQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (provider, profile) = match (query.session_id, query.provider) {
+        (Some(id), _) => {
+            let session = db(&state, move |store| store.get_session(id))
+                .await?
+                .ok_or_else(|| ApiError::missing("Session"))?;
+            (session.provider, session.endpoint_snapshot)
+        }
+        (None, Some(provider)) => {
+            let profile = match query.endpoint_profile_id {
+                Some(id) => db(&state, move |store| store.get_endpoint_profile(id))
+                    .await?
+                    .filter(|profile| profile.provider == provider),
+                None => None,
+            };
+            (provider, profile)
+        }
+        (None, None) => return Err(ApiError::bad("Name a provider or a session")),
+    };
+    let Some(client) = crate::adapters::adapter(provider).filter(|c| c.gates_brain_tools()) else {
+        return Ok(Json(json!({ "gated": false, "exposure": null })));
+    };
+    // An endpoint without a configuration of the person's own runs in a home
+    // Tendly keeps for the session, which carries none of theirs.
+    let Some(reference) = profile.and_then(|profile| profile.native_config) else {
+        return Ok(Json(json!({ "gated": true, "exposure": {
+            "status": "detected", "source": "tendly", "allow_rules": 0, "allow_kinds": {},
+            "mcp_servers": [], "disabled_mcp_servers": [],
+        }})));
+    };
+    let home = PathBuf::from(reference.config_dir);
+    let read = tokio::task::spawn_blocking(move || client.brain_exposure(&home))
+        .await
+        .map_err(ApiError::internal)?;
+    let exposure = match read {
+        Some(Ok(mut found)) => {
+            found["status"] = json!("detected");
+            found["source"] = json!("own");
+            found
+        }
+        _ => json!({ "status": "unavailable" }),
+    };
+    Ok(Json(json!({ "gated": true, "exposure": exposure })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrainInput {
@@ -3813,8 +3888,9 @@ async fn create_brain(
 ) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
     if !crate::adapters::adapter(input.provider).is_some_and(|client| client.can_coordinate()) {
         return Err(ApiError::bad(format!(
-            "{} cannot be the brain. Use Claude Code or Codex.",
-            input.provider.label()
+            "{} cannot be the brain. Use {}.",
+            input.provider.label(),
+            coordinating_clients()
         )));
     }
     // Named, and usable now: there is no default endpoint to fall back on.

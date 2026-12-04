@@ -314,7 +314,8 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
             .map(|at| args[at + 1].clone())
     };
 
-    // Only Claude Code and Codex can be the brain; a terminal has no role.
+    // Pi cannot be the brain, Antigravity only in a structured chat (where
+    // Tendly answers what it asks), and a terminal has no role.
     let pi = session(ProviderKind::Pi, "pi");
     let gemini = session(ProviderKind::Gemini, "gemini");
     let terminal = session(ProviderKind::Terminal, "shell");
@@ -326,6 +327,13 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
         let (code, body) = set(id, role).await;
         assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
     }
+    let (_, refused) = set(pi.id, "brain").await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Claude Code, Codex or Antigravity")),
+        "{refused}"
+    );
 
     // The tools come with a role even where the preference turns them off.
     let (status, _) = call(
@@ -390,11 +398,35 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
     assert!(value_after(&args, "--extension").is_some());
     assert!(!args.contains(&"--tools".to_owned()));
 
-    // Gemini has no prompt flag: the MCP server alone tells it.
+    // A worker on Antigravity gets no system prompt: the MCP server alone
+    // tells it.
     assert_eq!(set(gemini.id, "worker").await.0, StatusCode::OK);
-    let spec = launch::build(&f.state, &gemini, cwd).unwrap();
+    let spec = launch::build(&f.state, &gemini, cwd.clone()).unwrap();
     assert!(spec.env.contains_key("TENDLY_AGENT_TOKEN"));
     assert!(!spec.args.iter().any(|arg| arg.contains("tendly_report")));
+    assert!(
+        !spec
+            .args
+            .contains(&crate::adapters::gemini::ROLE_PROMPT.to_owned())
+    );
+
+    // The brain on Antigravity, in a structured chat: its whole role (the
+    // MCP instructions too, which agy never reads) goes with the launch for
+    // the chat to send as the conversation's system prompt.
+    assert!(
+        f.state
+            .store
+            .set_interaction_mode(gemini.id, tendly_domain::InteractionMode::Structured)
+            .unwrap()
+    );
+    assert_eq!(set(gemini.id, "brain").await.0, StatusCode::OK);
+    let gemini = f.state.store.get_session(gemini.id).unwrap().unwrap();
+    let args = launch::build(&f.state, &gemini, cwd).unwrap().args;
+    let prompt = value_after(&args, crate::adapters::gemini::ROLE_PROMPT).expect("role prompt");
+    assert!(prompt.starts_with("You are the coordinating session"));
+    assert!(prompt.contains(crate::agent_roles::BRAIN_INSTRUCTIONS));
+    assert!(prompt.contains("Use only Tendly's tools"));
+    assert!(!args.iter().any(|arg| arg == "--tools"), "{args:?}");
 }
 
 #[tokio::test]

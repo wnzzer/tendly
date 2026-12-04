@@ -381,7 +381,19 @@ async fn set_role(
         }
         if role == AgentRole::Brain && !client.is_some_and(|client| client.can_coordinate()) {
             return Err(ApiError::bad(format!(
-                "{} cannot be the brain: its own tools cannot be taken away. Use Claude Code or Codex.",
+                "{} cannot be the brain: its own tools cannot be taken away. Use {}.",
+                session.provider.label(),
+                crate::orchestrator::coordinating_clients()
+            )));
+        }
+        // Its own tools are declined where Tendly answers what it asks: in a
+        // structured chat, not a terminal.
+        if role == AgentRole::Brain
+            && client.is_some_and(|client| client.gates_brain_tools())
+            && session.interaction_mode != tendly_domain::InteractionMode::Structured
+        {
+            return Err(ApiError::bad(format!(
+                "{} can be the brain only in a structured chat, where Tendly declines its own tools.",
                 session.provider.label()
             )));
         }

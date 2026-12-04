@@ -221,6 +221,12 @@ const CLAUDE: Client = Client {
     adapter: crate::claude_chat::adapter,
 };
 
+const GEMINI: Client = Client {
+    provider: "gemini",
+    fixture: "agy-cli.mjs",
+    adapter: crate::gemini_chat::adapter,
+};
+
 /// A turn Pi starts by itself is named for the moment it began
 /// (`pi-<ms>-<n>`); only the count is compared.
 fn untimed(text: &str) -> String {
@@ -250,6 +256,7 @@ fn init(dir: &std::path::Path, args: &[&str]) -> ChatInit {
 fn init_for(client: &Client, dir: &std::path::Path, args: &[&str]) -> ChatInit {
     ChatInit {
         read_only_review: false,
+        gated_brain: false,
         trusted_worktree: false,
         provider: client.provider.into(),
         // Execute the checked-in fixture. On Unix a concurrent fork can inherit
@@ -1586,6 +1593,7 @@ async fn real_claude_a_turn_and_an_interrupt() {
         std::fs::create_dir_all(&dir).unwrap();
         let init = ChatInit {
             read_only_review: false,
+            gated_brain: false,
             trusted_worktree: false,
             provider: "claude_code".into(),
             program: program.into(),
@@ -1804,4 +1812,386 @@ async fn claude_default_selection_yields_to_runtime_model() {
         .find(|e| e["type"] == "settings" && e["model"].is_string())
         .unwrap();
     assert_eq!(model["model"], "claude-sonnet-5-fixture");
+}
+
+// --- Antigravity (agy acp) ---------------------------------------------------
+
+/// A run of the agy fixture, as the brain where `brain` says so, with the
+/// events and every frame agy received.
+async fn agy(
+    name: &str,
+    brain: bool,
+    args: &[&str],
+    resume: Option<&str>,
+    steps: impl IntoIterator<Item = Step>,
+) -> Run {
+    let dir = scenario_dir(name);
+    let log = dir.join("native.jsonl");
+    let adapter = crate::gemini_chat::adapter(&environment(&log), &[]);
+    let mut init = init_for(&GEMINI, &dir, args);
+    init.gated_brain = brain;
+    init.resume_id = resume.map(str::to_owned);
+    // `agy models` can list before the conversation is ready.
+    let steps: Vec<Step> = std::iter::once(Wait(|e| e["type"] == "ready"))
+        .chain(steps)
+        .collect();
+    let run = drive(adapter, init, &steps, &log).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !run.events
+            .iter()
+            .any(|e| e.to_string().contains("fixture-secret-value"))
+    );
+    run
+}
+fn frames<'a>(run: &'a Run, method: &str) -> Vec<&'a Value> {
+    run.native
+        .iter()
+        .filter(|f| f["method"] == method)
+        .collect()
+}
+/// What Tendly answered to each permission agy asked, by tool name.
+fn permissions(run: &Run) -> Vec<(String, Value)> {
+    run.native
+        .iter()
+        .filter(|f| f["event"] == "permission")
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap().to_owned(),
+                f["reply"]["outcome"].clone(),
+            )
+        })
+        .collect()
+}
+const ROLE: &str = "--tendly-role-prompt";
+
+#[tokio::test]
+async fn agy_brain_runs_only_tendlys_tools_and_never_asks_the_person() {
+    let run = agy(
+        "agy-brain-gate",
+        true,
+        // Neither the endpoint's skip-permissions nor its mode survives.
+        &[
+            ROLE,
+            "BE THE BRAIN",
+            "--dangerously-skip-permissions",
+            "--mode",
+            "auto",
+        ],
+        None,
+        [
+            Send(json!({"type":"message","id":"one","content":"tools"})),
+            Wait(|e| turn(e, "one", "completed")),
+            // The person cannot loosen it either.
+            Send(json!({"type":"permission","mode":"danger"})),
+            Wait(|e| e["type"] == "error" && e["message"] == "Unsupported permission mode."),
+        ],
+    )
+    .await;
+    let args = &run.native[0]["args"];
+    assert_eq!(
+        args,
+        &json!(["acp"]),
+        "the prompt never reaches agy's own options"
+    );
+    let allowed = json!({"outcome":"selected","optionId":"allow"});
+    let denied = json!({"outcome":"selected","optionId":"deny"});
+    assert_eq!(
+        permissions(&run),
+        [
+            ("mcp_tendly_tendly_ticket".to_owned(), allowed),
+            ("mcp_lab_echo".to_owned(), denied.clone()),
+            ("write_file".to_owned(), denied.clone()),
+            ("run_command".to_owned(), denied.clone()),
+            ("read_url_content".to_owned(), denied.clone()),
+            ("invoke_subagent".to_owned(), denied),
+        ]
+    );
+    assert!(!run.events.iter().any(|e| e["type"] == "approval"));
+    // Declined calls say so in their rows.
+    assert!(run.events.iter().any(|e| {
+        e["type"] == "tool"
+            && e["id"] == "call-4"
+            && e["status"] == "failed"
+            && e["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Declined by Tendly")
+    }));
+    // Its role went with the new conversation; it runs asking (`default`).
+    let new = frames(&run, "session/new");
+    assert_eq!(
+        new[0]["params"]["_meta"],
+        json!({"antigravity":{"systemPrompt":{"append":"BE THE BRAIN"}}})
+    );
+    assert!(
+        frames(&run, "session/set_mode")
+            .iter()
+            .all(|f| f["params"]["modeId"] == "default")
+    );
+    assert!(!frames(&run, "session/set_mode").is_empty());
+}
+
+#[tokio::test]
+async fn agy_brain_role_goes_with_new_conversations_only() {
+    let run = agy(
+        "agy-brain-resume",
+        true,
+        &[ROLE, "BE THE BRAIN"],
+        Some("agy-session-7"),
+        [
+            Send(json!({"type":"message","id":"one","content":"hello"})),
+            Wait(|e| turn(e, "one", "completed")),
+            Send(json!({"type":"message","id":"clear","content":"/clear"})),
+            Wait(|e| turn(e, "clear", "completed")),
+            Send(json!({"type":"message","id":"two","content":"hello"})),
+            Wait(|e| turn(e, "two", "completed")),
+        ],
+    )
+    .await;
+    // Resumed: it keeps the role it began with; a second would be added.
+    let resumed = frames(&run, "session/resume");
+    assert_eq!(resumed.len(), 1);
+    assert!(resumed[0]["params"].get("_meta").is_none(), "{resumed:?}");
+    assert_eq!(resumed[0]["params"]["sessionId"], "agy-session-7");
+    // `/clear` opens a new one, which is told again.
+    let new = frames(&run, "session/new");
+    assert_eq!(new.len(), 1);
+    assert_eq!(
+        new[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
+        "BE THE BRAIN"
+    );
+}
+
+#[tokio::test]
+async fn agy_brain_declines_questions_and_says_why_a_turn_ended_empty() {
+    let run = agy(
+        "agy-brain-ask",
+        true,
+        &[ROLE, "BE THE BRAIN"],
+        None,
+        [
+            Send(json!({"type":"message","id":"ask","content":"ask"})),
+            Wait(|e| turn(e, "ask", "completed")),
+            Send(json!({"type":"message","id":"cut","content":"declined"})),
+            Wait(|e| turn(e, "cut", "completed")),
+        ],
+    )
+    .await;
+    let asked = run
+        .native
+        .iter()
+        .find(|f| f["event"] == "elicitation")
+        .expect("question answered");
+    assert_eq!(asked["reply"], json!({"action":"decline"}));
+    assert!(run.events.iter().any(|e| {
+        e["type"] == "error"
+            && e["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Tendly declined run_command for the super agent")
+    }));
+}
+
+#[tokio::test]
+async fn agy_brain_stays_in_the_mode_that_asks() {
+    let run = agy(
+        "agy-brain-mode",
+        true,
+        &[ROLE, "BE THE BRAIN"],
+        None,
+        [
+            Send(json!({"type":"message","id":"one","content":"switch"})),
+            Wait(|e| turn(e, "one", "completed")),
+            Sleep(100),
+        ],
+    )
+    .await;
+    // Once as the turn starts, and again after agy left `default`.
+    let modes = frames(&run, "session/set_mode");
+    assert!(modes.len() >= 2, "{modes:?}");
+    assert!(modes.iter().all(|f| f["params"]["modeId"] == "default"));
+}
+
+#[tokio::test]
+async fn agy_brain_will_not_start_where_agy_takes_no_system_prompt() {
+    let dir = scenario_dir("agy-no-prompt");
+    let log = dir.join("native.jsonl");
+    let mut env = environment(&log);
+    env.insert("TENDLY_AGY_NO_SYSTEM_PROMPT".into(), "1".into());
+    let mut adapter = crate::gemini_chat::adapter(&env, &[]);
+    let mut init = init_for(&GEMINI, &dir, &[ROLE, "BE THE BRAIN"]);
+    init.gated_brain = true;
+    adapter.start(&init).await.expect("start");
+    let mut events = Vec::new();
+    while let Ok(Some(Ok(event))) =
+        tokio::time::timeout(Duration::from_secs(5), adapter.next_event()).await
+    {
+        events.push(event);
+        if events.iter().any(|e| e["type"] == "exit") {
+            break;
+        }
+    }
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        events.iter().any(|e| e["type"] == "error"
+            && e["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("does not take a system prompt"))),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|e| e["type"] == "ready"), "{events:?}");
+}
+
+#[tokio::test]
+async fn agy_a_message_during_a_turn_joins_it() {
+    let run = agy(
+        "agy-steer",
+        false,
+        &[],
+        None,
+        [
+            Send(json!({"type":"message","id":"hold","content":"hold"})),
+            Wait(|e| turn(e, "hold", "running")),
+            Sleep(100),
+            Send(json!({"type":"steer","id":"more","content":"also this"})),
+            Wait(|e| turn(e, "hold", "completed")),
+        ],
+    )
+    .await;
+    // One turn, ended by the later prompt's answer, which it shows.
+    let turns: Vec<&Value> = run.events.iter().filter(|e| e["type"] == "turn").collect();
+    assert_eq!(
+        turns.iter().filter(|e| e["status"] == "completed").count(),
+        1,
+        "{turns:?}"
+    );
+    assert!(!run.events.iter().any(|e| turn(e, "more", "running")));
+    assert!(run.events.iter().any(|e| e["type"] == "message"
+        && e["role"] == "assistant"
+        && e["text"] == "Joined: also this"));
+    let prompts = frames(&run, "session/prompt");
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1]["params"]["prompt"][0]["text"], "also this");
+    assert!(run.events.iter().any(|e| e["type"] == "usage"));
+}
+
+#[tokio::test]
+async fn agy_interrupting_a_joined_turn() {
+    let run = agy(
+        "agy-steer-interrupt",
+        false,
+        &[],
+        None,
+        [
+            Send(json!({"type":"message","id":"hold","content":"hold"})),
+            Wait(|e| turn(e, "hold", "running")),
+            Sleep(100),
+            // Joins the turn, which goes on.
+            Send(json!({"type":"steer","id":"again","content":"hold"})),
+            Sleep(100),
+            Send(json!({"type":"interrupt"})),
+            Wait(|e| turn(e, "hold", "interrupted")),
+            Send(json!({"type":"message","id":"next","content":"hello"})),
+            Wait(|e| turn(e, "next", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(frames(&run, "session/cancel").len(), 1);
+    assert_eq!(frames(&run, "session/prompt").len(), 3);
+    // The earlier prompt's answer did not end the turn.
+    assert!(!run.events.iter().any(|e| turn(e, "hold", "completed")));
+}
+
+#[tokio::test]
+async fn agy_a_message_it_will_not_join_goes_as_the_next_turn() {
+    let run = agy(
+        "agy-steer-refused",
+        false,
+        &[],
+        None,
+        [
+            Send(json!({"type":"message","id":"hold","content":"hold"})),
+            Wait(|e| turn(e, "hold", "running")),
+            Sleep(100),
+            Send(json!({"type":"steer","id":"later","content":"refuse"})),
+            Wait(|e| turn(e, "hold", "completed")),
+            Wait(|e| turn(e, "later", "completed")),
+        ],
+    )
+    .await;
+    assert!(run.events.iter().any(|e| {
+        e["type"] == "error"
+            && e["message"]
+                .as_str()
+                .unwrap()
+                .contains("it goes as the next turn")
+    }));
+    assert!(run.events.iter().any(|e| e["type"] == "message"
+        && e["role"] == "assistant"
+        && e["text"] == "Hello: refuse"));
+}
+
+#[tokio::test]
+async fn agy_an_agent_it_could_not_build_fails_the_turn() {
+    let run = agy(
+        "agy-broken",
+        false,
+        &[],
+        None,
+        [
+            Send(json!({"type":"message","id":"one","content":"broken"})),
+            Wait(|e| turn(e, "one", "failed")),
+        ],
+    )
+    .await;
+    assert!(run.events.iter().any(|e| {
+        e["type"] == "error"
+            && e["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Antigravity could not start its agent")
+    }));
+    assert!(
+        !run.events
+            .iter()
+            .any(|e| e["type"] == "message" && e["role"] == "assistant")
+    );
+}
+
+#[tokio::test]
+async fn agy_an_ordinary_session_still_asks_the_person() {
+    let run = agy(
+        "agy-ordinary",
+        false,
+        &[],
+        None,
+        [
+            Send(json!({"type":"message","id":"one","content":"declined"})),
+            Wait(|e| e["type"] == "approval"),
+            Answer("decline", none),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        permissions(&run),
+        [(
+            "run_command".to_owned(),
+            json!({"outcome":"selected","optionId":"deny"})
+        )]
+    );
+    // No role: no system prompt, and the person's mode stands.
+    assert!(
+        frames(&run, "session/new")[0]["params"]
+            .get("_meta")
+            .is_none()
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|e| e["type"] == "error"
+                && e["message"].as_str().unwrap().contains("super agent"))
+    );
 }

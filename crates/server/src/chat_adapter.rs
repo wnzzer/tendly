@@ -12,6 +12,9 @@ pub type Failure = &'static str;
 pub struct ChatInit {
     pub trusted_worktree: bool,
     pub read_only_review: bool,
+    /// The brain on a client whose own tools stay (ClientAdapter::gates_brain_tools):
+    /// it runs in a mode that asks, and only Tendly's tools are allowed.
+    pub gated_brain: bool,
     #[cfg(test)]
     pub provider: String,
     pub program: String,
