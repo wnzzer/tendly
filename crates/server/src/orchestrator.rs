@@ -721,8 +721,13 @@ async fn person_view(
             continue;
         };
         let report = crate::worker_watchdog::latest_worker_report(state, session).await?;
+        let (stage, updated_at) = (ticket.stage, ticket.updated_at);
         let delivery = db(state, move |store| {
-            store.last_report_in_state(session, tendly_domain::ReportState::Ready)
+            if stage == TicketStage::Delivered {
+                store.delivery_report(session, updated_at)
+            } else {
+                store.last_report_in_state(session, tendly_domain::ReportState::Ready)
+            }
         })
         .await?;
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;

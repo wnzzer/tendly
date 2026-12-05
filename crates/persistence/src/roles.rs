@@ -153,6 +153,32 @@ impl Store {
             .optional()
     }
 
+    /// The worker's ready report at the time the ticket was delivered.
+    pub fn delivery_report(
+        &self,
+        session: SessionId,
+        delivered_at: DateTime<Utc>,
+    ) -> Result<Option<AgentReport>> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT id,state,summary,detail,question,created_at FROM agent_reports
+                 WHERE session_id=?1 AND state='ready'
+                   AND replace(created_at, '+00:00', '') <= ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![
+                    session.to_string(),
+                    delivered_at
+                        .naive_utc()
+                        .format("%Y-%m-%dT%H:%M:%S%.f")
+                        .to_string()
+                ],
+                |row| report_row(session, row),
+            )
+            .optional()
+    }
+
     pub fn add_worker_turn(&self, session: SessionId, turn: &WorkerTurn) -> Result<()> {
         self.connection.lock().expect("sqlite lock").execute(
             "INSERT INTO worker_turns (session_id,started_at,ended_at,status,reported,reminded) VALUES (?1,?2,?3,?4,?5,?6)",

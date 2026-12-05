@@ -715,7 +715,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         &f,
         &worker_token,
         "tendly_report",
-        json!({ "state": "ready", "summary": "Fixed, tests pass" }),
+        json!({ "state": "ready", "summary": "Fixed, tests pass", "detail": "Use the confirmed interface v2." }),
     )
     .await;
     assert_eq!(reported["isError"], false, "{reported}");
@@ -761,6 +761,15 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         Value::Null,
     )
     .await;
+    // A follow-up report must not replace the handoff the person accepted.
+    let follow_up = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({ "state": "ready", "summary": "Unaccepted follow-up", "detail": "Try interface v3." }),
+    )
+    .await;
+    assert_eq!(follow_up["isError"], false, "{follow_up}");
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][0]["stage"], "delivered");
@@ -780,6 +789,27 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             .is_none()
     );
     assert_eq!(view["tickets"][1]["checkout_path"], Value::Null);
+
+    let events = wait_event(&f, second, "message", None).await;
+    let prompt = events
+        .iter()
+        .find(|event| event["role"] == "user")
+        .and_then(|event| event["text"].as_str())
+        .expect("B receives its task");
+    assert!(
+        prompt.contains(&format!("A Ticket A (ticket {a})")),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Fixed, tests pass"), "{prompt}");
+    assert!(
+        prompt.contains("Use the confirmed interface v2."),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Try interface v3."), "{prompt}");
+    assert_eq!(
+        view["tickets"][0]["delivery_report"]["summary"],
+        "Fixed, tests pass"
+    );
 
     // Every ticket names its endpoint: one without is refused, saying so.
     let unnamed = agent_call(
@@ -2881,6 +2911,62 @@ async fn a_worker_without_a_worktree_still_runs_fully_trusted() {
             .any(|event| event["permission_mode"] == "danger"),
         "the client is started in its unattended mode"
     );
+}
+
+#[tokio::test]
+async fn an_accepted_worker_remains_visible_and_interruptible_in_a_new_turn() {
+    use super::conversation_tests::wait_event;
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let worker_token = token_of(&f, worker);
+    inbox_report(&f, &worker_token, "ready", "Ready for acceptance").await;
+    let ticket_id = &ids["A"];
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_id}/accept"),
+        Value::Null,
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let response = agent_call(
+        &f,
+        &token,
+        "tendly_session",
+        json!({ "action": "message", "id": ticket_id, "text": "WAIT" }),
+    )
+    .await;
+    assert_eq!(response["isError"], false, "{response}");
+    wait_until("the follow-up turn to start", || {
+        crate::agent_sessions::activity(&f.state, worker) == "working"
+    })
+    .await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["requirement"]["status"], "done");
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["activity"], "working");
+
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    wait_event(&f, worker, "turn", Some("interrupted")).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["activity"], "idle");
+    f.state.chats.shutdown().await;
 }
 
 #[tokio::test]

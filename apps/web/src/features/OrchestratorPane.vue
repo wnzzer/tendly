@@ -80,6 +80,7 @@ import {
   ticketStatusText,
   unmetConditions,
   waitingOn,
+  workingAfterDelivery,
   type AttentionItem,
   type Deliverable,
   type RequirementView,
@@ -157,7 +158,12 @@ const now = ref(Date.now());
 const detailId = ref<string | undefined>(props.requirementId);
 const detailTicketId = ref<string | undefined>(props.ticketId);
 const open = computed(() =>
-  views.value.filter(view => view.requirement.status === "draft" || view.requirement.status === "active"),
+  views.value.filter(
+    view =>
+      view.requirement.status === "draft" ||
+      view.requirement.status === "active" ||
+      view.tickets.some(workingAfterDelivery),
+  ),
 );
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
 const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
@@ -187,9 +193,7 @@ const running = computed(() =>
 const ticketCount = computed(() => open.value.reduce((sum, view) => sum + view.progress.tickets, 0));
 /** Tickets that read as running in the drawer: the same ones its "Running" filter lists. */
 const runningCount = computed(() =>
-  open.value
-    .filter(view => view.requirement.status === "active")
-    .reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
+  open.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
 );
 
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -454,7 +458,7 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       recheck(ticket.id);
       break;
     case "interrupt":
-      if (isWorking(ticket)) ask({ kind: "interrupt", ticket });
+      if (isWorking(ticket) || inTurn(ticket)) ask({ kind: "interrupt", ticket });
       else void interrupt(ticket);
       break;
     case "cancel":
@@ -1528,7 +1532,8 @@ async function setUp() {
                   :class="[
                     'tr-line',
                     {
-                      faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
+                      faded:
+                        (ticket.stage === 'delivered' && !workingAfterDelivery(ticket)) || ticket.stage === 'cancelled',
                       picking: pickedTickets.length > 0,
                     },
                   ]"

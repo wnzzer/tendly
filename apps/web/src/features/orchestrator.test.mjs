@@ -411,6 +411,30 @@ test("ticket status: only what the person must act on waits; quiet states stay q
   assert.deepEqual(status("delivered"), ["ok", "Delivered", false, false]);
 });
 
+test("post-delivery work is visible and interruptible without reopening the ticket", () => {
+  for (const activity of ["starting", "working", "waiting_for_approval"]) {
+    const delivered = ticket("A", "delivered", { activity, session_id: "worker" });
+    assert.deepEqual(ticketStatus(delivered), {
+      tone: "run",
+      label: "Working after delivery",
+      waiting: false,
+      running: true,
+    });
+    const actions = ticketRowActions(delivered, { session: true });
+    assert.equal(
+      actions.menu.some(action => action.id === "interrupt"),
+      activity !== "starting",
+    );
+    assert.equal(actions.primary?.id ?? actions.menu[0]?.id, "open");
+  }
+  const idle = ticket("A", "delivered", { activity: "idle", session_id: "worker" });
+  assert.equal(ticketStatus(idle).label, "Delivered");
+  assert.deepEqual(
+    ticketRowActions(idle, { session: true }).menu.map(action => action.id),
+    ["open"],
+  );
+});
+
 test("a summary folds to one line", () => {
   assert.equal(oneLine("  a\n\n b\tc  "), "a b c");
   assert.equal(oneLine(null), "");

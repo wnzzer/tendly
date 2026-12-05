@@ -2983,6 +2983,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   Running: "运行",
   "In review": "待验收",
   Delivered: "已交付",
+  "Working after delivery": "验收后仍在工作",
   Cancelled: "已取消",
   "Ticket details": "工单详情",
   "Endpoint model": "端点配置模型",

@@ -549,6 +549,9 @@ export interface AttentionItem {
 export const isWorking = (ticket: Pick<Ticket, "activity">) =>
   ticket.activity === "working" || ticket.activity === "starting";
 
+export const workingAfterDelivery = (ticket: Ticket) =>
+  ticket.stage === "delivered" && (isWorking(ticket) || ticket.activity === "waiting_for_approval");
+
 /** What a ticket needs from the person now, if anything. */
 export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
   if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
@@ -631,6 +634,9 @@ const ROW = {
  */
 export function ticketRowActions(ticket: Ticket, context: { session: boolean }): RowActions {
   const open: RowAction[] = context.session ? [ROW.open] : [];
+  if (workingAfterDelivery(ticket) && context.session && ticket.activity !== "starting") {
+    return { primary: ROW.open, menu: [ROW.interrupt] };
+  }
   if (ticket.stage === "delivered" || ticket.stage === "cancelled") return { menu: open };
   const need = ticketAttention(ticket);
   const swap = ticket.stage === "running" ? ROW.swapRunning : ROW.swapQueued;
@@ -744,6 +750,9 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
     case "draft":
       return quiet("Draft");
     case "delivered":
+      if (workingAfterDelivery(ticket)) {
+        return { tone: "run", label: "Working after delivery", waiting: false, running: true };
+      }
       return quiet("Delivered", "ok");
     default:
       return quiet("Cancelled");

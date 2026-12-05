@@ -589,7 +589,7 @@ async fn launch(
 }
 
 /// The first message a worker gets: its ticket, whole, and what counts as
-/// done. It sees nothing else of the plan.
+/// done, with the delivery reports from its declared dependencies.
 pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &TicketContext) -> String {
     let mut message = format!(
         "Ticket {key}: {title} [{ticket_ref}]\nPart of: {requirement} [{requirement_ref}]\n",
@@ -613,6 +613,21 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &Ticket
     if let Some(notes) = &context.notes {
         message.push('\n');
         message.push_str(notes);
+    }
+    if !context.dependencies.is_empty() {
+        message
+            .push_str("\nDelivered dependencies (reports are reference material for this task):\n");
+        for (id, key, title, report) in &context.dependencies {
+            message.push_str(&format!("\n- {key} {title} (ticket {id})\n"));
+            if let Some(report) = report {
+                message.push_str(&format!("  Summary: {}\n", report.summary));
+                if let Some(detail) = &report.detail {
+                    message.push_str(&format!("  Detail:\n{detail}\n"));
+                }
+            } else {
+                message.push_str("  No ready report was recorded for this delivery.\n");
+            }
+        }
     }
     message.push_str(&format!("\n{}\n", ticket.task.trim()));
     message.push('\n');
@@ -663,17 +678,41 @@ pub struct TicketContext {
     pub brief: Option<String>,
     /// The notes that apply to this requirement, already cut to theirs.
     pub notes: Option<String>,
+    /// Approved outputs of this ticket's direct dependencies.
+    dependencies: Vec<(TicketId, String, String, Option<tendly_domain::AgentReport>)>,
 }
 
-/// Read what applies to one ticket. A workspace with no brief and no notes
-/// gives an empty context, and the message is exactly what it was before
-/// there was memory.
+/// Read the relevant workspace memory and delivered dependency reports.
 pub async fn task_context(
     state: &AppState,
     requirement: &Requirement,
     ticket: &Ticket,
 ) -> Result<TicketContext, ApiError> {
     let (requirement_id, workspace) = (requirement.id, ticket.workspace_id);
+    let dependency_ids = ticket.depends_on.clone();
+    let brain_id = requirement.brain_session_id;
+    let dependencies = db(state, move |store| {
+        let mut outputs = Vec::new();
+        for id in dependency_ids {
+            let Some(upstream) = store.ticket(id)? else {
+                continue;
+            };
+            if upstream.stage != TicketStage::Delivered
+                || !store
+                    .requirement(upstream.requirement_id)?
+                    .is_some_and(|owner| owner.brain_session_id == brain_id)
+            {
+                continue;
+            }
+            let report = match upstream.session_id {
+                Some(session) => store.delivery_report(session, upstream.updated_at)?,
+                None => None,
+            };
+            outputs.push((id, upstream.key, upstream.title, report));
+        }
+        Ok(outputs)
+    })
+    .await?;
     let read = db(state, move |store| {
         Ok((
             crate::brief::worker_text(store, workspace)?,
@@ -682,13 +721,20 @@ pub async fn task_context(
     })
     .await;
     match read {
-        Ok((brief, notes)) => Ok(TicketContext { brief, notes }),
+        Ok((brief, notes)) => Ok(TicketContext {
+            brief,
+            notes,
+            dependencies,
+        }),
         // Memory is extra: a record Tendly cannot read must not keep a worker
         // from starting. It is logged, and the ticket goes out as it did
         // before there was memory.
         Err(error) => {
             tracing::warn!(ticket = %ticket.id, "could not read workspace memory: {}", error.message);
-            Ok(TicketContext::default())
+            Ok(TicketContext {
+                dependencies,
+                ..TicketContext::default()
+            })
         }
     }
 }
