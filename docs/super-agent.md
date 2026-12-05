@@ -407,6 +407,7 @@ Tendly sent before memory existed.
 - `GET /api/orchestrator/brains/{brain}/objects/{ref}` 默认返回名称、状态、父关系、工作区和引用。加 `?detail=true` 获取相关事件或消息当前投递状态，加 `?events=20` 获取以该对象为目标的事件摘要。用具体 `event:<uuid>` 读取事件载荷。
 - 大脑使用 `tendly_ticket` 的 `action: "object"` 解析引用，工具限制为当前大脑拥有的对象。验收条件及其证据在条件更新时关联。worker 可用 `tendly_report` 的 `operation` 字段登记已执行的外部操作回执，每次操作使用自己的 UUID。该字段只在日志中登记回执。
 - `tendly_session` 的 `action: "message"` 可用 `target_ref` 指向工单，并用 `message_id` 重试同一条消息。聊天框中「发送给」显示目标需求或带需求名称的工单。会话消息和插话 API 也接受可选的 `target_ref`。未指定时，worker 对话绑定其工单，大脑对话绑定当前面板所选需求或大脑会话。
+- 大脑使用原有 `session_id` 参数发送时，回执的 `id` 是收件会话 ID，并附工单、需求与当前及前后会话的关联字段（如适用）。显式使用 `target_ref` 时，`id` 是消息 ID。两种方式都返回 `message_id`、引用信封和投递状态。
 - 忙碌的 worker 收到 `queued` 或 `steered` 回执。停止中的 worker 收到 `parked` 回执，按工单绑定的消息等待恢复或更换 worker。显式绑定 `session` 的消息只投该会话，替换后该目标关闭，可以选择工单改投。队列保留消息 UUID 和顺序，原生审批仍由原审批入口处理。
 - 在 worker 对话里收到 `parked` 时，可以用「恢复 worker」启动当前会话。通过工单更换 worker 后，消息的详情会显示实际收件会话及 `replaces_session`。幂等重试返回最初的回执。
 - 工单交付或取消后，用户仍可在当前 worker 的会话内跟进，消息直接绑定该会话，工单保持原状态。
@@ -414,4 +415,4 @@ Tendly sent before memory existed.
 
 事件包含 `event_id`、`kind`、`at`、`object_ref`、`correlation_id`、`payload` 和引用信封。信封始终含 `target_ref`、`source_ref`、`caused_by`、`supersedes`，后两项允许显式 `null`。换人事件另外提供 `replaces`。迁移 0037 保留 SQLite 现有账本和会话记录，为旧报告派生信封并标记 `refs_derived`，为历史验收条件分配持久 ID。
 
-聊天框的绑定以当前面板和显式选择为准。持久近期焦点、`@` 补全、自然语言候选解析和发送后撤销属于后续 Composer 工作。迁移前的聊天及原生审批仍通过原会话历史读取。
+聊天框的绑定以当前面板和显式选择为准。S9 契约中仍待实现的部分包括会话级持久焦点、最近三个引用及按契约顺序消歧的候选列表。目前操作回执和验收证据通过对象事件及详情查询。`@` 补全、自然语言候选解析和发送后撤销属于后续 Composer 工作。迁移前的聊天及原生审批仍通过原会话历史读取。

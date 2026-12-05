@@ -467,9 +467,7 @@ function performRequirement(view: RequirementView, id: RowActionId) {
   if (id === "cancel") ask({ kind: "requirement", view });
 }
 async function runInterrupt(ticket: Ticket) {
-  batchOutcome.value = await runBatch(batchPlan("interrupt", [ticket]), "");
-  clearTimeout(outcomeTimer);
-  outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
+  showBatchOutcome(await runBatch(batchPlan("interrupt", [ticket]), ""));
 }
 async function interrupt(ticket: Ticket) {
   busy.value = `interrupt:${ticket.id}`;
@@ -488,7 +486,10 @@ async function sendInline(ticket: Ticket, text: string) {
     const [step] = await runBatch(batchPlan(inTurn(ticket) ? "steer" : "send", [ticket]), text);
     if (step.error) inlineError.value = step.error;
     else if (step.skip) inlineError.value = t("It has no running worker to tell");
-    else inline.value = undefined;
+    else {
+      inline.value = undefined;
+      if (step.queued || step.parked) showBatchOutcome([step]);
+    }
     await refresh();
   } finally {
     busy.value = "";
@@ -551,17 +552,21 @@ const batchText = ref("");
 const batchOutcome = ref<BatchOutcome[]>([]);
 let outcomeTimer: ReturnType<typeof setTimeout> | undefined;
 onBeforeUnmount(() => clearTimeout(outcomeTimer));
+function showBatchOutcome(outcome: BatchOutcome[]) {
+  batchOutcome.value = outcome;
+  clearTimeout(outcomeTimer);
+  outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
+}
 async function batch(action: BatchAction) {
   const content = batchText.value.trim();
   if (action !== "interrupt" && !content) return;
   busy.value = `batch:${action}`;
   try {
-    batchOutcome.value = await runBatch(batchPlan(action, pickedTickets.value), content);
-    if (action !== "interrupt" && batchOutcome.value.some(step => step.call && !step.error)) batchText.value = "";
+    const outcome = await runBatch(batchPlan(action, pickedTickets.value), content);
+    showBatchOutcome(outcome);
+    if (action !== "interrupt" && outcome.some(step => step.call && !step.error)) batchText.value = "";
     // Done with them: the bar goes, and what happened shows for a moment in the drawer's head.
-    if (batchOutcome.value.every(step => !step.error)) picked.value = new Set();
-    clearTimeout(outcomeTimer);
-    outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
+    if (outcome.every(step => !step.error)) picked.value = new Set();
     await refresh();
   } finally {
     busy.value = "";

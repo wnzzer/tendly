@@ -4717,6 +4717,122 @@ async fn a_tickets_tokens_sum_every_worker_session_and_name_the_unmeasured_ones(
 }
 
 #[tokio::test]
+async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
+    use tendly_domain::{AgentRole, Ref, RefKind, Restart};
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    let store = &f.state.store;
+    let mut work = store.ticket(ticket_id).unwrap().unwrap();
+    let [old, current] = ["Previous worker", "Current worker"].map(|title| {
+        let id = store
+            .create_session(work.workspace_id, ProviderKind::Codex, title)
+            .unwrap()
+            .id;
+        store.set_agent_parent(id, brain.id).unwrap();
+        store.set_session_role(id, Some(AgentRole::Worker)).unwrap();
+        id
+    });
+    work.stage = TicketStage::Running;
+    work.session_id = Some(old);
+    store.update_ticket(&work).unwrap();
+    work.session_id = Some(current);
+    work.restarts.push(Restart {
+        from_session_id: Some(old),
+        from_provider: ProviderKind::Codex,
+        from_endpoint_id: None,
+        to_session_id: current,
+        to_provider: ProviderKind::Codex,
+        to_endpoint_id: None,
+        by: "person".into(),
+        reason: None,
+        at: chrono::Utc::now(),
+    });
+    store.update_ticket(&work).unwrap();
+
+    let ticket_ref = Ref::uuid(RefKind::Ticket, ticket_id);
+    for (id, recipient, target, delivery, link, neighbor) in [
+        (
+            ticket_id,
+            current,
+            ticket_ref.clone(),
+            "parked",
+            "previous_session_id",
+            old,
+        ),
+        (
+            current,
+            current,
+            ticket_ref,
+            "parked",
+            "previous_session_id",
+            old,
+        ),
+        (
+            old,
+            old,
+            Ref::uuid(RefKind::Session, old),
+            "closed",
+            "next_session_id",
+            current,
+        ),
+    ] {
+        let message_id = Uuid::new_v4();
+        let receipt = tool_text(&agent_call(&f, &token, "tendly_session", json!({
+            "action": "message", "session_id": id, "text": "Follow up", "message_id": message_id
+        })).await);
+        assert_eq!(receipt["id"], json!(recipient), "{receipt}");
+        assert_eq!(receipt["message_id"], json!(message_id));
+        assert_eq!(receipt["ticket_id"], json!(ticket_id));
+        assert_eq!(receipt["requirement_id"], json!(requirement));
+        assert_eq!(receipt["current_session_id"], json!(current));
+        assert_eq!(receipt[link], json!(neighbor));
+        assert_eq!(receipt["refs"]["target_ref"], json!(target));
+        assert_eq!(
+            receipt["refs"]["source_ref"],
+            json!(Ref::uuid(RefKind::Session, brain.id))
+        );
+        assert_eq!(
+            receipt["session_ref"],
+            json!(Ref::uuid(RefKind::Session, recipient))
+        );
+        assert_eq!(receipt["delivery"], delivery);
+    }
+}
+
+#[tokio::test]
+async fn brain_message_by_target_ref_keeps_message_id_and_replays_a_parked_receipt() {
+    use tendly_domain::{Ref, RefKind};
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let target = Ref::uuid(RefKind::Ticket, ids["A"].parse::<Uuid>().unwrap());
+    let message_id = Uuid::new_v4();
+    let args = json!({
+        "action": "message", "target_ref": target, "text": "Queue before dispatch", "message_id": message_id
+    });
+    let response = agent_call(&f, &token, "tendly_session", args.clone()).await;
+    let mut receipt = tool_text(&response);
+    assert_eq!(receipt["id"], json!(message_id), "{receipt}");
+    assert_eq!(receipt["message_id"], json!(message_id));
+    assert_eq!(receipt["refs"]["target_ref"], json!(target));
+    assert_eq!(
+        receipt["refs"]["source_ref"],
+        json!(Ref::uuid(RefKind::Session, brain.id))
+    );
+    assert_eq!(receipt["session_ref"], Value::Null);
+    assert_eq!(receipt["delivery"], "parked");
+    assert!(receipt.get("ticket_id").is_none());
+    let replay = tool_text(&agent_call(&f, &token, "tendly_session", args).await);
+    receipt["duplicate"] = json!(true);
+    assert_eq!(replay, receipt);
+}
+
+#[tokio::test]
 async fn ticket_messages_acknowledge_busy_steering_and_follow_a_replacement_once() {
     use super::conversation_tests::wait_event;
     use tendly_domain::{Ref, RefKind};

@@ -372,6 +372,124 @@ fn delivery_cursor_survives_reopening_and_undelivered_reports_are_not_lost() {
 }
 
 #[test]
+fn ref_preview_upgrade_keeps_pending_messages_and_events() {
+    use tendly_domain::{Ref, RefEnvelope};
+
+    let fixture = TempProfileDatabase::new();
+    let message = MessageRoute {
+        id: Uuid::new_v4(),
+        refs: RefEnvelope {
+            target_ref: Ref::system(),
+            source_ref: Ref::person(),
+            caused_by: None,
+            supersedes: None,
+        },
+        requested_session: None,
+        steer: false,
+        text: "Still waiting in the REF preview".into(),
+        revision: None,
+    };
+    let ack = serde_json::json!({"message_id": message.id, "delivery": "parked"});
+    let event;
+    {
+        let store = Store::open(&fixture.path).unwrap();
+        assert!(matches!(
+            store.enqueue_message(&message, &ack, &[], None).unwrap(),
+            RouteSubmission::New
+        ));
+        event = store.object_event(&message.reference()).unwrap().unwrap();
+        // The published REF preview installed the same S9 schema as 0037.
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .pragma_update(None, "user_version", 35)
+            .unwrap();
+    }
+    let store = Store::open(&fixture.path).unwrap();
+    let pending = store.pending_messages(None, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, message.id);
+    assert_eq!(pending[0].text, message.text);
+    let reference = message.reference();
+    assert_eq!(
+        store.object_event(&reference).unwrap().unwrap().event_id,
+        event.event_id
+    );
+    assert!(matches!(
+        store.enqueue_message(&message, &ack, &[], None).unwrap(),
+        RouteSubmission::Duplicate(saved) if saved == ack
+    ));
+    assert_eq!(
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        37
+    );
+}
+
+#[test]
+fn incomplete_ref_preview_rolls_back_and_keeps_the_old_version() {
+    for (change, missing) in [
+        ("DROP TABLE routed_messages", "routed_messages"),
+        ("DROP TABLE orchestration_objects", "orchestration_objects"),
+        (
+            "ALTER TABLE native_approval_refs DROP COLUMN approval_ref",
+            "approval_ref",
+        ),
+        (
+            "DROP VIEW orchestration_worker_sessions",
+            "orchestration_worker_sessions",
+        ),
+        (
+            "DROP TRIGGER object_worker_replace",
+            "object_worker_replace",
+        ),
+    ] {
+        let fixture = TempProfileDatabase::new();
+        {
+            let store = Store::open(&fixture.path).unwrap();
+            let workspace = store.create_workspace("Repo", "/fixture").unwrap();
+            store
+                .create_session(workspace.id, ProviderKind::Codex, "Worker")
+                .unwrap();
+            let connection = store.connection.lock().unwrap();
+            connection
+                .execute("UPDATE sessions SET updated_at=''", [])
+                .unwrap();
+            connection.execute_batch(change).unwrap();
+            connection.pragma_update(None, "user_version", 36).unwrap();
+        }
+        let error = Store::open(&fixture.path)
+            .err()
+            .expect("incomplete S9 schema accepted")
+            .to_string();
+        assert!(
+            error.contains("Incomplete S9 schema for migration 0037"),
+            "{error}"
+        );
+        assert!(error.contains(missing), "{error}");
+        let connection = Connection::open(&fixture.path).unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            36
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT updated_at FROM sessions", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            ""
+        );
+    }
+}
+
+#[test]
 fn references_survive_v36_upgrade_worker_replacement_and_deletion() {
     use tendly_domain::{Ref, RefKind, ReportState, Restart};
 

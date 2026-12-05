@@ -3,6 +3,111 @@
 
 use super::*;
 
+fn migrate_orchestration_refs(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    const RELATIONS: &[(&str, &str, &str)] = &[
+        (
+            "table",
+            "orchestration_objects",
+            "ref, name, state, parent_ref, workspace_id, tombstone, replaces, superseded_by",
+        ),
+        (
+            "table",
+            "orchestration_events",
+            "seq, ref, kind, at, target_ref, source_ref, caused_by, supersedes, object_ref, replaces, refs_derived, payload",
+        ),
+        (
+            "table",
+            "routed_messages",
+            "ref, requested_session_id, mode, text, text_hash, delivery, session_id, revision, ack, status_reason",
+        ),
+        (
+            "table",
+            "native_approval_refs",
+            "session_id, request_id, request_event_ref, approval_ref",
+        ),
+        (
+            "view",
+            "orchestration_worker_sessions",
+            "session_id, ticket_id, superseded_by",
+        ),
+    ];
+    const TRIGGERS: &[(&str, &str)] = &[
+        ("object_session_insert", "sessions"),
+        ("object_session_delete", "sessions"),
+        ("object_session_update", "sessions"),
+        ("object_requirement_insert", "requirements"),
+        ("object_requirement_delete", "requirements"),
+        ("object_requirement_update", "requirements"),
+        ("object_ticket_insert", "tickets"),
+        ("object_ticket_delete", "tickets"),
+        ("object_ticket_update", "tickets"),
+        ("object_report_insert", "agent_reports"),
+        ("object_report_delete", "agent_reports"),
+        ("object_worker_assign", "tickets"),
+        ("object_worker_initial", "tickets"),
+        ("object_worker_replace", "tickets"),
+        ("event_report_insert", "agent_reports"),
+        ("event_ticket_stage", "tickets"),
+        ("event_requirement_status", "requirements"),
+        ("object_session_child", "agent_children"),
+    ];
+    const INDEXES: &[(&str, &str)] = &[
+        ("orchestration_objects_parent", "orchestration_objects"),
+        ("orchestration_events_target", "orchestration_events"),
+        ("orchestration_events_object", "orchestration_events"),
+        ("routed_messages_pending", "routed_messages"),
+        ("orchestration_worker_session_id", "orchestration_objects"),
+        ("orchestration_worker_ticket_id", "orchestration_objects"),
+    ];
+
+    let mut schema =
+        tx.prepare("SELECT type, tbl_name FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE")?;
+    let mut found = false;
+    let mut missing = Vec::new();
+    for (kind, name, table) in RELATIONS
+        .iter()
+        .map(|&(kind, name, _)| (kind, name, name))
+        .chain(
+            TRIGGERS
+                .iter()
+                .map(|&(name, table)| ("trigger", name, table)),
+        )
+        .chain(INDEXES.iter().map(|&(name, table)| ("index", name, table)))
+    {
+        let entry: Option<(String, String)> = schema
+            .query_row([name], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        found |= entry.is_some();
+        if !entry.is_some_and(|(actual_kind, actual_table)| {
+            actual_kind == kind && actual_table.eq_ignore_ascii_case(table)
+        }) {
+            missing.push(format!("{kind} {name}"));
+        }
+    }
+    if !found {
+        return tx.execute_batch(include_str!(
+            "../../../migrations/0037_orchestration_refs.sql"
+        ));
+    }
+
+    // The REF preview ran the same SQL at version 35. Validate its schema
+    // before skipping the backfill so its persisted refs and messages survive.
+    let incomplete = |detail| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!("Incomplete S9 schema for migration 0037: {detail}")),
+        )
+    };
+    if !missing.is_empty() {
+        return Err(incomplete(format!("missing {}", missing.join(", "))));
+    }
+    for &(_, name, columns) in RELATIONS {
+        tx.prepare(&format!("SELECT {columns} FROM main.{name} LIMIT 0"))
+            .map_err(|error| incomplete(format!("{name}: {error}")))?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut connection = Connection::open(path)?;
@@ -253,15 +358,8 @@ impl Store {
             }
             tx.execute_batch(include_str!("../../../migrations/0036_memory.sql"))?;
         }
-        // The REF preview already installed this schema under version 35.
-        if version < 37
-            && !tx
-                .prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_objects'")?
-                .exists([])?
-        {
-            tx.execute_batch(include_str!(
-                "../../../migrations/0037_orchestration_refs.sql"
-            ))?;
+        if version < 37 {
+            migrate_orchestration_refs(&tx)?;
         }
         tx.pragma_update(None, "user_version", 37)?;
         tx.commit()?;

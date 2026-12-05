@@ -640,10 +640,12 @@ fn worker_ticket(
     parent: SessionId,
     id: SessionId,
 ) -> Result<Option<tendly_domain::Ticket>, tendly_persistence::DbError> {
-    if store.session_role(id)? != Some(tendly_domain::AgentRole::Worker)
-        || store.agent_parent(id)? != Some(parent)
-    {
+    if store.agent_parent(id)? != Some(parent) {
         return Ok(None);
+    }
+    let current = store.ticket_of_session(id)?;
+    if current.is_some() || store.session_role(id)? != Some(tendly_domain::AgentRole::Worker) {
+        return Ok(current);
     }
     match store.historical_ticket_id(id)? {
         Some(ticket) => store.ticket(ticket),
@@ -759,17 +761,44 @@ async fn brain_message(
     brain: SessionId,
     arguments: &Value,
 ) -> Result<Value, ApiError> {
-    let explicit = arguments.get("target_ref");
-    let target = if let Some(value) = explicit {
-        message_target(value)?
-    } else {
-        let id = session_id(arguments)?;
-        if db(state, move |store| store.ticket(id)).await?.is_some() {
-            Ref::uuid(RefKind::Ticket, id)
+    let Some(value) = arguments.get("target_ref") else {
+        let (session, ticket) = follow_target(state, brain, session_id(arguments)?).await?;
+        let target = if let Some(ticket) = &ticket
+            && ticket.session_id == Some(session.id)
+        {
+            Ref::uuid(RefKind::Ticket, ticket.id)
         } else {
-            Ref::uuid(RefKind::Session, id)
+            Ref::uuid(RefKind::Session, session.id)
+        };
+        let mut receipt = crate::conversations::routing::from_brain(
+            state,
+            brain,
+            target,
+            Some(session.id),
+            ticket.is_none(),
+            arguments,
+        )
+        .await?;
+        // A ticket route can resolve to a replacement between lookup and delivery.
+        let recipient = receipt["session_ref"]["id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .unwrap_or(session.id);
+        receipt["id"] = json!(recipient);
+        if let Some(ticket) = ticket {
+            let ticket = if recipient == session.id {
+                ticket
+            } else {
+                let id = ticket.id;
+                db(state, move |store| store.ticket(id))
+                    .await?
+                    .unwrap_or(ticket)
+            };
+            add_ticket_links(&mut receipt, &ticket, recipient);
         }
+        return Ok(receipt);
     };
+    let target = message_target(value)?;
     let id = target
         .uuid_id()
         .ok_or_else(|| ApiError::bad("Invalid target_ref"))?;
@@ -786,19 +815,6 @@ async fn brain_message(
         }
         _ => {
             child(state, brain, id).await?;
-            if explicit.is_none()
-                && let Some(ticket) = db(state, move |store| store.ticket_of_session(id)).await?
-            {
-                return crate::conversations::routing::from_brain(
-                    state,
-                    brain,
-                    Ref::uuid(RefKind::Ticket, ticket.id),
-                    Some(id),
-                    false,
-                    arguments,
-                )
-                .await;
-            }
             let standalone = db(state, move |store| store.historical_ticket_id(id))
                 .await?
                 .is_none();
