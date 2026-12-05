@@ -151,14 +151,14 @@ fn unknown_event_types_and_approval_choices_are_refused() {
 }
 
 #[test]
-fn trusted_worktree_launches_use_the_native_unattended_mode_on_start_and_resume() {
+fn full_trust_launches_use_the_native_unattended_mode_on_start_and_resume() {
     use crate::chat_adapter::ChatInit;
 
     let mut init = ChatInit {
         read_only_review: false,
         gated_brain: false,
         provider: "claude_code".into(),
-        trusted_worktree: true,
+        full_trust: true,
         program: "fixture".into(),
         args: Vec::new(),
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),

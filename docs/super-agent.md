@@ -289,7 +289,7 @@ Open **Settings → Preferences → Super agent** to set the global number of co
 The slot count in the desktop ticket drawer and mobile ticket sheet expands the same total-slot control inline, above the ticket list. Changes save immediately. The drawer also provides **Pause dispatch**. The brain can inspect the configured total and endpoint limits in the `scheduler` section of `tendly_status`. The API supports legacy limits up to 32 and rejects zero, values above 32, and caps for unknown endpoint profile IDs.
 ### 工单权限与原生审批
 
-独立 worktree 中的 worker 和验收 agent 启动时采用全信任。换端点继续工单时，新的 worker 在原 worktree 中也采用全信任。工单详情显示权限模式，各客户端的启动设置见 [权限边界](permission-boundary.md#工单-worker-和验收-agent)。
+工单 worker 和验收 agent 启动时采用全信任，不论工单有没有给它们独立 worktree。换端点继续工单时，新的 worker 也同样采用全信任；端点上显式选了 `plan`/`blocked` 这类更严的模式时按端点执行。工单详情显示权限模式，各客户端的启动设置见 [权限边界](permission-boundary.md#工单-worker-和验收-agent)。
 
 客户端仍要求审批时，工单显示「等你审批」。顶部「等你处理」、桌面工单抽屉和手机底部工单面板会显示工单 key、操作、命令或路径，并可展开完整参数。可以直接选择「允许」「拒绝」，客户端提供会话级决定时也可以选择「本会话内允许」。大脑自身的原生请求也可在超级 agent 面板处理。工单的请求会作为报告发给大脑，决定由人提交。
 

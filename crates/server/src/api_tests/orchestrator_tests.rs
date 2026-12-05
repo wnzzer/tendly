@@ -691,11 +691,12 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         "tendly_ticket get carries the worker's worktree"
     );
     assert_eq!(session.checkout_base.as_deref(), Some("main"));
-    assert!(
-        crate::preferences::trusted_worktree(&f.state, &session)
+    assert_eq!(
+        crate::preferences::worker_policy(&f.state, &session)
             .await
             .unwrap(),
-        "a worker in its own worktree runs without asking"
+        Some(crate::preferences::WorkerPolicy::Trusted),
+        "a worker runs without asking"
     );
     let events = wait_event(&f, worker, "message", None).await;
     assert!(
@@ -2768,6 +2769,45 @@ async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
         serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status["scheduler"]["slots"], 6);
     assert_eq!(status["scheduler"]["per_endpoint"][id], 2);
+}
+
+/// A ticket whose work is a file, a conclusion or something outside this
+/// machine works where the brain works: no worktree of its own. Its client
+/// still runs unattended -- otherwise a read-only `ps` would wait for a person
+/// at the panel (permission-boundary.md).
+#[tokio::test]
+async fn a_worker_without_a_worktree_still_runs_fully_trusted() {
+    use super::conversation_tests::wait_event;
+    let (f, _brain, token, _, _) = stall_fixture().await;
+    set_brain_window(&f, 60_000).await;
+    let (requirement, _) =
+        approved(&f, &token, json!([ticket(&f, "SHARED", &[], "conclusion")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let session = f.state.store.get_session(worker).unwrap().unwrap();
+    assert!(
+        session.checkout_path.is_none(),
+        "a conclusion ticket works in the shared directory"
+    );
+    assert_eq!(view["tickets"][0]["permission_mode"], "full_trust");
+    assert_eq!(
+        crate::preferences::worker_policy(&f.state, &session)
+            .await
+            .unwrap(),
+        Some(crate::preferences::WorkerPolicy::Trusted)
+    );
+    assert!(
+        wait_event(&f, worker, "settings", None)
+            .await
+            .iter()
+            .any(|event| event["permission_mode"] == "danger"),
+        "the client is started in its unattended mode"
+    );
 }
 
 #[tokio::test]

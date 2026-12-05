@@ -207,7 +207,7 @@ impl Claude {
         };
         self.core.cwd = init.cwd.clone();
         self.core.initializing = true;
-        if init.trusted_worktree {
+        if init.full_trust {
             self.core.permission_mode = Some("danger".into());
         }
         let args = launch.args.clone();

@@ -73,15 +73,17 @@ Git 只向 hook 提供推送涉及的 ref 和提交，命令行上的 force 标�
 
 ## 工单 worker 和验收 agent
 
-批准启动后，Tendly 为具备独立 worktree 的工单 worker 和使用同一 worktree 的验收 agent 选择全信任模式。每次启动、接续或换端点重启都重新应用该模式，优先于端点和普通会话的权限偏好。没有独立 worktree 的会话继续使用自己的权限配置。「禁止启动」的端点仍然会拒绝启动。
+批准启动后，Tendly 为工单 worker 和验收 agent 选择全信任模式。它们的会话里没有人值守：逐条审批只会让工单卡在一条只读的 `ps` 上，和卡在一次部署上没有区别。每次启动、接续或换端点重启都重新应用该模式，优先于端点和普通会话的权限偏好。有没有独立 worktree 都一样——共享目录里的 worker 也直接执行命令，`isolated: false` 的工单（交付物是文件、结论、机器外的事）不再退化成等待审批。「只读」「不要碰生产」这类限制写在任务说明和角色说明里，由模型遵守；Tendly 自己仍守住 worktree、分支和推送边界（见下）。端点上显式选了更严的模式才例外：`blocked` 仍然拒绝启动，Claude Code 的 `plan` 保持只读规划、不升级成全信任。
 
 | 客户端 | 实际启动设置 |
 | --- | --- |
-| Claude Code | `--permission-mode bypassPermissions`，结构化模式同时传入 `--allow-dangerously-skip-permissions`。验收 agent 的工具限制仍适用。 |
+| Claude Code | `--permission-mode bypassPermissions`，结构化模式同时传入 `--allow-dangerously-skip-permissions`。验收 agent 的工具限制仍适用。端点选 `plan` 时改为 `--permission-mode plan`。 |
 | Codex | app-server 使用 `-c approval_policy="never"` 和 `-c sandbox_mode="danger-full-access"`，创建或接续 thread 与提交 turn 时也传入相应的策略。 |
 | Gemini / Antigravity | 使用 ACP，创建或接续会话后在首次 prompt 前发送 `session/set_mode`，`modeId` 为 `auto`。仍发到 Tendly 的原生请求交给人处理。 |
 | Pi | 使用 `--mode rpc`，工具默认直接运行，无独立的权限模式参数。扩展发起的原生确认仍可显示。 |
 
+工单详情里的「权限」一行写明这个 worker 实际跑在什么模式下：`Full trust` 表示上面的全信任，端点更严时显示端点自己的模式（如 `plan`）。
+
 Antigravity 大脑不受全信任影响：固定 agy 的 `default` 模式，Tendly 只放行 `mcp_tendly_*`，其余权限请求一律拒绝，见 [超级 agent · Antigravity 当大脑](super-agent.md#antigravity-当大脑)。
 
-worktree 指定工作目录和 Git 隔离范围。客户端的全信任模式可能允许其访问该目录以外的文件，Tendly 不会为每条命令独立实施文件系统沙箱。原生客户端仍发出审批请求时，Tendly 保留其操作、参数和可用决定，用普通会话的审批 API 把人的选择传回客户端。大脑只收到待审批的报告，它的工具没有批准权限。
+worktree 只决定工作目录和 Git 隔离范围，不是信任的前提。客户端的全信任模式可能允许其访问该目录以外的文件，Tendly 不会为每条命令独立实施文件系统沙箱。原生客户端仍发出审批请求时，Tendly 保留其操作、参数和可用决定，用普通会话的审批 API 把人的选择传回客户端。大脑只收到待审批的报告，它的工具没有批准权限。

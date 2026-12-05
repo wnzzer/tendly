@@ -49,7 +49,7 @@ fn init(args: &[&str]) -> ChatInit {
     ChatInit {
         read_only_review: false,
         gated_brain: false,
-        trusted_worktree: false,
+        full_trust: false,
         provider: "claude_code".into(),
         program: "claude".into(),
         args: args.iter().map(|a| a.to_string()).collect(),

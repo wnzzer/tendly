@@ -107,7 +107,7 @@ fn a_launch_is_valid_only_with_a_program_an_absolute_directory_and_sane_argument
     let base = ChatInit {
         read_only_review: false,
         gated_brain: false,
-        trusted_worktree: false,
+        full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),
         args: vec!["--model".into(), "x".into()],

@@ -153,7 +153,7 @@ impl Codex {
         self.program = init.program.clone();
         let args = launch.args.clone();
         self.launch = Some(launch);
-        if init.trusted_worktree {
+        if init.full_trust {
             self.choose_permission("danger");
         }
         self.core.initializing = true;

@@ -935,7 +935,7 @@ mod tests {
         ChatInit {
             read_only_review: false,
             gated_brain: false,
-            trusted_worktree: false,
+            full_trust: false,
             provider: "pi".into(),
             program: "pi".into(),
             args: args.iter().map(|a| a.to_string()).collect(),

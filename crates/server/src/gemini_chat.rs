@@ -96,7 +96,7 @@ pub fn gemini_launch(init: &ChatInit, gemini_dir: Option<&str>) -> Result<Launch
             .args
             .retain(|arg| arg != "--dangerously-skip-permissions");
         launch.mode = Some("default".into());
-    } else if init.trusted_worktree {
+    } else if init.full_trust {
         launch.mode = Some("auto".into());
     }
     Ok(launch)
@@ -263,7 +263,7 @@ struct Tool {
 }
 
 struct Gemini {
-    trusted_worktree: bool,
+    full_trust: bool,
     read_only_review: bool,
     gated_brain: bool,
     core: Core<Then, Responder, ()>,
@@ -394,7 +394,7 @@ impl Gemini {
                 return;
             }
         };
-        self.trusted_worktree = init.trusted_worktree;
+        self.full_trust = init.full_trust;
         self.read_only_review = init.read_only_review;
         self.gated_brain = init.gated_brain;
         self.model = self.launch.model.clone();
@@ -1318,9 +1318,10 @@ impl Gemini {
             return;
         }
         let responder = Responder { id, options };
-        // Managed worktrees use agy's auto mode and still surface any
-        // permission request the client insists on sending.
-        if !self.trusted_worktree && self.mode.as_deref() == Some("danger") {
+        // A `danger` profile runs agy without asking. A fully trusted worker
+        // runs in agy's auto mode instead, and still surfaces any permission
+        // request the client insists on sending.
+        if !self.full_trust && self.mode.as_deref() == Some("danger") {
             let decision = if responder.options.contains_key("accept_session") {
                 Decision::AcceptSession
             } else {
@@ -1506,7 +1507,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             permission_modes: Some(&["ask", "plan", "accept_edits", "danger"]),
         },
         |core| Gemini {
-            trusted_worktree: false,
+            full_trust: false,
             read_only_review: false,
             gated_brain: false,
             core,
@@ -1597,7 +1598,7 @@ mod tests {
         ChatInit {
             read_only_review: false,
             gated_brain: false,
-            trusted_worktree: false,
+            full_trust: false,
             provider: "gemini".into(),
             program: "agy".into(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
@@ -1644,8 +1645,8 @@ mod tests {
         ];
         let mut brain = init(&args, None);
         brain.gated_brain = true;
-        // Even a worktree's trust does not reach the brain.
-        brain.trusted_worktree = true;
+        // Even a worker's full trust does not reach the brain.
+        brain.full_trust = true;
         let launch = gemini_launch(&brain, None).unwrap();
         assert_eq!(launch.args, ["acp"]);
         assert_eq!(launch.mode.as_deref(), Some("default"));

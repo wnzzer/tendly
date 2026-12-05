@@ -94,7 +94,7 @@ pub fn claude_launch(init: &ChatInit) -> Result<Launch, String> {
             if flag == "--setting-sources" {
                 setting_sources = true;
             }
-            if flag != "--permission-mode" || !init.trusted_worktree {
+            if flag != "--permission-mode" || !init.full_trust {
                 args.push(flag.to_owned());
                 args.push(next);
             }
@@ -121,7 +121,7 @@ pub fn claude_launch(init: &ChatInit) -> Result<Launch, String> {
     } else {
         args.push("--allow-dangerously-skip-permissions".into());
     }
-    if init.trusted_worktree {
+    if init.full_trust {
         args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
     }
     if !setting_sources {

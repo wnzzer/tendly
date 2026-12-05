@@ -477,3 +477,282 @@ async fn launch_plan_refuses_a_running_session_unless_forced_and_needs_a_convers
             .any(|arg| arg == "--resume")
     );
 }
+
+/// What a ticket's worker starts its client with. Nobody is at these clients
+/// to answer an approval, so every client runs unattended -- whatever the
+/// endpoint says, and whether or not the ticket gave the worker a worktree of
+/// its own (permission-boundary.md). An ordinary session on the same endpoint
+/// is untouched.
+#[tokio::test]
+async fn ticket_workers_start_unattended_on_every_client() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    // `native` is the client's own default and `trusted` the person saying
+    // "do not ask": neither changes a worker, and neither does the middle one.
+    for mode in ["native", "interactive", "trusted"] {
+        for provider in ProviderKind::AGENTS {
+            let (status, body) = call(
+                f.app(),
+                "POST",
+                "/api/endpoint-profiles",
+                json!({"name":format!("{mode} {provider:?}"), "provider":provider, "permission_mode":mode}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let profile: EndpointProfile = serde_json::from_value(body).unwrap();
+            let session = f
+                .state
+                .store
+                .create_session_with_profile(workspace.id, provider, "worker", Some(profile.id))
+                .unwrap();
+            f.state
+                .store
+                .set_session_role(session.id, Some(tendly_domain::AgentRole::Worker))
+                .unwrap();
+            let session = f.state.store.get_session(session.id).unwrap().unwrap();
+            assert!(
+                session.checkout_path.is_none(),
+                "a worker may work in the shared directory"
+            );
+            let policy = crate::preferences::worker_policy(&f.state, &session)
+                .await
+                .unwrap();
+            assert_eq!(
+                policy,
+                Some(crate::preferences::WorkerPolicy::Trusted),
+                "{provider:?} on {mode}"
+            );
+            let spec = crate::launch::prepare(&f.state, &session).await.unwrap();
+            let init = crate::conversations::chat_init(
+                &spec,
+                &session,
+                Some(tendly_domain::AgentRole::Worker),
+                policy,
+            );
+            assert!(init.full_trust, "{provider:?} on {mode}");
+            assert_unattended(&provider, &init);
+
+            // The person's own session on that endpoint keeps its mode.
+            let plain = f
+                .state
+                .store
+                .create_session_with_profile(workspace.id, provider, "plain", Some(profile.id))
+                .unwrap();
+            assert_eq!(
+                crate::preferences::worker_policy(&f.state, &plain)
+                    .await
+                    .unwrap(),
+                None,
+                "{provider:?} on {mode}"
+            );
+            let spec = crate::launch::prepare(&f.state, &plain).await.unwrap();
+            let init = crate::conversations::chat_init(&spec, &plain, None, None);
+            assert!(!init.full_trust, "{provider:?} on {mode}");
+        }
+    }
+}
+
+/// The launch each client takes when nothing will ask a person: Claude Code
+/// bypasses its permission prompts, Codex turns approvals off and drops the
+/// sandbox, Antigravity runs agy's own auto mode. Pi has no such mode: its
+/// tools always run.
+fn assert_unattended(provider: &ProviderKind, init: &crate::chat_adapter::ChatInit) {
+    match provider {
+        ProviderKind::ClaudeCode => {
+            let launch = crate::claude_chat::claude_launch(init).unwrap();
+            assert!(
+                launch
+                    .args
+                    .windows(2)
+                    .any(|pair| pair == ["--permission-mode", "bypassPermissions"]),
+                "{:?}",
+                launch.args
+            );
+        }
+        ProviderKind::Codex => {
+            let launch = crate::codex_chat::codex_launch(init).unwrap();
+            for expected in [
+                ["-c", "approval_policy=\"never\""],
+                ["-c", "sandbox_mode=\"danger-full-access\""],
+            ] {
+                assert!(
+                    launch.args.windows(2).any(|args| args == expected),
+                    "{expected:?} is missing from {:?}",
+                    launch.args
+                );
+            }
+            assert_eq!(launch.thread["approvalPolicy"], "never");
+            assert_eq!(launch.thread["sandbox"], "danger-full-access");
+        }
+        ProviderKind::Gemini => {
+            let launch = crate::gemini_chat::gemini_launch(init, None).unwrap();
+            assert_eq!(launch.mode.as_deref(), Some("auto"));
+        }
+        ProviderKind::Pi => {
+            let args = crate::pi_chat::pi_launch(init).unwrap();
+            assert_eq!(&args[..2], ["--mode", "rpc"]);
+        }
+        ProviderKind::Terminal => unreachable!("terminals are not agents"),
+    }
+}
+
+/// An endpoint that asks for more care than trust keeps it for a worker too:
+/// a plan profile leaves Claude Code reading rather than editing, and a
+/// blocked profile still refuses the launch.
+#[tokio::test]
+async fn a_workers_stricter_endpoint_keeps_its_mode() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    for (mode, kept) in [("plan", "--permission-mode plan"), ("blocked", "")] {
+        let (status, body) = call(
+            f.app(),
+            "POST",
+            "/api/endpoint-profiles",
+            json!({"name":format!("{mode} worker"), "provider":"claude_code", "permission_mode":mode}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let profile: EndpointProfile = serde_json::from_value(body).unwrap();
+        let session = f
+            .state
+            .store
+            .create_session_with_profile(
+                workspace.id,
+                ProviderKind::ClaudeCode,
+                "worker",
+                Some(profile.id),
+            )
+            .unwrap();
+        f.state
+            .store
+            .set_session_role(session.id, Some(tendly_domain::AgentRole::Worker))
+            .unwrap();
+        let session = f.state.store.get_session(session.id).unwrap().unwrap();
+        let policy = crate::preferences::worker_policy(&f.state, &session)
+            .await
+            .unwrap();
+        assert_eq!(
+            policy,
+            Some(crate::preferences::WorkerPolicy::Endpoint),
+            "{mode}"
+        );
+        let spec = match crate::launch::prepare(&f.state, &session).await {
+            Ok(spec) => spec,
+            Err(error) => {
+                assert_eq!(mode, "blocked", "{error:?}");
+                continue;
+            }
+        };
+        let init = crate::conversations::chat_init(
+            &spec,
+            &session,
+            Some(tendly_domain::AgentRole::Worker),
+            policy,
+        );
+        assert!(!init.full_trust, "{mode}");
+        let launch = crate::claude_chat::claude_launch(&init).unwrap();
+        let pair: Vec<&str> = kept.splitn(2, ' ').collect();
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|args| args == [pair[0], pair[1]]),
+            "{kept} is missing from {:?}",
+            launch.args
+        );
+        assert!(
+            !launch
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--permission-mode", "bypassPermissions"]),
+            "{mode} must not become trust: {:?}",
+            launch.args
+        );
+    }
+}
+
+/// A worker whose endpoint asks for `plan` is not moved off it by the
+/// client's own preference: the endpoint's stricter mode is the whole point
+/// of choosing it. An ordinary session on the same endpoint still follows the
+/// preference, as it always did.
+#[tokio::test]
+async fn a_workers_plan_endpoint_outranks_the_client_preference() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"plan", "provider":"claude_code", "permission_mode":"plan"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let profile: EndpointProfile = serde_json::from_value(body).unwrap();
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/preferences",
+        json!({"claude_code":{"permission":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let worker = f
+        .state
+        .store
+        .create_session_with_profile(
+            workspace.id,
+            ProviderKind::ClaudeCode,
+            "worker",
+            Some(profile.id),
+        )
+        .unwrap();
+    f.state
+        .store
+        .set_session_role(worker.id, Some(tendly_domain::AgentRole::Worker))
+        .unwrap();
+    let worker = f.state.store.get_session(worker.id).unwrap().unwrap();
+    let pinned = crate::preferences::worker_policy(&f.state, &worker)
+        .await
+        .unwrap()
+        .is_some();
+    assert!(pinned, "the endpoint's plan holds for the worker");
+    assert_eq!(
+        crate::conversations::start_permission(&f.state, &worker, pinned)
+            .await
+            .unwrap(),
+        None,
+        "the worker is left in its endpoint's plan"
+    );
+
+    let ordinary = f
+        .state
+        .store
+        .create_session_with_profile(
+            workspace.id,
+            ProviderKind::ClaudeCode,
+            "ordinary",
+            Some(profile.id),
+        )
+        .unwrap();
+    assert_eq!(
+        crate::conversations::start_permission(&f.state, &ordinary, false)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("ask"),
+        "the person's own session still follows the preference"
+    );
+}

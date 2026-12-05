@@ -3123,6 +3123,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Approve native tool": "使用工具",
   "Worker permissions: {mode}": "Worker 权限：{mode}",
   "Worker permissions: Full trust": "Worker 权限：全信任",
+  "Runs every command without asking; read-only and production limits come from the task.":
+    "不经询问直接执行所有命令；只读、生产等限制由任务说明约束。",
   "{key} ready for acceptance": "{key} 等你验收",
   "{key} blocked": "{key} 受阻",
   "{key} blocked: quota exhausted": "{key} 受阻：额度用尽",

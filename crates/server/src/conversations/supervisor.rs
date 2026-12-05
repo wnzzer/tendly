@@ -52,21 +52,10 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
     }
     let spec = crate::launch::prepare(state, session).await?;
     let role = db(state, move |store| store.session_role(id)).await?;
-    let init = ChatInit {
-        read_only_review: role == Some(tendly_domain::AgentRole::Reviewer),
-        // A brain whose client keeps its own tools gets Tendly's answer to
-        // each of them instead (gemini_chat.rs), and a mode that asks.
-        gated_brain: role == Some(tendly_domain::AgentRole::Brain)
-            && crate::adapters::adapter(session.provider)
-                .is_some_and(|client| client.gates_brain_tools()),
-        trusted_worktree: crate::preferences::trusted_worktree(state, session).await?,
-        #[cfg(test)]
-        provider: session.provider.as_str().to_owned(),
-        program: spec.program.clone(),
-        args: spec.args.clone(),
-        cwd: spec.cwd.to_string_lossy().into_owned(),
-        resume_id: session.provider_session_id.clone(),
-    };
+    // A ticket's worker or verifier brings its own permission policy: either
+    // the unattended launch, or the stricter mode its endpoint chose.
+    let policy = crate::preferences::worker_policy(state, session).await?;
+    let init = chat_init(&spec, session, role, policy);
     #[cfg(test)]
     if let Some(script) = &state.chat_fixture {
         let mut command = crate::bridge::node_command(&[], script);
@@ -92,6 +81,31 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
     run_adapter(state, session, adapter, init).await
 }
 
+/// The job a client starts with: its launch, and what its role makes of the
+/// client's own permissions.
+pub(crate) fn chat_init(
+    spec: &tendly_runtime::SpawnSpec,
+    session: &Session,
+    role: Option<tendly_domain::AgentRole>,
+    policy: Option<crate::preferences::WorkerPolicy>,
+) -> ChatInit {
+    ChatInit {
+        read_only_review: role == Some(tendly_domain::AgentRole::Reviewer),
+        // A brain whose client keeps its own tools gets Tendly's answer to
+        // each of them instead (gemini_chat.rs), and a mode that asks.
+        gated_brain: role == Some(tendly_domain::AgentRole::Brain)
+            && crate::adapters::adapter(session.provider)
+                .is_some_and(|client| client.gates_brain_tools()),
+        full_trust: policy == Some(crate::preferences::WorkerPolicy::Trusted),
+        #[cfg(test)]
+        provider: session.provider.as_str().to_owned(),
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: spec.cwd.to_string_lossy().into_owned(),
+        resume_id: session.provider_session_id.clone(),
+    }
+}
+
 /// Record, supervise and initialize a conversation on `adapter`.
 pub(crate) async fn run_adapter<A: ClientAdapter>(
     state: &AppState,
@@ -100,7 +114,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
     init: ChatInit,
 ) -> Result<Arc<ChatRuntime>> {
     let id = session.id;
-    let managed_permissions = init.trusted_worktree || init.read_only_review || init.gated_brain;
+    let managed_permissions = pinned_permissions(state, session, &init).await?;
     let (commands, receiver) = mpsc::channel(8);
     let runtime = Arc::new(ChatRuntime {
         commands,
@@ -159,16 +173,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         .await?;
         return Err(error);
     }
-    // Managed worktrees, reviewers and a gated brain already got their
-    // permission policy before startup. For other sessions, reapply the last
-    // chosen mode or client preference.
-    let mode = if managed_permissions {
-        None
-    } else if let Some(mode) = state.chats.chosen_permission(session.id) {
-        Some(mode)
-    } else {
-        crate::preferences::initial_permission(state, session).await?
-    };
+    let mode = start_permission(state, session, managed_permissions).await?;
     if let Some(mode) = mode {
         let _ = runtime
             .send(json!({"type": "permission", "mode": mode}))
@@ -179,6 +184,35 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
     })
     .await?;
     Ok(runtime)
+}
+
+/// Whether a session's launch pinned its own permission mode: the unattended
+/// launch, a review, a gated brain, or a worker whose endpoint asks for more
+/// care than trust. Such a session is never moved to a preference.
+async fn pinned_permissions(state: &AppState, session: &Session, init: &ChatInit) -> Result<bool> {
+    Ok(init.full_trust
+        || init.read_only_review
+        || init.gated_brain
+        || crate::preferences::worker_policy(state, session)
+            .await?
+            .is_some())
+}
+
+/// The permission mode to tell a client just after it started, if any: the
+/// mode last chosen for this session, or the client's preference. A launch
+/// that pinned its own mode is left alone.
+pub(crate) async fn start_permission(
+    state: &AppState,
+    session: &Session,
+    pinned: bool,
+) -> Result<Option<String>> {
+    if pinned {
+        return Ok(None);
+    }
+    if let Some(mode) = state.chats.chosen_permission(session.id) {
+        return Ok(Some(mode));
+    }
+    crate::preferences::initial_permission(state, session).await
 }
 
 #[allow(clippy::too_many_arguments)]

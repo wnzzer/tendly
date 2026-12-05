@@ -10,7 +10,7 @@ pub type Failure = &'static str;
 /// Configuration for starting a native client.
 #[derive(Debug, Clone)]
 pub struct ChatInit {
-    pub trusted_worktree: bool,
+    pub full_trust: bool,
     pub read_only_review: bool,
     /// The brain on a client whose own tools stay (ClientAdapter::gates_brain_tools):
     /// it runs in a mode that asks, and only Tendly's tools are allowed.
@@ -26,7 +26,7 @@ pub struct ChatInit {
 impl ChatInit {
     #[cfg(test)]
     pub fn to_value(&self) -> Value {
-        let mut init = json!({"type":"init","provider":self.provider,"program":self.program,"args":self.args,"trusted_worktree":self.trusted_worktree,"cwd":self.cwd});
+        let mut init = json!({"type":"init","provider":self.provider,"program":self.program,"args":self.args,"full_trust":self.full_trust,"cwd":self.cwd});
         if let Some(id) = &self.resume_id {
             init["resume_id"] = json!(id);
         }

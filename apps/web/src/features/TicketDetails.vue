@@ -189,6 +189,12 @@ const branches = computed(() => {
 const permissions = computed(() =>
   props.ticket.permission_mode === "full_trust" ? t("Full trust") : (props.ticket.permission_mode ?? ""),
 );
+/** What full trust means for this worker: the task, not the panel, limits it. */
+const permissionHint = computed(() =>
+  props.ticket.permission_mode === "full_trust"
+    ? t("Runs every command without asking; read-only and production limits come from the task.")
+    : "",
+);
 const report = computed(() => props.ticket.last_report ?? props.ticket.delivery_report ?? undefined);
 const reportState = computed(() =>
   report.value
@@ -433,7 +439,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           </template>
           <template v-if="permissions">
             <dt>{{ t("Permissions") }}</dt>
-            <dd>{{ permissions }}</dd>
+            <dd :title="permissionHint || undefined">{{ permissions }}</dd>
           </template>
         </dl>
       </section>

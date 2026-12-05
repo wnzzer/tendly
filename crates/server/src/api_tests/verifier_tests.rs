@@ -232,11 +232,12 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
         Some(tendly_domain::AgentRole::Reviewer)
     );
     assert_eq!(f.state.store.agent_parent(reviewer).unwrap(), Some(worker));
-    assert!(
-        !crate::preferences::trusted_worktree(&f.state, &session)
+    assert_eq!(
+        crate::preferences::worker_policy(&f.state, &session)
             .await
             .unwrap(),
-        "the reviewer does not inherit the isolated worker's launch policy"
+        None,
+        "a reviewer is not a ticket's own agent: it keeps the read-only review launch"
     );
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
     told(

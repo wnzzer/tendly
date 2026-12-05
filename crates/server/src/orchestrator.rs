@@ -726,13 +726,12 @@ async fn person_view(
         entry["approvals"] = json!(ticket_permissions(state, ticket).await);
         if let Some(worker) = &worker {
             entry["permission_mode"] = json!(
-                if crate::preferences::trusted_worktree(state, worker).await? {
-                    "full_trust"
-                } else {
-                    worker
+                match crate::preferences::worker_policy(state, worker).await? {
+                    Some(crate::preferences::WorkerPolicy::Trusted) => "full_trust",
+                    _ => worker
                         .endpoint_snapshot
                         .as_ref()
-                        .map_or("native", |profile| profile.permission_mode.as_str())
+                        .map_or("native", |profile| profile.permission_mode.as_str()),
                 }
             );
         }

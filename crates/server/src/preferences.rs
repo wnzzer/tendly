@@ -288,16 +288,38 @@ pub async fn initial_permission(state: &AppState, session: &Session) -> Result<O
         .filter(|mode| permission_modes(&session.provider).contains(&mode.as_str())))
 }
 
-/// Only managed sessions with their own recorded checkout get unattended launch.
-pub async fn trusted_worktree(state: &AppState, session: &Session) -> Result<bool> {
-    // A worker in a worktree of its own runs its tools without asking: what
-    // it does there is reviewed before it is merged (docs/super-agent.md).
-    if session.checkout_path.is_none() {
-        return Ok(false);
-    }
+/// How a ticket's own agent is allowed to run: its worker, and the verifier
+/// that checks the worker's work (docs/permission-boundary.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPolicy {
+    /// Nobody sits at this client to answer an approval, so every command
+    /// would wait for a person at the panel and a read-only `ps` would block a
+    /// ticket as surely as a deploy. It runs fully trusted, in a shared
+    /// directory no less than in a worktree of its own; what the task allows
+    /// (read-only, production) is the task's to say.
+    Trusted,
+    /// The endpoint asked for more care than trust -- a `plan` profile keeps
+    /// Claude Code reading instead of editing, which is why it was chosen.
+    /// `blocked` lands here too; the launch itself refuses it (launch.rs).
+    Endpoint,
+}
+
+/// `None` for every session that is not a ticket's agent: their own endpoint
+/// or preference decides, as before.
+pub async fn worker_policy(state: &AppState, session: &Session) -> Result<Option<WorkerPolicy>> {
     let id = session.id;
-    Ok(matches!(
+    if !matches!(
         db(state, move |store| store.session_role(id)).await?,
         Some(tendly_domain::AgentRole::Worker | tendly_domain::AgentRole::Verifier)
-    ))
+    ) {
+        return Ok(None);
+    }
+    let endpoint = session
+        .endpoint_snapshot
+        .as_ref()
+        .map(|profile| profile.permission_mode.as_str());
+    Ok(Some(match endpoint {
+        Some("blocked" | "plan") => WorkerPolicy::Endpoint,
+        _ => WorkerPolicy::Trusted,
+    }))
 }

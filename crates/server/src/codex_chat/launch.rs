@@ -73,7 +73,7 @@ pub fn codex_launch(init: &ChatInit) -> Result<Launch, String> {
         ]);
         thread.insert("approvalPolicy".into(), json!("never"));
         thread.insert("sandbox".into(), json!("read-only"));
-    } else if init.trusted_worktree {
+    } else if init.full_trust {
         args.extend([
             "-c".into(),
             "approval_policy=\"never\"".into(),
