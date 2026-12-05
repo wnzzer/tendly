@@ -39,6 +39,9 @@ import {
   hasAutoChecks,
   hasFailedChecks,
   isAcceptanceRunning,
+  nativeChatActivity,
+  nativeChatDetail,
+  nativeChats,
   oneLine,
   recheckRequirement,
   recheckTicket,
@@ -113,6 +116,13 @@ const views = ref<RequirementView[]>([]);
 
 const slots = computed(() => settings.value.slots);
 const slotMarkers = computed(() => Math.min(slots.value, 8));
+/** Native chat processes the server supervises: the count a refused start names. */
+const nativeChatLoad = computed(() => nativeChats(settings.value));
+const nativeChatNote = computed(() => {
+  const load = nativeChatLoad.value;
+  const detail = load ? nativeChatDetail(load, activity => t(nativeChatActivity(activity))) : "";
+  return detail ? `${t("Native chats")} — ${detail}` : t("Native chats");
+});
 const paused = computed(() => !!settings.value.paused);
 /** Stop starting new workers, or start again; running ones are left alone. */
 function togglePause() {
@@ -1221,6 +1231,15 @@ async function setUp() {
                   {{ t("More options") }} <Icon name="chevron" :size="12" />
                 </RouterLink>
               </div>
+              <span
+                v-if="nativeChatLoad"
+                class="dh-stat"
+                role="menuitem"
+                aria-disabled="true"
+                :title="t('Native chat processes Tendly supervises, of the most it can run at once')"
+                >{{ nativeChatNote
+                }}<span class="dh-n">{{ nativeChatLoad.running }}/{{ nativeChatLoad.limit }}</span></span
+              >
               <button
                 type="button"
                 role="menuitem"
@@ -2603,6 +2622,17 @@ async function setUp() {
   height: 1px;
   margin: var(--space-1) var(--space-2);
   background: var(--line);
+}
+/* A number the panel shows, not a choice: the native-chat count beside the slots. */
+.dh-stat {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 32px;
+  padding: 0 var(--space-3) 0 var(--space-2);
+  color: var(--faint);
+  font-size: var(--text-sm);
+  white-space: nowrap;
 }
 .slot-inline {
   display: flex;

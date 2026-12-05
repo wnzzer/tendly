@@ -3536,9 +3536,13 @@ pub async fn evaluate_requirement(
 }
 
 async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(
-        crate::scheduler::configured_settings(&state).await?
-    )))
+    // The scheduling view carries the native-chat count beside the slots: the
+    // number a refused start names is the number the panel shows, read from
+    // the one place that also releases what nothing stands behind any more.
+    let mut view = serde_json::to_value(crate::scheduler::configured_settings(&state).await?)
+        .map_err(ApiError::internal)?;
+    view["native_chats"] = json!(state.chats.load());
+    Ok(Json(view))
 }
 
 async fn put_settings(

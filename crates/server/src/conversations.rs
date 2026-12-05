@@ -21,15 +21,15 @@ use axum::{
     routing::{get, patch, post},
 };
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tendly_domain::{InteractionMode, ProviderKind, Session, SessionId, SessionStatus};
 use tendly_persistence::MessageSubmission;
@@ -67,6 +67,53 @@ pub struct ChatManager {
 /// "still shutting down" for a conversation that is ending normally.
 const STOP_WAIT: Duration = Duration::from_secs(12);
 
+/// The most native chat processes that may run at once. Not a setting: it is
+/// what the host is expected to carry, so a conversation that leaks its place
+/// keeps everything after it from starting.
+pub(crate) const CHAT_LIMIT: usize = 32;
+
+/// How long a registration that never named a process may stand before what
+/// was starting it is counted as gone. Longer than every adapter's own start
+/// allowance (30 s here, 5 s in process, 6 s to stop), so nothing that is
+/// still coming up is released by it.
+const START_STALE: Duration = Duration::from_secs(120);
+
+/// What the native-chat limit counts, and what a panel may show beside the
+/// slots: one number, with what the conversations behind it are doing. The
+/// limit check and the panel read this from the same place, so a refusal and
+/// a displayed count can never disagree.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatLoad {
+    /// Conversations with a supervisor and a client behind them.
+    pub running: usize,
+    pub limit: usize,
+    /// Of `running`, by what each is doing (`starting`, `working`, `idle`,
+    /// `waiting_for_approval`).
+    pub activity: BTreeMap<&'static str, usize>,
+    /// Registrations this look released, because nothing was behind them.
+    pub released: usize,
+}
+
+impl ChatLoad {
+    /// The detail a refusal carries and the panel shows: `3 working, 2 idle`.
+    pub fn detail(&self) -> String {
+        if self.activity.is_empty() {
+            return "none running".into();
+        }
+        self.activity
+            .iter()
+            .map(|(activity, count)| {
+                let activity = match *activity {
+                    "waiting_for_approval" => "waiting for approval",
+                    activity => activity,
+                };
+                format!("{count} {activity}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 pub(crate) fn pending_permissions(state: &AppState, session: SessionId) -> Vec<Value> {
     let Some(runtime) = state.chats.get(session).filter(|runtime| runtime.running()) else {
         return Vec::new();
@@ -103,10 +150,87 @@ pub struct ChatRuntime {
     /// The running turn and its reminders, for a worker's reports
     /// (agent_roles.rs).
     pub(crate) worker: Mutex<crate::agent_roles::TurnWatch>,
+    /// The task that answers for this conversation, once it has one. A task
+    /// that ended -- normally, by panicking, or because nothing could start
+    /// it -- leaves no one to clear the flag, so this, not the flag, is what
+    /// says whether the conversation is still there.
+    supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// When it was registered. The evidence for the one case liveness cannot
+    /// answer: nothing was ever recorded for it.
+    registered: Instant,
 }
 impl ChatRuntime {
+    /// Whether this conversation holds one of the limit's places: it is meant
+    /// to be running, and the task that supervises it is still there.
     pub fn running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.running.load(Ordering::Acquire) && self.supervised()
+    }
+    fn supervised(&self) -> bool {
+        self.supervisor
+            .lock()
+            .expect("chat supervisor")
+            .as_ref()
+            .is_none_or(|task| !task.is_finished())
+    }
+    /// The task that supervises it, kept so its end can be seen.
+    pub(crate) fn supervised_by(&self, task: tokio::task::JoinHandle<()>) {
+        *self.supervisor.lock().expect("chat supervisor") = Some(task);
+    }
+    /// Let go of this conversation's place. Idempotent, and every ending path
+    /// may reach it: an entry that outlived its client must never keep the
+    /// next start out.
+    pub(crate) fn retire(&self) {
+        self.running.store(false, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+        self.busy.store(false, Ordering::Release);
+        self.changed.notify_waiters();
+        // A supervisor still waiting somewhere is told to go, too.
+        self.stop.notify_one();
+        if !self.finished.swap(true, Ordering::AcqRel) {
+            self.done.notify_waiters();
+        }
+    }
+    /// Whether nothing is left behind this registration any more: its
+    /// supervisor is gone, the process it owned has exited, or it never named
+    /// a process and has been waiting longer than any start takes.
+    fn orphaned(&self) -> bool {
+        !self.supervised() || self.client_gone() || self.stalled_start()
+    }
+    /// The client this conversation started is no longer a process.
+    fn client_gone(&self) -> bool {
+        self.client_pid()
+            .is_some_and(|pid| !tendly_runtime::process::alive(pid))
+    }
+    /// Whether anything of the client it started is still a process. A start
+    /// that failed while one was up keeps its place until that one is gone:
+    /// starting another over it would put two clients on one conversation.
+    pub(crate) fn has_client(&self) -> bool {
+        self.client_pid()
+            .is_some_and(tendly_runtime::process::alive)
+    }
+    fn client_pid(&self) -> Option<u32> {
+        *self.pid.lock().expect("chat pid")
+    }
+    fn stalled_start(&self) -> bool {
+        !self.ready.load(Ordering::Acquire)
+            && self.client_pid().is_none()
+            && self.registered.elapsed() > START_STALE
+    }
+    /// Release a registration nothing stands behind any more, and say whether
+    /// it did. The check runs before the limit is applied, so a leaked place
+    /// is reclaimed by the next attempt instead of needing a restart. The
+    /// entry stays in the registry, marked stopped, so every reader of the
+    /// session keeps seeing it as stopped rather than as never seen.
+    pub(crate) fn reclaim(&self) -> bool {
+        if !self.running.load(Ordering::Acquire) || !self.orphaned() {
+            return false;
+        }
+        tracing::warn!(
+            registered_secs = self.registered.elapsed().as_secs(),
+            "released a native chat registration nothing stood behind"
+        );
+        self.retire();
+        true
     }
     pub(crate) fn quota_exhausted(&self) -> bool {
         self.quota_exhausted.load(Ordering::Acquire)
@@ -136,7 +260,14 @@ impl ChatRuntime {
     }
     async fn ready(&self) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(15),async {
-            loop {let changed=self.changed.notified();if !self.running(){return Err(ApiError::conflict("Native chat could not initialize; check the client installation and configuration"));}
+            loop {
+                // Registered before the flags are read: a waiter that arrives
+                // after `notify_waiters` on the change it is waiting for would
+                // wait out the whole timeout for a client that is already up.
+                let changed=self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !self.running(){return Err(ApiError::conflict("Native chat could not initialize; check the client installation and configuration"));}
                 if self.ready.load(Ordering::Acquire){return Ok(());}changed.await;}
         }).await.map_err(|_|ApiError::conflict("Native chat initialization timed out"))?
     }
@@ -149,7 +280,11 @@ impl ChatRuntime {
         self.commands.try_send(value).map_err(|_|ApiError::conflict("Native chat command queue is unavailable; inspect the current state before retrying"))
     }
     async fn stop(&self) {
+        // As in `ready`: registered first, so an end that lands between the
+        // check and the wait is not waited out for the whole allowance.
         let done = self.done.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
         if self.finished.load(Ordering::Acquire) {
             return;
         }
@@ -158,6 +293,33 @@ impl ChatRuntime {
     }
 }
 impl ChatManager {
+    /// The native-chat count, after releasing every registration nothing
+    /// stands behind any more. The limit check and the panel both read it
+    /// here, so the number a refusal names is the number the panel shows.
+    pub fn load(&self) -> ChatLoad {
+        let mut released = 0;
+        let mut activity: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let sessions = self.sessions.lock().expect("chat sessions");
+        for runtime in sessions.values() {
+            if runtime.reclaim() {
+                released += 1;
+                continue;
+            }
+            if !runtime.running() {
+                continue;
+            }
+            let what = runtime.activity();
+            if what != "stopped" {
+                *activity.entry(what).or_insert(0) += 1;
+            }
+        }
+        ChatLoad {
+            running: activity.values().sum(),
+            limit: CHAT_LIMIT,
+            activity,
+            released,
+        }
+    }
     /// Process ids of the conversations still running, for resource reporting.
     pub fn process_ids(&self) -> Vec<(SessionId, u32)> {
         self.sessions
@@ -205,7 +367,10 @@ impl ChatManager {
     pub async fn stop(&self, id: SessionId) -> Result<()> {
         if let Some(runtime) = self.get(id) {
             runtime.stop().await;
-            if !runtime.finished.load(Ordering::Acquire) {
+            // Nothing left to wait for: a supervisor that ended without saying
+            // so, or a client that is no longer a process. Released here, so a
+            // stop that cannot be confirmed does not hold a place for ever.
+            if !runtime.finished.load(Ordering::Acquire) && !runtime.reclaim() {
                 return Err(ApiError::conflict("Native chat is still shutting down"));
             }
         }
@@ -249,6 +414,26 @@ impl ChatRuntime {
             approvals: Mutex::default(),
             pid: Mutex::new(None),
             worker: Mutex::default(),
+            supervisor: Mutex::default(),
+            registered: Instant::now(),
         }
+    }
+    /// A registration with a process and no supervisor, for the tests that
+    /// stand in for one.
+    pub(crate) fn pid_for_test(&self, pid: Option<u32>) {
+        *self.pid.lock().expect("chat pid") = pid;
+    }
+    pub(crate) fn finished_for_test(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+impl ChatManager {
+    pub(crate) fn register_for_test(&self, id: SessionId, runtime: Arc<ChatRuntime>) {
+        self.sessions
+            .lock()
+            .expect("chat sessions")
+            .insert(id, runtime);
     }
 }

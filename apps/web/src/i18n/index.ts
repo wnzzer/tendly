@@ -29,6 +29,13 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Could not save worker slots": "无法保存 worker 槽位",
   "Could not load worker slots": "无法加载 worker 槽位",
   "Running at once": "同时运行",
+  "Native chats": "原生进程",
+  "Starting up": "启动中",
+  "Working on a turn": "正在处理",
+  "Idle between turns": "空闲中",
+  "Waiting for approval": "等待批准",
+  "Native chat processes Tendly supervises, of the most it can run at once":
+    "Tendly 正在运行的原生对话进程数，以及同时运行的上限",
   "More options": "更多",
   "Change…": "修改…",
   "Prepare new worktrees": "准备新 worktree",

@@ -528,7 +528,14 @@ const answers: [RegExp, unknown][] = [
     { requirements: new URLSearchParams(location.search).has("empty") ? [] : requirements },
   ],
   [/^\/orchestrator\/endpoint-holds/, { holds: [] }],
-  [/^\/orchestrator\/settings/, { slots: 4 }],
+  [
+    /^\/orchestrator\/settings/,
+    {
+      slots: 4,
+      // The read-only native-chat count the drawer shows beside the slots.
+      native_chats: { running: 5, limit: 32, activity: { working: 3, idle: 2 }, released: 0 },
+    },
+  ],
   [
     /^\/orchestrator\/brains/,
     { brains: [{ session: brain, running: 3, waiting: 5, requirements: [], worker_session_ids: [] }] },

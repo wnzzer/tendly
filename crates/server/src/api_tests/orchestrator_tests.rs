@@ -4383,3 +4383,100 @@ async fn another_brains_requirement_is_not_readable_however_it_is_asked() {
         assert_eq!(read["isError"], false, "{arguments}: {read}");
     }
 }
+
+/// The native-chat count follows the workers the scheduler starts and stops:
+/// each running worker is one, a cancelled ticket's worker is none, and the
+/// brain the person stops is none either. Read through the same call the limit
+/// check and the scheduling view use.
+#[tokio::test]
+async fn a_cancelled_ticket_frees_the_native_chat_place_its_worker_held() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "conclusion"),
+            ticket(&f, "B", &["A"], "conclusion")
+        ]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let before = f.state.chats.load();
+    assert_eq!(before.running, 2, "the brain and its worker: {before:?}");
+    assert_eq!(before.activity.values().sum::<usize>(), before.running);
+
+    let cancelled = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "cancel", "ticket_id": ids["A"] }),
+    )
+    .await;
+    assert_eq!(cancelled["isError"], false, "{cancelled}");
+    let after = f.state.chats.load();
+    assert_eq!(after.running, 1, "only the brain is left: {after:?}");
+    assert!(!crate::agent::live(&f.state, worker));
+
+    // The scheduling view the panel reads says the same number.
+    let (code, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
+    assert_eq!(code, StatusCode::OK, "{settings}");
+    assert_eq!(settings["native_chats"]["running"], after.running);
+
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/stop"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(f.state.chats.load().running, 0);
+}
+
+/// A restart replaces a worker: the old session's place is released before the
+/// new one takes a place of its own, so a restart never counts twice.
+#[tokio::test]
+async fn restarting_a_ticket_frees_the_old_workers_place() {
+    let (f, brain, token, _, second) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    assert_eq!(f.state.chats.load().running, 2);
+
+    let (code, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": second["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{restarted}");
+    let new: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(new, old);
+    wait_event(&f, new, "turn", Some("completed")).await;
+    let load = f.state.chats.load();
+    assert_eq!(load.running, 2, "the brain and the new worker: {load:?}");
+    assert!(crate::agent::live(&f.state, brain));
+    assert!(!crate::agent::live(&f.state, old));
+    assert!(crate::agent::live(&f.state, new));
+    f.state.chats.shutdown().await;
+    assert_eq!(f.state.chats.load().running, 0);
+}

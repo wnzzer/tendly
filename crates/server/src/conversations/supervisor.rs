@@ -39,19 +39,16 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         // begun emitting the next conversation's events.
         state.chats.stop(id).await?;
     }
-    if state
-        .chats
-        .sessions
-        .lock()
-        .expect("chat sessions")
-        .values()
-        .filter(|r| r.running())
-        .count()
-        >= 32
-    {
-        return Err(ApiError::conflict(
-            "At most 32 native chat processes can run at once",
-        ));
+    let load = state.chats.load();
+    if load.running >= load.limit {
+        // The count comes back with what it is made of: a number that does not
+        // match what the person sees has to say why.
+        return Err(ApiError::conflict(format!(
+            "At most {} native chat processes can run at once ({} running: {})",
+            load.limit,
+            load.running,
+            load.detail()
+        )));
     }
     let spec = crate::launch::prepare(state, session).await?;
     let role = db(state, move |store| store.session_role(id)).await?;
@@ -119,6 +116,8 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         approvals: Mutex::default(),
         pid: Mutex::new(adapter.pid()),
         worker: Mutex::default(),
+        supervisor: Mutex::default(),
+        registered: Instant::now(),
     });
     db(state, move |s| {
         s.set_session_status(id, SessionStatus::Starting)
@@ -130,7 +129,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         .lock()
         .expect("chat sessions")
         .insert(id, runtime.clone());
-    tokio::spawn(supervise(
+    let task = tokio::spawn(supervise(
         state.clone(),
         id,
         runtime.clone(),
@@ -138,8 +137,18 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         receiver,
         init,
     ));
+    // Kept, so a task that ended without clearing its own flag can be told
+    // from one that is still working.
+    runtime.supervised_by(task);
     if let Err(error) = runtime.ready().await {
         runtime.stop().await;
+        // A client that never came up must not hold one of the limit's places
+        // until the server is restarted. One that is still a process keeps its
+        // place: starting another over it would put two clients on one
+        // conversation, and START_LIMIT bounds how long that can last.
+        if !runtime.has_client() {
+            runtime.retire();
+        }
         db(state, move |s| {
             s.set_session_result(
                 id,
@@ -185,8 +194,16 @@ async fn supervise<A: ClientAdapter>(
     let mut native_exit = false;
     // Its output ended without an exit: the process died.
     let mut closed = false;
-    if let Err(message) = adapter.start(&init).await {
-        failure = Some(message);
+    // Every way out of here releases the registration, including a panic in
+    // anything below: a conversation that ended while still recorded as
+    // running holds one of the limit's places for ever.
+    let _release = ReleaseOnExit(&runtime);
+    // A client that never takes its initialization is a failure, not a
+    // conversation to wait on for ever.
+    match tokio::time::timeout(START_LIMIT, adapter.start(&init)).await {
+        Ok(Err(message)) => failure = Some(message),
+        Ok(Ok(())) => {}
+        Err(_) => failure = Some("Native chat initialization timed out"),
     }
     *runtime.pid.lock().expect("chat pid") = adapter.pid();
     while failure.is_none() && !native_exit {
@@ -269,5 +286,20 @@ async fn supervise<A: ClientAdapter>(
     }
     if let Some(failure) = unexpected {
         crate::stall::exited(&state, id, failure).await;
+    }
+}
+
+/// How long a client may take to accept its initialization before the start
+/// is a failure. Longer than every adapter's own allowance (in-process start
+/// 5 s, its stop 6 s, a launch probe 30 s), so nothing still coming up is cut.
+const START_LIMIT: Duration = Duration::from_secs(60);
+
+/// Releases a conversation's registration when its supervisor ends, however it
+/// ends: normally, or by panicking, where nothing below would run.
+struct ReleaseOnExit<'a>(&'a ChatRuntime);
+
+impl Drop for ReleaseOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.retire();
     }
 }

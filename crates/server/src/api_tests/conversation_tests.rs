@@ -1699,3 +1699,293 @@ async fn a_queued_agent_message_is_delivered_after_reopening_state() {
             .any(|e| e["role"] == "user" && e["text"] == "After restart")
     );
 }
+
+/// A client that answers nothing after being asked to start: `hang` waits for
+/// an initialization that never comes (the supervisor never leaves `start`),
+/// and the other reports that it could not start at all.
+struct BadStart {
+    hang: bool,
+}
+impl crate::chat_adapter::ClientAdapter for BadStart {
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+    async fn start(
+        &mut self,
+        _: &crate::chat_adapter::ChatInit,
+    ) -> std::result::Result<(), crate::chat_adapter::Failure> {
+        if self.hang {
+            return std::future::pending().await;
+        }
+        Err("Native client could not be started")
+    }
+    async fn message(
+        &mut self,
+        _: String,
+        _: String,
+    ) -> std::result::Result<(), crate::chat_adapter::Failure> {
+        Ok(())
+    }
+    async fn steer(
+        &mut self,
+        _: String,
+        _: String,
+    ) -> std::result::Result<(), crate::chat_adapter::Failure> {
+        Ok(())
+    }
+    async fn approve(
+        &mut self,
+        _: String,
+        _: crate::chat_adapter::Decision,
+        _: Option<crate::chat_adapter::Answers>,
+    ) -> std::result::Result<(), crate::chat_adapter::Failure> {
+        Ok(())
+    }
+    async fn interrupt(&mut self) -> std::result::Result<(), crate::chat_adapter::Failure> {
+        Ok(())
+    }
+    async fn set_model(
+        &mut self,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> std::result::Result<(), crate::chat_adapter::Failure> {
+        Ok(())
+    }
+    async fn set_permission_mode(
+        &mut self,
+        _: String,
+    ) -> std::result::Result<(), crate::chat_adapter::Failure> {
+        Ok(())
+    }
+    async fn next_event(
+        &mut self,
+    ) -> Option<std::result::Result<Value, crate::chat_adapter::Failure>> {
+        std::future::pending().await
+    }
+    async fn shutdown(self) {}
+}
+
+pub(super) fn test_init(fixture: &Fixture) -> crate::chat_adapter::ChatInit {
+    crate::chat_adapter::ChatInit {
+        read_only_review: false,
+        gated_brain: false,
+        trusted_worktree: false,
+        provider: "codex".into(),
+        program: "codex".into(),
+        args: Vec::new(),
+        cwd: fixture.path.to_string_lossy().into_owned(),
+        resume_id: None,
+    }
+}
+
+/// A supervisor that is still inside `start` never clears its own flag, so the
+/// registration has to be released where the start is given up on. Otherwise
+/// every initialization that times out holds one of the limit's places until
+/// the server is restarted.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_never_becomes_ready_releases_its_place() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let session = session_record(&fixture.state, id).await.unwrap();
+    let error = crate::conversations::run_adapter(
+        &fixture.state,
+        &session,
+        BadStart { hang: true },
+        test_init(&fixture),
+    )
+    .await
+    .err()
+    .expect("a client that never answers does not start");
+    assert!(error.message.contains("timed out"), "{}", error.message);
+    let load = fixture.state.chats.load();
+    assert_eq!(
+        load.running, 0,
+        "a start that never came up holds no place: {load:?}"
+    );
+}
+
+/// The same for a client that reports it could not start: the supervisor ends
+/// by itself here, and the registration goes with it.
+#[tokio::test]
+async fn a_start_that_fails_releases_its_place() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let session = session_record(&fixture.state, id).await.unwrap();
+    crate::conversations::run_adapter(
+        &fixture.state,
+        &session,
+        BadStart { hang: false },
+        test_init(&fixture),
+    )
+    .await
+    .err()
+    .expect("a client that cannot start does not start");
+    assert_eq!(fixture.state.chats.load().running, 0);
+    assert!(matches!(
+        fixture.state.store.get_session(id).unwrap().unwrap().status,
+        tendly_domain::SessionStatus::Failed
+    ));
+}
+
+/// A client that exits by itself, without being stopped, frees its place too.
+#[tokio::test]
+async fn a_client_that_exits_on_its_own_frees_its_place() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let (status, body) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.state.chats.load().running, 1);
+    conversations::say(&fixture.state, id, "SIMULATE_EXIT".into())
+        .await
+        .unwrap();
+    wait_event(&fixture, id, "exit", None).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.state.chats.load().running != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an exited client keeps a place");
+}
+
+/// Ending a session frees the place its client held.
+#[tokio::test]
+async fn stopping_a_session_frees_its_place() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let (status, body) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.state.chats.load().running, 1);
+    let (status, body) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.state.chats.load().running, 0);
+}
+
+/// A registration nothing stands behind any more is released by the next look
+/// at the count -- a supervisor that ended, or a client that is no longer a
+/// process -- instead of waiting for a restart.
+#[tokio::test]
+async fn a_registration_nothing_stands_behind_is_released_by_the_count() {
+    let fixture = chat_fixture();
+    let state = &fixture.state;
+    // Answered for: a supervisor that is still there.
+    let answered = Arc::new(conversations::ChatRuntime::for_test());
+    answered.supervised_by(tokio::spawn(std::future::pending::<()>()));
+    state.chats.register_for_test(Uuid::new_v4(), answered);
+    // Its supervisor ended without clearing the flag.
+    let unsupervised = Arc::new(conversations::ChatRuntime::for_test());
+    let supervisor = tokio::spawn(async {});
+    while !supervisor.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    unsupervised.supervised_by(supervisor);
+    let unsupervised_id = Uuid::new_v4();
+    state.chats.register_for_test(unsupervised_id, unsupervised);
+    // Its client is no longer a process.
+    let mut child = tokio::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    child.wait().await.unwrap();
+    let exited = Arc::new(conversations::ChatRuntime::for_test());
+    exited.pid_for_test(Some(pid));
+    let exited_id = Uuid::new_v4();
+    state.chats.register_for_test(exited_id, exited);
+
+    let load = state.chats.load();
+    assert_eq!(load.running, 1, "{load:?}");
+    assert_eq!(load.released, 2, "{load:?}");
+    assert_eq!(load.activity.get("idle"), Some(&1), "{load:?}");
+    assert_eq!(load.limit, 32);
+    // Releasing is not a private count: everything that asks reads stopped.
+    assert!(!state.chats.get(unsupervised_id).unwrap().running());
+    assert!(!state.chats.get(exited_id).unwrap().running());
+    assert!(
+        state
+            .chats
+            .get(unsupervised_id)
+            .unwrap()
+            .finished_for_test()
+    );
+}
+
+/// The refusal names the count and what it is made of, and the scheduling view
+/// carries the same number for the panel.
+#[tokio::test]
+async fn the_limit_refusal_names_the_count_and_the_panel_reads_the_same_one() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let mut holders = Vec::new();
+    for _ in 0..conversations::CHAT_LIMIT {
+        let runtime = Arc::new(conversations::ChatRuntime::for_test());
+        runtime.supervised_by(tokio::spawn(std::future::pending::<()>()));
+        fixture
+            .state
+            .chats
+            .register_for_test(Uuid::new_v4(), runtime.clone());
+        holders.push(runtime);
+    }
+    let (status, body) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"],
+        format!(
+            "At most 32 native chat processes can run at once (32 running: {} idle)",
+            conversations::CHAT_LIMIT
+        )
+    );
+
+    let (status, settings) = call(
+        fixture.app(),
+        "GET",
+        "/api/orchestrator/settings",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(
+        settings["native_chats"]["running"],
+        conversations::CHAT_LIMIT
+    );
+    assert_eq!(settings["native_chats"]["limit"], conversations::CHAT_LIMIT);
+    assert_eq!(
+        settings["native_chats"]["activity"]["idle"],
+        conversations::CHAT_LIMIT
+    );
+    assert_eq!(settings["native_chats"]["released"], 0);
+    // The slots themselves are unchanged: this ticket does not move the limit.
+    assert_eq!(settings["slots"], 4);
+
+    // Releasing one makes room again.
+    holders[0].retire();
+    assert_eq!(
+        fixture.state.chats.load().running,
+        conversations::CHAT_LIMIT - 1
+    );
+}

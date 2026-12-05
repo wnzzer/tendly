@@ -14,6 +14,9 @@ import {
   segments,
   since,
   superAgentSessionIds,
+  nativeChatActivity,
+  nativeChatDetail,
+  nativeChats,
   oneLine,
   ticketAttention,
   ticketAcceptanceActions,
@@ -447,4 +450,22 @@ test("ticket acceptance routes row clicks to details while any condition is unme
     row: "accept",
     force: false,
   });
+});
+
+// The panel's native-chat number is the server's, shown beside the slots; the
+// detail is what the count is made of, as the refusal names it too.
+test("the native chat count is shown with what it is made of", () => {
+  assert.equal(nativeChats({ slots: 4 }), null, "nothing until the server says");
+  const load = { running: 4, limit: 32, activity: { working: 2, idle: 1, waiting_for_approval: 1 } };
+  assert.deepEqual(nativeChats({ slots: 4, native_chats: load }), load);
+  assert.equal(nativeChatDetail(load), "2 Working on a turn, 1 Idle between turns, 1 Waiting for approval");
+  assert.equal(nativeChatDetail(load, nativeChatActivity).includes("Working on a turn"), true);
+  assert.equal(nativeChatActivity("waiting_for_approval"), "Waiting for approval");
+  // Every activity word is copy the UI translates, and no two keys are the
+  // same string as another screen's label.
+  for (const activity of ["starting", "working", "idle", "waiting_for_approval"]) {
+    assert.ok(Object.hasOwn(zhCN, nativeChatActivity(activity)), activity);
+  }
+  assert.equal(nativeChatActivity("something_new"), "something new");
+  assert.equal(nativeChatDetail({ running: 0, limit: 32 }), "");
 });

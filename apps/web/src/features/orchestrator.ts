@@ -360,8 +360,47 @@ export interface SchedulerSettings {
   paused?: boolean;
   /** Maximum seconds an acceptance command check may run (default 900). */
   check_timeout_secs?: number;
+  /** Read-only: native chat processes Tendly supervises, and the most it may
+   * run at once. The same count a refused start names. Never sent back. */
+  native_chats?: NativeChats;
+}
+export interface NativeChats {
+  running: number;
+  limit: number;
+  /** Of `running`, by what each is doing. */
+  activity?: Record<string, number>;
+  /** Registrations the server released because nothing was behind them. */
+  released?: number;
+}
+/** Everything but the read-only part: sending `native_chats` back is refused. */
+function settingsToSave(settings: SchedulerSettings): SchedulerSettings {
+  const { native_chats: _, ...rest } = settings;
+  return rest;
 }
 export const MAX_WORKER_SLOTS = 16;
+/** What the panel shows beside the slots: none until the server has said. */
+export function nativeChats(settings: SchedulerSettings): NativeChats | null {
+  return settings.native_chats ?? null;
+}
+/** The server's word for what a chat is doing, as copy the UI can translate. */
+export function nativeChatActivity(activity: string): string {
+  return (
+    {
+      starting: "Starting up",
+      working: "Working on a turn",
+      idle: "Idle between turns",
+      waiting_for_approval: "Waiting for approval",
+    }[activity] ?? activity.replaceAll("_", " ")
+  );
+}
+/** `2 Working on a turn, 1 Starting up`: what the count is made of, in the
+ * order the server sends it. `label` translates the activity words; without
+ * one they stay as the server names them. */
+export function nativeChatDetail(load: NativeChats, label: (activity: string) => string = nativeChatActivity): string {
+  return Object.entries(load.activity ?? {})
+    .map(([activity, count]) => `${count} ${label(activity)}`)
+    .join(", ");
+}
 export const schedulerSettings = ref<SchedulerSettings>({ slots: 4 });
 export const schedulerReady = ref(false);
 export const schedulerSaving = ref(false);
@@ -401,7 +440,7 @@ export async function updateSchedulerSettings(update: (current: SchedulerSetting
 
 export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
 export const saveSettings = (settings: SchedulerSettings) =>
-  request<SchedulerSettings>(`${base}/settings`, json("PUT", settings));
+  request<SchedulerSettings>(`${base}/settings`, json("PUT", settingsToSave(settings)));
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
