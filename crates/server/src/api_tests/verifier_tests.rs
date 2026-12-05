@@ -1019,6 +1019,141 @@ async fn a_fast_verdict_waits_for_started_and_consumes_a_requested_review_once()
 }
 
 #[tokio::test]
+async fn a_verdict_stalled_in_snapshot_does_not_hold_up_its_replacement_or_dispatch() {
+    use crate::verifier::test_dispatch::SNAPSHOT;
+    use tokio::sync::Notify;
+
+    let f = chat_fixture();
+    let (_, ticket, _, reviewer) = held_review(&f).await;
+    let id = ticket.parse().unwrap();
+    let first = review_rounds(&f, reviewer)[0];
+    request_follow_up(&f, &ticket).await;
+
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let old = SNAPSHOT.scope(
+        (entered.clone(), resume.clone()),
+        pass_review(&f, reviewer, first, "Delayed duplicate"),
+    );
+    tokio::pin!(old);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut old => panic!("verdict returned before snapshot paused: {result}"),
+        }
+        let result = pass_review(&f, reviewer, first, "First round passed").await;
+        assert_eq!(result["isError"], false, "{result}");
+        release_held_review(&f, reviewer, "accept").await;
+        crate::verifier::retry_reviews(&f.state).await.unwrap();
+        assert_eq!(review_rounds(&f, reviewer).len(), 2);
+    })
+    .await
+    .expect("a paused verdict must leave the dispatch lock free");
+
+    let active = f.state.store.ticket(id).unwrap().unwrap();
+    let second = review_rounds(&f, reviewer)[1];
+    resume.notify_one();
+    let result = old.await;
+    assert!(
+        error_text(&result).contains("does not match the active review round"),
+        "{result}"
+    );
+    assert_eq!(
+        f.state.store.ticket(id).unwrap().unwrap().acceptance,
+        active.acceptance
+    );
+
+    // The same old round is now rejected before reaching the snapshot.
+    let result = SNAPSHOT
+        .scope(
+            (Arc::new(Notify::new()), Arc::new(Notify::new())),
+            pass_review(&f, reviewer, first, "Already stale on arrival"),
+        )
+        .await;
+    assert!(
+        error_text(&result).contains("does not match the active review round"),
+        "{result}"
+    );
+    let result = pass_review(&f, reviewer, second, "Second round passed").await;
+    assert_eq!(result["isError"], false, "{result}");
+    release_held_review(&f, reviewer, "accept").await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_the_assigned_reviewer_can_submit_current_or_legacy_rounds() {
+    use crate::{agent::Caller, verifier::test_dispatch::SNAPSHOT};
+    use tendly_domain::{AgentRole, TicketStage};
+    use tokio::sync::Notify;
+
+    let f = chat_fixture();
+    let (_, ticket, worker, reviewer) = held_review(&f).await;
+    let id = ticket.parse().unwrap();
+    let round = review_rounds(&f, reviewer)[0];
+    let other = new_chat(&f).await;
+    f.state
+        .store
+        .set_session_role(other, Some(AgentRole::Reviewer))
+        .unwrap();
+    f.state.store.set_agent_parent(other, worker).unwrap();
+
+    let submit = |caller, round| {
+        let mut args = json!({"condition": 0, "verdict": "pass", "summary": "Checked"});
+        if let Some(round) = round {
+            args["review_round"] = json!(round);
+        }
+        let state = &f.state;
+        async move { crate::verifier::call(state, Caller::Session(caller), &args).await }
+    };
+    let mut current = f.state.store.ticket(id).unwrap().unwrap();
+    for (caller, round) in [(other, Some(round)), (reviewer, None)] {
+        let error = SNAPSHOT
+            .scope(
+                (Arc::new(Notify::new()), Arc::new(Notify::new())),
+                submit(caller, round),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT, "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains("does not match the active review round")
+        );
+    }
+    assert_eq!(
+        f.state.store.ticket(id).unwrap().unwrap().acceptance,
+        current.acceptance
+    );
+
+    // Older rows have no persisted round, so the current session is the authority.
+    current.acceptance[0].review_retry = None;
+    f.state.store.update_ticket(&current).unwrap();
+    let error = SNAPSHOT
+        .scope(
+            (Arc::new(Notify::new()), Arc::new(Notify::new())),
+            submit(reviewer, None),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::CONFLICT, "{}", error.message);
+    assert_eq!(
+        f.state.store.ticket(id).unwrap().unwrap().acceptance,
+        current.acceptance
+    );
+    f.state.store.set_session_role(other, None).unwrap();
+    let result = submit(reviewer, None).await.unwrap();
+    assert_eq!(result["recorded"], "pass");
+    assert_eq!(
+        f.state.store.ticket(id).unwrap().unwrap().stage,
+        TicketStage::Delivered
+    );
+
+    release_held_review(&f, reviewer, "accept").await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_requested_review_survives_reopening_sqlite_and_is_consumed_once() {
     use tendly_domain::{AcceptanceStatus, TicketStage};
 

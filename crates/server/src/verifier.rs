@@ -24,6 +24,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 use tendly_domain::{
     Acceptance, AcceptanceCheck, AcceptanceStatus, AgentRole, EndpointProfile, Judge, ProviderKind,
     ReviewEndpointRetry, ReviewFailureKind, ReviewRound, Session, SessionId, StallKind, Ticket,
@@ -398,39 +399,54 @@ pub async fn deliver(state: &AppState) {
 // ---------------------------------------------------------------------------
 // What the checkout looked like.
 
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// HEAD, tracked changes and untracked files of a checkout, hashed; `None`
 /// outside Git.
-fn snapshot_of(dir: &std::path::Path) -> Option<u64> {
+async fn snapshot_of(dir: &std::path::Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for args in [
+        &["rev-parse", "HEAD"][..],
+        &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--binary"],
+        &["ls-files", "--others", "--exclude-standard"],
+    ] {
+        let output = tokio::process::Command::new("git")
+            .args(["-c", "core.fsmonitor=false"])
             .args(args)
             .current_dir(dir)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
+            .kill_on_drop(true)
             .output()
+            .await
             .ok()
-            .filter(|output| output.status.success())
-            .map(|output| output.stdout)
-    };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    git(&["rev-parse", "HEAD"])?.hash(&mut hasher);
-    git(&["diff", "HEAD", "--binary"])?.hash(&mut hasher);
-    git(&["ls-files", "--others", "--exclude-standard"])?.hash(&mut hasher);
+            .filter(|output| output.status.success())?;
+        output.stdout.hash(&mut hasher);
+    }
     Some(hasher.finish())
 }
 
-async fn snapshot(state: &AppState, ticket: &Ticket) -> Option<u64> {
-    let worker = worker_of(state, ticket).await.ok()?;
-    let dir = crate::checkouts::session_cwd(state, &worker).await.ok()?;
-    tokio::task::spawn_blocking(move || snapshot_of(&dir))
-        .await
-        .ok()
-        .flatten()
+async fn snapshot(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<Option<u64>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
+        #[cfg(test)]
+        if let Ok((entered, resume)) = test_dispatch::SNAPSHOT.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        let worker = worker_of(state, ticket).await.ok()?;
+        let dir = crate::checkouts::session_cwd(state, &worker).await.ok()?;
+        snapshot_of(&dir).await
+    })
+    .await
 }
 
 async fn remember(state: &AppState, ticket: &Ticket, indices: &[usize]) {
-    let Some(taken) = snapshot(state, ticket).await else {
+    let Ok(Some(taken)) = snapshot(state, ticket).await else {
         return;
     };
     snapshots(|all| {
@@ -447,6 +463,10 @@ async fn unchanged(state: &AppState, ticket: &Ticket, index: usize) -> Result<()
     };
     if snapshot(state, ticket)
         .await
+        .map_err(|_| ApiError {
+            status: axum::http::StatusCode::GATEWAY_TIMEOUT,
+            message: "The worktree snapshot timed out. Retry the same verdict.".into(),
+        })?
         .is_some_and(|now| now != before)
     {
         return Err(ApiError::conflict(
@@ -696,15 +716,28 @@ impl ReviewDispatch {
             .then(|| Self(ticket))
     }
 
-    async fn wait(ticket: TicketId) -> Self {
+    async fn wait_until_idle(ticket: TicketId) {
         loop {
             let finished = REVIEW_DISPATCH_FINISHED.notified();
-            if let Some(dispatch) = Self::claim(ticket) {
-                return dispatch;
+            if !DISPATCHING_REVIEWS
+                .lock()
+                .expect("review dispatch")
+                .contains(&ticket)
+            {
+                return;
             }
             #[cfg(test)]
             let _ = test_dispatch::WAITING.try_with(|waiting| waiting.notify_one());
             finished.await;
+        }
+    }
+
+    async fn wait(ticket: TicketId) -> Self {
+        loop {
+            if let Some(dispatch) = Self::claim(ticket) {
+                return dispatch;
+            }
+            Self::wait_until_idle(ticket).await;
         }
     }
 }
@@ -727,6 +760,7 @@ pub(crate) mod test_dispatch {
     tokio::task_local! {
         pub static BEFORE_STARTED: (Arc<Notify>, Arc<Notify>);
         pub static WAITING: Arc<Notify>;
+        pub static SNAPSHOT: (Arc<Notify>, Arc<Notify>);
     }
 }
 
@@ -1545,6 +1579,56 @@ fn issues_of(arguments: &Value) -> Result<Vec<String>, ApiError> {
         .collect()
 }
 
+fn validate_verdict_condition(ticket: &Ticket, index: usize) -> Result<(), ApiError> {
+    if ticket.stage != TicketStage::Review {
+        return Err(ApiError::conflict(format!(
+            "Ticket {} is no longer waiting for acceptance",
+            ticket.key
+        )));
+    }
+    let condition = ticket
+        .acceptance
+        .get(index)
+        .ok_or_else(|| ApiError::missing("Condition"))?;
+    if condition.status == AcceptanceStatus::Skipped {
+        return Err(ApiError::conflict("This review was skipped"));
+    }
+    if condition.manual {
+        return Err(ApiError::conflict(
+            "The person already decided this condition",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_review_verdict(
+    state: &AppState,
+    ticket: &Ticket,
+    index: usize,
+    reviewer: SessionId,
+    round: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let condition = &ticket.acceptance[index];
+    if !is_running_review(condition) {
+        return Err(ApiError::conflict("This review round is no longer active"));
+    }
+    let assigned = condition
+        .review_retry
+        .as_ref()
+        .and_then(|retry| retry.round);
+    let matches_round = match assigned {
+        Some(assigned) => round == Some(assigned.id) && reviewer == assigned.reviewer,
+        // Older running reviews received a prompt without a round ID.
+        None => round.is_none(),
+    };
+    if !matches_round || session_of(state, ticket, AgentRole::Reviewer).await != Some(reviewer) {
+        return Err(ApiError::conflict(
+            "This verdict does not match the active review round and reviewer",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result<Value, ApiError> {
     let Caller::Session(me) = caller else {
         return Err(ApiError::bad("Only a verifier session can give a verdict"));
@@ -1633,19 +1717,25 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         })
         .transpose()?;
     let ticket_id = ticket.id;
-    // Sending only enqueues the prompt. A fast reviewer can call back before
-    // dispatch saves Started and consumes requested, so wait for that write.
-    let review_dispatch = if review {
-        Some(ReviewDispatch::wait(ticket_id).await)
-    } else {
-        None
-    };
+    if review {
+        // A fast reviewer can call back before dispatch saves Started.
+        ReviewDispatch::wait_until_idle(ticket_id).await;
+        let current = crate::orchestrator::ticket_record(state, ticket_id).await?;
+        validate_verdict_condition(&current, index)?;
+        validate_review_verdict(state, &current, index, me, round).await?;
+    }
     if matches!(
         verdict,
         Verdict::Pass | Verdict::Blocking | Verdict::Environment
     ) {
         unchanged(state, &ticket, index).await?;
     }
+    // Dispatch may have changed the assignment while the snapshot ran.
+    let review_dispatch = if review {
+        Some(ReviewDispatch::wait(ticket_id).await)
+    } else {
+        None
+    };
 
     let note = VerifierNote {
         session_id: me,
@@ -1657,43 +1747,9 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     let (saved, rerun_now) = {
         let _change = CHANGES.lock().await;
         let mut current = crate::orchestrator::ticket_record(state, ticket_id).await?;
-        if current.stage != TicketStage::Review {
-            return Err(ApiError::conflict(format!(
-                "Ticket {} is no longer waiting for acceptance",
-                current.key
-            )));
-        }
-        let condition = current
-            .acceptance
-            .get(index)
-            .ok_or_else(|| ApiError::missing("Condition"))?;
-        if condition.status == AcceptanceStatus::Skipped {
-            return Err(ApiError::conflict("This review was skipped"));
-        }
-        if condition.manual {
-            return Err(ApiError::conflict(
-                "The person already decided this condition",
-            ));
-        }
+        validate_verdict_condition(&current, index)?;
         if review {
-            if !is_running_review(condition) {
-                return Err(ApiError::conflict("This review round is no longer active"));
-            }
-            let assigned = condition
-                .review_retry
-                .as_ref()
-                .and_then(|retry| retry.round);
-            let matches_round = match assigned {
-                Some(assigned) => round == Some(assigned.id) && me == assigned.reviewer,
-                // Older running reviews received a prompt without a round ID.
-                None => round.is_none(),
-            };
-            if !matches_round || session_of(state, &current, AgentRole::Reviewer).await != Some(me)
-            {
-                return Err(ApiError::conflict(
-                    "This verdict does not match the active review round and reviewer",
-                ));
-            }
+            validate_review_verdict(state, &current, index, me, round).await?;
         }
         let condition = &mut current.acceptance[index];
         let now = Utc::now();
