@@ -149,6 +149,15 @@ pub struct ReviewRetry {
     /// A follow-up was requested without changing the active review round.
     #[serde(default)]
     pub requested: bool,
+    /// The dispatched round that may still record a verdict on this condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<ReviewRound>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRound {
+    pub id: Uuid,
+    pub reviewer: SessionId,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

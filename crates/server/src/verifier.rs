@@ -26,8 +26,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use tendly_domain::{
     Acceptance, AcceptanceCheck, AcceptanceStatus, AgentRole, EndpointProfile, Judge, ProviderKind,
-    ReviewEndpointRetry, ReviewFailureKind, Session, SessionId, StallKind, Ticket, TicketId,
-    TicketStage, Verdict, VerifierNote,
+    ReviewEndpointRetry, ReviewFailureKind, ReviewRound, Session, SessionId, StallKind, Ticket,
+    TicketId, TicketStage, Verdict, VerifierNote,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -71,6 +71,7 @@ pub fn tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "condition": { "type": "integer", "minimum": 0, "description": "The condition's number, as the job message gives it." },
+                "review_round": { "type": "string", "description": "For a code review, copy the review_round UUID from the current job message. Omit for command triage." },
                 "verdict": { "type": "string", "enum": ["pass", "blocking", "environment", "real_failure"], "description": "pass or blocking for a review; environment or real_failure for a failed command." },
                 "summary": { "type": "string", "description": "A sentence or two: what you found." },
                 "issues": { "type": "array", "items": { "type": "string" }, "description": "With blocking: each problem, with file and line where you can." },
@@ -618,7 +619,12 @@ pub async fn read_diff(
     Ok(json!({"diff": &patch[offset..end], "next_offset": (end < patch.len()).then_some(end)}))
 }
 
-fn review_job(ticket: &Ticket, indices: &[usize], bytes: usize) -> (String, &'static str) {
+fn review_job(
+    ticket: &Ticket,
+    indices: &[usize],
+    bytes: usize,
+    round: Uuid,
+) -> (String, &'static str) {
     let (effort, budget) = match bytes {
         0..=4_000 => ("low", "make one focused pass over the diff"),
         4_001..=32_000 => ("medium", "read the whole diff and inspect relevant callers"),
@@ -630,7 +636,7 @@ fn review_job(ticket: &Ticket, indices: &[usize], bytes: usize) -> (String, &'st
     let asked: Vec<String> = indices.iter().map(|i| format!("[{i}]")).collect();
     (
         format!(
-            "Review ticket {key}: {title}\n\nRead the worker's diff ({bytes} bytes) with tendly_review_diff. For this review, {budget}. Use read-only tools. Check correctness, missing task requirements, safety and obvious regressions.\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues.",
+            "Review ticket {key}: {title}\n\nRead the worker's diff ({bytes} bytes) with tendly_review_diff. For this review, {budget}. Use read-only tools. Check correctness, missing task requirements, safety and obvious regressions.\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
             key = ticket.key,
             title = ticket.title,
             task = ticket.task.trim(),
@@ -689,6 +695,18 @@ impl ReviewDispatch {
             .insert(ticket)
             .then(|| Self(ticket))
     }
+
+    async fn wait(ticket: TicketId) -> Self {
+        loop {
+            let finished = REVIEW_DISPATCH_FINISHED.notified();
+            if let Some(dispatch) = Self::claim(ticket) {
+                return dispatch;
+            }
+            #[cfg(test)]
+            let _ = test_dispatch::WAITING.try_with(|waiting| waiting.notify_one());
+            finished.await;
+        }
+    }
 }
 
 impl Drop for ReviewDispatch {
@@ -698,6 +716,17 @@ impl Drop for ReviewDispatch {
             .expect("review dispatch")
             .remove(&self.0);
         REVIEW_DISPATCH_FINISHED.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_dispatch {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    tokio::task_local! {
+        pub static BEFORE_STARTED: (Arc<Notify>, Arc<Notify>);
+        pub static WAITING: Arc<Notify>;
     }
 }
 
@@ -922,16 +951,14 @@ fn endpoint_retry<'a>(
 }
 
 async fn process_review(state: &AppState, ticket_id: TicketId, request: ReviewRequest) {
-    let _dispatch = loop {
-        let finished = REVIEW_DISPATCH_FINISHED.notified();
-        if let Some(dispatch) = ReviewDispatch::claim(ticket_id) {
-            break dispatch;
-        }
-        if request == ReviewRequest::Automatic {
+    let _dispatch = if request == ReviewRequest::Automatic {
+        let Some(dispatch) = ReviewDispatch::claim(ticket_id) else {
             return;
-        }
+        };
+        dispatch
+    } else {
         // Explicit requests must be saved even if another dispatch is underway.
-        finished.await;
+        ReviewDispatch::wait(ticket_id).await
     };
     let Ok(ticket) = prepare_review(state, ticket_id, request).await else {
         return;
@@ -1053,6 +1080,7 @@ async fn dispatch_review(
     let mut reasons = Vec::new();
     let mut failures = Vec::new();
     let settings = crate::scheduler::settings(state);
+    let round = Uuid::new_v4();
     let mut prepared_job = None;
     for profile in profiles {
         let label = review_label(&profile);
@@ -1087,7 +1115,7 @@ async fn dispatch_review(
                     }
                 };
                 remember(state, &ticket, &indices).await;
-                prepared_job.insert(review_job(&ticket, &indices, patch.len()))
+                prepared_job.insert(review_job(&ticket, &indices, patch.len(), round))
             }
         };
         let reuse = existing.as_ref().filter(|session| {
@@ -1135,12 +1163,25 @@ async fn dispatch_review(
         };
         match result {
             Ok(reviewer) => {
+                #[cfg(test)]
+                if let Ok(resume) = test_dispatch::BEFORE_STARTED.try_with(|(sent, resume)| {
+                    sent.notify_one();
+                    resume.clone()
+                }) {
+                    resume.notified().await;
+                }
                 return record_review(
                     state,
                     &ticket,
                     &indices,
                     &failures,
-                    ReviewOutcome::Started { reviewer, at },
+                    ReviewOutcome::Started {
+                        round: ReviewRound {
+                            id: round,
+                            reviewer,
+                        },
+                        at,
+                    },
                 )
                 .await;
             }
@@ -1183,7 +1224,7 @@ pub(crate) const REVIEW_UNAVAILABLE: &str = "No verifier could review this: ";
 
 enum ReviewOutcome {
     Started {
-        reviewer: SessionId,
+        round: ReviewRound,
         at: DateTime<Utc>,
     },
     Waiting {
@@ -1311,13 +1352,18 @@ async fn record_review(
                 retry.requested = false;
             }
             match &outcome {
-                ReviewOutcome::Started { reviewer, at } => {
+                ReviewOutcome::Started { round, at } => {
+                    condition.review_retry.get_or_insert_default().round = Some(*round);
                     condition.status = AcceptanceStatus::Running;
                     condition.checked_at = Some(*at);
-                    condition.output = Some(format!("Under review by the verifier ({reviewer})."));
+                    condition.output = Some(format!(
+                        "Under review by the verifier ({}).",
+                        round.reviewer
+                    ));
                 }
                 ReviewOutcome::Waiting { reason, .. } => {
                     let retry = condition.review_retry.get_or_insert_default();
+                    retry.round = None;
                     let new_unavailable = retry.endpoints.is_empty()
                         && !std::mem::replace(&mut retry.unavailable_notified, true);
                     retry.paused = paused;
@@ -1548,9 +1594,8 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
             "A reviewer can only judge a review condition",
         ));
     }
-    if condition.check == AcceptanceCheck::Review
-        && session_of(state, &ticket, AgentRole::Reviewer).await != Some(me)
-    {
+    let review = condition.check == AcceptanceCheck::Review;
+    if review && role != Some(AgentRole::Reviewer) {
         return Err(ApiError::conflict(
             "This review is assigned to another session",
         ));
@@ -1578,6 +1623,23 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     if command.is_some() && verdict != Verdict::Environment {
         return Err(ApiError::bad("command goes with verdict environment"));
     }
+    let round = arguments
+        .get("review_round")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|id| id.parse::<Uuid>().ok())
+                .ok_or_else(|| ApiError::bad("review_round must be the UUID from the review job"))
+        })
+        .transpose()?;
+    let ticket_id = ticket.id;
+    // Sending only enqueues the prompt. A fast reviewer can call back before
+    // dispatch saves Started and consumes requested, so wait for that write.
+    let review_dispatch = if review {
+        Some(ReviewDispatch::wait(ticket_id).await)
+    } else {
+        None
+    };
     if matches!(
         verdict,
         Verdict::Pass | Verdict::Blocking | Verdict::Environment
@@ -1592,7 +1654,6 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         issues,
         at: Utc::now(),
     };
-    let ticket_id = ticket.id;
     let (saved, rerun_now) = {
         let _change = CHANGES.lock().await;
         let mut current = crate::orchestrator::ticket_record(state, ticket_id).await?;
@@ -1604,7 +1665,7 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         }
         let condition = current
             .acceptance
-            .get_mut(index)
+            .get(index)
             .ok_or_else(|| ApiError::missing("Condition"))?;
         if condition.status == AcceptanceStatus::Skipped {
             return Err(ApiError::conflict("This review was skipped"));
@@ -1614,6 +1675,27 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
                 "The person already decided this condition",
             ));
         }
+        if review {
+            if !is_running_review(condition) {
+                return Err(ApiError::conflict("This review round is no longer active"));
+            }
+            let assigned = condition
+                .review_retry
+                .as_ref()
+                .and_then(|retry| retry.round);
+            let matches_round = match assigned {
+                Some(assigned) => round == Some(assigned.id) && me == assigned.reviewer,
+                // Older running reviews received a prompt without a round ID.
+                None => round.is_none(),
+            };
+            if !matches_round || session_of(state, &current, AgentRole::Reviewer).await != Some(me)
+            {
+                return Err(ApiError::conflict(
+                    "This verdict does not match the active review round and reviewer",
+                ));
+            }
+        }
+        let condition = &mut current.acceptance[index];
         let now = Utc::now();
         let mut rerun_now = false;
         match verdict {
@@ -1668,9 +1750,8 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         }
         condition.checked_at = Some(now);
         condition.verifier = Some(note);
-        if matches!(verdict, Verdict::Pass | Verdict::Blocking)
-            && let Some(retry) = &mut condition.review_retry
-        {
+        if review && let Some(retry) = &mut condition.review_retry {
+            retry.round = None;
             retry.paused = false;
             for endpoint in retry.endpoints.values_mut() {
                 endpoint.failures = 0;
@@ -1680,19 +1761,20 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         let saved = crate::orchestrator::save_ticket(state, current).await?;
         (saved, rerun_now)
     };
+    if review {
+        snapshots(|all| all.remove(&(ticket_id, index)));
+    }
+    drop(review_dispatch);
     let condition = &saved.acceptance[index];
     let answer = match verdict {
         Verdict::Pass if !condition.met => {
-            snapshots(|all| all.remove(&(ticket_id, index)));
             json!({ "recorded": "pass", "next": "Recorded. A follow-up review was already requested." })
         }
         Verdict::Pass => {
-            snapshots(|all| all.remove(&(ticket_id, index)));
             crate::orchestrator::condition_met(state, saved.clone()).await?;
             json!({ "recorded": "pass", "next": "Recorded. Nothing more is needed for this condition." })
         }
         Verdict::Blocking => {
-            snapshots(|all| all.remove(&(ticket_id, index)));
             tell_brain(
                 state,
                 &saved,

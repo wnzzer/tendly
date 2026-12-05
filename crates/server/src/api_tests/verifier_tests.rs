@@ -176,6 +176,33 @@ fn error_text(result: &Value) -> String {
         .to_owned()
 }
 
+fn review_rounds(f: &Fixture, reviewer: Uuid) -> Vec<Uuid> {
+    f.state
+        .store
+        .conversation(reviewer)
+        .unwrap()
+        .events
+        .iter()
+        .filter(|event| event["role"] == "user")
+        .filter_map(|event| {
+            let (_, round) = event["text"]
+                .as_str()?
+                .rsplit_once("set review_round to ")?;
+            Some(round.trim_end_matches('.').parse().unwrap())
+        })
+        .collect()
+}
+
+async fn pass_review(f: &Fixture, reviewer: Uuid, round: Uuid, summary: &str) -> Value {
+    agent_call(
+        f,
+        &token_of(f, reviewer),
+        "tendly_verdict",
+        json!({"condition": 0, "verdict": "pass", "review_round": round, "summary": summary}),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to_pass() {
     let f = chat_fixture();
@@ -244,6 +271,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     )
     .await;
     let review_token = token_of(&f, reviewer);
+    let round = review_rounds(&f, reviewer)[0];
     // A baseline branch can advance after the worker pushes. The review
     // still compares against the commit recorded before the worker started.
     let head = crate::workspace_io::valid_rev(&worktree, "HEAD")
@@ -311,7 +339,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
         &f,
         &review_token,
         "tendly_verdict",
-        json!({ "condition": 0, "verdict": "blocking", "summary": "Missing a test",
+        json!({ "condition": 0, "verdict": "blocking", "review_round": round, "summary": "Missing a test",
                 "issues": ["feature.txt:1 has no test"] }),
     )
     .await;
@@ -340,7 +368,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
         &f,
         &review_token,
         "tendly_verdict",
-        json!({ "condition": 0, "verdict": "blocking", "summary": "no" }),
+        json!({ "condition": 0, "verdict": "blocking", "review_round": round, "summary": "no" }),
     )
     .await;
     assert!(error_text(&bare).contains("lists its issues"));
@@ -386,7 +414,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
         &f,
         &review_token,
         "tendly_verdict",
-        json!({ "condition": 0, "verdict": "pass", "summary": "again" }),
+        json!({ "condition": 0, "verdict": "pass", "review_round": round, "summary": "again" }),
     )
     .await;
     assert!(error_text(&late).contains("no longer waiting"));
@@ -793,6 +821,18 @@ async fn held_review(f: &Fixture) -> (Uuid, String, Uuid, Uuid) {
 }
 
 async fn release_held_review(f: &Fixture, reviewer: Uuid, decision: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f
+            .state
+            .chats
+            .get(reviewer)
+            .is_some_and(|chat| chat.activity() == "waiting_for_approval")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let (status, reply) = call(
         f.app(),
         "POST",
@@ -802,6 +842,17 @@ async fn release_held_review(f: &Fixture, reviewer: Uuid, decision: &str) {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
     wait_reviewer_idle(f, reviewer).await;
+}
+
+async fn request_follow_up(f: &Fixture, ticket: &str) {
+    let (status, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket}/recheck"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
 }
 
 async fn busy_review_failure(recheck: bool) {
@@ -823,14 +874,7 @@ async fn busy_review_failure(recheck: bool) {
     let before = f.state.store.ticket(id).unwrap().unwrap();
     assert_eq!(before.acceptance[0].status, AcceptanceStatus::Running);
     if recheck {
-        let (status, view) = call(
-            f.app(),
-            "POST",
-            &format!("/api/orchestrator/tickets/{ticket}/recheck"),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{view}");
+        request_follow_up(&f, &ticket).await;
     } else {
         let result = agent_call(
             &f,
@@ -894,38 +938,133 @@ async fn busy_ready_keeps_the_active_rounds_failure() {
 }
 
 #[tokio::test]
-async fn a_pass_is_recorded_before_the_requested_follow_up_review() {
+async fn a_fast_verdict_waits_for_started_and_consumes_a_requested_review_once() {
+    use crate::verifier::test_dispatch::{BEFORE_STARTED, WAITING};
     use tendly_domain::{AcceptanceStatus, TicketStage, Verdict};
+    use tokio::sync::Notify;
+
     let f = chat_fixture();
-    let (_, ticket, _, reviewer) = held_review(&f).await;
+    let (_, ticket, worker, reviewer) = held_review(&f).await;
     let id = ticket.parse().unwrap();
-    let (status, view) = call(
-        f.app(),
-        "POST",
-        &format!("/api/orchestrator/tickets/{ticket}/recheck"),
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{view}");
-    let result = agent_call(
-        &f,
-        &token_of(&f, reviewer),
-        "tendly_verdict",
-        json!({"condition": 0, "verdict": "pass", "summary": "First round passed"}),
-    )
-    .await;
+    let first = review_rounds(&f, reviewer)[0];
+    request_follow_up(&f, &ticket).await;
+    let result = pass_review(&f, reviewer, first, "First round passed").await;
     assert_eq!(result["isError"], false, "{result}");
     let passed = f.state.store.ticket(id).unwrap().unwrap();
     assert_eq!(passed.stage, TicketStage::Review);
     let condition = &passed.acceptance[0];
     assert_eq!(condition.verifier.as_ref().unwrap().verdict, Verdict::Pass);
     assert!(!condition.met);
+    assert!(condition.review_retry.as_ref().unwrap().requested);
+    release_held_review(&f, reviewer, "accept").await;
+
+    let second = tokio::time::timeout(Duration::from_secs(10), async {
+        let sent = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let dispatch = BEFORE_STARTED.scope(
+            (sent.clone(), resume.clone()),
+            crate::verifier::retry_reviews(&f.state),
+        );
+        tokio::pin!(dispatch);
+        tokio::select! {
+            _ = sent.notified() => {},
+            result = &mut dispatch => panic!("dispatch returned before pausing: {result:?}"),
+        }
+        let rounds = review_rounds(&f, reviewer);
+        assert_eq!(rounds.len(), 2);
+        assert_ne!(rounds[1], first);
+        let waiting = Arc::new(Notify::new());
+        let verdict = WAITING.scope(
+            waiting.clone(),
+            pass_review(&f, reviewer, rounds[1], "Follow-up passed immediately"),
+        );
+        tokio::pin!(verdict);
+        tokio::select! {
+            _ = waiting.notified() => {},
+            result = &mut verdict => panic!("verdict returned before Started: {result}"),
+        }
+        assert_eq!(
+            f.state.store.ticket(id).unwrap().unwrap().acceptance,
+            passed.acceptance
+        );
+        resume.notify_one();
+        dispatch.await.unwrap();
+        let next = f.state.store.ticket(id).unwrap().unwrap();
+        assert_eq!(next.acceptance[0].status, AcceptanceStatus::Running);
+        assert!(next.acceptance[0].checked_at > condition.checked_at);
+        assert_eq!(next.acceptance[0].verifier, condition.verifier);
+        assert!(!next.acceptance[0].review_retry.as_ref().unwrap().requested);
+
+        let stale = pass_review(&f, reviewer, first, "Delayed first-round duplicate").await;
+        assert!(error_text(&stale).contains("does not match the active review round"));
+        assert_eq!(
+            f.state.store.ticket(id).unwrap().unwrap().acceptance,
+            next.acceptance
+        );
+        let result = verdict.await;
+        assert_eq!(result["isError"], false, "{result}");
+        rounds[1]
+    })
+    .await
+    .unwrap();
+
     release_held_review(&f, reviewer, "accept").await;
     crate::verifier::retry_reviews(&f.state).await.unwrap();
-    let next = f.state.store.ticket(id).unwrap().unwrap();
-    assert_eq!(next.acceptance[0].status, AcceptanceStatus::Running);
-    assert!(next.acceptance[0].checked_at > condition.checked_at);
-    assert_eq!(next.acceptance[0].verifier, condition.verifier);
+    let settled = f.state.store.ticket(id).unwrap().unwrap();
+    assert_eq!(settled.stage, TicketStage::Delivered);
+    assert_eq!(settled.acceptance[0].status, AcceptanceStatus::Passed);
+    assert_eq!(review_rounds(&f, reviewer), [first, second]);
+    assert_eq!(f.state.store.agent_children(worker).unwrap(), [reviewer]);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_requested_review_survives_reopening_sqlite_and_is_consumed_once() {
+    use tendly_domain::{AcceptanceStatus, TicketStage};
+
+    let mut f = chat_fixture();
+    let database = f.path.join("requested-review.sqlite");
+    f.state.store = Arc::new(Store::open(&database).unwrap());
+    let (_, ticket, worker, reviewer) = held_review(&f).await;
+    let id = ticket.parse().unwrap();
+    request_follow_up(&f, &ticket).await;
+    let first = review_rounds(&f, reviewer)[0];
+    let result = pass_review(&f, reviewer, first, "Passed with a follow-up pending").await;
+    assert_eq!(result["isError"], false, "{result}");
+    f.state.chats.shutdown().await;
+    f.state.store = Arc::new(Store::open(&database).unwrap());
+    let reopened = f.state.store.ticket(id).unwrap().unwrap();
+    assert_eq!(reopened.acceptance[0].status, AcceptanceStatus::Pending);
+    assert!(
+        reopened.acceptance[0]
+            .review_retry
+            .as_ref()
+            .unwrap()
+            .requested
+    );
+
+    crate::verifier::retry_reviews(&f.state).await.unwrap();
+    let running = f.state.store.ticket(id).unwrap().unwrap();
+    let condition = &running.acceptance[0];
+    let retry = condition.review_retry.as_ref().unwrap();
+    assert_eq!(condition.status, AcceptanceStatus::Running);
+    assert!(!retry.requested);
+    let round = retry.round.unwrap();
+    assert_ne!(round.id, first);
+    assert_ne!(round.reviewer, reviewer);
+    assert_eq!(review_rounds(&f, round.reviewer), [round.id]);
+    wait_event(&f, round.reviewer, "approval", None).await;
+    let result = pass_review(&f, round.reviewer, round.id, "Passed after reopening").await;
+    assert_eq!(result["isError"], false, "{result}");
+    release_held_review(&f, round.reviewer, "accept").await;
+    crate::verifier::retry_reviews(&f.state).await.unwrap();
+    let settled = f.state.store.ticket(id).unwrap().unwrap();
+    assert_eq!(settled.stage, TicketStage::Delivered);
+    assert_eq!(review_rounds(&f, round.reviewer), [round.id]);
+    assert_eq!(
+        f.state.store.agent_children(worker).unwrap(),
+        [reviewer, round.reviewer]
+    );
     f.state.chats.shutdown().await;
 }
 
@@ -1215,7 +1354,7 @@ async fn legacy_no_endpoint_failure_is_retried_with_its_blocking_verdict_intact(
         &f,
         &token_of(&f, reviewer),
         "tendly_verdict",
-        json!({ "condition": 0, "verdict": "blocking", "summary": "Missing coverage",
+        json!({ "condition": 0, "verdict": "blocking", "review_round": review_rounds(&f, reviewer)[0], "summary": "Missing coverage",
                 "issues": ["feature.txt:1 needs a test"] }),
     )
     .await;
