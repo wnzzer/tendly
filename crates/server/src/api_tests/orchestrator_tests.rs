@@ -770,6 +770,14 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     )
     .await;
     assert_eq!(follow_up["isError"], false, "{follow_up}");
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{a}/acceptance/0"),
+        json!({ "met": true }),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][0]["stage"], "delivered");
