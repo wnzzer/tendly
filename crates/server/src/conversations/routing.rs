@@ -17,7 +17,8 @@ struct Recipient {
 pub(crate) enum StartRecipient {
     Never,
     BestEffort,
-    Required,
+    /// Surface startup errors and allow follow-up with a delivered ticket's bound worker.
+    LegacySessionId,
 }
 
 fn terminal_ticket(stage: TicketStage) -> bool {
@@ -27,6 +28,7 @@ fn terminal_ticket(stage: TicketStage) -> bool {
 async fn recipient(state: &AppState, route: &MessageRoute) -> Result<Recipient> {
     let target = route.refs.target_ref.clone();
     let requested = route.requested_session;
+    let allow_delivered_worker = route.allow_delivered_worker;
     let person = route.refs.source_ref.kind == RefKind::Person;
     db(state, move |store| {
         let Some(object) = store.object(&target)? else {
@@ -46,6 +48,15 @@ async fn recipient(state: &AppState, route: &MessageRoute) -> Result<Recipient> 
             RefKind::Ticket => {
                 let ticket = store.ticket(target.uuid_id().unwrap())?;
                 if let Some(ticket) = ticket {
+                    // Check the original binding again whenever the queue drains.
+                    if allow_delivered_worker
+                        && object.state == "delivered"
+                        && ticket.stage == TicketStage::Delivered
+                        && requested.is_some()
+                        && requested == ticket.session_id
+                    {
+                        closed = object.tombstone;
+                    }
                     if ticket.stage == TicketStage::Queued {
                         None
                     } else {
@@ -72,9 +83,10 @@ async fn recipient(state: &AppState, route: &MessageRoute) -> Result<Recipient> 
                     .filter(|parent| parent.kind == RefKind::Ticket)
                 {
                     let ticket = store.ticket(ticket.uuid_id().unwrap())?;
-                    closed |= ticket
-                        .as_ref()
-                        .is_none_or(|ticket| !person && terminal_ticket(ticket.stage));
+                    closed |= ticket.as_ref().is_none_or(|ticket| {
+                        (!person && terminal_ticket(ticket.stage))
+                            || (allow_delivered_worker && ticket.session_id != target.uuid_id())
+                    });
                     if ticket.is_some_and(|ticket| ticket.stage == TicketStage::Queued) {
                         None
                     } else {
@@ -187,6 +199,7 @@ pub(super) async fn person(
             supersedes: None,
         },
         requested_session: (!explicit_worker_from_brain).then_some(id),
+        allow_delivered_worker: false,
         steer,
         text: input.content.clone(),
         revision: input.configuration_revision,
@@ -237,6 +250,7 @@ pub(crate) async fn from_brain(
             supersedes: None,
         },
         requested_session: requested,
+        allow_delivered_worker: start_recipient == StartRecipient::LegacySessionId,
         steer,
         text: text.to_owned(),
         revision: None,
@@ -261,6 +275,7 @@ pub(crate) async fn system_message(
             supersedes: None,
         },
         requested_session: Some(id),
+        allow_delivered_worker: false,
         steer: false,
         text,
         revision: None,
@@ -354,7 +369,7 @@ async fn route(
         && let Ok(session) = session_record(state, id).await
         && let Err(error) = start_locked(state, &session).await
     {
-        if start_recipient == StartRecipient::Required {
+        if start_recipient == StartRecipient::LegacySessionId {
             let ack = receipt(&message, &to, "closed", Some(&error.message));
             let reference = message.reference();
             let reason = error.message.clone();
@@ -515,6 +530,7 @@ pub(super) async fn import(
             supersedes: None,
         },
         requested_session: Some(session),
+        allow_delivered_worker: false,
         steer: false,
         text,
         revision: None,

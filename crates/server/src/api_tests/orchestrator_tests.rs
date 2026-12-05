@@ -5220,13 +5220,11 @@ async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
     f.state.chats.shutdown().await;
 }
 
-#[tokio::test]
-async fn brain_message_after_delivery_resumes_worker_only_by_legacy_session_id() {
-    use tendly_domain::{AgentRole, Ref, RefKind};
+async fn delivered_worker_fixture() -> (Fixture, String, tendly_domain::Ticket, Uuid) {
+    use tendly_domain::AgentRole;
 
     let (f, brain, token, _, _) = stall_fixture().await;
-    let (requirement, ids) =
-        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
     let ticket_id: Uuid = ids["A"].parse().unwrap();
     let worker = super::conversation_tests::new_chat(&f).await;
     let store = &f.state.store;
@@ -5240,9 +5238,17 @@ async fn brain_message_after_delivery_resumes_worker_only_by_legacy_session_id()
     store.update_ticket(&work).unwrap();
     work.stage = TicketStage::Delivered;
     store.update_ticket(&work).unwrap();
+    (f, token, work, worker)
+}
+
+#[tokio::test]
+async fn brain_message_after_delivery_resumes_worker_only_by_legacy_session_id() {
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, token, work, worker) = delivered_worker_fixture().await;
     assert!(!crate::agent::live(&f.state, worker));
 
-    let ticket_ref = Ref::uuid(RefKind::Ticket, ticket_id);
+    let ticket_ref = Ref::uuid(RefKind::Ticket, work.id);
     let session_ref = Ref::uuid(RefKind::Session, worker);
     for target_ref in [&ticket_ref, &session_ref] {
         let receipt = tool_text(
@@ -5263,13 +5269,32 @@ async fn brain_message_after_delivery_resumes_worker_only_by_legacy_session_id()
         assert!(!crate::agent::live(&f.state, worker));
     }
 
+    let invalid = agent_call(
+        &f,
+        &token,
+        "tendly_session",
+        json!({
+            "action": "message", "session_id": worker, "text": "Legacy follow-up",
+            "message_id": "invalid"
+        }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true, "{invalid}");
+    assert!(
+        invalid.to_string().contains("Invalid message_id"),
+        "{invalid}"
+    );
+    assert!(!crate::agent::live(&f.state, worker));
+
+    let message_id = Uuid::new_v4();
     let receipt = tool_text(
         &agent_call(
             &f,
             &token,
             "tendly_session",
             json!({
-                "action": "message", "session_id": worker, "text": "Legacy follow-up"
+                "action": "message", "session_id": worker, "text": "Legacy follow-up",
+                "message_id": message_id
             }),
         )
         .await,
@@ -5277,17 +5302,154 @@ async fn brain_message_after_delivery_resumes_worker_only_by_legacy_session_id()
     assert_eq!(receipt["delivery"], "delivered", "{receipt}");
     assert_eq!(receipt["sent"], true, "{receipt}");
     assert_eq!(receipt["id"], json!(worker), "{receipt}");
-    assert_eq!(receipt["ticket_id"], json!(ticket_id), "{receipt}");
+    assert_eq!(receipt["message_id"], json!(message_id), "{receipt}");
+    assert_eq!(receipt["ticket_id"], json!(work.id), "{receipt}");
     assert_eq!(receipt["ticket_ref"], json!(ticket_ref), "{receipt}");
-    assert_eq!(receipt["requirement_id"], json!(requirement), "{receipt}");
+    assert_eq!(
+        receipt["requirement_id"],
+        json!(work.requirement_id),
+        "{receipt}"
+    );
     assert_eq!(receipt["current_session_id"], json!(worker), "{receipt}");
     assert!(crate::agent::live(&f.state, worker));
     wait_for_worker_idle(&f, worker).await;
     assert_eq!(
-        store.ticket(ticket_id).unwrap().unwrap().stage,
+        f.state.store.ticket(work.id).unwrap().unwrap().stage,
         TicketStage::Delivered
     );
     f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn brain_message_after_delivery_queues_once_while_the_worker_is_busy() {
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, token, work, worker) = delivered_worker_fixture().await;
+    crate::conversations::say(&f.state, worker, "WAIT".into())
+        .await
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("running")).await;
+
+    let message_id = Uuid::new_v4();
+    let args = json!({
+        "action": "message", "session_id": worker, "text": "After the busy turn",
+        "message_id": message_id
+    });
+    let mut receipt = tool_text(&agent_call(&f, &token, "tendly_session", args.clone()).await);
+    assert_eq!(receipt["delivery"], "queued", "{receipt}");
+    assert_eq!(receipt["sent"], false, "{receipt}");
+    assert_eq!(receipt["id"], json!(worker), "{receipt}");
+    assert_eq!(receipt["message_id"], json!(message_id), "{receipt}");
+    assert_eq!(receipt["ticket_id"], json!(work.id), "{receipt}");
+    receipt["duplicate"] = json!(true);
+    assert_eq!(
+        tool_text(&agent_call(&f, &token, "tendly_session", args.clone()).await),
+        receipt
+    );
+    let mut changed = args.clone();
+    changed["text"] = json!("Different follow-up");
+    let conflict = agent_call(&f, &token, "tendly_session", changed).await;
+    assert_eq!(conflict["isError"], true, "{conflict}");
+    assert!(conflict.to_string().contains("already used"), "{conflict}");
+
+    let conflict = agent_call(
+        &f,
+        &token,
+        "tendly_session",
+        json!({
+            "action": "message", "target_ref": Ref::uuid(RefKind::Ticket, work.id),
+            "text": args["text"], "message_id": message_id
+        }),
+    )
+    .await;
+    assert_eq!(conflict["isError"], true, "{conflict}");
+    assert!(conflict.to_string().contains("already used"), "{conflict}");
+
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/interrupt"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    wait_for_message_delivery(&f, message_id).await;
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, worker).await;
+    assert_eq!(
+        tool_text(&agent_call(&f, &token, "tendly_session", args).await),
+        receipt
+    );
+    crate::conversations::drain_agent_queue(&f.state).await;
+    let events = f.state.store.conversation(worker).unwrap().events;
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|event| event["role"] == "user" && event["refs"]["source_ref"]["kind"] == "session")
+        .collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["id"], json!(message_id), "{messages:?}");
+    assert_eq!(
+        f.state.store.ticket(work.id).unwrap().unwrap().stage,
+        TicketStage::Delivered
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn brain_message_does_not_resume_cancelled_or_detached_workers() {
+    use tendly_domain::{Ref, RefKind};
+
+    for stage in [TicketStage::Cancelled, TicketStage::Delivered] {
+        let (f, token, mut work, worker) = delivered_worker_fixture().await;
+        crate::conversations::say(&f.state, worker, "WAIT".into())
+            .await
+            .unwrap();
+        wait_event(&f, worker, "turn", Some("running")).await;
+
+        let message_id = Uuid::new_v4();
+        let queued = tool_text(
+            &agent_call(
+                &f,
+                &token,
+                "tendly_session",
+                json!({
+                    "action": "message", "session_id": worker, "text": "Queued before change",
+                    "message_id": message_id
+                }),
+            )
+            .await,
+        );
+        assert_eq!(queued["delivery"], "queued", "{queued}");
+        work.stage = stage;
+        if stage == TicketStage::Delivered {
+            work.session_id = Some(super::conversation_tests::new_chat(&f).await);
+        }
+        f.state.store.update_ticket(&work).unwrap();
+        f.state.chats.stop(worker).await.unwrap();
+        crate::conversations::drain_agent_queue(&f.state).await;
+        let status = f
+            .state
+            .store
+            .message_status(&Ref::uuid(RefKind::Message, message_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status["delivery"], "closed", "{stage:?}: {status}");
+
+        let receipt = tool_text(
+            &agent_call(
+                &f,
+                &token,
+                "tendly_session",
+                json!({
+                    "action": "message", "session_id": worker, "text": "After the change"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(receipt["delivery"], "closed", "{stage:?}: {receipt}");
+        assert!(!crate::agent::live(&f.state, worker), "{stage:?}");
+        f.state.chats.shutdown().await;
+    }
 }
 
 #[tokio::test]

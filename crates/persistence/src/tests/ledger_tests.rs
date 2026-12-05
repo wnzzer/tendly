@@ -530,6 +530,7 @@ fn ref_preview_upgrade_keeps_pending_messages_and_events() {
             supersedes: None,
         },
         requested_session: None,
+        allow_delivered_worker: false,
         steer: false,
         text: "Still waiting in the REF preview".into(),
         revision: None,

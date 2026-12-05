@@ -17,7 +17,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::time::Duration;
-use tendly_domain::{ProviderKind, Ref, RefKind, Session, SessionId, TicketStage};
+use tendly_domain::{ProviderKind, Ref, RefKind, Session, SessionId};
 
 /// Sessions one session may have running at once.
 const RUNNING_CHILDREN: usize = 4;
@@ -765,16 +765,6 @@ async fn brain_message(
 
     let Some(value) = arguments.get("target_ref") else {
         let (session, ticket) = follow_target(state, brain, session_id(arguments)?).await?;
-        if let Some(ticket) = &ticket
-            && ticket.session_id == Some(session.id)
-            && ticket.stage == TicketStage::Delivered
-        {
-            // The legacy parameter can resume the bound worker after acceptance.
-            let id = session.id;
-            let mut receipt = follow(state, session, "message", arguments).await?;
-            add_ticket_links(&mut receipt, ticket, id);
-            return Ok(receipt);
-        }
         let target = if let Some(ticket) = &ticket
             && ticket.session_id == Some(session.id)
         {
@@ -787,7 +777,7 @@ async fn brain_message(
             brain,
             target,
             Some(session.id),
-            StartRecipient::Required,
+            StartRecipient::LegacySessionId,
             arguments,
         )
         .await?;

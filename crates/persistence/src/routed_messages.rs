@@ -8,6 +8,7 @@ pub struct MessageRoute {
     pub id: Uuid,
     pub refs: RefEnvelope,
     pub requested_session: Option<SessionId>,
+    pub allow_delivered_worker: bool,
     pub steer: bool,
     pub text: String,
     pub revision: Option<u64>,
@@ -64,8 +65,15 @@ impl Store {
             .optional()?;
         if let Some((previous_hash, previous_mode, previous_ack)) = previous {
             let event = event_for(&tx, &reference)?.ok_or(rusqlite::Error::InvalidQuery)?;
+            let same_policy = event.payload["allow_delivered_worker"]
+                .as_bool()
+                .is_none_or(|allowed| allowed == message.allow_delivered_worker);
             return Ok(
-                if previous_hash == hash && previous_mode == mode && event.refs == message.refs {
+                if previous_hash == hash
+                    && previous_mode == mode
+                    && event.refs == message.refs
+                    && same_policy
+                {
                     RouteSubmission::Duplicate(
                         serde_json::from_str(&previous_ack).map_err(conversion_error)?,
                     )
@@ -95,7 +103,12 @@ impl Store {
             "message",
             &reference,
             message.refs.clone(),
-            json!({"mode": mode, "causes": causes, "requested_session_ref": message.requested_session.map(|id| Ref::uuid(RefKind::Session, id))}),
+            json!({
+                "mode": mode,
+                "causes": causes,
+                "requested_session_ref": message.requested_session.map(|id| Ref::uuid(RefKind::Session, id)),
+                "allow_delivered_worker": message.allow_delivered_worker,
+            }),
         )?;
         tx.execute(
             "INSERT INTO routed_messages(ref,requested_session_id,mode,text,text_hash,delivery,revision,ack)
@@ -149,6 +162,7 @@ impl Store {
                     id: reference.uuid_id().ok_or(rusqlite::Error::InvalidQuery)?,
                     refs: event.refs,
                     requested_session: requested.map(parse_uuid).transpose()?,
+                    allow_delivered_worker: event.payload["allow_delivered_worker"] == true,
                     steer: mode == "steer",
                     text,
                     revision,
