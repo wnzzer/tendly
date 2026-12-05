@@ -742,6 +742,7 @@ async fn person_view(
                 json!(ticket.effort.is_some() && ticket.effort != profile.effort);
         }
         entry["activity"] = json!(crate::agent_sessions::activity(state, session));
+        entry["run"] = crate::ticket_run::run_view(state, session).await;
         entry["quota_exhausted"] = json!(worker_quota_exhausted(state, session));
         entry["checkout_path"] = json!(worker.as_ref().and_then(|s| s.checkout_path.as_deref()));
         entry["checkout_branch"] =

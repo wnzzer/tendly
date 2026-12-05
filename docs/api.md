@@ -39,6 +39,7 @@ A session's `role` gives it a part in supervised work, and with it the Tendly ag
 ```text
 GET  /api/orchestrator/requirements?brain_session_id=     -> {requirements:[{requirement,tickets,progress}]}
 GET  /api/orchestrator/requirements/:id                   -> {requirement,tickets,progress}
+GET  /api/orchestrator/usage?brain_session_id=            -> {tickets:{<ticket id>:{available,input,output,cached,total,sessions,measured_sessions,unmeasured:[{session_id,provider,reason}]}}} (tokens the clients reported, summed over every worker session a ticket has had, restarts included; a session with no report is listed under `unmeasured` with `terminal_session` or `no_turn_reported`, never estimated)
 POST /api/orchestrator/requirements/:id/approve           (draft -> active; its draft tickets are queued; 409 otherwise)
 POST /api/orchestrator/requirements/:id/cancel
 POST /api/orchestrator/requirements/:id/acceptance/:index [{met}]
@@ -87,7 +88,7 @@ A held-up ticket stays `running` and gets `stall`: `{kind,reason,detail?,session
 
 In `tendly_ticket plan`, `add` and `update`, `workspace` accepts a registered workspace name or id. Omission selects the only workspace when exactly one exists. Multi-workspace requests must name one and receive the available choices if they omit it. The ledger stores the resolved `tickets[].workspace_id`. Requirement-level `command` and `file` conditions accept `workspace` using the same rules and store its resolved id there. `depends_on` accepts a local ticket key or the id of a ticket in any requirement owned by the same brain.
 
-The person's views of a requirement add to each ticket with a worker its `last_report`, `unreported` and `activity`, and once it has one its `verifier_session_id` and `verifier_activity`. The canvas pane kind `orchestrator` shows a brain (`metadata.brain_session_id`, which must have role brain) and optionally one `requirement_id`.
+The person's views of a requirement add to each ticket with a worker its `last_report`, `unreported`, `activity` and `run` (while a turn is running: `{turn_started_at, tool}`, the tool's name only, never its input or command line), and once it has one its `verifier_session_id` and `verifier_activity`. The canvas pane kind `orchestrator` shows a brain (`metadata.brain_session_id`, which must have role brain) and optionally one `requirement_id`.
 
 `progress` is computed from the ledger: `tickets` and `delivered` (not counting cancelled ones), `stages` (count per stage), `estimate` (0–1, the mean of stage weights draft/queued 0, running 0.35, review 0.75, delivered 1; an estimate by stage, not a measure of the work), `critical_path` (keys of the longest chain of undelivered tickets, first step first), `off_path` (undelivered tickets not on it), `acceptance` (`met`/`total` over the requirement's and its tickets' conditions) and `requirement_acceptance`.
 

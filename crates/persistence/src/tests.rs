@@ -4,6 +4,7 @@ mod archive_tests;
 mod ledger_tests;
 mod memory_tests;
 mod session_query_tests;
+mod token_usage_tests;
 
 #[test]
 fn environment_overrides_merge_snapshot_and_reopen_without_changing_templates() {

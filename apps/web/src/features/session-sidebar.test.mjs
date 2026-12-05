@@ -367,3 +367,20 @@ test("a row says what was last asked there, and archives in one step", async () 
   assert.ok(!bare.includes("workspace-session-preview"), "nothing said yet means no second line");
   assert.ok(!bare.includes("session-archive-quick"), "and no archive where the server cannot");
 });
+
+test("a row's state is a badge on the client's icon, one of the four the status dot always had", async () => {
+  const states = { starting: "starting", running: "running", waiting: "Needs you", failed: "failed" };
+  for (const [status, label] of Object.entries(states)) {
+    const { html } = await render(SessionRow, { session: session(status, { status }) });
+    const badge = html.match(/<span[^>]*class="session-badge ([a-z]+)"[^>]*>/);
+    assert.ok(badge, `${status} has a badge`);
+    assert.equal(badge[1], status);
+    assert.ok(badge[0].includes(`aria-label="${label}"`) && badge[0].includes(`title="${label}"`), badge[0]);
+    // The badge sits inside the icon's box, and the old trailing dot is gone.
+    assert.match(html, /workspace-session-provider[^>]*>.*<svg.*session-badge/s);
+    assert.doesNotMatch(html, /state-dot/);
+  }
+  // A stopped session is not a fifth state: it draws no badge.
+  const { html } = await render(SessionRow, { session: session("stopped", { status: "stopped" }) });
+  assert.doesNotMatch(html, /session-badge|state-dot/);
+});

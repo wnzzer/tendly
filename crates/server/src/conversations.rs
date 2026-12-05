@@ -239,6 +239,13 @@ impl ChatRuntime {
     pub(crate) fn last_turn_ended(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         *self.last_turn_ended.lock().unwrap()
     }
+    /// When the turn now running began, if one is.
+    pub(crate) fn turn_started_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        if !self.running() || !self.busy.load(Ordering::Acquire) {
+            return None;
+        }
+        self.worker.lock().expect("worker turn").started()
+    }
     pub(crate) fn idle(&self) -> bool {
         self.ready.load(Ordering::Acquire)
             && !self.busy.load(Ordering::Acquire)

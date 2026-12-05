@@ -76,6 +76,7 @@ mod tailscale;
 mod tasks;
 mod ticket_git;
 mod ticket_models;
+mod ticket_run;
 mod update;
 mod usage;
 mod user_shell;
@@ -493,6 +494,7 @@ fn router(state: AppState) -> Router {
         .merge(agent_roles::routes())
         .merge(brief::routes())
         .merge(orchestrator::routes())
+        .merge(ticket_run::routes())
         .merge(brain_clients::routes())
         .merge(activity::routes())
         .merge(conversations::routes())

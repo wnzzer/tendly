@@ -1,0 +1,175 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useI18n } from "../i18n";
+import type { Ticket } from "./orchestrator";
+import { elapsedText, formatTokens, ticketRun, ticketTokensText, type TicketTokens } from "./ticket-run";
+
+/**
+ * Whether a ticket's worker is running, and what it has spent: the top-right
+ * of its row and of its details. The activity is the worker's own turn (how
+ * long it has run, the *name* of the tool it is in -- never the command), the
+ * tokens are what its clients reported across every worker the ticket has had.
+ * A count no client reported shows "—" and says why; nothing is estimated.
+ */
+const props = defineProps<{ ticket: Ticket; tokens?: TicketTokens; compact?: boolean }>();
+const { t } = useI18n();
+
+const run = computed(() => ticketRun(props.ticket));
+const spent = computed(() => ticketTokensText(props.tokens));
+
+const now = ref(Date.now());
+let timer: ReturnType<typeof setInterval> | undefined;
+// Ticking is the browser's business: nothing starts while rendering on the server.
+function tick(since: number | undefined) {
+  clearInterval(timer);
+  timer = undefined;
+  if (since === undefined) return;
+  now.value = Date.now();
+  timer = setInterval(() => (now.value = Date.now()), 1000);
+}
+onMounted(() => {
+  tick(run.value?.since);
+  watch(() => run.value?.since, tick);
+});
+onBeforeUnmount(() => clearInterval(timer));
+
+const what = computed(() => {
+  switch (run.value?.kind) {
+    case "working":
+      return run.value.tool ?? t("Turn in progress");
+    case "starting":
+      return t("Worker starting");
+    case "approval":
+      return t("Waits for approval");
+    case "idle":
+      return t("Worker idle");
+    case "stopped":
+      return t("Worker stopped");
+    default:
+      return "";
+  }
+});
+const elapsed = computed(() => {
+  const since = run.value?.since;
+  return since === undefined ? "" : elapsedText(now.value - since);
+});
+
+const tokenTitle = computed(() => {
+  const view = spent.value;
+  const tokens = props.tokens;
+  if (!view || !tokens) return "";
+  const reason =
+    view.reason === "terminal_session"
+      ? t("a terminal-mode worker, whose client reports no token counts")
+      : t("a worker whose client has not reported a finished turn yet");
+  if (!tokens.available) return t("Tokens unavailable: {reason}", { reason });
+  const base = t("Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} worker session(s)", {
+    input: formatTokens(tokens.input),
+    cached: formatTokens(tokens.cached),
+    output: formatTokens(tokens.output),
+    sessions: tokens.sessions,
+  });
+  return view.partial
+    ? `${base} · ${t("Excludes {n} session(s) with no count: {reason}", { n: tokens.unmeasured.length, reason })}`
+    : base;
+});
+const label = computed(() =>
+  [run.value && [what.value, elapsed.value].filter(Boolean).join(" · "), tokenTitle.value].filter(Boolean).join(" — "),
+);
+</script>
+
+<template>
+  <span
+    v-if="run || spent"
+    :class="['run-chip', run?.kind, { compact }]"
+    role="group"
+    :aria-label="label"
+    :title="label"
+  >
+    <template v-if="run">
+      <i class="run-dot" aria-hidden="true" />
+      <span class="run-what" aria-hidden="true">{{ what }}</span>
+      <span v-if="elapsed" class="run-time" aria-hidden="true">{{ elapsed }}</span>
+    </template>
+    <span v-if="spent" class="run-tokens" aria-hidden="true"
+      >{{ spent.text }}{{ spent.partial ? "+" : "" }}<small>{{ t("tok") }}</small></span
+    >
+  </span>
+</template>
+
+<style scoped>
+.run-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.run-dot {
+  flex: none;
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.run-chip.working .run-dot {
+  background: var(--focus);
+  animation: run-pulse 1.6s ease-in-out infinite;
+}
+.run-chip.working {
+  color: var(--ink-soft);
+}
+.run-chip.starting .run-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+.run-chip.approval .run-dot {
+  background: var(--warn);
+}
+.run-chip.stopped .run-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--faint);
+}
+.run-what {
+  min-width: 0;
+  max-width: 14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.run-time {
+  color: var(--muted);
+}
+.run-tokens {
+  color: var(--ink-soft);
+}
+.run-tokens small {
+  margin-left: 2px;
+  color: var(--faint);
+  font-size: inherit;
+}
+/* A narrow row keeps the dot, the time and the count; the tool's name is in the tooltip and the details. */
+.run-chip.compact .run-what {
+  max-width: 7em;
+}
+@media (max-width: 640px) {
+  .run-chip.compact .run-what {
+    display: none;
+  }
+}
+@keyframes run-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .run-chip.working .run-dot {
+    animation: none;
+  }
+}
+</style>

@@ -11,6 +11,7 @@ import SessionCommonActions from "./SessionCommonActions.vue";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { isBrain } from "./orchestrator";
+import { sessionBadge } from "./session-badge";
 
 const props = withDefaults(
   defineProps<{
@@ -52,6 +53,7 @@ const confirmDelete = ref(false);
 /** Deleting is offered only where the server allows it: a temporary session,
  * or a permanent one already archived out of its workspace list. */
 const deletable = computed(() => isEphemeralSession(props.session) || isSessionArchived(props.session));
+const badge = computed(() => sessionBadge(props.session.status));
 const renaming = ref(false),
   titleDraft = ref(props.session.title),
   renameInput = ref<HTMLInputElement>();
@@ -356,26 +358,31 @@ function submitRename() {
             v-else
             :provider="session.provider"
             :size="14"
-        /></span>
+          /><span
+            v-if="badge"
+            :class="['session-badge', badge.kind]"
+            role="img"
+            :title="t(badge.labelKey)"
+            :aria-label="t(badge.labelKey)"
+            ><svg viewBox="0 0 10 10" aria-hidden="true">
+              <path v-if="badge.kind === 'waiting'" d="M5 2.4v3M5 7.4v.2" />
+              <path v-else-if="badge.kind === 'failed'" d="m3.2 3.2 3.6 3.6M6.8 3.2 3.2 6.8" /></svg
+          ></span>
+        </span>
         <span class="workspace-session-text"
           ><strong class="workspace-session-title">{{ session.title }}</strong
           ><small v-if="session.preview" class="workspace-session-preview">{{ session.preview }}</small></span
         >
-        <!-- At rest a row says only what needs saying: a dot for running,
-             waiting on you or failed. When it was last active shows with the
-             row's actions, on hover. -->
+        <!-- At rest a row says only what needs saying: the client's icon
+             carries the state as a corner badge. When it was last active
+             shows with the row's actions, on hover. -->
         <small class="workspace-session-meta"
           ><Icon v-if="isSessionArchived(session)" name="archive" :size="11" :aria-label="t('Archived session')" /><span
             v-if="isEphemeralSession(session)"
             class="session-temporary-badge"
             >{{ t("Temporary") }}</span
-          ><span v-if="workspaceName" class="workspace-session-when">{{ workspaceName }}</span
-          ><span
-            v-if="session.status !== 'stopped'"
-            :class="['state-dot', session.status]"
-            :title="t(session.status === 'waiting' ? 'Needs you' : session.status)"
-            :aria-label="t(session.status === 'waiting' ? 'Needs you' : session.status)"
-        /></small>
+          ><span v-if="workspaceName" class="workspace-session-when">{{ workspaceName }}</span></small
+        >
       </button>
       <div class="sidebar-session-actions">
         <small class="session-last-active">{{ lastActive }}</small>
@@ -535,6 +542,7 @@ function submitRename() {
   text-align: left;
 }
 .workspace-session-provider {
+  position: relative;
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -584,13 +592,46 @@ function submitRename() {
   flex: none;
   color: var(--faint);
 }
-.workspace-session-meta > .state-dot {
-  width: 6px;
-  height: 6px;
-  margin: 0 1px;
+/* The session's state, as a badge on the client's icon. The ring is the row's
+   own ground (--row-fade), so the badge reads as cut out of the icon on every
+   row tone, light or dark. Shape differs by state as well as colour. */
+.session-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--faint);
+  color: var(--on-accent);
+  box-shadow: 0 0 0 1.5px var(--row-fade);
 }
-.workspace-session-meta > .state-dot.waiting {
-  box-shadow: 0 0 0 2.5px var(--warn-soft);
+.session-badge > svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+.session-badge.running {
+  background: var(--focus);
+}
+/* Starting is a ring with nothing in it yet. */
+.session-badge.starting {
+  background: var(--row-fade);
+  box-shadow:
+    0 0 0 1.5px var(--row-fade),
+    inset 0 0 0 1.5px var(--muted);
+}
+.session-badge.waiting {
+  background: var(--warn);
+}
+.session-badge.failed {
+  background: var(--danger);
 }
 .sidebar-session-actions {
   position: absolute;

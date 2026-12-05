@@ -256,6 +256,13 @@ pub struct TurnWatch {
 /// What a worker is told when a turn ends without a report.
 pub const REMINDER: &str = "Your turn ended without a tendly_report. Report how your work stands now with tendly_report, and start no new work in this turn.";
 
+impl TurnWatch {
+    /// When the running turn began; none between turns.
+    pub(crate) fn started(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.started
+    }
+}
+
 pub fn turn_started(runtime: &crate::conversations::ChatRuntime) {
     runtime.worker.lock().expect("worker turn").started = Some(chrono::Utc::now());
 }

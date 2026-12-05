@@ -9,6 +9,7 @@ import { computed, ref } from "vue";
 import { json, request } from "./api";
 import { permissionTarget, type PermissionRequest } from "./chat-approvals";
 import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
+import type { TicketTokens } from "./ticket-run";
 
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
 export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
@@ -161,6 +162,8 @@ export interface Ticket {
   verifier_session_id?: string | null;
   reviewer?: { session_id: string; provider: Ticket["provider"]; endpoint?: string | null; model?: string | null };
   verifier_activity?: string;
+  /** While a worker's turn runs: when it began and the tool it is in (its name only). */
+  run?: { turn_started_at: string; tool: string | null } | null;
 }
 
 export interface Requirement {
@@ -349,6 +352,12 @@ export const listRequirements = (brainId: string) =>
   request<{ requirements: RequirementView[] }>(
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,
   ).then(body => body.requirements);
+/** Tokens by ticket id, over every worker session each has had. */
+export const ticketTokens = ref<Record<string, TicketTokens>>({});
+export const refreshTicketTokens = (brainId: string) =>
+  request<{ tickets: Record<string, TicketTokens> }>(
+    `${base}/usage?brain_session_id=${encodeURIComponent(brainId)}`,
+  ).then(body => (ticketTokens.value = body.tickets));
 export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;

@@ -4520,3 +4520,111 @@ async fn restarting_a_ticket_frees_the_old_workers_place() {
     f.state.chats.shutdown().await;
     assert_eq!(f.state.chats.load().running, 0);
 }
+
+/// Tokens come only from what the clients reported, summed over every worker
+/// session the ticket has had, and a worker that reports nothing is named.
+#[tokio::test]
+async fn a_tickets_tokens_sum_every_worker_session_and_name_the_unmeasured_ones() {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, _, second) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    let usage_path = format!("/api/orchestrator/usage?brain_session_id={brain}");
+    let tokens = |body: &Value| body["tickets"][&ids["A"]].clone();
+    let (code, before) = call(f.app(), "GET", &usage_path, Value::Null).await;
+    assert_eq!(code, StatusCode::OK, "{before}");
+    let base_old = tokens(&before);
+
+    for event in [
+        json!({"type":"usage","turn":{"input":1000,"output":200,"cached":400}}),
+        // A context reading is not a turn's cost.
+        json!({"type":"usage","input_tokens":777,"context_tokens":777}),
+    ] {
+        f.state.store.append_conversation_event(old, event).unwrap();
+    }
+    let (code, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": second["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{restarted}");
+    let new: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(new, old);
+    wait_event(&f, new, "turn", Some("completed")).await;
+    f.state
+        .store
+        .append_conversation_event(
+            new,
+            json!({"type":"usage","turn":{"input":30,"output":4,"cached":0}}),
+        )
+        .unwrap();
+    let (_, after_restart) = call(f.app(), "GET", &usage_path, Value::Null).await;
+    let summed = tokens(&after_restart);
+    assert_eq!(summed["sessions"], 2, "{summed}");
+    assert_eq!(summed["available"], true);
+    // The old worker's 1000/200 and the new one's 30/4, whatever else the
+    // fixture's own client reported before them.
+    let fixture_input = base_old["input"].as_u64().unwrap_or(0);
+    let fixture_output = base_old["output"].as_u64().unwrap_or(0);
+    assert!(
+        summed["input"].as_u64().unwrap() >= 1030 + fixture_input,
+        "{summed}"
+    );
+    assert!(
+        summed["output"].as_u64().unwrap() >= 204 + fixture_output,
+        "{summed}"
+    );
+    assert_eq!(
+        summed["total"].as_u64().unwrap(),
+        summed["input"].as_u64().unwrap() + summed["output"].as_u64().unwrap()
+    );
+
+    // A terminal-mode worker in its history is named, not guessed at.
+    let workspace = f
+        .state
+        .store
+        .get_session(old)
+        .unwrap()
+        .unwrap()
+        .workspace_id;
+    let terminal = f
+        .state
+        .store
+        .create_session(workspace, ProviderKind::Codex, "terminal worker")
+        .unwrap();
+    let mut record = f
+        .state
+        .store
+        .ticket(ids["A"].parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let mut restart = record.restarts[0].clone();
+    restart.from_session_id = Some(terminal.id);
+    record.restarts.push(restart);
+    f.state.store.update_ticket(&record).unwrap();
+    let (_, mixed) = call(f.app(), "GET", &usage_path, Value::Null).await;
+    let mixed = tokens(&mixed);
+    assert_eq!(mixed["sessions"], 3, "{mixed}");
+    assert_eq!(mixed["input"], summed["input"], "unmeasured adds nothing");
+    let unmeasured = mixed["unmeasured"].as_array().unwrap();
+    assert!(
+        unmeasured.iter().any(
+            |u| u["session_id"] == terminal.id.to_string() && u["reason"] == "terminal_session"
+        ),
+        "{mixed}"
+    );
+}

@@ -7,6 +7,7 @@
  */
 import { SESSION_ACTIONS } from "./session-actions-context";
 import TicketDetails from "./TicketDetails.vue";
+import TicketRunChip from "./TicketRunChip.vue";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { profileUsable } from "./profile-preferences";
@@ -45,6 +46,8 @@ import {
   recheckRequirement,
   recheckTicket,
   refreshSchedulerSettings,
+  refreshTicketTokens,
+  ticketTokens,
   schedulerSettings as settings,
   schedulerReady,
   schedulerSaving,
@@ -170,6 +173,8 @@ const runningCount = computed(() =>
 
 let timer: ReturnType<typeof setInterval> | undefined;
 let refreshRevision = 0;
+const TOKENS_EVERY = 12_000;
+let tokensAt = 0;
 async function refresh() {
   if (!props.brainSessionId) return;
   const revision = ++refreshRevision;
@@ -178,6 +183,11 @@ async function refresh() {
     if (revision !== refreshRevision) return;
     views.value = next;
     loadError.value = "";
+    // Token sums read each worker's whole history, so they are asked for less often than the ledger moves.
+    if (Date.now() - tokensAt >= TOKENS_EVERY) {
+      tokensAt = Date.now();
+      void refreshTicketTokens(props.brainSessionId).catch(() => undefined);
+    }
     void listEndpointHolds()
       .then(holds => (endpointHolds.value = holds))
       .catch(() => undefined);
@@ -199,7 +209,11 @@ onMounted(() => {
 onBeforeUnmount(() => clearInterval(timer));
 watch(
   () => props.brainSessionId,
-  () => void refresh(),
+  () => {
+    tokensAt = 0;
+    ticketTokens.value = {};
+    void refresh();
+  },
 );
 
 function refreshApprovals() {
@@ -1334,9 +1348,13 @@ async function setUp() {
                       ><span class="tr-key">{{ ticket.key }}</span
                       >{{ ticket.title }}</span
                     >
-                    <span v-if="!ticketAcceptanceActions(ticket)" class="tr-st">{{
-                      ticketStatusText(ticket, t, now)
-                    }}</span>
+                    <span class="tr-end"
+                      ><TicketRunChip compact :ticket="ticket" :tokens="ticketTokens[ticket.id]" /><span
+                        v-if="!ticketAcceptanceActions(ticket)"
+                        class="tr-st"
+                        >{{ ticketStatusText(ticket, t, now) }}</span
+                      ></span
+                    >
                   </div>
                   <input
                     v-if="reachable(ticket)"
@@ -2737,6 +2755,14 @@ async function setUp() {
 }
 .tr-key {
   color: var(--faint);
+}
+/* The run chip and the state word, one cell at the row's end. */
+.tr-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  justify-content: flex-end;
 }
 .tr-st {
   max-width: 10em;

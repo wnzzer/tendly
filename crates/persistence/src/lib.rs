@@ -9,7 +9,9 @@
 //! every minute and are disposable.
 
 mod conversations;
-pub use conversations::{ConversationPage, MessageSubmission, SearchHit, StoredConversation};
+pub use conversations::{
+    ConversationPage, MessageSubmission, SearchHit, SessionTokens, StoredConversation,
+};
 pub use ledger::{APPROVAL_DETAIL_PREFIX, PendingReport, WATCHDOG_NOTICE_PREFIX};
 pub use roles::NewReport;
 mod balances;

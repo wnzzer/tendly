@@ -1,3 +1,15 @@
+/// What a session's clients reported spending, summed over its turns.
+/// `input` counts what the client counts as input, cache reads included;
+/// `cached` is the part of it served from cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionTokens {
+    /// How many usage reports were summed.
+    pub reports: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+}
+
 use super::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -549,6 +561,46 @@ impl Store {
             )?
             .collect::<Result<_>>()?;
         Ok((events.len() <= limit).then_some(events))
+    }
+
+    /// The tokens a session's turns cost, summed from the `usage` events the
+    /// clients themselves reported (`{"type":"usage","turn":{input,output,cached}}`).
+    /// A session that reported none has no entry, so a caller can tell "spent
+    /// nothing yet" from "was never measured". Nothing is estimated.
+    pub fn session_token_usage(
+        &self,
+        sessions: &[SessionId],
+    ) -> Result<std::collections::HashMap<SessionId, SessionTokens>> {
+        let conn = self.connection.lock().expect("sqlite lock");
+        let mut statement = conn.prepare(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(json_extract(event_json,'$.turn.input')),0),
+                    COALESCE(SUM(json_extract(event_json,'$.turn.output')),0),
+                    COALESCE(SUM(json_extract(event_json,'$.turn.cached')),0)
+             FROM conversation_events
+             WHERE session_id=?1
+               AND json_extract(event_json,'$.type')='usage'
+               AND json_type(event_json,'$.turn')='object'",
+        )?;
+        let mut totals = std::collections::HashMap::new();
+        for session in sessions {
+            let (reports, input, output, cached): (i64, i64, i64, i64) = statement
+                .query_row([session.to_string()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+            if reports > 0 {
+                totals.insert(
+                    *session,
+                    SessionTokens {
+                        reports: reports as u64,
+                        input: input.max(0) as u64,
+                        output: output.max(0) as u64,
+                        cached: cached.max(0) as u64,
+                    },
+                );
+            }
+        }
+        Ok(totals)
     }
 
     /// What was said before the latest fresh native context, written out for
