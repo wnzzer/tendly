@@ -78,7 +78,7 @@ pub enum AcceptanceCheck {
     File { path: String },
     /// The person says it is met.
     Person,
-    /// Another client's review finds nothing blocking.
+    /// An independent review finds nothing blocking.
     Review,
 }
 
@@ -95,7 +95,7 @@ pub enum AcceptanceStatus {
     Passed,
     /// Failed (non-zero exit, timeout, missing/escaping file, etc.).
     Failed,
-    /// No eligible cross-review endpoint was available.
+    /// Legacy review that was skipped when no reviewer endpoint was eligible.
     Skipped,
 }
 

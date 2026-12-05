@@ -34,15 +34,12 @@ async fn claude_profile(f: &Fixture) -> Uuid {
 /// worker, and the worker's worktree.
 async fn started(f: &Fixture, acceptance: Value) -> (Uuid, String, String, Uuid, PathBuf) {
     codex_profile(f).await;
-    let claude = claude_profile(f).await;
-    if acceptance
+    claude_profile(f).await;
+    let review = acceptance
         .as_array()
         .unwrap()
         .iter()
-        .any(|condition| condition["kind"] == "review")
-    {
-        reserve_balance(f, claude, 80.0, 0);
-    }
+        .any(|condition| condition["kind"] == "review");
     let repo = f.path.join("repo");
     git(&repo, &["checkout", "-qb", "main"]);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -73,7 +70,7 @@ async fn started(f: &Fixture, acceptance: Value) -> (Uuid, String, String, Uuid,
             json!({
                 "action": "plan", "title": "Verified", "goal": "Checked by a verifier",
                 "tickets": [{ "key": "A", "title": "Change", "task": "Add feature.txt", "provider": "codex",
-                              "endpoint_id": f.endpoint("codex"), "deliverable": "code", "acceptance": acceptance }],
+                              "endpoint_id": f.endpoint("codex"), "deliverable": "code", "review": review, "acceptance": acceptance }],
             }),
         )
         .await,
@@ -584,15 +581,21 @@ async fn reruns_stop_after_two_and_environment_triage_stays_on_the_condition() {
     f.state.chats.shutdown().await;
 }
 
+fn age_review_retry(f: &Fixture, id: Uuid) {
+    let mut ticket = f.state.store.ticket(id).unwrap().unwrap();
+    ticket.acceptance[0].checked_at = Some(chrono::Utc::now() - chrono::Duration::seconds(31));
+    f.state.store.update_ticket(&ticket).unwrap();
+}
+
 #[tokio::test]
-async fn with_no_eligible_reviewer_endpoint_the_default_review_is_skipped() {
+async fn unavailable_review_waits_and_retries_when_a_slot_opens() {
     let f = chat_fixture();
     // Only the worker’s own client and a Claude endpoint below the reserve.
     let repo = f.path.join("repo");
     codex_profile(&f).await;
     let claude = claude_profile(&f).await;
     reserve_balance(&f, f.endpoint("codex"), 95.0, 0);
-    reserve_balance(&f, claude, 20.0, 0);
+    reserve_balance(&f, claude, 19.0, 0);
     git(&repo, &["checkout", "-qb", "main"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
     let brain = new_chat(&f).await;
@@ -649,11 +652,116 @@ async fn with_no_eligible_reviewer_endpoint_the_default_review_is_skipped() {
     let review = &view["tickets"][0]["acceptance"][0];
     assert_eq!(review["kind"], "review");
     assert_eq!(review["label"], "Cross-review");
-    assert_eq!(review["status"], "skipped");
-    assert_eq!(review["output"], "Skipped: no eligible reviewer endpoint");
-    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(review["status"], "pending");
+    assert_eq!(review["met"], false);
+    let output = review["output"].as_str().unwrap();
+    assert!(output.contains("the worker uses this endpoint"), "{output}");
+    assert!(output.contains("Claude (Claude Code)"), "{output}");
+    assert!(output.contains("19%"), "{output}");
+    assert_eq!(view["tickets"][0]["stage"], "review");
     assert!(view["tickets"][0]["reviewer"].is_null());
-    assert!(!said_to(&f, brain, "No verifier could take this"));
+
+    // An alternate Codex endpoint has unknown quota and is eligible as a fallback.
+    let (status, fallback) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"Alternate Codex","provider":"codex","model":"fixture-alt",
+            "environment":{"FIXTURE_AUTH":{"kind":"literal","value":"test"}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{fallback}");
+
+    let mut holders = Vec::new();
+    let load = f.state.chats.load();
+    for _ in load.running..load.limit {
+        let runtime = Arc::new(conversations::ChatRuntime::for_test());
+        let supervisor = tokio::spawn(std::future::pending::<()>());
+        let abort = supervisor.abort_handle();
+        runtime.supervised_by(supervisor);
+        f.state
+            .chats
+            .register_for_test(Uuid::new_v4(), runtime.clone());
+        holders.push((runtime, abort));
+    }
+    let id = view["tickets"][0]["id"].as_str().unwrap().parse().unwrap();
+    // Upgraded servers also reclaim a legacy skip on a still-open ticket.
+    let mut old = f.state.store.ticket(id).unwrap().unwrap();
+    old.acceptance[0].met = true;
+    old.acceptance[0].status = tendly_domain::AcceptanceStatus::Skipped;
+    old.acceptance[0].output = Some("Skipped: no eligible reviewer endpoint".into());
+    f.state.store.update_ticket(&old).unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let review = &view["tickets"][0]["acceptance"][0];
+    assert_eq!(review["status"], "pending");
+    assert_eq!(review["met"], false);
+    assert!(
+        review["output"]
+            .as_str()
+            .unwrap()
+            .contains("native chat slots are full")
+    );
+    assert!(view["tickets"][0]["reviewer"].is_null());
+
+    for (runtime, abort) in holders {
+        runtime.retire();
+        abort.abort();
+    }
+    // The scheduler honors the delay, then starts a review without a ready re-report.
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["reviewer"].is_null());
+    age_review_retry(&f, id);
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["reviewer"]["endpoint"],
+        "Alternate Codex"
+    );
+    assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
+    assert_eq!(view["tickets"][0]["acceptance"][0]["met"], false);
+    assert_eq!(view["tickets"][0]["stage"], "review");
+    // If the selected endpoint accepts startup but fails its first model request,
+    // leave a reason and retry on the now-eligible cross-client endpoint.
+    let reviewer = view["tickets"][0]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, reviewer, "turn", Some("completed")).await;
+    conversations::persist(
+        &f.state,
+        reviewer,
+        json!({"type":"error","message":"model_not_found"}),
+    )
+    .await
+    .unwrap();
+    conversations::persist(
+        &f.state,
+        reviewer,
+        json!({"type":"turn","id":"model-error","status":"failed"}),
+    )
+    .await
+    .unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let review = &view["tickets"][0]["acceptance"][0];
+    assert_eq!(review["status"], "pending");
+    assert_eq!(review["met"], false);
+    assert!(
+        review["output"]
+            .as_str()
+            .unwrap()
+            .contains("model_not_found")
+    );
+    reserve_balance(&f, claude, 20.0, 0);
+    age_review_retry(&f, id);
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["reviewer"]["endpoint"], "Claude");
+    assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
+
     f.state.chats.shutdown().await;
 }
 

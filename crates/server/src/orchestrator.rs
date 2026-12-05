@@ -89,7 +89,7 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review by another client unless disabled in Preferences or with review: false on the ticket. Without an eligible reviewer endpoint the check is skipped. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review unless disabled in Preferences or with review: false on the ticket. Another client is preferred, with a different endpoint on the same client as a fallback. Unavailable reviews stay pending and Tendly retries them. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
         json!({
             "type": "object",
             "properties": {
@@ -2504,7 +2504,9 @@ async fn accept(
         }
         let now = Utc::now();
         for condition in &mut ticket.acceptance {
-            if !condition.met && (input.force || condition.check == AcceptanceCheck::Person) {
+            if (!condition.met || condition.status == AcceptanceStatus::Skipped)
+                && (input.force || condition.check == AcceptanceCheck::Person)
+            {
                 condition.met = true;
                 condition.met_at = Some(now);
                 condition.status = AcceptanceStatus::Passed;
@@ -2612,7 +2614,12 @@ pub(crate) async fn condition_met(state: &AppState, ticket: Ticket) -> Result<()
 }
 
 async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, ApiError> {
-    if ticket.stage == TicketStage::Review && ticket.acceptance.iter().all(|c| c.met) {
+    if ticket.stage == TicketStage::Review
+        && ticket
+            .acceptance
+            .iter()
+            .all(|c| c.met && c.status != AcceptanceStatus::Skipped)
+    {
         ticket.stage = TicketStage::Delivered;
         save_ticket(state, ticket).await?;
         return Ok(true);

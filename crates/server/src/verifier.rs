@@ -3,7 +3,7 @@
 //!
 //! - A `review` condition: once the worker reports ready, the read-only reviewer reads
 //!   the branch's diff against its base, the task and its conditions, and
-//!   says `pass` or `blocking` with the problems. No eligible endpoint skips it.
+//!   says `pass` or `blocking` with the problems. Unavailable reviews remain pending.
 //! - A failed `command`: the verifier triages it. An environment problem it
 //!   may fix in the worktree without touching the code, then ask Tendly to
 //!   run the command again, at most [`MAX_RERUNS`] times a round, optionally
@@ -13,9 +13,8 @@
 //! Whether a command passed is never the verifier's to say: Tendly runs it
 //! and reads its exit code, the first time and every rerun.
 //!
-//! The verifier runs on a client other than the worker's where one has an
-//! endpoint with room, works in the worker's checkout, and is the worker's
-//! child session, so it is found from the ticket and the ticket from it.
+//! The reviewer works in the worker's checkout as its child session. It prefers
+//! another client and can fall back to another endpoint on the same client.
 //! Failed command triage uses a separate session that can prepare the environment.
 
 use crate::agent::{Caller, text, tool};
@@ -119,13 +118,12 @@ async fn room(
     Some((false, 0.0))
 }
 
-/// The client and endpoint a ticket's verifier runs on: another client than
+/// The client and endpoint for command triage: another client than
 /// the worker's, the first in the interface's order with an endpoint that has
 /// room, the endpoint with the most left (the last-used endpoint among equals).
-async fn choose(
+async fn choose_triage(
     state: &AppState,
     worker: ProviderKind,
-    review: bool,
 ) -> Result<(ProviderKind, uuid::Uuid), String> {
     let profiles = db(state, |store| store.list_endpoint_profiles())
         .await
@@ -135,7 +133,6 @@ async fn choose(
         .map(|axum::Json(accounts)| accounts)
         .unwrap_or_default();
     let preferences = crate::preferences::load(state).await.ok();
-    let settings = crate::scheduler::settings(state);
     let mut empty = Vec::new();
     for provider in ProviderKind::AGENTS.into_iter().filter(|p| *p != worker) {
         let preferred = preferences
@@ -153,13 +150,6 @@ async fn choose(
                 .is_ok_and(crate::endpoint_usability::Usability::usable)
             {
                 empty.push(format!("{} ({})", profile.name, provider.label()));
-                continue;
-            }
-            if review
-                && !crate::quota_reserve::assess(state, profile, &settings, true)
-                    .await
-                    .is_ok_and(|reserve| reserve.above_reserve())
-            {
                 continue;
             }
             let Some((known, left)) = room(state, profile, &accounts).await else {
@@ -188,6 +178,57 @@ async fn choose(
             empty.join(", ")
         )
     })
+}
+
+type ReviewEndpoint = (ProviderKind, uuid::Uuid);
+
+fn reviewer_priority(worker: ProviderKind, provider: ProviderKind) -> (bool, bool) {
+    (
+        worker == provider,
+        !matches!(provider, ProviderKind::Pi | ProviderKind::Gemini),
+    )
+}
+
+async fn review_endpoints(
+    state: &AppState,
+    worker: &Session,
+) -> Result<(Vec<(ReviewEndpoint, String)>, Vec<String>), String> {
+    let profiles = db(state, |store| store.list_endpoint_profiles())
+        .await
+        .map_err(|error| error.message)?;
+    let usability = crate::endpoint_usability::all(state, &profiles)
+        .await
+        .map_err(|error| error.message)?;
+    let settings = crate::scheduler::settings(state);
+    let mut candidates = Vec::new();
+    let mut reasons = Vec::new();
+    for profile in profiles {
+        if !ProviderKind::AGENTS.contains(&profile.provider) {
+            continue;
+        }
+        let label = format!("{} ({})", profile.name, profile.provider.label());
+        let reason = if profile.provider == worker.provider
+            && worker.endpoint_profile_id == Some(profile.id)
+        {
+            "the worker uses this endpoint".into()
+        } else if let Some(hold) = crate::stall::held(profile.id) {
+            format!("paused until {} ({})", hold.until, hold.reason)
+        } else if let Some(reason) = usability.get(&profile.id).and_then(|u| u.0) {
+            reason.text().into()
+        } else {
+            match crate::quota_reserve::assess(state, &profile, &settings, true).await {
+                Ok(reserve) if !reserve.below_reserve => {
+                    candidates.push(((profile.provider, profile.id), label));
+                    continue;
+                }
+                Ok(reserve) => reserve.warning().unwrap_or("below the reserve").into(),
+                Err(error) => format!("could not check the reserve: {}", error.message),
+            }
+        };
+        reasons.push(format!("{label}: {reason}"));
+    }
+    candidates.sort_by_key(|((provider, _), _)| reviewer_priority(worker.provider, *provider));
+    Ok((candidates, reasons))
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +274,7 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         return Ok(verifier);
     }
     let worker = worker_of(state, ticket).await?;
-    let endpoint = choose(state, worker.provider, false).await?;
+    let endpoint = choose_triage(state, worker.provider).await?;
     launch(
         state,
         ticket,
@@ -273,35 +314,42 @@ async fn launch(
         worker.checkout_path.clone(),
         worker.checkout_branch.clone(),
     );
-    let started = crate::agent_sessions::start_in(
-        state,
-        ticket.workspace_id,
-        start,
-        None,
-        None,
-        |session| async move {
-            // Before it launches: its role decides its tools, and it works
-            // where the worker does.
-            db(state, move |store| {
-                store.set_session_role(session, Some(role))?;
-                store.set_agent_parent(session, worker_id)?;
-                if path.is_some() {
-                    let label = branch.clone().unwrap_or_else(|| "Detached HEAD".into());
-                    store.set_session_checkout(
-                        session,
-                        path.as_deref(),
-                        branch.as_deref(),
-                        None,
-                        &label,
-                    )?;
-                }
-                Ok(())
-            })
-            .await
-        },
-    )
-    .await
-    .map_err(|error| error.message)?;
+    let mut created = None;
+    let started =
+        crate::agent_sessions::start_in(state, ticket.workspace_id, start, None, None, |session| {
+            created = Some(session);
+            async move {
+                // Before it launches: its role decides its tools, and it works
+                // where the worker does.
+                db(state, move |store| {
+                    store.set_session_role(session, Some(role))?;
+                    store.set_agent_parent(session, worker_id)?;
+                    if path.is_some() {
+                        let label = branch.clone().unwrap_or_else(|| "Detached HEAD".into());
+                        store.set_session_checkout(
+                            session,
+                            path.as_deref(),
+                            branch.as_deref(),
+                            None,
+                            &label,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+            }
+        })
+        .await;
+    // A failed launch never received the job. Keep another attempt from
+    // finding that empty reviewer or leaving its native process behind.
+    if started.is_err()
+        && role == AgentRole::Reviewer
+        && let Some(id) = created
+        && state.chats.stop(id).await.is_ok()
+    {
+        let _ = db(state, move |store| store.delete_session(id)).await;
+    }
+    let started = started.map_err(|error| error.message)?;
     started["started"]["id"]
         .as_str()
         .and_then(|id| id.parse().ok())
@@ -641,6 +689,16 @@ static DISPATCHING_REVIEWS: LazyLock<Mutex<HashSet<TicketId>>> = LazyLock::new(M
 
 struct ReviewDispatch(TicketId);
 
+impl ReviewDispatch {
+    fn claim(ticket: TicketId) -> Option<Self> {
+        DISPATCHING_REVIEWS
+            .lock()
+            .expect("review dispatch")
+            .insert(ticket)
+            .then(|| Self(ticket))
+    }
+}
+
 impl Drop for ReviewDispatch {
     fn drop(&mut self) {
         DISPATCHING_REVIEWS
@@ -653,15 +711,62 @@ impl Drop for ReviewDispatch {
 /// The worker reported ready (or the person asked to check again): hand the
 /// ticket's unmet review conditions to its reviewer.
 pub async fn review(state: &AppState, ticket_id: TicketId) {
-    if !DISPATCHING_REVIEWS
-        .lock()
-        .expect("review dispatch")
-        .insert(ticket_id)
-    {
+    dispatch_review(state, ticket_id, false).await;
+}
+
+fn waiting_for_reviewer(condition: &tendly_domain::Acceptance) -> bool {
+    condition.check == AcceptanceCheck::Review
+        && !condition.met
+        && !condition.manual
+        && condition.status == AcceptanceStatus::Pending
+        && condition
+            .output
+            .as_deref()
+            .is_some_and(|output| output.starts_with(REVIEW_UNAVAILABLE))
+        && condition
+            .checked_at
+            .is_none_or(|at| Utc::now() - at >= chrono::Duration::seconds(30))
+}
+
+fn legacy_skipped(condition: &tendly_domain::Acceptance) -> bool {
+    condition.check == AcceptanceCheck::Review
+        && !condition.manual
+        && condition.status == AcceptanceStatus::Skipped
+}
+
+pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
+    let tickets = db(state, |store| store.tickets_in_stage(TicketStage::Review)).await?;
+    for ticket in tickets {
+        if ticket
+            .acceptance
+            .iter()
+            .any(|c| waiting_for_reviewer(c) || legacy_skipped(c))
+        {
+            dispatch_review(state, ticket.id, true).await;
+        } else {
+            recover_failed_review(state, &ticket).await;
+        }
+    }
+    Ok(())
+}
+
+const REVIEW_TURN_FAILED: &str = "Reviewer turn failed";
+
+fn is_running_review(condition: &tendly_domain::Acceptance) -> bool {
+    condition.check == AcceptanceCheck::Review
+        && !condition.met
+        && !condition.manual
+        && condition.status == AcceptanceStatus::Running
+}
+
+async fn recover_failed_review(state: &AppState, ticket: &Ticket) {
+    if !ticket.acceptance.iter().any(is_running_review) {
         return;
     }
-    let _dispatch = ReviewDispatch(ticket_id);
-    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
+    let Some(_dispatch) = ReviewDispatch::claim(ticket.id) else {
+        return;
+    };
+    let Ok(ticket) = crate::orchestrator::ticket_record(state, ticket.id).await else {
         return;
     };
     if ticket.stage != TicketStage::Review {
@@ -671,7 +776,118 @@ pub async fn review(state: &AppState, ticket_id: TicketId) {
         .acceptance
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.check == AcceptanceCheck::Review && !c.met && !c.manual)
+        .filter(|(_, c)| is_running_review(c))
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+    let Some(id) = session_of(state, &ticket, AgentRole::Reviewer).await else {
+        return unavailable(state, &ticket, &indices, "the assigned reviewer is gone").await;
+    };
+    // A queued recheck has not had its turn yet.
+    if queue(|all| all.contains_key(&id)) {
+        return;
+    }
+    let live = crate::agent::live(state, id);
+    if live && !state.chats.get(id).is_some_and(|chat| chat.idle()) {
+        return;
+    }
+    let Ok(page) = db(state, move |store| store.conversation_page(id, None, 50)).await else {
+        return;
+    };
+    let events = page.events.iter().rev();
+    let failed = events
+        .clone()
+        .find(|event| event["type"] == "turn")
+        .is_some_and(|event| {
+            let at = event["recorded_at"]
+                .as_str()
+                .and_then(|at| at.parse::<chrono::DateTime<Utc>>().ok());
+            event["status"] == "failed"
+                && indices.iter().any(|&index| {
+                    ticket.acceptance[index]
+                        .checked_at
+                        .is_none_or(|start| at.is_some_and(|at| at >= start))
+                })
+        });
+    if live && !failed {
+        return;
+    }
+    let error = events
+        .take_while(|event| !(event["type"] == "turn" && event["status"] == "running"))
+        .find_map(|event| {
+            (event["type"] == "error")
+                .then(|| event["message"].as_str())
+                .flatten()
+        })
+        .unwrap_or(if failed {
+            "the client reported a failed turn"
+        } else {
+            "the client stopped"
+        });
+    let label = db(state, move |store| store.get_session(id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|session| session.endpoint_snapshot.map(|profile| profile.name))
+        .unwrap_or_else(|| id.to_string());
+    unavailable(
+        state,
+        &ticket,
+        &indices,
+        &format!(
+            "{REVIEW_TURN_FAILED} on {label}: {}",
+            clip(error, ISSUE_LIMIT)
+        ),
+    )
+    .await;
+    if live {
+        let _ = state.chats.stop(id).await;
+    }
+}
+
+async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
+    let Some(_dispatch) = ReviewDispatch::claim(ticket_id) else {
+        return;
+    };
+    let Ok(mut ticket) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+        return;
+    };
+    if ticket.stage != TicketStage::Review {
+        return;
+    }
+    if ticket.acceptance.iter().any(legacy_skipped) {
+        let _change = CHANGES.lock().await;
+        let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+            return;
+        };
+        if current.stage != TicketStage::Review {
+            return;
+        }
+        for condition in current.acceptance.iter_mut().filter(|c| legacy_skipped(c)) {
+            condition.met = false;
+            condition.met_at = None;
+            condition.status = AcceptanceStatus::Pending;
+            condition.checked_at = None;
+            condition.output = Some(format!("{REVIEW_UNAVAILABLE}previous dispatch was skipped"));
+        }
+        let Ok(saved) = crate::orchestrator::save_ticket(state, current).await else {
+            return;
+        };
+        ticket = saved;
+    }
+    let indices: Vec<usize> = ticket
+        .acceptance
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            if retry {
+                waiting_for_reviewer(c)
+            } else {
+                c.check == AcceptanceCheck::Review && !c.met && !c.manual
+            }
+        })
         .map(|(index, _)| index)
         .collect();
     if indices.is_empty() {
@@ -681,109 +897,112 @@ pub async fn review(state: &AppState, ticket_id: TicketId) {
         Ok(worker) => worker,
         Err(reason) => return unavailable(state, &ticket, &indices, &reason).await,
     };
-    let endpoint = match choose(state, worker.provider, true).await {
-        Ok(endpoint) => endpoint,
-        Err(_) => return skip_review(state, ticket_id, &indices).await,
+    let (mut endpoints, mut reasons) = match review_endpoints(state, &worker).await {
+        Ok(result) => result,
+        Err(reason) => return unavailable(state, &ticket, &indices, &reason).await,
     };
+    if endpoints.is_empty() {
+        if reasons.is_empty() {
+            reasons.push("no agent endpoint profiles are configured".into());
+        }
+        return unavailable(state, &ticket, &indices, &reasons.join("\n")).await;
+    }
     let patch = match worker_diff(state, &worker, &ticket).await {
         Ok(patch) => patch,
         Err(error) => return unavailable(state, &ticket, &indices, &error.message).await,
     };
     let (job, effort) = review_job(&ticket, &indices, patch.len());
     remember(state, &ticket, &indices).await;
-    let existing = session_of(state, &ticket, AgentRole::Reviewer).await;
-    let result = if let Some(session) = existing
-        && db(state, move |store| store.get_session(session))
+    let existing = match session_of(state, &ticket, AgentRole::Reviewer).await {
+        Some(id) => db(state, move |store| store.get_session(id))
             .await
             .ok()
-            .flatten()
-            .is_some_and(|session| {
-                session.endpoint_profile_id == Some(endpoint.1)
-                    && session
-                        .endpoint_snapshot
-                        .is_some_and(|profile| profile.effort.as_deref() == Some(effort))
-            }) {
-        send(state, session, job).await;
-        Ok(session)
-    } else {
-        launch(
-            state,
-            &ticket,
-            &worker,
-            endpoint,
-            AgentRole::Reviewer,
-            job,
-            Some(effort.into()),
-        )
-        .await
+            .flatten(),
+        None => None,
     };
-    match result {
-        Ok(verifier) => {
-            let _change = CHANGES.lock().await;
-            if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await {
-                for index in &indices {
-                    if let Some(condition) = current.acceptance.get_mut(*index)
-                        && !condition.met
-                        && !condition.manual
-                        && condition.checked_at == ticket.acceptance[*index].checked_at
-                    {
-                        condition.status = AcceptanceStatus::Running;
-                        condition.output =
-                            Some(format!("Under review by the verifier ({verifier})."));
-                    }
-                }
-                let _ = crate::orchestrator::save_ticket(state, current).await;
-            }
-        }
-        Err(reason) => unavailable(state, &ticket, &indices, &reason).await,
+    // A provider may accept the conversation and fail only on the first
+    // model request. Try other endpoints before doing that again.
+    if retry
+        && indices.iter().any(|&index| {
+            ticket.acceptance[index]
+                .output
+                .as_deref()
+                .is_some_and(|output| {
+                    output.starts_with(&format!("{REVIEW_UNAVAILABLE}{REVIEW_TURN_FAILED}"))
+                })
+        })
+        && let Some(previous) = existing
+            .as_ref()
+            .and_then(|session| session.endpoint_profile_id)
+    {
+        endpoints.sort_by_key(|(endpoint, _)| endpoint.1 == previous);
     }
-}
-
-async fn skip_review(state: &AppState, ticket_id: TicketId, indices: &[usize]) {
-    let saved = {
-        let _change = CHANGES.lock().await;
-        let Ok(mut ticket) = crate::orchestrator::ticket_record(state, ticket_id).await else {
-            return;
-        };
-        if ticket.stage != TicketStage::Review {
-            return;
-        }
-        let now = Utc::now();
-        for index in indices {
-            if let Some(condition) = ticket.acceptance.get_mut(*index)
-                && !condition.met
-                && !condition.manual
-            {
-                // A known blocker still needs a new verdict or a person to override it.
-                if condition
-                    .verifier
+    let dispatched_at = Utc::now();
+    for (endpoint, label) in endpoints {
+        let reuse = existing.as_ref().filter(|session| {
+            crate::agent::live(state, session.id)
+                && session.endpoint_profile_id == Some(endpoint.1)
+                && session
+                    .endpoint_snapshot
                     .as_ref()
-                    .is_some_and(|note| note.verdict == Verdict::Blocking)
-                {
-                    condition.status = AcceptanceStatus::Failed;
-                    condition.output = Some("Skipped: no eligible reviewer endpoint".into());
-                    continue;
-                }
-                condition.met = true;
-                condition.met_at = None;
-                condition.status = AcceptanceStatus::Skipped;
-                condition.checked_at = Some(now);
-                condition.judged_by = None;
-                condition.verifier = None;
-                condition.output = Some("Skipped: no eligible reviewer endpoint".into());
+                    .is_some_and(|profile| profile.effort.as_deref() == Some(effort))
+        });
+        let result = if let Some(session) = reuse {
+            send(state, session.id, job.clone()).await;
+            Ok(session.id)
+        } else {
+            let load = state.chats.load();
+            if load.running >= load.limit {
+                reasons.push(format!(
+                    "native chat slots are full ({}/{} running: {})",
+                    load.running,
+                    load.limit,
+                    load.detail()
+                ));
+                break;
             }
+            launch(
+                state,
+                &ticket,
+                &worker,
+                endpoint,
+                AgentRole::Reviewer,
+                job.clone(),
+                Some(effort.into()),
+            )
+            .await
+        };
+        match result {
+            Ok(verifier) => {
+                let _change = CHANGES.lock().await;
+                if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await
+                    && current.stage == TicketStage::Review
+                {
+                    for index in &indices {
+                        if let Some(condition) = current.acceptance.get_mut(*index)
+                            && !condition.met
+                            && !condition.manual
+                            && condition.checked_at == ticket.acceptance[*index].checked_at
+                        {
+                            condition.status = AcceptanceStatus::Running;
+                            condition.checked_at = Some(dispatched_at);
+                            condition.output =
+                                Some(format!("Under review by the verifier ({verifier})."));
+                        }
+                    }
+                    let _ = crate::orchestrator::save_ticket(state, current).await;
+                }
+                return;
+            }
+            Err(reason) => reasons.push(format!("{label}: could not start: {reason}")),
         }
-        crate::orchestrator::save_ticket(state, ticket).await
-    };
+    }
     snapshots(|all| {
-        for index in indices {
+        for index in &indices {
             all.remove(&(ticket_id, *index));
         }
     });
-    if let Ok(ticket) = saved {
-        let _ = crate::orchestrator::condition_met(state, ticket).await;
-        crate::scheduler::wake();
-    }
+    unavailable(state, &ticket, &indices, &reasons.join("\n")).await;
 }
 
 pub(crate) const REVIEW_UNAVAILABLE: &str = "No verifier could review this: ";
@@ -795,25 +1014,33 @@ async fn unavailable(state: &AppState, ticket: &Ticket, indices: &[usize], reaso
     let mut failures = Vec::new();
     {
         let _change = CHANGES.lock().await;
-        if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await {
+        if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await
+            && current.stage == TicketStage::Review
+        {
+            let output = format!("{REVIEW_UNAVAILABLE}{reason}");
             for index in indices {
                 if let Some(condition) = current.acceptance.get_mut(*index)
                     && !condition.met
                     && !condition.manual
+                    && condition.checked_at == ticket.acceptance[*index].checked_at
                 {
-                    if condition.check == AcceptanceCheck::Review {
-                        condition.status = AcceptanceStatus::Pending;
-                        condition.output = Some(format!("{REVIEW_UNAVAILABLE}{reason}."));
+                    let changed = condition.output.as_deref() != Some(&output);
+                    condition.status = AcceptanceStatus::Pending;
+                    condition.checked_at = Some(Utc::now());
+                    condition.output = Some(output.clone());
+                    if changed {
+                        let mut item = crate::orchestrator::failed_item(condition);
+                        item.analysis = Some("Tendly will retry the review automatically.".into());
+                        failures.push(item);
                     }
-                    let mut item = crate::orchestrator::failed_item(condition);
-                    item.analysis = Some(format!("No verifier could take this: {reason}."));
-                    failures.push(item);
                 }
             }
             let _ = crate::orchestrator::save_ticket(state, current).await;
         }
     }
-    tell_brain(state, ticket, failures).await;
+    if !failures.is_empty() {
+        tell_brain(state, ticket, failures).await;
+    }
 }
 
 /// Commands of a ticket failed: hand them to its verifier to triage. Returns
@@ -1191,6 +1418,14 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewers_prefer_another_client_then_pi_or_gemini() {
+        use ProviderKind::*;
+        assert!(reviewer_priority(ClaudeCode, Pi) < reviewer_priority(ClaudeCode, Codex));
+        assert!(reviewer_priority(Codex, Gemini) < reviewer_priority(Codex, ClaudeCode));
+        assert!(reviewer_priority(Pi, Codex) < reviewer_priority(Pi, Pi));
+    }
 
     #[test]
     fn an_equivalent_command_only_wraps_the_original() {
