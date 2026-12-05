@@ -3,6 +3,8 @@
 
 use super::*;
 
+pub(crate) const SCHEMA_VERSION: i64 = 38;
+
 fn migrate_orchestration_refs(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     const RELATIONS: &[(&str, &str, &str)] = &[
         (
@@ -115,7 +117,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 37 {
+        if version > SCHEMA_VERSION {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = connection.transaction()?;
@@ -358,10 +360,20 @@ impl Store {
             }
             tx.execute_batch(include_str!("../../../migrations/0036_memory.sql"))?;
         }
-        if version < 37 {
-            migrate_orchestration_refs(&tx)?;
+        // A standalone 0038 build can already be at 38 without the S9 schema.
+        migrate_orchestration_refs(&tx)?;
+        if version < 38
+            && !tx
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('tickets') WHERE name='delivery_report_id'",
+                )?
+                .exists([])?
+        {
+            tx.execute_batch(include_str!(
+                "../../../migrations/0038_ticket_delivery_report.sql"
+            ))?;
         }
-        tx.pragma_update(None, "user_version", 37)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),

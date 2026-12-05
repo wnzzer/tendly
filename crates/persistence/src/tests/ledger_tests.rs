@@ -186,6 +186,44 @@ fn report(
 }
 
 #[test]
+fn upgrading_a_delivery_with_a_rewritten_timestamp_leaves_its_report_missing() {
+    let fixture = TempProfileDatabase::new();
+    let id = {
+        let store = Store::open(&fixture.path).unwrap();
+        let (_, _, ticket, worker) = brain_fixture(&store, "A");
+        let accepted = report(&store, worker.id, ReportState::Ready, "v2", None);
+        let follow_up = report(&store, worker.id, ReportState::Ready, "v3", None);
+        let connection = store.connection.lock().unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE tickets DROP COLUMN delivery_report_id; PRAGMA user_version=36;",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE tickets SET stage='delivered', updated_at=?2 WHERE id=?1",
+                params![ticket.id.to_string(), accepted.created_at.to_rfc3339()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE tickets SET updated_at=?2 WHERE id=?1",
+                params![ticket.id.to_string(), follow_up.created_at.to_rfc3339()],
+            )
+            .unwrap();
+        ticket.id
+    };
+
+    let store = Store::open(&fixture.path).unwrap();
+    let mut ticket = store.ticket(id).unwrap().unwrap();
+    assert_eq!(ticket.stage, TicketStage::Delivered);
+    assert!(store.delivery_report(id).unwrap().is_none());
+    ticket.updated_at = Utc::now();
+    store.update_ticket(&ticket).unwrap();
+    assert!(store.delivery_report(id).unwrap().is_none());
+}
+
+#[test]
 fn the_brain_inbox_folds_progress_and_keeps_what_needs_a_decision() {
     let store = Store::open(":memory:").unwrap();
     let (brain, _requirement, _ticket, worker) = brain_fixture(&store, "A");

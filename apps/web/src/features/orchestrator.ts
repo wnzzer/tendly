@@ -550,13 +550,17 @@ export const isWorking = (ticket: Pick<Ticket, "activity">) =>
   ticket.activity === "working" || ticket.activity === "starting";
 
 export const workingAfterDelivery = (ticket: Ticket) =>
-  ticket.stage === "delivered" && (isWorking(ticket) || ticket.activity === "waiting_for_approval");
+  ticket.stage === "delivered" &&
+  (isWorking(ticket) || ticket.activity === "waiting_for_approval" || !!ticket.approvals?.length);
 
 /** What a ticket needs from the person now, if anything. */
 export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
-  if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
+  if (ticket.stage === "cancelled") return undefined;
   const approval = ticket.approvals?.[0];
   if (approval) return { kind: "approval", text: permissionTarget(approval) || approval.title };
+  if (ticket.stage === "delivered") {
+    return ticket.activity === "waiting_for_approval" ? { kind: "approval", text: "" } : undefined;
+  }
   const report = ticket.last_report;
   if (
     ticket.quota_reserve?.below_reserve &&
@@ -727,6 +731,9 @@ const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string 
 };
 export function ticketStatus(ticket: Ticket): TicketStatus {
   const need = ticketAttention(ticket);
+  if (workingAfterDelivery(ticket)) {
+    return { tone: "run", label: "Working after delivery", waiting: need?.kind === "approval", running: true };
+  }
   if (need) {
     const status = ATTENTION_STATUS[need.kind];
     const label = need.kind === "held" && ticket.base_error ? "Base unavailable" : status.label;
@@ -750,9 +757,6 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
     case "draft":
       return quiet("Draft");
     case "delivered":
-      if (workingAfterDelivery(ticket)) {
-        return { tone: "run", label: "Working after delivery", waiting: false, running: true };
-      }
       return quiet("Delivered", "ok");
     default:
       return quiet("Cancelled");
@@ -802,8 +806,8 @@ export function attention(views: readonly RequirementView[]): AttentionItem[] {
         requirement: view.requirement,
         text: `${view.progress.tickets}`,
       });
-    if (view.requirement.status !== "active") continue;
     for (const ticket of view.tickets) {
+      if (view.requirement.status !== "active" && ticket.stage !== "delivered") continue;
       const need = ticketAttention(ticket);
       if (need) items.push({ ...need, requirement: view.requirement, ticket });
     }
@@ -850,7 +854,7 @@ export function counts(view: RequirementView): { running: number; waiting: numbe
     waiting = view.requirement.status === "draft" ? 1 : 0;
   for (const ticket of view.tickets) {
     if (ticket.stage === "running") running++;
-    if (view.requirement.status === "active" && ticketAttention(ticket)) waiting++;
+    if ((view.requirement.status === "active" || ticket.stage === "delivered") && ticketAttention(ticket)) waiting++;
   }
   return { running, waiting };
 }

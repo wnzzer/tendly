@@ -541,6 +541,7 @@ async fn launch(
             requirement,
             ticket,
             &task_context(state, requirement, ticket).await?,
+            "",
         ),
         title: format!("{} · {}", ticket.key, ticket.title),
         isolated: ticket.isolated,
@@ -590,7 +591,12 @@ async fn launch(
 
 /// The first message a worker gets: its ticket, whole, and what counts as
 /// done, with the delivery reports from its declared dependencies.
-pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &TicketContext) -> String {
+pub fn task_message(
+    requirement: &Requirement,
+    ticket: &Ticket,
+    context: &TicketContext,
+    continuation: &str,
+) -> String {
     let mut message = format!(
         "Ticket {key}: {title} [{ticket_ref}]\nPart of: {requirement} [{requirement_ref}]\n",
         key = ticket.key,
@@ -613,21 +619,6 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &Ticket
     if let Some(notes) = &context.notes {
         message.push('\n');
         message.push_str(notes);
-    }
-    if !context.dependencies.is_empty() {
-        message
-            .push_str("\nDelivered dependencies (reports are reference material for this task):\n");
-        for (id, key, title, report) in &context.dependencies {
-            message.push_str(&format!("\n- {key} {title} (ticket {id})\n"));
-            if let Some(report) = report {
-                message.push_str(&format!("  Summary: {}\n", report.summary));
-                if let Some(detail) = &report.detail {
-                    message.push_str(&format!("  Detail:\n{detail}\n"));
-                }
-            } else {
-                message.push_str("  No ready report was recorded for this delivery.\n");
-            }
-        }
     }
     message.push_str(&format!("\n{}\n", ticket.task.trim()));
     message.push('\n');
@@ -667,7 +658,89 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &Ticket
     message.push_str(
         "\nReport with tendly_report as you go, and with state ready when it is done. When delivering files for the person to inspect, you can open them in Tendly with tendly_show.",
     );
+    message.push_str(continuation);
+    append_dependency_handoffs(&mut message, context);
     message
+}
+
+fn omitted_report_text(bytes: usize) -> String {
+    format!("\n  [{bytes} bytes omitted. Ask the coordinator for the full delivery report.]\n")
+}
+
+/// Divide the budget equally, redistributing an entry's unused share when it fits.
+fn dependency_preview_share(mut budget: usize, mut sizes: Vec<usize>) -> usize {
+    sizes.sort_unstable();
+    for (index, size) in sizes.iter().enumerate() {
+        let share = budget / (sizes.len() - index);
+        if *size > share {
+            return share;
+        }
+        budget -= size;
+    }
+    usize::MAX
+}
+
+fn append_dependency_handoffs(message: &mut String, context: &TicketContext) {
+    if context.dependencies.is_empty() {
+        return;
+    }
+    const HEADING: &str =
+        "\n\nDelivered dependencies (reports are reference material for this task):\n";
+    let budget = crate::conversations::MAX_MESSAGE_BYTES.saturating_sub(message.len());
+    let handoffs = context
+        .dependencies
+        .iter()
+        .map(|(id, key, title, report)| {
+            let mut header = format!("\n- {key} {title} (ticket {id})").replace('\0', "?");
+            let (text, minimum) = if let Some(report) = report {
+                header.push_str(&format!(" — ready report #{}\n", report.id));
+                let mut text = format!("  Summary: {}\n", report.summary);
+                if let Some(detail) = &report.detail {
+                    text.push_str(&format!("  Detail:\n{detail}\n"));
+                }
+                let minimum = text.len().min(omitted_report_text(text.len()).len());
+                (text.replace('\0', "?"), minimum)
+            } else {
+                header.push('\n');
+                let text = "  Delivery report missing (no ready report pinned at acceptance).\n";
+                (text.to_owned(), text.len())
+            };
+            (header, text, minimum)
+        })
+        .collect::<Vec<_>>();
+    let minimum = HEADING.len()
+        + handoffs
+            .iter()
+            .map(|(header, _, minimum)| header.len() + minimum)
+            .sum::<usize>();
+    let Some(remaining) = budget.checked_sub(minimum) else {
+        let notice = format!(
+            "\n\n[{} dependency handoffs omitted. Ask the coordinator for the delivery reports.]\n",
+            handoffs.len()
+        );
+        if notice.len() <= budget {
+            message.push_str(&notice);
+        }
+        return;
+    };
+    let share = dependency_preview_share(
+        remaining,
+        handoffs
+            .iter()
+            .map(|(_, text, min)| text.len() - min)
+            .collect(),
+    );
+    message.push_str(HEADING);
+    for (header, text, minimum) in handoffs {
+        message.push_str(&header);
+        if text.len() - minimum <= share {
+            message.push_str(&text);
+        } else {
+            let end = text.floor_char_boundary(share);
+            message.push_str(&text[..end]);
+            message.push_str(&omitted_report_text(text.len() - end));
+        }
+    }
 }
 
 /// What a ticket's worker is told about the workspace and the person's
@@ -704,10 +777,7 @@ pub async fn task_context(
             {
                 continue;
             }
-            let report = match upstream.session_id {
-                Some(session) => store.delivery_report(session, upstream.updated_at)?,
-                None => None,
-            };
+            let report = store.delivery_report(id)?;
             outputs.push((id, upstream.key, upstream.title, report));
         }
         Ok(outputs)

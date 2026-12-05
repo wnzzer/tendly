@@ -417,7 +417,7 @@ test("post-delivery work is visible and interruptible without reopening the tick
     assert.deepEqual(ticketStatus(delivered), {
       tone: "run",
       label: "Working after delivery",
-      waiting: false,
+      waiting: activity === "waiting_for_approval",
       running: true,
     });
     const actions = ticketRowActions(delivered, { session: true });
@@ -433,6 +433,26 @@ test("post-delivery work is visible and interruptible without reopening the tick
     ticketRowActions(idle, { session: true }).menu.map(action => action.id),
     ["open"],
   );
+});
+
+test("approval after delivery appears in attention and the waiting filter for a finished requirement", () => {
+  const approvals = [{ title: "Confirm follow-up" }];
+  const pending = ticket("A", "delivered", { activity: "idle", approvals });
+  const idle = ticket("B", "delivered", { activity: "idle" });
+  const view = {
+    requirement: requirement("done"),
+    tickets: [idle, pending],
+    progress: progress({ delivered: 2 }, 2),
+  };
+  assert.deepEqual(
+    attention([view]).map(item => [item.kind, item.ticket.key, item.text]),
+    [["approval", "A", "Confirm follow-up"]],
+  );
+  assert.deepEqual(
+    view.tickets.filter(ticket => ticketStatus(ticket).waiting),
+    [pending],
+  );
+  assert.equal(counts(view).waiting, 1);
 });
 
 test("a summary folds to one line", () => {

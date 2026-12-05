@@ -4,6 +4,8 @@
 
 use super::*;
 
+pub(crate) const MAX_MESSAGE_BYTES: usize = 32_768;
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -199,7 +201,7 @@ async fn send_message(
 pub(super) fn validate_message(input: &MessageInput) -> Result<()> {
     if uuid::Uuid::parse_str(&input.id).is_err()
         || input.content.trim().is_empty()
-        || input.content.len() > 32768
+        || input.content.len() > MAX_MESSAGE_BYTES
         || input.content.contains('\0')
     {
         return Err(ApiError::bad(

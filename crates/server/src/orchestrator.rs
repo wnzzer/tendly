@@ -721,10 +721,10 @@ async fn person_view(
             continue;
         };
         let report = crate::worker_watchdog::latest_worker_report(state, session).await?;
-        let (stage, updated_at) = (ticket.stage, ticket.updated_at);
+        let (id, stage) = (ticket.id, ticket.stage);
         let delivery = db(state, move |store| {
             if stage == TicketStage::Delivered {
-                store.delivery_report(session, updated_at)
+                store.delivery_report(id)
             } else {
                 store.last_report_in_state(session, tendly_domain::ReportState::Ready)
             }
@@ -2371,23 +2371,34 @@ async fn restart(
     next.model = model.clone();
     next.effort = effort.clone();
     let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
-    let mut prompt = crate::scheduler::task_message(
-        &requirement,
-        &next,
-        &crate::scheduler::task_context(state, &requirement, &next).await?,
-    );
-    prompt.push_str(&format!(
+    let continuation = format!(
         "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
-        reason.as_deref().map(|reason| format!(" ({reason})")).unwrap_or_default(),
-        match (&reused, previous.as_ref().and_then(|old| old.checkout_path.as_ref())) {
+        reason
+            .as_deref()
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default(),
+        match (
+            &reused,
+            previous.as_ref().and_then(|old| old.checkout_path.as_ref())
+        ) {
             (Some(reused), _) => format!(
                 "Its work is in this checkout, {}{}.",
                 reused.path,
-                reused.branch.as_deref().map(|branch| format!(" on branch {branch}")).unwrap_or_default()
+                reused
+                    .branch
+                    .as_deref()
+                    .map(|branch| format!(" on branch {branch}"))
+                    .unwrap_or_default()
             ),
             _ => "Its work, if any, is in this directory.".to_owned(),
         }
-    ));
+    );
+    let prompt = crate::scheduler::task_message(
+        &requirement,
+        &next,
+        &crate::scheduler::task_context(state, &requirement, &next).await?,
+        &continuation,
+    );
     let start = crate::agent_sessions::Start {
         provider,
         prompt,

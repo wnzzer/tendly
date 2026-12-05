@@ -2,7 +2,7 @@
 //! workers make about how their work stands.
 
 use super::*;
-use tendly_domain::{AgentReport, AgentRole, ReportState, WorkerTurn};
+use tendly_domain::{AgentReport, AgentRole, ReportState, TicketId, WorkerTurn};
 
 /// What a worker reports, before it is stored.
 pub struct NewReport<'a> {
@@ -153,28 +153,17 @@ impl Store {
             .optional()
     }
 
-    /// The worker's ready report at the time the ticket was delivered.
-    pub fn delivery_report(
-        &self,
-        session: SessionId,
-        delivered_at: DateTime<Utc>,
-    ) -> Result<Option<AgentReport>> {
+    /// The ready report pinned when this ticket was delivered, if known.
+    pub fn delivery_report(&self, ticket: TicketId) -> Result<Option<AgentReport>> {
         self.connection
             .lock()
             .expect("sqlite lock")
             .query_row(
-                "SELECT id,state,summary,detail,question,created_at FROM agent_reports
-                 WHERE session_id=?1 AND state='ready'
-                   AND replace(created_at, '+00:00', '') <= ?2
-                 ORDER BY id DESC LIMIT 1",
-                params![
-                    session.to_string(),
-                    delivered_at
-                        .naive_utc()
-                        .format("%Y-%m-%dT%H:%M:%S%.f")
-                        .to_string()
-                ],
-                |row| report_row(session, row),
+                "SELECT r.id,r.state,r.summary,r.detail,r.question,r.created_at,r.session_id
+                 FROM tickets t JOIN agent_reports r ON r.id=t.delivery_report_id
+                 WHERE t.id=?1 AND t.stage='delivered'",
+                [ticket.to_string()],
+                |row| report_row(parse_uuid(row.get(6)?)?, row),
             )
             .optional()
     }

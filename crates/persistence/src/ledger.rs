@@ -291,7 +291,11 @@ impl Store {
         let target = Ref::uuid(RefKind::Ticket, ticket.id);
         let prior = conditions_before(&tx, &target)?;
         let updated = tx.execute(
-            "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=CASE WHEN stage='delivered' AND ?5='delivered' THEN updated_at ELSE ?15 END,stall=?16,restarts=?17,base=?18,push_to=?19,effort=?20,review_base=?21,review=?22 WHERE id=?1",
+            "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=CASE WHEN stage='delivered' AND ?5='delivered' THEN updated_at ELSE ?15 END,stall=?16,restarts=?17,base=?18,push_to=?19,effort=?20,review_base=?21,review=?22,
+                delivery_report_id=CASE WHEN stage='review' AND ?5='delivered' THEN (
+                    SELECT id FROM agent_reports WHERE session_id=?14 AND state='ready' ORDER BY id DESC LIMIT 1
+                ) ELSE delivery_report_id END
+             WHERE id=?1",
             params![
                 ticket.id.to_string(),
                 ticket.title,

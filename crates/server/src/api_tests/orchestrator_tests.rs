@@ -818,6 +818,10 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         view["tickets"][0]["delivery_report"]["summary"],
         "Fixed, tests pass"
     );
+    assert_eq!(
+        view["tickets"][0]["delivery_report"]["id"],
+        tool_text(&reported)["recorded"]
+    );
 
     // Every ticket names its endpoint: one without is refused, saying so.
     let unnamed = agent_call(
@@ -1664,6 +1668,132 @@ async fn approved(f: &Fixture, token: &str, tickets: Value) -> (String, HashMap<
     .await;
     assert_eq!(code, StatusCode::OK);
     (requirement, ids)
+}
+
+#[tokio::test]
+async fn large_dependency_handoffs_fit_launch_and_restart_and_legacy_reports_are_missing() {
+    let (f, brain, token, _, spare) = stall_fixture().await;
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "conclusion"),
+            ticket(&f, "B", &[], "conclusion"),
+            ticket(&f, "LEGACY", &[], "conclusion"),
+            ticket(&f, "DOWNSTREAM", &["A", "B", "LEGACY"], "conclusion"),
+        ]),
+    )
+    .await;
+
+    // A migrated delivery has no pinned ID, even if its ledger contains a ready
+    // report and a later edit to the acceptance conditions changed updated_at.
+    let store = &f.state.store;
+    let workspace = store.get_session(brain).unwrap().unwrap().workspace_id;
+    let legacy_worker = store
+        .create_session(workspace, ProviderKind::Codex, "Legacy worker")
+        .unwrap();
+    store
+        .add_report(
+            legacy_worker.id,
+            NewReport {
+                state: ReportState::Ready,
+                summary: "Unaccepted historical follow-up",
+                detail: None,
+                question: None,
+            },
+        )
+        .unwrap();
+    let legacy_id = ids["LEGACY"].parse().unwrap();
+    let mut legacy = store.ticket(legacy_id).unwrap().unwrap();
+    legacy.session_id = Some(legacy_worker.id);
+    legacy.stage = TicketStage::Delivered;
+    store.update_ticket(&legacy).unwrap();
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{legacy_id}/acceptance/0"),
+        json!({ "met": true }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert!(view["tickets"][2]["delivery_report"].is_null());
+
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    for (index, (key, character)) in [("A", "甲"), ("B", "乙")].iter().enumerate() {
+        let worker = view["tickets"][index]["session_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        wait_event(&f, worker, "turn", Some("completed")).await;
+        let result = agent_call(
+            &f,
+            &token_of(&f, worker),
+            "tendly_report",
+            json!({ "state": "ready", "summary": format!("Accepted output {key}"),
+                    "detail": format!("\0{}", character.repeat(19_999)) }),
+        )
+        .await;
+        assert_eq!(result["isError"], false, "{result}");
+        let (code, view) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{}/accept", ids[*key]),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{view}");
+    }
+
+    crate::scheduler::pass(&f.state).await;
+    let mut view = view_of(&f, &requirement).await;
+    for restarting in [false, true] {
+        if restarting {
+            let (code, restarted) = call(
+                f.app(),
+                "POST",
+                &format!("/api/orchestrator/tickets/{}/restart", ids["DOWNSTREAM"]),
+                json!({ "endpoint_id": spare["id"] }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{restarted}");
+            view = restarted;
+        }
+        let worker = view["tickets"][3]["session_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let events = wait_event(&f, worker, "message", None).await;
+        let prompt = events
+            .iter()
+            .find(|event| event["role"] == "user")
+            .and_then(|event| event["text"].as_str())
+            .expect("the downstream worker receives its first message");
+        assert!(prompt.len() <= crate::conversations::MAX_MESSAGE_BYTES);
+        assert!(prompt.contains("Ticket DOWNSTREAM") && prompt.contains("\nDo it\n"));
+        assert!(prompt.contains("This ticket has no authorized push targets."));
+        assert_eq!(
+            prompt.contains("Begin with git status, git log and git diff"),
+            restarting
+        );
+        assert!(prompt.contains("Accepted output A") && prompt.contains("Accepted output B"));
+        assert!(prompt.contains(&format!("(ticket {legacy_id})\n  Delivery report missing")));
+        assert!(!prompt.contains("Unaccepted historical follow-up"));
+        assert_eq!(
+            prompt.matches("bytes omitted. Ask the coordinator").count(),
+            2
+        );
+        let a = prompt.matches('甲').count();
+        let b = prompt.matches('乙').count();
+        assert!(
+            a > 4_000 && a.abs_diff(b) <= 1,
+            "unequal previews: {a}, {b}"
+        );
+        wait_event(&f, worker, "turn", Some("completed")).await;
+    }
+    f.state.chats.shutdown().await;
 }
 
 /// A local origin with an existing test branch that is one commit ahead of main.
