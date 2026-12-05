@@ -620,6 +620,8 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     .await;
     assert_eq!(code, StatusCode::OK);
 
+    let mut first = ticket(&f, "A", &[], "code");
+    first["review"] = json!(false);
     let planned = tool_text(
         &agent_call(
             &f,
@@ -627,7 +629,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             "tendly_ticket",
             json!({
                 "action": "plan", "title": "Fix", "goal": "It works",
-                "tickets": [ticket(&f, "A", &[], "code"), ticket(&f, "B", &["A"], "conclusion")],
+                "tickets": [first, ticket(&f, "B", &["A"], "conclusion")],
             }),
         )
         .await,
@@ -1518,10 +1520,26 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "passed");
     assert_eq!(view["tickets"][0]["acceptance"][1]["met"], true);
     assert_eq!(view["tickets"][0]["acceptance"][1]["status"], "passed");
-    // With no alternate reviewer endpoint, the skipped review never blocks delivery.
-    assert_eq!(view["tickets"][0]["acceptance"][2]["status"], "skipped");
-    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    // Passing the automated checks still leaves the unavailable review open.
+    assert_eq!(view["tickets"][0]["acceptance"][2]["status"], "pending");
+    assert_eq!(view["tickets"][0]["acceptance"][2]["met"], false);
+    assert_eq!(view["tickets"][0]["stage"], "review");
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(
+        view_of(&f, &requirement).await["tickets"][1]["stage"],
+        "queued"
+    );
 
+    let (code, accepted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_a}/acceptance/2"),
+        json!({"met": true}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["tickets"][0]["stage"], "delivered");
+    assert_eq!(accepted["tickets"][0]["acceptance"][2]["manual"], true);
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][1]["stage"], "running", "{view}");

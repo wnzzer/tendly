@@ -9,6 +9,7 @@
 use crate::{ProviderKind, SessionId, WorkspaceId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub type RequirementId = Uuid;
@@ -78,7 +79,7 @@ pub enum AcceptanceCheck {
     File { path: String },
     /// The person says it is met.
     Person,
-    /// Another client's review finds nothing blocking.
+    /// An independent review finds nothing blocking.
     Review,
 }
 
@@ -95,7 +96,7 @@ pub enum AcceptanceStatus {
     Passed,
     /// Failed (non-zero exit, timeout, missing/escaping file, etc.).
     Failed,
-    /// No eligible cross-review endpoint was available.
+    /// Legacy review that was skipped when no reviewer endpoint was eligible.
     Skipped,
 }
 
@@ -135,6 +136,48 @@ pub struct Acceptance {
     /// Reruns the verifier asked for after fixing the environment, this round.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reruns: u8,
+    /// Dispatch history survives a new reviewer session and a server restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_retry: Option<ReviewRetry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRetry {
+    pub endpoints: BTreeMap<Uuid, ReviewEndpointRetry>,
+    pub unavailable_notified: bool,
+    pub paused: bool,
+    /// A follow-up was requested without changing the active review round.
+    #[serde(default)]
+    pub requested: bool,
+    /// The dispatched round that may still record a verdict on this condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<ReviewRound>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRound {
+    pub id: Uuid,
+    pub reviewer: SessionId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewEndpointRetry {
+    pub failures: u8,
+    pub retry_at: Option<DateTime<Utc>>,
+    pub last_error: String,
+    pub notified: BTreeSet<ReviewFailureKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFailureKind {
+    Launch,
+    Turn,
+    Exited,
+    Model,
+    Quota,
+    RateLimit,
+    Auth,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -213,6 +256,7 @@ impl Acceptance {
             run_as: None,
             verifier: None,
             reruns: 0,
+            review_retry: None,
         }
     }
     /// Status taking legacy rows into account (older rows may have `met: true`
