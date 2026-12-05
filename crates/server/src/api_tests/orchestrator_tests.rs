@@ -5221,6 +5221,76 @@ async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
 }
 
 #[tokio::test]
+async fn brain_message_after_delivery_resumes_worker_only_by_legacy_session_id() {
+    use tendly_domain::{AgentRole, Ref, RefKind};
+
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    let worker = super::conversation_tests::new_chat(&f).await;
+    let store = &f.state.store;
+    store.set_agent_parent(worker, brain).unwrap();
+    store
+        .set_session_role(worker, Some(AgentRole::Worker))
+        .unwrap();
+    let mut work = store.ticket(ticket_id).unwrap().unwrap();
+    work.session_id = Some(worker);
+    work.stage = TicketStage::Review;
+    store.update_ticket(&work).unwrap();
+    work.stage = TicketStage::Delivered;
+    store.update_ticket(&work).unwrap();
+    assert!(!crate::agent::live(&f.state, worker));
+
+    let ticket_ref = Ref::uuid(RefKind::Ticket, ticket_id);
+    let session_ref = Ref::uuid(RefKind::Session, worker);
+    for target_ref in [&ticket_ref, &session_ref] {
+        let receipt = tool_text(
+            &agent_call(
+                &f,
+                &token,
+                "tendly_session",
+                json!({
+                    "action": "message", "target_ref": target_ref, "text": "Explicit follow-up"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(receipt["target_ref"], json!(target_ref), "{receipt}");
+        assert_eq!(receipt["session_ref"], json!(session_ref), "{receipt}");
+        assert_eq!(receipt["delivery"], "closed", "{receipt}");
+        assert_eq!(receipt["sent"], false, "{receipt}");
+        assert!(!crate::agent::live(&f.state, worker));
+    }
+
+    let receipt = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_session",
+            json!({
+                "action": "message", "session_id": worker, "text": "Legacy follow-up"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(receipt["delivery"], "delivered", "{receipt}");
+    assert_eq!(receipt["sent"], true, "{receipt}");
+    assert_eq!(receipt["id"], json!(worker), "{receipt}");
+    assert_eq!(receipt["ticket_id"], json!(ticket_id), "{receipt}");
+    assert_eq!(receipt["ticket_ref"], json!(ticket_ref), "{receipt}");
+    assert_eq!(receipt["requirement_id"], json!(requirement), "{receipt}");
+    assert_eq!(receipt["current_session_id"], json!(worker), "{receipt}");
+    assert!(crate::agent::live(&f.state, worker));
+    wait_for_worker_idle(&f, worker).await;
+    assert_eq!(
+        store.ticket(ticket_id).unwrap().unwrap().stage,
+        TicketStage::Delivered
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
 async fn brain_message_by_target_ref_keeps_message_id_and_replays_a_parked_receipt() {
     use tendly_domain::{Ref, RefKind};
 
