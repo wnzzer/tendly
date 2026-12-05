@@ -2048,7 +2048,7 @@ async fn retry_route(
             ticket.key
         )));
     }
-    crate::scheduler::clear_failure(id);
+    crate::scheduler::retry_now(id);
     let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }

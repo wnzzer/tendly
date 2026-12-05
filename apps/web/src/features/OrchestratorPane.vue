@@ -72,6 +72,7 @@ import {
   ticketRowActions,
   swapDefault,
   swapDestinations,
+  requirementCancellable,
   isWorking,
   ticketOrder,
   ticketBranches,
@@ -258,15 +259,7 @@ const ticketDetailError = ref("");
 const ticketDetail = computed(() =>
   views.value.flatMap(view => view.tickets).find(ticket => ticket.id === ticketDetailId.value),
 );
-const destinations = computed(() =>
-  ticketDetail.value
-    ? swapDestinations(
-        restartingTicket.value ? { stage: "running" } : ticketDetail.value,
-        props.profiles,
-        endpointHolds.value,
-      )
-    : [],
-);
+const destinations = computed(() => swapDestinations(props.profiles, endpointHolds.value));
 function showTicket(id: string, restart = false) {
   ticketDetailId.value = id;
   restartingTicket.value = restart;
@@ -376,8 +369,10 @@ function primary(item: AttentionItem) {
   if (busy.value) return;
   if (item.kind === "plan") void act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id));
   else if (item.ticket) {
+    // A row with no main action of its own (waiting on an approval) opens its session.
     const main = rowActions(item.ticket).primary;
     if (main) perform(item.ticket, main.id, "att");
+    else openTicket(item.ticket);
   }
 }
 
@@ -391,9 +386,9 @@ const inline = ref<{ place: Place; ticketId: string; kind: "swap" | "message" | 
 const inlineError = ref("");
 const inlineOf = (place: Place, ticket: Ticket) =>
   inline.value?.place === place && inline.value.ticketId === ticket.id ? inline.value.kind : undefined;
-const swapChoices = (ticket: Ticket) => swapDestinations(ticket, props.profiles, endpointHolds.value);
+const swapChoices = () => swapDestinations(props.profiles, endpointHolds.value);
 const swapStart = (ticket: Ticket) =>
-  swapDefault(ticket, swapChoices(ticket), preferenceFor(ticket.provider)?.last_endpoint_profile_id);
+  swapDefault(ticket, swapChoices(), preferenceFor(ticket.provider)?.last_endpoint_profile_id);
 const nudge = (ticket: Ticket) =>
   (ticket.unreported && !isWorking(ticket)) || ticket.watchdog_warning ? t("Please report your progress") : "";
 /** What is asked before it is done: only what cannot be undone, or stops a turn in progress. */
@@ -404,6 +399,17 @@ const confirming = ref<
   | { kind: "swap"; ticket: Ticket; configuration: TicketConfiguration }
 >();
 const confirmError = ref("");
+
+/**
+ * Ask before doing. The requirement's page is a native modal dialog in the top
+ * layer, with the rest of the document inert, so it steps aside first: the
+ * question would otherwise open behind it, out of reach.
+ */
+function ask(choice: NonNullable<typeof confirming.value>) {
+  detailId.value = undefined;
+  confirmError.value = "";
+  confirming.value = choice;
+}
 
 function perform(ticket: Ticket, id: RowActionId, place: Place) {
   if (busy.value) return;
@@ -448,22 +454,17 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       recheck(ticket.id);
       break;
     case "interrupt":
-      if (isWorking(ticket)) {
-        confirmError.value = "";
-        confirming.value = { kind: "interrupt", ticket };
-      } else void interrupt(ticket);
+      if (isWorking(ticket)) ask({ kind: "interrupt", ticket });
+      else void interrupt(ticket);
       break;
     case "cancel":
-      confirmError.value = "";
-      confirming.value = { kind: "ticket", ticket };
+      ask({ kind: "ticket", ticket });
       break;
   }
 }
 /** The menu of a requirement's group: only cancelling it, after asking. */
 function performRequirement(view: RequirementView, id: RowActionId) {
-  if (id !== "cancel") return;
-  confirmError.value = "";
-  confirming.value = { kind: "requirement", view };
+  if (id === "cancel") ask({ kind: "requirement", view });
 }
 async function runInterrupt(ticket: Ticket) {
   batchOutcome.value = await runBatch(batchPlan("interrupt", [ticket]), "");
@@ -495,8 +496,7 @@ async function sendInline(ticket: Ticket, text: string) {
 }
 async function swapInline(ticket: Ticket, configuration: TicketConfiguration) {
   if (ticket.stage === "running" && isWorking(ticket)) {
-    confirmError.value = "";
-    confirming.value = { kind: "swap", ticket, configuration };
+    ask({ kind: "swap", ticket, configuration });
     return;
   }
   await moveTicket(ticket, configuration);
@@ -1237,7 +1237,7 @@ async function setUp() {
               :key="`inline:${item.ticket.id}:${inlineOf('att', item.ticket)}`"
               :ticket="item.ticket"
               :kind="inlineOf('att', item.ticket)!"
-              :destinations="swapChoices(item.ticket)"
+              :destinations="swapChoices()"
               :initial="swapStart(item.ticket)"
               :steer="inTurn(item.ticket)"
               :prefill="nudge(item.ticket)"
@@ -1493,6 +1493,7 @@ async function setUp() {
                 {{ t("Approve start") }}
               </button>
               <TicketRowActions
+                v-if="requirementCancellable(view.requirement)"
                 class="gh-more-actions"
                 :ticket-key="view.requirement.title"
                 :actions="REQUIREMENT_ACTIONS"
@@ -1574,7 +1575,7 @@ async function setUp() {
                   :key="`inline:${ticket.id}:${inlineOf('drawer', ticket)}`"
                   :ticket="ticket"
                   :kind="inlineOf('drawer', ticket)!"
-                  :destinations="swapChoices(ticket)"
+                  :destinations="swapChoices()"
                   :initial="swapStart(ticket)"
                   :steer="inTurn(ticket)"
                   :prefill="nudge(ticket)"
@@ -1675,7 +1676,7 @@ async function setUp() {
       @close="detailId = undefined"
       @open-ticket="showTicket"
       @act="(ticket, id) => perform(ticket, id, 'req')"
-      @cancel="((confirmError = ''), (confirming = { kind: 'requirement', view: selected! }))"
+      @cancel="ask({ kind: 'requirement', view: selected! })"
       @approve="act(`approve:${selected.requirement.id}`, () => approveRequirement(selected!.requirement.id))"
       @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
     >

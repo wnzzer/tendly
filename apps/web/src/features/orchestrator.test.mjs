@@ -23,6 +23,7 @@ import {
   ticketRowActions,
   swapDefault,
   swapDestinations,
+  requirementCancellable,
   ticketNote,
   ticketStatus,
   ticketCheckout,
@@ -570,11 +571,11 @@ test("cancelling is always the last of a live ticket's menu, and a danger", () =
 test("a move lists the endpoints that can take it and opens on the one it was on", () => {
   const all = [profile("a"), profile("b"), profile("c", "claude_code"), profile("x", "codex", false)];
   assert.deepEqual(
-    swapDestinations({ stage: "queued" }, all, [{ endpoint_id: "a" }]).map(p => p.id),
+    swapDestinations(all, []).map(p => p.id),
     ["a", "b", "c"],
-    "held endpoints are only left out for a running ticket",
+    "usable ones",
   );
-  const running = swapDestinations({ stage: "running" }, all, [{ endpoint_id: "a" }]);
+  const running = swapDestinations(all, [{ endpoint_id: "a" }]);
   assert.deepEqual(
     running.map(p => p.id),
     ["b", "c"],
@@ -588,4 +589,11 @@ test("a move lists the endpoints that can take it and opens on the one it was on
     "another client's is not its own",
   );
   assert.equal(swapDefault({ endpoint_id: "a", provider: "codex" }, []), "");
+});
+
+test("only a plan to approve or a requirement under way can be cancelled", () => {
+  assert.deepEqual(
+    ["draft", "active", "done", "cancelled"].map(status => requirementCancellable({ status })),
+    [true, true, false, false],
+  );
 });

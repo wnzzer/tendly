@@ -11,6 +11,7 @@ import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
 import TicketRowActions from "./TicketRowActions.vue";
 import {
+  requirementCancellable,
   segments,
   since,
   ticketOrder,
@@ -85,7 +86,7 @@ const properties = computed(() => {
   ].filter(([, value]) => value);
 });
 /** A draft plan or a running requirement can be dropped. */
-const cancellable = computed(() => requirement.value.status === "draft" || requirement.value.status === "active");
+const cancellable = computed(() => requirementCancellable(requirement.value));
 const hasMenu = computed(() => props.canRecheck || cancellable.value);
 
 // The "···" menu: closes on a pick, a pointer outside it or Escape.

@@ -644,20 +644,17 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
   return rows(open[0], ROW.message, ROW.interrupt, ROW.swapRunning);
 }
 
-/**
- * The endpoints a ticket can move to: usable ones, and for a running ticket
- * not those on hold, which would only stall it again.
- */
+/** The endpoints a ticket can move to: usable ones, not those on hold, which would only stall it again. */
 export function swapDestinations(
-  ticket: Pick<Ticket, "stage">,
   profiles: readonly EndpointProfile[],
   holds: readonly Pick<EndpointHold, "endpoint_id">[],
 ): EndpointProfile[] {
-  return profiles.filter(
-    profile =>
-      profileUsable(profile) && (ticket.stage !== "running" || !holds.some(hold => hold.endpoint_id === profile.id)),
-  );
+  return profiles.filter(profile => profileUsable(profile) && !holds.some(hold => hold.endpoint_id === profile.id));
 }
+
+/** A plan waiting for approval or a requirement under way can still be dropped; a finished one cannot. */
+export const requirementCancellable = (requirement: Pick<Requirement, "status">) =>
+  requirement.status === "draft" || requirement.status === "active";
 
 /**
  * The endpoint a move opens on, so the person sees where it will go: the

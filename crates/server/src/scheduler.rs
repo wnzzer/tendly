@@ -274,11 +274,17 @@ pub fn start_error(ticket: TicketId) -> Option<String> {
     })
 }
 
-/// Forget a failed start and a hold, so the next pass tries the ticket again
-/// now instead of waiting out the backoff.
-pub fn clear_failure(ticket: TicketId) {
-    failed(|all| all.remove(&ticket));
-    blocked_map(|all| all.remove(&ticket));
+/// Try a failed start again at the next pass instead of waiting out the
+/// backoff. What the person sees stays until that attempt: the error and its
+/// attempt count are kept, so a second click before it ran changes nothing, a
+/// failure that repeats is not announced again, and the backoff still grows.
+/// A hold is not touched: every pass looks at it afresh.
+pub fn retry_now(ticket: TicketId) {
+    failed(|all| {
+        if let Some(entry) = all.get_mut(&ticket) {
+            entry.retry_at = Instant::now();
+        }
+    });
     wake();
 }
 
@@ -1098,4 +1104,48 @@ pub fn reports_message_with_failures(
         append_line(&mut message, &line);
     }
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retrying_now_keeps_what_the_person_sees_and_only_lifts_the_wait() {
+        let id = TicketId::new_v4();
+        let later = Instant::now() + Duration::from_secs(60);
+        failed(|all| {
+            all.insert(
+                id,
+                Failed {
+                    attempts: 3,
+                    retry_at: later,
+                    error: "base is gone".into(),
+                    blocked: true,
+                },
+            )
+        });
+        blocked_map(|all| all.insert(id, "No key saved".into()));
+        retry_now(id);
+        retry_now(id);
+        failed(|all| {
+            let entry = all
+                .get(&id)
+                .expect("the failure stays until the next attempt");
+            assert!(entry.retry_at < later, "the wait is lifted");
+            assert!(entry.retry_at <= Instant::now(), "the next pass tries it");
+            assert_eq!((entry.attempts, entry.error.as_str()), (3, "base is gone"));
+        });
+        assert_eq!(base_error(id).as_deref(), Some("base is gone"));
+        assert_eq!(
+            blocked_map(|all| all.get(&id).cloned()).as_deref(),
+            Some("No key saved")
+        );
+        // A ticket that never failed has nothing to lift, and nothing is made up for it.
+        let other = TicketId::new_v4();
+        retry_now(other);
+        assert!(failed(|all| all.get(&other).is_none()));
+        failed(|all| all.remove(&id));
+        blocked_map(|all| all.remove(&id));
+    }
 }

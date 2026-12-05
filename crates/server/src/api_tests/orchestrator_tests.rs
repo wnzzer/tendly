@@ -2020,7 +2020,7 @@ async fn a_failed_worker_launch_reaches_the_brain() {
 }
 
 #[tokio::test]
-async fn retrying_a_queued_ticket_forgets_its_failed_start_and_only_queued_tickets_retry() {
+async fn retrying_a_queued_ticket_lifts_its_wait_and_only_queued_tickets_retry() {
     let (f, _brain, token, _, _) = stall_fixture().await;
     let mut planned = ticket(&f, "A", &[], "code");
     planned["base"] = json!("unavailable-branch");
@@ -2030,12 +2030,13 @@ async fn retrying_a_queued_ticket_forgets_its_failed_start_and_only_queued_ticke
     assert!(view["tickets"][0]["base_error"].is_string(), "{view}");
 
     let url = format!("/api/orchestrator/tickets/{}/retry", ids["A"]);
-    let (code, body) = call(f.app(), "POST", &url, json!({})).await;
-    assert_eq!(code, StatusCode::OK, "{body}");
-    assert_eq!(body["tickets"][0]["stage"], "queued", "{body}");
-    assert_eq!(body["tickets"][0]["base_error"], Value::Null, "{body}");
-    assert_eq!(body["tickets"][0]["start_error"], Value::Null, "{body}");
-
+    for _ in 0..2 {
+        let (code, body) = call(f.app(), "POST", &url, json!({})).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        // The reason stays on screen until the next attempt says otherwise.
+        assert_eq!(body["tickets"][0]["stage"], "queued", "{body}");
+        assert!(body["tickets"][0]["base_error"].is_string(), "{body}");
+    }
     // The next pass tries again at once, and fails on the same base.
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
