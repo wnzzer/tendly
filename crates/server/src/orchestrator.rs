@@ -252,6 +252,7 @@ fn conditions(
             condition.run_as = None;
             condition.verifier = None;
             condition.reruns = 0;
+            condition.review_retry = None;
             Ok(condition)
         })
         .collect()
@@ -623,6 +624,7 @@ fn critical_path(tickets: &[Ticket]) -> (Vec<String>, Vec<String>) {
 fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
     let running = is_check_running(target);
     for condition in conditions {
+        condition.review_retry = None;
         // A review stays running while its verifier works on it; a command
         // or file whose runner is gone (a restart) did not finish.
         if condition.status == AcceptanceStatus::Running
@@ -2569,7 +2571,7 @@ async fn recheck_ticket(
         ticket.requirement_id
     };
     evaluate_ticket(&state, id, true).await?;
-    crate::verifier::review(&state, id).await;
+    crate::verifier::recheck_review(&state, id).await;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement_id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))

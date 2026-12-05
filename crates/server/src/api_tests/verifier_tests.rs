@@ -729,21 +729,7 @@ async fn unavailable_review_waits_and_retries_when_a_slot_opens() {
         .unwrap()
         .parse()
         .unwrap();
-    wait_event(&f, reviewer, "turn", Some("completed")).await;
-    conversations::persist(
-        &f.state,
-        reviewer,
-        json!({"type":"error","message":"model_not_found"}),
-    )
-    .await
-    .unwrap();
-    conversations::persist(
-        &f.state,
-        reviewer,
-        json!({"type":"turn","id":"model-error","status":"failed"}),
-    )
-    .await
-    .unwrap();
+    fail_review_turn(&f, reviewer, "model_not_found").await;
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     let review = &view["tickets"][0]["acceptance"][0];
@@ -763,6 +749,347 @@ async fn unavailable_review_waits_and_retries_when_a_slot_opens() {
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
 
     f.state.chats.shutdown().await;
+}
+
+async fn wait_reviewer_idle(f: &Fixture, reviewer: Uuid) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.state.chats.get(reviewer).is_some_and(|chat| chat.idle()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn fail_review_turn(f: &Fixture, reviewer: Uuid, error: &str) {
+    wait_event(f, reviewer, "turn", Some("completed")).await;
+    wait_reviewer_idle(f, reviewer).await;
+    conversations::persist(&f.state, reviewer, json!({"type":"error","message":error}))
+        .await
+        .unwrap();
+    conversations::persist(
+        &f.state,
+        reviewer,
+        json!({"type":"turn","id":"model-error","status":"failed"}),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_reviewer_backs_off_then_stays_pending_and_notifies_once_per_error_class() {
+    use tendly_domain::{AcceptanceStatus, ReviewFailureKind};
+    let f = chat_fixture();
+    let (brain, requirement, ticket, worker, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let id = ticket.parse().unwrap();
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "brain_window_ms": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let endpoint = f
+        .state
+        .store
+        .list_endpoint_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.name == "Claude")
+        .unwrap()
+        .id;
+
+    for (attempt, delay) in [Some(30), Some(60), Some(120), None]
+        .into_iter()
+        .enumerate()
+    {
+        let view = view_of(&f, &requirement).await;
+        let reviewer = view["tickets"][0]["reviewer"]["session_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
+        // Request IDs change across retries, but the failure class does not.
+        fail_review_turn(
+            &f,
+            reviewer,
+            &format!("model_not_found (request {attempt})"),
+        )
+        .await;
+        crate::scheduler::pass(&f.state).await;
+        let mut row = f.state.store.ticket(id).unwrap().unwrap();
+        let condition = &mut row.acceptance[0];
+        assert_eq!(condition.status, AcceptanceStatus::Pending);
+        assert!(!condition.met);
+        let retry = condition.review_retry.as_mut().unwrap();
+        let endpoint_retry = retry.endpoints.get_mut(&endpoint).unwrap();
+        assert_eq!(usize::from(endpoint_retry.failures), attempt + 1);
+        assert_eq!(
+            endpoint_retry.notified.iter().copied().collect::<Vec<_>>(),
+            [ReviewFailureKind::Model]
+        );
+        assert_eq!(
+            endpoint_retry
+                .retry_at
+                .map(|at| (at - condition.checked_at.unwrap()).num_seconds()),
+            delay,
+        );
+        assert_eq!(retry.paused, delay.is_none());
+
+        if attempt == 0 {
+            told(&f, brain, &["Peer review", "model_not_found"]).await;
+        }
+
+        // The usual pending-review age is elapsed, but endpoint backoff
+        // still applies. Aging both deadlines lets the next attempt run.
+        condition.checked_at = Some(chrono::Utc::now() - chrono::TimeDelta::seconds(31));
+        f.state.store.update_ticket(&row).unwrap();
+        crate::scheduler::pass(&f.state).await;
+        assert_eq!(
+            f.state.store.agent_children(worker).unwrap().len(),
+            attempt + 1
+        );
+        if delay.is_some() {
+            row.acceptance[0]
+                .review_retry
+                .as_mut()
+                .unwrap()
+                .endpoints
+                .get_mut(&endpoint)
+                .unwrap()
+                .retry_at = Some(chrono::Utc::now() - chrono::TimeDelta::seconds(1));
+            f.state.store.update_ticket(&row).unwrap();
+            crate::scheduler::pass(&f.state).await;
+        }
+    }
+    let paused = f.state.store.ticket(id).unwrap().unwrap();
+    let reason = paused.acceptance[0].output.as_deref().unwrap();
+    assert!(
+        reason.contains("automatic retry limit") && reason.contains("model_not_found"),
+        "{reason}"
+    );
+    assert_eq!(paused.stage, tendly_domain::TicketStage::Review);
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(
+        f.state.store.ticket(id).unwrap().unwrap().acceptance,
+        paused.acceptance
+    );
+    let notices = f
+        .state
+        .store
+        .conversation(brain)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|event| {
+            event["role"] == "user"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("model_not_found"))
+        })
+        .count();
+    assert_eq!(notices, 1);
+    let (status, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket}/recheck"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
+    assert_eq!(f.state.store.agent_children(worker).unwrap().len(), 5);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn refreshed_zero_reserve_prevents_launch_and_reuse_of_a_reviewer() {
+    let f = chat_fixture();
+    let (_, requirement, ticket, worker, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let view = view_of(&f, &requirement).await;
+    let reviewer = view["tickets"][0]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_reviewer_idle(&f, reviewer).await;
+    let endpoint = f
+        .state
+        .store
+        .get_session(reviewer)
+        .unwrap()
+        .unwrap()
+        .endpoint_profile_id
+        .unwrap();
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "quota_reserve_percent": 0, "endpoint_reserve_amount": { (endpoint.to_string()): 0 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let recheck = format!("/api/orchestrator/tickets/{ticket}/recheck");
+
+    // With room, a recheck uses the same live reviewer.
+    let (status, view) = call(f.app(), "POST", &recheck, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(
+        view["tickets"][0]["reviewer"]["session_id"],
+        json!(reviewer)
+    );
+    let prompts = || {
+        f.state
+            .store
+            .conversation(reviewer)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event["role"] == "user")
+            .count()
+    };
+    assert_eq!(prompts(), 2);
+    wait_reviewer_idle(&f, reviewer).await;
+
+    for unit in [
+        json!({"kind":"percentage"}),
+        json!({"kind":"money","currency":"USD"}),
+    ] {
+        let stale = chrono::Utc::now() - chrono::TimeDelta::seconds(601);
+        f.state
+            .store
+            .set_endpoint_balance(
+                endpoint,
+                &json!({
+                    "config": {"unit":unit, "query_url":"https://example.invalid/balance",
+                        "auth":{"kind":"none"}, "script":"return {value:0};"},
+                    "reading": {"unit":unit, "value":"25", "checked_at":stale}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let (status, view) = call(f.app(), "POST", &recheck, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let review = &view["tickets"][0]["acceptance"][0];
+        assert_eq!(review["status"], "pending", "{review}");
+        assert!(
+            review["output"]
+                .as_str()
+                .unwrap()
+                .contains("Its balance is used up")
+        );
+        assert_eq!(
+            crate::balances::last_value(&f.state, endpoint)
+                .await
+                .unwrap(),
+            Some(0.0)
+        );
+        assert_eq!(prompts(), 2);
+        assert_eq!(f.state.store.agent_children(worker).unwrap(), [reviewer]);
+
+        // Apply the same check to the launch path on the next iteration.
+        if unit["kind"] == "percentage" {
+            f.state.chats.stop(reviewer).await.unwrap();
+        }
+    }
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_no_endpoint_failure_is_retried_with_its_blocking_verdict_intact() {
+    let f = chat_fixture();
+    let (_, requirement, ticket, _, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let view = view_of(&f, &requirement).await;
+    let reviewer = view["tickets"][0]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, reviewer, "turn", Some("completed")).await;
+    let verdict = agent_call(
+        &f,
+        &token_of(&f, reviewer),
+        "tendly_verdict",
+        json!({ "condition": 0, "verdict": "blocking", "summary": "Missing coverage",
+                "issues": ["feature.txt:1 needs a test"] }),
+    )
+    .await;
+    assert_eq!(verdict["isError"], false, "{verdict}");
+    let id = ticket.parse().unwrap();
+    let mut old = f.state.store.ticket(id).unwrap().unwrap();
+    let note = old.acceptance[0].verifier.clone().unwrap();
+    // A real blocking result waits for a recheck. Only the historical
+    // no-endpoint marker puts an old Failed row back into automatic dispatch.
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(
+        f.state.store.ticket(id).unwrap().unwrap().acceptance,
+        old.acceptance
+    );
+
+    old.acceptance[0].output = Some("Skipped: no eligible reviewer endpoint".into());
+    f.state.store.update_ticket(&old).unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let retried = f.state.store.ticket(id).unwrap().unwrap();
+    assert_eq!(retried.stage, tendly_domain::TicketStage::Review);
+    assert_eq!(
+        retried.acceptance[0].status,
+        tendly_domain::AcceptanceStatus::Running
+    );
+    assert!(!retried.acceptance[0].met);
+    assert_eq!(retried.acceptance[0].verifier.as_ref(), Some(&note));
+    f.state.chats.shutdown().await;
+}
+
+async fn check_manual_override_auth(route: &str, body: Value) {
+    const DEPLOYMENT: &str = "deployment-token-for-review-override-tests";
+    let mut f = chat_fixture();
+    let (_, _, ticket, worker, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    f.state.security =
+        security::Security::for_test("127.0.0.1:8787".parse().unwrap(), Some(DEPLOYMENT));
+    let worker_token = token_of(&f, worker);
+    let path = format!("/api/orchestrator/tickets/{ticket}/{route}");
+
+    let (status, result) = agent_request(
+        f.app(),
+        "POST",
+        &path,
+        Some(&worker_token),
+        Some("web"),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{result}");
+    let unchanged = f
+        .state
+        .store
+        .ticket(ticket.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.stage, tendly_domain::TicketStage::Review);
+    assert!(!unchanged.acceptance[0].met);
+
+    let (status, result) =
+        agent_request(f.app(), "POST", &path, Some(DEPLOYMENT), Some("web"), body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["tickets"][0]["stage"], "delivered");
+    assert_eq!(result["tickets"][0]["acceptance"][0]["manual"], true);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_token_cannot_manually_tick_a_review_under_deployment_auth() {
+    check_manual_override_auth("acceptance/0", json!({ "met": true })).await;
+}
+
+#[tokio::test]
+async fn session_token_cannot_force_accept_a_review_under_deployment_auth() {
+    check_manual_override_auth("accept", json!({ "force": true })).await;
 }
 
 #[tokio::test]

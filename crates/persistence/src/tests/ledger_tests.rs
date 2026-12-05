@@ -66,6 +66,7 @@ fn a_plan_round_trips_and_its_tickets_keep_their_order() {
             run_as: None,
             verifier: None,
             reruns: 0,
+            review_retry: None,
         }],
         created_at: now,
         updated_at: now,

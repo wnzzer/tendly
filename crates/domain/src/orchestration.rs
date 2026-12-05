@@ -9,6 +9,7 @@
 use crate::{ProviderKind, SessionId, WorkspaceId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub type RequirementId = Uuid;
@@ -135,6 +136,36 @@ pub struct Acceptance {
     /// Reruns the verifier asked for after fixing the environment, this round.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reruns: u8,
+    /// Dispatch history survives a new reviewer session and a server restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_retry: Option<ReviewRetry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRetry {
+    pub endpoints: BTreeMap<Uuid, ReviewEndpointRetry>,
+    pub unavailable_notified: bool,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewEndpointRetry {
+    pub failures: u8,
+    pub retry_at: Option<DateTime<Utc>>,
+    pub last_error: String,
+    pub notified: BTreeSet<ReviewFailureKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFailureKind {
+    Launch,
+    Turn,
+    Exited,
+    Model,
+    Quota,
+    RateLimit,
+    Auth,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -213,6 +244,7 @@ impl Acceptance {
             run_as: None,
             verifier: None,
             reruns: 0,
+            review_retry: None,
         }
     }
     /// Status taking legacy rows into account (older rows may have `met: true`

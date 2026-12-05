@@ -20,14 +20,16 @@
 use crate::agent::{Caller, text, tool};
 use crate::orchestrator::CHANGES;
 use crate::{ApiError, AppState, db};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use tendly_domain::{
-    AcceptanceCheck, AcceptanceStatus, AgentRole, Judge, ProviderKind, Session, SessionId, Ticket,
-    TicketId, TicketStage, Verdict, VerifierNote,
+    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentRole, EndpointProfile, Judge, ProviderKind,
+    ReviewEndpointRetry, ReviewFailureKind, Session, SessionId, StallKind, Ticket, TicketId,
+    TicketStage, Verdict, VerifierNote,
 };
+use uuid::Uuid;
 
 /// Reruns the verifier may ask for on one condition in one round.
 pub const MAX_RERUNS: u8 = 2;
@@ -180,7 +182,8 @@ async fn choose_triage(
     })
 }
 
-type ReviewEndpoint = (ProviderKind, uuid::Uuid);
+const REVIEW_RETRY_DELAY: TimeDelta = TimeDelta::seconds(30);
+const REVIEW_ENDPOINT_FAILURE_LIMIT: u8 = 4;
 
 fn reviewer_priority(worker: ProviderKind, provider: ProviderKind) -> (bool, bool) {
     (
@@ -189,46 +192,33 @@ fn reviewer_priority(worker: ProviderKind, provider: ProviderKind) -> (bool, boo
     )
 }
 
-async fn review_endpoints(
+fn uses_worker_endpoint(worker: &Session, profile: &EndpointProfile) -> bool {
+    worker.endpoint_profile_id == Some(profile.id) && worker.provider == profile.provider
+}
+
+async fn review_endpoint_eligible(
     state: &AppState,
-    worker: &Session,
-) -> Result<(Vec<(ReviewEndpoint, String)>, Vec<String>), String> {
-    let profiles = db(state, |store| store.list_endpoint_profiles())
-        .await
-        .map_err(|error| error.message)?;
-    let usability = crate::endpoint_usability::all(state, &profiles)
-        .await
-        .map_err(|error| error.message)?;
-    let settings = crate::scheduler::settings(state);
-    let mut candidates = Vec::new();
-    let mut reasons = Vec::new();
-    for profile in profiles {
-        if !ProviderKind::AGENTS.contains(&profile.provider) {
-            continue;
-        }
-        let label = format!("{} ({})", profile.name, profile.provider.label());
-        let reason = if profile.provider == worker.provider
-            && worker.endpoint_profile_id == Some(profile.id)
-        {
-            "the worker uses this endpoint".into()
-        } else if let Some(hold) = crate::stall::held(profile.id) {
-            format!("paused until {} ({})", hold.until, hold.reason)
-        } else if let Some(reason) = usability.get(&profile.id).and_then(|u| u.0) {
-            reason.text().into()
-        } else {
-            match crate::quota_reserve::assess(state, &profile, &settings, true).await {
-                Ok(reserve) if !reserve.below_reserve => {
-                    candidates.push(((profile.provider, profile.id), label));
-                    continue;
-                }
-                Ok(reserve) => reserve.warning().unwrap_or("below the reserve").into(),
-                Err(error) => format!("could not check the reserve: {}", error.message),
-            }
-        };
-        reasons.push(format!("{label}: {reason}"));
+    profile: &EndpointProfile,
+    settings: &crate::scheduler::Settings,
+    refresh: bool,
+) -> Result<(), String> {
+    if let Some(hold) = crate::stall::held(profile.id) {
+        return Err(format!("paused until {} ({})", hold.until, hold.reason));
     }
-    candidates.sort_by_key(|((provider, _), _)| reviewer_priority(worker.provider, *provider));
-    Ok((candidates, reasons))
+    let reserve = crate::quota_reserve::assess(state, profile, settings, refresh)
+        .await
+        .map_err(|error| format!("could not check the reserve: {}", error.message))?;
+    // Refresh can turn unknown room into a fresh zero, even at a 0% reserve.
+    let usability = crate::endpoint_usability::of(state, profile)
+        .await
+        .map_err(|error| error.message)?;
+    if let Some(reason) = usability.0 {
+        return Err(reason.text().into());
+    }
+    if let Some(warning) = reserve.warning() {
+        return Err(warning.into());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -708,43 +698,63 @@ impl Drop for ReviewDispatch {
     }
 }
 
-/// The worker reported ready (or the person asked to check again): hand the
-/// ticket's unmet review conditions to its reviewer.
+/// The worker reported ready: hand its unmet review conditions to a reviewer.
 pub async fn review(state: &AppState, ticket_id: TicketId) {
-    dispatch_review(state, ticket_id, false).await;
+    recover_failed_review(state, ticket_id).await;
+    dispatch_review(state, ticket_id, ReviewRequest::Ready).await;
 }
 
-fn waiting_for_reviewer(condition: &tendly_domain::Acceptance) -> bool {
+/// The person can retry even after automatic dispatch has reached its limit.
+pub async fn recheck_review(state: &AppState, ticket_id: TicketId) {
+    dispatch_review(state, ticket_id, ReviewRequest::Recheck).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewRequest {
+    Ready,
+    Recheck,
+    Automatic,
+}
+
+fn waiting_for_reviewer(condition: &Acceptance) -> bool {
     condition.check == AcceptanceCheck::Review
         && !condition.met
         && !condition.manual
         && condition.status == AcceptanceStatus::Pending
+        && !condition
+            .review_retry
+            .as_ref()
+            .is_some_and(|retry| retry.paused)
         && condition
             .output
             .as_deref()
             .is_some_and(|output| output.starts_with(REVIEW_UNAVAILABLE))
         && condition
             .checked_at
-            .is_none_or(|at| Utc::now() - at >= chrono::Duration::seconds(30))
+            .is_none_or(|at| Utc::now() - at >= REVIEW_RETRY_DELAY)
 }
 
-fn legacy_skipped(condition: &tendly_domain::Acceptance) -> bool {
+fn legacy_skipped(condition: &Acceptance) -> bool {
     condition.check == AcceptanceCheck::Review
         && !condition.manual
-        && condition.status == AcceptanceStatus::Skipped
+        && (condition.status == AcceptanceStatus::Skipped
+            || (!condition.met
+                && condition.status == AcceptanceStatus::Failed
+                && condition.output.as_deref() == Some("Skipped: no eligible reviewer endpoint")))
 }
 
 pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
     let tickets = db(state, |store| store.tickets_in_stage(TicketStage::Review)).await?;
     for ticket in tickets {
+        if ticket.acceptance.iter().any(is_running_review) {
+            recover_failed_review(state, ticket.id).await;
+        }
         if ticket
             .acceptance
             .iter()
             .any(|c| waiting_for_reviewer(c) || legacy_skipped(c))
         {
-            dispatch_review(state, ticket.id, true).await;
-        } else {
-            recover_failed_review(state, &ticket).await;
+            dispatch_review(state, ticket.id, ReviewRequest::Automatic).await;
         }
     }
     Ok(())
@@ -752,21 +762,18 @@ pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
 
 const REVIEW_TURN_FAILED: &str = "Reviewer turn failed";
 
-fn is_running_review(condition: &tendly_domain::Acceptance) -> bool {
+fn is_running_review(condition: &Acceptance) -> bool {
     condition.check == AcceptanceCheck::Review
         && !condition.met
         && !condition.manual
         && condition.status == AcceptanceStatus::Running
 }
 
-async fn recover_failed_review(state: &AppState, ticket: &Ticket) {
-    if !ticket.acceptance.iter().any(is_running_review) {
-        return;
-    }
-    let Some(_dispatch) = ReviewDispatch::claim(ticket.id) else {
+async fn recover_failed_review(state: &AppState, ticket_id: TicketId) {
+    let Some(_dispatch) = ReviewDispatch::claim(ticket_id) else {
         return;
     };
-    let Ok(ticket) = crate::orchestrator::ticket_record(state, ticket.id).await else {
+    let Ok(ticket) = crate::orchestrator::ticket_record(state, ticket_id).await else {
         return;
     };
     if ticket.stage != TicketStage::Review {
@@ -783,12 +790,14 @@ async fn recover_failed_review(state: &AppState, ticket: &Ticket) {
         return;
     }
     let Some(id) = session_of(state, &ticket, AgentRole::Reviewer).await else {
-        return unavailable(state, &ticket, &indices, "the assigned reviewer is gone").await;
+        return unavailable(
+            state,
+            &ticket,
+            &indices,
+            "the assigned reviewer is gone".into(),
+        )
+        .await;
     };
-    // A queued recheck has not had its turn yet.
-    if queue(|all| all.contains_key(&id)) {
-        return;
-    }
     let live = crate::agent::live(state, id);
     if live && !state.chats.get(id).is_some_and(|chat| chat.idle()) {
         return;
@@ -826,20 +835,37 @@ async fn recover_failed_review(state: &AppState, ticket: &Ticket) {
         } else {
             "the client stopped"
         });
-    let label = db(state, move |store| store.get_session(id))
+    let session = db(state, move |store| store.get_session(id))
         .await
         .ok()
-        .flatten()
-        .and_then(|session| session.endpoint_snapshot.map(|profile| profile.name))
+        .flatten();
+    let label = session
+        .as_ref()
+        .and_then(|session| session.endpoint_snapshot.as_ref())
+        .map(|profile| profile.name.clone())
         .unwrap_or_else(|| id.to_string());
-    unavailable(
+    let reason = format!(
+        "{REVIEW_TURN_FAILED} on {label}: {}",
+        clip(error, ISSUE_LIMIT)
+    );
+    let mut failures = Vec::new();
+    if let Some(endpoint) = session.and_then(|session| session.endpoint_profile_id) {
+        let fallback = if failed {
+            ReviewFailureKind::Turn
+        } else {
+            ReviewFailureKind::Exited
+        };
+        failures.push(EndpointFailure::new(endpoint, error, fallback));
+    }
+    record_review(
         state,
         &ticket,
         &indices,
-        &format!(
-            "{REVIEW_TURN_FAILED} on {label}: {}",
-            clip(error, ISSUE_LIMIT)
-        ),
+        &failures,
+        ReviewOutcome::Waiting {
+            reason,
+            notify: true,
+        },
     )
     .await;
     if live {
@@ -847,7 +873,53 @@ async fn recover_failed_review(state: &AppState, ticket: &Ticket) {
     }
 }
 
-async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
+struct EndpointFailure {
+    endpoint: Uuid,
+    kind: ReviewFailureKind,
+    error: String,
+}
+
+impl EndpointFailure {
+    fn new(endpoint: Uuid, error: &str, fallback: ReviewFailureKind) -> Self {
+        let lower = error.to_ascii_lowercase();
+        let kind = match crate::stall::classify(error) {
+            _ if ["model_not_found", "model not found", "unsupported model"]
+                .iter()
+                .any(|message| lower.contains(message)) =>
+            {
+                ReviewFailureKind::Model
+            }
+            Some((StallKind::Quota, _)) => ReviewFailureKind::Quota,
+            Some((StallKind::RateLimit, _)) => ReviewFailureKind::RateLimit,
+            Some((StallKind::Auth, _)) => ReviewFailureKind::Auth,
+            _ => fallback,
+        };
+        Self {
+            endpoint,
+            kind,
+            error: clip(error, ISSUE_LIMIT),
+        }
+    }
+}
+
+fn endpoint_retry<'a>(
+    ticket: &'a Ticket,
+    indices: &[usize],
+    endpoint: Uuid,
+) -> Option<&'a ReviewEndpointRetry> {
+    indices
+        .iter()
+        .filter_map(|&index| {
+            ticket.acceptance[index]
+                .review_retry
+                .as_ref()?
+                .endpoints
+                .get(&endpoint)
+        })
+        .max_by_key(|retry| (retry.failures, retry.retry_at))
+}
+
+async fn dispatch_review(state: &AppState, ticket_id: TicketId, request: ReviewRequest) {
     let Some(_dispatch) = ReviewDispatch::claim(ticket_id) else {
         return;
     };
@@ -857,7 +929,7 @@ async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
     if ticket.stage != TicketStage::Review {
         return;
     }
-    if ticket.acceptance.iter().any(legacy_skipped) {
+    if ticket.acceptance.iter().any(legacy_skipped) || request == ReviewRequest::Recheck {
         let _change = CHANGES.lock().await;
         let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await else {
             return;
@@ -865,12 +937,27 @@ async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
         if current.stage != TicketStage::Review {
             return;
         }
-        for condition in current.acceptance.iter_mut().filter(|c| legacy_skipped(c)) {
-            condition.met = false;
-            condition.met_at = None;
-            condition.status = AcceptanceStatus::Pending;
-            condition.checked_at = None;
-            condition.output = Some(format!("{REVIEW_UNAVAILABLE}previous dispatch was skipped"));
+        for condition in &mut current.acceptance {
+            if legacy_skipped(condition) {
+                condition.met = false;
+                condition.met_at = None;
+                condition.status = AcceptanceStatus::Pending;
+                condition.checked_at = None;
+                condition.output =
+                    Some(format!("{REVIEW_UNAVAILABLE}previous dispatch was skipped"));
+            }
+            if request == ReviewRequest::Recheck
+                && condition.check == AcceptanceCheck::Review
+                && !condition.met
+                && !condition.manual
+                && let Some(retry) = &mut condition.review_retry
+            {
+                retry.paused = false;
+                for endpoint in retry.endpoints.values_mut() {
+                    endpoint.failures = 0;
+                    endpoint.retry_at = None;
+                }
+            }
         }
         let Ok(saved) = crate::orchestrator::save_ticket(state, current).await else {
             return;
@@ -881,11 +968,13 @@ async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
         .acceptance
         .iter()
         .enumerate()
-        .filter(|(_, c)| {
-            if retry {
-                waiting_for_reviewer(c)
-            } else {
-                c.check == AcceptanceCheck::Review && !c.met && !c.manual
+        .filter(|(_, c)| match request {
+            ReviewRequest::Automatic => waiting_for_reviewer(c),
+            _ => {
+                c.check == AcceptanceCheck::Review
+                    && !c.met
+                    && !c.manual
+                    && !c.review_retry.as_ref().is_some_and(|retry| retry.paused)
             }
         })
         .map(|(index, _)| index)
@@ -895,24 +984,21 @@ async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
     }
     let worker = match worker_of(state, &ticket).await {
         Ok(worker) => worker,
-        Err(reason) => return unavailable(state, &ticket, &indices, &reason).await,
+        Err(reason) => return unavailable(state, &ticket, &indices, reason).await,
     };
-    let (mut endpoints, mut reasons) = match review_endpoints(state, &worker).await {
-        Ok(result) => result,
-        Err(reason) => return unavailable(state, &ticket, &indices, &reason).await,
+    let mut profiles = match db(state, |store| store.list_endpoint_profiles()).await {
+        Ok(profiles) => profiles,
+        Err(error) => return unavailable(state, &ticket, &indices, error.message).await,
     };
-    if endpoints.is_empty() {
-        if reasons.is_empty() {
-            reasons.push("no agent endpoint profiles are configured".into());
-        }
-        return unavailable(state, &ticket, &indices, &reasons.join("\n")).await;
-    }
-    let patch = match worker_diff(state, &worker, &ticket).await {
-        Ok(patch) => patch,
-        Err(error) => return unavailable(state, &ticket, &indices, &error.message).await,
-    };
-    let (job, effort) = review_job(&ticket, &indices, patch.len());
-    remember(state, &ticket, &indices).await;
+    profiles.retain(|profile| ProviderKind::AGENTS.contains(&profile.provider));
+    profiles.sort_by_key(|profile| {
+        let failures =
+            endpoint_retry(&ticket, &indices, profile.id).map_or(0, |retry| retry.failures);
+        (
+            failures,
+            reviewer_priority(worker.provider, profile.provider),
+        )
+    });
     let existing = match session_of(state, &ticket, AgentRole::Reviewer).await {
         Some(id) => db(state, move |store| store.get_session(id))
             .await
@@ -920,36 +1006,96 @@ async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
             .flatten(),
         None => None,
     };
-    // A provider may accept the conversation and fail only on the first
-    // model request. Try other endpoints before doing that again.
-    if retry
-        && indices.iter().any(|&index| {
-            ticket.acceptance[index]
-                .output
-                .as_deref()
-                .is_some_and(|output| {
-                    output.starts_with(&format!("{REVIEW_UNAVAILABLE}{REVIEW_TURN_FAILED}"))
-                })
-        })
-        && let Some(previous) = existing
-            .as_ref()
-            .and_then(|session| session.endpoint_profile_id)
-    {
-        endpoints.sort_by_key(|(endpoint, _)| endpoint.1 == previous);
+    if existing.as_ref().is_some_and(|session| {
+        state
+            .chats
+            .get(session.id)
+            .is_some_and(|chat| chat.running() && !chat.idle())
+    }) {
+        // Recheck after the active turn. Sending through the triage queue
+        // would bypass endpoint eligibility when the queued job is delivered.
+        return record_review(
+            state,
+            &ticket,
+            &indices,
+            &[],
+            ReviewOutcome::Waiting {
+                reason: "the assigned reviewer is still working".into(),
+                notify: false,
+            },
+        )
+        .await;
     }
-    let dispatched_at = Utc::now();
-    for (endpoint, label) in endpoints {
+
+    let mut reasons = Vec::new();
+    let mut failures = Vec::new();
+    let settings = crate::scheduler::settings(state);
+    let mut prepared_job = None;
+    for profile in profiles {
+        let label = review_label(&profile);
+        if uses_worker_endpoint(&worker, &profile) {
+            reasons.push(format!("{label}: the worker uses this endpoint"));
+            continue;
+        }
+        if let Some(retry) = endpoint_retry(&ticket, &indices, profile.id) {
+            if retry.failures >= REVIEW_ENDPOINT_FAILURE_LIMIT {
+                reasons.push(format!(
+                    "{label}: retry limit reached: {}",
+                    retry.last_error
+                ));
+                continue;
+            }
+            if let Some(at) = retry.retry_at.filter(|at| *at > Utc::now()) {
+                reasons.push(format!("{label}: retry after {at}: {}", retry.last_error));
+                continue;
+            }
+        }
+        if let Err(reason) = review_endpoint_eligible(state, &profile, &settings, true).await {
+            reasons.push(format!("{label}: {reason}"));
+            continue;
+        }
+        let (job, effort) = match &prepared_job {
+            Some(job) => job,
+            None => {
+                let patch = match worker_diff(state, &worker, &ticket).await {
+                    Ok(patch) => patch,
+                    Err(error) => {
+                        return unavailable(state, &ticket, &indices, error.message).await;
+                    }
+                };
+                remember(state, &ticket, &indices).await;
+                prepared_job.insert(review_job(&ticket, &indices, patch.len()))
+            }
+        };
         let reuse = existing.as_ref().filter(|session| {
             crate::agent::live(state, session.id)
-                && session.endpoint_profile_id == Some(endpoint.1)
+                && session.endpoint_profile_id == Some(profile.id)
                 && session
                     .endpoint_snapshot
                     .as_ref()
-                    .is_some_and(|profile| profile.effort.as_deref() == Some(effort))
+                    .is_some_and(|snapshot| snapshot.effort.as_deref() == Some(*effort))
         });
+        let at = Utc::now();
         let result = if let Some(session) = reuse {
-            send(state, session.id, job.clone()).await;
-            Ok(session.id)
+            // Unlike launch, sending to a running session has no endpoint check.
+            if let Err(reason) = review_endpoint_eligible(state, &profile, &settings, false).await {
+                reasons.push(format!("{label}: {reason}"));
+                continue;
+            }
+            match crate::conversations::say_to_running(state, session.id, job.clone()).await {
+                Ok(true) => Ok(session.id),
+                Ok(false) => Err("the reviewer stopped before receiving the review".into()),
+                Err(error)
+                    if state
+                        .chats
+                        .get(session.id)
+                        .is_some_and(|chat| chat.running() && !chat.idle()) =>
+                {
+                    reasons.push(format!("{label}: {}", error.message));
+                    continue;
+                }
+                Err(error) => Err(error.message),
+            }
         } else {
             let load = state.chats.load();
             if load.running >= load.limit {
@@ -965,81 +1111,223 @@ async fn dispatch_review(state: &AppState, ticket_id: TicketId, retry: bool) {
                 state,
                 &ticket,
                 &worker,
-                endpoint,
+                (profile.provider, profile.id),
                 AgentRole::Reviewer,
                 job.clone(),
-                Some(effort.into()),
+                Some((*effort).into()),
             )
             .await
         };
         match result {
-            Ok(verifier) => {
-                let _change = CHANGES.lock().await;
-                if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await
-                    && current.stage == TicketStage::Review
-                {
-                    for index in &indices {
-                        if let Some(condition) = current.acceptance.get_mut(*index)
-                            && !condition.met
-                            && !condition.manual
-                            && condition.checked_at == ticket.acceptance[*index].checked_at
-                        {
-                            condition.status = AcceptanceStatus::Running;
-                            condition.checked_at = Some(dispatched_at);
-                            condition.output =
-                                Some(format!("Under review by the verifier ({verifier})."));
-                        }
-                    }
-                    let _ = crate::orchestrator::save_ticket(state, current).await;
-                }
+            Ok(reviewer) => {
+                record_review(
+                    state,
+                    &ticket,
+                    &indices,
+                    &failures,
+                    ReviewOutcome::Started { reviewer, at },
+                )
+                .await;
                 return;
             }
-            Err(reason) => reasons.push(format!("{label}: could not start: {reason}")),
+            Err(reason) => {
+                failures.push(EndpointFailure::new(
+                    profile.id,
+                    &reason,
+                    ReviewFailureKind::Launch,
+                ));
+                reasons.push(format!("{label}: could not dispatch: {reason}"));
+            }
         }
+    }
+    if reasons.is_empty() {
+        reasons.push("no agent endpoint profiles are configured".into());
     }
     snapshots(|all| {
         for index in &indices {
             all.remove(&(ticket_id, *index));
         }
     });
-    unavailable(state, &ticket, &indices, &reasons.join("\n")).await;
+    record_review(
+        state,
+        &ticket,
+        &indices,
+        &failures,
+        ReviewOutcome::Waiting {
+            reason: reasons.join("\n"),
+            notify: true,
+        },
+    )
+    .await;
+}
+
+fn review_label(profile: &EndpointProfile) -> String {
+    format!("{} ({})", profile.name, profile.provider.label())
 }
 
 pub(crate) const REVIEW_UNAVAILABLE: &str = "No verifier could review this: ";
 
-/// Record an unavailable review in the ledger and tell the brain. The
-/// person can still decide the condition manually.
-async fn unavailable(state: &AppState, ticket: &Ticket, indices: &[usize], reason: &str) {
+enum ReviewOutcome {
+    Started {
+        reviewer: SessionId,
+        at: DateTime<Utc>,
+    },
+    Waiting {
+        reason: String,
+        notify: bool,
+    },
+}
+
+async fn unavailable(state: &AppState, ticket: &Ticket, indices: &[usize], reason: String) {
+    record_review(
+        state,
+        ticket,
+        indices,
+        &[],
+        ReviewOutcome::Waiting {
+            reason,
+            notify: true,
+        },
+    )
+    .await;
+}
+
+/// Persist dispatch failures separately from the display output. A new turn
+/// can replace that output while the endpoint's retry budget and notices remain.
+async fn record_review(
+    state: &AppState,
+    ticket: &Ticket,
+    indices: &[usize],
+    failures: &[EndpointFailure],
+    outcome: ReviewOutcome,
+) {
     let ticket_id = ticket.id;
-    let mut failures = Vec::new();
+    let alternatives = if matches!(outcome, ReviewOutcome::Waiting { .. })
+        && (!failures.is_empty()
+            || indices.iter().any(|&index| {
+                ticket.acceptance[index]
+                    .review_retry
+                    .as_ref()
+                    .is_some_and(|retry| !retry.endpoints.is_empty())
+            }))
+        && let Ok(worker) = worker_of(state, ticket).await
+        && let Ok(profiles) = db(state, |store| store.list_endpoint_profiles()).await
     {
+        profiles
+            .into_iter()
+            .filter(|profile| {
+                ProviderKind::AGENTS.contains(&profile.provider)
+                    && !uses_worker_endpoint(&worker, profile)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    let notices = {
         let _change = CHANGES.lock().await;
-        if let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await
-            && current.stage == TicketStage::Review
-        {
-            let output = format!("{REVIEW_UNAVAILABLE}{reason}");
-            for index in indices {
-                if let Some(condition) = current.acceptance.get_mut(*index)
-                    && !condition.met
-                    && !condition.manual
-                    && condition.checked_at == ticket.acceptance[*index].checked_at
+        let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+            return;
+        };
+        if current.stage != TicketStage::Review {
+            return;
+        }
+        let indices: Vec<_> = indices
+            .iter()
+            .copied()
+            .filter(|&index| {
+                current.acceptance.get(index).is_some_and(|condition| {
+                    !condition.met
+                        && !condition.manual
+                        && condition.checked_at == ticket.acceptance[index].checked_at
+                })
+            })
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let mut notify = HashSet::new();
+        for &index in &indices {
+            if failures.is_empty() {
+                continue;
+            }
+            let retry = current.acceptance[index]
+                .review_retry
+                .get_or_insert_default();
+            for failure in failures {
+                let endpoint = retry.endpoints.entry(failure.endpoint).or_default();
+                endpoint.failures = (endpoint.failures + 1).min(REVIEW_ENDPOINT_FAILURE_LIMIT);
+                endpoint.retry_at =
+                    (endpoint.failures < REVIEW_ENDPOINT_FAILURE_LIMIT).then(|| {
+                        now + REVIEW_RETRY_DELAY * 2_i32.pow(u32::from(endpoint.failures - 1))
+                    });
+                endpoint.last_error.clone_from(&failure.error);
+                if matches!(outcome, ReviewOutcome::Waiting { notify: true, .. })
+                    && endpoint.notified.insert(failure.kind)
                 {
-                    let changed = condition.output.as_deref() != Some(&output);
+                    notify.insert(index);
+                }
+            }
+        }
+
+        let exhausted: Vec<_> = alternatives
+            .iter()
+            .filter_map(|profile| {
+                let retry = endpoint_retry(&current, &indices, profile.id)?;
+                (retry.failures >= REVIEW_ENDPOINT_FAILURE_LIMIT)
+                    .then(|| format!("{}: {}", review_label(profile), retry.last_error))
+            })
+            .collect();
+        let paused = !alternatives.is_empty() && exhausted.len() == alternatives.len();
+        let mut notices = Vec::new();
+        for index in indices {
+            let condition = &mut current.acceptance[index];
+            match &outcome {
+                ReviewOutcome::Started { reviewer, at } => {
+                    condition.status = AcceptanceStatus::Running;
+                    condition.checked_at = Some(*at);
+                    condition.output = Some(format!("Under review by the verifier ({reviewer})."));
+                }
+                ReviewOutcome::Waiting {
+                    reason,
+                    notify: notify_unavailable,
+                } => {
+                    let retry = condition.review_retry.get_or_insert_default();
+                    let new_unavailable = *notify_unavailable
+                        && retry.endpoints.is_empty()
+                        && !std::mem::replace(&mut retry.unavailable_notified, true);
+                    retry.paused = paused;
                     condition.status = AcceptanceStatus::Pending;
-                    condition.checked_at = Some(Utc::now());
-                    condition.output = Some(output.clone());
-                    if changed {
+                    condition.checked_at = Some(now);
+                    condition.output = Some(if paused {
+                        format!(
+                            "{REVIEW_UNAVAILABLE}the automatic retry limit was reached. Recheck to try again.\n{}",
+                            exhausted.join("\n")
+                        )
+                    } else {
+                        format!("{REVIEW_UNAVAILABLE}{reason}")
+                    });
+                    if new_unavailable || notify.contains(&index) {
                         let mut item = crate::orchestrator::failed_item(condition);
-                        item.analysis = Some("Tendly will retry the review automatically.".into());
-                        failures.push(item);
+                        item.analysis = Some(if paused {
+                            "Automatic retries are paused. Recheck to try again.".into()
+                        } else {
+                            "Tendly will retry the review automatically.".into()
+                        });
+                        notices.push(item);
                     }
                 }
             }
-            let _ = crate::orchestrator::save_ticket(state, current).await;
         }
-    }
-    if !failures.is_empty() {
-        tell_brain(state, ticket, failures).await;
+        if let Err(error) = crate::orchestrator::save_ticket(state, current).await {
+            tracing::warn!(ticket = %ticket_id, "could not record review dispatch: {}", error.message);
+            return;
+        }
+        notices
+    };
+    if !notices.is_empty() {
+        tell_brain(state, ticket, notices).await;
     }
 }
 
@@ -1354,6 +1642,15 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         }
         condition.checked_at = Some(now);
         condition.verifier = Some(note);
+        if matches!(verdict, Verdict::Pass | Verdict::Blocking)
+            && let Some(retry) = &mut condition.review_retry
+        {
+            retry.paused = false;
+            for endpoint in retry.endpoints.values_mut() {
+                endpoint.failures = 0;
+                endpoint.retry_at = None;
+            }
+        }
         let saved = crate::orchestrator::save_ticket(state, current).await?;
         (saved, rerun_now)
     };
