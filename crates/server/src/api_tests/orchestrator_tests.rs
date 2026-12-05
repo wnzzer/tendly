@@ -717,14 +717,13 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         &f,
         &worker_token,
         "tendly_report",
-        json!({ "state": "ready", "summary": "Fixed, tests pass" }),
+        json!({ "state": "ready", "summary": "Fixed, tests pass", "detail": "Use the confirmed interface v2." }),
     )
     .await;
     assert_eq!(reported["isError"], false, "{reported}");
-    assert_eq!(
-        view_of(&f, &requirement).await["tickets"][0]["stage"],
-        "review"
-    );
+    let review = view_of(&f, &requirement).await;
+    assert_eq!(review["tickets"][0]["stage"], "review");
+    let accepted_report = &review["tickets"][0]["delivery_report"]["id"];
     crate::scheduler::pass(&f.state).await;
     let worktree_line = format!("  Worktree: {}", session.checkout_path.as_deref().unwrap());
     let told = |f: &Fixture| {
@@ -760,9 +759,26 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{a}/accept"),
-        Value::Null,
+        json!({ "report_id": accepted_report }),
     )
     .await;
+    // A follow-up report must not replace the handoff the person accepted.
+    let follow_up = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({ "state": "ready", "summary": "Unaccepted follow-up", "detail": "Try interface v3." }),
+    )
+    .await;
+    assert_eq!(follow_up["isError"], false, "{follow_up}");
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{a}/acceptance/0"),
+        json!({ "met": true }),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][0]["stage"], "delivered");
@@ -782,6 +798,31 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             .is_none()
     );
     assert_eq!(view["tickets"][1]["checkout_path"], Value::Null);
+
+    let events = wait_event(&f, second, "message", None).await;
+    let prompt = events
+        .iter()
+        .find(|event| event["role"] == "user")
+        .and_then(|event| event["text"].as_str())
+        .expect("B receives its task");
+    assert!(
+        prompt.contains(&format!("A Ticket A (ticket {a})")),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Fixed, tests pass"), "{prompt}");
+    assert!(
+        prompt.contains("Use the confirmed interface v2."),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Try interface v3."), "{prompt}");
+    assert_eq!(
+        view["tickets"][0]["delivery_report"]["summary"],
+        "Fixed, tests pass"
+    );
+    assert_eq!(
+        view["tickets"][0]["delivery_report"]["id"],
+        tool_text(&reported)["recorded"]
+    );
 
     // Every ticket names its endpoint: one without is refused, saying so.
     let unnamed = agent_call(
@@ -1496,7 +1537,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{ticket_a}/accept"),
-        Value::Null,
+        json!({ "report_id": view["tickets"][0]["delivery_report"]["id"] }),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{accepted}");
@@ -1534,12 +1575,16 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{ticket_a}/acceptance/2"),
-        json!({"met": true}),
+        json!({"met": true, "report_id": view["tickets"][0]["delivery_report"]["id"]}),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{accepted}");
     assert_eq!(accepted["tickets"][0]["stage"], "delivered");
     assert_eq!(accepted["tickets"][0]["acceptance"][2]["manual"], true);
+    assert_eq!(
+        accepted["tickets"][0]["delivery_report"]["summary"],
+        "First attempt"
+    );
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][1]["stage"], "running", "{view}");
@@ -1644,6 +1689,307 @@ async fn approved(f: &Fixture, token: &str, tickets: Value) -> (String, HashMap<
     .await;
     assert_eq!(code, StatusCode::OK);
     (requirement, ids)
+}
+
+#[tokio::test]
+async fn stale_ready_reports_are_rejected_by_acceptance_and_the_brain_tool() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let id = &ids["A"];
+    let mut entry = f.state.store.ticket(id.parse().unwrap()).unwrap().unwrap();
+    let worker = f
+        .state
+        .store
+        .create_session(brain.workspace_id, ProviderKind::Codex, "Worker")
+        .unwrap();
+    entry.stage = TicketStage::Review;
+    entry.session_id = Some(worker.id);
+    f.state.store.update_ticket(&entry).unwrap();
+    let add_ready = |summary: &str| {
+        f.state
+            .store
+            .add_report(
+                worker.id,
+                NewReport {
+                    state: ReportState::Ready,
+                    summary,
+                    detail: None,
+                    question: None,
+                },
+            )
+            .unwrap()
+            .id
+    };
+    let old = add_ready("v2");
+    let review = view_of(&f, &requirement).await;
+    assert_eq!(review["tickets"][0]["delivery_report"]["id"], old);
+    let read = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({"action": "get", "ticket_id": id, "fields": ["delivery_report"]}),
+    )
+    .await;
+    assert_eq!(tool_text(&read)["delivery_report"]["id"], old);
+    let latest = add_ready("v3");
+
+    for (url, input) in [
+        ("accept", Value::Null),
+        ("accept", json!({ "report_id": old })),
+        ("accept", json!({ "report_id": old, "force": true })),
+        ("acceptance/0", json!({ "report_id": old, "met": true })),
+    ] {
+        let (code, body) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{id}/{url}"),
+            input,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("Refresh"),
+            "{body}"
+        );
+    }
+    let after = view_of(&f, &requirement).await;
+    assert_eq!(after["tickets"][0]["stage"], "review");
+    assert_eq!(after["tickets"][0]["acceptance"][0]["met"], false);
+
+    let brain_accept =
+        |report_id| json!({ "action": "accept", "ticket_id": id, "report_id": report_id });
+    let blocked = agent_call(&f, &token, "tendly_ticket", brain_accept(latest)).await;
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    entry.acceptance[0].met = true;
+    f.state.store.update_ticket(&entry).unwrap();
+    let stale = agent_call(&f, &token, "tendly_ticket", brain_accept(old)).await;
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert!(stale.to_string().contains("Refresh"), "{stale}");
+    let delivered = agent_call(&f, &token, "tendly_ticket", brain_accept(latest)).await;
+    assert_eq!(tool_text(&delivered)["report_id"], latest);
+    add_ready("v4");
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["delivery_report"]["id"], latest);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn automatic_delivery_rechecks_when_a_new_ready_report_arrives_mid_command() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let mut plan = ticket(&f, "A", &[], "conclusion");
+    plan["acceptance"] = json!([{
+        "label": "Check the current version",
+        "kind": "command",
+        "run": "if [ ! -e started-v2 ]; then
+                    touch started-v2
+                    while [ ! -e release-v2 ]; do sleep 0.02; done
+                    echo obsolete-result
+                else
+                    touch started-v3
+                    while [ ! -e release-v3 ]; do sleep 0.02; done
+                    echo current-result
+                fi",
+    }]);
+    let (requirement, ids) = approved(&f, &token, json!([plan])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let store = &f.state.store;
+    let worker = store
+        .ticket(ticket_id)
+        .unwrap()
+        .unwrap()
+        .session_id
+        .unwrap();
+    let cwd = f.path.join("repo");
+    let ready = |summary| {
+        store
+            .add_report(
+                worker,
+                NewReport {
+                    state: ReportState::Ready,
+                    summary,
+                    detail: None,
+                    question: None,
+                },
+            )
+            .unwrap()
+            .id
+    };
+    let wait_for_check = |name| {
+        let marker = cwd.join(name);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the command ran");
+        }
+    };
+
+    ready("v2");
+    crate::scheduler::reported(&f.state, worker, ReportState::Ready)
+        .await
+        .unwrap();
+    wait_for_check("started-v2").await;
+
+    let v3 = ready("v3");
+    crate::scheduler::reported(&f.state, worker, ReportState::Ready)
+        .await
+        .unwrap();
+    assert!(
+        !cwd.join("started-v3").exists(),
+        "only one command round may run"
+    );
+    std::fs::write(cwd.join("release-v2"), "").unwrap();
+    wait_for_check("started-v3").await;
+
+    let entry = store.ticket(ticket_id).unwrap().unwrap();
+    assert_eq!(entry.stage, TicketStage::Review);
+    assert!(!entry.acceptance[0].met);
+    assert!(entry.acceptance[0].output.is_none());
+    assert!(store.delivery_report(ticket_id).unwrap().is_none());
+
+    std::fs::write(cwd.join("release-v3"), "").unwrap();
+    let view = wait_checks_settled(&f, &requirement, 0).await;
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["delivery_report"]["id"], v3);
+    assert_eq!(
+        view["tickets"][0]["acceptance"][0]["output"],
+        "current-result"
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn large_dependency_handoffs_fit_launch_and_restart_and_legacy_reports_are_missing() {
+    let (f, brain, token, _, spare) = stall_fixture().await;
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "conclusion"),
+            ticket(&f, "B", &[], "conclusion"),
+            ticket(&f, "LEGACY", &[], "conclusion"),
+            ticket(&f, "DOWNSTREAM", &["A", "B", "LEGACY"], "conclusion"),
+        ]),
+    )
+    .await;
+
+    // A migrated delivery has no pinned ID, even if its ledger contains a ready
+    // report and a later edit to the acceptance conditions changed updated_at.
+    let store = &f.state.store;
+    let workspace = store.get_session(brain).unwrap().unwrap().workspace_id;
+    let legacy_worker = store
+        .create_session(workspace, ProviderKind::Codex, "Legacy worker")
+        .unwrap();
+    store
+        .add_report(
+            legacy_worker.id,
+            NewReport {
+                state: ReportState::Ready,
+                summary: "Unaccepted historical follow-up",
+                detail: None,
+                question: None,
+            },
+        )
+        .unwrap();
+    let legacy_id = ids["LEGACY"].parse().unwrap();
+    let mut legacy = store.ticket(legacy_id).unwrap().unwrap();
+    legacy.session_id = Some(legacy_worker.id);
+    legacy.stage = TicketStage::Delivered;
+    store.update_ticket(&legacy).unwrap();
+    let (code, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{legacy_id}/acceptance/0"),
+        json!({ "met": true }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert!(view["tickets"][2]["delivery_report"].is_null());
+
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    for (index, (key, character)) in [("A", "甲"), ("B", "乙")].iter().enumerate() {
+        let worker = view["tickets"][index]["session_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        wait_event(&f, worker, "turn", Some("completed")).await;
+        let result = agent_call(
+            &f,
+            &token_of(&f, worker),
+            "tendly_report",
+            json!({ "state": "ready", "summary": format!("Accepted output {key}"),
+                    "detail": format!("\0{}", character.repeat(19_999)) }),
+        )
+        .await;
+        assert_eq!(result["isError"], false, "{result}");
+        let review = view_of(&f, &requirement).await;
+        let (code, view) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{}/accept", ids[*key]),
+            json!({ "report_id": review["tickets"][index]["delivery_report"]["id"] }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{view}");
+    }
+
+    crate::scheduler::pass(&f.state).await;
+    let mut view = view_of(&f, &requirement).await;
+    for restarting in [false, true] {
+        if restarting {
+            let (code, restarted) = call(
+                f.app(),
+                "POST",
+                &format!("/api/orchestrator/tickets/{}/restart", ids["DOWNSTREAM"]),
+                json!({ "endpoint_id": spare["id"] }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{restarted}");
+            view = restarted;
+        }
+        let worker = view["tickets"][3]["session_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let events = wait_event(&f, worker, "message", None).await;
+        let prompt = events
+            .iter()
+            .find(|event| event["role"] == "user")
+            .and_then(|event| event["text"].as_str())
+            .expect("the downstream worker receives its first message");
+        assert!(prompt.len() <= crate::conversations::MAX_MESSAGE_BYTES);
+        assert!(prompt.contains("Ticket DOWNSTREAM") && prompt.contains("\nDo it\n"));
+        assert!(prompt.contains("This ticket has no authorized push targets."));
+        assert_eq!(
+            prompt.contains("Begin with git status, git log and git diff"),
+            restarting
+        );
+        assert!(prompt.contains("Accepted output A") && prompt.contains("Accepted output B"));
+        assert!(prompt.contains(&format!("(ticket {legacy_id})\n  Delivery report missing")));
+        assert!(!prompt.contains("Unaccepted historical follow-up"));
+        assert_eq!(
+            prompt.matches("bytes omitted. Ask the coordinator").count(),
+            2
+        );
+        let a = prompt.matches('甲').count();
+        let b = prompt.matches('乙').count();
+        assert!(
+            a > 4_000 && a.abs_diff(b) <= 1,
+            "unequal previews: {a}, {b}"
+        );
+        wait_event(&f, worker, "turn", Some("completed")).await;
+    }
+    f.state.chats.shutdown().await;
 }
 
 /// A local origin with an existing test branch that is one commit ahead of main.
@@ -1816,6 +2162,35 @@ async fn wait_told(f: &Fixture, brain: Uuid, words: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("the brain is told {words:?}"));
+}
+
+async fn wait_for_worker_idle(f: &Fixture, worker: Uuid) {
+    // The terminal event is persisted before the runtime becomes idle.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while crate::agent_sessions::activity(&f.state, worker) != "idle" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("worker {worker} becomes idle"));
+}
+
+async fn wait_for_message_delivery(f: &Fixture, message: Uuid) {
+    let reference = tendly_domain::Ref::uuid(tendly_domain::RefKind::Message, message);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = f.state.store.message_status(&reference).unwrap().unwrap();
+            match status["delivery"].as_str() {
+                Some("delivered") => return,
+                Some("queued" | "parked") => {}
+                _ => panic!("message {message} could not be delivered: {status}"),
+            }
+            crate::conversations::drain_agent_queue(&f.state).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("message {message} is delivered"));
 }
 
 async fn set_brain_window(f: &Fixture, ms: u64) {
@@ -2433,23 +2808,16 @@ async fn cancelling_stops_the_worker_frees_its_slot_and_keeps_its_worktree() {
 
     // A is mid-turn, waiting on an approval, when it is cancelled.
     wait_event(&f, a, "turn", Some("completed")).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (code, _) = call(
-                f.app(),
-                "POST",
-                &format!("/api/sessions/{a}/conversation/message"),
-                json!({ "id": Uuid::new_v4(), "content": "APPROVAL" }),
-            )
-            .await;
-            if code == StatusCode::ACCEPTED {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the worker takes another message");
+    let message = Uuid::new_v4();
+    let (code, receipt) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{a}/conversation/message"),
+        json!({ "id": message, "content": "APPROVAL" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{receipt}");
+    wait_for_message_delivery(&f, message).await;
     wait_event(&f, a, "approval", None).await;
     assert_eq!(
         crate::agent_sessions::activity(&f.state, a),
@@ -2534,6 +2902,24 @@ async fn cancelling_stops_the_worker_frees_its_slot_and_keeps_its_worktree() {
         f.state.store.get_session(b).unwrap().unwrap().status,
         tendly_domain::SessionStatus::Stopped
     ));
+
+    // An explicit human follow-up can reopen the conversation without
+    // reopening the cancelled ticket or scheduling another worker.
+    let follow_up = Uuid::new_v4();
+    let (code, receipt) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{a}/conversation/message"),
+        json!({ "id": follow_up, "content": "Where is the unfinished work?" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["target_ref"], json!({"kind":"session","id":a}));
+    wait_for_message_delivery(&f, follow_up).await;
+    assert_eq!(
+        view_of(&f, &requirement).await["tickets"][0]["stage"],
+        "cancelled"
+    );
     f.state.chats.shutdown().await;
 }
 
@@ -2862,6 +3248,65 @@ async fn a_worker_without_a_worktree_still_runs_fully_trusted() {
 }
 
 #[tokio::test]
+async fn an_accepted_worker_remains_visible_and_interruptible_in_a_new_turn() {
+    use super::conversation_tests::wait_event;
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let worker_token = token_of(&f, worker);
+    inbox_report(&f, &worker_token, "ready", "Ready for acceptance").await;
+    let ticket_id = &ids["A"];
+    let review = view_of(&f, &requirement).await;
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_id}/accept"),
+        json!({ "report_id": review["tickets"][0]["delivery_report"]["id"] }),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    // The ticket is closed to agent routing. Opening its worker in the UI
+    // still lets the person send a message to that session.
+    let (status, response) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/message"),
+        json!({ "id": Uuid::new_v4(), "content": "WAIT" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    wait_until("the follow-up turn to start", || {
+        crate::agent_sessions::activity(&f.state, worker) == "working"
+    })
+    .await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["requirement"]["status"], "done");
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["activity"], "working");
+
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    wait_event(&f, worker, "turn", Some("interrupted")).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["activity"], "idle");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
 async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_worker() {
     use super::conversation_tests::wait_event;
     let (f, brain, token, _, _) = stall_fixture().await;
@@ -2885,6 +3330,20 @@ async fn ticket_permission_is_reported_and_the_conversation_api_resumes_the_work
     let approval = &ticket["approvals"][0];
     assert_eq!(approval["session_id"], worker.to_string());
     assert_eq!(approval["title"], "Fixture command approval");
+    assert_eq!(approval["ref"]["kind"], "approval");
+    let reference = serde_json::from_value::<tendly_domain::Ref>(approval["ref"].clone()).unwrap();
+    let event = f.state.store.object_event(&reference).unwrap().unwrap();
+    assert_eq!(event.kind, "approval");
+    assert_eq!(event.refs.target_ref.id, ticket["id"].as_str().unwrap());
+    assert!(event.refs.caused_by.is_some());
+    let (code, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/approval"),
+        json!({"request_id": approval["id"], "decision":"fabricated"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
     let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
     assert_eq!(brains["brains"][0]["waiting"], 1);
     assert_eq!(
@@ -4678,4 +5137,561 @@ async fn a_tickets_tokens_sum_every_worker_session_and_name_the_unmeasured_ones(
         ),
         "{mixed}"
     );
+}
+
+#[tokio::test]
+async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
+    use tendly_domain::{AgentRole, Ref, RefKind, Restart};
+
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    let store = &f.state.store;
+    let mut work = store.ticket(ticket_id).unwrap().unwrap();
+    let old = store
+        .create_session(work.workspace_id, ProviderKind::Codex, "Previous worker")
+        .unwrap()
+        .id;
+    let current = super::conversation_tests::new_chat(&f).await;
+    for id in [old, current] {
+        store.set_agent_parent(id, brain).unwrap();
+        store.set_session_role(id, Some(AgentRole::Worker)).unwrap();
+    }
+    work.stage = TicketStage::Running;
+    work.session_id = Some(old);
+    store.update_ticket(&work).unwrap();
+    work.session_id = Some(current);
+    work.restarts.push(Restart {
+        from_session_id: Some(old),
+        from_provider: ProviderKind::Codex,
+        from_endpoint_id: None,
+        to_session_id: current,
+        to_provider: ProviderKind::Codex,
+        to_endpoint_id: None,
+        by: "person".into(),
+        reason: None,
+        at: chrono::Utc::now(),
+    });
+    store.update_ticket(&work).unwrap();
+
+    let ticket_ref = Ref::uuid(RefKind::Ticket, ticket_id);
+    let parked = tool_text(&agent_call(&f, &token, "tendly_session", json!({
+        "action": "message", "target_ref": Ref::uuid(RefKind::Session, current), "text": "Park this"
+    })).await);
+    assert_eq!(parked["delivery"], "parked");
+    assert!(!crate::agent::live(&f.state, current));
+
+    for (id, recipient, target, delivery, link, neighbor) in [
+        (
+            ticket_id,
+            current,
+            ticket_ref.clone(),
+            "delivered",
+            "previous_session_id",
+            old,
+        ),
+        (
+            current,
+            current,
+            ticket_ref,
+            "delivered",
+            "previous_session_id",
+            old,
+        ),
+        (
+            old,
+            old,
+            Ref::uuid(RefKind::Session, old),
+            "closed",
+            "next_session_id",
+            current,
+        ),
+    ] {
+        let message_id = Uuid::new_v4();
+        let receipt = tool_text(&agent_call(&f, &token, "tendly_session", json!({
+            "action": "message", "session_id": id, "text": "Follow up", "message_id": message_id
+        })).await);
+        assert_eq!(receipt["id"], json!(recipient), "{receipt}");
+        assert_eq!(receipt["message_id"], json!(message_id));
+        assert_eq!(receipt["ticket_id"], json!(ticket_id));
+        assert_eq!(receipt["requirement_id"], json!(requirement));
+        assert_eq!(receipt["current_session_id"], json!(current));
+        assert_eq!(receipt[link], json!(neighbor));
+        assert_eq!(receipt["refs"]["target_ref"], json!(target));
+        assert_eq!(
+            receipt["refs"]["source_ref"],
+            json!(Ref::uuid(RefKind::Session, brain))
+        );
+        assert_eq!(
+            receipt["session_ref"],
+            json!(Ref::uuid(RefKind::Session, recipient))
+        );
+        assert_eq!(receipt["delivery"], delivery);
+        if delivery == "delivered" {
+            assert!(crate::agent::live(&f.state, current));
+            wait_for_worker_idle(&f, current).await;
+            f.state.chats.stop(current).await.unwrap();
+            assert!(!crate::agent::live(&f.state, current));
+        }
+    }
+    f.state.chats.shutdown().await;
+}
+
+async fn delivered_worker_fixture() -> (Fixture, String, tendly_domain::Ticket, Uuid) {
+    use tendly_domain::AgentRole;
+
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    let worker = super::conversation_tests::new_chat(&f).await;
+    let store = &f.state.store;
+    store.set_agent_parent(worker, brain).unwrap();
+    store
+        .set_session_role(worker, Some(AgentRole::Worker))
+        .unwrap();
+    let mut work = store.ticket(ticket_id).unwrap().unwrap();
+    work.session_id = Some(worker);
+    work.stage = TicketStage::Review;
+    store.update_ticket(&work).unwrap();
+    work.stage = TicketStage::Delivered;
+    store.update_ticket(&work).unwrap();
+    (f, token, work, worker)
+}
+
+#[tokio::test]
+async fn brain_message_after_delivery_resumes_worker_only_by_legacy_session_id() {
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, token, work, worker) = delivered_worker_fixture().await;
+    assert!(!crate::agent::live(&f.state, worker));
+
+    let ticket_ref = Ref::uuid(RefKind::Ticket, work.id);
+    let session_ref = Ref::uuid(RefKind::Session, worker);
+    for target_ref in [&ticket_ref, &session_ref] {
+        let receipt = tool_text(
+            &agent_call(
+                &f,
+                &token,
+                "tendly_session",
+                json!({
+                    "action": "message", "target_ref": target_ref, "text": "Explicit follow-up"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(receipt["target_ref"], json!(target_ref), "{receipt}");
+        assert_eq!(receipt["session_ref"], json!(session_ref), "{receipt}");
+        assert_eq!(receipt["delivery"], "closed", "{receipt}");
+        assert_eq!(receipt["sent"], false, "{receipt}");
+        assert!(!crate::agent::live(&f.state, worker));
+    }
+
+    let invalid = agent_call(
+        &f,
+        &token,
+        "tendly_session",
+        json!({
+            "action": "message", "session_id": worker, "text": "Legacy follow-up",
+            "message_id": "invalid"
+        }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true, "{invalid}");
+    assert!(
+        invalid.to_string().contains("Invalid message_id"),
+        "{invalid}"
+    );
+    assert!(!crate::agent::live(&f.state, worker));
+
+    let message_id = Uuid::new_v4();
+    let receipt = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_session",
+            json!({
+                "action": "message", "session_id": worker, "text": "Legacy follow-up",
+                "message_id": message_id
+            }),
+        )
+        .await,
+    );
+    assert_eq!(receipt["delivery"], "delivered", "{receipt}");
+    assert_eq!(receipt["sent"], true, "{receipt}");
+    assert_eq!(receipt["id"], json!(worker), "{receipt}");
+    assert_eq!(receipt["message_id"], json!(message_id), "{receipt}");
+    assert_eq!(receipt["ticket_id"], json!(work.id), "{receipt}");
+    assert_eq!(receipt["ticket_ref"], json!(ticket_ref), "{receipt}");
+    assert_eq!(
+        receipt["requirement_id"],
+        json!(work.requirement_id),
+        "{receipt}"
+    );
+    assert_eq!(receipt["current_session_id"], json!(worker), "{receipt}");
+    assert!(crate::agent::live(&f.state, worker));
+    wait_for_worker_idle(&f, worker).await;
+    assert_eq!(
+        f.state.store.ticket(work.id).unwrap().unwrap().stage,
+        TicketStage::Delivered
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn brain_message_after_delivery_queues_once_while_the_worker_is_busy() {
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, token, work, worker) = delivered_worker_fixture().await;
+    crate::conversations::say(&f.state, worker, "WAIT".into())
+        .await
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("running")).await;
+
+    let message_id = Uuid::new_v4();
+    let args = json!({
+        "action": "message", "session_id": worker, "text": "After the busy turn",
+        "message_id": message_id
+    });
+    let mut receipt = tool_text(&agent_call(&f, &token, "tendly_session", args.clone()).await);
+    assert_eq!(receipt["delivery"], "queued", "{receipt}");
+    assert_eq!(receipt["sent"], false, "{receipt}");
+    assert_eq!(receipt["id"], json!(worker), "{receipt}");
+    assert_eq!(receipt["message_id"], json!(message_id), "{receipt}");
+    assert_eq!(receipt["ticket_id"], json!(work.id), "{receipt}");
+    receipt["duplicate"] = json!(true);
+    assert_eq!(
+        tool_text(&agent_call(&f, &token, "tendly_session", args.clone()).await),
+        receipt
+    );
+    let mut changed = args.clone();
+    changed["text"] = json!("Different follow-up");
+    let conflict = agent_call(&f, &token, "tendly_session", changed).await;
+    assert_eq!(conflict["isError"], true, "{conflict}");
+    assert!(conflict.to_string().contains("already used"), "{conflict}");
+
+    let conflict = agent_call(
+        &f,
+        &token,
+        "tendly_session",
+        json!({
+            "action": "message", "target_ref": Ref::uuid(RefKind::Ticket, work.id),
+            "text": args["text"], "message_id": message_id
+        }),
+    )
+    .await;
+    assert_eq!(conflict["isError"], true, "{conflict}");
+    assert!(conflict.to_string().contains("already used"), "{conflict}");
+
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/interrupt"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    wait_for_message_delivery(&f, message_id).await;
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, worker).await;
+    assert_eq!(
+        tool_text(&agent_call(&f, &token, "tendly_session", args).await),
+        receipt
+    );
+    crate::conversations::drain_agent_queue(&f.state).await;
+    let events = f.state.store.conversation(worker).unwrap().events;
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|event| event["role"] == "user" && event["refs"]["source_ref"]["kind"] == "session")
+        .collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["id"], json!(message_id), "{messages:?}");
+    assert_eq!(
+        f.state.store.ticket(work.id).unwrap().unwrap().stage,
+        TicketStage::Delivered
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn brain_message_does_not_resume_cancelled_or_detached_workers() {
+    use tendly_domain::{Ref, RefKind};
+
+    for stage in [TicketStage::Cancelled, TicketStage::Delivered] {
+        let (f, token, mut work, worker) = delivered_worker_fixture().await;
+        crate::conversations::say(&f.state, worker, "WAIT".into())
+            .await
+            .unwrap();
+        wait_event(&f, worker, "turn", Some("running")).await;
+
+        let message_id = Uuid::new_v4();
+        let queued = tool_text(
+            &agent_call(
+                &f,
+                &token,
+                "tendly_session",
+                json!({
+                    "action": "message", "session_id": worker, "text": "Queued before change",
+                    "message_id": message_id
+                }),
+            )
+            .await,
+        );
+        assert_eq!(queued["delivery"], "queued", "{queued}");
+        work.stage = stage;
+        if stage == TicketStage::Delivered {
+            work.session_id = Some(super::conversation_tests::new_chat(&f).await);
+        }
+        f.state.store.update_ticket(&work).unwrap();
+        f.state.chats.stop(worker).await.unwrap();
+        crate::conversations::drain_agent_queue(&f.state).await;
+        let status = f
+            .state
+            .store
+            .message_status(&Ref::uuid(RefKind::Message, message_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status["delivery"], "closed", "{stage:?}: {status}");
+
+        let receipt = tool_text(
+            &agent_call(
+                &f,
+                &token,
+                "tendly_session",
+                json!({
+                    "action": "message", "session_id": worker, "text": "After the change"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(receipt["delivery"], "closed", "{stage:?}: {receipt}");
+        assert!(!crate::agent::live(&f.state, worker), "{stage:?}");
+        f.state.chats.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn brain_message_by_target_ref_keeps_message_id_and_replays_a_parked_receipt() {
+    use tendly_domain::{Ref, RefKind};
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let target = Ref::uuid(RefKind::Ticket, ids["A"].parse::<Uuid>().unwrap());
+    let message_id = Uuid::new_v4();
+    let args = json!({
+        "action": "message", "target_ref": target, "text": "Queue before dispatch", "message_id": message_id
+    });
+    let response = agent_call(&f, &token, "tendly_session", args.clone()).await;
+    let mut receipt = tool_text(&response);
+    assert_eq!(receipt["id"], json!(message_id), "{receipt}");
+    assert_eq!(receipt["message_id"], json!(message_id));
+    assert_eq!(receipt["refs"]["target_ref"], json!(target));
+    assert_eq!(
+        receipt["refs"]["source_ref"],
+        json!(Ref::uuid(RefKind::Session, brain.id))
+    );
+    assert_eq!(receipt["session_ref"], Value::Null);
+    assert_eq!(receipt["delivery"], "parked");
+    assert!(receipt.get("ticket_id").is_none());
+    let replay = tool_text(&agent_call(&f, &token, "tendly_session", args).await);
+    receipt["duplicate"] = json!(true);
+    assert_eq!(replay, receipt);
+}
+
+#[tokio::test]
+async fn ticket_messages_acknowledge_busy_steering_and_follow_a_replacement_once() {
+    use super::conversation_tests::wait_event;
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, brain, token, _, next_endpoint) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    let target = Ref::uuid(RefKind::Ticket, ticket_id);
+    let parked_id = Uuid::new_v4();
+    let (status, parked) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/conversation/message"),
+        json!({"id":parked_id,"target_ref":target,"content":"Input before the worker starts"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{parked}");
+    assert_eq!(parked["delivery"], "parked");
+    assert_eq!(parked["session_ref"], Value::Null);
+    crate::scheduler::pass(&f.state).await;
+    let old = f
+        .state
+        .store
+        .ticket(ticket_id)
+        .unwrap()
+        .unwrap()
+        .session_id
+        .unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    wait_for_message_delivery(&f, parked_id).await;
+    let parked_id = parked_id.to_string();
+    assert!(
+        f.state
+            .store
+            .conversation(old)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| event["id"] == parked_id)
+    );
+    wait_for_worker_idle(&f, old).await;
+    crate::conversations::say(&f.state, old, "WAIT".into())
+        .await
+        .unwrap();
+
+    let message_id = Uuid::new_v4();
+    let body = json!({"id": message_id, "content": "Continue with the new input"});
+    let path = format!("/api/sessions/{old}/conversation/message");
+    let (status, queued) = call(f.app(), "POST", &path, body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["delivery"], "queued");
+    assert_eq!(queued["target_ref"], json!(target));
+    assert_eq!(queued["refs"]["source_ref"], json!(Ref::person()));
+    assert_eq!(queued["refs"]["supersedes"], Value::Null);
+
+    let pinned_id = Uuid::new_v4();
+    let old_ref = Ref::uuid(RefKind::Session, old);
+    let pinned = json!({"id":pinned_id,"content":"For this worker only","target_ref":old_ref});
+    let (status, receipt) = call(f.app(), "POST", &path, pinned.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["delivery"], "queued");
+    assert_eq!(receipt["target_ref"], json!(old_ref));
+
+    let mcp_pinned_id = Uuid::new_v4();
+    let receipt = tool_text(&agent_call(&f, &token, "tendly_session", json!({
+        "action":"message", "target_ref":old_ref, "message_id":mcp_pinned_id, "text":"Pinned through MCP"
+    })).await);
+    assert_eq!(receipt["delivery"], "queued", "{receipt}");
+    assert_eq!(receipt["target_ref"], json!(old_ref));
+
+    let steered = tool_text(&agent_call(&f, &token, "tendly_session", json!({
+        "action": "message", "target_ref":target.to_string(), "mode":"steer", "text":"While you work",
+    })).await);
+    assert_eq!(steered["delivery"], "steered", "{steered}");
+    assert_eq!(
+        steered["refs"]["source_ref"],
+        json!(Ref::uuid(RefKind::Session, brain))
+    );
+
+    let (status, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_id}/restart"),
+        json!({"endpoint_id":next_endpoint["id"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restarted}");
+    let next = f
+        .state
+        .store
+        .ticket(ticket_id)
+        .unwrap()
+        .unwrap()
+        .session_id
+        .unwrap();
+    assert_ne!(next, old);
+    wait_event(&f, next, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, next).await;
+
+    let (status, replay) = call(f.app(), "POST", &path, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["message_id"], json!(message_id));
+    assert_eq!(replay["duplicate"], true);
+    let (status, replay) = call(f.app(), "POST", &path, pinned).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["target_ref"], json!(old_ref));
+    let (_, closed) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"id":Uuid::new_v4(),"content":"Stale session"}),
+    )
+    .await;
+    assert_eq!(closed["delivery"], "closed");
+    for _ in 0..2 {
+        crate::scheduler::pass(&f.state).await;
+    }
+    let received = f.state.store.conversation(next).unwrap().events;
+    for id in [pinned_id, mcp_pinned_id] {
+        let reference = Ref::uuid(RefKind::Message, id);
+        let status = f.state.store.message_status(&reference).unwrap().unwrap();
+        assert_eq!(status["delivery"], "closed");
+        assert!(!received.iter().any(|event| event["id"] == id.to_string()));
+    }
+    let id = message_id.to_string();
+    assert_eq!(
+        received
+            .iter()
+            .filter(|event| event["role"] == "user" && event["id"] == id)
+            .count(),
+        1
+    );
+    assert!(
+        !f.state
+            .store
+            .conversation(old)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| event["id"] == id)
+    );
+    let message = Ref::uuid(RefKind::Message, message_id);
+    let (status, detail) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/brains/{brain}/objects/{message}?detail=true"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["message"]["delivery"], "delivered");
+    assert_eq!(
+        detail["message"]["replaces_session"],
+        json!(Ref::uuid(RefKind::Session, old))
+    );
+    assert_eq!(
+        detail["message"]["session_ref"],
+        json!(Ref::uuid(RefKind::Session, next))
+    );
+    assert_eq!(detail["object"]["requirement_ref"]["id"], requirement);
+
+    let (other, other_token) = brain_with_token(&f).await;
+    let (status, _) = call(
+        f.app(),
+        "GET",
+        &format!(
+            "/api/orchestrator/brains/{}/objects/{message}?detail=true",
+            other.id
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{}/conversation/message", other.id),
+        json!({"id":Uuid::new_v4(), "target_ref":target, "content":"Out-of-scope target"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let refused = agent_call(
+        &f,
+        &other_token,
+        "tendly_session",
+        json!({
+            "action":"message", "target_ref":target, "text":"A different brain may not route here"
+        }),
+    )
+    .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    f.state.chats.shutdown().await;
 }

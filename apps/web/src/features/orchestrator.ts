@@ -12,6 +12,28 @@ import { profileUsable } from "./profile-preferences";
 import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
 import type { TicketTokens } from "./ticket-run";
 
+export interface ObjectRef {
+  kind:
+    | "requirement"
+    | "ticket"
+    | "session"
+    | "report"
+    | "event"
+    | "condition"
+    | "evidence"
+    | "operation"
+    | "message"
+    | "approval";
+  id: string;
+}
+
+export interface RoutingReceipt {
+  accepted?: boolean;
+  delivery?: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain";
+  reason?: string;
+  replaces_session?: ObjectRef | null;
+}
+
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
 export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
 export type Deliverable = "code" | "file" | "conclusion" | "external";
@@ -106,6 +128,7 @@ export interface QuotaReserve {
 }
 
 export interface Ticket {
+  ref?: ObjectRef;
   last_progress_at?: string | null;
   watchdog_warning?: string | null;
   approvals?: PermissionRequest[];
@@ -168,6 +191,7 @@ export interface Ticket {
 }
 
 export interface Requirement {
+  ref?: ObjectRef;
   id: string;
   brain_session_id: string;
   title: string;
@@ -454,8 +478,11 @@ export const saveSettings = (settings: SchedulerSettings) =>
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
-export const acceptTicket = (id: string, force = false) =>
-  post(`/tickets/${encodeURIComponent(id)}/accept`, force ? { force: true } : undefined);
+export const acceptTicket = (ticket: Ticket, force = false) =>
+  post(`/tickets/${encodeURIComponent(ticket.id)}/accept`, {
+    report_id: ticket.delivery_report?.id ?? null,
+    ...(force ? { force: true } : {}),
+  });
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
@@ -490,8 +517,11 @@ export const releaseEndpointHold = (endpointId: string) =>
   request<{ released: boolean }>(`${base}/endpoint-holds/${encodeURIComponent(endpointId)}`, { method: "DELETE" });
 export const checkRequirement = (id: string, index: number, met: boolean) =>
   post(`/requirements/${encodeURIComponent(id)}/acceptance/${index}`, { met });
-export const checkTicket = (id: string, index: number, met: boolean) =>
-  post(`/tickets/${encodeURIComponent(id)}/acceptance/${index}`, { met });
+export const checkTicket = (ticket: Ticket, index: number, met: boolean) =>
+  post(`/tickets/${encodeURIComponent(ticket.id)}/acceptance/${index}`, {
+    met,
+    report_id: ticket.delivery_report?.id ?? null,
+  });
 
 /**
  * What waits for the person, most urgent first (docs/super-agent.md). Only
@@ -525,11 +555,18 @@ export interface AttentionItem {
 export const isWorking = (ticket: Pick<Ticket, "activity">) =>
   ticket.activity === "working" || ticket.activity === "starting";
 
+export const workingAfterDelivery = (ticket: Ticket) =>
+  ticket.stage === "delivered" &&
+  (isWorking(ticket) || ticket.activity === "waiting_for_approval" || !!ticket.approvals?.length);
+
 /** What a ticket needs from the person now, if anything. */
 export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
-  if (ticket.stage === "cancelled" || ticket.stage === "delivered") return undefined;
+  if (ticket.stage === "cancelled") return undefined;
   const approval = ticket.approvals?.[0];
   if (approval) return { kind: "approval", text: permissionTarget(approval) || approval.title };
+  if (ticket.stage === "delivered") {
+    return ticket.activity === "waiting_for_approval" ? { kind: "approval", text: "" } : undefined;
+  }
   const report = ticket.last_report;
   if (
     ticket.quota_reserve?.below_reserve &&
@@ -607,6 +644,9 @@ const ROW = {
  */
 export function ticketRowActions(ticket: Ticket, context: { session: boolean }): RowActions {
   const open: RowAction[] = context.session ? [ROW.open] : [];
+  if (workingAfterDelivery(ticket) && context.session && ticket.activity !== "starting") {
+    return { primary: ROW.open, menu: [ROW.interrupt] };
+  }
   if (ticket.stage === "delivered" || ticket.stage === "cancelled") return { menu: open };
   const need = ticketAttention(ticket);
   const swap = ticket.stage === "running" ? ROW.swapRunning : ROW.swapQueued;
@@ -697,6 +737,9 @@ const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string 
 };
 export function ticketStatus(ticket: Ticket): TicketStatus {
   const need = ticketAttention(ticket);
+  if (workingAfterDelivery(ticket)) {
+    return { tone: "run", label: "Working after delivery", waiting: need?.kind === "approval", running: true };
+  }
   if (need) {
     const status = ATTENTION_STATUS[need.kind];
     const label = need.kind === "held" && ticket.base_error ? "Base unavailable" : status.label;
@@ -769,8 +812,8 @@ export function attention(views: readonly RequirementView[]): AttentionItem[] {
         requirement: view.requirement,
         text: `${view.progress.tickets}`,
       });
-    if (view.requirement.status !== "active") continue;
     for (const ticket of view.tickets) {
+      if (view.requirement.status !== "active" && ticket.stage !== "delivered") continue;
       const need = ticketAttention(ticket);
       if (need) items.push({ ...need, requirement: view.requirement, ticket });
     }
@@ -817,7 +860,7 @@ export function counts(view: RequirementView): { running: number; waiting: numbe
     waiting = view.requirement.status === "draft" ? 1 : 0;
   for (const ticket of view.tickets) {
     if (ticket.stage === "running") running++;
-    if (view.requirement.status === "active" && ticketAttention(ticket)) waiting++;
+    if ((view.requirement.status === "active" || ticket.stage === "delivered") && ticketAttention(ticket)) waiting++;
   }
   return { running, waiting };
 }

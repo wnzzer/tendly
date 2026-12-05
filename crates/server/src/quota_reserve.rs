@@ -164,6 +164,7 @@ pub(crate) type Notices = Arc<Mutex<HashMap<SessionId, Notice>>>;
 
 #[derive(Clone)]
 pub(crate) struct Notice {
+    pub(crate) ticket: tendly_domain::TicketId,
     worker: SessionId,
     brain: SessionId,
     pub(crate) text: String,
@@ -202,6 +203,7 @@ pub(crate) async fn notify_running(state: &AppState) -> Result<(), ApiError> {
         };
         seen.insert(session);
         state.reserve_notices.lock().unwrap().entry(session).or_insert_with(|| Notice {
+            ticket: ticket.id,
             worker: session,
             brain: requirement.brain_session_id,
             text: format!("\n- {} (ticket {}): {warning}. Its worker is still running. Consider switching endpoints with tendly_ticket restart to continue in the same checkout.", ticket.key, ticket.id),

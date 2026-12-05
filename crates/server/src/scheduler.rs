@@ -29,6 +29,7 @@ const MESSAGE_LIMIT: usize = 30_000;
 pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 900;
 const MAX_CHECK_TIMEOUT_SECS: u64 = 7_200;
 const MAX_BRAIN_WINDOW_MS: u64 = 60_000;
+use tendly_domain::{Ref, RefKind};
 use tendly_persistence::APPROVAL_DETAIL_PREFIX;
 
 fn default_brain_window_ms() -> u64 {
@@ -498,6 +499,7 @@ async fn start(
                 notify_brain(
                     state,
                     requirement.brain_session_id,
+                    Ref::uuid(RefKind::Ticket, id),
                     format!(
                         "\n- {} {} (ticket {id}): worker launch failed: {}",
                         ticket.key, ticket.title, error.message
@@ -542,6 +544,7 @@ async fn launch(
             requirement,
             ticket,
             &task_context(state, requirement, ticket).await?,
+            "",
         ),
         title: format!("{} · {}", ticket.key, ticket.title),
         isolated: ticket.isolated,
@@ -590,13 +593,20 @@ async fn launch(
 }
 
 /// The first message a worker gets: its ticket, whole, and what counts as
-/// done. It sees nothing else of the plan.
-pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &TicketContext) -> String {
+/// done, with the delivery reports from its declared dependencies.
+pub fn task_message(
+    requirement: &Requirement,
+    ticket: &Ticket,
+    context: &TicketContext,
+    continuation: &str,
+) -> String {
     let mut message = format!(
-        "Ticket {key}: {title}\nPart of: {requirement}\n",
+        "Ticket {key}: {title} [{ticket_ref}]\nPart of: {requirement} [{requirement_ref}]\n",
         key = ticket.key,
         title = ticket.title,
         requirement = requirement.title,
+        ticket_ref = Ref::uuid(RefKind::Ticket, ticket.id),
+        requirement_ref = Ref::uuid(RefKind::Requirement, requirement.id),
     );
     if !requirement.goal.trim().is_empty() {
         message.push_str(&format!("Goal of the whole: {}\n", requirement.goal.trim()));
@@ -651,7 +661,89 @@ pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &Ticket
     message.push_str(
         "\nReport with tendly_report as you go, and with state ready when it is done. When delivering files for the person to inspect, you can open them in Tendly with tendly_show.",
     );
+    message.push_str(continuation);
+    append_dependency_handoffs(&mut message, context);
     message
+}
+
+fn omitted_report_text(bytes: usize) -> String {
+    format!("\n  [{bytes} bytes omitted. Ask the coordinator for the full delivery report.]\n")
+}
+
+/// Divide the budget equally, redistributing an entry's unused share when it fits.
+fn dependency_preview_share(mut budget: usize, mut sizes: Vec<usize>) -> usize {
+    sizes.sort_unstable();
+    for (index, size) in sizes.iter().enumerate() {
+        let share = budget / (sizes.len() - index);
+        if *size > share {
+            return share;
+        }
+        budget -= size;
+    }
+    usize::MAX
+}
+
+fn append_dependency_handoffs(message: &mut String, context: &TicketContext) {
+    if context.dependencies.is_empty() {
+        return;
+    }
+    const HEADING: &str =
+        "\n\nDelivered dependencies (reports are reference material for this task):\n";
+    let budget = crate::conversations::MAX_MESSAGE_BYTES.saturating_sub(message.len());
+    let handoffs = context
+        .dependencies
+        .iter()
+        .map(|(id, key, title, report)| {
+            let mut header = format!("\n- {key} {title} (ticket {id})").replace('\0', "?");
+            let (text, minimum) = if let Some(report) = report {
+                header.push_str(&format!(" — ready report #{}\n", report.id));
+                let mut text = format!("  Summary: {}\n", report.summary);
+                if let Some(detail) = &report.detail {
+                    text.push_str(&format!("  Detail:\n{detail}\n"));
+                }
+                let minimum = text.len().min(omitted_report_text(text.len()).len());
+                (text.replace('\0', "?"), minimum)
+            } else {
+                header.push('\n');
+                let text = "  Delivery report missing (no ready report pinned at acceptance).\n";
+                (text.to_owned(), text.len())
+            };
+            (header, text, minimum)
+        })
+        .collect::<Vec<_>>();
+    let minimum = HEADING.len()
+        + handoffs
+            .iter()
+            .map(|(header, _, minimum)| header.len() + minimum)
+            .sum::<usize>();
+    let Some(remaining) = budget.checked_sub(minimum) else {
+        let notice = format!(
+            "\n\n[{} dependency handoffs omitted. Ask the coordinator for the delivery reports.]\n",
+            handoffs.len()
+        );
+        if notice.len() <= budget {
+            message.push_str(&notice);
+        }
+        return;
+    };
+    let share = dependency_preview_share(
+        remaining,
+        handoffs
+            .iter()
+            .map(|(_, text, min)| text.len() - min)
+            .collect(),
+    );
+    message.push_str(HEADING);
+    for (header, text, minimum) in handoffs {
+        message.push_str(&header);
+        if text.len() - minimum <= share {
+            message.push_str(&text);
+        } else {
+            let end = text.floor_char_boundary(share);
+            message.push_str(&text[..end]);
+            message.push_str(&omitted_report_text(text.len() - end));
+        }
+    }
 }
 
 /// What a ticket's worker is told about the workspace and the person's
@@ -662,17 +754,38 @@ pub struct TicketContext {
     pub brief: Option<String>,
     /// The notes that apply to this requirement, already cut to theirs.
     pub notes: Option<String>,
+    /// Approved outputs of this ticket's direct dependencies.
+    dependencies: Vec<(TicketId, String, String, Option<tendly_domain::AgentReport>)>,
 }
 
-/// Read what applies to one ticket. A workspace with no brief and no notes
-/// gives an empty context, and the message is exactly what it was before
-/// there was memory.
+/// Read the relevant workspace memory and delivered dependency reports.
 pub async fn task_context(
     state: &AppState,
     requirement: &Requirement,
     ticket: &Ticket,
 ) -> Result<TicketContext, ApiError> {
     let (requirement_id, workspace) = (requirement.id, ticket.workspace_id);
+    let dependency_ids = ticket.depends_on.clone();
+    let brain_id = requirement.brain_session_id;
+    let dependencies = db(state, move |store| {
+        let mut outputs = Vec::new();
+        for id in dependency_ids {
+            let Some(upstream) = store.ticket(id)? else {
+                continue;
+            };
+            if upstream.stage != TicketStage::Delivered
+                || !store
+                    .requirement(upstream.requirement_id)?
+                    .is_some_and(|owner| owner.brain_session_id == brain_id)
+            {
+                continue;
+            }
+            let report = store.delivery_report(id)?;
+            outputs.push((id, upstream.key, upstream.title, report));
+        }
+        Ok(outputs)
+    })
+    .await?;
     let read = db(state, move |store| {
         Ok((
             crate::brief::worker_text(store, workspace)?,
@@ -681,13 +794,20 @@ pub async fn task_context(
     })
     .await;
     match read {
-        Ok((brief, notes)) => Ok(TicketContext { brief, notes }),
+        Ok((brief, notes)) => Ok(TicketContext {
+            brief,
+            notes,
+            dependencies,
+        }),
         // Memory is extra: a record Tendly cannot read must not keep a worker
         // from starting. It is logged, and the ticket goes out as it did
         // before there was memory.
         Err(error) => {
             tracing::warn!(ticket = %ticket.id, "could not read workspace memory: {}", error.message);
-            Ok(TicketContext::default())
+            Ok(TicketContext {
+                dependencies,
+                ..TicketContext::default()
+            })
         }
     }
 }
@@ -709,6 +829,7 @@ pub struct CheckFailureNotice {
     pub id: u64,
     pub brain_session_id: SessionId,
     pub ticket_id: Option<TicketId>,
+    pub requirement_id: tendly_domain::RequirementId,
     pub key: Option<String>,
     pub title: String,
     pub provider: Option<tendly_domain::ProviderKind>,
@@ -743,7 +864,9 @@ pub fn notify_check_failures(mut notice: CheckFailureNotice) {
         // replaces the older, other conditions' failures stay.
         let mut queued_at = Utc::now();
         if let Some(position) = entry.iter().position(|(_, existing)| {
-            existing.ticket_id == notice.ticket_id && existing.title == notice.title
+            existing.ticket_id == notice.ticket_id
+                && existing.requirement_id == notice.requirement_id
+                && existing.title == notice.title
         }) {
             let (first, earlier) = entry.remove(position);
             queued_at = first;
@@ -769,9 +892,10 @@ struct BrainNotice {
     id: u64,
     queued_at: DateTime<Utc>,
     text: String,
+    target: Ref,
 }
 
-pub fn notify_brain(state: &AppState, brain: SessionId, text: String) {
+pub fn notify_brain(state: &AppState, brain: SessionId, target: Ref, text: String) {
     state
         .brain_notices
         .0
@@ -783,6 +907,7 @@ pub fn notify_brain(state: &AppState, brain: SessionId, text: String) {
             id: NEXT_NOTICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             queued_at: Utc::now(),
             text,
+            target,
         });
     wake();
 }
@@ -803,8 +928,8 @@ pub async fn reported(
         if let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
             && matches!(ticket.stage, TicketStage::Running | TicketStage::Review)
         {
-            // Ready again while it waits: the work changed, so its unmet
-            // conditions are checked again.
+            // Ready again while it waits: automatically checked conditions
+            // must pass for the new report.
             ticket.stage = TicketStage::Review;
             ticket.updated_at = Utc::now();
             let id = ticket.id;
@@ -813,7 +938,7 @@ pub async fn reported(
         }
     }
     if let Some(ticket_id) = ready_ticket {
-        crate::orchestrator::evaluate_ticket(state, ticket_id, false).await?;
+        crate::orchestrator::evaluate_ticket(state, ticket_id, true).await?;
         crate::verifier::review(state, ticket_id).await;
     }
     wake();
@@ -821,7 +946,8 @@ pub async fn reported(
 }
 
 fn approval(item: &tendly_persistence::PendingReport) -> bool {
-    item.report.state == ReportState::Progress
+    !item.superseded
+        && item.report.state == ReportState::Progress
         && item
             .report
             .detail
@@ -898,6 +1024,22 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         }
 
         let last = pending.last().map(|item| item.report.id);
+        let causes = pending
+            .iter()
+            .map(|item| Ref::report(item.report.id))
+            .chain(checks.iter().map(|(_, notice)| {
+                notice.ticket_id.map_or_else(
+                    || Ref::uuid(RefKind::Requirement, notice.requirement_id),
+                    |id| Ref::uuid(RefKind::Ticket, id),
+                )
+            }))
+            .chain(lifecycle.iter().map(|notice| notice.target.clone()))
+            .chain(
+                quota
+                    .iter()
+                    .map(|notice| Ref::uuid(RefKind::Ticket, notice.ticket)),
+            )
+            .collect::<Vec<_>>();
         let (mut decisions, progress): (Vec<_>, Vec<_>) = pending.into_iter().partition(decision);
         decisions.sort_by_key(|item| !approval(item));
         let checks: Vec<_> = checks.into_iter().map(|(_, notice)| notice).collect();
@@ -913,19 +1055,34 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
             append_line(&mut message, "\nRecent progress (for context):");
             for item in progress {
                 let line = format!(
-                    "- {} {} ({}, ticket {}) progress: {}",
+                    "- {} {} ({}, ticket:{}) progress [{}{}]: {}",
                     item.key,
                     item.title,
                     item.provider.label(),
                     item.ticket_id,
+                    Ref::report(item.report.id),
+                    if item.superseded {
+                        ", previous worker"
+                    } else {
+                        ""
+                    },
                     item.report.summary,
                 );
                 let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
                 append_line(&mut message, &format!("\n{line}"));
             }
         }
-        match crate::conversations::say_to_running(state, brain, message).await {
-            Ok(true) => {
+        match crate::conversations::routing::system_message(
+            state,
+            brain,
+            Ref::uuid(RefKind::Session, brain),
+            message,
+            causes,
+            last,
+        )
+        .await
+        {
+            Ok(ack) if ack["accepted"] == true => {
                 tracing::debug!(
                     session = %brain,
                     decisions = decision_count,
@@ -934,12 +1091,6 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
                     "handed the brain one batched wake"
                 );
                 crate::quota_reserve::delivered(state, &quota);
-                if let Some(last) = last {
-                    db(state, move |store| {
-                        store.mark_reports_delivered(brain, last)
-                    })
-                    .await?;
-                }
                 check_failures(|all| {
                     if let Some(list) = all.get_mut(&brain) {
                         list.retain(|(_, n)| !checks.iter().any(|sent| sent.id == n.id));
@@ -956,8 +1107,7 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
                     }
                 }
             }
-            Ok(false) => {}
-            Err(error) if error.status == axum::http::StatusCode::CONFLICT => {}
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(session = %brain, "could not hand reports to the brain: {}", error.message)
             }
@@ -1031,12 +1181,18 @@ pub fn reports_message_with_failures(
     let mut consumed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for item in pending {
         let mut line = format!(
-            "\n- {key} {title} ({client}, ticket {id}) {state}: {summary}",
+            "\n- {key} {title} ({client}, ticket {id}) {state} [{reference}{historical}]: {summary}",
             key = item.key,
             title = item.title,
             client = item.provider.label(),
             id = item.ticket_id,
             state = item.report.state.as_str(),
+            reference = Ref::report(item.report.id),
+            historical = if item.superseded {
+                ", previous worker; historical"
+            } else {
+                ""
+            },
             summary = item.report.summary,
         );
         if item
@@ -1058,7 +1214,9 @@ pub fn reports_message_with_failures(
         {
             line.push_str(&format!("\n  Worktree: {worktree}"));
         }
-        if let Some(question) = &item.report.question {
+        if !item.superseded
+            && let Some(question) = &item.report.question
+        {
             line.push_str(&format!("\n  Asks the person: {question}"));
         }
         if item.superseded {
@@ -1066,13 +1224,15 @@ pub fn reports_message_with_failures(
                 "\n  From an earlier worker, since replaced by a restart; tendly_ticket get shows the current one.",
             );
         }
-        if matches!(
-            item.report.state,
-            ReportState::Blocked | ReportState::Failed
-        ) {
+        if !item.superseded
+            && matches!(
+                item.report.state,
+                ReportState::Blocked | ReportState::Failed
+            )
+        {
             line.push_str("\n  To go on elsewhere: tendly_ticket restart with another provider or endpoint_id keeps its worktree.");
         }
-        if item.report.state == ReportState::Ready {
+        if !item.superseded && item.report.state == ReportState::Ready {
             for notice in notices {
                 if notice.ticket_id == Some(item.ticket_id) && consumed.insert(notice.id) {
                     for failed in &notice.failures {

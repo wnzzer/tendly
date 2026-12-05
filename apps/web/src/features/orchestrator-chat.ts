@@ -79,6 +79,7 @@ export function plannedRequirement(tool: { name: string; text?: string; status?:
 /** What the super agent's pane offers the brain's conversation inside it. */
 export interface OrchestratorChat {
   views: Ref<RequirementView[]>;
+  focusedRequirement?: Ref<string | undefined>;
   workspaceLabel: (id: string) => string;
   matchesWorkspace: (ticket: Ticket) => boolean;
   /** Show only what the person and the brain said, not reports and tool calls. */

@@ -81,6 +81,7 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - You have no workspace of your own. Discover the registered repositories with tendly_list workspaces. Set workspace (name or id) on each ticket and each requirement-level command or file check. Omit it only when exactly one workspace exists. Use a ticket id to depend on a ticket in another requirement you own.
 - tendly_status shows your session and the scheduler’s total worker slots and endpoint caps.
 - tendly_session follows sessions you started: their results and reports, and a message to one of them.
+- Use the target_ref supplied with a message, and the refs in the ledger and inbox. For an exact object, use tendly_ticket with action object. Send to a worker by ticket ref so that a restart preserves the message.
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
 - When a worker stops by itself (its endpoint ran out of quota, limited the rate or refused it, or its client failed or exited), Tendly reports its ticket blocked with the reason, and starts nothing new on an endpoint out of quota until it resets. To go on, tendly_ticket restart moves the ticket to another provider or endpoint_id in the same worktree; do not cancel it and plan it again.
 - tendly_endpoint and tendly_balance configure can set up or fix an endpoint or its balance query; the person confirms each change in the Tendly window.
@@ -179,7 +180,19 @@ fn report_tool() -> Value {
                 "state": { "type": "string", "enum": ReportState::ALL.map(|state| state.as_str()) },
                 "summary": { "type": "string", "description": "A sentence or two." },
                 "detail": { "type": "string", "description": "Files, commands run and their results, decisions made." },
-                "question": { "type": "string", "description": "Only with state waiting: what you need the coordinating session or the person to answer." }
+                "question": { "type": "string", "description": "Only with state waiting: what you need the coordinating session or the person to answer." },
+                "operation": {
+                    "type": "object",
+                    "description": "Optional receipt for an external operation already performed within the ticket's authorization.",
+                    "properties": {
+                        "id": { "type": "string", "format": "uuid" },
+                        "name": { "type": "string" },
+                        "receipt": { "type": "string" },
+                        "previous_id": { "type": "string", "format": "uuid" }
+                    },
+                    "required": ["id", "name", "receipt"],
+                    "additionalProperties": false
+                }
             },
             "required": ["state", "summary"],
             "additionalProperties": false
@@ -229,8 +242,33 @@ pub async fn report(
         detail.map(str::to_owned),
         question.map(str::to_owned),
     );
+    let operation_ref = if let Some(operation) = arguments.get("operation") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Operation {
+            id: uuid::Uuid,
+            name: String,
+            receipt: String,
+            previous_id: Option<uuid::Uuid>,
+        }
+        let input: Operation = serde_json::from_value(operation.clone())
+            .map_err(|_| ApiError::bad("Invalid operation receipt"))?;
+        if input.name.trim().is_empty()
+            || input.name.len() > 200
+            || input.receipt.trim().is_empty()
+            || input.receipt.len() > DETAIL_LIMIT
+        {
+            return Err(ApiError::bad("Invalid operation receipt length"));
+        }
+        Some(db(state, move |store| {
+            store.record_external_operation(session, input.id, &input.name, &input.receipt, input.previous_id)
+        }).await?.ok_or_else(|| ApiError::bad("Operation must belong to the current worker's ticket and match any existing receipt"))?)
+    } else {
+        None
+    };
+    let cause = operation_ref.clone();
     let stored = db(state, move |store| {
-        store.add_report(
+        store.add_report_caused_by(
             session,
             NewReport {
                 state: report_state,
@@ -238,11 +276,21 @@ pub async fn report(
                 detail: detail.as_deref(),
                 question: question.as_deref(),
             },
+            cause.as_ref(),
         )
     })
     .await?;
     crate::scheduler::reported(state, session, report_state).await?;
-    Ok(json!({ "recorded": stored.id, "state": stored.state }))
+    let reference = tendly_domain::Ref::report(stored.id);
+    let event = db(state, {
+        let reference = reference.clone();
+        move |store| store.object_event(&reference)
+    })
+    .await?;
+    Ok(
+        json!({ "recorded": stored.id, "state": stored.state, "ref": reference,
+        "event_id": event.map(|event| event.event_id), "operation_ref": operation_ref }),
+    )
 }
 
 /// What the conversation keeps about its running turn, for a worker: when

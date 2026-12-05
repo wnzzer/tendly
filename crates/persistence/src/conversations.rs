@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tendly_domain::InteractionMode;
 
-fn content_hash(content: &str) -> String {
+pub(super) fn content_hash(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
@@ -829,6 +829,39 @@ impl Store {
         content: &str,
         steered: bool,
     ) -> Result<MessageSubmission> {
+        self.submit_message(id, message_id, content, steered, None)
+    }
+
+    pub fn submit_routed_message(
+        &self,
+        id: SessionId,
+        message_id: &str,
+        content: &str,
+        steered: bool,
+        reference: &tendly_domain::Ref,
+    ) -> Result<MessageSubmission> {
+        self.submit_message(id, message_id, content, steered, Some(reference))
+    }
+
+    pub fn submit_chat_message_from(
+        &self,
+        id: SessionId,
+        message_id: &str,
+        content: &str,
+        steered: bool,
+        source: &tendly_domain::Ref,
+    ) -> Result<MessageSubmission> {
+        self.submit_message(id, message_id, content, steered, Some(source))
+    }
+
+    fn submit_message(
+        &self,
+        id: SessionId,
+        message_id: &str,
+        content: &str,
+        steered: bool,
+        reference: Option<&tendly_domain::Ref>,
+    ) -> Result<MessageSubmission> {
         let mut conn = self.connection.lock().expect("sqlite lock");
         let tx = conn.transaction()?;
         let hash = content_hash(content);
@@ -845,6 +878,55 @@ impl Store {
             json!({"type":"message","id":message_id,"role":"user","text":content,"delta":false});
         if steered {
             message["steered"] = json!(true);
+        }
+        if let Some(reference) =
+            reference.filter(|reference| reference.kind == tendly_domain::RefKind::Message)
+        {
+            let event = crate::orchestration_refs::event_for(&tx, reference)?
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let key = reference.to_string();
+            if tx.execute(
+                "UPDATE routed_messages SET delivery='dispatching',session_id=?2 WHERE ref=?1 AND delivery IN ('queued','parked')",
+                params![key, id.to_string()],
+            )? != 1 {
+                return Ok(MessageSubmission::Duplicate);
+            }
+            message["ref"] = json!(reference);
+            message["refs"] = json!(event.refs);
+        } else if let Some(source) = reference {
+            use tendly_domain::{Ref, RefEnvelope, RefKind};
+            let session = Ref::uuid(RefKind::Session, id);
+            let target = crate::orchestration_refs::origin(&tx, &session, RefKind::Ticket)?
+                .unwrap_or_else(|| session.clone());
+            let id = Uuid::parse_str(message_id).map_err(conversion_error)?;
+            let reference = Ref::uuid(RefKind::Message, id);
+            if crate::orchestration_refs::event_for(&tx, &reference)?.is_some() {
+                return Ok(MessageSubmission::Conflict);
+            }
+            let refs = RefEnvelope {
+                target_ref: target,
+                source_ref: source.clone(),
+                caused_by: None,
+                supersedes: None,
+            };
+            crate::orchestration_refs::record_object(
+                &tx,
+                &reference,
+                &session,
+                "Message",
+                "submitted",
+            )?;
+            crate::orchestration_refs::record_event(
+                &tx,
+                "message",
+                &reference,
+                refs.clone(),
+                json!({
+                    "session_ref": session, "mode": if steered { "steer" } else { "queue" },
+                }),
+            )?;
+            message["ref"] = json!(reference);
+            message["refs"] = json!(refs);
         }
         let event = append(&tx, id, message)?;
         tx.commit()?;

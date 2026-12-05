@@ -94,7 +94,7 @@ PUT /api/orchestrator/brains/:id/client
 
 大脑用 `tendly_list workspaces` 查工作区，在 `tendly_ticket plan`、`add` 或 `update.changes` 为每张工单填 `workspace`（名称或 ID）。只有一个工作区时可以省略，有多个时缺失或歧义会列出可选项。工单用解析得到的 `workspace_id` 在自己的仓库建 worktree 和分支，运行验收与验收 agent，解析汇报和 `tendly_show` 的路径。重启 worker 继续用原工单的 checkout。
 
-`depends_on` 可用同一需求内的工单短名，也可用同一大脑下任意需求的工单 ID。不同仓库的工单可以互相依赖，依赖交付后下游才会开工。需求的每条 `command` / `file` 验收条件也可指定自己的 `workspace`，在该仓库根目录执行。
+`depends_on` 可用同一需求内的工单短名，也可用同一大脑下任意需求的工单 ID。不同仓库的工单可以互相依赖，依赖交付后下游才会开工。下游 worker 首次启动和换端点续做时，任务会附上同一大脑内每张直接依赖工单在交付时固定的 `ready` 汇报。汇报用首条消息的剩余字节，多个依赖共享预算。截断处标明省略的字节数，全文可从 `GET /api/orchestrator/requirements/{id}` 中对应工单的 `delivery_report` 查阅。没有固定汇报的历史交付会注明缺失。交接走现有账本，无需在仓库写中转文件。需求的每条 `command` / `file` 验收条件也可指定自己的 `workspace`，在该仓库根目录执行。
 
 同一个超级 agent 涉及多个工作区时，等你处理和抽屉会显示工单的工作区标签。抽屉的工作区筛选同时作用于这两处。侧栏打开「显示超级 agent 的会话」后，执行会话在工单自己的工作区里显示。
 
@@ -255,7 +255,10 @@ PUT /api/orchestrator/brains/:id/client
 | 等审批 | 行内允许 / 拒绝 | 打开会话、取消工单 |
 | 待验收·条件都满足 | 验收 | 打开会话、取消工单 |
 | 待验收·有条件未满足 | 查看条件 | 重新检查、仍然验收、发消息、取消工单 |
+| 验收后仍在工作 | 打开会话 | 中断（有正在运行的回合时） |
 | 已交付 / 已取消 | — | 打开会话 |
+
+工单交付后，如果 worker 又开始工作，工单行会显示「验收后仍在工作」。即使需求已完成，只要其中仍有这类 worker，需求也会在工单抽屉中展开可查。可以从工单行打开会话或中断正在运行的回合。待处理审批会出现在「等你处理」栏和抽屉的「等待」筛选中。工单仍保留交付状态与已有验收结果；后续改动需要单独验收时，另建工单。
 
 回答、发消息和换端点都在行下原地展开一行，不跳到详情；换端点默认选中工单当前的端点（它被暂停或不可用时，退到这个客户端上次用过的，再退到第一个可用的）。需求组头的「⋯」和需求页的「⋯」里有「取消需求」。重试启动调用 `POST /api/orchestrator/tickets/:id/retry`。
 
@@ -399,3 +402,20 @@ Tendly sent before memory existed.
 默认 20 分钟无进展、同一命令连续失败 3 次，或独立工作树中至少 50% 的改动路径超出工单 scope，会在「等你处理」显示提示。scope 项按仓库相对路径匹配文件或目录。共享工作区的 Git 变化可更新活性，跑偏判定只使用独立工作树。这些需要决定的提醒会唤醒空闲的大脑，并通过汇报队列提供证据，包括无进展时长、近期事件摘要及 scope 外文件。巡检不会终止 worker。
 
 可通过服务环境变量配置 `TENDLY_WATCHDOG_INTERVAL_SECS`、`TENDLY_WATCHDOG_PROGRESS_SECS`、`TENDLY_WATCHDOG_FAILURES` 和 `TENDLY_WATCHDOG_OUTSIDE_PERCENT`。
+
+## 对象引用与消息回执
+
+调度对象使用 `{ "kind": "ticket", "id": "<uuid>" }` 作为稳定引用。HTTP 路径和 MCP 也接受 `ticket:<uuid>`。人可用标题和工单 key 查找对象，路由使用引用。工单的父引用指向需求，worker 会话的父引用指向工单。工单的依赖边可以连接同一大脑下不同需求的工单。旧 worker 保留原工单归属，会话详情提供 `replaces` 和 `superseded_by`。删除后的对象仍可解析为归档记录。
+
+- `GET /api/orchestrator/brains/{brain}/objects/{ref}` 默认返回名称、状态、父关系、工作区和引用。加 `?detail=true` 获取相关事件或消息当前投递状态，加 `?events=20` 获取以该对象为目标的事件摘要。用具体 `event:<uuid>` 读取事件载荷。
+- 大脑使用 `tendly_ticket` 的 `action: "object"` 解析引用，工具限制为当前大脑拥有的对象。验收条件及其证据在条件更新时关联。worker 可用 `tendly_report` 的 `operation` 字段登记已执行的外部操作回执，每次操作使用自己的 UUID。该字段只在日志中登记回执。
+- `tendly_session` 的 `action: "message"` 可用 `target_ref` 指向工单，并用 `message_id` 重试同一条消息。聊天框中「发送给」显示目标需求或带需求名称的工单。会话消息和插话 API 也接受可选的 `target_ref`。未指定时，worker 对话绑定其工单，大脑对话绑定当前面板所选需求或大脑会话。
+- 大脑使用原有 `session_id` 参数发送时，回执的 `id` 是收件会话 ID，并附工单、需求与当前及前后会话的关联字段（如适用）。显式使用 `target_ref` 时，`id` 是消息 ID。两种方式都返回 `message_id`、引用信封和投递状态。
+- 忙碌的 worker 收到 `queued` 或 `steered` 回执。大脑用旧 `session_id` 参数给停止的当前 worker 发消息时，发送会恢复会话，并返回启动错误（如有）。用 `target_ref` 发给停止的工单 worker 时，回执为 `parked`，消息等待恢复或更换 worker。显式绑定 `session` 的消息只投该会话，替换后该目标关闭，可以选择工单改投。队列保留消息 UUID 和顺序，原生审批仍由原审批入口处理。
+- 在 worker 对话里收到 `parked` 时，可以用「恢复 worker」启动当前会话。通过工单更换 worker 后，消息的详情会显示实际收件会话及 `replaces_session`。幂等重试返回最初的回执。
+- 工单交付或取消后，用户仍可在当前 worker 的会话内跟进，消息直接绑定该会话，工单保持原状态。
+- 收件箱中的待投报告在生成持久消息时推进游标。旧 worker 的报告随批标明历史来源。消息备好且挂到新会话后，详情可查实际收件会话。客户端进程和 SQLite 之间的中断可能留下 `uncertain` 状态，消息会保留投递凭据供核对。
+
+事件包含 `event_id`、`kind`、`at`、`object_ref`、`correlation_id`、`payload` 和引用信封。信封始终含 `target_ref`、`source_ref`、`caused_by`、`supersedes`，后两项允许显式 `null`。换人事件另外提供 `replaces`。迁移 0037 保留 SQLite 现有账本和会话记录，为旧报告派生信封并标记 `refs_derived`，为历史验收条件分配持久 ID。
+
+聊天框的绑定以当前面板和显式选择为准。S9 契约中仍待实现的部分包括会话级持久焦点、最近三个引用及按契约顺序消歧的候选列表。目前操作回执和验收证据通过对象事件及详情查询。`@` 补全、自然语言候选解析和发送后撤销属于后续 Composer 工作。迁移前的聊天及原生审批仍通过原会话历史读取。

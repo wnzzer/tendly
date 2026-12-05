@@ -3,14 +3,193 @@
 
 use super::*;
 
+pub(crate) const SCHEMA_VERSION: i64 = 38;
+
+const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
+const DELIVERY_REPORT_SQL: &str =
+    include_str!("../../../migrations/0038_ticket_delivery_report.sql");
+const REVIEW_CONFIRMATION_SQL: &str =
+    "ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER NOT NULL DEFAULT 0;";
+
+const COLUMNS: &str = r#"SELECT name, type, "notnull", dflt_value, pk, hidden
+    FROM pragma_table_xinfo(?1, 'main') ORDER BY cid"#;
+const FOREIGN_KEYS: &str = r#"SELECT seq, "table", "from", "to", on_update, on_delete, match
+    FROM pragma_foreign_key_list(?1, 'main') ORDER BY id, seq"#;
+const INDEXES: &str = r#"SELECT name, "unique", origin, partial
+    FROM pragma_index_list(?1, 'main') ORDER BY name"#;
+const INDEX_COLUMNS: &str = r#"SELECT cid, name, "desc", coll, key
+    FROM pragma_index_xinfo(?1, 'main') ORDER BY seqno"#;
+
+type SchemaRows = Vec<Vec<rusqlite::types::Value>>;
+
+fn schema_rows(connection: &Connection, sql: &str, name: &str) -> Result<SchemaRows> {
+    let mut statement = connection.prepare(sql)?;
+    let columns = statement.column_count();
+    statement
+        .query_map([name], |row| (0..columns).map(|i| row.get(i)).collect())?
+        .collect()
+}
+
+fn verify_schema(
+    migration: &str,
+    object: &str,
+    property: &str,
+    actual: &SchemaRows,
+    expected: &SchemaRows,
+) -> Result<()> {
+    if actual == expected {
+        return Ok(());
+    }
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(format!(
+            "Incomplete {migration}: {object} {property} mismatch (expected {expected:?}, found {actual:?})"
+        )),
+    ))
+}
+
+fn migrate_orchestration_refs(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    const MIGRATION: &str = "S9 schema for migration 0037";
+    const OBJECT: &str = "SELECT type, tbl_name, sql FROM main.sqlite_schema WHERE name=?1";
+    let reference = Connection::open_in_memory()?;
+    reference.pragma_update(None, "foreign_keys", "OFF")?;
+    // The S9 backfill only needs empty copies of these pre-existing tables.
+    for table in [
+        "sessions",
+        "requirements",
+        "tickets",
+        "agent_reports",
+        "agent_children",
+    ] {
+        let sql: String = tx.query_row(
+            "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1",
+            [table],
+            |row| row.get(0),
+        )?;
+        reference.execute_batch(&sql)?;
+    }
+    reference.execute_batch(S9_SQL)?;
+    let mut statement = reference.prepare(
+        "SELECT type, name FROM main.sqlite_schema
+         WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!'
+           AND name NOT IN ('sessions', 'requirements', 'tickets', 'agent_reports', 'agent_children')
+         ORDER BY name",
+    )?;
+    let objects = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    let mut installed = false;
+    for (_, name) in &objects {
+        installed |= tx
+            .prepare("SELECT 1 FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE")?
+            .exists([name])?;
+    }
+    if !installed {
+        tx.execute_batch(S9_SQL)?;
+    }
+    // The REF preview ran the same SQL at version 35. Preserve its backfill
+    // and persisted refs only after validating the complete schema.
+    for (kind, name) in objects {
+        if kind == "table" {
+            for (property, query) in [
+                ("columns", COLUMNS),
+                ("foreign keys", FOREIGN_KEYS),
+                ("indexes", INDEXES),
+            ] {
+                verify_schema(
+                    MIGRATION,
+                    &name,
+                    property,
+                    &schema_rows(tx, query, &name)?,
+                    &schema_rows(&reference, query, &name)?,
+                )?;
+            }
+            for index in schema_rows(&reference, INDEXES, &name)? {
+                if let rusqlite::types::Value::Text(index) = &index[0] {
+                    verify_schema(
+                        MIGRATION,
+                        index,
+                        "index columns",
+                        &schema_rows(tx, INDEX_COLUMNS, index)?,
+                        &schema_rows(&reference, INDEX_COLUMNS, index)?,
+                    )?;
+                }
+            }
+        }
+        // The original definitions also cover CHECK constraints, expression
+        // indexes and predicates, and the bodies of views and triggers.
+        verify_schema(
+            MIGRATION,
+            &name,
+            "definition",
+            &schema_rows(tx, OBJECT, &name)?,
+            &schema_rows(&reference, OBJECT, &name)?,
+        )?;
+    }
+    Ok(())
+}
+
+fn migrate_delivery_report(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    const MIGRATION: &str = "ticket delivery report schema for migration 0038";
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch("CREATE TABLE tickets (id TEXT PRIMARY KEY);")?;
+    for (column, sql) in [
+        ("delivery_report_id", DELIVERY_REPORT_SQL),
+        ("review_report_confirmed", REVIEW_CONFIRMATION_SQL),
+    ] {
+        reference.execute_batch(sql)?;
+        let columns = |db: &Connection| {
+            schema_rows(
+                db,
+                r#"SELECT type, "notnull", dflt_value, pk, hidden
+                   FROM pragma_table_xinfo('tickets', 'main') WHERE name=?1"#,
+                column,
+            )
+        };
+        if columns(tx)?.is_empty() {
+            tx.execute_batch(sql)?;
+        }
+        verify_schema(
+            MIGRATION,
+            column,
+            "column",
+            &columns(tx)?,
+            &columns(&reference)?,
+        )?;
+        let foreign_keys = |db: &Connection| {
+            schema_rows(
+                db,
+                r#"WITH keys AS (SELECT * FROM pragma_foreign_key_list('tickets', 'main'))
+                   SELECT seq, "table", "to", on_update, on_delete, match,
+                          (SELECT count(*) FROM keys AS part WHERE part.id = keys.id)
+                   FROM keys WHERE "from"=?1 ORDER BY id, seq"#,
+                column,
+            )
+        };
+        verify_schema(
+            MIGRATION,
+            column,
+            "foreign keys",
+            &foreign_keys(tx)?,
+            &foreign_keys(&reference)?,
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut connection = Connection::open(path)?;
+        Self::open_connection(Connection::open(path)?)
+    }
+
+    pub(crate) fn open_connection(mut connection: Connection) -> Result<Self> {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 36 {
+        if version > SCHEMA_VERSION {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = connection.transaction()?;
@@ -253,7 +432,10 @@ impl Store {
             }
             tx.execute_batch(include_str!("../../../migrations/0036_memory.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 36)?;
+        // A standalone 0038 build can already be at 38 without the S9 schema.
+        migrate_orchestration_refs(&tx)?;
+        migrate_delivery_report(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -293,6 +475,16 @@ impl Store {
                 params![Utc::now().to_rfc3339(), id.to_string()],
             )?;
         }
+        tx.execute(
+            "UPDATE orchestration_objects SET state='uncertain' WHERE ref IN
+             (SELECT ref FROM routed_messages WHERE delivery='dispatching')",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE routed_messages SET delivery='uncertain', text='', status_reason='Server restarted during dispatch'
+             WHERE delivery='dispatching'",
+            [],
+        )?;
         // A temporary session cannot outlive the process it was opened for, so
         // a restart clears it instead of leaving a stopped record behind. That
         // is the clutter the flag exists to avoid.

@@ -694,6 +694,7 @@ async fn tell_brain(
     crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
         id: 0,
         brain_session_id: requirement.brain_session_id,
+        requirement_id: requirement.id,
         ticket_id: Some(ticket.id),
         key: Some(ticket.key.clone()),
         title: ticket.title.clone(),

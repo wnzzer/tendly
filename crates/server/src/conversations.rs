@@ -39,6 +39,7 @@ mod agent_queue;
 mod commands;
 mod events;
 mod history;
+pub(crate) mod routing;
 mod socket;
 mod supervisor;
 #[cfg(test)]

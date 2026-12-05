@@ -7,6 +7,8 @@ use std::{fs, io::ErrorKind, path::PathBuf};
 struct Pending {
     id: uuid::Uuid,
     text: String,
+    #[serde(default)]
+    reopen: bool,
 }
 
 impl Pending {
@@ -15,6 +17,9 @@ impl Pending {
             id: self.id.to_string(),
             content: self.text.clone(),
             configuration_revision: None,
+            target_ref: None,
+            routed_ref: None,
+            automated: true,
         }
     }
 }
@@ -56,6 +61,7 @@ pub(crate) async fn agent_message(
     let mut pending = Pending {
         id: uuid::Uuid::new_v4(),
         text,
+        reopen: false,
     };
     validate_message(&pending.input())?;
     crate::worktree_setup::ready_for(state, id).await;
@@ -96,6 +102,7 @@ pub(super) async fn enqueue_locked(state: &AppState, id: SessionId, text: String
     let mut pending = Pending {
         id: uuid::Uuid::new_v4(),
         text,
+        reopen: true,
     };
     merge_pending(state, id, &mut pending).await?;
     validate_message(&pending.input())?;
@@ -133,6 +140,9 @@ pub(super) async fn view(
 }
 
 pub(crate) async fn drain_agent_queue(state: &AppState) {
+    if let Err(error) = routing::drain(state).await {
+        tracing::warn!(error = %error.message, "could not drain routed messages");
+    }
     let entries = match fs::read_dir(directory(state)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return,
@@ -161,6 +171,39 @@ async fn deliver(state: &AppState, id: SessionId) -> Result<()> {
     let Some(pending) = load(state, id)? else {
         return Ok(());
     };
+    let ticket = db(state, move |store| store.historical_ticket_id(id)).await?;
+    if let Some(ticket) = ticket {
+        if pending.reopen
+            && db(state, move |store| store.ticket_of_session(id))
+                .await?
+                .is_some_and(|ticket| {
+                    ticket.stage == tendly_domain::TicketStage::Running && ticket.stall.is_none()
+                })
+        {
+            if state
+                .chats
+                .get(id)
+                .is_some_and(|runtime| runtime.running() && !runtime.idle())
+            {
+                return Ok(());
+            }
+            let session = session_record(state, id).await?;
+            let _ = send_locked(state, &session, pending.input(), true).await?;
+            return remove(state, id);
+        }
+        let mid = pending.id.to_string();
+        let content = pending.text.clone();
+        if db(state, move |store| {
+            store.chat_submission(id, &mid, &content)
+        })
+        .await?
+        .is_none()
+        {
+            routing::import(state, id, pending.id, pending.text, ticket).await?;
+            crate::scheduler::wake();
+        }
+        return remove(state, id);
+    }
     let session = match session_record(state, id).await {
         Ok(session) => session,
         Err(error) if error.status == StatusCode::NOT_FOUND => return remove(state, id),

@@ -80,6 +80,7 @@ import {
   ticketStatusText,
   unmetConditions,
   waitingOn,
+  workingAfterDelivery,
   type AttentionItem,
   type Deliverable,
   type RequirementView,
@@ -157,7 +158,12 @@ const now = ref(Date.now());
 const detailId = ref<string | undefined>(props.requirementId);
 const detailTicketId = ref<string | undefined>(props.ticketId);
 const open = computed(() =>
-  views.value.filter(view => view.requirement.status === "draft" || view.requirement.status === "active"),
+  views.value.filter(
+    view =>
+      view.requirement.status === "draft" ||
+      view.requirement.status === "active" ||
+      view.tickets.some(workingAfterDelivery),
+  ),
 );
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
 const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
@@ -187,9 +193,7 @@ const running = computed(() =>
 const ticketCount = computed(() => open.value.reduce((sum, view) => sum + view.progress.tickets, 0));
 /** Tickets that read as running in the drawer: the same ones its "Running" filter lists. */
 const runningCount = computed(() =>
-  open.value
-    .filter(view => view.requirement.status === "active")
-    .reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
+  open.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
 );
 
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -338,7 +342,7 @@ async function handleAccept(ticket: Ticket, force = false) {
   if (busy.value || !ticketAcceptanceActions(ticket)) return;
   busy.value = `accept:${ticket.id}`;
   try {
-    const view = await acceptTicket(ticket.id, force);
+    const view = await acceptTicket(ticket, force);
     refreshRevision++;
     views.value = views.value.map(current => (current.requirement.id === view.requirement.id ? view : current));
     const updated = view.tickets.find(item => item.id === ticket.id);
@@ -454,7 +458,7 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       recheck(ticket.id);
       break;
     case "interrupt":
-      if (isWorking(ticket)) ask({ kind: "interrupt", ticket });
+      if (isWorking(ticket) || inTurn(ticket)) ask({ kind: "interrupt", ticket });
       else void interrupt(ticket);
       break;
     case "cancel":
@@ -467,9 +471,7 @@ function performRequirement(view: RequirementView, id: RowActionId) {
   if (id === "cancel") ask({ kind: "requirement", view });
 }
 async function runInterrupt(ticket: Ticket) {
-  batchOutcome.value = await runBatch(batchPlan("interrupt", [ticket]), "");
-  clearTimeout(outcomeTimer);
-  outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
+  showBatchOutcome(await runBatch(batchPlan("interrupt", [ticket]), ""));
 }
 async function interrupt(ticket: Ticket) {
   busy.value = `interrupt:${ticket.id}`;
@@ -488,7 +490,10 @@ async function sendInline(ticket: Ticket, text: string) {
     const [step] = await runBatch(batchPlan(inTurn(ticket) ? "steer" : "send", [ticket]), text);
     if (step.error) inlineError.value = step.error;
     else if (step.skip) inlineError.value = t("It has no running worker to tell");
-    else inline.value = undefined;
+    else {
+      inline.value = undefined;
+      if (step.queued || step.parked) showBatchOutcome([step]);
+    }
     await refresh();
   } finally {
     busy.value = "";
@@ -551,17 +556,21 @@ const batchText = ref("");
 const batchOutcome = ref<BatchOutcome[]>([]);
 let outcomeTimer: ReturnType<typeof setTimeout> | undefined;
 onBeforeUnmount(() => clearTimeout(outcomeTimer));
+function showBatchOutcome(outcome: BatchOutcome[]) {
+  batchOutcome.value = outcome;
+  clearTimeout(outcomeTimer);
+  outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
+}
 async function batch(action: BatchAction) {
   const content = batchText.value.trim();
   if (action !== "interrupt" && !content) return;
   busy.value = `batch:${action}`;
   try {
-    batchOutcome.value = await runBatch(batchPlan(action, pickedTickets.value), content);
-    if (action !== "interrupt" && batchOutcome.value.some(step => step.call && !step.error)) batchText.value = "";
+    const outcome = await runBatch(batchPlan(action, pickedTickets.value), content);
+    showBatchOutcome(outcome);
+    if (action !== "interrupt" && outcome.some(step => step.call && !step.error)) batchText.value = "";
     // Done with them: the bar goes, and what happened shows for a moment in the drawer's head.
-    if (batchOutcome.value.every(step => !step.error)) picked.value = new Set();
-    clearTimeout(outcomeTimer);
-    outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
+    if (outcome.every(step => !step.error)) picked.value = new Set();
     await refresh();
   } finally {
     busy.value = "";
@@ -570,15 +579,15 @@ async function batch(action: BatchAction) {
 /** One line for what the last batch did: who got it, who did not and why. */
 const batchLine = computed(() => {
   const keys = (steps: BatchOutcome[]) => steps.map(step => step.ticket.key).join(", ");
-  const done = batchOutcome.value.filter(step => step.call && !step.error && !step.queued),
+  const done = batchOutcome.value.filter(step => step.call && !step.error && !step.queued && !step.parked),
     queued = batchOutcome.value.filter(step => step.queued && !step.error),
-    busyOnes = batchOutcome.value.filter(step => step.skip === "busy"),
+    parked = batchOutcome.value.filter(step => step.parked && !step.error),
     idle = batchOutcome.value.filter(step => step.skip === "idle"),
     failed = batchOutcome.value.filter(step => step.error);
   return [
     done.length ? t("Reached {keys}", { keys: keys(done) }) : "",
-    queued.length ? t("{keys} cannot steer: it gets it next turn", { keys: keys(queued) }) : "",
-    busyOnes.length ? t("{keys} is working: steer it or wait", { keys: keys(busyOnes) }) : "",
+    queued.length ? t("Queued for {keys}", { keys: keys(queued) }) : "",
+    parked.length ? t("Waiting for {keys} to resume", { keys: keys(parked) }) : "",
     idle.length ? t("{keys} was not running", { keys: keys(idle) }) : "",
     ...failed.map(step => `${step.ticket.key}: ${step.error}`),
   ]
@@ -590,6 +599,7 @@ const batchLine = computed(() => {
 const conversationOnly = ref(false);
 provide(ORCHESTRATOR_CHAT, {
   views,
+  focusedRequirement: detailId,
   workspaceLabel,
   matchesWorkspace,
   conversationOnly,
@@ -891,14 +901,16 @@ const canRecheckSelectedRequirement = computed(
     hasAutoChecks(selected.value.requirement.acceptance),
 );
 function toggleCondition(
-  item: { target: "requirement" | "ticket"; targetId: string; index: number },
+  item: { requirementId: string; index: number } | { ticket: Ticket; index: number },
   checked: boolean,
 ) {
-  void act(`check:${item.target}:${item.targetId}:${item.index}`, () =>
-    item.target === "requirement"
-      ? checkRequirement(item.targetId, item.index, checked)
-      : checkTicket(item.targetId, item.index, checked),
-  );
+  if ("ticket" in item) {
+    const { ticket, index } = item;
+    void act(`check:ticket:${ticket.id}:${index}`, () => checkTicket(ticket, index, checked));
+  } else {
+    const { requirementId, index } = item;
+    void act(`check:requirement:${requirementId}:${index}`, () => checkRequirement(requirementId, index, checked));
+  }
 }
 const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
@@ -1522,7 +1534,8 @@ async function setUp() {
                   :class="[
                     'tr-line',
                     {
-                      faded: ticket.stage === 'delivered' || ticket.stage === 'cancelled',
+                      faded:
+                        (ticket.stage === 'delivered' && !workingAfterDelivery(ticket)) || ticket.stage === 'cancelled',
                       picking: pickedTickets.length > 0,
                     },
                   ]"
@@ -1687,7 +1700,7 @@ async function setUp() {
           :busy="!!busy"
           :now="now"
           :open-file="refFor(undefined, condition.workspace)"
-          @check="toggleCondition({ target: 'requirement', targetId: selected.requirement.id, index }, $event)"
+          @check="toggleCondition({ requirementId: selected.requirement.id, index }, $event)"
           @open-verifier="openVerifier"
         />
       </template>
@@ -1730,7 +1743,7 @@ async function setUp() {
           :busy="!!busy"
           :now="now"
           :open-file="refFor(ticketDetail, condition.workspace)"
-          @check="toggleCondition({ target: 'ticket', targetId: ticketDetail.id, index }, $event)"
+          @check="toggleCondition({ ticket: ticketDetail, index }, $event)"
           @open-verifier="
             openVerifier($event);
             ticketDetailId = '';

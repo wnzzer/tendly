@@ -4,6 +4,8 @@
 
 use super::*;
 
+pub(crate) const MAX_MESSAGE_BYTES: usize = 32_768;
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -38,10 +40,11 @@ pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Res
         id: uuid::Uuid::new_v4().to_string(),
         content,
         configuration_revision: None,
+        target_ref: None,
+        routed_ref: None,
+        automated: true,
     };
-    message(State(state.clone()), Path(id), Json(input))
-        .await
-        .map(|_| ())
+    send_message(state, id, input, true).await.map(|_| ())
 }
 /// Send a reminder to an existing client without reopening a stopped worker.
 pub(crate) async fn say_if_running(state: &AppState, id: SessionId, content: String) -> Result<()> {
@@ -61,6 +64,9 @@ pub(crate) async fn say_to_running(
             id: uuid::Uuid::new_v4().to_string(),
             content,
             configuration_revision: None,
+            target_ref: None,
+            routed_ref: None,
+            automated: true,
         },
         false,
     )
@@ -111,6 +117,11 @@ pub(super) struct MessageInput {
     pub(super) id: String,
     pub(super) content: String,
     pub(super) configuration_revision: Option<u64>,
+    pub(super) target_ref: Option<tendly_domain::Ref>,
+    #[serde(skip)]
+    pub(super) routed_ref: Option<tendly_domain::Ref>,
+    #[serde(skip)]
+    pub(super) automated: bool,
 }
 /// How much of the earlier conversation goes ahead of the first message after
 /// an endpoint or checkout change: the most recent turns, about 16k tokens.
@@ -127,6 +138,10 @@ async fn message(
     Path(id): Path<SessionId>,
     Json(input): Json<MessageInput>,
 ) -> Result<CommandAck> {
+    validate_message(&input)?;
+    if let Some(ack) = routing::person(&state, id, &input, false).await? {
+        return Ok((StatusCode::ACCEPTED, Json(ack)));
+    }
     send_message(&state, id, input, true).await
 }
 
@@ -186,7 +201,7 @@ async fn send_message(
 pub(super) fn validate_message(input: &MessageInput) -> Result<()> {
     if uuid::Uuid::parse_str(&input.id).is_err()
         || input.content.trim().is_empty()
-        || input.content.len() > 32768
+        || input.content.len() > MAX_MESSAGE_BYTES
         || input.content.contains('\0')
     {
         return Err(ApiError::bad(
@@ -250,7 +265,7 @@ pub(super) async fn send_locked(
     };
     let mid = input.id.clone();
     let content = input.content.clone();
-    match db(state, move |s| s.submit_chat_message(id, &mid, &content)).await? {
+    match submit(state, id, &input, mid, content, false).await? {
         MessageSubmission::Conflict => {
             return Err(ApiError::conflict(
                 "This message ID was already used for different text",
@@ -260,8 +275,9 @@ pub(super) async fn send_locked(
         MessageSubmission::New(event) => state.chats.publish(id, event),
     }
     runtime.busy.store(true, Ordering::Release);
+    let content = carried.unwrap_or_default() + &native_content(&input);
     if let Err(error) = runtime
-        .send(json!({"type":"message","id":input.id,"content":carried.unwrap_or_default() + &input.content}))
+        .send(json!({"type":"message","id":input.id,"content":content}))
         .await
     {
         // try_send failed before the value entered the queue. Keep the durable
@@ -287,6 +303,9 @@ async fn steer(
     Json(input): Json<MessageInput>,
 ) -> Result<CommandAck> {
     validate_message(&input)?;
+    if let Some(ack) = routing::person(&state, id, &input, true).await? {
+        return Ok((StatusCode::ACCEPTED, Json(ack)));
+    }
     {
         let _guard = state.operations.lock().await;
         session_record(&state, id).await?;
@@ -309,11 +328,7 @@ pub(super) async fn steer_locked(
 ) -> Result<CommandAck> {
     let mid = input.id.clone();
     let content = input.content.clone();
-    match db(state, move |s| {
-        s.submit_chat_message_as(id, &mid, &content, true)
-    })
-    .await?
-    {
+    match submit(state, id, &input, mid, content, true).await? {
         MessageSubmission::Conflict => {
             return Err(ApiError::conflict(
                 "This message ID was already used for different text",
@@ -323,10 +338,43 @@ pub(super) async fn steer_locked(
         MessageSubmission::New(event) => state.chats.publish(id, event),
     }
     runtime
-        .send(json!({"type":"steer","id":input.id,"content":input.content}))
+        .send(json!({"type":"steer","id":input.id,"content":native_content(&input)}))
         .await?;
     Ok(accepted(Some(&input.id), false))
 }
+
+fn native_content(input: &MessageInput) -> std::borrow::Cow<'_, str> {
+    if let Some(target) = input.target_ref.as_ref().filter(|target| {
+        input.routed_ref.is_some()
+            && target.kind == tendly_domain::RefKind::Requirement
+            && !input.content.trim_start().starts_with('/')
+    }) {
+        return format!("[target_ref: {target}]\n{}", input.content).into();
+    }
+    input.content.as_str().into()
+}
+
+async fn submit(
+    state: &AppState,
+    id: SessionId,
+    input: &MessageInput,
+    mid: String,
+    content: String,
+    steered: bool,
+) -> Result<MessageSubmission> {
+    let reference = input.routed_ref.clone();
+    let source = if input.automated {
+        tendly_domain::Ref::system()
+    } else {
+        tendly_domain::Ref::person()
+    };
+    db(state, move |store| match reference {
+        Some(reference) => store.submit_routed_message(id, &mid, &content, steered, &reference),
+        None => store.submit_chat_message_from(id, &mid, &content, steered, &source),
+    })
+    .await
+}
+
 async fn interrupt(State(state): State<AppState>, Path(id): Path<SessionId>) -> Result<CommandAck> {
     let _guard = state.operations.lock().await;
     session_record(&state, id).await?;
@@ -498,6 +546,14 @@ async fn approval(
         ));
     }
     runtime.send(json!({"type":"approval","request_id":input.request_id,"decision":input.decision,"answers":input.answers})).await?;
+    let request = input.request_id.clone();
+    if let Err(error) = db(&state, move |store| {
+        store.finish_native_approval(id, &request, Some(&input.decision))
+    })
+    .await
+    {
+        tracing::warn!(session = %id, error = %error.message, "could not record approval decision");
+    }
     Ok(accepted(Some(&input.request_id), false))
 }
 

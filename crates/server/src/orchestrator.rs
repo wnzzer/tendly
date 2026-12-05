@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tendly_domain::{
     Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable, Judge,
-    ProviderKind, ReportState, Requirement, RequirementId, RequirementStatus, Session, SessionId,
-    Ticket, TicketId, TicketStage,
+    ProviderKind, Ref, RefKind, ReportState, Requirement, RequirementId, RequirementStatus,
+    Session, SessionId, Ticket, TicketId, TicketStage,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -93,7 +93,7 @@ pub fn tool_definition() -> Value {
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get"] },
+                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get", "object", "accept"] },
                 "title": { "type": "string", "description": "plan: the requirement's title." },
                 "goal": { "type": "string", "description": "plan: what it is for and what done looks like." },
                 "priority": { "type": "integer", "description": "plan: higher goes first. Default 0." },
@@ -101,10 +101,14 @@ pub fn tool_definition() -> Value {
                 "tickets": { "type": "array", "maxItems": TICKETS_LIMIT, "items": ticket, "description": "plan: the tickets." },
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
-                "ticket_id": { "type": "string", "description": "update, restart, cancel, get." },
+                "ticket_id": { "type": "string", "description": "update, restart, cancel, get, accept." },
+                "report_id": { "type": "integer", "description": "accept: the ready report ID from get with fields: [delivery_report]. All acceptance conditions must already be met." },
+                "ref": { "description": "object: stable reference as kind:id or {kind,id}." },
+                "detail": { "type": "boolean", "description": "object: include the latest associated event." },
+                "events": { "type": "integer", "minimum": 1, "maximum": 50, "description": "object: include up to this many recent envelopes for the exact target." },
                 "include_done": { "type": "boolean", "description": "list: include done requirements." },
                 "offset": { "type": "integer", "minimum": 0, "description": "list or requirement get: use the offset from next." },
-                "fields": { "type": "array", "items": { "type": "string", "enum": ["task", "acceptance_output", "report", "acceptance", "details"] }, "description": "get: full selected fields for one ticket. With only requirement_id, use acceptance, acceptance_output or details for the requirement itself." },
+                "fields": { "type": "array", "items": { "type": "string", "enum": ["task", "acceptance_output", "report", "delivery_report", "acceptance", "details"] }, "description": "get: full selected fields for one ticket. delivery_report is the current ready report during review and the pinned report after delivery. With only requirement_id, use acceptance, acceptance_output or details for the requirement itself." },
                 "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "restart: the client to go on with. Default: the ticket's." },
                 "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
@@ -154,6 +158,14 @@ enum Call {
         #[serde(default)]
         offset: usize,
     },
+    Object {
+        #[serde(rename = "ref")]
+        reference: Ref,
+        #[serde(default)]
+        detail: bool,
+        #[serde(default)]
+        events: usize,
+    },
     Get {
         requirement_id: Option<RequirementId>,
         ticket_id: Option<TicketId>,
@@ -161,6 +173,10 @@ enum Call {
         fields: Vec<DetailField>,
         #[serde(default)]
         offset: usize,
+    },
+    Accept {
+        ticket_id: TicketId,
+        report_id: i64,
     },
 }
 
@@ -253,6 +269,7 @@ fn conditions(
             condition.verifier = None;
             condition.reruns = 0;
             condition.review_retry = None;
+            condition.id = Uuid::new_v4();
             Ok(condition)
         })
         .collect()
@@ -396,6 +413,7 @@ async fn configure_review(
             || crate::preferences::load(state).await?.cross_review != Some(false))
     {
         acceptance.push(Acceptance {
+            id: Uuid::new_v4(),
             check: AcceptanceCheck::Review,
             ..Acceptance::person("Cross-review")
         });
@@ -646,6 +664,9 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     let mut ticket = ticket.clone();
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
+    view["ref"] = json!(Ref::uuid(RefKind::Ticket, ticket.id));
+    view["parent_ref"] = json!(Ref::uuid(RefKind::Requirement, ticket.requirement_id));
+    view["session_ref"] = json!(ticket.session_id.map(|id| Ref::uuid(RefKind::Session, id)));
     view["start_error"] = json!(crate::scheduler::start_error(ticket.id));
     // Why a queued ticket is held before launch.
     view["blocked"] = json!(
@@ -676,8 +697,10 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
         CheckTarget::Requirement(requirement.id),
     );
     let keys: HashMap<TicketId, String> = tickets.iter().map(|t| (t.id, t.key.clone())).collect();
+    let mut header = json!(requirement);
+    header["ref"] = json!(Ref::uuid(RefKind::Requirement, requirement.id));
     json!({
-        "requirement": requirement,
+        "requirement": header,
         "tickets": tickets.iter().map(|t| ticket_view(t, &keys)).collect::<Vec<_>>(),
         "progress": progress(&requirement, tickets),
     })
@@ -705,10 +728,7 @@ async fn person_view(
             continue;
         };
         let report = crate::worker_watchdog::latest_worker_report(state, session).await?;
-        let delivery = db(state, move |store| {
-            store.last_report_in_state(session, tendly_domain::ReportState::Ready)
-        })
-        .await?;
+        let delivery = ticket_handoff_report(state, ticket).await?;
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
         let worker = db(state, move |store| store.get_session(session)).await?;
         let entry = &mut view["tickets"][index];
@@ -840,7 +860,8 @@ pub(crate) async fn report_permission(state: &AppState, session: SessionId, even
             let target: String = target.chars().take(240).collect();
             let summary = format!("{} needs human approval: {title} {target}", ticket.key);
             let detail = format!("{}{event}", tendly_persistence::APPROVAL_DETAIL_PREFIX);
-            store.add_report(
+            let reference = serde_json::from_value::<Ref>(event["ref"].clone()).ok();
+            store.add_report_caused_by(
                 worker,
                 tendly_persistence::NewReport {
                     state: ReportState::Progress,
@@ -848,6 +869,7 @@ pub(crate) async fn report_permission(state: &AppState, session: SessionId, even
                     detail: Some(&detail),
                     question: None,
                 },
+                reference.as_ref(),
             )?;
             Ok(())
         }
@@ -876,6 +898,7 @@ enum DetailField {
     Task,
     AcceptanceOutput,
     Report,
+    DeliveryReport,
     Acceptance,
     Details,
 }
@@ -951,7 +974,7 @@ fn acceptance_outcomes(conditions: &[Acceptance]) -> Value {
 
 fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
     let mut row = json!({
-        "id": ticket.id, "requirement_id": ticket.requirement_id,
+        "id": ticket.id, "ref": Ref::uuid(RefKind::Ticket, ticket.id), "requirement_id": ticket.requirement_id,
         "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
         "provider": ticket.provider, "endpoint_id": ticket.endpoint_id,
         "model": ticket.model, "session_id": ticket.session_id,
@@ -962,7 +985,8 @@ fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
     }
     if let Some(report) = report {
         row["last_report"] = json!({
-            "id": report.id, "session_id": report.session_id, "state": report.state,
+            "id": report.id, "ref": Ref::report(report.id), "session_id": report.session_id,
+            "superseded": Some(report.session_id) != ticket.session_id, "state": report.state,
             "summary": preview(report.summary.lines().next().unwrap_or_default()),
         });
     }
@@ -1041,7 +1065,7 @@ async fn brain_list(
         summary.remove("critical_path");
         summary.remove("off_path");
         let mut row = json!({
-            "id": id, "brain_session_id": brain, "title": requirement.title,
+            "id": id, "ref": Ref::uuid(RefKind::Requirement, id), "brain_session_id": brain, "title": requirement.title,
             "status": requirement.status, "priority": requirement.priority,
             "progress": progress, "tickets": [],
             "cancelled_count": tickets.iter().filter(|ticket| !live(ticket)).count(),
@@ -1166,6 +1190,11 @@ async fn brain_get(
                         selected.ok_or_else(|| ApiError::bad("report requires ticket_id"))?;
                     view["report"] = json!(latest_ticket_report(state, ticket).await?);
                 }
+                DetailField::DeliveryReport => {
+                    let ticket = selected
+                        .ok_or_else(|| ApiError::bad("delivery_report requires ticket_id"))?;
+                    view["delivery_report"] = json!(ticket_handoff_report(state, ticket).await?);
+                }
                 DetailField::Acceptance => view["acceptance"] = json!(conditions),
                 DetailField::AcceptanceOutput => {
                     view["acceptance_output"] = json!(
@@ -1190,6 +1219,7 @@ async fn brain_get(
     }
 
     let mut header = json!(requirement);
+    header["ref"] = json!(Ref::uuid(RefKind::Requirement, id));
     header["goal"] = json!(preview(&requirement.goal));
     header["goal_chars"] = json!(requirement.goal.chars().count());
     header["acceptance"] = acceptance_preview(&requirement.acceptance);
@@ -1263,6 +1293,23 @@ pub(crate) async fn save_ticket(state: &AppState, mut ticket: Ticket) -> Result<
     Ok(saved)
 }
 
+async fn ticket_handoff_report(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<Option<AgentReport>, ApiError> {
+    let (id, stage, session) = (ticket.id, ticket.stage, ticket.session_id);
+    db(state, move |store| {
+        if stage == TicketStage::Delivered {
+            store.delivery_report(id)
+        } else if let Some(session) = session {
+            store.last_report_in_state(session, tendly_domain::ReportState::Ready)
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+}
+
 async fn save_requirement(
     state: &AppState,
     mut requirement: Requirement,
@@ -1290,6 +1337,7 @@ async fn settle(state: &AppState, id: RequirementId) -> Result<(), ApiError> {
         crate::scheduler::notify_brain(
             state,
             requirement.brain_session_id,
+            Ref::uuid(RefKind::Requirement, id),
             format!(
                 "\n- Requirement \"{}\" ({}): all tickets delivered and acceptance complete.",
                 requirement.title, requirement.id
@@ -1361,6 +1409,29 @@ async fn brain_call(
             _ => Err(ApiError::bad("cancel takes ticket_id or requirement_id")),
         };
     }
+    if let Call::Accept {
+        ticket_id,
+        report_id,
+    } = call
+    {
+        let requirement = {
+            let _change = CHANGES.lock().await;
+            let ticket = ticket_record(state, ticket_id).await?;
+            owned(state, brain, ticket.requirement_id).await?;
+            ensure_review(&ticket)?;
+            if !ticket_conditions_met(&ticket) {
+                return Err(ApiError::conflict(
+                    "All ticket acceptance conditions must be met",
+                ));
+            }
+            let requirement = ticket.requirement_id;
+            confirm_ticket_report(state, ticket, Some(report_id)).await?;
+            settle(state, requirement).await?;
+            requirement
+        };
+        maybe_evaluate_requirement(state, requirement).await?;
+        return Ok(json!({ "accepted": ticket_id, "report_id": report_id, "stage": "delivered" }));
+    }
     let _change = CHANGES.lock().await;
     match call {
         Call::Plan {
@@ -1423,10 +1494,16 @@ async fn brain_call(
             )
         }
         Call::Cancel { .. } => Err(ApiError::internal("cancel is handled before the lock")),
+        Call::Accept { .. } => Err(ApiError::internal("accept is handled before the lock")),
         Call::List {
             include_done,
             offset,
         } => brain_list(state, brain, include_done, offset).await,
+        Call::Object {
+            reference,
+            detail,
+            events,
+        } => object_view(state, brain, reference, detail, events).await,
         Call::Get {
             requirement_id,
             ticket_id,
@@ -1612,7 +1689,18 @@ async fn update(
     }
     let acceptance_changed = changes.acceptance.is_some();
     if let Some(acceptance) = changes.acceptance {
-        ticket.acceptance = conditions(Some(acceptance), Vec::new())?;
+        let mut revised = conditions(Some(acceptance), Vec::new())?;
+        let mut prior = std::mem::take(&mut ticket.acceptance);
+        for condition in &mut revised {
+            if let Some(index) = prior.iter().position(|previous| {
+                previous.label == condition.label
+                    && previous.check == condition.check
+                    && previous.workspace == condition.workspace
+            }) {
+                condition.id = prior.swap_remove(index).id;
+            }
+        }
+        ticket.acceptance = revised;
     }
     if changes.review.is_some() {
         ticket.review = changes.review;
@@ -1957,9 +2045,72 @@ pub fn routes() -> Router<AppState> {
         .route("/api/orchestrator/brains/{id}/impact", get(brain_impact))
         .route("/api/orchestrator/brain-exposure", get(brain_exposure))
         .route(
+            "/api/orchestrator/brains/{id}/objects/{reference}",
+            get(get_object),
+        )
+        .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
         )
+}
+
+#[derive(Deserialize)]
+struct ObjectQuery {
+    #[serde(default)]
+    detail: bool,
+    #[serde(default)]
+    events: usize,
+}
+
+async fn get_object(
+    State(state): State<AppState>,
+    Path((brain, reference)): Path<(SessionId, String)>,
+    Query(query): Query<ObjectQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let reference = reference.parse::<Ref>().map_err(ApiError::bad)?;
+    Ok(Json(
+        object_view(&state, brain, reference, query.detail, query.events).await?,
+    ))
+}
+
+async fn object_view(
+    state: &AppState,
+    brain: SessionId,
+    reference: Ref,
+    detail: bool,
+    events: usize,
+) -> Result<Value, ApiError> {
+    let view = db(state, move |store| {
+        if !store.object_owned_by(&reference, brain)? {
+            return Ok(None);
+        }
+        let Some(object) = store.object(&reference)? else {
+            return Ok(None);
+        };
+        let mut result = json!({"object": object});
+        if detail {
+            result["event"] = json!(store.object_event(&reference)?);
+            if reference.kind == RefKind::Message {
+                result["message"] = json!(store.message_status(&reference)?);
+            } else if reference.kind == RefKind::Report
+                && let Ok(id) = reference.id.parse::<i64>()
+            {
+                result["report"] = json!(store.report(id)?);
+            }
+        }
+        if events != 0 {
+            let mut envelopes = store.object_events(&reference, events)?;
+            // Request larger payloads by their exact event reference.
+            for event in &mut envelopes {
+                event.payload = Value::Null;
+            }
+            result["events"] = json!(envelopes);
+        }
+        Ok(Some(result))
+    })
+    .await?
+    .ok_or_else(|| ApiError::missing("Object"))?;
+    Ok(view)
 }
 
 #[derive(Deserialize)]
@@ -2266,23 +2417,34 @@ async fn restart(
     next.model = model.clone();
     next.effort = effort.clone();
     let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
-    let mut prompt = crate::scheduler::task_message(
-        &requirement,
-        &next,
-        &crate::scheduler::task_context(state, &requirement, &next).await?,
-    );
-    prompt.push_str(&format!(
+    let continuation = format!(
         "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
-        reason.as_deref().map(|reason| format!(" ({reason})")).unwrap_or_default(),
-        match (&reused, previous.as_ref().and_then(|old| old.checkout_path.as_ref())) {
+        reason
+            .as_deref()
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default(),
+        match (
+            &reused,
+            previous.as_ref().and_then(|old| old.checkout_path.as_ref())
+        ) {
             (Some(reused), _) => format!(
                 "Its work is in this checkout, {}{}.",
                 reused.path,
-                reused.branch.as_deref().map(|branch| format!(" on branch {branch}")).unwrap_or_default()
+                reused
+                    .branch
+                    .as_deref()
+                    .map(|branch| format!(" on branch {branch}"))
+                    .unwrap_or_default()
             ),
             _ => "Its work, if any, is in this directory.".to_owned(),
         }
-    ));
+    );
+    let prompt = crate::scheduler::task_message(
+        &requirement,
+        &next,
+        &crate::scheduler::task_context(state, &requirement, &next).await?,
+        &continuation,
+    );
     let start = crate::agent_sessions::Start {
         provider,
         prompt,
@@ -2389,6 +2551,7 @@ async fn release_hold(Path(id): Path<Uuid>) -> Json<Value> {
 #[serde(deny_unknown_fields)]
 struct CheckInput {
     met: bool,
+    report_id: Option<i64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2397,13 +2560,18 @@ struct AcceptInput {
     /// Override any unmet automated/review conditions as manually passed by the person.
     #[serde(default)]
     force: bool,
+    report_id: Option<i64>,
 }
 
 /// `{"met": false}` takes a tick back; no body, or `null`, sets it.
-fn met_from(body: &[u8]) -> Result<bool, ApiError> {
+fn check_from(body: &[u8]) -> Result<CheckInput, ApiError> {
+    let default = || CheckInput {
+        met: true,
+        report_id: None,
+    };
     match serde_json::from_slice::<Option<CheckInput>>(body) {
-        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(true),
-        Ok(input) => Ok(input.is_none_or(|input| input.met)),
+        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(default()),
+        Ok(input) => Ok(input.unwrap_or_else(default)),
         Err(error) => Err(ApiError::bad(error.to_string())),
     }
 }
@@ -2449,7 +2617,7 @@ async fn check_requirement(
 ) -> Result<Json<Value>, ApiError> {
     {
         let _change = CHANGES.lock().await;
-        let met = met_from(&body)?;
+        let met = check_from(&body)?.met;
         let (mut requirement, _) = load(&state, id).await?;
         tick(&mut requirement.acceptance, index, met)?;
         save_requirement(&state, requirement).await?;
@@ -2467,12 +2635,16 @@ async fn check_ticket(
 ) -> Result<Json<Value>, ApiError> {
     let (requirement, delivered) = {
         let _change = CHANGES.lock().await;
-        let met = met_from(&body)?;
+        let input = check_from(&body)?;
         let mut ticket = ticket_record(&state, id).await?;
-        tick(&mut ticket.acceptance, index, met)?;
+        tick(&mut ticket.acceptance, index, input.met)?;
         let requirement = ticket.requirement_id;
-        let ticket = save_ticket(&state, ticket).await?;
-        let delivered = deliver_if_met(&state, ticket).await?;
+        let delivered = if input.met && ticket.stage == TicketStage::Review {
+            confirm_ticket_report(&state, ticket, input.report_id).await?
+        } else {
+            save_ticket(&state, ticket).await?;
+            false
+        };
         if delivered {
             settle(&state, requirement).await?;
         }
@@ -2498,12 +2670,7 @@ async fn accept(
     let (requirement, needs_eval, delivered) = {
         let _change = CHANGES.lock().await;
         let mut ticket = ticket_record(&state, id).await?;
-        if ticket.stage != TicketStage::Review {
-            return Err(ApiError::conflict(format!(
-                "Ticket {} is not waiting for acceptance",
-                ticket.key
-            )));
-        }
+        ensure_review(&ticket)?;
         let now = Utc::now();
         for condition in &mut ticket.acceptance {
             if (!condition.met || condition.status == AcceptanceStatus::Skipped)
@@ -2520,10 +2687,7 @@ async fn accept(
             }
         }
         let requirement = ticket.requirement_id;
-        let ticket = save_ticket(&state, ticket).await?;
-        let delivered = deliver_if_met(&state, ticket.clone()).await?;
-        let needs_eval = !delivered
-            && !input.force
+        let needs_eval = !input.force
             && ticket.acceptance.iter().any(|c| {
                 !c.met
                     && matches!(
@@ -2531,6 +2695,7 @@ async fn accept(
                         AcceptanceCheck::File { .. } | AcceptanceCheck::Command { .. }
                     )
             });
+        let delivered = confirm_ticket_report(&state, ticket, input.report_id).await?;
         if delivered {
             settle(&state, requirement).await?;
         }
@@ -2615,18 +2780,58 @@ pub(crate) async fn condition_met(state: &AppState, ticket: Ticket) -> Result<()
     Ok(())
 }
 
+fn ticket_conditions_met(ticket: &Ticket) -> bool {
+    ticket
+        .acceptance
+        .iter()
+        .all(|condition| condition.met && condition.status != AcceptanceStatus::Skipped)
+}
+
 async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, ApiError> {
-    if ticket.stage == TicketStage::Review
-        && ticket
-            .acceptance
-            .iter()
-            .all(|c| c.met && c.status != AcceptanceStatus::Skipped)
-    {
+    if ticket.stage == TicketStage::Review && ticket_conditions_met(&ticket) {
         ticket.stage = TicketStage::Delivered;
-        save_ticket(state, ticket).await?;
-        return Ok(true);
+        ticket.updated_at = Utc::now();
+        return db(state, move |store| {
+            store.update_ticket_with_report(&ticket, None)
+        })
+        .await;
     }
     Ok(false)
+}
+
+fn ensure_review(ticket: &Ticket) -> Result<(), ApiError> {
+    if ticket.stage == TicketStage::Review {
+        Ok(())
+    } else {
+        Err(ApiError::conflict(format!(
+            "Ticket {} is not waiting for acceptance",
+            ticket.key
+        )))
+    }
+}
+
+/// Write the person's condition changes and the report ID together, including
+/// the stage transition if this is the last condition.
+async fn confirm_ticket_report(
+    state: &AppState,
+    mut ticket: Ticket,
+    report_id: Option<i64>,
+) -> Result<bool, ApiError> {
+    let delivered = ticket_conditions_met(&ticket);
+    if delivered {
+        ticket.stage = TicketStage::Delivered;
+    }
+    ticket.updated_at = Utc::now();
+    let updated = db(state, move |store| {
+        store.update_ticket_with_report(&ticket, Some(report_id))
+    })
+    .await?;
+    if !updated {
+        return Err(ApiError::conflict(
+            "The ready report changed. Refresh the ticket and review the latest report before accepting.",
+        ));
+    }
+    Ok(delivered)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2971,16 +3176,59 @@ fn check_detail(check: &AcceptanceCheck) -> String {
     }
 }
 
-/// Evaluate automated (`file` and `command`) acceptance conditions on a ticket.
-/// `file` checks run synchronously; `command` checks run in a background task
-/// so HTTP handlers and MCP calls never block. At most one command runner runs
-/// concurrently per ticket.
-pub async fn evaluate_ticket(
+#[derive(Clone, Copy)]
+struct CheckedReport {
+    session: Option<SessionId>,
+    ready: Option<i64>,
+}
+
+impl CheckedReport {
+    async fn capture(state: &AppState, ticket: &Ticket) -> Result<Self, ApiError> {
+        Ok(Self {
+            session: ticket.session_id,
+            ready: ticket_handoff_report(state, ticket)
+                .await?
+                .map(|report| report.id),
+        })
+    }
+
+    async fn save(
+        self,
+        state: &AppState,
+        mut ticket: Ticket,
+        deliver: bool,
+    ) -> Result<Option<bool>, ApiError> {
+        if ticket.session_id != self.session {
+            return Ok(None);
+        }
+        if deliver && ticket.stage == TicketStage::Review && ticket_conditions_met(&ticket) {
+            ticket.stage = TicketStage::Delivered;
+        }
+        ticket.updated_at = Utc::now();
+        db(state, move |store| {
+            store.update_ticket_for_check(&ticket, self.ready)
+        })
+        .await
+    }
+}
+
+/// Run file checks before returning and command checks in the background.
+/// A stale round can call back into this entry point after releasing its claim.
+pub fn evaluate_ticket(
+    state: &AppState,
+    ticket_id: TicketId,
+    recheck_all: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + Send + '_>> {
+    Box::pin(evaluate_ticket_round(state, ticket_id, recheck_all))
+}
+
+async fn evaluate_ticket_round(
     state: &AppState,
     ticket_id: TicketId,
     recheck_all: bool,
 ) -> Result<(), ApiError> {
-    let (ticket, requirement, file_targets, cmd_targets) = {
+    let target = CheckTarget::Ticket(ticket_id);
+    let (ticket, requirement, checked, file_targets, cmd_targets, guard) = {
         let _change = CHANGES.lock().await;
         let Some(ticket) = db(state, move |store| store.ticket(ticket_id)).await? else {
             return Ok(());
@@ -2995,6 +3243,11 @@ pub async fn evaluate_ticket(
         {
             return Ok(());
         }
+        if !try_claim_check(target) {
+            return Ok(());
+        }
+        let guard = CheckGuard(target);
+        let checked = CheckedReport::capture(state, &ticket).await?;
         let mut files = Vec::new();
         let mut cmds = Vec::new();
         for (index, condition) in ticket.acceptance.iter().enumerate() {
@@ -3015,15 +3268,28 @@ pub async fn evaluate_ticket(
                 AcceptanceCheck::Person | AcceptanceCheck::Review => {}
             }
         }
-        if files.is_empty() && cmds.is_empty() {
-            let delivered = deliver_if_met(state, ticket).await?;
-            if delivered {
+        (ticket, requirement, checked, files, cmds, guard)
+    };
+
+    if file_targets.is_empty() && cmd_targets.is_empty() {
+        let result = {
+            let _change = CHANGES.lock().await;
+            let current = ticket_record(state, ticket_id).await?;
+            if current.stage != TicketStage::Review || !ticket_conditions_met(&current) {
+                return Ok(());
+            }
+            let result = checked.save(state, current, true).await?;
+            if result == Some(true) {
                 settle(state, requirement.id).await?;
             }
-            return Ok(());
+            result
+        };
+        drop(guard);
+        if result.is_none() {
+            return evaluate_ticket(state, ticket_id, true).await;
         }
-        (ticket, requirement, files, cmds)
-    };
+        return Ok(());
+    }
 
     let ctx = match ticket_check_context(state, &ticket).await {
         Ok(ctx) => ctx,
@@ -3053,7 +3319,12 @@ pub async fn evaluate_ticket(
                     cond.output = Some(error.message.clone());
                 }
             }
-            save_ticket(state, current).await?;
+            let saved = checked.save(state, current, false).await?;
+            drop(_change);
+            drop(guard);
+            if saved.is_none() {
+                return evaluate_ticket(state, ticket_id, true).await;
+            }
             return Ok(());
         }
     };
@@ -3075,7 +3346,7 @@ pub async fn evaluate_ticket(
         .map_err(ApiError::internal)?
     };
 
-    let (delivered, spawn_commands, file_failures) = {
+    let (saved, spawn_commands, file_failures) = {
         let _change = CHANGES.lock().await;
         let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await? else {
             return Ok(());
@@ -3113,42 +3384,34 @@ pub async fn evaluate_ticket(
             }
         }
         let mut to_spawn: Vec<(usize, String)> = Vec::new();
-        if !cmd_targets.is_empty() && try_claim_check(CheckTarget::Ticket(ticket_id)) {
-            for (index, run) in cmd_targets {
-                if let Some(cond) = current.acceptance.get_mut(index)
-                    && !cond.manual
-                {
-                    if recheck_all {
-                        cond.met = false;
-                        cond.met_at = None;
-                    }
-                    // A new round: the verifier may ask for reruns again.
-                    cond.reruns = 0;
-                    cond.status = AcceptanceStatus::Running;
-                    to_spawn.push((index, run));
-                }
-            }
-            if to_spawn.is_empty() {
-                release_check(CheckTarget::Ticket(ticket_id));
+        for (index, run) in cmd_targets {
+            if let Some(cond) = current.acceptance.get_mut(index)
+                && !cond.manual
+            {
+                cond.met = false;
+                cond.met_at = None;
+                // A new round: the verifier may ask for reruns again.
+                cond.reruns = 0;
+                cond.status = AcceptanceStatus::Running;
+                to_spawn.push((index, run));
             }
         }
-        let saved = save_ticket(state, current).await?;
-        let delivered = if to_spawn.is_empty() {
-            let delivered = deliver_if_met(state, saved).await?;
-            if delivered {
-                settle(state, requirement.id).await?;
-            }
-            delivered
-        } else {
-            false
-        };
-        (delivered, to_spawn, failed_files)
+        let saved = checked.save(state, current, to_spawn.is_empty()).await?;
+        if saved == Some(true) {
+            settle(state, requirement.id).await?;
+        }
+        (saved, to_spawn, failed_files)
+    };
+    let Some(delivered) = saved else {
+        drop(guard);
+        return evaluate_ticket(state, ticket_id, true).await;
     };
 
-    if !file_failures.is_empty() {
+    if spawn_commands.is_empty() && !file_failures.is_empty() {
         crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
             id: 0,
             brain_session_id: requirement.brain_session_id,
+            requirement_id: requirement.id,
             ticket_id: Some(ticket.id),
             key: Some(ticket.key.clone()),
             title: ticket.title.clone(),
@@ -3171,27 +3434,18 @@ pub async fn evaluate_ticket(
         let ticket_title = ticket.title.clone();
         let ticket_provider = ticket.provider;
         tokio::spawn(async move {
-            let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
-            let mut failed_commands = Vec::new();
+            let mut results = Vec::new();
             for (index, run) in spawn_commands {
-                match run_and_record(&state, ticket_id, &ctx, index, &run).await {
-                    None => return,
-                    Some(false) => failed_commands.push(index),
-                    Some(true) => {}
-                }
+                let timeout = crate::scheduler::check_timeout(&state);
+                let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
+                results.push((index, passed, output));
             }
+            let result = record_command_results(&state, ticket_id, checked, results).await;
             drop(guard);
-            let delivered = {
-                let _change = CHANGES.lock().await;
-                let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
-                else {
-                    return;
-                };
-                let delivered = deliver_if_met(&state, current).await.unwrap_or(false);
-                if delivered {
-                    let _ = settle(&state, requirement_id).await;
-                }
-                delivered
+            let Ok(result) = result else { return };
+            let Some((delivered, failed_commands)) = result else {
+                let _ = evaluate_ticket(&state, ticket_id, true).await;
+                return;
             };
             if delivered {
                 let _ = maybe_evaluate_requirement(&state, requirement_id).await;
@@ -3205,6 +3459,7 @@ pub async fn evaluate_ticket(
                     crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
                         id: 0,
                         brain_session_id: brain_id,
+                        requirement_id,
                         ticket_id: Some(ticket_id),
                         key: Some(ticket_key),
                         title: ticket_title,
@@ -3220,45 +3475,45 @@ pub async fn evaluate_ticket(
     Ok(())
 }
 
-/// Run one command condition of a ticket and record what its exit code says,
-/// as Tendly decided it. `None` when the ticket closed meanwhile; the
-/// person's own decision on the condition stands over the result.
-async fn run_and_record(
+/// Apply the round's results and any delivery in a single report-guarded
+/// write. A person may have decided one of the conditions during the run.
+async fn record_command_results(
     state: &AppState,
     ticket_id: TicketId,
-    ctx: &CheckContext,
-    index: usize,
-    run: &str,
-) -> Option<bool> {
-    let timeout = crate::scheduler::check_timeout(state);
-    let (passed, output) = run_shell_check(run, ctx, timeout).await;
+    checked: CheckedReport,
+    results: Vec<(usize, bool, Option<String>)>,
+) -> Result<Option<(bool, Vec<usize>)>, ApiError> {
     let _change = CHANGES.lock().await;
-    let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await else {
-        return None;
+    let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await? else {
+        return Ok(None);
     };
-    if matches!(
-        current.stage,
-        TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
-    ) {
-        return None;
-    }
+    let requirement_id = current.requirement_id;
     let now = Utc::now();
-    let cond = current.acceptance.get_mut(index)?;
-    if cond.manual {
-        return Some(cond.met);
+    let mut failed = Vec::new();
+    for (index, passed, output) in results {
+        if let Some(cond) = current.acceptance.get_mut(index)
+            && !cond.manual
+        {
+            cond.met = passed;
+            cond.met_at = passed.then_some(now);
+            cond.status = if passed {
+                AcceptanceStatus::Passed
+            } else {
+                AcceptanceStatus::Failed
+            };
+            cond.checked_at = Some(now);
+            cond.judged_by = Some(Judge::Tendly);
+            cond.output = output;
+            if !passed {
+                failed.push(index);
+            }
+        }
     }
-    cond.met = passed;
-    cond.met_at = passed.then_some(now);
-    cond.status = if passed {
-        AcceptanceStatus::Passed
-    } else {
-        AcceptanceStatus::Failed
-    };
-    cond.checked_at = Some(now);
-    cond.judged_by = Some(Judge::Tendly);
-    cond.output = output;
-    let _ = save_ticket(state, current).await;
-    Some(passed)
+    let delivered = checked.save(state, current, true).await?;
+    if delivered == Some(true) {
+        settle(state, requirement_id).await?;
+    }
+    Ok(delivered.map(|delivered| (delivered, failed)))
 }
 
 /// The item a failed condition is reported to the brain as, with what the
@@ -3290,55 +3545,62 @@ pub(crate) async fn rerun_command(
     ticket_id: TicketId,
     index: usize,
 ) -> Result<(), ApiError> {
-    let ticket = ticket_record(state, ticket_id).await?;
-    let run = match ticket.acceptance.get(index) {
-        Some(Acceptance {
-            check: AcceptanceCheck::Command { run },
-            run_as,
-            ..
-        }) => run_as.clone().unwrap_or_else(|| run.clone()),
-        _ => return Err(ApiError::bad("That condition is not a command")),
-    };
-    let ctx = ticket_check_context(state, &ticket).await?;
-    if !try_claim_check(CheckTarget::Ticket(ticket_id)) {
+    let target = CheckTarget::Ticket(ticket_id);
+    if !try_claim_check(target) {
         return Err(ApiError::conflict(
             "This ticket's checks are running now; call again when they finish",
         ));
     }
-    let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
-    {
+    let guard = CheckGuard(target);
+    let (ticket, checked, run) = {
         let _change = CHANGES.lock().await;
+        let ticket = ticket_record(state, ticket_id).await?;
+        ensure_review(&ticket)?;
+        let run = match ticket.acceptance.get(index) {
+            Some(Acceptance {
+                check: AcceptanceCheck::Command { run },
+                run_as,
+                ..
+            }) => run_as.clone().unwrap_or_else(|| run.clone()),
+            _ => return Err(ApiError::bad("That condition is not a command")),
+        };
+        let checked = CheckedReport::capture(state, &ticket).await?;
+        (ticket, checked, run)
+    };
+    let ctx = ticket_check_context(state, &ticket).await?;
+    {
+        let change = CHANGES.lock().await;
         let mut current = ticket_record(state, ticket_id).await?;
+        ensure_review(&current)?;
         if let Some(cond) = current.acceptance.get_mut(index) {
             cond.status = AcceptanceStatus::Running;
         }
-        save_ticket(state, current).await?;
+        let saved = checked.save(state, current, false).await?;
+        if saved.is_none() {
+            drop(change);
+            drop(guard);
+            return evaluate_ticket(state, ticket_id, true).await;
+        }
     }
     let state = state.clone();
     let requirement_id = ticket.requirement_id;
     tokio::spawn(async move {
-        let result = run_and_record(&state, ticket_id, &ctx, index, &run).await;
+        let timeout = crate::scheduler::check_timeout(&state);
+        let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
+        let result =
+            record_command_results(&state, ticket_id, checked, vec![(index, passed, output)]).await;
         drop(guard);
         match result {
-            None => {}
-            Some(true) => {
-                let delivered = {
-                    let _change = CHANGES.lock().await;
-                    let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
-                    else {
-                        return;
-                    };
-                    let delivered = deliver_if_met(&state, current).await.unwrap_or(false);
-                    if delivered {
-                        let _ = settle(&state, requirement_id).await;
-                    }
-                    delivered
-                };
-                if delivered {
-                    let _ = maybe_evaluate_requirement(&state, requirement_id).await;
-                }
+            Ok(None) => {
+                let _ = evaluate_ticket(&state, ticket_id, true).await;
             }
-            Some(false) => crate::verifier::rerun_failed(&state, ticket_id, index).await,
+            Ok(Some((true, _))) => {
+                let _ = maybe_evaluate_requirement(&state, requirement_id).await;
+            }
+            Ok(Some((false, failed))) if !failed.is_empty() => {
+                crate::verifier::rerun_failed(&state, ticket_id, index).await;
+            }
+            _ => {}
         }
         crate::scheduler::wake();
     });
@@ -3484,6 +3746,7 @@ pub async fn evaluate_requirement(
         crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
             id: 0,
             brain_session_id: requirement.brain_session_id,
+            requirement_id: requirement.id,
             ticket_id: None,
             key: None,
             title: requirement.title.clone(),
@@ -3548,6 +3811,7 @@ pub async fn evaluate_requirement(
                 crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
                     id: 0,
                     brain_session_id: brain_id,
+                    requirement_id,
                     ticket_id: None,
                     key: None,
                     title,

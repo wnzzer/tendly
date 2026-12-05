@@ -51,6 +51,7 @@ fn a_plan_round_trips_and_its_tickets_keep_their_order() {
         priority: 1,
         status: RequirementStatus::Draft,
         acceptance: vec![Acceptance {
+            id: Uuid::new_v4(),
             workspace: None,
             label: "Tests pass".to_owned(),
             check: AcceptanceCheck::Command {
@@ -183,6 +184,151 @@ fn report(
             },
         )
         .unwrap()
+}
+
+#[test]
+fn upgrading_a_delivery_with_a_rewritten_timestamp_leaves_its_report_missing() {
+    let fixture = TempProfileDatabase::new();
+    let id = {
+        let store = Store::open(&fixture.path).unwrap();
+        let (_, _, ticket, worker) = brain_fixture(&store, "A");
+        let accepted = report(&store, worker.id, ReportState::Ready, "v2", None);
+        let follow_up = report(&store, worker.id, ReportState::Ready, "v3", None);
+        let connection = store.connection.lock().unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE tickets DROP COLUMN delivery_report_id; PRAGMA user_version=36;",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE tickets SET stage='delivered', updated_at=?2 WHERE id=?1",
+                params![ticket.id.to_string(), accepted.created_at.to_rfc3339()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE tickets SET updated_at=?2 WHERE id=?1",
+                params![ticket.id.to_string(), follow_up.created_at.to_rfc3339()],
+            )
+            .unwrap();
+        ticket.id
+    };
+
+    let store = Store::open(&fixture.path).unwrap();
+    let mut ticket = store.ticket(id).unwrap().unwrap();
+    assert_eq!(ticket.stage, TicketStage::Delivered);
+    assert!(store.delivery_report(id).unwrap().is_none());
+    ticket.updated_at = Utc::now();
+    store.update_ticket(&ticket).unwrap();
+    assert!(store.delivery_report(id).unwrap().is_none());
+}
+
+#[test]
+fn upgrades_both_orders_of_0037_and_0038_without_rewriting_deliveries() {
+    for version in [36, 37, 38] {
+        let store = Store::open(":memory:").unwrap();
+        let (_, _, mut ticket, worker) = brain_fixture(&store, "A");
+        let ready = report(&store, worker.id, ReportState::Ready, "Accepted", None);
+        ticket.stage = TicketStage::Review;
+        store.update_ticket(&ticket).unwrap();
+        ticket.stage = TicketStage::Delivered;
+        assert!(
+            store
+                .update_ticket_with_report(&ticket, Some(Some(ready.id)))
+                .unwrap()
+        );
+        report(&store, worker.id, ReportState::Ready, "Follow-up", None);
+        let connection = store.connection.into_inner().unwrap();
+        connection
+            .execute_batch("ALTER TABLE tickets DROP COLUMN review_report_confirmed;")
+            .unwrap();
+        if version != 38 {
+            connection
+                .execute_batch("ALTER TABLE tickets DROP COLUMN delivery_report_id;")
+                .unwrap();
+        }
+        if version != 37 {
+            let s9 = include_str!("../../../../migrations/0037_orchestration_refs.sql");
+            for line in s9
+                .lines()
+                .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
+            {
+                let trigger = line.split_whitespace().next().unwrap();
+                connection
+                    .execute_batch(&format!("DROP TRIGGER {trigger};"))
+                    .unwrap();
+            }
+            connection
+                .execute_batch(
+                    "DROP VIEW orchestration_worker_sessions;
+                     DROP TABLE routed_messages;
+                     DROP TABLE native_approval_refs;
+                     DROP TABLE orchestration_events;
+                     DROP TABLE orchestration_objects;",
+                )
+                .unwrap();
+        }
+        connection
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        let mut connection = connection;
+        for _ in 0..2 {
+            let store = Store::open_connection(connection).unwrap();
+            assert_eq!(
+                store
+                    .object(&tendly_domain::Ref::uuid(
+                        tendly_domain::RefKind::Ticket,
+                        ticket.id
+                    ))
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "delivered",
+            );
+            assert_eq!(
+                store
+                    .delivery_report(ticket.id)
+                    .unwrap()
+                    .map(|report| report.id),
+                (version == 38).then_some(ready.id),
+            );
+            connection = store.connection.into_inner().unwrap();
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                38,
+            );
+        }
+    }
+}
+
+#[test]
+fn automatic_delivery_does_not_replace_a_confirmed_review_report() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, mut ticket, worker) = brain_fixture(&store, "A");
+    ticket.stage = TicketStage::Review;
+    store.update_ticket(&ticket).unwrap();
+    let v2 = report(&store, worker.id, ReportState::Ready, "v2", None);
+    assert!(
+        store
+            .update_ticket_with_report(&ticket, Some(Some(v2.id)))
+            .unwrap()
+    );
+    let v3 = report(&store, worker.id, ReportState::Ready, "v3", None);
+    ticket.stage = TicketStage::Delivered;
+    assert!(!store.update_ticket_with_report(&ticket, None).unwrap());
+    assert_eq!(
+        store.ticket(ticket.id).unwrap().unwrap().stage,
+        TicketStage::Review
+    );
+    assert!(
+        store
+            .update_ticket_with_report(&ticket, Some(Some(v3.id)))
+            .unwrap()
+    );
+    assert_eq!(store.delivery_report(ticket.id).unwrap().unwrap().id, v3.id);
 }
 
 #[test]
@@ -369,4 +515,395 @@ fn delivery_cursor_survives_reopening_and_undelivered_reports_are_not_lost() {
     assert_eq!(store.ticket(ticket.id).unwrap().unwrap().id, ticket.id);
     drop(store);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn ref_preview_upgrade_keeps_pending_messages_and_events() {
+    use tendly_domain::{Ref, RefEnvelope};
+
+    let fixture = TempProfileDatabase::new();
+    let message = MessageRoute {
+        id: Uuid::new_v4(),
+        refs: RefEnvelope {
+            target_ref: Ref::system(),
+            source_ref: Ref::person(),
+            caused_by: None,
+            supersedes: None,
+        },
+        requested_session: None,
+        allow_delivered_worker: false,
+        steer: false,
+        text: "Still waiting in the REF preview".into(),
+        revision: None,
+    };
+    let ack = serde_json::json!({"message_id": message.id, "delivery": "parked"});
+    let event;
+    {
+        let store = Store::open(&fixture.path).unwrap();
+        assert!(matches!(
+            store.enqueue_message(&message, &ack, &[], None).unwrap(),
+            RouteSubmission::New
+        ));
+        event = store.object_event(&message.reference()).unwrap().unwrap();
+        // The published REF preview installed the same S9 schema as 0037.
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .pragma_update(None, "user_version", 35)
+            .unwrap();
+    }
+    let store = Store::open(&fixture.path).unwrap();
+    let pending = store.pending_messages(None, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, message.id);
+    assert_eq!(pending[0].text, message.text);
+    let reference = message.reference();
+    assert_eq!(
+        store.object_event(&reference).unwrap().unwrap().event_id,
+        event.event_id
+    );
+    assert!(matches!(
+        store.enqueue_message(&message, &ack, &[], None).unwrap(),
+        RouteSubmission::Duplicate(saved) if saved == ack
+    ));
+    assert_eq!(
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        crate::migrations::SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn incomplete_ref_preview_rolls_back_and_keeps_the_old_version() {
+    for (change, missing) in [
+        ("DROP TABLE routed_messages", "routed_messages"),
+        ("DROP TABLE orchestration_objects", "orchestration_objects"),
+        (
+            "ALTER TABLE native_approval_refs DROP COLUMN approval_ref",
+            "approval_ref",
+        ),
+        (
+            "DROP TABLE native_approval_refs;
+             CREATE TABLE native_approval_refs (
+                 session_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                 request_event_ref TEXT NOT NULL, approval_ref TEXT NOT NULL
+             );",
+            "native_approval_refs columns",
+        ),
+        (
+            "DROP TABLE orchestration_events;
+             CREATE TABLE orchestration_events (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL,
+                 kind TEXT NOT NULL, at TEXT NOT NULL, target_ref TEXT NOT NULL,
+                 source_ref TEXT NOT NULL, caused_by TEXT, supersedes TEXT,
+                 object_ref TEXT NOT NULL, replaces TEXT,
+                 refs_derived INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE INDEX orchestration_events_target ON orchestration_events(target_ref, seq);
+             CREATE INDEX orchestration_events_object ON orchestration_events(object_ref, seq);",
+            "orchestration_events indexes",
+        ),
+        (
+            "DROP INDEX orchestration_events_target;
+             CREATE INDEX orchestration_events_target ON orchestration_events(seq, target_ref);",
+            "orchestration_events_target index columns",
+        ),
+        (
+            "DROP VIEW orchestration_worker_sessions",
+            "orchestration_worker_sessions",
+        ),
+        (
+            "DROP TRIGGER object_worker_replace",
+            "object_worker_replace",
+        ),
+    ] {
+        let fixture = TempProfileDatabase::new();
+        {
+            let store = Store::open(&fixture.path).unwrap();
+            let workspace = store.create_workspace("Repo", "/fixture").unwrap();
+            store
+                .create_session(workspace.id, ProviderKind::Codex, "Worker")
+                .unwrap();
+            let connection = store.connection.lock().unwrap();
+            connection
+                .execute("UPDATE sessions SET updated_at=''", [])
+                .unwrap();
+            connection.execute_batch(change).unwrap();
+            connection.pragma_update(None, "user_version", 36).unwrap();
+        }
+        let error = Store::open(&fixture.path)
+            .err()
+            .expect("incomplete S9 schema accepted")
+            .to_string();
+        assert!(
+            error.contains("Incomplete S9 schema for migration 0037"),
+            "{error}"
+        );
+        assert!(error.contains(missing), "{error}");
+        let connection = Connection::open(&fixture.path).unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            36
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT updated_at FROM sessions", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            ""
+        );
+    }
+}
+
+#[test]
+fn incomplete_delivery_schema_rolls_back_and_keeps_the_old_version() {
+    for (change, problem, delivery_column_count) in [
+        (
+            "ALTER TABLE tickets DROP COLUMN delivery_report_id;
+             ALTER TABLE tickets ADD COLUMN delivery_report_id INTEGER;",
+            "delivery_report_id foreign keys",
+            1,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN delivery_report_id;
+             ALTER TABLE tickets ADD COLUMN delivery_report_id INTEGER REFERENCES agent_reports(id) ON DELETE CASCADE;",
+            "delivery_report_id foreign keys",
+            1,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN review_report_confirmed;
+             ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER DEFAULT 0;",
+            "review_report_confirmed column",
+            1,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN delivery_report_id;
+             ALTER TABLE tickets DROP COLUMN review_report_confirmed;
+             ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER NOT NULL;",
+            "review_report_confirmed column",
+            0,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN review_report_confirmed;
+             ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER NOT NULL DEFAULT 1;",
+            "review_report_confirmed column",
+            1,
+        ),
+    ] {
+        let fixture = TempProfileDatabase::new();
+        {
+            let store = Store::open(&fixture.path).unwrap();
+            let workspace = store.create_workspace("Repo", "/fixture").unwrap();
+            store.create_session(workspace.id, ProviderKind::Codex, "Worker").unwrap();
+            let db = store.connection.lock().unwrap();
+            db.execute("UPDATE sessions SET updated_at=''", []).unwrap();
+            db.execute_batch(change).unwrap();
+            db.pragma_update(None, "user_version", 37).unwrap();
+        }
+        let error = Store::open(&fixture.path)
+            .err()
+            .expect("incomplete delivery schema accepted")
+            .to_string();
+        assert!(error.contains("migration 0038"), "{error}");
+        assert!(error.contains(problem), "{error}");
+        let db = Connection::open(&fixture.path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+            37
+        );
+        assert_eq!(
+            db.query_row("SELECT updated_at FROM sessions", [], |row| row.get::<_, String>(0)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_table_info('tickets') WHERE name='delivery_report_id'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ).unwrap(),
+            delivery_column_count,
+        );
+    }
+}
+
+#[test]
+fn references_survive_v36_upgrade_worker_replacement_and_deletion() {
+    use tendly_domain::{Ref, RefKind, ReportState, Restart};
+
+    let fixture = TempProfileDatabase::new();
+    let workspace_id;
+    let brain_id;
+    let requirement;
+    let mut work;
+    let first;
+    let next;
+    let report;
+    {
+        let store = Store::open(&fixture.path).unwrap();
+        let workspace = store.create_workspace("Repo", "/fixture").unwrap();
+        workspace_id = workspace.id;
+        let brain = store
+            .create_session(workspace_id, ProviderKind::Codex, "Brain")
+            .unwrap();
+        brain_id = brain.id;
+        requirement = Requirement {
+            id: Uuid::new_v4(),
+            brain_session_id: brain_id,
+            title: "Requirement".into(),
+            goal: String::new(),
+            priority: 0,
+            status: RequirementStatus::Active,
+            acceptance: vec![Acceptance::person("Delivery")],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        first = store
+            .create_session(workspace_id, ProviderKind::Codex, "First worker")
+            .unwrap()
+            .id;
+        next = store
+            .create_session(workspace_id, ProviderKind::ClaudeCode, "Replacement")
+            .unwrap()
+            .id;
+        work = ticket(&requirement, workspace_id, "A");
+        work.stage = TicketStage::Running;
+        work.session_id = Some(first);
+        store.create_plan(&requirement, &[work.clone()]).unwrap();
+        report = store
+            .add_report(
+                first,
+                NewReport {
+                    state: ReportState::Ready,
+                    summary: "Ready before replacement",
+                    detail: None,
+                    question: None,
+                },
+            )
+            .unwrap()
+            .id;
+        work.restarts.push(Restart {
+            from_session_id: Some(first),
+            from_provider: ProviderKind::Codex,
+            from_endpoint_id: None,
+            to_session_id: next,
+            to_provider: ProviderKind::ClaudeCode,
+            to_endpoint_id: None,
+            by: "person".into(),
+            reason: None,
+            at: Utc::now(),
+        });
+        work.session_id = Some(next);
+        store.update_ticket(&work).unwrap();
+
+        let connection = store.connection.lock().unwrap();
+        let triggers = {
+            let mut statement = connection.prepare(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' AND (name LIKE 'object_%' OR name LIKE 'event_%')"
+            ).unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+        for trigger in triggers {
+            connection
+                .execute_batch(&format!("DROP TRIGGER {trigger}"))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "DROP VIEW orchestration_worker_sessions;
+             DROP TABLE routed_messages;
+             DROP TABLE orchestration_events;
+             DROP TABLE orchestration_objects;
+             DROP TABLE native_approval_refs;
+             UPDATE tickets SET acceptance=json_remove(acceptance, '$[0].id');
+             UPDATE requirements SET acceptance=json_remove(acceptance, '$[0].id');
+             PRAGMA user_version=36;",
+            )
+            .unwrap();
+    }
+    let work_ref = Ref::uuid(RefKind::Ticket, work.id);
+    let old = Ref::uuid(RefKind::Session, first);
+    let replacement = Ref::uuid(RefKind::Session, next);
+    let report_ref = Ref::report(report);
+    let migrated_condition;
+    {
+        let store = Store::open(&fixture.path).unwrap();
+        let old_view = store.object(&old).unwrap().unwrap();
+        assert_eq!(old_view.state, "superseded");
+        assert_eq!(old_view.parent_ref.as_ref(), Some(&work_ref));
+        assert_eq!(old_view.workspace_id, Some(workspace_id));
+        assert_eq!(old_view.superseded_by, Some(replacement.clone()));
+        assert_eq!(
+            store.object(&replacement).unwrap().unwrap().replaces,
+            Some(old.clone())
+        );
+        assert_eq!(
+            store.object(&report_ref).unwrap().unwrap().state,
+            "superseded"
+        );
+
+        let event = store.object_event(&report_ref).unwrap().unwrap();
+        assert!(event.refs_derived);
+        assert_eq!(event.refs.target_ref, work_ref);
+        assert_eq!(event.refs.source_ref, old);
+        assert_eq!(
+            event.correlation_id,
+            Some(Ref::uuid(RefKind::Requirement, requirement.id))
+        );
+        let envelope = serde_json::to_value(event).unwrap();
+        assert_eq!(envelope.get("caused_by"), Some(&serde_json::Value::Null));
+        assert_eq!(envelope.get("supersedes"), Some(&serde_json::Value::Null));
+        assert_eq!(store.brain_inbox(brain_id).unwrap()[0].report.id, report);
+        store.mark_reports_delivered(brain_id, report).unwrap();
+        assert!(store.brain_inbox(brain_id).unwrap().is_empty());
+
+        migrated_condition = store
+            .requirement(requirement.id)
+            .unwrap()
+            .unwrap()
+            .acceptance[0]
+            .id;
+        assert!(
+            store
+                .object(&Ref::uuid(RefKind::Condition, migrated_condition))
+                .unwrap()
+                .is_some()
+        );
+        store.set_session_archived(first, true).unwrap().unwrap();
+        assert!(store.delete_session(first).unwrap());
+    }
+    let store = Store::open(&fixture.path).unwrap();
+    assert_eq!(
+        store
+            .requirement(requirement.id)
+            .unwrap()
+            .unwrap()
+            .acceptance[0]
+            .id,
+        migrated_condition
+    );
+    assert!(store.object(&old).unwrap().unwrap().tombstone);
+    assert_eq!(store.historical_ticket_id(first).unwrap(), Some(work.id));
+    assert!(store.object_event(&report_ref).unwrap().is_some());
+
+    let child = store
+        .create_session(workspace_id, ProviderKind::Codex, "Child")
+        .unwrap();
+    store.set_agent_parent(child.id, next).unwrap();
+    let child_ref = Ref::uuid(RefKind::Session, child.id);
+    assert_eq!(
+        store.object(&child_ref).unwrap().unwrap().ticket_ref,
+        Some(work_ref)
+    );
+    assert_eq!(store.historical_ticket_id(child.id).unwrap(), None);
 }

@@ -1,3 +1,4 @@
+import type { ObjectRef } from "./orchestrator";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { Attachment } from "./attachment-state";
 
@@ -818,6 +819,8 @@ export interface ChatDraft {
     state: "sending" | "unknown";
     profileId?: string | null;
     configurationRevision?: number;
+    targetRef?: ObjectRef;
+    steer?: boolean;
   };
   notice?: string;
 }

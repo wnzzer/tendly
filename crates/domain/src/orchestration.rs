@@ -102,6 +102,8 @@ pub enum AcceptanceStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acceptance {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
     pub label: String,
     /// A requirement check's workspace. Stored as an id after planning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +245,7 @@ pub struct VerifierNote {
 impl Acceptance {
     pub fn person(label: &str) -> Self {
         Acceptance {
+            id: Uuid::new_v4(),
             workspace: None,
             label: label.to_owned(),
             check: AcceptanceCheck::Person,

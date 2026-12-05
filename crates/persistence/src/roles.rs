@@ -2,7 +2,7 @@
 //! workers make about how their work stands.
 
 use super::*;
-use tendly_domain::{AgentReport, AgentRole, ReportState, WorkerTurn};
+use tendly_domain::{AgentReport, AgentRole, ReportState, TicketId, WorkerTurn};
 
 /// What a worker reports, before it is stored.
 pub struct NewReport<'a> {
@@ -70,9 +70,19 @@ impl Store {
     }
 
     pub fn add_report(&self, session: SessionId, report: NewReport<'_>) -> Result<AgentReport> {
+        self.add_report_caused_by(session, report, None)
+    }
+
+    pub fn add_report_caused_by(
+        &self,
+        session: SessionId,
+        report: NewReport<'_>,
+        cause: Option<&tendly_domain::Ref>,
+    ) -> Result<AgentReport> {
         let created_at = Utc::now();
-        let connection = self.connection.lock().expect("sqlite lock");
-        connection.execute(
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        tx.execute(
             "INSERT INTO agent_reports (session_id,state,summary,detail,question,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
             params![
                 session.to_string(),
@@ -83,8 +93,16 @@ impl Store {
                 created_at.to_rfc3339(),
             ],
         )?;
+        let id = tx.last_insert_rowid();
+        if let Some(cause) = cause {
+            tx.execute(
+                "UPDATE orchestration_events SET caused_by=?2 WHERE object_ref=?1 AND kind='report'",
+                params![tendly_domain::Ref::report(id).to_string(), cause.to_string()],
+            )?;
+        }
+        tx.commit()?;
         Ok(AgentReport {
-            id: connection.last_insert_rowid(),
+            id,
             session_id: session,
             state: report.state,
             summary: report.summary.to_owned(),
@@ -109,6 +127,14 @@ impl Store {
         Ok(reports)
     }
 
+    pub fn report(&self, id: i64) -> Result<Option<AgentReport>> {
+        self.connection.lock().expect("sqlite lock").query_row(
+            "SELECT id,state,summary,detail,question,created_at,session_id FROM agent_reports WHERE id=?1",
+            [id],
+            |row| report_row(parse_uuid(row.get(6)?)?, row),
+        ).optional()
+    }
+
     /// A session's newest report in `state`, if any: what a worker said when
     /// it handed its work over, even after later progress reports.
     pub fn last_report_in_state(
@@ -123,6 +149,21 @@ impl Store {
                 "SELECT id,state,summary,detail,question,created_at FROM agent_reports WHERE session_id=?1 AND state=?2 ORDER BY id DESC LIMIT 1",
                 params![session.to_string(), state.as_str()],
                 |row| report_row(session, row),
+            )
+            .optional()
+    }
+
+    /// The ready report pinned when this ticket was delivered, if known.
+    pub fn delivery_report(&self, ticket: TicketId) -> Result<Option<AgentReport>> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT r.id,r.state,r.summary,r.detail,r.question,r.created_at,r.session_id
+                 FROM tickets t JOIN agent_reports r ON r.id=t.delivery_report_id
+                 WHERE t.id=?1 AND t.stage='delivered'",
+                [ticket.to_string()],
+                |row| report_row(parse_uuid(row.get(6)?)?, row),
             )
             .optional()
     }

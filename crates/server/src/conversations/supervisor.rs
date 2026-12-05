@@ -277,6 +277,11 @@ async fn supervise<A: ClientAdapter>(
         .cloned()
         .collect::<Vec<_>>();
     for request_id in unresolved {
+        let request = request_id.clone();
+        let _ = db(&state, move |store| {
+            store.finish_native_approval(id, &request, None)
+        })
+        .await;
         let _ = persist(
             &state,
             id,

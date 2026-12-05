@@ -17,7 +17,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::time::Duration;
-use tendly_domain::{ProviderKind, Session, SessionId};
+use tendly_domain::{ProviderKind, Ref, RefKind, Session, SessionId};
 
 /// Sessions one session may have running at once.
 const RUNNING_CHILDREN: usize = 4;
@@ -58,6 +58,9 @@ pub fn tools() -> Vec<Value> {
                     "seconds": { "type": "integer", "minimum": 1, "maximum": LONGEST_WAIT, "description": "For wait. Default 60." },
                     "text": { "type": "string", "description": "For message." },
                     "mode": { "type": "string", "enum": ["queue", "steer"], "default": "queue", "description": "For message. Queue while busy, or steer the active turn where supported." },
+                    "target_ref": { "description": "An owned ticket or session reference, as kind:id or {kind,id}. Use a ticket to deliver across worker restarts." },
+                    "message_id": { "type": "string", "format": "uuid", "description": "Reuse this ID when retrying the same message." },
+                    "caused_by": { "description": "Optional owned object or event that prompted the message." },
                     "title": { "type": "string", "description": "For rename: your own session's new title." }
                 }),
                 &["action"],
@@ -170,6 +173,7 @@ async fn summary(
     let (turn, mut reply) = latest_conversation(state, session.id).await?;
     let mut result = json!({
         "id": session.id,
+        "ref": Ref::uuid(RefKind::Session, session.id),
         "title": session.title,
         "provider": session.provider,
         "worktree": session.checkout_path,
@@ -523,7 +527,6 @@ where
             }
         });
     } else {
-        crate::conversations::open(state, id).await?;
         crate::conversations::say(state, id, prompt).await?;
     }
     if let Some(who) = notice_from {
@@ -552,7 +555,7 @@ where
 /// One line about a started session, for a list of them.
 pub(crate) fn child_view(state: &AppState, session: &Session) -> Value {
     json!({
-        "id": session.id, "title": session.title, "provider": session.provider,
+        "id": session.id, "ref": Ref::uuid(RefKind::Session, session.id), "title": session.title, "provider": session.provider,
         "worktree": session.checkout_path, "branch": session.checkout_branch,
         "activity": activity(state, session.id),
     })
@@ -637,27 +640,22 @@ fn worker_ticket(
     parent: SessionId,
     id: SessionId,
 ) -> Result<Option<tendly_domain::Ticket>, tendly_persistence::DbError> {
+    if store.agent_parent(id)? != Some(parent) {
+        return Ok(None);
+    }
     let current = store.ticket_of_session(id)?;
     if current.is_some() || store.session_role(id)? != Some(tendly_domain::AgentRole::Worker) {
         return Ok(current);
     }
-    // Old worker ids remain in the restart ledger.
-    for requirement in store.requirements_of(parent)? {
-        for ticket in store.tickets_of(requirement.id)? {
-            if ticket
-                .restarts
-                .iter()
-                .any(|restart| restart.from_session_id == Some(id))
-            {
-                return Ok(Some(ticket));
-            }
-        }
+    match store.historical_ticket_id(id)? {
+        Some(ticket) => store.ticket(ticket),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 fn add_ticket_links(view: &mut Value, ticket: &tendly_domain::Ticket, session: SessionId) {
     view["ticket_id"] = json!(ticket.id);
+    view["ticket_ref"] = json!(Ref::uuid(RefKind::Ticket, ticket.id));
     view["requirement_id"] = json!(ticket.requirement_id);
     view["current_session_id"] = json!(ticket.session_id);
     if let Some(restart) = ticket
@@ -666,6 +664,11 @@ fn add_ticket_links(view: &mut Value, ticket: &tendly_domain::Ticket, session: S
         .find(|restart| restart.to_session_id == session)
     {
         view["previous_session_id"] = json!(restart.from_session_id);
+        view["replaces"] = json!(
+            restart
+                .from_session_id
+                .map(|id| Ref::uuid(RefKind::Session, id))
+        );
     }
     if let Some(restart) = ticket
         .restarts
@@ -673,6 +676,7 @@ fn add_ticket_links(view: &mut Value, ticket: &tendly_domain::Ticket, session: S
         .find(|restart| restart.from_session_id == Some(session))
     {
         view["next_session_id"] = json!(restart.to_session_id);
+        view["superseded_by"] = json!(Ref::uuid(RefKind::Session, restart.to_session_id));
     }
 }
 
@@ -699,8 +703,22 @@ pub async fn session(
             }
             Ok(json!(list))
         }
+        Some("message")
+            if db(state, move |store| store.session_role(me.id)).await?
+                == Some(tendly_domain::AgentRole::Brain) =>
+        {
+            brain_message(state, me.id, arguments).await
+        }
         Some(action @ ("result" | "wait" | "message")) => {
-            let (target, ticket) = follow_target(state, me.id, session_id(arguments)?).await?;
+            let id = if let Some(value) = arguments.get("target_ref") {
+                let target = message_target(value)?;
+                target
+                    .uuid_id()
+                    .ok_or_else(|| ApiError::bad("Invalid target_ref"))?
+            } else {
+                session_id(arguments)?
+            };
+            let (target, ticket) = follow_target(state, me.id, id).await?;
             let session = target.id;
             let mut view = follow(state, target, action, arguments).await?;
             if let Some(ticket) = ticket {
@@ -727,6 +745,90 @@ pub async fn session(
             "action must be list, result, wait, message, rename or keep",
         )),
     }
+}
+
+fn message_target(value: &Value) -> Result<Ref, ApiError> {
+    let target: Ref =
+        serde_json::from_value(value.clone()).map_err(|_| ApiError::bad("Invalid target_ref"))?;
+    if !matches!(target.kind, RefKind::Ticket | RefKind::Session) {
+        return Err(ApiError::bad("Use a ticket or session reference"));
+    }
+    Ok(target)
+}
+
+async fn brain_message(
+    state: &AppState,
+    brain: SessionId,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
+    use crate::conversations::routing::{StartRecipient, from_brain};
+
+    let Some(value) = arguments.get("target_ref") else {
+        let (session, ticket) = follow_target(state, brain, session_id(arguments)?).await?;
+        let target = if let Some(ticket) = &ticket
+            && ticket.session_id == Some(session.id)
+        {
+            Ref::uuid(RefKind::Ticket, ticket.id)
+        } else {
+            Ref::uuid(RefKind::Session, session.id)
+        };
+        let mut receipt = from_brain(
+            state,
+            brain,
+            target,
+            Some(session.id),
+            StartRecipient::LegacySessionId,
+            arguments,
+        )
+        .await?;
+        // A ticket route can resolve to a replacement between lookup and delivery.
+        let recipient = receipt["session_ref"]["id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .unwrap_or(session.id);
+        receipt["id"] = json!(recipient);
+        if let Some(ticket) = ticket {
+            let ticket = if recipient == session.id {
+                ticket
+            } else {
+                let id = ticket.id;
+                db(state, move |store| store.ticket(id))
+                    .await?
+                    .unwrap_or(ticket)
+            };
+            add_ticket_links(&mut receipt, &ticket, recipient);
+        }
+        return Ok(receipt);
+    };
+    let target = message_target(value)?;
+    let id = target
+        .uuid_id()
+        .ok_or_else(|| ApiError::bad("Invalid target_ref"))?;
+    let (requested, start_recipient) = match target.kind {
+        RefKind::Ticket => {
+            let reference = target.clone();
+            if !db(state, move |store| store.object_owned_by(&reference, brain)).await? {
+                return Err(ApiError::missing("Target"));
+            }
+            let session = db(state, move |store| store.ticket(id))
+                .await?
+                .and_then(|ticket| ticket.session_id);
+            (session, StartRecipient::Never)
+        }
+        _ => {
+            child(state, brain, id).await?;
+            let standalone = db(state, move |store| store.historical_ticket_id(id))
+                .await?
+                .is_none();
+            let start = if standalone {
+                StartRecipient::BestEffort
+            } else {
+                StartRecipient::Never
+            };
+            (Some(id), start)
+        }
+    };
+    from_brain(state, brain, target, requested, start_recipient, arguments).await
 }
 
 /// Resolve a `tendly_show` file path for a worker: it must stay inside the
