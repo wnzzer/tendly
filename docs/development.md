@@ -35,7 +35,7 @@ Choose an existing host directory in the workspace picker, then create/open a se
 
 ### Building in a ticket worktree
 
-Clients launched in isolated Tendly tasks receive `CARGO_TARGET_DIR=<worktree>/target` by default. This overrides the server's inherited Cargo target directory and Cargo's configured `build.target-dir`, including a shared directory in `~/.cargo/config.toml`. An explicit session environment override still applies.
+Tendly worker and verifier clients launched in isolated worktrees receive `CARGO_TARGET_DIR=<worktree>/target` by default. This overrides the server's inherited Cargo target directory and Cargo's configured `build.target-dir`, including a shared directory in `~/.cargo/config.toml`. The session can explicitly set or unset `CARGO_TARGET_DIR`.
 
 This repository ignores `/target`, so Tendly's close and merge actions reclaim the directory with the worktree. Each worktree can use more than 1 GB for Rust builds. To free the cache while keeping a worktree, run `cargo clean --target-dir target` from its root. Other Rust repositories should ignore their root `target/` as well so Git can remove a clean worktree along with its build output.
 

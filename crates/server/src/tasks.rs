@@ -427,6 +427,7 @@ async fn merge_task(
             "The task's worktree is still being prepared",
         ));
     }
+    workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await?;
     let base_ref = git_text(
         &task.repo,
         &[
@@ -584,6 +585,7 @@ async fn close_task(
             "The task's worktree is still being prepared",
         ));
     }
+    workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await?;
     settle(&state, &session).await?;
     if !input.discard {
         let dirty = uncommitted(&task).await?;
@@ -629,7 +631,7 @@ async fn put_away(
             "Another session is running in this task's worktree. End it or move it first.",
         ));
     }
-    if FsPath::new(&task.worktree).exists() {
+    if workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await? {
         workspace_io::git_worktree_remove(&task.repo, &task.worktree, discard).await?;
     } else {
         let _ = git_text(&task.repo, &["worktree", "prune"]).await;
@@ -673,12 +675,14 @@ pub async fn forget(state: &AppState, session: &Session) {
     if !empty || shared || crate::worktree_setup::preparing(state, &task.worktree) {
         return;
     }
-    if workspace_io::git_worktree_remove(&task.repo, &task.worktree, false)
-        .await
-        .is_ok()
-    {
-        // Nothing past the base, checked above; Git would ask for it merged into HEAD.
-        let _ = workspace_io::git_branch_delete(&task.repo, &task.branch, true).await;
+    match workspace_io::git_worktree_remove(&task.repo, &task.worktree, false).await {
+        Ok(()) => {
+            // Nothing past the base, checked above; Git would ask for it merged into HEAD.
+            let _ = workspace_io::git_branch_delete(&task.repo, &task.branch, true).await;
+        }
+        Err(error) => {
+            tracing::warn!(%error, worktree = %task.worktree, "Task worktree was not removed")
+        }
     }
 }
 

@@ -284,6 +284,7 @@ pub async fn git_worktree_remove(root: &Path, path: &str, force: bool) -> Result
             "The repository's own checkout cannot be removed",
         ));
     }
+    check_worktree_for_removal(Path::new(&tree.path)).await?;
     let mut args: Vec<String> = vec!["worktree".into(), "remove".into()];
     if force {
         args.push("--force".into());
@@ -295,6 +296,44 @@ pub async fn git_worktree_remove(root: &Path, path: &str, force: bool) -> Result
     } else {
         Err(IoError::new(409, git_error(&stderr)))
     }
+}
+
+/// Check that a registered checkout still resolves to its recorded directory.
+/// A missing checkout can be pruned, but a redirected one must be left alone.
+pub(crate) async fn check_worktree_for_removal(path: &Path) -> Result<bool, IoError> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let unsafe_path = || {
+            IoError::new(
+                409,
+                format!(
+                    "Worktree path {} has changed or contains a symbolic link",
+                    path.display()
+                ),
+            )
+        };
+        let root = path.ancestors().last().ok_or_else(unsafe_path)?;
+        let relative = path.strip_prefix(root).map_err(|_| unsafe_path())?;
+        if !path.is_absolute()
+            || relative
+                .components()
+                .any(|part| part == Component::ParentDir)
+            || has_symlink_component(root, relative)?
+        {
+            return Err(unsafe_path());
+        }
+        match dunce::canonicalize(&path) {
+            Ok(canonical) if canonical == path && canonical.is_dir() => {
+                reject_symlink(&canonical.join("target"))?;
+                Ok(true)
+            }
+            Ok(_) => Err(unsafe_path()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+    .map_err(|error| IoError::new(500, error.to_string()))?
 }
 
 /// Where a new worktree for `branch` goes: beside the repository's own
