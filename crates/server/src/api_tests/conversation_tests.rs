@@ -1823,7 +1823,7 @@ pub(super) fn test_init(fixture: &Fixture) -> crate::chat_adapter::ChatInit {
     crate::chat_adapter::ChatInit {
         read_only_review: false,
         gated_brain: false,
-        trusted_worktree: false,
+        full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),
         args: Vec::new(),

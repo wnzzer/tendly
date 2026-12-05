@@ -1544,9 +1544,7 @@ async function setUp() {
                     <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
                          reports the turn itself, so when it is saying the worker is on one the word
                          would repeat it and stands down (ACT-DES §7.4). -->
-                    <span v-if="!runChipSaysRunning(ticket)" class="tr-st">{{
-                      ticketStatusText(ticket, t, now)
-                    }}</span>
+                    <span v-if="!runChipSaysRunning(ticket)" class="tr-st">{{ ticketStatusText(ticket, t, now) }}</span>
                   </div>
                   <input
                     v-if="reachable(ticket)"
