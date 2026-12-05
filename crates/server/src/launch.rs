@@ -4,7 +4,7 @@
 use crate::providers::{private_dir, resolve_model, validate_profile};
 use crate::{ApiError, AppState};
 use std::{collections::BTreeMap, env, path::PathBuf};
-use tendly_domain::{InteractionMode, ProviderKind, Session, SessionStatus};
+use tendly_domain::{AgentRole, InteractionMode, ProviderKind, Session, SessionStatus};
 use tendly_runtime::SpawnSpec;
 
 /// Resolve the recorded checkout and build configuration away from async I/O.
@@ -78,6 +78,16 @@ fn reopened(state: &AppState, source: &Session) -> Result<Session, ApiError> {
 pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnSpec, ApiError> {
     crate::environment::validate(&session.environment)?;
     let mut spec = build_base(state, session, cwd)?;
+    // Git removes the ignored build output along with the isolated checkout.
+    // Keep it inside the checkout so workspace-write clients can build there.
+    if session.checkout_base.is_some() && session.checkout_path.is_some() {
+        let key = "CARGO_TARGET_DIR";
+        spec.env_remove.retain(|removed| removed != key);
+        spec.env.insert(
+            key.into(),
+            spec.cwd.join("target").to_string_lossy().into_owned(),
+        );
+    }
     if session.native_source_id.is_none()
         && let Some(args) = resume_args(session)?
     {
@@ -109,6 +119,20 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
             main_context,
         },
     )?;
+    if state
+        .store
+        .session_role(session.id)
+        .map_err(ApiError::internal)?
+        == Some(AgentRole::Worker)
+    {
+        // A child Tendly server must choose its own state. The worker's MCP
+        // connection uses the URL and session token injected by equip below.
+        let key = "TENDLY_STATE_DIR";
+        spec.env.remove(key);
+        if !spec.env_remove.iter().any(|removed| removed == key) {
+            spec.env_remove.push(key.into());
+        }
+    }
     // Last, so no session environment override can replace the session's own
     // identity with another's.
     crate::agent::equip(state, session, &mut spec)?;

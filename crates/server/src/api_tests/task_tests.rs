@@ -123,6 +123,76 @@ async fn an_isolated_task_gets_a_new_branch_and_worktree_of_its_own() {
     assert!(home["checkout_base"].is_null());
 }
 
+#[tokio::test]
+async fn isolated_worker_build_outputs_are_separate_and_removed_with_the_worktree() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, first) = task_fixture(&f, "First build").await;
+    // Match the Tendly repository's ignore rule for Cargo output.
+    let repo = f.path.join("repo");
+    fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+    git(&repo, &["commit", "-qam", "ignore cargo output"]);
+    let workspace = session_record(&f.state, first.parse().unwrap())
+        .await
+        .unwrap()
+        .workspace_id;
+    let second = f
+        .state
+        .store
+        .create_session(workspace, ProviderKind::Codex, "Second build")
+        .unwrap()
+        .id
+        .to_string();
+
+    let mut targets = Vec::new();
+    for sid in [&first, &second] {
+        let id = sid.parse().unwrap();
+        let session = session_record(&f.state, id).await.unwrap();
+        let spec = launch::prepare(&f.state, &session).await.unwrap();
+        assert!(!spec.env.contains_key("CARGO_TARGET_DIR"));
+        assert!(!spec.env_remove.iter().any(|key| key == "TENDLY_STATE_DIR"));
+
+        f.state
+            .store
+            .set_session_role(id, Some(tendly_domain::AgentRole::Worker))
+            .unwrap();
+        let (status, moved) = isolate(&f, sid, json!({"isolated":true})).await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        let session = session_record(&f.state, id).await.unwrap();
+        let mut spec = launch::prepare(&f.state, &session).await.unwrap();
+        let target = PathBuf::from(&spec.env["CARGO_TARGET_DIR"]);
+        assert_eq!(target, spec.cwd.join("target"));
+        assert!(!spec.env.contains_key("TENDLY_STATE_DIR"));
+        assert!(spec.env_remove.iter().any(|key| key == "TENDLY_STATE_DIR"));
+        assert!(spec.env.contains_key("TENDLY_URL"));
+        let token = spec.env["TENDLY_AGENT_TOKEN"].clone();
+        // Tokens identify only live sessions. Keep the launch environment
+        // and use a local stand-in for the model client.
+        (spec.program, spec.args) = waiting_process(&["-i"]);
+        f.state.runtime.start(sid.to_string(), spec).await.unwrap();
+        let tools = super::agent_roles_tests::tools_of(&f, &token).await;
+        assert!(super::agent_roles_tests::names(&tools).contains(&"tendly_report".into()));
+        f.state.runtime.stop(sid).await.unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("artifact"), sid).unwrap();
+        targets.push(target);
+    }
+
+    assert_ne!(targets[0], targets[1]);
+    let (status, closed) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{first}/task/close"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert!(!targets[0].exists());
+    assert_eq!(
+        fs::read_to_string(targets[1].join("artifact")).unwrap(),
+        second
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_new_worktree_is_prepared_before_its_session_starts() {
