@@ -761,6 +761,8 @@ async fn brain_message(
     brain: SessionId,
     arguments: &Value,
 ) -> Result<Value, ApiError> {
+    use crate::conversations::routing::{StartRecipient, from_brain};
+
     let Some(value) = arguments.get("target_ref") else {
         let (session, ticket) = follow_target(state, brain, session_id(arguments)?).await?;
         let target = if let Some(ticket) = &ticket
@@ -770,12 +772,12 @@ async fn brain_message(
         } else {
             Ref::uuid(RefKind::Session, session.id)
         };
-        let mut receipt = crate::conversations::routing::from_brain(
+        let mut receipt = from_brain(
             state,
             brain,
             target,
             Some(session.id),
-            ticket.is_none(),
+            StartRecipient::Required,
             arguments,
         )
         .await?;
@@ -802,7 +804,7 @@ async fn brain_message(
     let id = target
         .uuid_id()
         .ok_or_else(|| ApiError::bad("Invalid target_ref"))?;
-    let (requested, open_recipient) = match target.kind {
+    let (requested, start_recipient) = match target.kind {
         RefKind::Ticket => {
             let reference = target.clone();
             if !db(state, move |store| store.object_owned_by(&reference, brain)).await? {
@@ -811,25 +813,22 @@ async fn brain_message(
             let session = db(state, move |store| store.ticket(id))
                 .await?
                 .and_then(|ticket| ticket.session_id);
-            (session, false)
+            (session, StartRecipient::Never)
         }
         _ => {
             child(state, brain, id).await?;
             let standalone = db(state, move |store| store.historical_ticket_id(id))
                 .await?
                 .is_none();
-            (Some(id), standalone)
+            let start = if standalone {
+                StartRecipient::BestEffort
+            } else {
+                StartRecipient::Never
+            };
+            (Some(id), start)
         }
     };
-    crate::conversations::routing::from_brain(
-        state,
-        brain,
-        target,
-        requested,
-        open_recipient,
-        arguments,
-    )
-    .await
+    from_brain(state, brain, target, requested, start_recipient, arguments).await
 }
 
 /// Resolve a `tendly_show` file path for a worker: it must stay inside the

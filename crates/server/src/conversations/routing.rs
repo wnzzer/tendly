@@ -13,6 +13,13 @@ struct Recipient {
     replaces: Option<SessionId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartRecipient {
+    Never,
+    BestEffort,
+    Required,
+}
+
 fn terminal_ticket(stage: TicketStage) -> bool {
     matches!(stage, TicketStage::Delivered | TicketStage::Cancelled)
 }
@@ -164,8 +171,13 @@ pub(super) async fn person(
     };
     let explicit_worker_from_brain =
         role == Some(AgentRole::Brain) && target.kind == RefKind::Ticket;
-    let open_recipient = (role == Some(AgentRole::Brain) && !explicit_worker_from_brain)
-        || (terminal && target.kind == RefKind::Session);
+    let start_recipient = if (role == Some(AgentRole::Brain) && !explicit_worker_from_brain)
+        || (terminal && target.kind == RefKind::Session)
+    {
+        StartRecipient::BestEffort
+    } else {
+        StartRecipient::Never
+    };
     let message = MessageRoute {
         id: message_id,
         refs: RefEnvelope {
@@ -179,7 +191,7 @@ pub(super) async fn person(
         text: input.content.clone(),
         revision: input.configuration_revision,
     };
-    route(state, message, None, Vec::new(), open_recipient)
+    route(state, message, None, Vec::new(), start_recipient)
         .await
         .map(Some)
 }
@@ -189,7 +201,7 @@ pub(crate) async fn from_brain(
     brain: SessionId,
     target: Ref,
     requested: Option<SessionId>,
-    open_recipient: bool,
+    start_recipient: StartRecipient,
     arguments: &Value,
 ) -> Result<Value> {
     let text =
@@ -229,7 +241,7 @@ pub(crate) async fn from_brain(
         text: text.to_owned(),
         revision: None,
     };
-    route(state, message, None, Vec::new(), open_recipient).await
+    route(state, message, None, Vec::new(), start_recipient).await
 }
 
 pub(crate) async fn system_message(
@@ -258,7 +270,7 @@ pub(crate) async fn system_message(
         message,
         cursor.map(|cursor| (id, cursor)),
         causes,
-        false,
+        StartRecipient::Never,
     )
     .await
 }
@@ -284,10 +296,12 @@ async fn route(
     message: MessageRoute,
     cursor: Option<(SessionId, i64)>,
     causes: Vec<Ref>,
-    open_recipient: bool,
+    start_recipient: StartRecipient,
 ) -> Result<Value> {
     validate_message(&input(&message, false))?;
-    if open_recipient && let Some(id) = message.requested_session {
+    if start_recipient != StartRecipient::Never
+        && let Some(id) = message.requested_session
+    {
         crate::worktree_setup::ready_for(state, id).await;
     }
     let _guard = state.operations.lock().await;
@@ -334,12 +348,22 @@ async fn route(
         RouteSubmission::New if to.closed => return Ok(initial),
         RouteSubmission::New => {}
     }
-    if open_recipient
+    if start_recipient != StartRecipient::Never
         && let Some(id) = to.id
         && state.chats.get(id).is_none_or(|r| !r.running())
         && let Ok(session) = session_record(state, id).await
         && let Err(error) = start_locked(state, &session).await
     {
+        if start_recipient == StartRecipient::Required {
+            let ack = receipt(&message, &to, "closed", Some(&error.message));
+            let reference = message.reference();
+            let reason = error.message.clone();
+            db(state, move |store| {
+                store.finish_message(&reference, "closed", Some(&reason), Some(&ack))
+            })
+            .await?;
+            return Err(error);
+        }
         tracing::debug!(session = %id, reason = %error.message, "message parked while the session is off");
     }
     let ack = dispatch(state, &message, to, true).await?;

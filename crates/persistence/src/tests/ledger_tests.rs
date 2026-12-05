@@ -586,6 +586,32 @@ fn incomplete_ref_preview_rolls_back_and_keeps_the_old_version() {
             "approval_ref",
         ),
         (
+            "DROP TABLE native_approval_refs;
+             CREATE TABLE native_approval_refs (
+                 session_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                 request_event_ref TEXT NOT NULL, approval_ref TEXT NOT NULL
+             );",
+            "native_approval_refs columns",
+        ),
+        (
+            "DROP TABLE orchestration_events;
+             CREATE TABLE orchestration_events (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL,
+                 kind TEXT NOT NULL, at TEXT NOT NULL, target_ref TEXT NOT NULL,
+                 source_ref TEXT NOT NULL, caused_by TEXT, supersedes TEXT,
+                 object_ref TEXT NOT NULL, replaces TEXT,
+                 refs_derived INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE INDEX orchestration_events_target ON orchestration_events(target_ref, seq);
+             CREATE INDEX orchestration_events_object ON orchestration_events(object_ref, seq);",
+            "orchestration_events indexes",
+        ),
+        (
+            "DROP INDEX orchestration_events_target;
+             CREATE INDEX orchestration_events_target ON orchestration_events(seq, target_ref);",
+            "orchestration_events_target index columns",
+        ),
+        (
             "DROP VIEW orchestration_worker_sessions",
             "orchestration_worker_sessions",
         ),
@@ -630,6 +656,77 @@ fn incomplete_ref_preview_rolls_back_and_keeps_the_old_version() {
                     .get::<_, String>(0))
                 .unwrap(),
             ""
+        );
+    }
+}
+
+#[test]
+fn incomplete_delivery_schema_rolls_back_and_keeps_the_old_version() {
+    for (change, problem, delivery_column_count) in [
+        (
+            "ALTER TABLE tickets DROP COLUMN delivery_report_id;
+             ALTER TABLE tickets ADD COLUMN delivery_report_id INTEGER;",
+            "delivery_report_id foreign keys",
+            1,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN delivery_report_id;
+             ALTER TABLE tickets ADD COLUMN delivery_report_id INTEGER REFERENCES agent_reports(id) ON DELETE CASCADE;",
+            "delivery_report_id foreign keys",
+            1,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN review_report_confirmed;
+             ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER DEFAULT 0;",
+            "review_report_confirmed column",
+            1,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN delivery_report_id;
+             ALTER TABLE tickets DROP COLUMN review_report_confirmed;
+             ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER NOT NULL;",
+            "review_report_confirmed column",
+            0,
+        ),
+        (
+            "ALTER TABLE tickets DROP COLUMN review_report_confirmed;
+             ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER NOT NULL DEFAULT 1;",
+            "review_report_confirmed column",
+            1,
+        ),
+    ] {
+        let fixture = TempProfileDatabase::new();
+        {
+            let store = Store::open(&fixture.path).unwrap();
+            let workspace = store.create_workspace("Repo", "/fixture").unwrap();
+            store.create_session(workspace.id, ProviderKind::Codex, "Worker").unwrap();
+            let db = store.connection.lock().unwrap();
+            db.execute("UPDATE sessions SET updated_at=''", []).unwrap();
+            db.execute_batch(change).unwrap();
+            db.pragma_update(None, "user_version", 37).unwrap();
+        }
+        let error = Store::open(&fixture.path)
+            .err()
+            .expect("incomplete delivery schema accepted")
+            .to_string();
+        assert!(error.contains("migration 0038"), "{error}");
+        assert!(error.contains(problem), "{error}");
+        let db = Connection::open(&fixture.path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+            37
+        );
+        assert_eq!(
+            db.query_row("SELECT updated_at FROM sessions", [], |row| row.get::<_, String>(0)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_table_info('tickets') WHERE name='delivery_report_id'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ).unwrap(),
+            delivery_column_count,
         );
     }
 }

@@ -1757,6 +1757,96 @@ async fn stale_ready_reports_are_rejected_by_acceptance_and_the_brain_tool() {
     assert_eq!(view["tickets"][0]["delivery_report"]["id"], latest);
 }
 
+#[cfg(not(windows))]
+#[tokio::test]
+async fn automatic_delivery_rechecks_when_a_new_ready_report_arrives_mid_command() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let mut plan = ticket(&f, "A", &[], "conclusion");
+    plan["acceptance"] = json!([{
+        "label": "Check the current version",
+        "kind": "command",
+        "run": "if [ ! -e started-v2 ]; then
+                    touch started-v2
+                    while [ ! -e release-v2 ]; do sleep 0.02; done
+                    echo obsolete-result
+                else
+                    touch started-v3
+                    while [ ! -e release-v3 ]; do sleep 0.02; done
+                    echo current-result
+                fi",
+    }]);
+    let (requirement, ids) = approved(&f, &token, json!([plan])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let store = &f.state.store;
+    let worker = store
+        .ticket(ticket_id)
+        .unwrap()
+        .unwrap()
+        .session_id
+        .unwrap();
+    let cwd = f.path.join("repo");
+    let ready = |summary| {
+        store
+            .add_report(
+                worker,
+                NewReport {
+                    state: ReportState::Ready,
+                    summary,
+                    detail: None,
+                    question: None,
+                },
+            )
+            .unwrap()
+            .id
+    };
+    let wait_for_check = |name| {
+        let marker = cwd.join(name);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the command ran");
+        }
+    };
+
+    ready("v2");
+    crate::scheduler::reported(&f.state, worker, ReportState::Ready)
+        .await
+        .unwrap();
+    wait_for_check("started-v2").await;
+
+    let v3 = ready("v3");
+    crate::scheduler::reported(&f.state, worker, ReportState::Ready)
+        .await
+        .unwrap();
+    assert!(
+        !cwd.join("started-v3").exists(),
+        "only one command round may run"
+    );
+    std::fs::write(cwd.join("release-v2"), "").unwrap();
+    wait_for_check("started-v3").await;
+
+    let entry = store.ticket(ticket_id).unwrap().unwrap();
+    assert_eq!(entry.stage, TicketStage::Review);
+    assert!(!entry.acceptance[0].met);
+    assert!(entry.acceptance[0].output.is_none());
+    assert!(store.delivery_report(ticket_id).unwrap().is_none());
+
+    std::fs::write(cwd.join("release-v3"), "").unwrap();
+    let view = wait_checks_settled(&f, &requirement, 0).await;
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["delivery_report"]["id"], v3);
+    assert_eq!(
+        view["tickets"][0]["acceptance"][0]["output"],
+        "current-result"
+    );
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn large_dependency_handoffs_fit_launch_and_restart_and_legacy_reports_are_missing() {
     let (f, brain, token, _, spare) = stall_fixture().await;
@@ -5035,22 +5125,21 @@ async fn a_tickets_tokens_sum_every_worker_session_and_name_the_unmeasured_ones(
 async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
     use tendly_domain::{AgentRole, Ref, RefKind, Restart};
 
-    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
-    let (brain, token) = brain_with_token(&f).await;
+    let (f, brain, token, _, _) = stall_fixture().await;
     let (requirement, ids) =
         approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
     let ticket_id: Uuid = ids["A"].parse().unwrap();
     let store = &f.state.store;
     let mut work = store.ticket(ticket_id).unwrap().unwrap();
-    let [old, current] = ["Previous worker", "Current worker"].map(|title| {
-        let id = store
-            .create_session(work.workspace_id, ProviderKind::Codex, title)
-            .unwrap()
-            .id;
-        store.set_agent_parent(id, brain.id).unwrap();
+    let old = store
+        .create_session(work.workspace_id, ProviderKind::Codex, "Previous worker")
+        .unwrap()
+        .id;
+    let current = super::conversation_tests::new_chat(&f).await;
+    for id in [old, current] {
+        store.set_agent_parent(id, brain).unwrap();
         store.set_session_role(id, Some(AgentRole::Worker)).unwrap();
-        id
-    });
+    }
     work.stage = TicketStage::Running;
     work.session_id = Some(old);
     store.update_ticket(&work).unwrap();
@@ -5069,12 +5158,18 @@ async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
     store.update_ticket(&work).unwrap();
 
     let ticket_ref = Ref::uuid(RefKind::Ticket, ticket_id);
+    let parked = tool_text(&agent_call(&f, &token, "tendly_session", json!({
+        "action": "message", "target_ref": Ref::uuid(RefKind::Session, current), "text": "Park this"
+    })).await);
+    assert_eq!(parked["delivery"], "parked");
+    assert!(!crate::agent::live(&f.state, current));
+
     for (id, recipient, target, delivery, link, neighbor) in [
         (
             ticket_id,
             current,
             ticket_ref.clone(),
-            "parked",
+            "delivered",
             "previous_session_id",
             old,
         ),
@@ -5082,7 +5177,7 @@ async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
             current,
             current,
             ticket_ref,
-            "parked",
+            "delivered",
             "previous_session_id",
             old,
         ),
@@ -5108,14 +5203,21 @@ async fn brain_message_by_session_id_keeps_legacy_receipt_links() {
         assert_eq!(receipt["refs"]["target_ref"], json!(target));
         assert_eq!(
             receipt["refs"]["source_ref"],
-            json!(Ref::uuid(RefKind::Session, brain.id))
+            json!(Ref::uuid(RefKind::Session, brain))
         );
         assert_eq!(
             receipt["session_ref"],
             json!(Ref::uuid(RefKind::Session, recipient))
         );
         assert_eq!(receipt["delivery"], delivery);
+        if delivery == "delivered" {
+            assert!(crate::agent::live(&f.state, current));
+            wait_for_worker_idle(&f, current).await;
+            f.state.chats.stop(current).await.unwrap();
+            assert!(!crate::agent::live(&f.state, current));
+        }
     }
+    f.state.chats.shutdown().await;
 }
 
 #[tokio::test]

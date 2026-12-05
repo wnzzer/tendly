@@ -3165,16 +3165,60 @@ fn check_detail(check: &AcceptanceCheck) -> String {
     }
 }
 
-/// Evaluate automated (`file` and `command`) acceptance conditions on a ticket.
-/// `file` checks run synchronously; `command` checks run in a background task
-/// so HTTP handlers and MCP calls never block. At most one command runner runs
-/// concurrently per ticket.
-pub async fn evaluate_ticket(
+#[derive(Clone, Copy)]
+struct CheckedReport {
+    session: Option<SessionId>,
+    ready: Option<i64>,
+}
+
+impl CheckedReport {
+    async fn capture(state: &AppState, ticket: &Ticket) -> Result<Self, ApiError> {
+        Ok(Self {
+            session: ticket.session_id,
+            ready: ticket_handoff_report(state, ticket)
+                .await?
+                .map(|report| report.id),
+        })
+    }
+
+    async fn save(
+        self,
+        state: &AppState,
+        mut ticket: Ticket,
+        deliver: bool,
+    ) -> Result<Option<bool>, ApiError> {
+        if ticket.session_id != self.session {
+            return Ok(None);
+        }
+        if deliver && ticket.stage == TicketStage::Review && ticket.acceptance.iter().all(|c| c.met)
+        {
+            ticket.stage = TicketStage::Delivered;
+        }
+        ticket.updated_at = Utc::now();
+        db(state, move |store| {
+            store.update_ticket_for_check(&ticket, self.ready)
+        })
+        .await
+    }
+}
+
+/// Run file checks before returning and command checks in the background.
+/// A stale round can call back into this entry point after releasing its claim.
+pub fn evaluate_ticket(
+    state: &AppState,
+    ticket_id: TicketId,
+    recheck_all: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + Send + '_>> {
+    Box::pin(evaluate_ticket_round(state, ticket_id, recheck_all))
+}
+
+async fn evaluate_ticket_round(
     state: &AppState,
     ticket_id: TicketId,
     recheck_all: bool,
 ) -> Result<(), ApiError> {
-    let (ticket, requirement, file_targets, cmd_targets) = {
+    let target = CheckTarget::Ticket(ticket_id);
+    let (ticket, requirement, checked, file_targets, cmd_targets, guard) = {
         let _change = CHANGES.lock().await;
         let Some(ticket) = db(state, move |store| store.ticket(ticket_id)).await? else {
             return Ok(());
@@ -3189,6 +3233,11 @@ pub async fn evaluate_ticket(
         {
             return Ok(());
         }
+        if !try_claim_check(target) {
+            return Ok(());
+        }
+        let guard = CheckGuard(target);
+        let checked = CheckedReport::capture(state, &ticket).await?;
         let mut files = Vec::new();
         let mut cmds = Vec::new();
         for (index, condition) in ticket.acceptance.iter().enumerate() {
@@ -3209,15 +3258,28 @@ pub async fn evaluate_ticket(
                 AcceptanceCheck::Person | AcceptanceCheck::Review => {}
             }
         }
-        if files.is_empty() && cmds.is_empty() {
-            let delivered = deliver_if_met(state, ticket).await?;
-            if delivered {
+        (ticket, requirement, checked, files, cmds, guard)
+    };
+
+    if file_targets.is_empty() && cmd_targets.is_empty() {
+        let result = {
+            let _change = CHANGES.lock().await;
+            let current = ticket_record(state, ticket_id).await?;
+            if current.stage != TicketStage::Review || current.acceptance.iter().any(|c| !c.met) {
+                return Ok(());
+            }
+            let result = checked.save(state, current, true).await?;
+            if result == Some(true) {
                 settle(state, requirement.id).await?;
             }
-            return Ok(());
+            result
+        };
+        drop(guard);
+        if result.is_none() {
+            return evaluate_ticket(state, ticket_id, true).await;
         }
-        (ticket, requirement, files, cmds)
-    };
+        return Ok(());
+    }
 
     let ctx = match ticket_check_context(state, &ticket).await {
         Ok(ctx) => ctx,
@@ -3247,7 +3309,12 @@ pub async fn evaluate_ticket(
                     cond.output = Some(error.message.clone());
                 }
             }
-            save_ticket(state, current).await?;
+            let saved = checked.save(state, current, false).await?;
+            drop(_change);
+            drop(guard);
+            if saved.is_none() {
+                return evaluate_ticket(state, ticket_id, true).await;
+            }
             return Ok(());
         }
     };
@@ -3269,7 +3336,7 @@ pub async fn evaluate_ticket(
         .map_err(ApiError::internal)?
     };
 
-    let (delivered, spawn_commands, file_failures) = {
+    let (saved, spawn_commands, file_failures) = {
         let _change = CHANGES.lock().await;
         let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await? else {
             return Ok(());
@@ -3307,39 +3374,30 @@ pub async fn evaluate_ticket(
             }
         }
         let mut to_spawn: Vec<(usize, String)> = Vec::new();
-        if !cmd_targets.is_empty() && try_claim_check(CheckTarget::Ticket(ticket_id)) {
-            for (index, run) in cmd_targets {
-                if let Some(cond) = current.acceptance.get_mut(index)
-                    && !cond.manual
-                {
-                    if recheck_all {
-                        cond.met = false;
-                        cond.met_at = None;
-                    }
-                    // A new round: the verifier may ask for reruns again.
-                    cond.reruns = 0;
-                    cond.status = AcceptanceStatus::Running;
-                    to_spawn.push((index, run));
-                }
-            }
-            if to_spawn.is_empty() {
-                release_check(CheckTarget::Ticket(ticket_id));
+        for (index, run) in cmd_targets {
+            if let Some(cond) = current.acceptance.get_mut(index)
+                && !cond.manual
+            {
+                cond.met = false;
+                cond.met_at = None;
+                // A new round: the verifier may ask for reruns again.
+                cond.reruns = 0;
+                cond.status = AcceptanceStatus::Running;
+                to_spawn.push((index, run));
             }
         }
-        let saved = save_ticket(state, current).await?;
-        let delivered = if to_spawn.is_empty() {
-            let delivered = deliver_if_met(state, saved).await?;
-            if delivered {
-                settle(state, requirement.id).await?;
-            }
-            delivered
-        } else {
-            false
-        };
-        (delivered, to_spawn, failed_files)
+        let saved = checked.save(state, current, to_spawn.is_empty()).await?;
+        if saved == Some(true) {
+            settle(state, requirement.id).await?;
+        }
+        (saved, to_spawn, failed_files)
+    };
+    let Some(delivered) = saved else {
+        drop(guard);
+        return evaluate_ticket(state, ticket_id, true).await;
     };
 
-    if !file_failures.is_empty() {
+    if spawn_commands.is_empty() && !file_failures.is_empty() {
         crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
             id: 0,
             brain_session_id: requirement.brain_session_id,
@@ -3366,27 +3424,18 @@ pub async fn evaluate_ticket(
         let ticket_title = ticket.title.clone();
         let ticket_provider = ticket.provider;
         tokio::spawn(async move {
-            let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
-            let mut failed_commands = Vec::new();
+            let mut results = Vec::new();
             for (index, run) in spawn_commands {
-                match run_and_record(&state, ticket_id, &ctx, index, &run).await {
-                    None => return,
-                    Some(false) => failed_commands.push(index),
-                    Some(true) => {}
-                }
+                let timeout = crate::scheduler::check_timeout(&state);
+                let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
+                results.push((index, passed, output));
             }
+            let result = record_command_results(&state, ticket_id, checked, results).await;
             drop(guard);
-            let delivered = {
-                let _change = CHANGES.lock().await;
-                let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
-                else {
-                    return;
-                };
-                let delivered = deliver_if_met(&state, current).await.unwrap_or(false);
-                if delivered {
-                    let _ = settle(&state, requirement_id).await;
-                }
-                delivered
+            let Ok(result) = result else { return };
+            let Some((delivered, failed_commands)) = result else {
+                let _ = evaluate_ticket(&state, ticket_id, true).await;
+                return;
             };
             if delivered {
                 let _ = maybe_evaluate_requirement(&state, requirement_id).await;
@@ -3416,45 +3465,45 @@ pub async fn evaluate_ticket(
     Ok(())
 }
 
-/// Run one command condition of a ticket and record what its exit code says,
-/// as Tendly decided it. `None` when the ticket closed meanwhile; the
-/// person's own decision on the condition stands over the result.
-async fn run_and_record(
+/// Apply the round's results and any delivery in a single report-guarded
+/// write. A person may have decided one of the conditions during the run.
+async fn record_command_results(
     state: &AppState,
     ticket_id: TicketId,
-    ctx: &CheckContext,
-    index: usize,
-    run: &str,
-) -> Option<bool> {
-    let timeout = crate::scheduler::check_timeout(state);
-    let (passed, output) = run_shell_check(run, ctx, timeout).await;
+    checked: CheckedReport,
+    results: Vec<(usize, bool, Option<String>)>,
+) -> Result<Option<(bool, Vec<usize>)>, ApiError> {
     let _change = CHANGES.lock().await;
-    let Ok(Some(mut current)) = db(state, move |store| store.ticket(ticket_id)).await else {
-        return None;
+    let Some(mut current) = db(state, move |store| store.ticket(ticket_id)).await? else {
+        return Ok(None);
     };
-    if matches!(
-        current.stage,
-        TicketStage::Draft | TicketStage::Delivered | TicketStage::Cancelled
-    ) {
-        return None;
-    }
+    let requirement_id = current.requirement_id;
     let now = Utc::now();
-    let cond = current.acceptance.get_mut(index)?;
-    if cond.manual {
-        return Some(cond.met);
+    let mut failed = Vec::new();
+    for (index, passed, output) in results {
+        if let Some(cond) = current.acceptance.get_mut(index)
+            && !cond.manual
+        {
+            cond.met = passed;
+            cond.met_at = passed.then_some(now);
+            cond.status = if passed {
+                AcceptanceStatus::Passed
+            } else {
+                AcceptanceStatus::Failed
+            };
+            cond.checked_at = Some(now);
+            cond.judged_by = Some(Judge::Tendly);
+            cond.output = output;
+            if !passed {
+                failed.push(index);
+            }
+        }
     }
-    cond.met = passed;
-    cond.met_at = passed.then_some(now);
-    cond.status = if passed {
-        AcceptanceStatus::Passed
-    } else {
-        AcceptanceStatus::Failed
-    };
-    cond.checked_at = Some(now);
-    cond.judged_by = Some(Judge::Tendly);
-    cond.output = output;
-    let _ = save_ticket(state, current).await;
-    Some(passed)
+    let delivered = checked.save(state, current, true).await?;
+    if delivered == Some(true) {
+        settle(state, requirement_id).await?;
+    }
+    Ok(delivered.map(|delivered| (delivered, failed)))
 }
 
 /// The item a failed condition is reported to the brain as, with what the
@@ -3486,55 +3535,62 @@ pub(crate) async fn rerun_command(
     ticket_id: TicketId,
     index: usize,
 ) -> Result<(), ApiError> {
-    let ticket = ticket_record(state, ticket_id).await?;
-    let run = match ticket.acceptance.get(index) {
-        Some(Acceptance {
-            check: AcceptanceCheck::Command { run },
-            run_as,
-            ..
-        }) => run_as.clone().unwrap_or_else(|| run.clone()),
-        _ => return Err(ApiError::bad("That condition is not a command")),
-    };
-    let ctx = ticket_check_context(state, &ticket).await?;
-    if !try_claim_check(CheckTarget::Ticket(ticket_id)) {
+    let target = CheckTarget::Ticket(ticket_id);
+    if !try_claim_check(target) {
         return Err(ApiError::conflict(
             "This ticket's checks are running now; call again when they finish",
         ));
     }
-    let guard = CheckGuard(CheckTarget::Ticket(ticket_id));
-    {
+    let guard = CheckGuard(target);
+    let (ticket, checked, run) = {
         let _change = CHANGES.lock().await;
+        let ticket = ticket_record(state, ticket_id).await?;
+        ensure_review(&ticket)?;
+        let run = match ticket.acceptance.get(index) {
+            Some(Acceptance {
+                check: AcceptanceCheck::Command { run },
+                run_as,
+                ..
+            }) => run_as.clone().unwrap_or_else(|| run.clone()),
+            _ => return Err(ApiError::bad("That condition is not a command")),
+        };
+        let checked = CheckedReport::capture(state, &ticket).await?;
+        (ticket, checked, run)
+    };
+    let ctx = ticket_check_context(state, &ticket).await?;
+    {
+        let change = CHANGES.lock().await;
         let mut current = ticket_record(state, ticket_id).await?;
+        ensure_review(&current)?;
         if let Some(cond) = current.acceptance.get_mut(index) {
             cond.status = AcceptanceStatus::Running;
         }
-        save_ticket(state, current).await?;
+        let saved = checked.save(state, current, false).await?;
+        if saved.is_none() {
+            drop(change);
+            drop(guard);
+            return evaluate_ticket(state, ticket_id, true).await;
+        }
     }
     let state = state.clone();
     let requirement_id = ticket.requirement_id;
     tokio::spawn(async move {
-        let result = run_and_record(&state, ticket_id, &ctx, index, &run).await;
+        let timeout = crate::scheduler::check_timeout(&state);
+        let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
+        let result =
+            record_command_results(&state, ticket_id, checked, vec![(index, passed, output)]).await;
         drop(guard);
         match result {
-            None => {}
-            Some(true) => {
-                let delivered = {
-                    let _change = CHANGES.lock().await;
-                    let Ok(Some(current)) = db(&state, move |store| store.ticket(ticket_id)).await
-                    else {
-                        return;
-                    };
-                    let delivered = deliver_if_met(&state, current).await.unwrap_or(false);
-                    if delivered {
-                        let _ = settle(&state, requirement_id).await;
-                    }
-                    delivered
-                };
-                if delivered {
-                    let _ = maybe_evaluate_requirement(&state, requirement_id).await;
-                }
+            Ok(None) => {
+                let _ = evaluate_ticket(&state, ticket_id, true).await;
             }
-            Some(false) => crate::verifier::rerun_failed(&state, ticket_id, index).await,
+            Ok(Some((true, _))) => {
+                let _ = maybe_evaluate_requirement(&state, requirement_id).await;
+            }
+            Ok(Some((false, failed))) if !failed.is_empty() => {
+                crate::verifier::rerun_failed(&state, ticket_id, index).await;
+            }
+            _ => {}
         }
         crate::scheduler::wake();
     });

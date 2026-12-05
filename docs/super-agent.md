@@ -411,7 +411,7 @@ Tendly sent before memory existed.
 - 大脑使用 `tendly_ticket` 的 `action: "object"` 解析引用，工具限制为当前大脑拥有的对象。验收条件及其证据在条件更新时关联。worker 可用 `tendly_report` 的 `operation` 字段登记已执行的外部操作回执，每次操作使用自己的 UUID。该字段只在日志中登记回执。
 - `tendly_session` 的 `action: "message"` 可用 `target_ref` 指向工单，并用 `message_id` 重试同一条消息。聊天框中「发送给」显示目标需求或带需求名称的工单。会话消息和插话 API 也接受可选的 `target_ref`。未指定时，worker 对话绑定其工单，大脑对话绑定当前面板所选需求或大脑会话。
 - 大脑使用原有 `session_id` 参数发送时，回执的 `id` 是收件会话 ID，并附工单、需求与当前及前后会话的关联字段（如适用）。显式使用 `target_ref` 时，`id` 是消息 ID。两种方式都返回 `message_id`、引用信封和投递状态。
-- 忙碌的 worker 收到 `queued` 或 `steered` 回执。停止中的 worker 收到 `parked` 回执，按工单绑定的消息等待恢复或更换 worker。显式绑定 `session` 的消息只投该会话，替换后该目标关闭，可以选择工单改投。队列保留消息 UUID 和顺序，原生审批仍由原审批入口处理。
+- 忙碌的 worker 收到 `queued` 或 `steered` 回执。大脑用旧 `session_id` 参数给停止的当前 worker 发消息时，发送会恢复会话，并返回启动错误（如有）。用 `target_ref` 发给停止的工单 worker 时，回执为 `parked`，消息等待恢复或更换 worker。显式绑定 `session` 的消息只投该会话，替换后该目标关闭，可以选择工单改投。队列保留消息 UUID 和顺序，原生审批仍由原审批入口处理。
 - 在 worker 对话里收到 `parked` 时，可以用「恢复 worker」启动当前会话。通过工单更换 worker 后，消息的详情会显示实际收件会话及 `replaces_session`。幂等重试返回最初的回执。
 - 工单交付或取消后，用户仍可在当前 worker 的会话内跟进，消息直接绑定该会话，工单保持原状态。
 - 收件箱中的待投报告在生成持久消息时推进游标。旧 worker 的报告随批标明历史来源。消息备好且挂到新会话后，详情可查实际收件会话。客户端进程和 SQLite 之间的中断可能留下 `uncertain` 状态，消息会保留投递凭据供核对。

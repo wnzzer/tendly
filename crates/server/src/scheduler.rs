@@ -925,8 +925,8 @@ pub async fn reported(
         if let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
             && matches!(ticket.stage, TicketStage::Running | TicketStage::Review)
         {
-            // Ready again while it waits: the work changed, so its unmet
-            // conditions are checked again.
+            // Ready again while it waits: automatically checked conditions
+            // must pass for the new report.
             ticket.stage = TicketStage::Review;
             ticket.updated_at = Utc::now();
             let id = ticket.id;
@@ -935,7 +935,7 @@ pub async fn reported(
         }
     }
     if let Some(ticket_id) = ready_ticket {
-        crate::orchestrator::evaluate_ticket(state, ticket_id, false).await?;
+        crate::orchestrator::evaluate_ticket(state, ticket_id, true).await?;
         crate::verifier::review(state, ticket_id).await;
     }
     wake();

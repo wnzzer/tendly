@@ -59,7 +59,7 @@ pub(super) struct Owned(pub(super) CFTypeRef);
 
 impl Owned {
     pub(super) fn new(object: CFTypeRef) -> Option<Self> {
-        (!object.is_null()).then_some(Self(object))
+        (!object.is_null()).then(|| Self(object))
     }
 }
 
@@ -134,4 +134,14 @@ pub(super) fn service_property(class: &CStr, key: &CStr) -> Option<Owned> {
 pub(super) fn is_dictionary(object: CFTypeRef) -> bool {
     // SAFETY: a live CF object.
     !object.is_null() && unsafe { CFGetTypeID(object) == CFDictionaryGetTypeID() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_cf_reference_is_not_owned_or_released() {
+        assert!(Owned::new(std::ptr::null()).is_none());
+    }
 }

@@ -296,28 +296,66 @@ impl Store {
         ticket: &Ticket,
         confirmation: Option<Option<i64>>,
     ) -> Result<bool> {
+        self.write_ticket(ticket, confirmation, None)
+            .map(|result| result.is_some())
+    }
+
+    /// Commit a check result only for the worker and ready report it checked.
+    /// None means the round is stale; Some says whether it delivered.
+    pub fn update_ticket_for_check(
+        &self,
+        ticket: &Ticket,
+        ready: Option<i64>,
+    ) -> Result<Option<bool>> {
+        self.write_ticket(ticket, None, Some(ready))
+    }
+
+    fn write_ticket(
+        &self,
+        ticket: &Ticket,
+        confirmation: Option<Option<i64>>,
+        checked_report: Option<Option<i64>>,
+    ) -> Result<Option<bool>> {
         // Preserve the acceptance timestamp for an already delivered ticket.
         let mut connection = self.connection.lock().expect("sqlite lock");
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let target = Ref::uuid(RefKind::Ticket, ticket.id);
         let session = ticket.session_id.map(|id| id.to_string());
+        let mut stage = ticket.stage;
         let mut report_to_pin = None;
-        if confirmation.is_some() || ticket.stage == TicketStage::Delivered {
+        if checked_report.is_some() || confirmation.is_some() || stage == TicketStage::Delivered {
             let review = tx.query_row(
-                "SELECT t.delivery_report_id, t.review_report_confirmed,
+                "SELECT t.stage, t.delivery_report_id, t.review_report_confirmed,
                         (SELECT id FROM agent_reports WHERE session_id=t.session_id AND state='ready' ORDER BY id DESC LIMIT 1)
-                 FROM tickets t WHERE t.id=?1 AND t.stage='review' AND t.session_id IS ?2",
+                 FROM tickets t WHERE t.id=?1 AND t.session_id IS ?2",
                 params![ticket.id.to_string(), session],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<i64>>(2)?)),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, bool>(2)?, row.get::<_, Option<i64>>(3)?)),
             ).optional()?;
-            if let Some((pinned, confirmed, latest)) = review {
-                let expected = confirmation.or(confirmed.then_some(pinned));
-                if expected.is_some_and(|id| id != latest) {
-                    return Ok(false);
+            if let Some((current, pinned, confirmed, latest)) = review {
+                if checked_report.is_some_and(|id| id != latest)
+                    || (checked_report.is_some()
+                        && matches!(current.as_str(), "draft" | "cancelled" | "delivered"))
+                {
+                    return Ok(None);
                 }
-                report_to_pin = latest;
-            } else if confirmation.is_some() {
-                return Ok(false);
+                if current == "review" {
+                    let expected = confirmation.or(confirmed.then_some(pinned));
+                    if expected.is_some_and(|id| id != latest) {
+                        if checked_report.is_none() {
+                            return Ok(None);
+                        }
+                        // Fresh automated results may be recorded pending a
+                        // new confirmation of the ready report by the person.
+                        stage = TicketStage::Review;
+                    }
+                    report_to_pin = latest;
+                } else if confirmation.is_some()
+                    || (checked_report.is_some() && stage == TicketStage::Delivered)
+                {
+                    return Ok(None);
+                }
+            } else if confirmation.is_some() || checked_report.is_some() {
+                return Ok(None);
             }
         }
         let prior = conditions_before(&tx, &target)?;
@@ -338,7 +376,7 @@ impl Store {
                 ticket.title,
                 ticket.task,
                 name(&ticket.deliverable),
-                name(&ticket.stage),
+                name(&stage),
                 name(&ticket.provider),
                 ticket.endpoint_id.map(|id| id.to_string()),
                 ticket.model,
@@ -361,10 +399,10 @@ impl Store {
             ],
         )?;
         if updated == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(stage == TicketStage::Delivered))
     }
 }
 
