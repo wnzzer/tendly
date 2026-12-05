@@ -146,6 +146,9 @@ pub struct ReviewRetry {
     pub endpoints: BTreeMap<Uuid, ReviewEndpointRetry>,
     pub unavailable_notified: bool,
     pub paused: bool,
+    /// A follow-up was requested without changing the active review round.
+    #[serde(default)]
+    pub requested: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

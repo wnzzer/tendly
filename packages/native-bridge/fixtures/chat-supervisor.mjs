@@ -1,6 +1,6 @@
 // Deterministic transport fixture. Never launches a CLI or contacts a model.
 import { createInterface } from 'node:readline';
-let turn;
+let turn, heldReview;
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 for await (const line of createInterface({input:process.stdin})) {
   const job=JSON.parse(line);
@@ -8,10 +8,11 @@ for await (const line of createInterface({input:process.stdin})) {
   if(job.type==='message') {
     turn=job.id;emit({type:'turn',id:turn,status:'running'});
     const said=String(job.content);
+    heldReview=said.startsWith('Review ticket ') && said.includes('SIMULATE_REVIEW_HOLD');
     if(said.includes('SIMULATE_QUOTA')) {emit({type:'message',id:'answer-'+turn,role:'assistant',text:'⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h51m26s.',delta:false});emit({type:'turn',id:turn,status:'completed'});}
     else if(said.includes('SIMULATE_FAIL')) {emit({type:'error',message:'The model crashed'});emit({type:'turn',id:turn,status:'failed'});}
     else if(said.includes('SIMULATE_EXIT')) {emit({type:'turn',id:turn,status:'interrupted'});process.exit(3);}
-    else if(job.content==='APPROVAL' || said.includes('SIMULATE_APPROVAL')) emit({type:'approval',id:'fixture-approval',title:'Fixture command approval',text:'A synthetic operation only',choices:['accept','decline','cancel']});
+    else if(heldReview || job.content==='APPROVAL' || said.includes('SIMULATE_APPROVAL')) emit({type:'approval',id:'fixture-approval',title:'Fixture command approval',text:'A synthetic operation only',choices:['accept','decline','cancel']});
     else if(said.includes('SIMULATE_AUTO_APPROVAL')) {emit({type:'approval',id:'fixture-auto-approval',title:'Fixture granted request',text:'A synthetic operation only',choices:['accept','decline'],automatic:true});emit({type:'turn',id:turn,status:'completed'});}
     else if(job.content!=='WAIT') {
       emit({type:'message',id:'answer-'+turn,role:'assistant',text:'fixture ',delta:true});
@@ -20,7 +21,13 @@ for await (const line of createInterface({input:process.stdin})) {
       emit({type:'turn',id:turn,status:'completed'});
     }
   }
-  if(job.type==='approval') {emit({type:'approval_resolved',id:job.request_id});emit({type:'tool',id:'fixture-tool',name:'Fixture',status:job.decision==='accept'?'completed':'failed',text:job.decision});emit({type:'turn',id:turn,status:'completed'});}
+  if(job.type==='approval') {
+    emit({type:'approval_resolved',id:job.request_id});
+    emit({type:'tool',id:'fixture-tool',name:'Fixture',status:job.decision==='accept'?'completed':'failed',text:job.decision});
+    const failed=heldReview && job.decision==='decline';
+    if(failed) emit({type:'error',message:'model_not_found in active round'});
+    emit({type:'turn',id:turn,status:failed?'failed':'completed'});
+  }
   if(job.type==='interrupt') {emit({type:'approval_resolved',id:'fixture-approval'});emit({type:'turn',id:turn,status:'interrupted'});}
   if(job.type==='shutdown') {emit({type:'exit'});break;}
 }
