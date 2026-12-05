@@ -50,6 +50,10 @@ import ChatEffortChip from "./ChatEffortChip.vue";
 import ChatPermissionChip from "./ChatPermissionChip.vue";
 import ChatEndpointChoices from "./ChatEndpointChoices.vue";
 import { profileUsable, unusableReason } from "./profile-preferences";
+import BrainNotice from "./BrainNotice.vue";
+import { brainSwitchChoices } from "./brain-client-switch";
+import { coordinators, refreshBrains, switchBrainClient } from "./orchestrator";
+import { loadPreferences } from "./preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
 import ChatApprovalDock from "./ChatApprovalDock.vue";
@@ -928,10 +932,20 @@ function useStarter(prompt: string) {
  */
 /** Who wrote a reply: this session's client, or the one a carried-over reply came from. */
 const authorOf = (item: { provider?: string }) => (item.provider ?? props.session.provider) as ProviderKind;
-// A super agent stays on its client: its role and tool gate are set for that
-// client at launch, so another client means a new super agent.
-const handoffChoices = computed(() =>
-  orchestrator ? [] : handoffChoicesFor(props.session.provider, endpointMenuProfiles.value ?? props.profiles, t),
+// An ordinary session carries its conversation to a new session on another
+// client. A super agent moves in place instead (PUT /brains/:id/client): the
+// same session, ledger and tickets, a new native context; only clients the
+// server lets coordinate, on endpoints that can start, are offered.
+const handoffChoices = computed(() => {
+  const profiles = endpointMenuProfiles.value ?? props.profiles;
+  if (!orchestrator) return handoffChoicesFor(props.session.provider, profiles, t);
+  if (!backendCapabilities.brainClientSwitch || !coordinators.value.length) return [];
+  return brainSwitchChoices(props.session.provider, profiles, coordinators.value, t);
+});
+/** A super agent switches only between turns and after approvals; it never interrupts or skips them. */
+const brainSwitchBlocked = computed(() => !!orchestrator && turnBusy.value);
+const brainSwitchGated = computed(
+  () => !!handoffTarget.value && !!agentClient(handoffTarget.value.provider)?.brainGate,
 );
 const handoffTarget = ref<HandoffChoice>();
 function pickHandoff(choice: HandoffChoice) {
@@ -943,6 +957,22 @@ async function confirmHandoff() {
   const choice = handoffTarget.value,
     source = props.session;
   if (!choice || actionBusy.value) return;
+  if (orchestrator) {
+    if (brainSwitchBlocked.value || !choice.profileId) return;
+    await runAction(async id => {
+      await switchBrainClient(id, { provider: choice.provider, endpointId: choice.profileId! });
+      handoffTarget.value = undefined;
+      if (props.session.id === id && mounted.value) {
+        selectedProfile.value = choice.profileId!;
+        // The server remembered the endpoint; the brain list carries the new client.
+        void loadPreferences(true);
+        void refreshBrains().catch(() => undefined);
+        emit("changed");
+        await load();
+      }
+    });
+    return;
+  }
   await runAction(async () => {
     const created = await request<Session>(
       `${workspacePath(choice.workspaceId ?? source.workspace_id)}/sessions`,
@@ -2728,7 +2758,42 @@ function keydown(event: KeyboardEvent) {
             </button>
           </div>
         </div>
-        <div v-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
+        <div v-if="handoffTarget && orchestrator" class="chat-endpoint-confirm chat-handoff-confirm">
+          <strong>{{
+            t("Move this super agent to {provider}?", { provider: providerLabel(handoffTarget.provider) })
+          }}</strong>
+          <p>
+            {{
+              t(
+                "It keeps this session, its tickets, queued reports and audit record. A new native conversation starts in {provider}; this conversation goes to it as text only, without tool output or permission decisions.",
+                { provider: providerLabel(handoffTarget.provider) },
+              )
+            }}
+          </p>
+          <p v-if="brainSwitchBlocked" role="status">
+            {{
+              t(
+                "A turn or an approval is still open. Wait for it to finish, or stop it first; nothing is interrupted for you.",
+              )
+            }}
+          </p>
+          <BrainNotice
+            v-if="brainSwitchGated"
+            :provider="handoffTarget.provider"
+            :endpoint-id="handoffTarget.profileId ?? undefined"
+            :notice-key="`switch:${session.id}:${handoffTarget.provider}:${handoffTarget.profileId}`"
+          />
+          <div>
+            <button type="button" :disabled="actionBusy || brainSwitchBlocked" @click="confirmHandoff">
+              {{ t("Switch to {provider}", { provider: providerLabel(handoffTarget.provider) }) }}</button><button
+              type="button"
+              @click="handoffTarget = undefined"
+            >
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-else-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
           <strong>{{
             t("Continue this conversation in {provider}?", { provider: providerLabel(handoffTarget.provider) })
           }}</strong>
@@ -2984,6 +3049,7 @@ function keydown(event: KeyboardEvent) {
                 :configurable="canConfigure"
                 :name="endpointName"
                 :handoffs="handoffChoices"
+                :in-place="!!orchestrator"
                 :preview="isPreview"
                 @pick="pickEndpoint"
                 @handoff="pickHandoff"
@@ -3021,6 +3087,7 @@ function keydown(event: KeyboardEvent) {
                 :configurable="canConfigure"
                 :name="endpointName"
                 :handoffs="handoffChoices"
+                :in-place="!!orchestrator"
                 :preview="isPreview"
                 @pick="pickEndpoint"
                 @handoff="pickHandoff"

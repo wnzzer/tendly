@@ -56,7 +56,7 @@
 
 ## 项目内换客户端
 
-超级 agent 不再锁定创建时的客户端。调度台顶栏的客户端 chip（以及「⋯」菜单）可以把它原地换到另一个受支持的客户端：
+超级 agent 不再锁定创建时的客户端。它输入框上的端点菜单与普通会话是同一个：同客户端换端点、模型和深度走普通会话的现有通路；菜单里的「换成其他客户端」列出其他可协调、已安装且端点可用的客户端，确认后原地换到该客户端（不新开会话、不改路由）。回合进行中或有待审批时确认按钮不可用，提示等回合结束或先停止，不会自动中断；Antigravity 仍会在确认处展示权限风险。切换记入对话里的边界记录，顶栏的客户端 chip 点开是变更记录：
 
 ```text
 PUT /api/orchestrator/brains/:id/client
@@ -86,7 +86,7 @@ PUT /api/orchestrator/brains/:id/client
 
 `GET /api/orchestrator/brains` 还返回 `coordinators`：客户端、是否本机安装、`capabilities`（含 `coordinate` 和 `limits`），来自 `can_coordinate()` 注册表。前端据此列出可切换的客户端，不再自己维护「受支持列表」。`/api/health` 的 `capabilities` 增加 `brain_client_switch`，旧服务端上新界面自然隐藏入口。
 
-不允许的：大脑自助切换（没有对应的 MCP 工具）、自动回退到旧客户端、跨客户端的普通会话原地切换（普通会话仍只能同客户端换端点，跨客户端走 `handoff` 新会话），以及改变工单 `restart` 的语义。
+不允许的：大脑自助切换（没有对应的 MCP 工具）、自动回退到旧客户端、跨客户端的普通会话原地切换（普通会话仍只能同客户端换端点，跨客户端走 `handoff` 新会话；界面也不再为超级 agent 单独做一个切换对话框，`interrupt` 只保留在 API，界面不暴露），以及改变工单 `restart` 的语义。
 
 ## 跨工作区派工
 

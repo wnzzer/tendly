@@ -151,9 +151,10 @@ test("the pane offers coordinating clients from the registry and shows the notic
   // A marker in the brain's header that stays, and the panel below it.
   assert.ok(pane.includes('<BrainNotice v-if="brainGated" layout="marker"'));
   assert.ok(pane.includes('<BrainNotice v-if="brainGated" class="orch-brain-notice" layout="panel"'));
-  const switchDialog = markupOf(new URL("./BrainClientSwitchDialog.vue", import.meta.url));
-  assert.ok(switchDialog.includes('<BrainNotice v-if="!done && agentClient(chosen.provider)?.brainGate"'));
-  assert.ok(switchDialog.includes(':endpoint-id="endpointUsable ? endpoint : undefined"'));
+  // Switching client is the ordinary composer's: the agy risk notice shows in its confirmation.
+  const chat = markupOf(new URL("./ChatSessionPane.vue", import.meta.url));
+  assert.ok(chat.includes('v-if="brainSwitchGated"'));
+  assert.ok(chat.includes(':endpoint-id="handoffTarget.profileId ?? undefined"'));
   const notice = markupOf(new URL("./BrainNotice.vue", import.meta.url));
   assert.ok(notice.includes("v-if=\"layout !== 'panel'\""), "the marker is drawn whether or not the panel is open");
 });

@@ -29,7 +29,6 @@ import {
   acceptTicket,
   approveRequirement,
   coordinatingClients,
-  coordinators,
   knownBrains,
   refreshBrains,
   attention,
@@ -75,7 +74,6 @@ import {
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
-import BrainClientSwitchDialog from "./BrainClientSwitchDialog.vue";
 import BrainClientHistoryDialog from "./BrainClientHistoryDialog.vue";
 import EndpointPicker from "./EndpointPicker.vue";
 import { backendCapabilities } from "./backend-capabilities";
@@ -651,17 +649,13 @@ function showRequirement(id: string) {
     drawerScroll.value?.querySelector(`[data-requirement="${id}"]`)?.scrollIntoView({ block: "start" }),
   );
 }
-// The menu behind "⋯" and the client chip's menu: close on a pointer outside
-// them or on Escape.
+// The menu behind "⋯": close on a pointer outside it or on Escape.
 const moreOpen = ref(false);
 const moreRoot = ref<HTMLElement>();
-const clientMenuOpen = ref(false);
-const clientRoot = ref<HTMLElement>();
 function closeMore(event: Event) {
   const outside = (root?: HTMLElement) => !root?.contains(event.target as Node);
   const escaping = event instanceof KeyboardEvent && event.key === "Escape";
   if (moreOpen.value && (escaping || outside(moreRoot.value))) moreOpen.value = false;
-  if (clientMenuOpen.value && (escaping || outside(clientRoot.value))) clientMenuOpen.value = false;
 }
 onMounted(() => {
   document.addEventListener("pointerdown", closeMore, true);
@@ -759,16 +753,9 @@ watch(
 void loadPreferences().then(() => {
   if (!setupTouched.value) setupEndpoint.value = lastUsedEndpoint();
 });
-// Moving this super agent to another client in place, and the record of it.
-const switchClientOpen = ref(false);
+// The record of this super agent's client moves (switching itself lives in the composer).
 const clientHistoryOpen = ref(false);
 const clientSwitchSupported = computed(() => !!backendCapabilities.brainClientSwitch);
-/** A switch moves the session and starts a new native context: refresh both. */
-function clientSwitched() {
-  void loadPreferences(true);
-  void refreshBrains().catch(() => undefined);
-  emit("changed");
-}
 const setupName = ref("");
 const setupError = ref("");
 async function setUp() {
@@ -889,27 +876,17 @@ async function setUp() {
             persist
           />
           <span class="orch-spacer" />
-          <div v-if="clientSwitchSupported" ref="clientRoot" class="orch-client">
+          <div v-if="clientSwitchSupported" class="orch-client">
             <button
               type="button"
               class="orch-client-chip"
-              :aria-expanded="clientMenuOpen"
               :aria-label="t('Client: {client}', { client: providerLabel(brain.provider) })"
-              :title="t('Change the client that coordinates this super agent')"
-              @click="clientMenuOpen = !clientMenuOpen"
+              :title="t('Client changes…')"
+              @click="clientHistoryOpen = true"
             >
               <ProviderIcon :provider="brain.provider" :size="13" />
               <span>{{ providerLabel(brain.provider) }}</span>
-              <Icon :class="['att-chevron', { open: clientMenuOpen }]" name="chevron" :size="12" />
             </button>
-            <div v-if="clientMenuOpen" class="orch-menu" role="menu">
-              <button type="button" role="menuitem" @click="((clientMenuOpen = false), (switchClientOpen = true))">
-                <span class="orch-menu-check" />{{ t("Switch client…") }}
-              </button>
-              <button type="button" role="menuitem" @click="((clientMenuOpen = false), (clientHistoryOpen = true))">
-                <span class="orch-menu-check" />{{ t("Client changes…") }}
-              </button>
-            </div>
           </div>
           <button
             v-if="!drawerOpen && !narrow"
@@ -1551,15 +1528,6 @@ async function setUp() {
       </template>
     </TicketDetails>
   </Teleport>
-  <BrainClientSwitchDialog
-    v-if="switchClientOpen && brain"
-    :session="brain"
-    :profiles="profiles"
-    :coordinators="coordinators"
-    @close="switchClientOpen = false"
-    @switched="clientSwitched"
-    @profiles="emit('profiles')"
-  />
   <BrainClientHistoryDialog
     v-if="clientHistoryOpen && brain"
     :session="brain"

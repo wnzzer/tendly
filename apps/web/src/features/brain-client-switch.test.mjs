@@ -1,13 +1,6 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
-import {
-  switchConfiguration,
-  switchDirection,
-  switchEndpointSelection,
-  switchNotes,
-  switchTargets,
-} from "./brain-client-switch.ts";
-import { PROFILE_CHOICE_REQUIRED, PROFILE_NONE } from "./profile-preferences.ts";
+import { brainSwitchChoices, switchConfiguration, switchDirection } from "./brain-client-switch.ts";
 import { translate } from "../i18n/index.ts";
 import { switchBrainClient } from "./orchestrator.ts";
 
@@ -46,76 +39,15 @@ const profiles = [
   { id: "55555555-5555-4555-8555-555555555555", name: "Pi work", provider: "pi", usable: true },
 ];
 
-test("only coordinating clients are offered, never the one the brain is on", () => {
-  const targets = switchTargets(coordinators, profiles, "claude_code", t);
+test("only installed coordinating clients on usable endpoints are offered, never the current client", () => {
+  const choices = brainSwitchChoices("claude_code", profiles, coordinators, t);
   assert.deepEqual(
-    targets.map(target => target.provider),
-    ["codex", "gemini"],
-    "Pi cannot coordinate and the current client is not a destination",
+    choices.map(choice => [choice.provider, choice.profileId]),
+    [["codex", "22222222-2222-4222-8222-222222222222"]],
+    "Pi cannot coordinate, Gemini is not installed, the blank Codex endpoint cannot start, the current client is not a destination",
   );
-});
-
-test("each candidate says where it can start and why not", () => {
-  const [codex, gemini] = switchTargets(coordinators, profiles, "claude_code", t);
-  assert.equal(codex.blocked, "");
-  assert.deepEqual(
-    codex.endpoints.map(endpoint => [endpoint.profile.id, endpoint.usable, endpoint.reason]),
-    [
-      ["22222222-2222-4222-8222-222222222222", true, ""],
-      ["33333333-3333-4333-8333-333333333333", false, "Signed out"],
-    ],
-  );
-  // Not installed: still listed, with the reason, so an empty dialog is never a mystery.
-  assert.equal(gemini.present, false);
-  assert.equal(gemini.blocked, "Not installed on this host");
-  assert.deepEqual(gemini.limits, []);
-});
-
-test("a candidate with no usable endpoint is blocked, naming the client", () => {
-  const withoutUsable = profiles.filter(profile => profile.id !== "22222222-2222-4222-8222-222222222222");
-  const codex = switchTargets(coordinators, withoutUsable, "claude_code", t).find(
-    target => target.provider === "codex",
-  );
-  assert.equal(codex.blocked, "No usable endpoint for Codex");
-});
-
-test("the target's last used endpoint is preselected while it still works", () => {
-  assert.equal(
-    switchEndpointSelection("codex", profiles, "22222222-2222-4222-8222-222222222222"),
-    "22222222-2222-4222-8222-222222222222",
-  );
-  // The remembered one is gone or unusable: choose explicitly, as when creating.
-  assert.equal(
-    switchEndpointSelection("codex", profiles, "33333333-3333-4333-8333-333333333333"),
-    PROFILE_CHOICE_REQUIRED,
-  );
-  assert.equal(switchEndpointSelection("codex", profiles, null), PROFILE_CHOICE_REQUIRED);
-  // A client with nothing usable points at its endpoint settings.
-  assert.equal(
-    switchEndpointSelection(
-      "codex",
-      profiles.filter(entry => entry.id === "33333333-3333-4333-8333-333333333333"),
-      null,
-    ),
-    PROFILE_NONE,
-  );
-});
-
-test("the confirmation says what changes and what does not", () => {
-  const [codex] = switchTargets(coordinators, profiles, "claude_code", t);
-  const notes = switchNotes(codex, t);
-  assert.equal(notes.length, 5, "four promises and the client's own limit");
-  assert.match(notes[0], /new native conversation starts in Codex/);
-  assert.match(notes[0], /as text/, "the earlier conversation is carried as text");
-  assert.match(notes[0], /tool calls/, "tool calls are not carried");
-  assert.match(notes[1], /Tools, the permission mode, the model and the thinking depth follow Codex/);
-  assert.match(notes[2], /Requirements, tickets, the record and queued reports stay/);
-  assert.match(notes[2], /Running workers are not affected/);
-  assert.match(notes[3], /balance and usage readings/);
-  assert.equal(notes[4], "Codex has no shell as the brain");
-  // A client that does nothing differently has nothing extra to say.
-  const plain = switchNotes({ label: "Claude Code", limits: [] }, t);
-  assert.equal(plain.length, 4);
+  // Nothing from the server's registry, nothing offered.
+  assert.deepEqual(brainSwitchChoices("claude_code", profiles, [], t), []);
 });
 
 test("a record row names the move and the configuration it started with", () => {
@@ -143,14 +75,8 @@ test("a record row names the move and the configuration it started with", () => 
 
 test("the wording is Chinese in the Chinese interface and interpolates", () => {
   const zh = (text, values = {}) => translate(text, "zh-CN", values);
-  assert.equal(zh("Switch client"), "切换客户端");
   assert.equal(zh("Client changes…"), "客户端变更记录…");
-  const [codex] = switchTargets(coordinators, profiles, "claude_code", zh);
-  const notes = switchNotes(codex, zh);
-  assert.match(notes[0], /Codex 会开一段新的原生对话/);
-  assert.match(notes[0], /文本/);
-  assert.match(notes[1], /工具、权限模式、模型和思考深度改用 Codex 的设置/);
-  assert.match(notes[2], /需求、工单、记录和排队中的汇报都保留/);
+  assert.equal(zh("Move this super agent to {provider}?", { provider: "Codex" }), "把这个超级 agent 切到 Codex？");
   // Source text stays English where the dictionary has nothing.
   assert.equal(translate("Some untranslated line", "zh-CN"), "Some untranslated line");
 });
@@ -209,4 +135,24 @@ test("a refused switch rejects with the server's reason, so the client stays", a
   } finally {
     restore.mock.restore();
   }
+});
+
+test("a super agent switches from the ordinary endpoint menu, in place, never interrupting", async () => {
+  const { markupOf } = await import("../source-text.mjs");
+  const chat = markupOf(new URL("./ChatSessionPane.vue", import.meta.url));
+  // Same entry and choice component as an ordinary session.
+  assert.ok(chat.includes("brainSwitchChoices(props.session.provider"));
+  assert.ok(chat.includes(':in-place="!!orchestrator"'));
+  // The brain path calls the in-place API and never routes to a new session.
+  const start = chat.indexOf("if (orchestrator) {if (brainSwitchBlocked");
+  const brain = chat.slice(start, chat.indexOf("await runAction(async () => {const created", start));
+  assert.ok(start > 0 && brain.length > 0);
+  assert.ok(brain.includes("switchBrainClient(id,"));
+  assert.ok(!brain.includes("openSession") && !brain.includes("interrupt"));
+  // A busy turn or pending approval disables the confirm; nothing is interrupted for the person.
+  assert.ok(chat.includes("const brainSwitchBlocked = computed(() => !!orchestrator && turnBusy.value)"));
+  assert.ok(chat.includes(':disabled="actionBusy || brainSwitchBlocked"'));
+  // The old separate dialog is gone.
+  const pane = markupOf(new URL("./OrchestratorPane.vue", import.meta.url));
+  assert.ok(!pane.includes("BrainClientSwitchDialog"));
 });

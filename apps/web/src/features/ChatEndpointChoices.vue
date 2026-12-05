@@ -28,6 +28,8 @@ const props = defineProps<{
   /** How the session's endpoint is named, for one no longer in the list. */
   name: string;
   handoffs: HandoffChoice[];
+  /** The clients move this very session (a super agent) instead of opening a new one. */
+  inPlace?: boolean;
   /** The phone's card layout, rather than the chip's menu. */
   card?: boolean;
   preview?: boolean;
@@ -91,7 +93,9 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
       ><p class="chat-menu-section">
         {{ t("Switch to another client")
         }}<small>{{
-          t("Opens a new session with this conversation in its message box; this one stays as it is.")
+          inPlace
+            ? t("Keeps this session, its tickets and queued reports; a new native conversation starts in the client.")
+            : t("Opens a new session with this conversation in its message box; this one stays as it is.")
         }}</small>
       </p>
       <button
@@ -150,7 +154,11 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
         ><Icon name="chevron" :size="12" class="chat-card-handoff-caret" />
       </summary>
       <p>
-        {{ t("Opens a new session with this conversation in its message box; this one stays as it is.") }}
+        {{
+          inPlace
+            ? t("Keeps this session, its tickets and queued reports; a new native conversation starts in the client.")
+            : t("Opens a new session with this conversation in its message box; this one stays as it is.")
+        }}
       </p>
       <nav>
         <button
