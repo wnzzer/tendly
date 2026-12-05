@@ -316,6 +316,14 @@ struct Gemini {
 /// The message the background `agy models` run sends the conversation.
 const LISTED: &str = "tendly/models";
 
+/// How the `agy models` probe is started: the session's own program, resolved
+/// by the one launcher every client start uses. A probe that execs the file
+/// itself cannot run an `.mjs` client or an npm shim on Windows, where the
+/// platform has no shebang to fall back on.
+fn models_command(program: &str) -> std::io::Result<(String, Vec<String>)> {
+    crate::bridge::client_program(program, &["models".to_owned()])
+}
+
 impl Gemini {
     fn session(&self) -> Option<String> {
         self.core.native_session_id.clone()
@@ -438,9 +446,12 @@ impl Gemini {
     /// empty leaves nothing in agy's history; until then the model and depth
     /// chips are offered what `agy models` lists, which opens nothing either.
     fn list_models(&self) {
-        let mut command = tokio::process::Command::new(&self.program);
+        let Ok((program, args)) = models_command(&self.program) else {
+            return;
+        };
+        let mut command = tokio::process::Command::new(program);
         command
-            .arg("models")
+            .args(&args)
             .current_dir(&self.core.cwd)
             .envs(&self.catalog_env)
             .stdin(std::process::Stdio::null())
@@ -1610,6 +1621,34 @@ mod tests {
             cwd: "/work".into(),
             resume_id: resume.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn the_models_probe_runs_agy_through_the_launcher_every_start_uses() {
+        // The fixture is a `.mjs` script, like a client that ships as one. Asking
+        // it for models the way the probe does must go through
+        // `bridge::client_program`, which is what turns a script or an npm shim
+        // into a Node run where the platform cannot exec it (Windows), and then
+        // must actually list models there too.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/native-bridge/fixtures/agy-cli.mjs");
+        crate::bridge::launches::reset();
+        let (program, args) = models_command(&fixture.to_string_lossy()[..]).expect("launched");
+        assert_eq!(
+            crate::bridge::launches::count(),
+            1,
+            "the probe must resolve `agy` instead of exec'ing it itself"
+        );
+        assert_eq!(args, vec!["models".to_owned()]);
+        let output = std::process::Command::new(&program)
+            .args(&args)
+            .output()
+            .expect("run what the launcher chose");
+        let listed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            listed.contains("gemini-4-neon-high"),
+            "{program} {args:?} listed no models: {listed}"
+        );
     }
 
     #[test]

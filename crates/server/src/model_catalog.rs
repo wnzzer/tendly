@@ -344,12 +344,17 @@ async fn unconfigured_models(
     let directory = providers::private_dir(
         &std::env::temp_dir().join(format!("tendly-models-{}", uuid::Uuid::new_v4())),
     )?;
-    let mut command =
-        tokio::process::Command::new(crate::clients::program(state_dir, &profile.provider));
-    command
-        .args(client.catalog_args())
-        .args(client.unconfigured_catalog_args())
-        .current_dir(&directory);
+    let program = crate::clients::program(state_dir, &profile.provider);
+    let args = client
+        .catalog_args()
+        .iter()
+        .chain(client.unconfigured_catalog_args())
+        .map(|argument| (*argument).to_owned())
+        .collect::<Vec<String>>();
+    let (program, args) = crate::bridge::client_program(&program, &args)
+        .map_err(|error| ApiError::bad(format!("The client could not be started: {error}")))?;
+    let mut command = tokio::process::Command::new(program);
+    command.args(&args).current_dir(&directory);
     let prefixes: Vec<&str> = crate::adapters::all()
         .flat_map(|client| client.account_prefixes())
         .copied()
@@ -534,8 +539,15 @@ async fn native_models(
     )?;
     let spec = crate::native_config::build(state, &profile.provider, reference, directory.clone())?;
     let client = crate::adapters::agent(profile.provider)?;
-    let mut command = tokio::process::Command::new(&spec.program);
-    command.args(client.catalog_args()).current_dir(&directory);
+    let catalog_args = client
+        .catalog_args()
+        .iter()
+        .map(|argument| (*argument).to_owned())
+        .collect::<Vec<String>>();
+    let (program, args) = crate::bridge::client_program(&spec.program, &catalog_args)
+        .map_err(|error| ApiError::bad(format!("The client could not be started: {error}")))?;
+    let mut command = tokio::process::Command::new(program);
+    command.args(&args).current_dir(&directory);
     for key in &spec.env_remove {
         command.env_remove(key);
     }

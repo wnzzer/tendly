@@ -126,10 +126,11 @@ pub fn program(state_dir: &Path, provider: &ProviderKind) -> String {
 }
 
 async fn version(program: &str) -> Option<String> {
+    let (program, args) = crate::bridge::client_program(program, &["--version".to_owned()]).ok()?;
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new(program)
-            .arg("--version")
+            .args(&args)
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stderr(Stdio::null())

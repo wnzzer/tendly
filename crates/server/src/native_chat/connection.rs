@@ -15,9 +15,7 @@ impl<T, R, X: Default> Core<T, R, X> {
 
     /// Start the client with its own arguments, in the session's directory.
     pub fn spawn(&mut self, program: &str, args: &[String]) -> Result<(), ()> {
-        let node = crate::bridge::js_runtime();
-        let (program, args) =
-            process::launcher_with_node(program, args, &node.to_string_lossy()).map_err(|_| ())?;
+        let (program, args) = crate::bridge::client_program(program, args).map_err(|_| ())?;
         let mut command = tokio::process::Command::new(program);
         command
             .args(args)

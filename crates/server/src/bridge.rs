@@ -67,6 +67,44 @@ fn choose_runtime(primary: Option<OsString>, legacy: Option<OsString>) -> OsStri
         .unwrap_or_else(|| "node".into())
 }
 
+/// The program and arguments that run a native client, resolved the one way
+/// every caller starts one.
+///
+/// A client is not always a native binary: it can be a managed copy, a Node
+/// script (a fixture, a test, a client that ships as `.mjs`), or an npm `.cmd`
+/// shim. [`process::launcher_with_node`] turns those into a Node run, in a
+/// session launch and in a probe alike, so a model list and the session that
+/// offers it come from the same program. On Unix it is the identity.
+pub fn client_program(program: &str, args: &[String]) -> std::io::Result<(String, Vec<String>)> {
+    #[cfg(test)]
+    launches::record();
+    process::launcher_with_node(program, args, &js_runtime().to_string_lossy())
+}
+
+/// How often [`client_program`] was consulted on this thread. A test that starts
+/// a client's file by itself never touches it, which is exactly the bug a
+/// regression test needs to see.
+#[cfg(test)]
+pub mod launches {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        COUNT.with(|count| count.set(0));
+    }
+
+    pub fn count() -> usize {
+        COUNT.with(Cell::get)
+    }
+
+    pub(super) fn record() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+}
+
 /// A command that runs `script` under [`js_runtime`], with `node_options`
 /// before the script. Its stdin and stdout are piped and stderr discarded, it
 /// is killed if dropped, it leads a process group of its own (so the caller

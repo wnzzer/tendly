@@ -91,8 +91,9 @@ fn client_label(provider: &str) -> &str {
 /// Become the client: on Unix this process is replaced, so the terminal's
 /// signals and exit status are the client's own; elsewhere it waits for it.
 fn run(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
-    let mut command = Command::new(&plan.program);
-    command.args(&plan.args).current_dir(&plan.cwd);
+    let (program, args) = crate::bridge::client_program(&plan.program, &plan.args)?;
+    let mut command = Command::new(&program);
+    command.args(&args).current_dir(&plan.cwd);
     for key in &plan.env_remove {
         command.env_remove(key);
     }

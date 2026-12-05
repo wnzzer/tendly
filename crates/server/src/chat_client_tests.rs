@@ -322,6 +322,32 @@ async fn scenario_for(client: &Client, name: &str, args: &[&str], steps: &[Step]
     rust.0
 }
 
+/// `agy models` is asked the same way the session's own process is started.
+///
+/// A probe that execs the client file itself works only where the platform can
+/// run a script by its shebang; on Windows it announces no models at all, and
+/// every agy scenario then fails waiting for them. Counting the launches keeps
+/// the probe on the shared resolver on every platform CI runs.
+#[tokio::test]
+async fn asking_agy_for_models_goes_through_the_session_launcher() {
+    let dir = scenario_dir("agy-models-launcher");
+    let log = dir.join("native.jsonl");
+    let mut adapter = (GEMINI.adapter)(&environment(&log), &[]);
+    crate::bridge::launches::reset();
+    adapter
+        .start(&init_for(&GEMINI, &dir, &[]))
+        .await
+        .expect("start");
+    let launches = crate::bridge::launches::count();
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    // The chat process, then the models probe: both resolved by the launcher.
+    assert!(
+        launches >= 2,
+        "the models probe started agy by itself instead of resolving it ({launches} launch(es))"
+    );
+}
+
 fn turn(event: &Value, id: &str, status: &str) -> bool {
     event["type"] == "turn" && event["id"] == id && event["status"] == status
 }

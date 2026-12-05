@@ -349,15 +349,21 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let tailnet_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let tailnet = tailscale::Tailnet::new(&state_dir, tailnet_listener.local_addr()?.port());
     let claude_bin = clients::program(&state_dir, &tendly_domain::ProviderKind::ClaudeCode);
-    let help = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::process::Command::new(claude_bin)
-            .arg("--help")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let claude_manual_mode = matches!(help,Ok(Ok(ref output)) if String::from_utf8_lossy(&output.stdout).contains("\"manual\""));
+    let help = bridge::client_program(&claude_bin, &["--help".to_owned()]);
+    let claude_manual_mode = match help {
+        Ok((program, args)) => {
+            let help = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::process::Command::new(program)
+                    .args(&args)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            matches!(help, Ok(Ok(ref output)) if String::from_utf8_lossy(&output.stdout).contains("\"manual\""))
+        }
+        Err(_) => false,
+    };
     // Before anything resolves a bridge path: a single-file release carries the
     // Node modules inside it and has to place them first.
     installation::place_native_bridge(&state_dir)?;
