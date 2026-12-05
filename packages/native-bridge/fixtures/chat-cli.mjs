@@ -68,6 +68,10 @@ for await(const line of createInterface({input:process.stdin})) {
         native('item/started',{threadId:thread,turnId:activeTurn,item:{type:'commandExecution',id:'tool-'+turn,command:'printf fixture',status:'inProgress'}});
         requestId='approval-'+turn;send({id:requestId,method:'item/commandExecution/requestApproval',params:{threadId:thread,turnId:activeTurn,itemId:'tool-'+turn,command:'printf fixture',availableDecisions:['accept','decline','cancel']}});continue;
       }
+      if(mode==='human'){
+        native('item/started',{threadId:thread,turnId:activeTurn,item:{type:'commandExecution',id:'tool-'+turn,command:'printf fixture',status:'inProgress'}});
+        requestId='approval-'+turn;send({id:requestId,method:'item/commandExecution/requestApproval',params:{threadId:thread,turnId:activeTurn,itemId:'tool-'+turn,kind:'humanCommand',reason:'A managed checkpoint needs a person.',command:'printf fixture',availableDecisions:['accept','decline','cancel']}});continue;
+      }
       if(mode==='ask'){requestId='approval-'+turn;send({id:requestId,method:'item/tool/requestUserInput',params:{threadId:thread,turnId:activeTurn,questions:[{id:'format',header:'Format',question:'Which format?',options:[{label:'Brief'},{label:'Long'}],isOther:true}]}});continue;}
       if(mode==='permissions'){requestId='approval-'+turn;send({id:requestId,method:'item/permissions/requestApproval',params:{threadId:thread,turnId:activeTurn,permissions:{network:{enabled:true}}}});continue;}
       if(mode==='tools'){

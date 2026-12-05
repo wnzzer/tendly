@@ -82,7 +82,17 @@ Git 只向 hook 提供推送涉及的 ref 和提交，命令行上的 force 标�
 | Gemini / Antigravity | 使用 ACP，创建或接续会话后在首次 prompt 前发送 `session/set_mode`，`modeId` 为 `auto`。 |
 | Pi | 使用 `--mode rpc`，工具默认直接运行，无独立的权限模式参数。 |
 
-客户端的全信任不等于它永不发问。Claude Code 在 `bypassPermissions` 下仍保留几项安全检查，例如它读不出目标变量的 `rm`（“Dangerous rm operation … This requires explicit approval and cannot be auto-allowed by permission rules”）；老版本客户端也可能有别的硬停。所以 worker 和验收 agent 的会话里，客户端发来的权限请求由 Tendly 自己按「允许」回答，并把它写成一条已解决的记录（“已自动允许”），不弹给人、不计入待审批、不通知大脑；只有客户端的**提问**仍然找人：Claude Code 的 `AskUserQuestion`、Codex 的 `item/tool/requestUserInput`、agy 与 pi 的提问和表单。普通交互会话不变：那里的权限请求照旧由人决定，`approve_once` / `approve_session` / `deny` / `cancel` 由适配器转成客户端的原生决定。
+客户端的全信任不等于它永不发问。所以 worker 和验收 agent 的会话里，客户端发来的普通权限请求由 Tendly 自己按「允许」回答，并把它写成一条已解决的记录（“已自动允许”），不弹给人、不计入待审批、不通知大脑。
+
+**例外：客户端自己声明的硬停。**有些请求客户端明确标记为“不可自动允许”，这类不代答，照常变成「等你审批」交给人。Tendly 只看客户端给出的结构化字段，不靠命令文本或理由措辞猜（同一句话没有那个字段，就仍然是普通请求）：
+
+| 客户端 | 硬停的结构化标记 |
+| --- | --- |
+| Claude Code | `classifier_approvable: false`（有安全检查需要人批，例如它读不出目标变量的 `rm`；`true` 表示涉及的检查都可自动批），或 `decision_reason_type: "classifier"`（auto 模式的安全检查把人叫来）。这两个字段的含义由 Claude Code 自己的协议定义，老版本不发就没有标记。 |
+| Codex | `item/commandExecution/requestApproval` 的 `kind: "humanCommand"`：一项必须由人当面决定的 managed checkpoint（Codex 只发给在 `initialize` 里声明 `requiredHumanApproval` 能力的客户端；Tendly 目前不声明，所以这类请求通常发不出来，真发来时交给人）。文件修改与权限请求没有这类标记。 |
+| Gemini / Antigravity、Pi | 目前没有声明硬停的结构化字段（agy 的 `session/request_permission` 只用 allow/reject 选项；pi 的扩展确认也没有），所以它们的权限请求都会被自动允许；需要人做决定的**提问**仍然找人。 |
+
+客户端的**提问**在任何情况下都仍然找人：Claude Code 的 `AskUserQuestion`、Codex 的 `item/tool/requestUserInput`、agy 与 pi 的提问和表单。客户端要求必须在自己对话框里回答、卡片展示不了的请求（Claude Code 的 `requires_user_interaction` 与 `request_user_dialog`）仍按原样拒绝并让这次工具调用失败：Tendly 没有能展示它的界面。普通交互会话不变：那里的权限请求照旧由人决定，`approve_once` / `approve_session` / `deny` / `cancel` 由适配器转成客户端的原生决定。
 
 工单详情里的「权限」一行写明这个 worker 实际跑在什么模式下：`Full trust` 表示上面的全信任，端点更严时显示端点自己的模式（如 `plan`）。
 

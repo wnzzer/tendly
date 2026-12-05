@@ -156,7 +156,12 @@ impl Codex {
                 }
                 // A fully trusted worker has nobody at its client to answer:
                 // Tendly grants it and the transcript records what it granted.
-                if self.full_trust {
+                // Codex names the one ask it says a person must decide --
+                // `kind: "humanCommand"`, a managed checkpoint, which it only
+                // sends to a client that declared `requiredHumanApproval` --
+                // and that one is left to a person.
+                let human = p.get("kind").and_then(Value::as_str) == Some("humanCommand");
+                if self.full_trust && !human {
                     return self.auto_approve(
                         description,
                         Responder::Decision { id },

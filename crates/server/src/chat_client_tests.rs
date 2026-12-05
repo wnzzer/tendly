@@ -779,6 +779,7 @@ async fn a_trusted_pi_worker_confirms_an_extension_without_asking() {
         crate::pi_chat::adapter(&environment(&log), &[]),
         init,
         &[
+            Wait(|e| e["type"] == "ready"),
             Send(json!({"type":"message","id":"yes","content":"confirm"})),
             Wait(|e| e["type"] == "approval"),
             Wait(|e| turn(e, "yes", "completed")),
@@ -1211,6 +1212,7 @@ async fn claude_a_trusted_worker_grants_what_its_client_still_asks() {
         crate::claude_chat::adapter(&environment(&log), &[]),
         init,
         &[
+            Wait(|e| e["type"] == "ready"),
             send_message(1, "approve"),
             Wait(|e| e["type"] == "approval"),
             finished(1, "completed"),
@@ -1258,6 +1260,7 @@ async fn a_trusted_worker_is_still_asked_its_clients_questions() {
         crate::claude_chat::adapter(&environment(&log), &[]),
         init,
         &[
+            Wait(|e| e["type"] == "ready"),
             send_message(1, "ask"),
             Wait(|e| e["type"] == "approval"),
             Answer("accept", |approval| {
@@ -1291,6 +1294,7 @@ async fn a_trusted_codex_worker_grants_commands_and_permissions() {
         crate::codex_chat::adapter(&environment(&log), &[]),
         init,
         &[
+            Wait(|e| e["type"] == "ready"),
             send_message(1, "approve"),
             Wait(|e| e["type"] == "approval"),
             finished(1, "completed"),
@@ -1326,6 +1330,7 @@ async fn a_trusted_gemini_worker_grants_its_clients_permission_requests() {
         crate::gemini_chat::adapter(&environment(&log), &[]),
         init,
         &[
+            Wait(|e| e["type"] == "ready"),
             send_message(1, "tools"),
             Wait(|e| e["type"] == "approval"),
             finished(1, "completed"),
@@ -1351,6 +1356,150 @@ async fn a_trusted_gemini_worker_grants_its_clients_permission_requests() {
         .filter(|m| m["result"]["outcome"]["optionId"] == "allow")
         .count();
     assert_eq!(allowed, 6, "{}", run.native.len());
+}
+
+/// Claude Code states which of its asks no automatic approval may answer:
+/// `classifier_approvable: false` on a safety check that needs a person (the
+/// dangerous `rm` it cannot resolve is one) and `decision_reason_type:
+/// "classifier"` where the auto-mode check handed the call over. A fully
+/// trusted worker leaves those to a person, and grants nothing before they
+/// answer.
+#[tokio::test]
+async fn claude_a_trusted_worker_leaves_a_hard_stop_to_a_person() {
+    for scenario in ["danger", "classifier"] {
+        let dir = scenario_dir(&format!("claude-hard-{scenario}"));
+        let log = dir.join("native.jsonl");
+        let mut init = init_for(&CLAUDE, &dir, &[]);
+        init.full_trust = true;
+        let run = drive(
+            crate::claude_chat::adapter(&environment(&log), &[]),
+            init,
+            &[
+                Wait(|e| e["type"] == "ready"),
+                send_message(1, scenario),
+                Wait(|e| e["type"] == "approval"),
+            ],
+            &log,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let asked = run
+            .events
+            .iter()
+            .find(|e| e["type"] == "approval")
+            .expect("the hard stop is an approval");
+        assert!(asked.get("automatic").is_none(), "{scenario}: {asked}");
+        assert_eq!(asked["title"], "Allow Bash?", "{scenario}");
+        assert!(
+            !run.native.iter().any(|m| m["type"] == "control_response"),
+            "{scenario}: nothing was granted before a person answered"
+        );
+    }
+}
+
+/// A person's answer still reaches the client for a hard stop.
+#[tokio::test]
+async fn claude_a_hard_stop_is_answered_with_the_persons_decision() {
+    let dir = scenario_dir("claude-hard-answered");
+    let log = dir.join("native.jsonl");
+    let mut init = init_for(&CLAUDE, &dir, &[]);
+    init.full_trust = true;
+    let run = drive(
+        crate::claude_chat::adapter(&environment(&log), &[]),
+        init,
+        &[
+            Wait(|e| e["type"] == "ready"),
+            send_message(1, "danger"),
+            Wait(|e| e["type"] == "approval"),
+            Answer("accept", none),
+            finished(1, "completed"),
+        ],
+        &log,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let asked = run
+        .events
+        .iter()
+        .find(|e| e["type"] == "approval")
+        .expect("the hard stop is an approval");
+    assert!(asked.get("automatic").is_none());
+    let answer = run
+        .native
+        .iter()
+        .find(|m| m["type"] == "control_response")
+        .expect("the person's answer reached the client");
+    assert_eq!(answer["response"]["response"]["behavior"], "allow");
+}
+
+/// Nothing is guessed from the words: the same sentence without the client's
+/// field is granted, and so is a safety check it says may be approved
+/// automatically.
+#[tokio::test]
+async fn claude_grants_what_the_client_does_not_mark_as_a_hard_stop() {
+    for scenario in ["danger-words", "sensitive"] {
+        let dir = scenario_dir(&format!("claude-soft-{scenario}"));
+        let log = dir.join("native.jsonl");
+        let mut init = init_for(&CLAUDE, &dir, &[]);
+        init.full_trust = true;
+        let run = drive(
+            crate::claude_chat::adapter(&environment(&log), &[]),
+            init,
+            &[
+                Wait(|e| e["type"] == "ready"),
+                send_message(1, scenario),
+                Wait(|e| e["type"] == "approval"),
+                finished(1, "completed"),
+            ],
+            &log,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let granted = run
+            .events
+            .iter()
+            .find(|e| e["type"] == "approval")
+            .expect("the request is recorded");
+        assert_eq!(granted["automatic"], true, "{scenario}: {granted}");
+    }
+}
+
+/// Codex names the one ask it says a person must decide -- a managed
+/// checkpoint, `kind: "humanCommand"` -- and a fully trusted worker leaves it
+/// to a person, who can still answer it.
+#[tokio::test]
+async fn a_trusted_codex_worker_leaves_a_managed_checkpoint_to_a_person() {
+    let dir = scenario_dir("codex-hard");
+    let log = dir.join("native.jsonl");
+    let mut init = init_for(&CODEX, &dir, &[]);
+    init.full_trust = true;
+    let run = drive(
+        crate::codex_chat::adapter(&environment(&log), &[]),
+        init,
+        &[
+            Wait(|e| e["type"] == "ready"),
+            send_message(1, "human"),
+            Wait(|e| e["type"] == "approval"),
+            Answer("accept", none),
+            finished(1, "completed"),
+        ],
+        &log,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let asked = run
+        .events
+        .iter()
+        .find(|e| e["type"] == "approval")
+        .expect("the checkpoint is an approval");
+    assert!(asked.get("automatic").is_none(), "{asked}");
+    assert_eq!(asked["title"], "Approve native command");
+    let answer = run
+        .native
+        .iter()
+        .find(|m| m["result"].get("decision").is_some())
+        .expect("the person's answer reached the client");
+    assert_eq!(answer["result"]["decision"], "accept");
 }
 
 /// The "don't ask again" rule goes back to the client kept to this session,

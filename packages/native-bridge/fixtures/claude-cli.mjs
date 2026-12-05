@@ -43,6 +43,13 @@ function begin(text){
     case 'approve':
       return permission('Bash',{command:'rm -rf /tmp/fixture-outside',description:'Remove fixture output'},{decision_reason:'Bash is not allowed in this mode',blocked_path:'/tmp/fixture-outside',title:'Allow Bash to remove output?',permission_suggestions:[{type:'addRules',rules:[{toolName:'Bash'}],behavior:'allow',destination:'localSettings'},'not an update',{rules:[]}]});
     case 'write':return permission('Write',{file_path:'notes.md',content:'hi'});
+    // What the client says about the ask, as its own fields: a safety check
+    // that needs a person, the same words with no such field, and the
+    // auto-mode check handing the call over.
+    case 'danger':return permission('Bash',{command:'rm -rf tok/*'},{decision_reason:"Dangerous rm operation on 'tok/*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove. This requires explicit approval and cannot be auto-allowed by permission rules.",decision_reason_type:'safetyCheck',classifier_approvable:false,title:'Allow Bash?'});
+    case 'danger-words':return permission('Bash',{command:'rm -rf tok/*'},{decision_reason:'This requires explicit approval and cannot be auto-allowed by permission rules.',title:'Allow Bash?'});
+    case 'classifier':return permission('Bash',{command:'curl https://example.com'},{decision_reason:'The auto mode check handed this call to you.',decision_reason_type:'classifier',title:'Allow Bash?'});
+    case 'sensitive':return permission('Write',{file_path:'/repo/.git/config'},{decision_reason:'Claude Code cannot ask about this path automatically.',decision_reason_type:'safetyCheck',classifier_approvable:true,blocked_path:'/repo/.git/config',title:'Allow Write?'});
     case 'ask':
       return permission('AskUserQuestion',{questions:[{header:'Format',question:'Which format?',multiSelect:false,options:[{label:'Brief',description:'One line'},{label:'Long'}]},{question:'Which parts?',multiSelect:true,options:[{label:'API'},{label:'UI'}]}]},{requires_user_interaction:true});
     case 'ask-invalid':return permission('AskUserQuestion',{questions:[{question:'Same?'},{question:'Same?'}]});

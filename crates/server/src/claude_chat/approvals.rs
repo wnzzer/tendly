@@ -134,11 +134,12 @@ impl Claude {
             input,
             suggestions,
         };
-        // A fully trusted worker has nobody at its client to answer this.
-        // Claude Code keeps a few checks -- a dangerous `rm` it cannot read is
-        // one -- that ask even in bypassPermissions, so Tendly grants them
-        // itself and the transcript records what it granted.
-        if self.full_trust {
+        // A fully trusted worker has nobody at its client to answer this. Claude
+        // Code keeps a few checks -- a dangerous `rm` it cannot read is one --
+        // that ask even in bypassPermissions, so Tendly grants them itself and
+        // the transcript records what it granted. An ask the client marks as
+        // one no automatic approval may answer still goes to a person.
+        if self.full_trust && !hard_stop(&request) {
             return self.auto_approve(description, responder, Decision::Accept);
         }
         self.approval(key, description, responder);
@@ -314,4 +315,19 @@ impl Claude {
         }
         Ok(())
     }
+}
+
+/// Whether Claude Code itself says this ask must be a person's.
+///
+/// Its `can_use_tool` request states two things a host can act on without
+/// reading the command or the words of the reason: `classifier_approvable`
+/// is `false` when a safety check needs manual approval (the dangerous `rm`
+/// it cannot resolve is one) and `true` when every check involved may be
+/// approved automatically; `decision_reason_type` is `classifier` when the
+/// auto-mode check handed the call to a person. Both are the client's own
+/// structured statement, so nothing is inferred from `decision_reason` text
+/// or from the tool input.
+fn hard_stop(request: &Value) -> bool {
+    request.get("classifier_approvable") == Some(&Value::Bool(false))
+        || request.get("decision_reason_type").and_then(Value::as_str) == Some("classifier")
 }
