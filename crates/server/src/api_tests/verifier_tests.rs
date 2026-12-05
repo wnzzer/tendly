@@ -1519,11 +1519,13 @@ async fn legacy_no_endpoint_failure_is_retried_with_its_blocking_verdict_intact(
     f.state.chats.shutdown().await;
 }
 
-async fn check_manual_override_auth(route: &str, body: Value) {
+async fn check_manual_override_auth(route: &str, mut body: Value) {
     const DEPLOYMENT: &str = "deployment-token-for-review-override-tests";
     let mut f = chat_fixture();
-    let (_, _, ticket, worker, _) =
+    let (_, requirement, ticket, worker, _) =
         started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let view = view_of(&f, &requirement).await;
+    body["report_id"] = view["tickets"][0]["delivery_report"]["id"].clone();
     f.state.security =
         security::Security::for_test("127.0.0.1:8787".parse().unwrap(), Some(DEPLOYMENT));
     let worker_token = token_of(&f, worker);

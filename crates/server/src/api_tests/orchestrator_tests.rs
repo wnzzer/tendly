@@ -3268,10 +3268,11 @@ async fn an_accepted_worker_remains_visible_and_interruptible_in_a_new_turn() {
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{ticket_id}/accept"),
-        json!({ "report_id": review["tickets"][0]["delivery_report"]["id"] }),
+        json!({ "report_id": review["tickets"][0]["delivery_report"]["id"], "force": true }),
     )
     .await;
     assert!(status.is_success(), "{body}");
+    assert_eq!(body["tickets"][0]["stage"], "delivered");
     // The ticket is closed to agent routing. Opening its worker in the UI
     // still lets the person send a message to that session.
     let (status, response) = call(
