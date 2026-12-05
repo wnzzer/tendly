@@ -1639,7 +1639,29 @@ mod tests {
             1,
             "the probe must resolve `agy` instead of exec'ing it itself"
         );
-        assert_eq!(args, vec!["models".to_owned()]);
+        // The probe's own argument always comes last; what precedes it is the
+        // launcher's business. On Unix the client file is the program, and on
+        // Windows — where nothing can exec a `.mjs` — the script leads a Node
+        // run instead. Asserting exactly `["models"]` here would only describe
+        // Unix and would fail the Windows gate for a launch that is right.
+        let script = fixture.to_string_lossy();
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("models"),
+            "{program} {args:?}"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            (program.as_str(), args.len()),
+            (&script[..], 1),
+            "the client file is the program where the platform runs it itself"
+        );
+        #[cfg(windows)]
+        assert!(
+            args.first().map(String::as_str) == Some(&script[..])
+                && program.as_str() != &script[..],
+            "a `.mjs` client runs under Node on Windows, not exec'd by itself: {program} {args:?}"
+        );
         let output = std::process::Command::new(&program)
             .args(&args)
             .output()
