@@ -98,6 +98,7 @@ struct Codex {
     effort: Option<String>,
     approval_policy: Option<String>,
     sandbox_policy: Option<Value>,
+    full_trust: bool,
     sandbox_overridden: bool,
     base_sandbox: Option<Value>,
 }
@@ -154,6 +155,7 @@ impl Codex {
         let args = launch.args.clone();
         self.launch = Some(launch);
         if init.full_trust {
+            self.full_trust = true;
             self.choose_permission("danger");
         }
         self.core.initializing = true;
@@ -603,6 +605,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             effort: None,
             approval_policy: None,
             sandbox_policy: None,
+            full_trust: false,
             sandbox_overridden: false,
             base_sandbox: None,
         },

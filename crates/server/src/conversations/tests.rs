@@ -148,6 +148,16 @@ fn unknown_event_types_and_approval_choices_are_refused() {
     assert!(approval(json!(["accept", "decline"])).is_some());
     assert!(approval(json!([])).is_none(), "an approval offers a choice");
     assert!(approval(json!(["always"])).is_none());
+    // A request Tendly granted for a trusted worker is still an approval
+    // record; the flag that says so may only be a boolean.
+    let automatic = |value: Value| {
+        normalize_event(json!({
+            "type": "approval", "id": "a-1", "title": "Run", "text": "ls",
+            "choices": ["accept"], "automatic": value
+        }))
+    };
+    assert_eq!(automatic(json!(true)).unwrap()["automatic"], true);
+    assert!(automatic(json!("yes")).is_none());
 }
 
 #[test]

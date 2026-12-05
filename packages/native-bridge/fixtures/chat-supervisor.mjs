@@ -12,6 +12,7 @@ for await (const line of createInterface({input:process.stdin})) {
     else if(said.includes('SIMULATE_FAIL')) {emit({type:'error',message:'The model crashed'});emit({type:'turn',id:turn,status:'failed'});}
     else if(said.includes('SIMULATE_EXIT')) {emit({type:'turn',id:turn,status:'interrupted'});process.exit(3);}
     else if(job.content==='APPROVAL' || said.includes('SIMULATE_APPROVAL')) emit({type:'approval',id:'fixture-approval',title:'Fixture command approval',text:'A synthetic operation only',choices:['accept','decline','cancel']});
+    else if(said.includes('SIMULATE_AUTO_APPROVAL')) {emit({type:'approval',id:'fixture-auto-approval',title:'Fixture granted request',text:'A synthetic operation only',choices:['accept','decline'],automatic:true});emit({type:'turn',id:turn,status:'completed'});}
     else if(job.content!=='WAIT') {
       emit({type:'message',id:'answer-'+turn,role:'assistant',text:'fixture ',delta:true});
       emit({type:'message',id:'answer-'+turn,role:'assistant',text:'reply',delta:true});

@@ -124,6 +124,9 @@ enum Responder {
 struct Claude {
     core: Core<Then, Responder, ()>,
     launch: Option<Launch>,
+    /// A ticket's own agent, which nobody sits at to answer a permission
+    /// request: Tendly grants those itself (approvals.rs).
+    full_trust: bool,
     models: Option<Vec<Value>>,
     model: Option<String>,
     effort: Option<String>,
@@ -208,6 +211,7 @@ impl Claude {
         self.core.cwd = init.cwd.clone();
         self.core.initializing = true;
         if init.full_trust {
+            self.full_trust = true;
             self.core.permission_mode = Some("danger".into());
         }
         let args = launch.args.clone();
@@ -468,6 +472,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
         |core| Claude {
             core,
             launch: None,
+            full_trust: false,
             models: None,
             model: None,
             effort: None,

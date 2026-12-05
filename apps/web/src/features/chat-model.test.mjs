@@ -164,6 +164,29 @@ test("tools, approvals, usage and turn status are projections of official events
   assert.equal("resolved" in events[4], false, "provider event is not rewritten");
 });
 
+test("a request Tendly granted for a trusted worker is history, never a pending card", () => {
+  const granted = {
+    seq: 3,
+    type: "approval",
+    id: "granted",
+    title: "Allow Bash?",
+    text: "Dangerous rm operation",
+    choices: ["accept", "decline"],
+    automatic: true,
+  };
+  const view = conversationView([{ seq: 1, type: "turn", status: "running" }, granted]);
+  const card = view.items.find(item => item.type === "approval");
+  assert.equal(card.resolved, true, "already decided");
+  assert.equal(card.automatic, true);
+  assert.equal(view.awaitingApproval, false);
+  // Nor does it stay an anchor of the bounded history: granted requests are
+  // as prunable as anything else.
+  const many = Array.from({ length: 40 }, (_, i) => ({ ...granted, id: String(i), seq: i }));
+  assert.doesNotThrow(() => pruneChatEvents(many));
+  const kept = pruneChatEvents([...many, { seq: 100, type: "turn", status: "running" }], 5);
+  assert.ok(kept.events.some(event => event.type === "turn"));
+});
+
 test("endpoint boundary retains old display history without making it a new-context prompt", () => {
   const view = conversationView([
     { type: "ready" },

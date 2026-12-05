@@ -129,15 +129,19 @@ impl Claude {
         if let Some(scope) = scope {
             description.insert("scope".into(), scope);
         }
-        self.approval(
-            key,
-            description,
-            Responder::Permission {
-                request: message.clone(),
-                input,
-                suggestions,
-            },
-        );
+        let responder = Responder::Permission {
+            request: message.clone(),
+            input,
+            suggestions,
+        };
+        // A fully trusted worker has nobody at its client to answer this.
+        // Claude Code keeps a few checks -- a dangerous `rm` it cannot read is
+        // one -- that ask even in bypassPermissions, so Tendly grants them
+        // itself and the transcript records what it granted.
+        if self.full_trust {
+            return self.auto_approve(description, responder, Decision::Accept);
+        }
+        self.approval(key, description, responder);
     }
 
     /// `AskUserQuestion`: the client's questions, answered in the interface.

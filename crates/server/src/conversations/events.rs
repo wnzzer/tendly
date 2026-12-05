@@ -37,6 +37,7 @@ pub(crate) fn normalize_event(mut value: Value) -> Option<Value> {
             "choices",
             "questions",
             "scope",
+            "automatic",
         ],
         "approval_resolved" => &["type", "id"],
         "turn" => &["type", "id", "status"],
@@ -205,6 +206,11 @@ pub(crate) fn normalize_event(mut value: Value) -> Option<Value> {
                             })
                     })
                 })
+                // Tendly granted it at once for a fully trusted worker: a
+                // record for the transcript, never a card waiting for someone.
+                && object
+                    .get("automatic")
+                    .is_none_or(Value::is_boolean)
         }
         "approval_resolved" => id(),
         "turn" => {
@@ -310,7 +316,12 @@ pub(super) async fn handle_event(
                 .as_str()
                 .filter(|s| s.len() <= 200)
                 .ok_or_else(|| ApiError::bad("Invalid approval identifier"))?;
-            let (first, added) = {
+            // Granted at once, so nobody is asked and the session is never
+            // waiting: the record is history the moment it is written.
+            let automatic = event["automatic"] == json!(true);
+            let (first, added) = if automatic {
+                (false, false)
+            } else {
                 let mut approvals = runtime.approvals.lock().expect("approvals");
                 let first = approvals.is_empty();
                 let added = approvals.insert(request.into(), event.clone()).is_none();

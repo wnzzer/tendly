@@ -3125,6 +3125,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Worker permissions: Full trust": "Worker 权限：全信任",
   "Runs every command without asking; read-only and production limits come from the task.":
     "不经询问直接执行所有命令；只读、生产等限制由任务说明约束。",
+  "Auto-approved": "已自动允许",
+  "This worker runs fully trusted, so its client's request was granted without asking you.":
+    "该 worker 处于全信任模式，客户端的请求已由 Tendly 直接允许，没有询问你。",
   "{key} ready for acceptance": "{key} 等你验收",
   "{key} blocked": "{key} 受阻",
   "{key} blocked: quota exhausted": "{key} 受阻：额度用尽",

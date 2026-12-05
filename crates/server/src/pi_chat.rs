@@ -185,6 +185,9 @@ enum Responder {
 struct Pi {
     core: Core<Then, Responder, ()>,
     program: String,
+    /// A ticket's own agent, which nobody sits at to answer an extension's
+    /// confirmation: Tendly confirms it itself (ask).
+    full_trust: bool,
     models: Option<Vec<Value>>,
     model: Option<String>,
     effort: Option<String>,
@@ -201,6 +204,7 @@ struct Pi {
 
 impl Pi {
     fn open(&mut self, init: ChatInit) {
+        self.full_trust = init.full_trust;
         if !valid_init(&init) {
             self.core.raw_error("Invalid native chat initialization.");
             self.shutdown();
@@ -700,6 +704,11 @@ impl Pi {
             description.insert("title".into(), json!(title));
             description.insert("text".into(), json!(text));
             description.insert("choices".into(), json!(["accept", "decline", "cancel"]));
+            // A fully trusted worker has nobody at its client to confirm an
+            // extension's action (permission-boundary.md).
+            if self.full_trust {
+                return self.auto_approve(description, Responder::Confirm { id }, Decision::Accept);
+            }
             self.approval(id.clone(), description, Responder::Confirm { id });
             return;
         }
@@ -790,6 +799,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
         |core| Pi {
             core,
             program: String::new(),
+            full_trust: false,
             models: None,
             model: None,
             effort: None,

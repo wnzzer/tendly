@@ -544,6 +544,8 @@ const statsLine = (stats: ToolStats) => formatStats(stats, t);
 /** Below this a result is too small to matter to the context, and a size on
  * every card would only be noise. */
 const NOTABLE_RESULT = 1000;
+/** What a native request Tendly granted for a trusted worker means. */
+const AUTO_APPROVED_NOTE = "This worker runs fully trusted, so its client's request was granted without asking you.";
 const sizeWorthShowing = (tool: ToolItem) => (tool.result_tokens ?? 0) >= NOTABLE_RESULT;
 const turnUsageLine = (spent: TurnUsage) => formatTurnUsage(spent, t);
 const turnUsageTitle = (spent: TurnUsage) => formatTurnUsageTitle(spent, t);
@@ -2471,9 +2473,15 @@ function keydown(event: KeyboardEvent) {
           </details>
           <OrchestratorPlan v-if="plannedIn(item)" :requirement-id="plannedIn(item)!"
         /></component>
-        <p v-else-if="item.type === 'approval'" :class="['chat-approval-record', { pending: !item.resolved }]">
+        <p
+          v-else-if="item.type === 'approval'"
+          :class="['chat-approval-record', { pending: !item.resolved }]"
+          :title="item.automatic ? t(AUTO_APPROVED_NOTE) : undefined"
+        >
           <Icon :name="item.resolved ? 'check' : 'shield'" :size="13" /><span>{{ item.title }}</span
-          ><small>{{ t(item.resolved ? "Resolved" : "Waiting for you below") }}</small>
+          ><small>{{
+            t(item.automatic ? "Auto-approved" : item.resolved ? "Resolved" : "Waiting for you below")
+          }}</small>
         </p>
         <div
           v-else-if="item.type === 'setup'"

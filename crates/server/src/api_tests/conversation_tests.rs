@@ -237,6 +237,60 @@ async fn native_approvals_require_explicit_supported_decisions_and_block_endpoin
     fixture.state.chats.stop(id).await.unwrap();
 }
 
+/// A request Tendly granted for a fully trusted worker is a record, not a
+/// card: the session never waits, nothing is reported as pending, and nothing
+/// can be answered because nothing is open.
+#[tokio::test]
+async fn a_granted_native_request_is_a_record_and_the_session_never_waits() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let base = format!("/api/sessions/{id}");
+    assert_eq!(
+        call(
+            fixture.app(),
+            "POST",
+            &(base.clone() + "/conversation/message"),
+            json!({"id":Uuid::new_v4(),"content":"SIMULATE_AUTO_APPROVAL"})
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    let granted = events
+        .iter()
+        .find(|e| e["type"] == "approval")
+        .expect("the granted request is recorded");
+    assert_eq!(granted["automatic"], true, "{granted}");
+    assert_eq!(granted["title"], "Fixture granted request");
+    assert!(
+        !events.iter().any(|e| e["type"] == "approval_resolved"),
+        "nothing was left open to resolve: {events:?}"
+    );
+    let session = fixture.state.store.get_session(id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(session.status).unwrap(),
+        serde_json::to_value(SessionStatus::Running).unwrap()
+    );
+    assert_ne!(
+        crate::agent_sessions::activity(&fixture.state, id),
+        "waiting_for_approval"
+    );
+    // Nothing is open to answer.
+    assert_eq!(
+        call(
+            fixture.app(),
+            "POST",
+            &(base.clone() + "/conversation/approval"),
+            json!({"request_id": granted["id"], "decision": "accept"})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    fixture.state.chats.stop(id).await.unwrap();
+}
+
 #[tokio::test]
 async fn interrupt_cancels_a_turn_not_the_session_and_allows_a_confirmed_fresh_endpoint_context() {
     let fixture = chat_fixture();

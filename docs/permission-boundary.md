@@ -79,11 +79,13 @@ Git 只向 hook 提供推送涉及的 ref 和提交，命令行上的 force 标�
 | --- | --- |
 | Claude Code | `--permission-mode bypassPermissions`，结构化模式同时传入 `--allow-dangerously-skip-permissions`。验收 agent 的工具限制仍适用。端点选 `plan` 时改为 `--permission-mode plan`。 |
 | Codex | app-server 使用 `-c approval_policy="never"` 和 `-c sandbox_mode="danger-full-access"`，创建或接续 thread 与提交 turn 时也传入相应的策略。 |
-| Gemini / Antigravity | 使用 ACP，创建或接续会话后在首次 prompt 前发送 `session/set_mode`，`modeId` 为 `auto`。仍发到 Tendly 的原生请求交给人处理。 |
-| Pi | 使用 `--mode rpc`，工具默认直接运行，无独立的权限模式参数。扩展发起的原生确认仍可显示。 |
+| Gemini / Antigravity | 使用 ACP，创建或接续会话后在首次 prompt 前发送 `session/set_mode`，`modeId` 为 `auto`。 |
+| Pi | 使用 `--mode rpc`，工具默认直接运行，无独立的权限模式参数。 |
+
+客户端的全信任不等于它永不发问。Claude Code 在 `bypassPermissions` 下仍保留几项安全检查，例如它读不出目标变量的 `rm`（“Dangerous rm operation … This requires explicit approval and cannot be auto-allowed by permission rules”）；老版本客户端也可能有别的硬停。所以 worker 和验收 agent 的会话里，客户端发来的权限请求由 Tendly 自己按「允许」回答，并把它写成一条已解决的记录（“已自动允许”），不弹给人、不计入待审批、不通知大脑；只有客户端的**提问**仍然找人：Claude Code 的 `AskUserQuestion`、Codex 的 `item/tool/requestUserInput`、agy 与 pi 的提问和表单。普通交互会话不变：那里的权限请求照旧由人决定，`approve_once` / `approve_session` / `deny` / `cancel` 由适配器转成客户端的原生决定。
 
 工单详情里的「权限」一行写明这个 worker 实际跑在什么模式下：`Full trust` 表示上面的全信任，端点更严时显示端点自己的模式（如 `plan`）。
 
 Antigravity 大脑不受全信任影响：固定 agy 的 `default` 模式，Tendly 只放行 `mcp_tendly_*`，其余权限请求一律拒绝，见 [超级 agent · Antigravity 当大脑](super-agent.md#antigravity-当大脑)。
 
-worktree 只决定工作目录和 Git 隔离范围，不是信任的前提。客户端的全信任模式可能允许其访问该目录以外的文件，Tendly 不会为每条命令独立实施文件系统沙箱。原生客户端仍发出审批请求时，Tendly 保留其操作、参数和可用决定，用普通会话的审批 API 把人的选择传回客户端。大脑只收到待审批的报告，它的工具没有批准权限。
+worktree 只决定工作目录和 Git 隔离范围，不是信任的前提。客户端的全信任模式可能允许其访问该目录以外的文件，Tendly 不会为每条命令独立实施文件系统沙箱。大脑只收到待审批的报告，它的工具没有批准权限。

@@ -154,6 +154,15 @@ impl Codex {
                 if let Some(scope) = scope {
                     description.insert("scope".into(), scope);
                 }
+                // A fully trusted worker has nobody at its client to answer:
+                // Tendly grants it and the transcript records what it granted.
+                if self.full_trust {
+                    return self.auto_approve(
+                        description,
+                        Responder::Decision { id },
+                        Decision::Accept,
+                    );
+                }
                 self.approval(key, description, Responder::Decision { id });
             }
             "item/tool/requestUserInput" => {
@@ -261,6 +270,13 @@ impl Codex {
                 );
                 if let Some(scope) = scope {
                     description.insert("scope".into(), scope);
+                }
+                if self.full_trust {
+                    return self.auto_approve(
+                        description,
+                        Responder::Permissions { id, permissions },
+                        Decision::Accept,
+                    );
                 }
                 self.approval(key, description, Responder::Permissions { id, permissions });
             }

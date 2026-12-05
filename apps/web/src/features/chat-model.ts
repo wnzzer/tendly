@@ -81,6 +81,8 @@ export type ChatEvent = { seq?: number } & (
       choices: string[];
       questions?: ApprovalQuestion[];
       scope?: ApprovalScope;
+      /** Granted by Tendly for a fully trusted worker, never shown as pending. */
+      automatic?: boolean;
     }
   | { type: "approval_resolved"; id: string }
   | { type: "turn"; id?: string; status: "running" | "completed" | "failed" | "interrupted" }
@@ -129,6 +131,8 @@ export type ChatItem =
       questions: ApprovalQuestion[];
       scope?: ApprovalScope;
       resolved: boolean;
+      /** Granted by Tendly for a fully trusted worker, never shown as pending. */
+      automatic?: boolean;
     }
   | { type: "configuration"; id: string; profile_name?: string; text: string }
   | SetupEvent
@@ -324,7 +328,13 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
     } else if (event.type === "approval") {
       const key = "approval:" + event.id,
         index = indexes.get(key);
-      const next: ChatItem = { ...event, questions: event.questions ?? [], resolved: false };
+      const next: ChatItem = {
+        ...event,
+        questions: event.questions ?? [],
+        // Tendly granted this one itself for a fully trusted worker: it is
+        // history, never a card waiting for someone.
+        resolved: event.automatic === true,
+      };
       if (index === undefined) {
         indexes.set(key, items.length);
         items.push(next);
@@ -517,7 +527,8 @@ export function pruneChatEvents(
     ) {
       controls.set(event.type === "settings" && event.models?.length ? "settings:models" : event.type, event);
     }
-    if (event.type === "approval") approvals.set(event.id, event);
+    // A granted one is decided history, not an open request to keep forever.
+    if (event.type === "approval" && event.automatic !== true) approvals.set(event.id, event);
     if (event.type === "approval_resolved") approvals.delete(event.id);
     if (event.type === "configuration" || event.type === "exit" || event.type === "cleared") approvals.clear();
   }

@@ -766,6 +766,43 @@ async fn pi_a_message_with_its_reply_tools_and_usage() {
     .await;
 }
 
+/// Pi has no permission modes: its tools run, and only an extension's
+/// confirmation asks. A fully trusted worker's is confirmed for it; the
+/// extension's other dialogs are still questions for the person.
+#[tokio::test]
+async fn a_trusted_pi_worker_confirms_an_extension_without_asking() {
+    let dir = scenario_dir("pi-trusted");
+    let log = dir.join("native.jsonl");
+    let mut init = init_for(&PI, &dir, &[]);
+    init.full_trust = true;
+    let run = drive(
+        crate::pi_chat::adapter(&environment(&log), &[]),
+        init,
+        &[
+            Send(json!({"type":"message","id":"yes","content":"confirm"})),
+            Wait(|e| e["type"] == "approval"),
+            Wait(|e| turn(e, "yes", "completed")),
+        ],
+        &log,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let granted = run
+        .events
+        .iter()
+        .find(|e| e["type"] == "approval")
+        .expect("the confirmation is recorded");
+    assert_eq!(granted["automatic"], true, "{granted}");
+    assert_eq!(granted["title"], "Delete build output?");
+    assert!(
+        run.native
+            .iter()
+            .any(|m| m["type"] == "extension_ui_response" && m["confirmed"] == true),
+        "the extension was confirmed: {:?}",
+        run.native
+    );
+}
+
 #[tokio::test]
 async fn pi_confirmations_accepted_and_declined() {
     scenario_for(
@@ -1158,6 +1195,162 @@ async fn claude_approvals_accepted_for_the_session_declined_and_cancelled() {
         .nth(1)
         .unwrap();
     assert_eq!(write["choices"], json!(["accept", "decline", "cancel"]));
+}
+
+/// A fully trusted worker has nobody at its client to answer a request the
+/// client insists on -- Claude Code keeps a few even in bypassPermissions, a
+/// dangerous `rm` it cannot read is one of them. Tendly grants it and writes
+/// the record instead of a card waiting for a person (permission-boundary.md).
+#[tokio::test]
+async fn claude_a_trusted_worker_grants_what_its_client_still_asks() {
+    let dir = scenario_dir("claude-trusted");
+    let log = dir.join("native.jsonl");
+    let mut init = init_for(&CLAUDE, &dir, &[]);
+    init.full_trust = true;
+    let run = drive(
+        crate::claude_chat::adapter(&environment(&log), &[]),
+        init,
+        &[
+            send_message(1, "approve"),
+            Wait(|e| e["type"] == "approval"),
+            finished(1, "completed"),
+        ],
+        &log,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let granted = run
+        .events
+        .iter()
+        .find(|e| e["type"] == "approval")
+        .expect("the granted request is recorded");
+    assert_eq!(granted["automatic"], true, "{granted}");
+    assert_eq!(granted["title"], "Allow Bash to remove output?");
+    assert_eq!(
+        run.events
+            .iter()
+            .filter(|e| e["type"] == "approval")
+            .count(),
+        1,
+        "granted once, and not asked again"
+    );
+    assert!(
+        !run.events.iter().any(|e| e["type"] == "approval_resolved"),
+        "a granted request was never open"
+    );
+    let answer = run
+        .native
+        .iter()
+        .find(|m| m["type"] == "control_response")
+        .expect("an answer");
+    assert_eq!(answer["response"]["response"]["behavior"], "allow");
+}
+
+/// A question is not a permission: even a fully trusted worker's client gets
+/// its questions to the person.
+#[tokio::test]
+async fn a_trusted_worker_is_still_asked_its_clients_questions() {
+    let dir = scenario_dir("claude-trusted-ask");
+    let log = dir.join("native.jsonl");
+    let mut init = init_for(&CLAUDE, &dir, &[]);
+    init.full_trust = true;
+    let run = drive(
+        crate::claude_chat::adapter(&environment(&log), &[]),
+        init,
+        &[
+            send_message(1, "ask"),
+            Wait(|e| e["type"] == "approval"),
+            Answer("accept", |approval| {
+                json!({
+                    approval["questions"][0]["id"].as_str().unwrap(): ["Brief"],
+                    approval["questions"][1]["id"].as_str().unwrap(): ["API"],
+                })
+            }),
+            finished(1, "completed"),
+        ],
+        &log,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let asked = run
+        .events
+        .iter()
+        .find(|e| e["type"] == "approval")
+        .expect("the question");
+    assert!(asked.get("automatic").is_none(), "{asked}");
+    assert_eq!(asked["questions"][0]["options"][0]["label"], "Brief");
+}
+
+#[tokio::test]
+async fn a_trusted_codex_worker_grants_commands_and_permissions() {
+    let dir = scenario_dir("codex-trusted");
+    let log = dir.join("native.jsonl");
+    let mut init = init_for(&CODEX, &dir, &[]);
+    init.full_trust = true;
+    let run = drive(
+        crate::codex_chat::adapter(&environment(&log), &[]),
+        init,
+        &[
+            send_message(1, "approve"),
+            Wait(|e| e["type"] == "approval"),
+            finished(1, "completed"),
+            send_message(2, "permissions"),
+            WaitCount(|e| e["type"] == "approval", 2),
+            finished(2, "completed"),
+        ],
+        &log,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let granted: Vec<&Value> = run
+        .events
+        .iter()
+        .filter(|e| e["type"] == "approval")
+        .collect();
+    assert_eq!(granted.len(), 2, "{:?}", run.events);
+    assert!(
+        granted.iter().all(|e| e["automatic"] == true),
+        "{granted:?}"
+    );
+    assert_eq!(granted[0]["title"], "Approve native command");
+    assert_eq!(granted[1]["title"], "Approve native permission request");
+}
+
+#[tokio::test]
+async fn a_trusted_gemini_worker_grants_its_clients_permission_requests() {
+    let dir = scenario_dir("gemini-trusted");
+    let log = dir.join("native.jsonl");
+    let mut init = init_for(&GEMINI, &dir, &[]);
+    init.full_trust = true;
+    let run = drive(
+        crate::gemini_chat::adapter(&environment(&log), &[]),
+        init,
+        &[
+            send_message(1, "tools"),
+            Wait(|e| e["type"] == "approval"),
+            finished(1, "completed"),
+        ],
+        &log,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let approvals: Vec<&Value> = run
+        .events
+        .iter()
+        .filter(|e| e["type"] == "approval")
+        .collect();
+    assert_eq!(approvals.len(), 6, "every kind of call it asks about");
+    assert!(
+        approvals.iter().all(|e| e["automatic"] == true),
+        "{approvals:?}"
+    );
+    // Each one was answered with the client's own allow option.
+    let allowed = run
+        .native
+        .iter()
+        .filter(|m| m["result"]["outcome"]["optionId"] == "allow")
+        .count();
+    assert_eq!(allowed, 6, "{}", run.native.len());
 }
 
 /// The "don't ask again" rule goes back to the client kept to this session,

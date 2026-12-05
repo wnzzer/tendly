@@ -2,7 +2,7 @@
 //! parts of `ChatBase` every client shares for answering it.
 use super::*;
 use crate::chat_adapter::{Answers, ChatInit, Decision};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 /// The decision an approval falls back to when nobody answers it.
@@ -90,6 +90,27 @@ pub trait NativeClient: Send + 'static {
             return;
         }
         self.core().resolve_native(key);
+    }
+    /// A request a fully trusted worker's client still made: nobody is at
+    /// that client to answer it, so Tendly grants it and records what it
+    /// granted. The card is written already resolved (docs/permission-boundary.md).
+    fn auto_approve(
+        &mut self,
+        description: Map<String, Value>,
+        responder: Self::Responder,
+        decision: Decision,
+    ) {
+        let mut event = Map::new();
+        event.insert("type".into(), json!("approval"));
+        event.insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
+        // Written already decided: no card, no wait, and nothing to answer.
+        event.insert("automatic".into(), json!(true));
+        event.extend(description);
+        self.core().emit(Value::Object(event));
+        if self.respond(&responder, decision, &Map::new()).is_err() {
+            self.core()
+                .error("Invalid or unavailable native approval response.");
+        }
     }
     /// `ChatBase.answer`.
     fn answer(&mut self, request_id: &str, decision: Decision, answers: Option<Answers>) {

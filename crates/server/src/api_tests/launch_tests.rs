@@ -756,3 +756,110 @@ async fn a_workers_plan_endpoint_outranks_the_client_preference() {
         "the person's own session still follows the preference"
     );
 }
+
+/// The case that reached the person: an isolated ticket (a worktree of its
+/// own) on a host account endpoint (`permission_mode: native`, a reference to
+/// the machine's own `~/.claude`). Its claude worker must still start with the
+/// unattended flags: a native profile supplies no mode of its own, so nothing
+/// but full trust can say "do not ask".
+#[tokio::test]
+async fn an_isolated_worker_on_a_host_account_endpoint_runs_unattended() {
+    let mut f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let worktree = f.path.join("worktree");
+    assert!(
+        Command::new("git")
+            .args(["commit", "--allow-empty", "-qm", "fixture"])
+            .current_dir(f.path.join("repo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["worktree", "add", "-qb", "task-fixture"])
+            .arg(&worktree)
+            .current_dir(f.path.join("repo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let worktree = dunce::canonicalize(worktree).unwrap();
+    let (source_id, _) = f.native_source(ProviderKind::ClaudeCode, Vec::new());
+    let (status, profile) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles/import-native",
+        json!({"source_id":source_id, "name":"Host account", "confirmed_shared_config":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["permission_mode"], "native");
+    let profile: EndpointProfile = serde_json::from_value(profile).unwrap();
+    assert!(profile.native_config.is_some(), "a host account endpoint");
+
+    let session = f
+        .state
+        .store
+        .create_session_with_profile(
+            workspace.id,
+            ProviderKind::ClaudeCode,
+            "worker",
+            Some(profile.id),
+        )
+        .unwrap();
+    f.state
+        .store
+        .set_session_role(session.id, Some(tendly_domain::AgentRole::Worker))
+        .unwrap();
+    let (path, label) = (worktree.to_str().unwrap().to_owned(), "task".to_owned());
+    assert!(
+        f.state
+            .store
+            .set_session_checkout(session.id, Some(&path), Some("task-fixture"), None, &label)
+            .unwrap(),
+        "an isolated worker keeps its own worktree"
+    );
+    let session = f.state.store.get_session(session.id).unwrap().unwrap();
+    assert!(session.checkout_path.is_some());
+
+    let policy = crate::preferences::worker_policy(&f.state, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        policy,
+        Some(crate::preferences::WorkerPolicy::Trusted),
+        "a native endpoint does not ask for more care than trust"
+    );
+    let spec = crate::launch::prepare(&f.state, &session).await.unwrap();
+    let init = crate::conversations::chat_init(
+        &spec,
+        &session,
+        Some(tendly_domain::AgentRole::Worker),
+        policy,
+    );
+    assert!(init.full_trust);
+    assert_unattended(&ProviderKind::ClaudeCode, &init);
+    let launch = crate::claude_chat::claude_launch(&init).unwrap();
+    assert!(
+        launch
+            .args
+            .iter()
+            .any(|arg| arg == "--allow-dangerously-skip-permissions"),
+        "{:?}",
+        launch.args
+    );
+    assert!(
+        !launch
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "default"]
+                || pair == ["--permission-mode", "manual"]),
+        "no later mode may take it back: {:?}",
+        launch.args
+    );
+}

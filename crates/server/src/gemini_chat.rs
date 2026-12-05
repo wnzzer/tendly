@@ -1377,6 +1377,11 @@ impl Gemini {
             description.insert("scope".into(), scope);
         }
         let key = format!("acp:{}", stringify(&responder.id));
+        // A fully trusted worker has nobody at its client to answer this: agy's
+        // auto mode should not ask, and when it does, Tendly grants it.
+        if self.full_trust {
+            return self.auto_approve(description, responder, Decision::Accept);
+        }
         self.approval(key, description, responder);
     }
 
