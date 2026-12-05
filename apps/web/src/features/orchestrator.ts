@@ -478,8 +478,11 @@ export const saveSettings = (settings: SchedulerSettings) =>
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
-export const acceptTicket = (id: string, force = false) =>
-  post(`/tickets/${encodeURIComponent(id)}/accept`, force ? { force: true } : undefined);
+export const acceptTicket = (ticket: Ticket, force = false) =>
+  post(`/tickets/${encodeURIComponent(ticket.id)}/accept`, {
+    report_id: ticket.delivery_report?.id ?? null,
+    ...(force ? { force: true } : {}),
+  });
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
@@ -514,8 +517,11 @@ export const releaseEndpointHold = (endpointId: string) =>
   request<{ released: boolean }>(`${base}/endpoint-holds/${encodeURIComponent(endpointId)}`, { method: "DELETE" });
 export const checkRequirement = (id: string, index: number, met: boolean) =>
   post(`/requirements/${encodeURIComponent(id)}/acceptance/${index}`, { met });
-export const checkTicket = (id: string, index: number, met: boolean) =>
-  post(`/tickets/${encodeURIComponent(id)}/acceptance/${index}`, { met });
+export const checkTicket = (ticket: Ticket, index: number, met: boolean) =>
+  post(`/tickets/${encodeURIComponent(ticket.id)}/acceptance/${index}`, {
+    met,
+    report_id: ticket.delivery_report?.id ?? null,
+  });
 
 /**
  * What waits for the person, most urgent first (docs/super-agent.md). Only

@@ -285,16 +285,53 @@ impl Store {
     }
 
     pub fn update_ticket(&self, ticket: &Ticket) -> Result<()> {
+        self.update_ticket_with_report(ticket, None).map(|_| ())
+    }
+
+    /// A supplied confirmation is the ready report the caller saw (which may
+    /// be absent on a legacy ticket). A later automatic delivery must still
+    /// agree with that confirmation. False means the review must be refreshed.
+    pub fn update_ticket_with_report(
+        &self,
+        ticket: &Ticket,
+        confirmation: Option<Option<i64>>,
+    ) -> Result<bool> {
         // Preserve the acceptance timestamp for an already delivered ticket.
         let mut connection = self.connection.lock().expect("sqlite lock");
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let target = Ref::uuid(RefKind::Ticket, ticket.id);
+        let session = ticket.session_id.map(|id| id.to_string());
+        let mut report_to_pin = None;
+        if confirmation.is_some() || ticket.stage == TicketStage::Delivered {
+            let review = tx.query_row(
+                "SELECT t.delivery_report_id, t.review_report_confirmed,
+                        (SELECT id FROM agent_reports WHERE session_id=t.session_id AND state='ready' ORDER BY id DESC LIMIT 1)
+                 FROM tickets t WHERE t.id=?1 AND t.stage='review' AND t.session_id IS ?2",
+                params![ticket.id.to_string(), session],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<i64>>(2)?)),
+            ).optional()?;
+            if let Some((pinned, confirmed, latest)) = review {
+                let expected = confirmation.or(confirmed.then_some(pinned));
+                if expected.is_some_and(|id| id != latest) {
+                    return Ok(false);
+                }
+                report_to_pin = latest;
+            } else if confirmation.is_some() {
+                return Ok(false);
+            }
+        }
         let prior = conditions_before(&tx, &target)?;
+        // The delivery trigger links to the last acceptance event.
+        orchestration_refs::sync_conditions(&tx, &target, &ticket.acceptance, &prior)?;
         let updated = tx.execute(
             "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=CASE WHEN stage='delivered' AND ?5='delivered' THEN updated_at ELSE ?15 END,stall=?16,restarts=?17,base=?18,push_to=?19,effort=?20,review_base=?21,review=?22,
-                delivery_report_id=CASE WHEN stage='review' AND ?5='delivered' THEN (
-                    SELECT id FROM agent_reports WHERE session_id=?14 AND state='ready' ORDER BY id DESC LIMIT 1
-                ) ELSE delivery_report_id END
+                delivery_report_id=CASE
+                    WHEN stage='review' AND (?23 OR ?5='delivered') THEN ?24
+                    WHEN stage='review' AND ?5!='review' THEN NULL
+                    ELSE delivery_report_id END,
+                review_report_confirmed=CASE
+                    WHEN stage='review' AND ?5='review' THEN review_report_confirmed OR ?23
+                    ELSE 0 END
              WHERE id=?1",
             params![
                 ticket.id.to_string(),
@@ -310,7 +347,7 @@ impl Store {
                 json(&ticket.scope),
                 json(&ticket.depends_on),
                 json(&ticket.acceptance),
-                ticket.session_id.map(|id| id.to_string()),
+                session,
                 ticket.updated_at.to_rfc3339(),
                 ticket.stall.as_ref().map(json),
                 json(&ticket.restarts),
@@ -319,12 +356,15 @@ impl Store {
                 ticket.effort,
                 ticket.review_base,
                 ticket.review,
+                confirmation.is_some(),
+                report_to_pin,
             ],
         )?;
-        if updated != 0 {
-            orchestration_refs::sync_conditions(&tx, &target, &ticket.acceptance, &prior)?;
+        if updated == 0 {
+            return Ok(false);
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(true)
     }
 }
 

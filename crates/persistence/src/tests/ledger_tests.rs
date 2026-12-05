@@ -224,6 +224,113 @@ fn upgrading_a_delivery_with_a_rewritten_timestamp_leaves_its_report_missing() {
 }
 
 #[test]
+fn upgrades_both_orders_of_0037_and_0038_without_rewriting_deliveries() {
+    for version in [36, 37, 38] {
+        let store = Store::open(":memory:").unwrap();
+        let (_, _, mut ticket, worker) = brain_fixture(&store, "A");
+        let ready = report(&store, worker.id, ReportState::Ready, "Accepted", None);
+        ticket.stage = TicketStage::Review;
+        store.update_ticket(&ticket).unwrap();
+        ticket.stage = TicketStage::Delivered;
+        assert!(
+            store
+                .update_ticket_with_report(&ticket, Some(Some(ready.id)))
+                .unwrap()
+        );
+        report(&store, worker.id, ReportState::Ready, "Follow-up", None);
+        let connection = store.connection.into_inner().unwrap();
+        connection
+            .execute_batch("ALTER TABLE tickets DROP COLUMN review_report_confirmed;")
+            .unwrap();
+        if version != 38 {
+            connection
+                .execute_batch("ALTER TABLE tickets DROP COLUMN delivery_report_id;")
+                .unwrap();
+        }
+        if version != 37 {
+            let s9 = include_str!("../../../../migrations/0037_orchestration_refs.sql");
+            for line in s9
+                .lines()
+                .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
+            {
+                let trigger = line.split_whitespace().next().unwrap();
+                connection
+                    .execute_batch(&format!("DROP TRIGGER {trigger};"))
+                    .unwrap();
+            }
+            connection
+                .execute_batch(
+                    "DROP VIEW orchestration_worker_sessions;
+                     DROP TABLE routed_messages;
+                     DROP TABLE native_approval_refs;
+                     DROP TABLE orchestration_events;
+                     DROP TABLE orchestration_objects;",
+                )
+                .unwrap();
+        }
+        connection
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        let mut connection = connection;
+        for _ in 0..2 {
+            let store = Store::open_connection(connection).unwrap();
+            assert_eq!(
+                store
+                    .object(&tendly_domain::Ref::uuid(
+                        tendly_domain::RefKind::Ticket,
+                        ticket.id
+                    ))
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "delivered",
+            );
+            assert_eq!(
+                store
+                    .delivery_report(ticket.id)
+                    .unwrap()
+                    .map(|report| report.id),
+                (version == 38).then_some(ready.id),
+            );
+            connection = store.connection.into_inner().unwrap();
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                38,
+            );
+        }
+    }
+}
+
+#[test]
+fn automatic_delivery_does_not_replace_a_confirmed_review_report() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, mut ticket, worker) = brain_fixture(&store, "A");
+    ticket.stage = TicketStage::Review;
+    store.update_ticket(&ticket).unwrap();
+    let v2 = report(&store, worker.id, ReportState::Ready, "v2", None);
+    assert!(
+        store
+            .update_ticket_with_report(&ticket, Some(Some(v2.id)))
+            .unwrap()
+    );
+    let v3 = report(&store, worker.id, ReportState::Ready, "v3", None);
+    ticket.stage = TicketStage::Delivered;
+    assert!(!store.update_ticket_with_report(&ticket, None).unwrap());
+    assert_eq!(
+        store.ticket(ticket.id).unwrap().unwrap().stage,
+        TicketStage::Review
+    );
+    assert!(
+        store
+            .update_ticket_with_report(&ticket, Some(Some(v3.id)))
+            .unwrap()
+    );
+    assert_eq!(store.delivery_report(ticket.id).unwrap().unwrap().id, v3.id);
+}
+
+#[test]
 fn the_brain_inbox_folds_progress_and_keeps_what_needs_a_decision() {
     let store = Store::open(":memory:").unwrap();
     let (brain, _requirement, _ticket, worker) = brain_fixture(&store, "A");
@@ -465,7 +572,7 @@ fn ref_preview_upgrade_keeps_pending_messages_and_events() {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        37
+        crate::migrations::SCHEMA_VERSION
     );
 }
 

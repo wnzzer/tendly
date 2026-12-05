@@ -719,10 +719,9 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     )
     .await;
     assert_eq!(reported["isError"], false, "{reported}");
-    assert_eq!(
-        view_of(&f, &requirement).await["tickets"][0]["stage"],
-        "review"
-    );
+    let review = view_of(&f, &requirement).await;
+    assert_eq!(review["tickets"][0]["stage"], "review");
+    let accepted_report = &review["tickets"][0]["delivery_report"]["id"];
     crate::scheduler::pass(&f.state).await;
     let worktree_line = format!("  Worktree: {}", session.checkout_path.as_deref().unwrap());
     let told = |f: &Fixture| {
@@ -758,7 +757,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{a}/accept"),
-        Value::Null,
+        json!({ "report_id": accepted_report }),
     )
     .await;
     // A follow-up report must not replace the handoff the person accepted.
@@ -1536,7 +1535,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{ticket_a}/accept"),
-        Value::Null,
+        json!({ "report_id": view["tickets"][0]["delivery_report"]["id"] }),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{accepted}");
@@ -1563,6 +1562,10 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
     // With no alternate reviewer endpoint, the skipped review never blocks delivery.
     assert_eq!(view["tickets"][0]["acceptance"][2]["status"], "skipped");
     assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(
+        view["tickets"][0]["delivery_report"]["summary"],
+        "First attempt"
+    );
 
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
@@ -1671,6 +1674,90 @@ async fn approved(f: &Fixture, token: &str, tickets: Value) -> (String, HashMap<
 }
 
 #[tokio::test]
+async fn stale_ready_reports_are_rejected_by_acceptance_and_the_brain_tool() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let id = &ids["A"];
+    let mut entry = f.state.store.ticket(id.parse().unwrap()).unwrap().unwrap();
+    let worker = f
+        .state
+        .store
+        .create_session(brain.workspace_id, ProviderKind::Codex, "Worker")
+        .unwrap();
+    entry.stage = TicketStage::Review;
+    entry.session_id = Some(worker.id);
+    f.state.store.update_ticket(&entry).unwrap();
+    let add_ready = |summary: &str| {
+        f.state
+            .store
+            .add_report(
+                worker.id,
+                NewReport {
+                    state: ReportState::Ready,
+                    summary,
+                    detail: None,
+                    question: None,
+                },
+            )
+            .unwrap()
+            .id
+    };
+    let old = add_ready("v2");
+    let review = view_of(&f, &requirement).await;
+    assert_eq!(review["tickets"][0]["delivery_report"]["id"], old);
+    let read = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({"action": "get", "ticket_id": id, "fields": ["delivery_report"]}),
+    )
+    .await;
+    assert_eq!(tool_text(&read)["delivery_report"]["id"], old);
+    let latest = add_ready("v3");
+
+    for (url, input) in [
+        ("accept", Value::Null),
+        ("accept", json!({ "report_id": old })),
+        ("accept", json!({ "report_id": old, "force": true })),
+        ("acceptance/0", json!({ "report_id": old, "met": true })),
+    ] {
+        let (code, body) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{id}/{url}"),
+            input,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("Refresh"),
+            "{body}"
+        );
+    }
+    let after = view_of(&f, &requirement).await;
+    assert_eq!(after["tickets"][0]["stage"], "review");
+    assert_eq!(after["tickets"][0]["acceptance"][0]["met"], false);
+
+    let brain_accept =
+        |report_id| json!({ "action": "accept", "ticket_id": id, "report_id": report_id });
+    let blocked = agent_call(&f, &token, "tendly_ticket", brain_accept(latest)).await;
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    entry.acceptance[0].met = true;
+    f.state.store.update_ticket(&entry).unwrap();
+    let stale = agent_call(&f, &token, "tendly_ticket", brain_accept(old)).await;
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert!(stale.to_string().contains("Refresh"), "{stale}");
+    let delivered = agent_call(&f, &token, "tendly_ticket", brain_accept(latest)).await;
+    assert_eq!(tool_text(&delivered)["report_id"], latest);
+    add_ready("v4");
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "delivered");
+    assert_eq!(view["tickets"][0]["delivery_report"]["id"], latest);
+}
+
+#[tokio::test]
 async fn large_dependency_handoffs_fit_launch_and_restart_and_legacy_reports_are_missing() {
     let (f, brain, token, _, spare) = stall_fixture().await;
     let (requirement, ids) = approved(
@@ -1736,11 +1823,12 @@ async fn large_dependency_handoffs_fit_launch_and_restart_and_legacy_reports_are
         )
         .await;
         assert_eq!(result["isError"], false, "{result}");
+        let review = view_of(&f, &requirement).await;
         let (code, view) = call(
             f.app(),
             "POST",
             &format!("/api/orchestrator/tickets/{}/accept", ids[*key]),
-            Value::Null,
+            json!({ "report_id": review["tickets"][index]["delivery_report"]["id"] }),
         )
         .await;
         assert_eq!(code, StatusCode::OK, "{view}");
@@ -3067,22 +3155,25 @@ async fn an_accepted_worker_remains_visible_and_interruptible_in_a_new_turn() {
     let worker_token = token_of(&f, worker);
     inbox_report(&f, &worker_token, "ready", "Ready for acceptance").await;
     let ticket_id = &ids["A"];
+    let review = view_of(&f, &requirement).await;
     let (status, body) = call(
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{ticket_id}/accept"),
-        Value::Null,
+        json!({ "report_id": review["tickets"][0]["delivery_report"]["id"] }),
     )
     .await;
     assert!(status.is_success(), "{body}");
-    let response = agent_call(
-        &f,
-        &token,
-        "tendly_session",
-        json!({ "action": "message", "id": ticket_id, "text": "WAIT" }),
+    // The ticket is closed to agent routing. Opening its worker in the UI
+    // still lets the person send a message to that session.
+    let (status, response) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/message"),
+        json!({ "id": Uuid::new_v4(), "content": "WAIT" }),
     )
     .await;
-    assert_eq!(response["isError"], false, "{response}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
     wait_until("the follow-up turn to start", || {
         crate::agent_sessions::activity(&f.state, worker) == "working"
     })

@@ -342,7 +342,7 @@ async function handleAccept(ticket: Ticket, force = false) {
   if (busy.value || !ticketAcceptanceActions(ticket)) return;
   busy.value = `accept:${ticket.id}`;
   try {
-    const view = await acceptTicket(ticket.id, force);
+    const view = await acceptTicket(ticket, force);
     refreshRevision++;
     views.value = views.value.map(current => (current.requirement.id === view.requirement.id ? view : current));
     const updated = view.tickets.find(item => item.id === ticket.id);
@@ -901,14 +901,16 @@ const canRecheckSelectedRequirement = computed(
     hasAutoChecks(selected.value.requirement.acceptance),
 );
 function toggleCondition(
-  item: { target: "requirement" | "ticket"; targetId: string; index: number },
+  item: { requirementId: string; index: number } | { ticket: Ticket; index: number },
   checked: boolean,
 ) {
-  void act(`check:${item.target}:${item.targetId}:${item.index}`, () =>
-    item.target === "requirement"
-      ? checkRequirement(item.targetId, item.index, checked)
-      : checkTicket(item.targetId, item.index, checked),
-  );
+  if ("ticket" in item) {
+    const { ticket, index } = item;
+    void act(`check:ticket:${ticket.id}:${index}`, () => checkTicket(ticket, index, checked));
+  } else {
+    const { requirementId, index } = item;
+    void act(`check:requirement:${requirementId}:${index}`, () => checkRequirement(requirementId, index, checked));
+  }
 }
 const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
@@ -1698,7 +1700,7 @@ async function setUp() {
           :busy="!!busy"
           :now="now"
           :open-file="refFor(undefined, condition.workspace)"
-          @check="toggleCondition({ target: 'requirement', targetId: selected.requirement.id, index }, $event)"
+          @check="toggleCondition({ requirementId: selected.requirement.id, index }, $event)"
           @open-verifier="openVerifier"
         />
       </template>
@@ -1741,7 +1743,7 @@ async function setUp() {
           :busy="!!busy"
           :now="now"
           :open-file="refFor(ticketDetail, condition.workspace)"
-          @check="toggleCondition({ target: 'ticket', targetId: ticketDetail.id, index }, $event)"
+          @check="toggleCondition({ ticket: ticketDetail, index }, $event)"
           @open-verifier="
             openVerifier($event);
             ticketDetailId = '';

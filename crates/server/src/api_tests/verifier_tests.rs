@@ -377,7 +377,7 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
         f.app(),
         "POST",
         &format!("/api/orchestrator/tickets/{ticket}/accept"),
-        json!({ "force": true }),
+        json!({ "force": true, "report_id": view["tickets"][0]["delivery_report"]["id"] }),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{forced}");

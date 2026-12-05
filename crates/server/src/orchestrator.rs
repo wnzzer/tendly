@@ -93,7 +93,7 @@ pub fn tool_definition() -> Value {
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get", "object"] },
+                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get", "object", "accept"] },
                 "title": { "type": "string", "description": "plan: the requirement's title." },
                 "goal": { "type": "string", "description": "plan: what it is for and what done looks like." },
                 "priority": { "type": "integer", "description": "plan: higher goes first. Default 0." },
@@ -101,13 +101,14 @@ pub fn tool_definition() -> Value {
                 "tickets": { "type": "array", "maxItems": TICKETS_LIMIT, "items": ticket, "description": "plan: the tickets." },
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
-                "ticket_id": { "type": "string", "description": "update, restart, cancel, get." },
+                "ticket_id": { "type": "string", "description": "update, restart, cancel, get, accept." },
+                "report_id": { "type": "integer", "description": "accept: the ready report ID from get with fields: [delivery_report]. All acceptance conditions must already be met." },
                 "ref": { "description": "object: stable reference as kind:id or {kind,id}." },
                 "detail": { "type": "boolean", "description": "object: include the latest associated event." },
                 "events": { "type": "integer", "minimum": 1, "maximum": 50, "description": "object: include up to this many recent envelopes for the exact target." },
                 "include_done": { "type": "boolean", "description": "list: include done requirements." },
                 "offset": { "type": "integer", "minimum": 0, "description": "list or requirement get: use the offset from next." },
-                "fields": { "type": "array", "items": { "type": "string", "enum": ["task", "acceptance_output", "report", "acceptance", "details"] }, "description": "get: full selected fields for one ticket. With only requirement_id, use acceptance, acceptance_output or details for the requirement itself." },
+                "fields": { "type": "array", "items": { "type": "string", "enum": ["task", "acceptance_output", "report", "delivery_report", "acceptance", "details"] }, "description": "get: full selected fields for one ticket. delivery_report is the current ready report during review and the pinned report after delivery. With only requirement_id, use acceptance, acceptance_output or details for the requirement itself." },
                 "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "restart: the client to go on with. Default: the ticket's." },
                 "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
@@ -172,6 +173,10 @@ enum Call {
         fields: Vec<DetailField>,
         #[serde(default)]
         offset: usize,
+    },
+    Accept {
+        ticket_id: TicketId,
+        report_id: i64,
     },
 }
 
@@ -721,15 +726,7 @@ async fn person_view(
             continue;
         };
         let report = crate::worker_watchdog::latest_worker_report(state, session).await?;
-        let (id, stage) = (ticket.id, ticket.stage);
-        let delivery = db(state, move |store| {
-            if stage == TicketStage::Delivered {
-                store.delivery_report(id)
-            } else {
-                store.last_report_in_state(session, tendly_domain::ReportState::Ready)
-            }
-        })
-        .await?;
+        let delivery = ticket_handoff_report(state, ticket).await?;
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
         let worker = db(state, move |store| store.get_session(session)).await?;
         let entry = &mut view["tickets"][index];
@@ -899,6 +896,7 @@ enum DetailField {
     Task,
     AcceptanceOutput,
     Report,
+    DeliveryReport,
     Acceptance,
     Details,
 }
@@ -1190,6 +1188,11 @@ async fn brain_get(
                         selected.ok_or_else(|| ApiError::bad("report requires ticket_id"))?;
                     view["report"] = json!(latest_ticket_report(state, ticket).await?);
                 }
+                DetailField::DeliveryReport => {
+                    let ticket = selected
+                        .ok_or_else(|| ApiError::bad("delivery_report requires ticket_id"))?;
+                    view["delivery_report"] = json!(ticket_handoff_report(state, ticket).await?);
+                }
                 DetailField::Acceptance => view["acceptance"] = json!(conditions),
                 DetailField::AcceptanceOutput => {
                     view["acceptance_output"] = json!(
@@ -1286,6 +1289,23 @@ pub(crate) async fn save_ticket(state: &AppState, mut ticket: Ticket) -> Result<
     let saved = ticket.clone();
     db(state, move |store| store.update_ticket(&ticket)).await?;
     Ok(saved)
+}
+
+async fn ticket_handoff_report(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<Option<AgentReport>, ApiError> {
+    let (id, stage, session) = (ticket.id, ticket.stage, ticket.session_id);
+    db(state, move |store| {
+        if stage == TicketStage::Delivered {
+            store.delivery_report(id)
+        } else if let Some(session) = session {
+            store.last_report_in_state(session, tendly_domain::ReportState::Ready)
+        } else {
+            Ok(None)
+        }
+    })
+    .await
 }
 
 async fn save_requirement(
@@ -1387,6 +1407,29 @@ async fn brain_call(
             _ => Err(ApiError::bad("cancel takes ticket_id or requirement_id")),
         };
     }
+    if let Call::Accept {
+        ticket_id,
+        report_id,
+    } = call
+    {
+        let requirement = {
+            let _change = CHANGES.lock().await;
+            let ticket = ticket_record(state, ticket_id).await?;
+            owned(state, brain, ticket.requirement_id).await?;
+            ensure_review(&ticket)?;
+            if ticket.acceptance.iter().any(|condition| !condition.met) {
+                return Err(ApiError::conflict(
+                    "All ticket acceptance conditions must be met",
+                ));
+            }
+            let requirement = ticket.requirement_id;
+            confirm_ticket_report(state, ticket, Some(report_id)).await?;
+            settle(state, requirement).await?;
+            requirement
+        };
+        maybe_evaluate_requirement(state, requirement).await?;
+        return Ok(json!({ "accepted": ticket_id, "report_id": report_id, "stage": "delivered" }));
+    }
     let _change = CHANGES.lock().await;
     match call {
         Call::Plan {
@@ -1449,6 +1492,7 @@ async fn brain_call(
             )
         }
         Call::Cancel { .. } => Err(ApiError::internal("cancel is handled before the lock")),
+        Call::Accept { .. } => Err(ApiError::internal("accept is handled before the lock")),
         Call::List {
             include_done,
             offset,
@@ -2505,6 +2549,7 @@ async fn release_hold(Path(id): Path<Uuid>) -> Json<Value> {
 #[serde(deny_unknown_fields)]
 struct CheckInput {
     met: bool,
+    report_id: Option<i64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2513,13 +2558,18 @@ struct AcceptInput {
     /// Override any unmet automated/review conditions as manually passed by the person.
     #[serde(default)]
     force: bool,
+    report_id: Option<i64>,
 }
 
 /// `{"met": false}` takes a tick back; no body, or `null`, sets it.
-fn met_from(body: &[u8]) -> Result<bool, ApiError> {
+fn check_from(body: &[u8]) -> Result<CheckInput, ApiError> {
+    let default = || CheckInput {
+        met: true,
+        report_id: None,
+    };
     match serde_json::from_slice::<Option<CheckInput>>(body) {
-        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(true),
-        Ok(input) => Ok(input.is_none_or(|input| input.met)),
+        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(default()),
+        Ok(input) => Ok(input.unwrap_or_else(default)),
         Err(error) => Err(ApiError::bad(error.to_string())),
     }
 }
@@ -2565,7 +2615,7 @@ async fn check_requirement(
 ) -> Result<Json<Value>, ApiError> {
     {
         let _change = CHANGES.lock().await;
-        let met = met_from(&body)?;
+        let met = check_from(&body)?.met;
         let (mut requirement, _) = load(&state, id).await?;
         tick(&mut requirement.acceptance, index, met)?;
         save_requirement(&state, requirement).await?;
@@ -2583,12 +2633,16 @@ async fn check_ticket(
 ) -> Result<Json<Value>, ApiError> {
     let (requirement, delivered) = {
         let _change = CHANGES.lock().await;
-        let met = met_from(&body)?;
+        let input = check_from(&body)?;
         let mut ticket = ticket_record(&state, id).await?;
-        tick(&mut ticket.acceptance, index, met)?;
+        tick(&mut ticket.acceptance, index, input.met)?;
         let requirement = ticket.requirement_id;
-        let ticket = save_ticket(&state, ticket).await?;
-        let delivered = deliver_if_met(&state, ticket).await?;
+        let delivered = if input.met && ticket.stage == TicketStage::Review {
+            confirm_ticket_report(&state, ticket, input.report_id).await?
+        } else {
+            save_ticket(&state, ticket).await?;
+            false
+        };
         if delivered {
             settle(&state, requirement).await?;
         }
@@ -2614,12 +2668,7 @@ async fn accept(
     let (requirement, needs_eval, delivered) = {
         let _change = CHANGES.lock().await;
         let mut ticket = ticket_record(&state, id).await?;
-        if ticket.stage != TicketStage::Review {
-            return Err(ApiError::conflict(format!(
-                "Ticket {} is not waiting for acceptance",
-                ticket.key
-            )));
-        }
+        ensure_review(&ticket)?;
         let now = Utc::now();
         for condition in &mut ticket.acceptance {
             if !condition.met && (input.force || condition.check == AcceptanceCheck::Person) {
@@ -2634,10 +2683,7 @@ async fn accept(
             }
         }
         let requirement = ticket.requirement_id;
-        let ticket = save_ticket(&state, ticket).await?;
-        let delivered = deliver_if_met(&state, ticket.clone()).await?;
-        let needs_eval = !delivered
-            && !input.force
+        let needs_eval = !input.force
             && ticket.acceptance.iter().any(|c| {
                 !c.met
                     && matches!(
@@ -2645,6 +2691,7 @@ async fn accept(
                         AcceptanceCheck::File { .. } | AcceptanceCheck::Command { .. }
                     )
             });
+        let delivered = confirm_ticket_report(&state, ticket, input.report_id).await?;
         if delivered {
             settle(&state, requirement).await?;
         }
@@ -2732,10 +2779,48 @@ pub(crate) async fn condition_met(state: &AppState, ticket: Ticket) -> Result<()
 async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, ApiError> {
     if ticket.stage == TicketStage::Review && ticket.acceptance.iter().all(|c| c.met) {
         ticket.stage = TicketStage::Delivered;
-        save_ticket(state, ticket).await?;
-        return Ok(true);
+        ticket.updated_at = Utc::now();
+        return db(state, move |store| {
+            store.update_ticket_with_report(&ticket, None)
+        })
+        .await;
     }
     Ok(false)
+}
+
+fn ensure_review(ticket: &Ticket) -> Result<(), ApiError> {
+    if ticket.stage == TicketStage::Review {
+        Ok(())
+    } else {
+        Err(ApiError::conflict(format!(
+            "Ticket {} is not waiting for acceptance",
+            ticket.key
+        )))
+    }
+}
+
+/// Write the person's condition changes and the report ID together, including
+/// the stage transition if this is the last condition.
+async fn confirm_ticket_report(
+    state: &AppState,
+    mut ticket: Ticket,
+    report_id: Option<i64>,
+) -> Result<bool, ApiError> {
+    let delivered = ticket.acceptance.iter().all(|condition| condition.met);
+    if delivered {
+        ticket.stage = TicketStage::Delivered;
+    }
+    ticket.updated_at = Utc::now();
+    let updated = db(state, move |store| {
+        store.update_ticket_with_report(&ticket, Some(report_id))
+    })
+    .await?;
+    if !updated {
+        return Err(ApiError::conflict(
+            "The ready report changed. Refresh the ticket and review the latest report before accepting.",
+        ));
+    }
+    Ok(delivered)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

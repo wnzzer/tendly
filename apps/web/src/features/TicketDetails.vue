@@ -197,7 +197,10 @@ const permissionHint = computed(() =>
     ? t("Runs every command without asking; read-only and production limits come from the task.")
     : "",
 );
-const report = computed(() => props.ticket.last_report ?? props.ticket.delivery_report ?? undefined);
+const report = computed(() => {
+  const { stage, delivery_report, last_report } = props.ticket;
+  return (stage === "review" ? (delivery_report ?? last_report) : (last_report ?? delivery_report)) ?? undefined;
+});
 const reportState = computed(() =>
   report.value
     ? REPORT_STATE_LABEL[report.value.state]

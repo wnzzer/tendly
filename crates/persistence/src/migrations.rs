@@ -112,7 +112,10 @@ fn migrate_orchestration_refs(tx: &rusqlite::Transaction<'_>) -> Result<()> {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut connection = Connection::open(path)?;
+        Self::open_connection(Connection::open(path)?)
+    }
+
+    pub(crate) fn open_connection(mut connection: Connection) -> Result<Self> {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -362,16 +365,23 @@ impl Store {
         }
         // A standalone 0038 build can already be at 38 without the S9 schema.
         migrate_orchestration_refs(&tx)?;
-        if version < 38
-            && !tx
-                .prepare(
-                    "SELECT 1 FROM pragma_table_info('tickets') WHERE name='delivery_report_id'",
-                )?
-                .exists([])?
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('tickets') WHERE name='delivery_report_id'")?
+            .exists([])?
         {
             tx.execute_batch(include_str!(
                 "../../../migrations/0038_ticket_delivery_report.sql"
             ))?;
+        }
+        if !tx
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('tickets') WHERE name='review_report_confirmed'",
+            )?
+            .exists([])?
+        {
+            tx.execute_batch(
+                "ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER NOT NULL DEFAULT 0;",
+            )?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
