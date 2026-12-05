@@ -20,6 +20,9 @@ import {
   oneLine,
   ticketAttention,
   ticketAcceptanceActions,
+  ticketRowActions,
+  swapDefault,
+  swapDestinations,
   ticketNote,
   ticketStatus,
   ticketCheckout,
@@ -468,4 +471,121 @@ test("the native chat count is shown with what it is made of", () => {
   }
   assert.equal(nativeChatActivity("something_new"), "something new");
   assert.equal(nativeChatDetail({ running: 0, limit: 32 }), "");
+});
+
+const rowFor = (t, session = true) => {
+  const { primary, menu } = ticketRowActions(t, { session });
+  return { primary: primary?.id, menu: menu.map(action => action.id) };
+};
+const profile = (id, provider = "codex", usable = true) => ({ id, name: id, provider, usable });
+
+test("each state's row offers one main action that follows it, and a short menu ending in cancel", () => {
+  const quota = { below_reserve: true, message: "low" };
+  const cases = [
+    // [what it is, the ticket, main action, the rest of its menu]
+    ["draft", ticket("A", "draft"), undefined, ["executor", "cancel"]],
+    ["queued", ticket("A", "queued"), undefined, ["executor", "cancel"]],
+    ["could not start", ticket("A", "queued", { start_error: "boom" }), "retry", ["swap", "cancel"]],
+    ["endpoint unavailable", ticket("A", "queued", { blocked: "no key" }), "swap", ["retry", "cancel"]],
+    ["base unavailable", ticket("A", "queued", { blocked: "bad base", base_error: "bad base" }), "retry", ["cancel"]],
+    ["below the reserve, queued", ticket("A", "queued", { quota_reserve: quota }), "swap", ["cancel"]],
+    [
+      "below the reserve, running",
+      ticket("A", "running", { quota_reserve: quota }),
+      "swap",
+      ["open", "message", "cancel"],
+    ],
+    ["running", ticket("A", "running", { activity: "working" }), "open", ["message", "interrupt", "swap", "cancel"]],
+    [
+      "idle, no report",
+      ticket("A", "running", { unreported: true, activity: "idle" }),
+      "message",
+      ["open", "interrupt", "cancel"],
+    ],
+    [
+      "stuck",
+      ticket("A", "running", { stall: { kind: "exited", reason: "gone" } }),
+      "swap",
+      ["open", "message", "cancel"],
+    ],
+    [
+      "waiting for an answer",
+      ticket("A", "running", { last_report: report("waiting", "?", "Which one?") }),
+      "answer",
+      ["open", "cancel"],
+    ],
+    [
+      "waits for approval",
+      ticket("A", "running", { approvals: [{ id: "p", title: "Run" }] }),
+      undefined,
+      ["open", "cancel"],
+    ],
+    [
+      "progress warning",
+      ticket("A", "running", { watchdog_warning: "No progress", activity: "idle" }),
+      "message",
+      ["open", "interrupt", "cancel"],
+    ],
+    ["ready, conditions met", ticket("A", "review"), "accept", ["open", "cancel"]],
+    [
+      "ready, a condition unmet",
+      ticket("A", "review", { acceptance: [{ kind: "command", status: "failed", met: false }] }),
+      "conditions",
+      ["recheck", "force", "message", "cancel"],
+    ],
+    [
+      "ready, a person must confirm",
+      ticket("A", "review", { acceptance: [{ kind: "person", met: false }] }),
+      "conditions",
+      ["force", "message", "cancel"],
+    ],
+    [
+      "sent back to work",
+      ticket("A", "review", { activity: "working" }),
+      "open",
+      ["message", "interrupt", "swap", "cancel"],
+    ],
+    ["delivered", ticket("A", "delivered"), undefined, ["open"]],
+    ["cancelled", ticket("A", "cancelled"), undefined, ["open"]],
+  ];
+  for (const [name, t, main, menu] of cases) assert.deepEqual(rowFor(t), { primary: main, menu }, name);
+});
+
+test("a ticket with no session offers no way to open it, and a cancelled one nothing at all", () => {
+  assert.deepEqual(rowFor(ticket("A", "running", { activity: "working" }), false), {
+    primary: undefined,
+    menu: ["message", "interrupt", "swap", "cancel"],
+  });
+  assert.deepEqual(rowFor(ticket("A", "cancelled"), false), { primary: undefined, menu: [] });
+  assert.deepEqual(rowFor(ticket("A", "review"), false), { primary: "accept", menu: ["cancel"] });
+});
+
+test("cancelling is always the last of a live ticket's menu, and a danger", () => {
+  for (const stage of ["draft", "queued", "running", "review"]) {
+    const { menu } = ticketRowActions(ticket("A", stage), { session: true });
+    assert.deepEqual(menu.at(-1), { id: "cancel", label: "Cancel ticket", danger: true }, stage);
+  }
+});
+
+test("a move lists the endpoints that can take it and opens on the one it was on", () => {
+  const all = [profile("a"), profile("b"), profile("c", "claude_code"), profile("x", "codex", false)];
+  assert.deepEqual(
+    swapDestinations({ stage: "queued" }, all, [{ endpoint_id: "a" }]).map(p => p.id),
+    ["a", "b", "c"],
+    "held endpoints are only left out for a running ticket",
+  );
+  const running = swapDestinations({ stage: "running" }, all, [{ endpoint_id: "a" }]);
+  assert.deepEqual(
+    running.map(p => p.id),
+    ["b", "c"],
+  );
+  assert.equal(swapDefault({ endpoint_id: "b", provider: "codex" }, running), "b");
+  // The ticket's own endpoint is on hold: its client's last one, else the first there is.
+  assert.equal(swapDefault({ endpoint_id: "a", provider: "claude_code" }, running, "c"), "c");
+  assert.equal(
+    swapDefault({ endpoint_id: "a", provider: "codex" }, running, "c"),
+    "b",
+    "another client's is not its own",
+  );
+  assert.equal(swapDefault({ endpoint_id: "a", provider: "codex" }, []), "");
 });

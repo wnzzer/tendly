@@ -1934,6 +1934,7 @@ pub fn routes() -> Router<AppState> {
             "/api/orchestrator/tickets/{id}/cancel",
             post(cancel_ticket_route),
         )
+        .route("/api/orchestrator/tickets/{id}/retry", post(retry_route))
         .route(
             "/api/orchestrator/tickets/{id}/executor",
             axum::routing::put(set_executor),
@@ -2032,6 +2033,23 @@ async fn cancel_ticket_route(
     maybe_evaluate_requirement(&state, requirement).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// Try a queued ticket's start again now, without waiting out the backoff.
+async fn retry_route(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+) -> Result<Json<Value>, ApiError> {
+    let ticket = ticket_record(&state, id).await?;
+    if ticket.stage != TicketStage::Queued {
+        return Err(ApiError::conflict(format!(
+            "Ticket {} is not waiting to start",
+            ticket.key
+        )));
+    }
+    crate::scheduler::clear_failure(id);
+    let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 

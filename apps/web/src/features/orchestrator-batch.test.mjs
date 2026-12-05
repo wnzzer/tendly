@@ -47,3 +47,19 @@ test("only a ticket with a live worker can be selected", () => {
   assert.equal(reachable(ticket("A", { session_id: null })), false);
   assert.equal(reachable(ticket("A", { stage: "delivered" })), false);
 });
+
+test("a worker the server calls working is in a turn: send waits, steer and interrupt reach it", () => {
+  const tickets = [ticket("A", { activity: "working" }), ticket("B", { activity: "idle" })];
+  assert.deepEqual(plan("send", tickets), [
+    ["A", "busy", false],
+    ["B", "message", false],
+  ]);
+  assert.deepEqual(
+    plan("steer", tickets).map(row => row[1]),
+    ["steer", "steer"],
+  );
+  assert.deepEqual(
+    plan("interrupt", tickets).map(row => row[1]),
+    ["interrupt", "idle"],
+  );
+});

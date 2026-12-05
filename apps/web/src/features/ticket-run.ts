@@ -74,6 +74,16 @@ export function ticketRun(ticket: Ticket): TicketRun | undefined {
   }
 }
 
+/**
+ * Whether the chip is itself saying the worker is on a turn. A row shows its
+ * state word always, but beside a chip that already names the turn the word
+ * would repeat it, so it stands down while this is true (ACT-DES §7.4).
+ */
+export function runChipSaysRunning(ticket: Ticket): boolean {
+  const kind = ticketRun(ticket)?.kind;
+  return kind === "working" || kind === "starting";
+}
+
 export interface TokensText {
   /** "12k", or "—" when no worker of the ticket could be measured. */
   text: string;

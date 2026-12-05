@@ -4,10 +4,11 @@
  * Everything here is computed by the server or derived from what it sent;
  * nothing is read out of the brain's replies.
  */
-import type { ProviderKind, Session } from "@tendly/protocol";
+import type { EndpointProfile, ProviderKind, Session } from "@tendly/protocol";
 import { computed, ref } from "vue";
 import { json, request } from "./api";
 import { permissionTarget, type PermissionRequest } from "./chat-approvals";
+import { profileUsable } from "./profile-preferences";
 import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
 import type { TicketTokens } from "./ticket-run";
 
@@ -458,6 +459,8 @@ export const acceptTicket = (id: string, force = false) =>
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
+/** Try a queued ticket's start again now, without waiting out the backoff. */
+export const retryTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/retry`);
 export interface TicketConfiguration {
   provider: ProviderKind;
   endpointId: string;
@@ -554,6 +557,124 @@ export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "deta
   if (ticketAttention(ticket)?.kind !== "ready") return undefined;
   const force = unmetConditions(ticket.acceptance).length > 0;
   return { row: force ? "details" : "accept", force };
+}
+
+export type RowActionId =
+  | "retry"
+  | "swap"
+  | "executor"
+  | "open"
+  | "message"
+  | "answer"
+  | "accept"
+  | "conditions"
+  | "force"
+  | "recheck"
+  | "interrupt"
+  | "cancel";
+/** One thing a row can do: an English label to translate. */
+export interface RowAction {
+  id: RowActionId;
+  label: string;
+  danger?: boolean;
+}
+/** A ticket row's one main action and the few others behind its menu. */
+export interface RowActions {
+  primary?: RowAction;
+  menu: RowAction[];
+}
+
+const ROW = {
+  retry: { id: "retry", label: "Retry start" },
+  swapQueued: { id: "swap", label: "Change endpoint" },
+  swapRunning: { id: "swap", label: "Continue on another endpoint" },
+  executor: { id: "executor", label: "Change executor" },
+  open: { id: "open", label: "Open session" },
+  message: { id: "message", label: "Send message" },
+  answer: { id: "answer", label: "Answer" },
+  accept: { id: "accept", label: "Accept" },
+  conditions: { id: "conditions", label: "View conditions" },
+  force: { id: "force", label: "Accept anyway" },
+  recheck: { id: "recheck", label: "Recheck" },
+  interrupt: { id: "interrupt", label: "Interrupt", danger: true },
+  cancel: { id: "cancel", label: "Cancel ticket", danger: true },
+} as const satisfies Record<string, RowAction>;
+
+/**
+ * What a ticket's row offers in the drawer, the requirement page and the
+ * waiting list alike: one main action that follows its state, and a short menu.
+ * Only cancelling asks first; every other action is one click.
+ */
+export function ticketRowActions(ticket: Ticket, context: { session: boolean }): RowActions {
+  const open: RowAction[] = context.session ? [ROW.open] : [];
+  if (ticket.stage === "delivered" || ticket.stage === "cancelled") return { menu: open };
+  const need = ticketAttention(ticket);
+  const swap = ticket.stage === "running" ? ROW.swapRunning : ROW.swapQueued;
+  const rows = (primary: RowAction | undefined, ...menu: (RowAction | undefined)[]): RowActions => ({
+    primary,
+    menu: [...menu.filter((action): action is RowAction => !!action), ROW.cancel],
+  });
+  if (ticket.stage === "draft") return rows(undefined, ROW.executor);
+  if (ticket.stage === "queued") {
+    if (need?.kind === "start_failed") return rows(ROW.retry, ROW.swapQueued);
+    if (need?.kind === "held") return ticket.base_error ? rows(ROW.retry) : rows(ROW.swapQueued, ROW.retry);
+    if (need?.kind === "reserve") return rows(ROW.swapQueued);
+    return rows(undefined, ROW.executor);
+  }
+  switch (need?.kind) {
+    case "approval":
+      return rows(undefined, ...open);
+    case "reserve":
+    case "stuck":
+      return rows(swap, ...open, ROW.message);
+    case "question":
+      return rows(ROW.answer, ...open);
+    case "watchdog":
+      return rows(ROW.message, ...open, ROW.interrupt);
+    case "ready": {
+      const acceptance = ticketAcceptanceActions(ticket);
+      if (!acceptance) return rows(undefined, ...open);
+      if (!acceptance.force) return rows(ROW.accept, ...open);
+      return rows(ROW.conditions, hasAutoChecks(ticket.acceptance) ? ROW.recheck : undefined, ROW.force, ROW.message);
+    }
+  }
+  // Between turns with nothing reported: a nudge is what helps; while it works, its session.
+  if (ticket.stage === "running" && ticket.unreported && !isWorking(ticket))
+    return rows(ROW.message, ...open, ROW.interrupt);
+  return rows(open[0], ROW.message, ROW.interrupt, ROW.swapRunning);
+}
+
+/**
+ * The endpoints a ticket can move to: usable ones, and for a running ticket
+ * not those on hold, which would only stall it again.
+ */
+export function swapDestinations(
+  ticket: Pick<Ticket, "stage">,
+  profiles: readonly EndpointProfile[],
+  holds: readonly Pick<EndpointHold, "endpoint_id">[],
+): EndpointProfile[] {
+  return profiles.filter(
+    profile =>
+      profileUsable(profile) && (ticket.stage !== "running" || !holds.some(hold => hold.endpoint_id === profile.id)),
+  );
+}
+
+/**
+ * The endpoint a move opens on, so the person sees where it will go: the
+ * ticket's own while it can run, else the one its client last used, else the
+ * first there is. Empty when nowhere is left.
+ */
+export function swapDefault(
+  ticket: Pick<Ticket, "endpoint_id" | "provider">,
+  destinations: readonly EndpointProfile[],
+  lastUsed?: string | null,
+): string {
+  const usable = (id?: string | null) => (id && destinations.some(profile => profile.id === id) ? id : "");
+  const preferred =
+    lastUsed && destinations.some(profile => profile.id === lastUsed && profile.provider === ticket.provider)
+      ? lastUsed
+      : "";
+  return usable(ticket.endpoint_id) || preferred || destinations[0]?.id || "";
 }
 
 export type TicketTone = "wait" | "ask" | "danger" | "run" | "ok" | "idle";

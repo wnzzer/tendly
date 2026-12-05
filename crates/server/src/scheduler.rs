@@ -274,6 +274,14 @@ pub fn start_error(ticket: TicketId) -> Option<String> {
     })
 }
 
+/// Forget a failed start and a hold, so the next pass tries the ticket again
+/// now instead of waiting out the backoff.
+pub fn clear_failure(ticket: TicketId) {
+    failed(|all| all.remove(&ticket));
+    blocked_map(|all| all.remove(&ticket));
+    wake();
+}
+
 /// Look again soon: something the scheduler waits on changed.
 pub fn wake() {
     WAKE.notify_one();

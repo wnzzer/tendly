@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { elapsedText, formatTokens, ticketRun, ticketTokensText } from "./ticket-run.ts";
+import { elapsedText, formatTokens, runChipSaysRunning, ticketRun, ticketTokensText } from "./ticket-run.ts";
 
 const ticket = changes => ({ stage: "running", session_id: "s1", activity: "working", ...changes });
 
@@ -35,6 +35,19 @@ test("a worker's turn shows its start and the tool's name, and only for a ticket
   assert.equal(ticketRun(ticket({ stage: "queued" })), undefined);
   assert.equal(ticketRun(ticket({ stage: "delivered" })), undefined);
   assert.equal(ticketRun(ticket({ session_id: null })), undefined);
+});
+
+test("a row's state word stands down only while the chip is naming the turn itself", () => {
+  assert.equal(runChipSaysRunning(ticket({ activity: "working" })), true);
+  assert.equal(runChipSaysRunning(ticket({ activity: "starting" })), true);
+  // Between turns, waiting for a person, or stopped: the chip says something
+  // else, so the state word still carries the state.
+  for (const activity of ["idle", "waiting_for_approval", "stopped", undefined]) {
+    assert.equal(runChipSaysRunning(ticket({ activity })), false, String(activity));
+  }
+  assert.equal(runChipSaysRunning(ticket({ stage: "review", activity: "working" })), true);
+  assert.equal(runChipSaysRunning(ticket({ stage: "queued", activity: "working" })), false);
+  assert.equal(runChipSaysRunning(ticket({ session_id: null, activity: "working" })), false);
 });
 
 test("tokens: a sum, a floor when a worker was not measured, and a dash when none was", () => {

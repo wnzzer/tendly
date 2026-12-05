@@ -10,7 +10,6 @@ import TicketDetails from "./TicketDetails.vue";
 import TicketRunChip from "./TicketRunChip.vue";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
-import { profileUsable } from "./profile-preferences";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
@@ -19,9 +18,13 @@ import SlotStepper from "./SlotStepper.vue";
 import Icon from "./Icon.vue";
 import AcceptanceCondition from "./AcceptanceCondition.vue";
 import TicketAcceptanceButton from "./TicketAcceptanceButton.vue";
+import TicketRowActions from "./TicketRowActions.vue";
+import TicketInline from "./TicketInline.vue";
+import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
 import { permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
+import { runChipSaysRunning } from "./ticket-run";
 import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
 import { agentClient, providerLabel } from "./clients";
@@ -29,6 +32,9 @@ import BrainNotice from "./BrainNotice.vue";
 import {
   acceptTicket,
   approveRequirement,
+  cancelRequirement,
+  cancelTicket,
+  retryTicket,
   coordinatingClients,
   knownBrains,
   refreshBrains,
@@ -63,6 +69,10 @@ import {
   ticketFileReference,
   ticketAttention,
   ticketAcceptanceActions,
+  ticketRowActions,
+  swapDefault,
+  swapDestinations,
+  isWorking,
   ticketOrder,
   ticketBranches,
   ticketStatus,
@@ -72,6 +82,9 @@ import {
   type AttentionItem,
   type Deliverable,
   type RequirementView,
+  type RowAction,
+  type RowActionId,
+  type RowActions,
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
@@ -83,7 +96,14 @@ import { backendCapabilities } from "./backend-capabilities";
 import { PROFILE_CHOICE_REQUIRED, isProfileSelectionValid, preferredProfileSelection } from "./profile-preferences";
 import { loadPreferences, preferenceFor } from "./preferences";
 import { formatChord } from "./shortcuts";
-import { batchPlan, reachable, runBatch, type BatchAction, type BatchOutcome } from "./orchestrator-batch";
+import {
+  batchPlan,
+  busy as inTurn,
+  reachable,
+  runBatch,
+  type BatchAction,
+  type BatchOutcome,
+} from "./orchestrator-batch";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{
@@ -239,11 +259,13 @@ const ticketDetail = computed(() =>
   views.value.flatMap(view => view.tickets).find(ticket => ticket.id === ticketDetailId.value),
 );
 const destinations = computed(() =>
-  props.profiles.filter(
-    profile =>
-      profileUsable(profile) &&
-      (!restartingTicket.value || !endpointHolds.value.some(hold => hold.endpoint_id === profile.id)),
-  ),
+  ticketDetail.value
+    ? swapDestinations(
+        restartingTicket.value ? { stage: "running" } : ticketDetail.value,
+        props.profiles,
+        endpointHolds.value,
+      )
+    : [],
 );
 function showTicket(id: string, restart = false) {
   ticketDetailId.value = id;
@@ -316,11 +338,6 @@ function moveAttention(event: KeyboardEvent) {
   void nextTick(() => attRows[current.value]?.focus());
 }
 const acceptBlocked = ref<string | null>(null);
-function acceptFromRow(ticket: Ticket) {
-  const actions = ticketAcceptanceActions(ticket);
-  if (actions?.row === "details") showTicket(ticket.id);
-  else if (actions?.row === "accept") void handleAccept(ticket);
-}
 function recheck(id: string) {
   void act(`recheck:${id}`, () => recheckTicket(id));
 }
@@ -358,8 +375,165 @@ function showAttentionChecks(ticket: Ticket): boolean {
 function primary(item: AttentionItem) {
   if (busy.value) return;
   if (item.kind === "plan") void act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id));
-  else if (item.kind === "ready") void handleAccept(item.ticket!);
-  else if (item.ticket) openTicket(item.ticket);
+  else if (item.ticket) {
+    const main = rowActions(item.ticket).primary;
+    if (main) perform(item.ticket, main.id, "att");
+  }
+}
+
+// A row's one main action and its menu follow the ticket's state; the same
+// ones in the drawer, on the requirement's page and in the waiting list.
+const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { session: !!sessionOf(ticket) });
+const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
+type Place = "drawer" | "att" | "req";
+/** Where a row opened its one line to answer, nudge or move a ticket, if one is open. */
+const inline = ref<{ place: Place; ticketId: string; kind: "swap" | "message" | "answer" }>();
+const inlineError = ref("");
+const inlineOf = (place: Place, ticket: Ticket) =>
+  inline.value?.place === place && inline.value.ticketId === ticket.id ? inline.value.kind : undefined;
+const swapChoices = (ticket: Ticket) => swapDestinations(ticket, props.profiles, endpointHolds.value);
+const swapStart = (ticket: Ticket) =>
+  swapDefault(ticket, swapChoices(ticket), preferenceFor(ticket.provider)?.last_endpoint_profile_id);
+const nudge = (ticket: Ticket) =>
+  (ticket.unreported && !isWorking(ticket)) || ticket.watchdog_warning ? t("Please report your progress") : "";
+/** What is asked before it is done: only what cannot be undone, or stops a turn in progress. */
+const confirming = ref<
+  | { kind: "ticket"; ticket: Ticket }
+  | { kind: "requirement"; view: RequirementView }
+  | { kind: "interrupt"; ticket: Ticket }
+  | { kind: "swap"; ticket: Ticket; configuration: TicketConfiguration }
+>();
+const confirmError = ref("");
+
+function perform(ticket: Ticket, id: RowActionId, place: Place) {
+  if (busy.value) return;
+  switch (id) {
+    case "retry":
+      void act(`retry:${ticket.id}`, () => retryTicket(ticket.id));
+      break;
+    case "swap":
+    case "executor":
+    case "message":
+    case "answer": {
+      // The one line opens in the drawer's row when asked from the requirement's page, which steps aside.
+      const where: Place = place === "req" ? "drawer" : place;
+      if (place === "req") {
+        detailId.value = undefined;
+        drawerOpen.value = true;
+        collapsed.value.delete(ticket.requirement_id);
+      }
+      const kind = id === "executor" ? "swap" : id;
+      const same = inline.value?.place === where && inline.value.ticketId === ticket.id && inline.value.kind === kind;
+      inlineError.value = "";
+      inline.value = same ? undefined : { place: where, ticketId: ticket.id, kind };
+      if (place === "req")
+        void nextTick(() =>
+          drawerScroll.value?.querySelector(`[data-ticket="${ticket.id}"]`)?.scrollIntoView({ block: "nearest" }),
+        );
+      break;
+    }
+    case "open":
+      openTicket(ticket);
+      break;
+    case "accept":
+      void handleAccept(ticket);
+      break;
+    case "conditions":
+      showTicket(ticket.id);
+      break;
+    case "force":
+      void handleAccept(ticket, true);
+      break;
+    case "recheck":
+      recheck(ticket.id);
+      break;
+    case "interrupt":
+      if (isWorking(ticket)) {
+        confirmError.value = "";
+        confirming.value = { kind: "interrupt", ticket };
+      } else void interrupt(ticket);
+      break;
+    case "cancel":
+      confirmError.value = "";
+      confirming.value = { kind: "ticket", ticket };
+      break;
+  }
+}
+/** The menu of a requirement's group: only cancelling it, after asking. */
+function performRequirement(view: RequirementView, id: RowActionId) {
+  if (id !== "cancel") return;
+  confirmError.value = "";
+  confirming.value = { kind: "requirement", view };
+}
+async function runInterrupt(ticket: Ticket) {
+  batchOutcome.value = await runBatch(batchPlan("interrupt", [ticket]), "");
+  clearTimeout(outcomeTimer);
+  outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
+}
+async function interrupt(ticket: Ticket) {
+  busy.value = `interrupt:${ticket.id}`;
+  try {
+    await runInterrupt(ticket);
+    await refresh();
+  } finally {
+    busy.value = "";
+  }
+}
+/** Said to one worker: sent when it is between turns, steered while it is in one. */
+async function sendInline(ticket: Ticket, text: string) {
+  busy.value = `send:${ticket.id}`;
+  inlineError.value = "";
+  try {
+    const [step] = await runBatch(batchPlan(inTurn(ticket) ? "steer" : "send", [ticket]), text);
+    if (step.error) inlineError.value = step.error;
+    else if (step.skip) inlineError.value = t("It has no running worker to tell");
+    else inline.value = undefined;
+    await refresh();
+  } finally {
+    busy.value = "";
+  }
+}
+async function swapInline(ticket: Ticket, configuration: TicketConfiguration) {
+  if (ticket.stage === "running" && isWorking(ticket)) {
+    confirmError.value = "";
+    confirming.value = { kind: "swap", ticket, configuration };
+    return;
+  }
+  await moveTicket(ticket, configuration);
+}
+async function moveTicket(ticket: Ticket, configuration: TicketConfiguration) {
+  busy.value = `executor:${ticket.id}`;
+  inlineError.value = "";
+  try {
+    await (ticket.stage === "running" ? restartTicket : setExecutor)(ticket.id, configuration);
+    inline.value = undefined;
+    await refresh();
+  } catch (error) {
+    inlineError.value = errorMessage(error);
+  } finally {
+    busy.value = "";
+  }
+}
+async function confirmed() {
+  const choice = confirming.value;
+  if (!choice || busy.value) return;
+  busy.value = "confirm";
+  confirmError.value = "";
+  try {
+    if (choice.kind === "ticket") await cancelTicket(choice.ticket.id);
+    else if (choice.kind === "requirement") await cancelRequirement(choice.view.requirement.id);
+    else if (choice.kind === "interrupt") await runInterrupt(choice.ticket);
+    else {
+      await restartTicket(choice.ticket.id, choice.configuration);
+      inline.value = undefined;
+    }
+    confirming.value = undefined;
+    await refresh();
+  } catch (error) {
+    confirmError.value = errorMessage(error);
+  } finally {
+    busy.value = "";
+  }
 }
 
 // The drawer's batch bar: pick tickets, then send, steer or interrupt their workers at once.
@@ -500,6 +674,12 @@ function rowHint(ticket: Ticket) {
     afterOf(ticket)
   );
 }
+/** The one line under a row: why it is held up, what it asks, what it waits on; not only in a hover. */
+function rowNote(ticket: Ticket) {
+  if (ticket.stage === "review" && ticket.approvals?.length) return t("Accept after the pending approval is decided");
+  return rowHint(ticket);
+}
+
 /** A row's second line: its state, then client, endpoint, model and depth. */
 const executorLine = (ticket: Ticket) =>
   [...Object.values(ticketExecutor(ticket, props.profiles, t)), workspaceLabel(ticket.workspace_id)]
@@ -1043,26 +1223,30 @@ async function setUp() {
                     {{ t("Plan") }}
                   </button>
                 </template>
-                <TicketAcceptanceButton
-                  v-if="item.kind === 'ready' && item.ticket"
-                  :ticket="item.ticket"
+                <TicketRowActions
+                  v-else-if="item.ticket"
+                  :ticket-key="item.ticket.key"
+                  :actions="rowActions(item.ticket)"
                   :disabled="!!busy"
-                  @accept="handleAccept(item.ticket)"
+                  @act="id => perform(item.ticket!, id, 'att')"
                 />
-                <button
-                  v-if="item.ticket && (item.ticket.stall || item.kind === 'reserve')"
-                  type="button"
-                  class="orch-btn"
-                  :disabled="!!busy"
-                  @click="showTicket(item.ticket.id, item.ticket.stage === 'running')"
-                >
-                  {{ t("Continue on another endpoint") }}
-                </button>
-                <button v-if="item.ticket && sessionOf(item.ticket)" class="orch-btn" @click="openTicket(item.ticket)">
-                  {{ item.kind === "question" ? t("Answer") : item.kind === "ready" ? t("Review") : t("Open") }}
-                </button>
               </span>
             </div>
+            <TicketInline
+              v-if="item.ticket && inlineOf('att', item.ticket)"
+              :key="`inline:${item.ticket.id}:${inlineOf('att', item.ticket)}`"
+              :ticket="item.ticket"
+              :kind="inlineOf('att', item.ticket)!"
+              :destinations="swapChoices(item.ticket)"
+              :initial="swapStart(item.ticket)"
+              :steer="inTurn(item.ticket)"
+              :prefill="nudge(item.ticket)"
+              :busy="!!busy"
+              :error="inlineError"
+              @close="inline = undefined"
+              @send="text => sendInline(item.ticket!, text)"
+              @swap="configuration => swapInline(item.ticket!, configuration)"
+            />
             <!-- One line: what keeps it from being delivered. The conditions and their output are in the drawer. -->
             <div
               v-if="attOpen && item.kind === 'ready' && item.ticket && showAttentionChecks(item.ticket)"
@@ -1308,6 +1492,13 @@ async function setUp() {
               >
                 {{ t("Approve start") }}
               </button>
+              <TicketRowActions
+                class="gh-more-actions"
+                :ticket-key="view.requirement.title"
+                :actions="REQUIREMENT_ACTIONS"
+                :disabled="!!busy"
+                @act="id => performRequirement(view, id)"
+              />
             </div>
             <span v-if="view.requirement.status !== 'draft'" class="gh-line" aria-hidden="true"
               ><i
@@ -1326,6 +1517,7 @@ async function setUp() {
               <template v-for="ticket in rows(view)" :key="ticket.id">
                 <!-- A ticket is one line: its state's dot, its title, and a word or its one action. -->
                 <div
+                  :data-ticket="ticket.id"
                   :class="[
                     'tr-line',
                     {
@@ -1348,13 +1540,12 @@ async function setUp() {
                       ><span class="tr-key">{{ ticket.key }}</span
                       >{{ ticket.title }}</span
                     >
-                    <span class="tr-end"
-                      ><TicketRunChip compact :ticket="ticket" :tokens="ticketTokens[ticket.id]" /><span
-                        v-if="!ticketAcceptanceActions(ticket)"
-                        class="tr-st"
-                        >{{ ticketStatusText(ticket, t, now) }}</span
-                      ></span
-                    >
+                    <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
+                         reports the turn itself, so when it is saying the worker is on one the word
+                         would repeat it and stands down (ACT-DES §7.4). -->
+                    <span v-if="!runChipSaysRunning(ticket)" class="tr-st">{{
+                      ticketStatusText(ticket, t, now)
+                    }}</span>
                   </div>
                   <input
                     v-if="reachable(ticket)"
@@ -1364,13 +1555,35 @@ async function setUp() {
                     :aria-label="t('Select {key}', { key: ticket.key })"
                     @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
                   />
-                  <TicketAcceptanceButton
-                    class="tr-accept"
-                    :ticket="ticket"
+                  <TicketRowActions
+                    :ticket-key="ticket.key"
+                    :actions="rowActions(ticket)"
                     :disabled="!!busy"
-                    @accept="acceptFromRow(ticket)"
-                  />
+                    @act="id => perform(ticket, id, 'drawer')"
+                  >
+                    <!-- The badge slot picks up whatever the chip found: the activity of a running
+                         worker and what the ticket has spent, the one answer to both rows. -->
+                    <template #badge>
+                      <TicketRunChip compact :ticket="ticket" :tokens="ticketTokens[ticket.id]" />
+                    </template>
+                  </TicketRowActions>
                 </div>
+                <p v-if="rowNote(ticket)" class="tr-note" :title="rowNote(ticket)">{{ rowNote(ticket) }}</p>
+                <TicketInline
+                  v-if="inlineOf('drawer', ticket)"
+                  :key="`inline:${ticket.id}:${inlineOf('drawer', ticket)}`"
+                  :ticket="ticket"
+                  :kind="inlineOf('drawer', ticket)!"
+                  :destinations="swapChoices(ticket)"
+                  :initial="swapStart(ticket)"
+                  :steer="inTurn(ticket)"
+                  :prefill="nudge(ticket)"
+                  :busy="!!busy"
+                  :error="inlineError"
+                  @close="inline = undefined"
+                  @send="text => sendInline(ticket, text)"
+                  @swap="configuration => swapInline(ticket, configuration)"
+                />
                 <PermissionRequest
                   v-for="request in ticket.approvals"
                   :key="permissionKey(request)"
@@ -1458,9 +1671,11 @@ async function setUp() {
       :focus-id="detailTicketId"
       :can-recheck="canRecheckSelectedRequirement"
       :after="afterOf"
+      :row-actions="rowActions"
       @close="detailId = undefined"
       @open-ticket="showTicket"
-      @accept="acceptFromRow"
+      @act="(ticket, id) => perform(ticket, id, 'req')"
+      @cancel="((confirmError = ''), (confirming = { kind: 'requirement', view: selected! }))"
       @approve="act(`approve:${selected.requirement.id}`, () => approveRequirement(selected!.requirement.id))"
       @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
     >
@@ -1546,6 +1761,69 @@ async function setUp() {
       </template>
     </TicketDetails>
   </Teleport>
+  <ModalDialog
+    v-if="confirming"
+    :title="
+      t(
+        confirming.kind === 'ticket'
+          ? 'Cancel this ticket?'
+          : confirming.kind === 'requirement'
+            ? 'Cancel this requirement?'
+            : 'Its worker is working now',
+      )
+    "
+    :closable="!busy"
+    @close="confirming = undefined"
+  >
+    <p class="form-description">
+      <strong>{{
+        confirming.kind === "requirement"
+          ? confirming.view.requirement.title
+          : `${confirming.ticket.key} ${confirming.ticket.title}`
+      }}</strong>
+    </p>
+    <p v-if="confirming.kind === 'ticket'">
+      {{
+        t(
+          "Its worker is stopped and its pending approvals withdrawn. The worktree, branch and uncommitted work are kept.",
+        )
+      }}
+    </p>
+    <p v-else-if="confirming.kind === 'requirement'">
+      {{
+        t(
+          "Every ticket not yet delivered is cancelled and its worker stopped. Delivered work, worktrees, branches and uncommitted work are kept.",
+        )
+      }}
+    </p>
+    <p v-else-if="confirming.kind === 'interrupt'">{{ t("Interrupting stops the turn it is in.") }}</p>
+    <p v-else>{{ t("Moving it stops the turn it is in and continues in the same worktree on the new endpoint.") }}</p>
+    <p v-if="confirmError" role="alert">{{ confirmError }}</p>
+    <div class="orch-confirm-actions">
+      <button type="button" class="secondary-button" :disabled="!!busy" @click="confirming = undefined">
+        {{ t("Back") }}
+      </button>
+      <button
+        type="button"
+        :class="['secondary-button', { danger: confirming.kind === 'ticket' || confirming.kind === 'requirement' }]"
+        data-confirm
+        :disabled="!!busy"
+        @click="confirmed"
+      >
+        {{
+          t(
+            confirming.kind === "ticket"
+              ? "Cancel ticket"
+              : confirming.kind === "requirement"
+                ? "Cancel requirement"
+                : confirming.kind === "interrupt"
+                  ? "Interrupt"
+                  : "Continue on another endpoint",
+          )
+        }}
+      </button>
+    </div>
+  </ModalDialog>
   <BrainClientHistoryDialog
     v-if="clientHistoryOpen && brain"
     :session="brain"
@@ -2236,24 +2514,6 @@ async function setUp() {
   flex: 1;
   min-width: 0;
 }
-/* The row's one action sits on its title line; the title gives it room. */
-/* Quiet: the accent fill is kept for the one main action of the details. */
-.tr-accept {
-  position: absolute;
-  top: 3px;
-  right: 4px;
-  min-height: 24px;
-}
-.tr-line .tr-accept.primary {
-  padding: 0 10px;
-  border-color: var(--line-strong);
-  background: var(--surface);
-  color: var(--ink);
-  font-weight: 400;
-}
-.tr-line .tr-accept.primary:hover:not(:disabled) {
-  background: var(--fill);
-}
 .tr-pick {
   flex: none;
   width: 14px;
@@ -2756,14 +3016,6 @@ async function setUp() {
 .tr-key {
   color: var(--faint);
 }
-/* The run chip and the state word, one cell at the row's end. */
-.tr-end {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  justify-content: flex-end;
-}
 .tr-st {
   max-width: 10em;
   overflow: hidden;
@@ -2775,13 +3027,25 @@ async function setUp() {
 .tr-line.faded {
   opacity: 0.55;
 }
-.tr-line:has(.tr-accept) .tr {
-  padding-right: 64px;
+/* One line under a row for what holds it up; it lines up with the title. */
+.tr-note {
+  margin: -3px var(--space-2) var(--space-1) 26px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.tr-accept {
-  top: 50%;
-  right: var(--space-1);
-  transform: translateY(-50%);
+.orch-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+.orch-confirm-actions .danger {
+  color: var(--danger-ink);
+  border-color: var(--danger-line);
 }
 /* Picking sits where the dot is: shown on the pointer, or once anything is picked. */
 .tr-pick {

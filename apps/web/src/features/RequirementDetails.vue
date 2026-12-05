@@ -9,15 +9,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
-import TicketAcceptanceButton from "./TicketAcceptanceButton.vue";
+import TicketRowActions from "./TicketRowActions.vue";
 import {
   segments,
   since,
-  ticketAcceptanceActions,
   ticketOrder,
   ticketStatus,
   ticketStatusText,
   type RequirementView,
+  type RowActionId,
+  type RowActions,
   type Ticket,
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
@@ -32,13 +33,16 @@ const props = defineProps<{
   canRecheck: boolean;
   /** What a queued ticket still waits on, across requirements. */
   after: (ticket: Ticket) => string;
+  /** What a ticket's row offers: the same main action and menu as in the drawer. */
+  rowActions: (ticket: Ticket) => RowActions;
 }>();
 const emit = defineEmits<{
   close: [];
   openTicket: [id: string];
-  accept: [ticket: Ticket];
+  act: [ticket: Ticket, id: RowActionId];
   approve: [];
   recheck: [];
+  cancel: [];
 }>();
 const { t } = useI18n();
 const dialog = ref<HTMLDialogElement>();
@@ -80,7 +84,9 @@ const properties = computed(() => {
     ],
   ].filter(([, value]) => value);
 });
-const hasMenu = computed(() => props.canRecheck);
+/** A draft plan or a running requirement can be dropped. */
+const cancellable = computed(() => requirement.value.status === "draft" || requirement.value.status === "active");
+const hasMenu = computed(() => props.canRecheck || cancellable.value);
 
 // The "···" menu: closes on a pick, a pointer outside it or Escape.
 const menuOpen = ref(false);
@@ -133,6 +139,16 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             <div v-show="menuOpen" class="rq-menu-list" role="menu" @click="menuOpen = false">
               <button type="button" role="menuitem" :disabled="busy" @click="emit('recheck')">
                 {{ t("Recheck") }}
+              </button>
+              <button
+                v-if="cancellable"
+                type="button"
+                role="menuitem"
+                class="danger"
+                :disabled="busy"
+                @click="emit('cancel')"
+              >
+                {{ t("Cancel requirement") }}
               </button>
             </div>
           </span>
@@ -209,17 +225,15 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               >{{ ticket.title }}</span
             >
             <span class="rq-end">
-              <TicketAcceptanceButton
-                v-if="ticketAcceptanceActions(ticket)"
-                class="rq-accept"
-                :ticket="ticket"
-                :disabled="busy"
-                @click.stop
-                @accept="emit('accept', ticket)"
-              />
-              <span v-else :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]">{{
+              <span :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]">{{
                 ticketStatusText(ticket, t, now)
               }}</span>
+              <TicketRowActions
+                :ticket-key="ticket.key"
+                :actions="rowActions(ticket)"
+                :disabled="busy"
+                @act="id => emit('act', ticket, id)"
+              />
             </span>
             <span class="rq-who">{{ who(ticket) }}</span>
           </li>
@@ -355,6 +369,9 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
 }
 .rq-menu-list > button:hover:not(:disabled) {
   background: var(--fill);
+}
+.rq-menu-list > button.danger {
+  color: var(--danger-ink);
 }
 h2 {
   margin: 0;
@@ -518,6 +535,7 @@ h3 span {
 }
 .rq-end {
   display: flex;
+  gap: var(--space-2);
   grid-row: 1 / 3;
   grid-column: 3;
   align-items: center;
@@ -576,18 +594,6 @@ h3 span {
 }
 .rq-dot.danger {
   background: var(--danger);
-}
-/* Quiet: the accent fill is kept for a page's one main action. */
-.rq-row .rq-accept.primary {
-  min-height: 28px;
-  padding: 0 12px;
-  border-color: var(--line-strong);
-  background: var(--surface);
-  color: var(--ink);
-  font-weight: 400;
-}
-.rq-row .rq-accept.primary:hover:not(:disabled) {
-  background: var(--fill-hover);
 }
 .rq-checklist {
   display: grid;

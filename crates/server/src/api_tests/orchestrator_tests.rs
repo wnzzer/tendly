@@ -2020,6 +2020,38 @@ async fn a_failed_worker_launch_reaches_the_brain() {
 }
 
 #[tokio::test]
+async fn retrying_a_queued_ticket_forgets_its_failed_start_and_only_queued_tickets_retry() {
+    let (f, _brain, token, _, _) = stall_fixture().await;
+    let mut planned = ticket(&f, "A", &[], "code");
+    planned["base"] = json!("unavailable-branch");
+    let (requirement, ids) = approved(&f, &token, json!([planned])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["base_error"].is_string(), "{view}");
+
+    let url = format!("/api/orchestrator/tickets/{}/retry", ids["A"]);
+    let (code, body) = call(f.app(), "POST", &url, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["tickets"][0]["stage"], "queued", "{body}");
+    assert_eq!(body["tickets"][0]["base_error"], Value::Null, "{body}");
+    assert_eq!(body["tickets"][0]["start_error"], Value::Null, "{body}");
+
+    // The next pass tries again at once, and fails on the same base.
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["base_error"].is_string(), "{view}");
+
+    // A ticket that is not waiting to start has nothing to retry.
+    set_stage(&f, &json!(ids["A"]), TicketStage::Cancelled);
+    let (code, body) = call(f.app(), "POST", &url, json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    let missing = format!("/api/orchestrator/tickets/{}/retry", Uuid::new_v4());
+    let (code, _) = call(f.app(), "POST", &missing, json!({})).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
 async fn ready_reports_inside_the_idle_window_send_together() {
     let (f, brain, workers) = inbox_fixture().await;
     assert_eq!(crate::scheduler::settings(&f.state).brain_window_ms, 5_000);

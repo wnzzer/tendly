@@ -48,6 +48,7 @@ POST /api/orchestrator/tickets/:id/accept                 [{force}] (409 unless 
 POST /api/orchestrator/tickets/:id/acceptance/:index      [{met}]
 POST /api/orchestrator/tickets/:id/recheck                (re-run non-manual file/command checks in checkout; 409 for draft/delivered/cancelled)
 POST /api/orchestrator/tickets/:id/cancel
+POST /api/orchestrator/tickets/:id/retry                  (queued tickets only, 409 otherwise; forgets a failed start or base error so the next scheduler pass tries it now, without waiting out the 2s→60s backoff)
 PUT  /api/orchestrator/tickets/:id/executor {provider,endpoint_id}  (409 once started; 400 without a usable endpoint_id: there is no default)
 POST /api/orchestrator/tickets/:id/restart [{provider?,endpoint_id?,model?}]  (running or held-up tickets only, 409 otherwise; same worktree, new worker session)
 GET  /api/orchestrator/endpoint-holds                     -> {holds:[{endpoint_id,kind,reason,since,until}]}

@@ -23,8 +23,12 @@ export interface BatchStep {
   queued?: boolean;
 }
 
-/** Whether its worker is in a turn: working or held on an approval. */
-export const busy = (ticket: Ticket) => ticket.activity === "running" || ticket.activity === "waiting_for_approval";
+/**
+ * Whether its worker is in a turn: working or held on an approval. The
+ * server says "working"; "running" is what older gateways called it.
+ */
+export const busy = (ticket: Ticket) =>
+  ticket.activity === "working" || ticket.activity === "running" || ticket.activity === "waiting_for_approval";
 
 /** Selectable in the drawer: it has a worker to talk to. */
 export const reachable = (ticket: Ticket) =>
