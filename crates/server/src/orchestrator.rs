@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tendly_domain::{
     Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable, Judge,
-    ProviderKind, ReportState, Requirement, RequirementId, RequirementStatus, Session, SessionId,
-    Ticket, TicketId, TicketStage,
+    ProviderKind, Ref, RefKind, ReportState, Requirement, RequirementId, RequirementStatus,
+    Session, SessionId, Ticket, TicketId, TicketStage,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -93,7 +93,7 @@ pub fn tool_definition() -> Value {
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get"] },
+                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get", "object"] },
                 "title": { "type": "string", "description": "plan: the requirement's title." },
                 "goal": { "type": "string", "description": "plan: what it is for and what done looks like." },
                 "priority": { "type": "integer", "description": "plan: higher goes first. Default 0." },
@@ -102,6 +102,9 @@ pub fn tool_definition() -> Value {
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
                 "ticket_id": { "type": "string", "description": "update, restart, cancel, get." },
+                "ref": { "description": "object: stable reference as kind:id or {kind,id}." },
+                "detail": { "type": "boolean", "description": "object: include the latest associated event." },
+                "events": { "type": "integer", "minimum": 1, "maximum": 50, "description": "object: include up to this many recent envelopes for the exact target." },
                 "include_done": { "type": "boolean", "description": "list: include done requirements." },
                 "offset": { "type": "integer", "minimum": 0, "description": "list or requirement get: use the offset from next." },
                 "fields": { "type": "array", "items": { "type": "string", "enum": ["task", "acceptance_output", "report", "acceptance", "details"] }, "description": "get: full selected fields for one ticket. With only requirement_id, use acceptance, acceptance_output or details for the requirement itself." },
@@ -153,6 +156,14 @@ enum Call {
         include_done: bool,
         #[serde(default)]
         offset: usize,
+    },
+    Object {
+        #[serde(rename = "ref")]
+        reference: Ref,
+        #[serde(default)]
+        detail: bool,
+        #[serde(default)]
+        events: usize,
     },
     Get {
         requirement_id: Option<RequirementId>,
@@ -252,6 +263,7 @@ fn conditions(
             condition.run_as = None;
             condition.verifier = None;
             condition.reruns = 0;
+            condition.id = Uuid::new_v4();
             Ok(condition)
         })
         .collect()
@@ -395,6 +407,7 @@ async fn configure_review(
             || crate::preferences::load(state).await?.cross_review != Some(false))
     {
         acceptance.push(Acceptance {
+            id: Uuid::new_v4(),
             check: AcceptanceCheck::Review,
             ..Acceptance::person("Cross-review")
         });
@@ -644,6 +657,9 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     let mut ticket = ticket.clone();
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
+    view["ref"] = json!(Ref::uuid(RefKind::Ticket, ticket.id));
+    view["parent_ref"] = json!(Ref::uuid(RefKind::Requirement, ticket.requirement_id));
+    view["session_ref"] = json!(ticket.session_id.map(|id| Ref::uuid(RefKind::Session, id)));
     view["start_error"] = json!(crate::scheduler::start_error(ticket.id));
     // Why a queued ticket is held before launch.
     view["blocked"] = json!(
@@ -674,8 +690,10 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
         CheckTarget::Requirement(requirement.id),
     );
     let keys: HashMap<TicketId, String> = tickets.iter().map(|t| (t.id, t.key.clone())).collect();
+    let mut header = json!(requirement);
+    header["ref"] = json!(Ref::uuid(RefKind::Requirement, requirement.id));
     json!({
-        "requirement": requirement,
+        "requirement": header,
         "tickets": tickets.iter().map(|t| ticket_view(t, &keys)).collect::<Vec<_>>(),
         "progress": progress(&requirement, tickets),
     })
@@ -838,7 +856,8 @@ pub(crate) async fn report_permission(state: &AppState, session: SessionId, even
             let target: String = target.chars().take(240).collect();
             let summary = format!("{} needs human approval: {title} {target}", ticket.key);
             let detail = format!("{}{event}", tendly_persistence::APPROVAL_DETAIL_PREFIX);
-            store.add_report(
+            let reference = serde_json::from_value::<Ref>(event["ref"].clone()).ok();
+            store.add_report_caused_by(
                 worker,
                 tendly_persistence::NewReport {
                     state: ReportState::Progress,
@@ -846,6 +865,7 @@ pub(crate) async fn report_permission(state: &AppState, session: SessionId, even
                     detail: Some(&detail),
                     question: None,
                 },
+                reference.as_ref(),
             )?;
             Ok(())
         }
@@ -949,7 +969,7 @@ fn acceptance_outcomes(conditions: &[Acceptance]) -> Value {
 
 fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
     let mut row = json!({
-        "id": ticket.id, "requirement_id": ticket.requirement_id,
+        "id": ticket.id, "ref": Ref::uuid(RefKind::Ticket, ticket.id), "requirement_id": ticket.requirement_id,
         "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
         "provider": ticket.provider, "endpoint_id": ticket.endpoint_id,
         "model": ticket.model, "session_id": ticket.session_id,
@@ -960,7 +980,8 @@ fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
     }
     if let Some(report) = report {
         row["last_report"] = json!({
-            "id": report.id, "session_id": report.session_id, "state": report.state,
+            "id": report.id, "ref": Ref::report(report.id), "session_id": report.session_id,
+            "superseded": Some(report.session_id) != ticket.session_id, "state": report.state,
             "summary": preview(report.summary.lines().next().unwrap_or_default()),
         });
     }
@@ -1039,7 +1060,7 @@ async fn brain_list(
         summary.remove("critical_path");
         summary.remove("off_path");
         let mut row = json!({
-            "id": id, "brain_session_id": brain, "title": requirement.title,
+            "id": id, "ref": Ref::uuid(RefKind::Requirement, id), "brain_session_id": brain, "title": requirement.title,
             "status": requirement.status, "priority": requirement.priority,
             "progress": progress, "tickets": [],
             "cancelled_count": tickets.iter().filter(|ticket| !live(ticket)).count(),
@@ -1188,6 +1209,7 @@ async fn brain_get(
     }
 
     let mut header = json!(requirement);
+    header["ref"] = json!(Ref::uuid(RefKind::Requirement, id));
     header["goal"] = json!(preview(&requirement.goal));
     header["goal_chars"] = json!(requirement.goal.chars().count());
     header["acceptance"] = acceptance_preview(&requirement.acceptance);
@@ -1288,6 +1310,7 @@ async fn settle(state: &AppState, id: RequirementId) -> Result<(), ApiError> {
         crate::scheduler::notify_brain(
             state,
             requirement.brain_session_id,
+            Ref::uuid(RefKind::Requirement, id),
             format!(
                 "\n- Requirement \"{}\" ({}): all tickets delivered and acceptance complete.",
                 requirement.title, requirement.id
@@ -1425,6 +1448,11 @@ async fn brain_call(
             include_done,
             offset,
         } => brain_list(state, brain, include_done, offset).await,
+        Call::Object {
+            reference,
+            detail,
+            events,
+        } => object_view(state, brain, reference, detail, events).await,
         Call::Get {
             requirement_id,
             ticket_id,
@@ -1610,7 +1638,18 @@ async fn update(
     }
     let acceptance_changed = changes.acceptance.is_some();
     if let Some(acceptance) = changes.acceptance {
-        ticket.acceptance = conditions(Some(acceptance), Vec::new())?;
+        let mut revised = conditions(Some(acceptance), Vec::new())?;
+        let mut prior = std::mem::take(&mut ticket.acceptance);
+        for condition in &mut revised {
+            if let Some(index) = prior.iter().position(|previous| {
+                previous.label == condition.label
+                    && previous.check == condition.check
+                    && previous.workspace == condition.workspace
+            }) {
+                condition.id = prior.swap_remove(index).id;
+            }
+        }
+        ticket.acceptance = revised;
     }
     if changes.review.is_some() {
         ticket.review = changes.review;
@@ -1955,9 +1994,72 @@ pub fn routes() -> Router<AppState> {
         .route("/api/orchestrator/brains/{id}/impact", get(brain_impact))
         .route("/api/orchestrator/brain-exposure", get(brain_exposure))
         .route(
+            "/api/orchestrator/brains/{id}/objects/{reference}",
+            get(get_object),
+        )
+        .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
         )
+}
+
+#[derive(Deserialize)]
+struct ObjectQuery {
+    #[serde(default)]
+    detail: bool,
+    #[serde(default)]
+    events: usize,
+}
+
+async fn get_object(
+    State(state): State<AppState>,
+    Path((brain, reference)): Path<(SessionId, String)>,
+    Query(query): Query<ObjectQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let reference = reference.parse::<Ref>().map_err(ApiError::bad)?;
+    Ok(Json(
+        object_view(&state, brain, reference, query.detail, query.events).await?,
+    ))
+}
+
+async fn object_view(
+    state: &AppState,
+    brain: SessionId,
+    reference: Ref,
+    detail: bool,
+    events: usize,
+) -> Result<Value, ApiError> {
+    let view = db(state, move |store| {
+        if !store.object_owned_by(&reference, brain)? {
+            return Ok(None);
+        }
+        let Some(object) = store.object(&reference)? else {
+            return Ok(None);
+        };
+        let mut result = json!({"object": object});
+        if detail {
+            result["event"] = json!(store.object_event(&reference)?);
+            if reference.kind == RefKind::Message {
+                result["message"] = json!(store.message_status(&reference)?);
+            } else if reference.kind == RefKind::Report
+                && let Ok(id) = reference.id.parse::<i64>()
+            {
+                result["report"] = json!(store.report(id)?);
+            }
+        }
+        if events != 0 {
+            let mut envelopes = store.object_events(&reference, events)?;
+            // Request larger payloads by their exact event reference.
+            for event in &mut envelopes {
+                event.payload = Value::Null;
+            }
+            result["events"] = json!(envelopes);
+        }
+        Ok(Some(result))
+    })
+    .await?
+    .ok_or_else(|| ApiError::missing("Object"))?;
+    Ok(view)
 }
 
 #[derive(Deserialize)]
@@ -3140,6 +3242,7 @@ pub async fn evaluate_ticket(
         crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
             id: 0,
             brain_session_id: requirement.brain_session_id,
+            requirement_id: requirement.id,
             ticket_id: Some(ticket.id),
             key: Some(ticket.key.clone()),
             title: ticket.title.clone(),
@@ -3196,6 +3299,7 @@ pub async fn evaluate_ticket(
                     crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
                         id: 0,
                         brain_session_id: brain_id,
+                        requirement_id,
                         ticket_id: Some(ticket_id),
                         key: Some(ticket_key),
                         title: ticket_title,
@@ -3475,6 +3579,7 @@ pub async fn evaluate_requirement(
         crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
             id: 0,
             brain_session_id: requirement.brain_session_id,
+            requirement_id: requirement.id,
             ticket_id: None,
             key: None,
             title: requirement.title.clone(),
@@ -3539,6 +3644,7 @@ pub async fn evaluate_requirement(
                 crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
                     id: 0,
                     brain_session_id: brain_id,
+                    requirement_id,
                     ticket_id: None,
                     key: None,
                     title,

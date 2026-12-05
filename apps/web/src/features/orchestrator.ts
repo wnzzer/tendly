@@ -12,6 +12,28 @@ import { profileUsable } from "./profile-preferences";
 import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
 import type { TicketTokens } from "./ticket-run";
 
+export interface ObjectRef {
+  kind:
+    | "requirement"
+    | "ticket"
+    | "session"
+    | "report"
+    | "event"
+    | "condition"
+    | "evidence"
+    | "operation"
+    | "message"
+    | "approval";
+  id: string;
+}
+
+export interface RoutingReceipt {
+  accepted?: boolean;
+  delivery?: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain";
+  reason?: string;
+  replaces_session?: ObjectRef | null;
+}
+
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
 export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
 export type Deliverable = "code" | "file" | "conclusion" | "external";
@@ -106,6 +128,7 @@ export interface QuotaReserve {
 }
 
 export interface Ticket {
+  ref?: ObjectRef;
   last_progress_at?: string | null;
   watchdog_warning?: string | null;
   approvals?: PermissionRequest[];
@@ -168,6 +191,7 @@ export interface Ticket {
 }
 
 export interface Requirement {
+  ref?: ObjectRef;
   id: string;
   brain_session_id: string;
   title: string;

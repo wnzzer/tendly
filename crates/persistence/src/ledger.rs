@@ -3,7 +3,8 @@
 
 use super::*;
 use tendly_domain::{
-    Deliverable, Requirement, RequirementId, RequirementStatus, Ticket, TicketId, TicketStage,
+    Acceptance, Deliverable, Ref, RefKind, Requirement, RequirementId, RequirementStatus, Ticket,
+    TicketId, TicketStage,
 };
 
 const REQUIREMENT_COLUMNS: &str =
@@ -83,6 +84,25 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
     })
 }
 
+fn conditions_before(connection: &Connection, target: &Ref) -> Result<Vec<Acceptance>> {
+    let table = if target.kind == RefKind::Ticket {
+        "tickets"
+    } else {
+        "requirements"
+    };
+    let value: Option<String> = connection
+        .query_row(
+            &format!("SELECT acceptance FROM {table} WHERE id=?1"),
+            [&target.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value
+        .map(from_json)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
         &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)"),
@@ -116,7 +136,12 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             position,
         ],
     )?;
-    Ok(())
+    orchestration_refs::sync_conditions(
+        connection,
+        &Ref::uuid(RefKind::Ticket, ticket.id),
+        &ticket.acceptance,
+        &[],
+    )
 }
 
 impl Store {
@@ -138,6 +163,12 @@ impl Store {
                 requirement.updated_at.to_rfc3339(),
             ],
         )?;
+        orchestration_refs::sync_conditions(
+            &tx,
+            &Ref::uuid(RefKind::Requirement, requirement.id),
+            &requirement.acceptance,
+            &[],
+        )?;
         for (position, ticket) in tickets.iter().enumerate() {
             insert_ticket(&tx, ticket, position as i64)?;
         }
@@ -146,13 +177,15 @@ impl Store {
 
     /// One more ticket, after the requirement's others.
     pub fn add_ticket(&self, ticket: &Ticket) -> Result<()> {
-        let connection = self.connection.lock().expect("sqlite lock");
-        let next: i64 = connection.query_row(
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let next: i64 = tx.query_row(
             "SELECT COALESCE(MAX(position),-1)+1 FROM tickets WHERE requirement_id=?1",
             [ticket.requirement_id.to_string()],
             |row| row.get(0),
         )?;
-        insert_ticket(&connection, ticket, next)
+        insert_ticket(&tx, ticket, next)?;
+        tx.commit()
     }
 
     pub fn requirement(&self, id: RequirementId) -> Result<Option<Requirement>> {
@@ -179,7 +212,11 @@ impl Store {
     }
 
     pub fn update_requirement(&self, requirement: &Requirement) -> Result<()> {
-        self.connection.lock().expect("sqlite lock").execute(
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let target = Ref::uuid(RefKind::Requirement, requirement.id);
+        let prior = conditions_before(&tx, &target)?;
+        let updated = tx.execute(
             "UPDATE requirements SET title=?2,goal=?3,priority=?4,status=?5,acceptance=?6,updated_at=?7 WHERE id=?1",
             params![
                 requirement.id.to_string(),
@@ -191,7 +228,10 @@ impl Store {
                 requirement.updated_at.to_rfc3339(),
             ],
         )?;
-        Ok(())
+        if updated != 0 {
+            orchestration_refs::sync_conditions(&tx, &target, &requirement.acceptance, &prior)?;
+        }
+        tx.commit()
     }
 
     pub fn ticket(&self, id: TicketId) -> Result<Option<Ticket>> {
@@ -245,7 +285,11 @@ impl Store {
     }
 
     pub fn update_ticket(&self, ticket: &Ticket) -> Result<()> {
-        self.connection.lock().expect("sqlite lock").execute(
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let target = Ref::uuid(RefKind::Ticket, ticket.id);
+        let prior = conditions_before(&tx, &target)?;
+        let updated = tx.execute(
             "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=?15,stall=?16,restarts=?17,base=?18,push_to=?19,effort=?20,review_base=?21,review=?22 WHERE id=?1",
             params![
                 ticket.id.to_string(),
@@ -272,7 +316,10 @@ impl Store {
                 ticket.review,
             ],
         )?;
-        Ok(())
+        if updated != 0 {
+            orchestration_refs::sync_conditions(&tx, &target, &ticket.acceptance, &prior)?;
+        }
+        tx.commit()
     }
 }
 
@@ -281,6 +328,7 @@ impl Store {
 pub struct PendingReport {
     pub report: tendly_domain::AgentReport,
     pub ticket_id: TicketId,
+    pub requirement_id: RequirementId,
     pub key: String,
     pub title: String,
     /// The client of the worker that reported, which is not the ticket's
@@ -297,22 +345,11 @@ pub struct PendingReport {
 // Native approvals historically use a progress row with this server-owned
 // detail prefix. Keep those rows actionable across upgrades and restarts.
 pub const APPROVAL_DETAIL_PREFIX: &str = "Native request data (for reference only): ";
-const APPROVAL_REPORT: &str =
-    "(r.state='progress' AND substr(r.detail, 1, length(:approval))=:approval)";
+const APPROVAL_REPORT: &str = "(w.superseded_by IS NULL AND r.state='progress' AND substr(r.detail, 1, length(:approval))=:approval)";
 pub const WATCHDOG_NOTICE_PREFIX: &str = "Tendly watchdog: ";
 
 const DECISION_REPORT: &str =
     "(r.state IN ('ready','blocked','failed') OR (r.state='waiting' AND r.question IS NOT NULL))";
-
-/// Which ticket a report belongs to. Its current worker session owns the
-/// ticket's reports, and so do the sessions each restart replaced: a restart
-/// keeps the old session, so a report still waiting to be delivered then must
-/// not fall out of the brain's inbox.
-const REPORT_TICKET_SESSION: &str = "t.session_id = r.session_id OR EXISTS (
-    SELECT 1 FROM json_each(t.restarts) j
-    WHERE json_extract(j.value, '$.from_session_id') = r.session_id
-       OR json_extract(j.value, '$.to_session_id') = r.session_id
-)";
 
 impl Store {
     /// Requirements under way, the ones to start tickets for first first.
@@ -338,7 +375,8 @@ impl Store {
         let connection = self.connection.lock().expect("sqlite lock");
         let mut statement = connection.prepare(&format!(
             "SELECT DISTINCT q.brain_session_id FROM agent_reports r
-             JOIN tickets t ON ({REPORT_TICKET_SESSION})
+             JOIN orchestration_worker_sessions w ON w.session_id=r.session_id
+             JOIN tickets t ON t.id=w.ticket_id
              JOIN requirements q ON q.id=t.requirement_id
              LEFT JOIN brain_deliveries d ON d.brain_session_id=q.brain_session_id
              WHERE r.id > COALESCE(d.delivered_report_id, 0)
@@ -356,16 +394,17 @@ impl Store {
     /// at most `limit`.
     pub fn pending_reports(&self, brain: SessionId, limit: usize) -> Result<Vec<PendingReport>> {
         let connection = self.connection.lock().expect("sqlite lock");
-        let mut statement = connection.prepare(&format!(
-            "SELECT r.id, r.session_id, r.state, r.summary, r.detail, r.question, r.created_at, t.id, t.key, t.title, COALESCE(s.provider, t.provider), s.checkout_path, (r.session_id <> t.session_id)
+        let mut statement = connection.prepare(
+            "SELECT r.id, r.session_id, r.state, r.summary, r.detail, r.question, r.created_at, t.id, t.key, t.title, COALESCE(s.provider, t.provider), s.checkout_path, q.id, w.superseded_by IS NOT NULL
              FROM agent_reports r
-             JOIN tickets t ON ({REPORT_TICKET_SESSION})
+             JOIN orchestration_worker_sessions w ON w.session_id=r.session_id
+             JOIN tickets t ON t.id=w.ticket_id
              JOIN requirements q ON q.id=t.requirement_id
              LEFT JOIN sessions s ON s.id=r.session_id
              WHERE q.brain_session_id=?1
                AND r.id > COALESCE((SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=?1), 0)
              ORDER BY r.id LIMIT ?2",
-        ))?;
+        )?;
         statement
             .query_map(params![brain.to_string(), limit as i64], pending_report_row)?
             .collect()
@@ -382,20 +421,19 @@ impl Store {
                            WHEN r.state IN ('waiting', 'blocked')
                              AND instr(r.summary, :watchdog) = 1 THEN r.detail
                       END AS detail,
-                      r.question, r.created_at, t.id AS ticket_id, t.key, t.title,
-                      COALESCE(s.provider, t.provider) AS provider,
-                      s.checkout_path,
-                      (r.session_id <> t.session_id) AS superseded,
+                      r.question, r.created_at, t.id AS ticket_id, t.key, t.title, COALESCE(s.provider, t.provider) AS provider,
+                      s.checkout_path, q.id AS requirement_id, w.superseded_by IS NOT NULL AS superseded,
                       ({DECISION_REPORT} OR COALESCE({APPROVAL_REPORT}, 0)) AS decision
                FROM requirements q
                JOIN tickets t ON t.requirement_id=q.id
-               JOIN agent_reports r ON ({REPORT_TICKET_SESSION})
+               JOIN orchestration_worker_sessions w ON w.ticket_id=t.id
+               JOIN agent_reports r ON r.session_id=w.session_id
                LEFT JOIN sessions s ON s.id=r.session_id
                WHERE q.brain_session_id=:brain
                  AND r.id > COALESCE((SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=:brain), 0)
                  AND ({DECISION_REPORT} OR r.state='progress')
              )
-             SELECT id, session_id, state, summary, detail, question, created_at, ticket_id, key, title, provider, checkout_path, superseded
+             SELECT id, session_id, state, summary, detail, question, created_at, ticket_id, key, title, provider, checkout_path, requirement_id, superseded
              FROM pending
              WHERE decision OR id IN (
                  SELECT MAX(id) FROM pending WHERE NOT decision GROUP BY ticket_id
@@ -410,13 +448,21 @@ impl Store {
 
     /// The brain has been told every report up to `report`.
     pub fn mark_reports_delivered(&self, brain: SessionId, report: i64) -> Result<()> {
-        self.connection.lock().expect("sqlite lock").execute(
-            "INSERT INTO brain_deliveries (brain_session_id,delivered_report_id) VALUES (?1,?2)
-             ON CONFLICT(brain_session_id) DO UPDATE SET delivered_report_id=MAX(delivered_report_id, excluded.delivered_report_id)",
-            params![brain.to_string(), report],
-        )?;
-        Ok(())
+        advance_reports(&self.connection.lock().expect("sqlite lock"), brain, report)
     }
+}
+
+pub(super) fn advance_reports(
+    connection: &Connection,
+    brain: SessionId,
+    report: i64,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO brain_deliveries (brain_session_id,delivered_report_id) VALUES (?1,?2)
+         ON CONFLICT(brain_session_id) DO UPDATE SET delivered_report_id=MAX(delivered_report_id, excluded.delivered_report_id)",
+        params![brain.to_string(), report],
+    )?;
+    Ok(())
 }
 
 fn pending_report_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingReport> {
@@ -440,6 +486,7 @@ fn pending_report_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingReport
         title: row.get(9)?,
         provider: from_name(row.get(10)?)?,
         checkout_path: row.get(11)?,
-        superseded: row.get::<_, i64>(12)? != 0,
+        requirement_id: uuid(row.get(12)?)?,
+        superseded: row.get(13)?,
     })
 }

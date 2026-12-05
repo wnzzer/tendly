@@ -1,0 +1,199 @@
+use super::*;
+use orchestration_refs::{event_for, optional_ref, record_event, record_object};
+use serde_json::{Value, json};
+use tendly_domain::{Ref, RefEnvelope, RefKind};
+
+#[derive(Debug, Clone)]
+pub struct MessageRoute {
+    pub id: Uuid,
+    pub refs: RefEnvelope,
+    pub requested_session: Option<SessionId>,
+    pub steer: bool,
+    pub text: String,
+    pub revision: Option<u64>,
+}
+
+impl MessageRoute {
+    pub fn reference(&self) -> Ref {
+        Ref::uuid(RefKind::Message, self.id)
+    }
+}
+
+pub enum RouteSubmission {
+    New,
+    Duplicate(Value),
+    Conflict,
+}
+
+impl Store {
+    pub fn person_message_target(&self, id: Uuid, session: SessionId) -> Result<Option<Ref>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let reference = Ref::uuid(RefKind::Message, id);
+        let found = connection
+            .prepare("SELECT 1 FROM routed_messages WHERE ref=?1 AND requested_session_id=?2")?
+            .exists(params![reference.to_string(), session.to_string()])?;
+        if !found {
+            return Ok(None);
+        }
+        Ok(event_for(&connection, &reference)?
+            .filter(|event| event.refs.source_ref == Ref::person())
+            .map(|event| event.refs.target_ref))
+    }
+
+    /// The message and its event are durable before attempting any transport.
+    /// A brain inbox batch can hand off the report cursor in the same commit.
+    pub fn enqueue_message(
+        &self,
+        message: &MessageRoute,
+        ack: &Value,
+        causes: &[Ref],
+        report_cursor: Option<(SessionId, i64)>,
+    ) -> Result<RouteSubmission> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let reference = message.reference();
+        let key = reference.to_string();
+        let hash = conversations::content_hash(&message.text);
+        let mode = if message.steer { "steer" } else { "queue" };
+        let previous: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT text_hash,mode,ack FROM routed_messages WHERE ref=?1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((previous_hash, previous_mode, previous_ack)) = previous {
+            let event = event_for(&tx, &reference)?.ok_or(rusqlite::Error::InvalidQuery)?;
+            return Ok(
+                if previous_hash == hash && previous_mode == mode && event.refs == message.refs {
+                    RouteSubmission::Duplicate(
+                        serde_json::from_str(&previous_ack).map_err(conversion_error)?,
+                    )
+                } else {
+                    RouteSubmission::Conflict
+                },
+            );
+        }
+        if tx
+            .prepare("SELECT 1 FROM orchestration_objects WHERE ref=?1")?
+            .exists([&key])?
+        {
+            return Ok(RouteSubmission::Conflict);
+        }
+        let delivery = ack["delivery"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        record_object(
+            &tx,
+            &reference,
+            &message.refs.target_ref,
+            "Message",
+            delivery,
+        )?;
+        record_event(
+            &tx,
+            "message",
+            &reference,
+            message.refs.clone(),
+            json!({"mode": mode, "causes": causes, "requested_session_ref": message.requested_session.map(|id| Ref::uuid(RefKind::Session, id))}),
+        )?;
+        tx.execute(
+            "INSERT INTO routed_messages(ref,requested_session_id,mode,text,text_hash,delivery,revision,ack)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![key, message.requested_session.map(|id| id.to_string()), mode,
+                    if delivery == "closed" { "" } else { &message.text }, hash, delivery, message.revision, ack.to_string()],
+        )?;
+        if let Some((brain, report)) = report_cursor.filter(|_| delivery != "closed") {
+            ledger::advance_reports(&tx, brain, report)?;
+        }
+        tx.commit()?;
+        Ok(RouteSubmission::New)
+    }
+
+    pub fn pending_messages(
+        &self,
+        target: Option<&Ref>,
+        limit: usize,
+    ) -> Result<Vec<MessageRoute>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(
+            "SELECT m.ref,m.requested_session_id,m.mode,m.text,m.revision
+             FROM routed_messages m JOIN orchestration_objects o ON o.ref=m.ref
+             WHERE m.delivery IN ('queued','parked') AND (?1 IS NULL OR o.parent_ref=?1)
+             ORDER BY m.rowid LIMIT ?2",
+        )?;
+        let rows = statement
+            .query_map(
+                params![target.map(ToString::to_string), limit as i64],
+                |row| {
+                    let reference: String = row.get(0)?;
+                    let requested: Option<String> = row.get(1)?;
+                    Ok((
+                        reference,
+                        requested,
+                        row.get::<_, String>(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(reference, requested, mode, text, revision)| {
+                let reference: Ref = reference
+                    .parse::<Ref>()
+                    .map_err(|error| conversion_error(std::io::Error::other(error)))?;
+                let event =
+                    event_for(&connection, &reference)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                Ok(MessageRoute {
+                    id: reference.uuid_id().ok_or(rusqlite::Error::InvalidQuery)?,
+                    refs: event.refs,
+                    requested_session: requested.map(parse_uuid).transpose()?,
+                    steer: mode == "steer",
+                    text,
+                    revision,
+                })
+            })
+            .collect()
+    }
+
+    pub fn finish_message(
+        &self,
+        reference: &Ref,
+        delivery: &str,
+        reason: Option<&str>,
+        ack: Option<&Value>,
+    ) -> Result<()> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let key = reference.to_string();
+        tx.execute(
+            "UPDATE routed_messages SET delivery=?2,status_reason=?3,ack=COALESCE(?4,ack),
+                text=CASE WHEN ?2 IN ('queued','parked') THEN text ELSE '' END WHERE ref=?1",
+            params![key, delivery, reason, ack.map(Value::to_string)],
+        )?;
+        tx.execute(
+            "UPDATE orchestration_objects SET state=?2 WHERE ref=?1",
+            params![key, delivery],
+        )?;
+        tx.commit()
+    }
+
+    pub fn message_status(&self, reference: &Ref) -> Result<Option<Value>> {
+        self.connection.lock().expect("sqlite lock").query_row(
+            "SELECT m.delivery,m.session_id,m.status_reason,o.replaces
+             FROM routed_messages m LEFT JOIN orchestration_objects o ON o.ref='session:' || m.session_id
+             WHERE m.ref=?1",
+            [reference.to_string()],
+            |row| {
+                let session: Option<String> = row.get(1)?;
+                Ok(json!({
+                    "delivery": row.get::<_, String>(0)?,
+                    "session_ref": session.map(parse_uuid).transpose()?.map(|id| Ref::uuid(RefKind::Session, id)),
+                    "reason": row.get::<_, Option<String>>(2)?,
+                    "replaces_session": optional_ref(row, 3)?,
+                }))
+            },
+        ).optional()
+    }
+}

@@ -1,5 +1,6 @@
 import { reactive } from "vue";
 import { composeMessage, type Attachment } from "./attachment-state";
+import type { ObjectRef } from "./orchestrator";
 
 /**
  * Messages written while the agent is still working.
@@ -16,6 +17,7 @@ export interface QueuedMessage {
   id: string;
   text: string;
   attachments?: Attachment[];
+  targetRef?: ObjectRef;
 }
 
 /** What goes on the wire for a waiting message: its words, with its files named. */

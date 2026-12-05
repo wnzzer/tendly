@@ -271,7 +271,7 @@ pub(super) async fn handle_event(
     state: &AppState,
     id: SessionId,
     runtime: &ChatRuntime,
-    event: Value,
+    mut event: Value,
 ) -> Result<()> {
     match event["type"].as_str() {
         Some("ready") => {
@@ -315,16 +315,38 @@ pub(super) async fn handle_event(
             let request = event["id"]
                 .as_str()
                 .filter(|s| s.len() <= 200)
-                .ok_or_else(|| ApiError::bad("Invalid approval identifier"))?;
+                .ok_or_else(|| ApiError::bad("Invalid approval identifier"))?
+                .to_owned();
+            let automatic = event["automatic"] == json!(true);
+            match db(state, {
+                let request = request.clone();
+                let title = event["title"]
+                    .as_str()
+                    .unwrap_or("Permission request")
+                    .to_owned();
+                move |store| {
+                    let reference = store.native_approval(id, &request, &title)?;
+                    if automatic {
+                        store.finish_native_approval(id, &request, None)?;
+                    }
+                    Ok(reference)
+                }
+            })
+            .await
+            {
+                Ok(reference) => event["ref"] = json!(reference),
+                Err(error) => {
+                    tracing::warn!(session = %id, error = %error.message, "could not record approval reference")
+                }
+            }
             // Granted at once, so nobody is asked and the session is never
             // waiting: the record is history the moment it is written.
-            let automatic = event["automatic"] == json!(true);
             let (first, added) = if automatic {
                 (false, false)
             } else {
                 let mut approvals = runtime.approvals.lock().expect("approvals");
                 let first = approvals.is_empty();
-                let added = approvals.insert(request.into(), event.clone()).is_none();
+                let added = approvals.insert(request, event.clone()).is_none();
                 (first, added)
             };
             if added && event["questions"].as_array().is_none_or(Vec::is_empty) {
@@ -341,6 +363,14 @@ pub(super) async fn handle_event(
         }
         Some("approval_resolved") => {
             if let Some(request) = event["id"].as_str() {
+                let request_id = request.to_owned();
+                if let Err(error) = db(state, move |store| {
+                    store.finish_native_approval(id, &request_id, None)
+                })
+                .await
+                {
+                    tracing::warn!(session = %id, error = %error.message, "could not record approval resolution");
+                }
                 let last = {
                     let mut approvals = runtime.approvals.lock().expect("approvals");
                     approvals.remove(request).is_some() && approvals.is_empty()

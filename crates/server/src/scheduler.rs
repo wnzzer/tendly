@@ -29,6 +29,7 @@ const MESSAGE_LIMIT: usize = 30_000;
 pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 900;
 const MAX_CHECK_TIMEOUT_SECS: u64 = 7_200;
 const MAX_BRAIN_WINDOW_MS: u64 = 60_000;
+use tendly_domain::{Ref, RefKind};
 use tendly_persistence::APPROVAL_DETAIL_PREFIX;
 
 fn default_brain_window_ms() -> u64 {
@@ -495,6 +496,7 @@ async fn start(
                 notify_brain(
                     state,
                     requirement.brain_session_id,
+                    Ref::uuid(RefKind::Ticket, id),
                     format!(
                         "\n- {} {} (ticket {id}): worker launch failed: {}",
                         ticket.key, ticket.title, error.message
@@ -590,10 +592,12 @@ async fn launch(
 /// done. It sees nothing else of the plan.
 pub fn task_message(requirement: &Requirement, ticket: &Ticket, context: &TicketContext) -> String {
     let mut message = format!(
-        "Ticket {key}: {title}\nPart of: {requirement}\n",
+        "Ticket {key}: {title} [{ticket_ref}]\nPart of: {requirement} [{requirement_ref}]\n",
         key = ticket.key,
         title = ticket.title,
         requirement = requirement.title,
+        ticket_ref = Ref::uuid(RefKind::Ticket, ticket.id),
+        requirement_ref = Ref::uuid(RefKind::Requirement, requirement.id),
     );
     if !requirement.goal.trim().is_empty() {
         message.push_str(&format!("Goal of the whole: {}\n", requirement.goal.trim()));
@@ -706,6 +710,7 @@ pub struct CheckFailureNotice {
     pub id: u64,
     pub brain_session_id: SessionId,
     pub ticket_id: Option<TicketId>,
+    pub requirement_id: tendly_domain::RequirementId,
     pub key: Option<String>,
     pub title: String,
     pub provider: Option<tendly_domain::ProviderKind>,
@@ -740,7 +745,9 @@ pub fn notify_check_failures(mut notice: CheckFailureNotice) {
         // replaces the older, other conditions' failures stay.
         let mut queued_at = Utc::now();
         if let Some(position) = entry.iter().position(|(_, existing)| {
-            existing.ticket_id == notice.ticket_id && existing.title == notice.title
+            existing.ticket_id == notice.ticket_id
+                && existing.requirement_id == notice.requirement_id
+                && existing.title == notice.title
         }) {
             let (first, earlier) = entry.remove(position);
             queued_at = first;
@@ -766,9 +773,10 @@ struct BrainNotice {
     id: u64,
     queued_at: DateTime<Utc>,
     text: String,
+    target: Ref,
 }
 
-pub fn notify_brain(state: &AppState, brain: SessionId, text: String) {
+pub fn notify_brain(state: &AppState, brain: SessionId, target: Ref, text: String) {
     state
         .brain_notices
         .0
@@ -780,6 +788,7 @@ pub fn notify_brain(state: &AppState, brain: SessionId, text: String) {
             id: NEXT_NOTICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             queued_at: Utc::now(),
             text,
+            target,
         });
     wake();
 }
@@ -818,7 +827,8 @@ pub async fn reported(
 }
 
 fn approval(item: &tendly_persistence::PendingReport) -> bool {
-    item.report.state == ReportState::Progress
+    !item.superseded
+        && item.report.state == ReportState::Progress
         && item
             .report
             .detail
@@ -895,6 +905,22 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         }
 
         let last = pending.last().map(|item| item.report.id);
+        let causes = pending
+            .iter()
+            .map(|item| Ref::report(item.report.id))
+            .chain(checks.iter().map(|(_, notice)| {
+                notice.ticket_id.map_or_else(
+                    || Ref::uuid(RefKind::Requirement, notice.requirement_id),
+                    |id| Ref::uuid(RefKind::Ticket, id),
+                )
+            }))
+            .chain(lifecycle.iter().map(|notice| notice.target.clone()))
+            .chain(
+                quota
+                    .iter()
+                    .map(|notice| Ref::uuid(RefKind::Ticket, notice.ticket)),
+            )
+            .collect::<Vec<_>>();
         let (mut decisions, progress): (Vec<_>, Vec<_>) = pending.into_iter().partition(decision);
         decisions.sort_by_key(|item| !approval(item));
         let checks: Vec<_> = checks.into_iter().map(|(_, notice)| notice).collect();
@@ -910,19 +936,34 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
             append_line(&mut message, "\nRecent progress (for context):");
             for item in progress {
                 let line = format!(
-                    "- {} {} ({}, ticket {}) progress: {}",
+                    "- {} {} ({}, ticket:{}) progress [{}{}]: {}",
                     item.key,
                     item.title,
                     item.provider.label(),
                     item.ticket_id,
+                    Ref::report(item.report.id),
+                    if item.superseded {
+                        ", previous worker"
+                    } else {
+                        ""
+                    },
                     item.report.summary,
                 );
                 let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
                 append_line(&mut message, &format!("\n{line}"));
             }
         }
-        match crate::conversations::say_to_running(state, brain, message).await {
-            Ok(true) => {
+        match crate::conversations::routing::system_message(
+            state,
+            brain,
+            Ref::uuid(RefKind::Session, brain),
+            message,
+            causes,
+            last,
+        )
+        .await
+        {
+            Ok(ack) if ack["accepted"] == true => {
                 tracing::debug!(
                     session = %brain,
                     decisions = decision_count,
@@ -931,12 +972,6 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
                     "handed the brain one batched wake"
                 );
                 crate::quota_reserve::delivered(state, &quota);
-                if let Some(last) = last {
-                    db(state, move |store| {
-                        store.mark_reports_delivered(brain, last)
-                    })
-                    .await?;
-                }
                 check_failures(|all| {
                     if let Some(list) = all.get_mut(&brain) {
                         list.retain(|(_, n)| !checks.iter().any(|sent| sent.id == n.id));
@@ -953,8 +988,7 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
                     }
                 }
             }
-            Ok(false) => {}
-            Err(error) if error.status == axum::http::StatusCode::CONFLICT => {}
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(session = %brain, "could not hand reports to the brain: {}", error.message)
             }
@@ -1028,12 +1062,18 @@ pub fn reports_message_with_failures(
     let mut consumed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for item in pending {
         let mut line = format!(
-            "\n- {key} {title} ({client}, ticket {id}) {state}: {summary}",
+            "\n- {key} {title} ({client}, ticket {id}) {state} [{reference}{historical}]: {summary}",
             key = item.key,
             title = item.title,
             client = item.provider.label(),
             id = item.ticket_id,
             state = item.report.state.as_str(),
+            reference = Ref::report(item.report.id),
+            historical = if item.superseded {
+                ", previous worker; historical"
+            } else {
+                ""
+            },
             summary = item.report.summary,
         );
         if item
@@ -1055,7 +1095,9 @@ pub fn reports_message_with_failures(
         {
             line.push_str(&format!("\n  Worktree: {worktree}"));
         }
-        if let Some(question) = &item.report.question {
+        if !item.superseded
+            && let Some(question) = &item.report.question
+        {
             line.push_str(&format!("\n  Asks the person: {question}"));
         }
         if item.superseded {
@@ -1063,13 +1105,15 @@ pub fn reports_message_with_failures(
                 "\n  From an earlier worker, since replaced by a restart; tendly_ticket get shows the current one.",
             );
         }
-        if matches!(
-            item.report.state,
-            ReportState::Blocked | ReportState::Failed
-        ) {
+        if !item.superseded
+            && matches!(
+                item.report.state,
+                ReportState::Blocked | ReportState::Failed
+            )
+        {
             line.push_str("\n  To go on elsewhere: tendly_ticket restart with another provider or endpoint_id keeps its worktree.");
         }
-        if item.report.state == ReportState::Ready {
+        if !item.superseded && item.report.state == ReportState::Ready {
             for notice in notices {
                 if notice.ticket_id == Some(item.ticket_id) && consumed.insert(notice.id) {
                     for failed in &notice.failures {

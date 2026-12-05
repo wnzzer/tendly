@@ -570,15 +570,15 @@ async function batch(action: BatchAction) {
 /** One line for what the last batch did: who got it, who did not and why. */
 const batchLine = computed(() => {
   const keys = (steps: BatchOutcome[]) => steps.map(step => step.ticket.key).join(", ");
-  const done = batchOutcome.value.filter(step => step.call && !step.error && !step.queued),
+  const done = batchOutcome.value.filter(step => step.call && !step.error && !step.queued && !step.parked),
     queued = batchOutcome.value.filter(step => step.queued && !step.error),
-    busyOnes = batchOutcome.value.filter(step => step.skip === "busy"),
+    parked = batchOutcome.value.filter(step => step.parked && !step.error),
     idle = batchOutcome.value.filter(step => step.skip === "idle"),
     failed = batchOutcome.value.filter(step => step.error);
   return [
     done.length ? t("Reached {keys}", { keys: keys(done) }) : "",
-    queued.length ? t("{keys} cannot steer: it gets it next turn", { keys: keys(queued) }) : "",
-    busyOnes.length ? t("{keys} is working: steer it or wait", { keys: keys(busyOnes) }) : "",
+    queued.length ? t("Queued for {keys}", { keys: keys(queued) }) : "",
+    parked.length ? t("Waiting for {keys} to resume", { keys: keys(parked) }) : "",
     idle.length ? t("{keys} was not running", { keys: keys(idle) }) : "",
     ...failed.map(step => `${step.ticket.key}: ${step.error}`),
   ]
@@ -590,6 +590,7 @@ const batchLine = computed(() => {
 const conversationOnly = ref(false);
 provide(ORCHESTRATOR_CHAT, {
   views,
+  focusedRequirement: detailId,
   workspaceLabel,
   matchesWorkspace,
   conversationOnly,

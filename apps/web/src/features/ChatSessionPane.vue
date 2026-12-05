@@ -117,6 +117,7 @@ import { createFileSearch } from "./file-search";
 import type { SearchHit } from "./file-search";
 import { useI18n } from "../i18n";
 import { pendingFind, takeFind } from "./conversation-finds";
+import { managedTicketSessions, type ObjectRef, type RoutingReceipt } from "./orchestrator";
 import { ORCHESTRATOR_CHAT, isConversation, parseReportBatch, plannedRequirement } from "./orchestrator-chat";
 import OrchestratorReports from "./OrchestratorReports.vue";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
@@ -225,6 +226,54 @@ const view = computed(() => conversationView(events.value, running.value));
 // it takes its place there once it is done.
 // Inside the super agent's pane, the brain's conversation can leave out reports and tool calls.
 const orchestrator = inject(ORCHESTRATOR_CHAT, undefined);
+const serverRouted = computed(() => !!orchestrator || managedTicketSessions.value.has(props.session.id));
+const composerChoice = ref<string>();
+const composerTargets = computed(() =>
+  (orchestrator?.views.value ?? []).flatMap(view => {
+    const requirement = view.requirement;
+    return [
+      {
+        value: `requirement:${requirement.id}`,
+        ref: { kind: "requirement", id: requirement.id } as ObjectRef,
+        label: requirement.title,
+        state: requirement.status,
+      },
+      ...view.tickets.map(ticket => ({
+        value: `ticket:${ticket.id}`,
+        ref: { kind: "ticket", id: ticket.id } as ObjectRef,
+        label: `${requirement.title} › ${ticket.key} · ${ticket.title}`,
+        state: ticket.stage,
+      })),
+    ];
+  }),
+);
+const composerTargetValue = computed(
+  () =>
+    composerChoice.value ??
+    (orchestrator?.focusedRequirement?.value ? `requirement:${orchestrator.focusedRequirement?.value}` : ""),
+);
+const composerTarget = computed(() => composerTargets.value.find(target => target.value === composerTargetValue.value));
+const composerTargetClosed = computed(
+  () =>
+    composerTargetValue.value !== "" &&
+    (!composerTarget.value || ["cancelled", "done", "delivered"].includes(composerTarget.value.state)),
+);
+watch(
+  () => props.session.id,
+  () => {
+    composerChoice.value = undefined;
+  },
+);
+
+async function copyComposerReference() {
+  if (!composerTarget.value) return;
+  try {
+    await copyText(composerTarget.value.value);
+  } catch {
+    error.value = t("Could not copy to the clipboard in this browser.");
+  }
+}
+
 const displayItems = computed(() => {
   let items = running.value
     ? view.value.items.filter(item => !(item.type === "tool" && inDock(item)))
@@ -1510,6 +1559,7 @@ function takeDraft(): QueuedMessage {
     item: QueuedMessage = {
       id: randomId(),
       text: target.text,
+      targetRef: composerTarget.value?.ref,
       ...(target.attachments?.length ? { attachments: target.attachments } : {}),
     };
   target.text = "";
@@ -1521,7 +1571,7 @@ function queueDraft() {
   messageQueue.push(props.session.id, takeDraft());
 }
 const steering = ref(false);
-async function steerText(text: string): Promise<boolean> {
+async function steerText(text: string, targetRef?: ObjectRef): Promise<boolean> {
   const id = props.session.id,
     content = text.trim();
   // Already composed: any attachments are named in it.
@@ -1529,7 +1579,14 @@ async function steerText(text: string): Promise<boolean> {
   steering.value = true;
   error.value = "";
   try {
-    await request(`${sessionPath(id)}/conversation/steer`, json("POST", { id: randomId(), content }));
+    const receipt = await request<RoutingReceipt>(
+      `${sessionPath(id)}/conversation/steer`,
+      json("POST", { id: randomId(), content, target_ref: targetRef }),
+    );
+    if (receipt.delivery === "closed") {
+      if (props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
+      return false;
+    }
     return true;
   } catch (cause) {
     if (props.session.id === id) error.value = errorMessage(cause);
@@ -1545,14 +1602,16 @@ async function steerDraft() {
   if (!(await steerText(queuedContent(item, !!orchestrator)))) messageQueue.push(props.session.id, item);
 }
 function interruptWithDraft() {
-  if (!canQueue.value) return;
+  if (!canQueue.value || composerTargetClosed.value || composerTarget.value?.ref.kind === "ticket") return;
   messageQueue.get(props.session.id).unshift(takeDraft());
   steerMenu.value?.close(true);
   void interrupt();
 }
 async function steerQueued(id: string) {
   const item = messageQueue.remove(props.session.id, id);
-  if (item && !(await steerText(queuedContent(item, !!orchestrator)))) messageQueue.get(props.session.id).unshift(item);
+  if (item && !(await steerText(queuedContent(item, !!orchestrator), item.targetRef))) {
+    messageQueue.get(props.session.id).unshift(item);
+  }
 }
 const steerMenu = ref<InstanceType<typeof ChipMenu>>();
 function editQueued(id: string) {
@@ -1581,6 +1640,7 @@ watch(
       target = draft.value,
       messageId = randomId();
     target.pending = pendingMessage(messageId, queuedContent(next, !!orchestrator), target.text, props.session);
+    target.pending.targetRef = next.targetRef;
     target.notice = undefined;
     error.value = "";
     void deliver(id, target, () => messageQueue.get(id).unshift(next));
@@ -1595,16 +1655,17 @@ watch(canSend, ready => {
   }
 });
 // Editing the draft, or another session, withdraws it: only what Enter was pressed on goes.
-watch([() => props.session.id, () => draft.value.text], () => {
+watch([() => props.session.id, () => draft.value.text, composerTargetValue], () => {
   sendWhenReady.value = false;
 });
 async function send(queue = false) {
-  if (canQueue.value) {
+  if (composerTargetClosed.value) return;
+  if (canQueue.value && !serverRouted.value) {
     if (queue) queueDraft();
     else await steerDraft();
     return;
   }
-  if (!canSend.value) {
+  if (!canSend.value && !(serverRouted.value && canQueue.value && !draft.value.pending)) {
     if (
       (booting.value || loading.value || streamState.value === "connecting") &&
       canSendMessage(draft.value.text, attachments.value)
@@ -1633,6 +1694,10 @@ async function send(queue = false) {
   const content = composeMessage(typed, target.attachments ?? [], !!orchestrator);
   target.attachments = [];
   target.pending = pendingMessage(messageId, content, typed, props.session);
+  target.pending.targetRef = composerTarget.value?.ref;
+  if (!queue && (composerTarget.value?.ref.kind === "ticket" || canQueue.value)) {
+    target.pending.steer = true;
+  }
   target.notice = undefined;
   error.value = "";
   await deliver(id, target);
@@ -1726,11 +1791,32 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
   const { id: messageId, content } = pending;
   error.value = "";
   try {
-    const receipt = await request(
-      `${sessionPath(id)}/conversation/message`,
-      json("POST", { id: messageId, content, configuration_revision: pending.configurationRevision ?? 0 }),
+    const receipt = await request<RoutingReceipt>(
+      `${sessionPath(id)}/conversation/${pending.steer ? "steer" : "message"}`,
+      json("POST", {
+        id: messageId,
+        content,
+        configuration_revision: pending.configurationRevision ?? 0,
+        target_ref: pending.targetRef,
+      }),
     );
+    if (receipt.delivery === "closed") {
+      target.pending = undefined;
+      if (!target.text) target.text = pending.text;
+      if (props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
+      return;
+    }
     settleAccepted(target, messageId, content, receipt);
+    const deliveryNotice = {
+      delivered: "Message delivered.",
+      steered: "Sent into the running turn.",
+      queued: "Queued for the next turn.",
+      parked: "Queued until the target session resumes.",
+      uncertain: "Delivery is uncertain. Inspect the target conversation before sending again.",
+    } as const;
+    if (receipt.delivery && receipt.delivery in deliveryNotice) {
+      target.notice = deliveryNotice[receipt.delivery as keyof typeof deliveryNotice];
+    }
     if (props.session.id === id && mounted.value) {
       emit("changed");
       void load();
@@ -2579,21 +2665,34 @@ function keydown(event: KeyboardEvent) {
           ></span
         >
       </div>
-      <p v-if="draft.pending" class="chat-delivery" role="status">
+      <p v-if="draft.pending || draft.notice" class="chat-delivery" role="status">
         {{
           t(
             draft.notice ??
-              (draft.pending.state === "sending" ? "Sending your message…" : "Waiting for delivery confirmation."),
+              (draft.pending?.state === "sending" ? "Sending your message…" : "Waiting for delivery confirmation."),
           )
-        }}<button v-if="draft.pending.state === 'unknown'" class="chat-link" @click="load()">
+        }}<button v-if="draft.pending?.state === 'unknown'" class="chat-link" @click="load()">
           {{ t("Refresh conversation") }}</button
         ><button
-          v-if="draft.pending.state === 'unknown' && !isPreview"
+          v-if="draft.pending?.state === 'unknown' && !isPreview"
           class="chat-link"
           :disabled="loading || actionBusy || streamState !== 'connected'"
           @click="retryDelivery"
         >
-          {{ t("Retry the same message request") }}
+          {{ t("Retry the same message request") }}</button
+        ><button
+          v-if="
+            serverRouted &&
+            !orchestrator &&
+            !running &&
+            !isPreview &&
+            draft.notice === 'Queued until the target session resumes.'
+          "
+          class="chat-link"
+          :disabled="loading || actionBusy"
+          @click="explicitOpen"
+        >
+          {{ t("Resume worker") }}
         </button>
       </p>
       <div v-if="supported && !loading && mode !== 'structured'" class="chat-native-note">
@@ -2738,6 +2837,23 @@ function keydown(event: KeyboardEvent) {
     />
     <div :class="['chat-composer-wrap', { 'has-dock': !!$slots['before-composer'] }]">
       <slot name="before-composer" />
+      <div v-if="orchestrator && !isPreview" class="chat-routing-target">
+        <label>
+          <span>{{ t("Send to") }}</span>
+          <select :value="composerTargetValue" @change="composerChoice = ($event.target as HTMLSelectElement).value">
+            <option value="">{{ t("Super agent") }}</option>
+            <option v-if="composerTargetValue && !composerTarget" :value="composerTargetValue">
+              {{ t("Target unavailable") }}
+            </option>
+            <option v-for="target in composerTargets" :key="target.value" :value="target.value">
+              {{ target.label }} · {{ t(target.state) }}
+            </option>
+          </select>
+        </label>
+        <button v-if="composerTarget" type="button" class="chat-link" @click="copyComposerReference">
+          {{ t("Copy reference") }}
+        </button>
+      </div>
       <form :class="['chat-composer', { 'is-phone': mobile }]" @submit.prevent="send()">
         <div v-if="branchConfirm" class="chat-endpoint-confirm">
           <strong>{{ t("Move this session to {branch}?", { branch: branchConfirm }) }}</strong>
@@ -3127,8 +3243,8 @@ function keydown(event: KeyboardEvent) {
               class="chat-send chat-steer-send"
               :aria-label="t('Steer the running turn')"
               :title="t('Steer the running turn (Enter)')"
-              :disabled="steering"
-              @click="steerDraft"
+              :disabled="steering || composerTargetClosed"
+              @click="send()"
             >
               ↪</button
             ><ChipMenu ref="steerMenu" class="chat-steer-more" :label="''" :title="t('Other ways to send')"
@@ -3137,7 +3253,7 @@ function keydown(event: KeyboardEvent) {
                   type="button"
                   @click="
                     steerMenu?.close(true);
-                    steerDraft();
+                    send();
                   "
                 >
                   <strong>{{ t("Steer") }}</strong><small>{{
@@ -3147,13 +3263,18 @@ function keydown(event: KeyboardEvent) {
                   type="button"
                   @click="
                     steerMenu?.close(true);
-                    queueDraft();
+                    send(true);
                   "
                 >
                   <strong>{{ t("After this turn") }}</strong><small>{{
                     t("Sent as its own turn when this one ends. ⌥/Alt+Enter")
                   }}</small></button
-                ><button type="button" class="danger" @click="interruptWithDraft">
+                ><button
+                  v-if="composerTarget?.ref.kind !== 'ticket'"
+                  type="button"
+                  class="danger"
+                  @click="interruptWithDraft"
+                >
                   <strong>{{ t("Interrupt and send") }}</strong><small>{{
                     t("Stops the current turn; its unfinished work stops too.")
                   }}</small>
@@ -3169,7 +3290,13 @@ function keydown(event: KeyboardEvent) {
             @click="interrupt"
           >
             ■</button
-          ><button v-else class="chat-send" type="submit" :aria-label="t('Send message')" :disabled="!canSend">
+          ><button
+            v-else
+            class="chat-send"
+            type="submit"
+            :aria-label="t('Send message')"
+            :disabled="!canSend || composerTargetClosed"
+          >
             ↑
           </button>
         </div>
@@ -3698,6 +3825,25 @@ function keydown(event: KeyboardEvent) {
   content: "";
   position: absolute;
   inset: -10px -4px;
+}
+.chat-routing-target {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  font-size: 0.75rem;
+}
+.chat-routing-target label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.chat-routing-target select {
+  min-width: 0;
+  max-width: 100%;
+  color: inherit;
+  background: var(--surface, transparent);
 }
 .chat-composer {
   flex-shrink: 0;

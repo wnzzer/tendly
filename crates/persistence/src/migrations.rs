@@ -10,7 +10,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 36 {
+        if version > 37 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = connection.transaction()?;
@@ -253,7 +253,17 @@ impl Store {
             }
             tx.execute_batch(include_str!("../../../migrations/0036_memory.sql"))?;
         }
-        tx.pragma_update(None, "user_version", 36)?;
+        // The REF preview already installed this schema under version 35.
+        if version < 37
+            && !tx
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_objects'")?
+                .exists([])?
+        {
+            tx.execute_batch(include_str!(
+                "../../../migrations/0037_orchestration_refs.sql"
+            ))?;
+        }
+        tx.pragma_update(None, "user_version", 37)?;
         tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -293,6 +303,16 @@ impl Store {
                 params![Utc::now().to_rfc3339(), id.to_string()],
             )?;
         }
+        tx.execute(
+            "UPDATE orchestration_objects SET state='uncertain' WHERE ref IN
+             (SELECT ref FROM routed_messages WHERE delivery='dispatching')",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE routed_messages SET delivery='uncertain', text='', status_reason='Server restarted during dispatch'
+             WHERE delivery='dispatching'",
+            [],
+        )?;
         // A temporary session cannot outlive the process it was opened for, so
         // a restart clears it instead of leaving a stopped record behind. That
         // is the clutter the flag exists to avoid.
