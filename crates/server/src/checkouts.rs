@@ -305,7 +305,10 @@ async fn unmake(repo: &std::path::Path, made: &Isolated) {
     let Some(path) = &made.checkout.path else {
         return;
     };
-    let _ = workspace_io::git_worktree_remove(repo, path, true).await;
+    if let Err(error) = workspace_io::git_worktree_remove(repo, path, true).await {
+        tracing::warn!(%error, worktree = %path, "Worktree rollback did not remove the directory");
+        return;
+    }
     if made.created
         && let Some(branch) = &made.checkout.branch
     {

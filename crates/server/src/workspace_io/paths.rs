@@ -138,6 +138,18 @@ pub(super) fn has_symlink_component(root: &Path, relative: &Path) -> Result<bool
     Ok(false)
 }
 
+pub(crate) fn reject_symlink(path: &Path) -> Result<(), IoError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(IoError::new(
+            409,
+            format!("Refusing to use symbolic link at {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn hash_version(bytes: &[u8]) -> String {
     // Stable, dependency-free content hash. Prefix permits a future migration
     // to SHA-256 without invalidating the optimistic-concurrency contract.

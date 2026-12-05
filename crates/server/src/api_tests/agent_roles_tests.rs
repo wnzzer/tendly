@@ -43,7 +43,12 @@ pub(super) async fn tools_of(f: &Fixture, token: &str) -> Value {
 
 /// A launched session with a running process, and its token.
 pub(super) async fn running(f: &Fixture, session: &Session) -> String {
-    let spec = launch::build(&f.state, session, f.path.join("repo")).unwrap();
+    let cwd = session
+        .checkout_path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| f.path.join("repo"));
+    let spec = launch::build(&f.state, session, cwd.clone()).unwrap();
     f.state
         .runtime
         .start(
@@ -51,7 +56,7 @@ pub(super) async fn running(f: &Fixture, session: &Session) -> String {
             tendly_runtime::SpawnSpec {
                 program: waiting_process(&["-i"]).0,
                 args: waiting_process(&["-i"]).1,
-                cwd: f.path.join("repo"),
+                cwd,
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
             },

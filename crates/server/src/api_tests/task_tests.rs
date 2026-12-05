@@ -123,6 +123,273 @@ async fn an_isolated_task_gets_a_new_branch_and_worktree_of_its_own() {
     assert!(home["checkout_base"].is_null());
 }
 
+#[tokio::test]
+async fn isolated_worker_build_outputs_are_separate_and_removed_with_the_worktree() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, first) = task_fixture(&f, "First build").await;
+    // Match the Tendly repository's ignore rule for Cargo output.
+    let repo = f.path.join("repo");
+    fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+    git(&repo, &["commit", "-qam", "ignore cargo output"]);
+    let workspace = session_record(&f.state, first.parse().unwrap())
+        .await
+        .unwrap()
+        .workspace_id;
+    let second = f
+        .state
+        .store
+        .create_session(workspace, ProviderKind::Codex, "Second build")
+        .unwrap()
+        .id
+        .to_string();
+
+    let mut targets = Vec::new();
+    for sid in [&first, &second] {
+        let id = sid.parse().unwrap();
+        let session = session_record(&f.state, id).await.unwrap();
+        let spec = launch::prepare(&f.state, &session).await.unwrap();
+        assert!(!spec.env.contains_key("CARGO_TARGET_DIR"));
+        assert!(!spec.env_remove.iter().any(|key| key == "TENDLY_STATE_DIR"));
+
+        f.state
+            .store
+            .set_session_role(id, Some(tendly_domain::AgentRole::Worker))
+            .unwrap();
+        let (status, moved) = isolate(&f, sid, json!({"isolated":true})).await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        let session = session_record(&f.state, id).await.unwrap();
+        let mut spec = launch::prepare(&f.state, &session).await.unwrap();
+        let target = PathBuf::from(&spec.env["CARGO_TARGET_DIR"]);
+        assert_eq!(target, spec.cwd.join("target"));
+        assert!(!spec.env.contains_key("TENDLY_STATE_DIR"));
+        assert!(spec.env_remove.iter().any(|key| key == "TENDLY_STATE_DIR"));
+        assert!(spec.env.contains_key("TENDLY_URL"));
+        let token = spec.env["TENDLY_AGENT_TOKEN"].clone();
+        // Tokens identify only live sessions. Keep the launch environment
+        // and use a local stand-in for the model client.
+        (spec.program, spec.args) = waiting_process(&["-i"]);
+        f.state.runtime.start(sid.to_string(), spec).await.unwrap();
+        let tools = super::agent_roles_tests::tools_of(&f, &token).await;
+        assert!(super::agent_roles_tests::names(&tools).contains(&"tendly_report".into()));
+        f.state.runtime.stop(sid).await.unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("artifact"), sid).unwrap();
+        targets.push(target);
+    }
+
+    assert_ne!(targets[0], targets[1]);
+    let (status, closed) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{first}/task/close"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert!(!targets[0].exists());
+    assert_eq!(
+        fs::read_to_string(targets[1].join("artifact")).unwrap(),
+        second
+    );
+}
+
+#[tokio::test]
+async fn cargo_target_defaults_only_for_isolated_workers_and_verifiers() {
+    use tendly_domain::AgentRole::{Brain, Reviewer, Verifier, Worker};
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, sid) = task_fixture(&f, "Build roles").await;
+    let id = sid.parse().unwrap();
+    let (status, moved) = isolate(&f, &sid, json!({"isolated":true})).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let session = session_record(&f.state, id).await.unwrap();
+    assert!(session.checkout_base.is_some());
+    for role in [
+        None,
+        Some(Brain),
+        Some(Reviewer),
+        Some(Worker),
+        Some(Verifier),
+    ] {
+        f.state.store.set_session_role(id, role).unwrap();
+        let spec = launch::prepare(&f.state, &session).await.unwrap();
+        if matches!(role, Some(Worker | Verifier)) {
+            assert_eq!(
+                PathBuf::from(&spec.env["CARGO_TARGET_DIR"]),
+                spec.cwd.join("target")
+            );
+        } else {
+            assert!(!spec.env.contains_key("CARGO_TARGET_DIR"), "{role:?}");
+        }
+        assert!(!spec.env_remove.iter().any(|key| key == "CARGO_TARGET_DIR"));
+        assert_eq!(
+            spec.env_remove.iter().any(|key| key == "TENDLY_STATE_DIR"),
+            role == Some(Worker)
+        );
+    }
+
+    f.state.store.set_session_role(id, Some(Worker)).unwrap();
+    let (status, shared) = isolate(&f, &sid, json!({"path":moved["checkout_path"]})).await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared["checkout_path"], moved["checkout_path"]);
+    assert!(shared["checkout_base"].is_null());
+    let session = session_record(&f.state, id).await.unwrap();
+    let spec = launch::prepare(&f.state, &session).await.unwrap();
+    assert!(!spec.env.contains_key("CARGO_TARGET_DIR"));
+    assert!(!spec.env_remove.iter().any(|key| key == "CARGO_TARGET_DIR"));
+}
+
+#[tokio::test]
+async fn isolated_worker_respects_explicit_cargo_target_set_and_unset() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, sid) = task_fixture(&f, "Cargo overrides").await;
+    let id = sid.parse().unwrap();
+    f.state
+        .store
+        .set_session_role(id, Some(tendly_domain::AgentRole::Worker))
+        .unwrap();
+    let (status, moved) = isolate(&f, &sid, json!({"isolated":true})).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    for (value, expected) in [
+        (
+            json!({"kind":"literal","value":"custom-target"}),
+            Some("custom-target"),
+        ),
+        (json!({"kind":"unset"}), None),
+    ] {
+        let (status, saved) = call(
+            f.app(),
+            "PATCH",
+            &format!("/api/sessions/{sid}/environment"),
+            json!({"environment":{"CARGO_TARGET_DIR":value}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let session = session_record(&f.state, id).await.unwrap();
+        let spec = launch::prepare(&f.state, &session).await.unwrap();
+        assert_eq!(
+            spec.env.get("CARGO_TARGET_DIR").map(String::as_str),
+            expected
+        );
+        assert_eq!(
+            spec.env_remove.iter().any(|key| key == "CARGO_TARGET_DIR"),
+            expected.is_none()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_reclamation_refuses_redirected_roots_and_parents() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (workspace, sid) = task_fixture(&f, "Redirected checkout").await;
+    let id = sid.parse().unwrap();
+    f.state
+        .store
+        .set_session_role(id, Some(tendly_domain::AgentRole::Worker))
+        .unwrap();
+    let (status, moved) = isolate(&f, &sid, json!({"isolated":true})).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let session = session_record(&f.state, id).await.unwrap();
+    let tree = PathBuf::from(moved["checkout_path"].as_str().unwrap());
+    let repo = f.path.join("repo");
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(tree.join("app.txt"), "task change\n").unwrap();
+    git(&tree, &["commit", "-qam", "task change"]);
+    let listed = git(&repo, &["worktree", "list", "--porcelain"]);
+
+    for entry in [&tree, tree.parent().unwrap()] {
+        let external = f.path.join("external");
+        fs::rename(entry, &external).unwrap();
+        let marker = external
+            .join(tree.strip_prefix(entry).unwrap())
+            .join("marker");
+        fs::write(&marker, "preserve me").unwrap();
+        symlink(&external, entry).unwrap();
+        let error = launch::prepare(&f.state, &session).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        for (url, body) in [
+            (
+                format!("/api/workspaces/{workspace}/git/worktrees/remove"),
+                json!({"path":tree,"force":false}),
+            ),
+            (
+                format!("/api/workspaces/{workspace}/git/worktrees/remove"),
+                json!({"path":tree,"force":true}),
+            ),
+            (
+                format!("/api/sessions/{sid}/task/close"),
+                json!({"discard":true}),
+            ),
+            (format!("/api/sessions/{sid}/task/merge"), json!({})),
+        ] {
+            let (status, refused) = call(f.app(), "POST", &url, body).await;
+            assert_eq!(fs::read_to_string(&marker).unwrap(), "preserve me", "{url}");
+            assert_eq!(status, StatusCode::CONFLICT, "{url}: {refused}");
+            assert!(
+                refused["error"].as_str().unwrap().contains("symbolic link"),
+                "{refused}"
+            );
+        }
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]), listed);
+        fs::remove_file(entry).unwrap();
+        fs::remove_file(marker).unwrap();
+        fs::rename(external, entry).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_default_target_is_refused_at_launch_and_reclamation() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, sid) = task_fixture(&f, "Redirected target").await;
+    let id = sid.parse().unwrap();
+    f.state
+        .store
+        .set_session_role(id, Some(tendly_domain::AgentRole::Worker))
+        .unwrap();
+    let repo = f.path.join("repo");
+    fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+    git(&repo, &["commit", "-qam", "ignore cargo output"]);
+    let (status, moved) = isolate(&f, &sid, json!({"isolated":true})).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let tree = PathBuf::from(moved["checkout_path"].as_str().unwrap());
+    let target = tree.join("target");
+    let external = f.path.join("external");
+    fs::create_dir(&external).unwrap();
+    let marker = external.join("marker");
+    fs::write(&marker, "preserve me").unwrap();
+
+    for destination in [&external, &f.path.join("missing")] {
+        symlink(destination, &target).unwrap();
+        let session = session_record(&f.state, id).await.unwrap();
+        let error = launch::prepare(&f.state, &session).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert!(error.message.contains("symbolic link"), "{}", error.message);
+
+        let (status, refused) = call(
+            f.app(),
+            "POST",
+            &format!("/api/sessions/{sid}/task/close"),
+            json!({"discard":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains("symbolic link"),
+            "{refused}"
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "preserve me");
+        assert!(target.symlink_metadata().unwrap().file_type().is_symlink());
+        fs::remove_file(&target).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_new_worktree_is_prepared_before_its_session_starts() {

@@ -3,8 +3,12 @@
 //! process execution. Client-specific switches and files belong to adapters.
 use crate::providers::{private_dir, resolve_model, validate_profile};
 use crate::{ApiError, AppState};
-use std::{collections::BTreeMap, env, path::PathBuf};
-use tendly_domain::{InteractionMode, ProviderKind, Session, SessionStatus};
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+};
+use tendly_domain::{AgentRole, InteractionMode, ProviderKind, Session, SessionStatus};
 use tendly_runtime::SpawnSpec;
 
 /// Resolve the recorded checkout and build configuration away from async I/O.
@@ -78,6 +82,23 @@ fn reopened(state: &AppState, source: &Session) -> Result<Session, ApiError> {
 pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnSpec, ApiError> {
     crate::environment::validate(&session.environment)?;
     let mut spec = build_base(state, session, cwd)?;
+    let role = state
+        .store
+        .session_role(session.id)
+        .map_err(ApiError::internal)?;
+    // Git removes the ignored build output along with the isolated checkout.
+    // Keep it inside the checkout so workspace-write clients can build there.
+    let isolated_checkout = session.checkout_path.as_deref().filter(|_| {
+        session.checkout_base.is_some()
+            && matches!(role, Some(AgentRole::Worker | AgentRole::Verifier))
+    });
+    const CARGO_TARGET: &str = "CARGO_TARGET_DIR";
+    let default_target = isolated_checkout.map(|_| spec.cwd.join("target"));
+    if let Some(target) = &default_target {
+        spec.env_remove.retain(|removed| removed != CARGO_TARGET);
+        spec.env
+            .insert(CARGO_TARGET.into(), target.to_string_lossy().into_owned());
+    }
     if session.native_source_id.is_none()
         && let Some(args) = resume_args(session)?
     {
@@ -109,6 +130,28 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
             main_context,
         },
     )?;
+    if let Some(target) = default_target
+        && spec
+            .env
+            .get(CARGO_TARGET)
+            .is_some_and(|value| value == &target.to_string_lossy())
+    {
+        if isolated_checkout.map(Path::new) != Some(spec.cwd.as_path()) {
+            return Err(ApiError::conflict(
+                "The isolated worktree directory has changed",
+            ));
+        }
+        crate::workspace_io::reject_symlink(&target)?;
+    }
+    if role == Some(AgentRole::Worker) {
+        // A child Tendly server must choose its own state. The worker's MCP
+        // connection uses the URL and session token injected by equip below.
+        let key = "TENDLY_STATE_DIR";
+        spec.env.remove(key);
+        if !spec.env_remove.iter().any(|removed| removed == key) {
+            spec.env_remove.push(key.into());
+        }
+    }
     // Last, so no session environment override can replace the session's own
     // identity with another's.
     crate::agent::equip(state, session, &mut spec)?;
