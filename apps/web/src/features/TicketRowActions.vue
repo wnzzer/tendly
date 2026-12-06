@@ -22,6 +22,11 @@ const props = defineProps<{
   quiet?: boolean;
   /** Said by the pill's tooltip: what happens next. */
   hint?: string;
+  /**
+   * Its worker waits on an approval the row does not show inline: a quiet row
+   * then offers opening the session, where the approval is, as a pill.
+   */
+  approval?: boolean;
 }>();
 const emit = defineEmits<{ act: [id: RowActionId] }>();
 const { t } = useI18n();
@@ -30,15 +35,22 @@ const toggle = ref<HTMLButtonElement>();
 const menu = ref<HTMLElement>();
 const opened = ref(false);
 const PILL: Partial<Record<RowActionId, string>> = { answer: "edit", accept: "check" };
+const APPROVAL: RowAction = { id: "open", label: "Approve…" };
 const pill = computed(() => {
+  if (!props.quiet) return undefined;
   const primary = props.actions.primary;
-  return props.quiet && primary && PILL[primary.id] ? primary : undefined;
+  if (primary && PILL[primary.id]) return primary;
+  const opens = primary?.id === "open" || props.actions.menu.some(action => action.id === "open");
+  return props.approval && opens ? APPROVAL : undefined;
 });
+const pillIcon = computed(() => (pill.value === APPROVAL ? "shield" : PILL[pill.value?.id ?? "open"]));
 const main = computed(() => (props.quiet ? undefined : props.actions.primary));
 const menuActions = computed(() => {
   const primary = props.actions.primary;
-  if (!props.quiet || !primary || pill.value) return props.actions.menu;
-  return [primary, ...props.actions.menu.filter(action => action.id !== primary.id)];
+  const shown = pill.value?.id;
+  const menu = props.actions.menu.filter(action => !props.quiet || action.id !== shown);
+  if (!props.quiet || !primary || primary.id === shown) return menu;
+  return [primary, ...menu.filter(action => action.id !== primary.id)];
 });
 const place = ref<Record<string, string>>({});
 
@@ -105,13 +117,13 @@ function run(action: RowAction) {
     <button
       v-if="pill"
       type="button"
-      :class="['tr-pill', pill.id]"
+      :class="['tr-pill', pill === APPROVAL ? 'approval' : pill.id]"
       :data-action="pill.id"
       :disabled="disabled"
       :title="hint || t(pill.label)"
       @click="emit('act', pill.id)"
     >
-      <Icon :name="PILL[pill.id]!" :size="12" />{{ t(pill.label) }}
+      <Icon :name="pillIcon!" :size="12" />{{ t(pill.label) }}
     </button>
     <span v-if="menuActions.length" class="tr-more">
       <button
@@ -190,6 +202,11 @@ function run(action: RowAction) {
   box-shadow: inset 0 0 0 1px var(--info-line);
   background: var(--info-soft);
   color: var(--info-ink);
+}
+.tr-pill.approval {
+  box-shadow: inset 0 0 0 1px var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
 }
 .tr-pill:hover:not(:disabled) {
   filter: brightness(0.95);

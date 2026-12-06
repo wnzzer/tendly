@@ -392,9 +392,14 @@ function primary(item: AttentionItem) {
 const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { session: !!sessionOf(ticket) });
 /** The one thing a list row still shows as a button: answering or accepting, the person's to do. */
 function rowPill(ticket: Ticket) {
-  const primary = rowActions(ticket).primary;
-  return primary && (primary.id === "answer" || primary.id === "accept") ? primary : undefined;
+  const actions = rowActions(ticket);
+  const primary = actions.primary;
+  if (primary && (primary.id === "answer" || primary.id === "accept")) return primary;
+  const opens = primary?.id === "open" || actions.menu.some(action => action.id === "open");
+  return approvalPill(ticket) && opens ? { id: "open" as const, label: "Approve…" } : undefined;
 }
+/** An approval its row cannot decide inline (no request card below it) is opened in its session. */
+const approvalPill = (ticket: Ticket) => ticketAttention(ticket)?.kind === "approval" && !ticket.approvals?.length;
 /** What the pill leads to, so a stopped worker with a question reads as "answer, and it goes on". */
 function pillHint(ticket: Ticket) {
   const pill = rowPill(ticket);
@@ -402,6 +407,7 @@ function pillHint(ticket: Ticket) {
     return isWorking(ticket)
       ? t("Answer its question")
       : t("Its worker has stopped for your answer; answering resumes it");
+  if (pill?.id === "open") return t("Its worker waits for your approval; open its session to decide");
   return pill?.id === "accept" ? t("Accept the delivered work") : "";
 }
 const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
@@ -1557,6 +1563,7 @@ async function setUp() {
                   />
                   <TicketRowActions
                     quiet
+                    :approval="approvalPill(ticket)"
                     :hint="pillHint(ticket)"
                     :ticket-key="ticket.key"
                     :actions="rowActions(ticket)"

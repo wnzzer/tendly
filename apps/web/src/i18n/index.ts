@@ -863,6 +863,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Answer its question": "回答它的问题",
   "Its worker has stopped for your answer; answering resumes it": "Worker 已停下等你回答；回答后它会继续",
   "Accept the delivered work": "验收交付的成果",
+  "Approve…": "去审批",
+  "Its worker waits for your approval; open its session to decide": "Worker 在等你审批；打开它的会话处理",
   "Worker starting": "Worker 启动中",
   "Worker idle": "Worker 空闲",
   "Worker stopped": "Worker 已停止",

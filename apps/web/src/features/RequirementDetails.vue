@@ -15,6 +15,7 @@ import {
   requirementCancellable,
   segments,
   since,
+  ticketAttention,
   ticketOrder,
   ticketStatus,
   ticketStatusText,
@@ -233,6 +234,12 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               }}</span>
               <TicketRowActions
                 quiet
+                :approval="ticketAttention(ticket)?.kind === 'approval'"
+                :hint="
+                  ticketAttention(ticket)?.kind === 'approval'
+                    ? t('Its worker waits for your approval; open its session to decide')
+                    : ''
+                "
                 :ticket-key="ticket.key"
                 :actions="rowActions(ticket)"
                 :disabled="busy"

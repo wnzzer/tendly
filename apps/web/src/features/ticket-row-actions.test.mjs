@@ -49,3 +49,11 @@ test("elsewhere the main action is still a button", async () => {
   const html = await render({ actions: { primary: open, menu: [cancel] } });
   assert.match(html, /tr-main[^"]*" data-action="open"/);
 });
+
+test("an approval the row cannot decide inline is a pill that opens the session, not also a menu item", async () => {
+  const html = await render({ quiet: true, approval: true, actions: { menu: [open, cancel] } });
+  assert.match(html, /class="tr-pill approval"[^>]*data-action="open"/);
+  assert.match(html, /Approve…/);
+  const plain = await render({ quiet: true, actions: { menu: [open, cancel] } });
+  assert.doesNotMatch(plain, /tr-pill/);
+});
