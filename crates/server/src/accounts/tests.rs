@@ -1096,6 +1096,7 @@ input.once('line', line => {
             limits: agy_view(&account, 80.0, 3600).limits.unwrap(),
             checked_at: "2026-11-30T00:00:00Z".into(),
             source: Some("agy_quota".into()),
+            verified: true,
         },
     );
     let profile = f
@@ -1136,7 +1137,13 @@ input.once('line', line => {
     assert_eq!(signed_in.status, "signed_in");
     assert!(!signed_in.quota_refresh.unwrap().stale);
     let cached = read_usage_cache(&f.state, account.id).unwrap();
-    assert_eq!(cached.checked_at, signed_in.checked_at.unwrap());
+    // The cache records the instant the figures were read; compare instants,
+    // since it is written in RFC 3339 with an explicit offset.
+    let instant = |at: &str| chrono::DateTime::parse_from_rfc3339(at).unwrap();
+    assert_eq!(
+        instant(&cached.checked_at),
+        instant(&signed_in.checked_at.unwrap())
+    );
     assert_eq!(cached.limits.primary.unwrap().used_percent, 25.0);
     assert!(
         crate::endpoint_usability::of(&f.state, &profile)
