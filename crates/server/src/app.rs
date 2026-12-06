@@ -21,6 +21,7 @@ pub(super) struct AppState {
     pub(super) model_catalog: Arc<model_catalog::Revalidating<model_catalog::ModelCatalog>>,
     pub(super) endpoint_health: endpoint_health::Health,
     pub(super) reserve_notices: crate::quota_reserve::Notices,
+    pub(super) disk: crate::disk::Disk,
     pub(super) brain_notices: crate::scheduler::BrainNotices,
     pub(super) accounts: accounts::AccountManager,
     pub(super) security: security::Security,

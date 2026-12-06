@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DiskReclaimSettings from "./DiskReclaimSettings.vue";
 import SlotStepper from "./SlotStepper.vue";
 import {
   endpointLimits,
@@ -282,6 +283,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         </span>
         <SlotStepper reserve />
       </div>
+      <DiskReclaimSettings />
       <details>
         <summary class="preference-row">
           <span

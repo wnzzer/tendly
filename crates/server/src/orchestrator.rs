@@ -2074,6 +2074,14 @@ pub fn routes() -> Router<AppState> {
             get(recent_refs),
         )
         .route(
+            "/api/orchestrator/disk/reclaim",
+            get(crate::disk::preview).post(crate::disk::reclaim_confirmed),
+        )
+        .route(
+            "/api/orchestrator/disk/unmanaged",
+            get(crate::disk::unmanaged),
+        )
+        .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
         )
@@ -2432,6 +2440,14 @@ async fn restart(
         Some(session) => db(state, move |store| store.get_session(session)).await?,
         None => None,
     };
+    if !dispatching && !queue {
+        let paths = crate::disk::worker_paths(state, &ticket).await?;
+        if !crate::disk::admit(state, &ticket, &paths).await {
+            return Err(ApiError::conflict(
+                crate::disk::hold(state, ticket.id).unwrap_or(crate::disk::HOLD),
+            ));
+        }
+    }
     // One worker in a checkout at a time: the last one stops, if it runs.
     if let Some(old) = &previous
         && crate::agent::live(state, old.id)
@@ -2906,6 +2922,10 @@ fn release_check(target: CheckTarget) {
     if let Some(set) = RUNNING_CHECKS.lock().expect("running checks").as_mut() {
         set.remove(&target);
     }
+}
+
+pub(crate) fn ticket_check_running(id: TicketId) -> bool {
+    is_check_running(CheckTarget::Ticket(id))
 }
 
 fn is_check_running(target: CheckTarget) -> bool {
@@ -3886,6 +3906,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
         .map_err(ApiError::internal)?;
     view["native_chats"] = json!(state.chats.load());
     view["slots_in_use"] = slots_in_use(&state).await?;
+    view["disk_readings"] = json!(crate::disk::readings(&state).await?);
     Ok(Json(view))
 }
 

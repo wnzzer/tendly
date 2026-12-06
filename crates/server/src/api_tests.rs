@@ -6,6 +6,7 @@ mod archive_tests;
 mod balance_tests;
 mod canvas_tests;
 mod conversation_tests;
+mod disk_tests;
 mod git_ops_tests;
 mod history_tests;
 mod host_tests;
@@ -100,6 +101,7 @@ impl Fixture {
             model_catalog: model_catalog::catalog_cache(),
             endpoint_health: Default::default(),
             reserve_notices: Default::default(),
+            disk: Default::default(),
             brain_notices: Default::default(),
             security: security::Security::for_test(address, token),
             tailnet: crate::tailscale::Tailnet::disabled(),

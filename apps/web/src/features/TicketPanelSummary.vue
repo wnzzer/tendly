@@ -118,6 +118,7 @@ const endpoints = computed(() => {
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
 });
+const lowDisk = computed(() => schedulerSettings.value.disk_readings?.some(reading => reading.low));
 const native = computed(() => nativeChats(schedulerSettings.value));
 const nativeDetail = computed(() =>
   native.value ? nativeChatDetail(native.value, activity => t(nativeChatActivity(activity))) : "",
@@ -149,6 +150,7 @@ const slotTitle = computed(() =>
           ><em v-if="slots.paused" class="slot-flag">{{ t("Paused") }}</em
           ><em v-else-if="slots.full" class="slot-flag">{{ t("Full") }}</em></span
         >
+        <span v-if="lowDisk" class="disk-warning">{{ t("Low disk space") }}</span>
         <span v-if="native" :title="t('Native chat processes Tendly supervises, of the most it can run at once')"
           >{{ t("Native chats") }} <b>{{ native.running }}/{{ native.limit }}</b></span
         >
@@ -211,6 +213,9 @@ summary {
   border-radius: var(--radius-md);
   cursor: pointer;
   list-style: none;
+}
+.disk-warning {
+  color: var(--warn-ink);
 }
 summary:focus-visible {
   outline: 2px solid var(--focus);
