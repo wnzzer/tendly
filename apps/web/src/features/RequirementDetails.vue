@@ -9,11 +9,13 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
+import TicketStateIcon from "./TicketStateIcon.vue";
 import TicketRowActions from "./TicketRowActions.vue";
 import {
   requirementCancellable,
   segments,
   since,
+  ticketAttention,
   ticketOrder,
   ticketStatus,
   ticketStatusText,
@@ -196,6 +198,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
     </header>
 
     <div ref="body" class="rq-body" @scroll.passive="scrolled = ($event.target as HTMLElement).scrollTop > 0">
+      <slot name="summary" />
       <section v-if="goal" class="rq-sec">
         <p :class="['rq-text', { folded: goalLong && !goalOpen }]">{{ goal }}</p>
         <button v-if="goalLong" type="button" class="rq-more" :aria-expanded="goalOpen" @click="goalOpen = !goalOpen">
@@ -220,16 +223,23 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             @keydown.enter.self="emit('openTicket', ticket.id)"
             @keydown.space.self.prevent="emit('openTicket', ticket.id)"
           >
-            <span :class="['rq-dot', ticketStatus(ticket).tone]" />
+            <TicketStateIcon class="rq-state" :ticket="ticket" />
             <span class="rq-name"
               ><span class="rq-key">{{ ticket.key }}</span
-              >{{ ticket.title }}</span
+              ><span class="rq-title">{{ ticket.title }}</span></span
             >
             <span class="rq-end">
               <span :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]">{{
                 ticketStatusText(ticket, t, now)
               }}</span>
               <TicketRowActions
+                quiet
+                :approval="ticketAttention(ticket)?.kind === 'approval'"
+                :hint="
+                  ticketAttention(ticket)?.kind === 'approval'
+                    ? t('Its worker waits for your approval; open its session to decide')
+                    : ''
+                "
                 :ticket-key="ticket.key"
                 :actions="rowActions(ticket)"
                 :disabled="busy"
@@ -504,7 +514,7 @@ h3 span {
 }
 .rq-row {
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) auto;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
   align-items: center;
   column-gap: var(--space-3);
   row-gap: 1px;
@@ -515,7 +525,16 @@ h3 span {
 }
 .rq-row:hover,
 .rq-row.focus {
+  --badge-ground: color-mix(in srgb, var(--fill), var(--surface));
   background: var(--fill);
+}
+.rq-row .rq-state {
+  grid-row: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+  .rq-row:not(:hover):not(:focus-within):not(.focus) :deep(.tr-end.quiet .tr-more-btn:not([aria-expanded="true"])) {
+    opacity: 0;
+  }
 }
 .rq-row:focus-visible {
   outline: 2px solid var(--focus);
@@ -525,11 +544,17 @@ h3 span {
   opacity: 0.6;
 }
 .rq-name {
-  overflow: hidden;
+  display: flex;
+  min-width: 0;
   white-space: nowrap;
+}
+.rq-title {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 .rq-key {
+  flex: none;
   margin-right: var(--space-2);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -577,24 +602,8 @@ h3 span {
   border-radius: 50%;
   background: var(--faint);
 }
-.rq-row .rq-dot {
-  grid-row: 1;
-}
 .rq-dot.ok {
   background: var(--ok);
-}
-.rq-dot.run {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-.rq-dot.wait {
-  background: var(--warn);
-}
-.rq-dot.ask {
-  background: var(--info);
-}
-.rq-dot.danger {
-  background: var(--danger);
 }
 .rq-checklist {
   display: grid;

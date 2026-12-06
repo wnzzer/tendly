@@ -378,11 +378,10 @@ export const listRequirements = (brainId: string) =>
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,
   ).then(body => body.requirements);
 /** Tokens by ticket id, over every worker session each has had. */
-export const ticketTokens = ref<Record<string, TicketTokens>>({});
-export const refreshTicketTokens = (brainId: string) =>
+export const loadTicketTokens = (brainId: string, since: string) =>
   request<{ tickets: Record<string, TicketTokens> }>(
-    `${base}/usage?brain_session_id=${encodeURIComponent(brainId)}`,
-  ).then(body => (ticketTokens.value = body.tickets));
+    `${base}/usage?brain_session_id=${encodeURIComponent(brainId)}&since=${encodeURIComponent(since)}`,
+  ).then(body => body.tickets);
 export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;
@@ -397,6 +396,9 @@ export interface SchedulerSettings {
   /** Read-only: native chat processes Tendly supervises, and the most it may
    * run at once. The same count a refused start names. Never sent back. */
   native_chats?: NativeChats;
+  /** Read-only: the slots taken now across every super agent, as the
+   * scheduler counts them, and of those how many run on each endpoint. */
+  slots_in_use?: { total: number; by_endpoint: Record<string, number> };
 }
 export interface NativeChats {
   running: number;
@@ -406,9 +408,9 @@ export interface NativeChats {
   /** Registrations the server released because nothing was behind them. */
   released?: number;
 }
-/** Everything but the read-only part: sending `native_chats` back is refused. */
+/** Everything but the read-only parts: sending `native_chats` or `slots_in_use` back is refused. */
 function settingsToSave(settings: SchedulerSettings): SchedulerSettings {
-  const { native_chats: _, ...rest } = settings;
+  const { native_chats: _, slots_in_use: __, ...rest } = settings;
   return rest;
 }
 export const MAX_WORKER_SLOTS = 16;
@@ -466,7 +468,9 @@ export async function updateSchedulerSettings(update: (current: SchedulerSetting
   ++settingsRevision;
   try {
     const current = await getSettings();
-    schedulerSettings.value = await saveSettings({ ...current, ...update(current) });
+    const saved = await saveSettings({ ...current, ...update(current) });
+    // The answer to a save carries only what was saved; the counts read just before stay shown.
+    schedulerSettings.value = { ...saved, native_chats: current.native_chats, slots_in_use: current.slots_in_use };
   } finally {
     schedulerSaving.value = false;
   }

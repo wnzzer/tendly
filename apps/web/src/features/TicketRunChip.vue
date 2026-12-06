@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "../i18n";
 import type { Ticket } from "./orchestrator";
-import { elapsedText, formatTokens, ticketRun, ticketTokensText, type TicketTokens } from "./ticket-run";
+import { elapsedText, formatTokens, ticketRun, ticketTokensText, tokensReason, type TicketTokens } from "./ticket-run";
 
 /**
  * Whether a ticket's worker is running, and what it has spent: the top-right
@@ -11,7 +11,16 @@ import { elapsedText, formatTokens, ticketRun, ticketTokensText, type TicketToke
  * tokens are what its clients reported across every worker the ticket has had.
  * A count no client reported shows "—" and says why; nothing is estimated.
  */
-const props = defineProps<{ ticket: Ticket; tokens?: TicketTokens; compact?: boolean }>();
+const props = withDefaults(
+  defineProps<{
+    ticket: Ticket;
+    tokens?: TicketTokens;
+    compact?: boolean;
+    /** Its own dot; a row whose icon already carries the state leaves it out. */
+    dot?: boolean;
+  }>(),
+  { dot: true },
+);
 const { t } = useI18n();
 
 const run = computed(() => ticketRun(props.ticket));
@@ -58,10 +67,7 @@ const tokenTitle = computed(() => {
   const view = spent.value;
   const tokens = props.tokens;
   if (!view || !tokens) return "";
-  const reason =
-    view.reason === "terminal_session"
-      ? t("a terminal-mode worker, whose client reports no token counts")
-      : t("a worker whose client has not reported a finished turn yet");
+  const reason = t(tokensReason(view.reason));
   if (!tokens.available) return t("Tokens unavailable: {reason}", { reason });
   const base = t("Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} worker session(s)", {
     input: formatTokens(tokens.input),
@@ -73,6 +79,13 @@ const tokenTitle = computed(() => {
     ? `${base} · ${t("Excludes {n} session(s) with no count: {reason}", { n: tokens.unmeasured.length, reason })}`
     : base;
 });
+/**
+ * A list row says only what moves and what was counted: the turn in progress
+ * and a real sum. A worker between turns is the icon's to say, and a count no
+ * client reported is left out (the row's tooltip says why) rather than a dash.
+ */
+const showRun = computed(() => !!run.value && (!props.compact || run.value.kind === "working"));
+const showTokens = computed(() => !!spent.value && (!props.compact || !!props.tokens?.available));
 const label = computed(() =>
   [run.value && [what.value, elapsed.value].filter(Boolean).join(" · "), tokenTitle.value].filter(Boolean).join(" — "),
 );
@@ -80,18 +93,18 @@ const label = computed(() =>
 
 <template>
   <span
-    v-if="run || spent"
+    v-if="showRun || showTokens"
     :class="['run-chip', run?.kind, { compact }]"
     role="group"
     :aria-label="label"
     :title="label"
   >
-    <template v-if="run">
-      <i class="run-dot" aria-hidden="true" />
+    <template v-if="showRun">
+      <i v-if="dot" class="run-dot" aria-hidden="true" />
       <span class="run-what" aria-hidden="true">{{ what }}</span>
       <span v-if="elapsed" class="run-time" aria-hidden="true">{{ elapsed }}</span>
     </template>
-    <span v-if="spent" class="run-tokens" aria-hidden="true"
+    <span v-if="showTokens && spent" class="run-tokens" aria-hidden="true"
       >{{ spent.text }}{{ spent.partial ? "+" : "" }}<small>{{ t("tok") }}</small></span
     >
   </span>

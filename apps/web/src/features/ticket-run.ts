@@ -13,6 +13,7 @@ export interface TicketTokens {
   output: number;
   cached: number;
   total: number;
+  today?: { since: string; available: boolean; total: number; undated: number };
   sessions: number;
   measured_sessions: number;
   unmeasured: { session_id: string; provider: string; reason: "terminal_session" | "no_turn_reported" }[];
@@ -82,6 +83,13 @@ export function ticketRun(ticket: Ticket): TicketRun | undefined {
 export function runChipSaysRunning(ticket: Ticket): boolean {
   const kind = ticketRun(ticket)?.kind;
   return kind === "working" || kind === "starting";
+}
+
+/** Why a ticket's tokens are missing or partial, as an English sentence to translate. */
+export function tokensReason(reason: TokensText["reason"]): string {
+  return reason === "terminal_session"
+    ? "a terminal-mode worker, whose client reports no token counts"
+    : "a worker whose client has not reported a finished turn yet";
 }
 
 export interface TokensText {

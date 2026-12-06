@@ -8,13 +8,15 @@
 import { SESSION_ACTIONS } from "./session-actions-context";
 import TicketDetails from "./TicketDetails.vue";
 import TicketRunChip from "./TicketRunChip.vue";
+import TicketPanelSummary from "./TicketPanelSummary.vue";
+import type { TicketTokens } from "./ticket-run";
+import TicketStateIcon from "./TicketStateIcon.vue";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
-import SlotStepper from "./SlotStepper.vue";
 import Icon from "./Icon.vue";
 import AcceptanceCondition from "./AcceptanceCondition.vue";
 import TicketAcceptanceButton from "./TicketAcceptanceButton.vue";
@@ -24,7 +26,7 @@ import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
 import { permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
-import { runChipSaysRunning } from "./ticket-run";
+import { runChipSaysRunning, tokensReason } from "./ticket-run";
 import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
 import { agentClient, providerLabel } from "./clients";
@@ -45,15 +47,11 @@ import {
   hasAutoChecks,
   hasFailedChecks,
   isAcceptanceRunning,
-  nativeChatActivity,
-  nativeChatDetail,
-  nativeChats,
   oneLine,
   recheckRequirement,
   recheckTicket,
   refreshSchedulerSettings,
-  refreshTicketTokens,
-  ticketTokens,
+  loadTicketTokens,
   schedulerSettings as settings,
   schedulerReady,
   schedulerSaving,
@@ -137,15 +135,6 @@ const sessionActions = inject(SESSION_ACTIONS);
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
 const views = ref<RequirementView[]>([]);
 
-const slots = computed(() => settings.value.slots);
-const slotMarkers = computed(() => Math.min(slots.value, 8));
-/** Native chat processes the server supervises: the count a refused start names. */
-const nativeChatLoad = computed(() => nativeChats(settings.value));
-const nativeChatNote = computed(() => {
-  const load = nativeChatLoad.value;
-  const detail = load ? nativeChatDetail(load, activity => t(nativeChatActivity(activity))) : "";
-  return detail ? `${t("Native chats")} — ${detail}` : t("Native chats");
-});
 const paused = computed(() => !!settings.value.paused);
 /** Stop starting new workers, or start again; running ones are left alone. */
 function togglePause() {
@@ -157,12 +146,18 @@ const now = ref(Date.now());
 /** The requirement whose details (what is left, its conditions) the drawer shows; none until asked. */
 const detailId = ref<string | undefined>(props.requirementId);
 const detailTicketId = ref<string | undefined>(props.ticketId);
+/** Under way, but every ticket it had was cancelled: nothing left to watch, so it waits with the finished. */
+const settled = (view: RequirementView) =>
+  view.requirement.status === "active" &&
+  view.tickets.length > 0 &&
+  view.tickets.every(ticket => ticket.stage === "cancelled");
 const open = computed(() =>
   views.value.filter(
     view =>
-      view.requirement.status === "draft" ||
-      view.requirement.status === "active" ||
-      view.tickets.some(workingAfterDelivery),
+      (view.requirement.status === "draft" ||
+        view.requirement.status === "active" ||
+        view.tickets.some(workingAfterDelivery)) &&
+      !settled(view),
   ),
 );
 const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
@@ -187,9 +182,6 @@ const waiting = computed(() =>
       : views.value.some(view => view.requirement.id === item.requirement.id && view.tickets.some(matchesWorkspace)),
   ),
 );
-const running = computed(() =>
-  views.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
-);
 const ticketCount = computed(() => open.value.reduce((sum, view) => sum + view.progress.tickets, 0));
 /** Tickets that read as running in the drawer: the same ones its "Running" filter lists. */
 const runningCount = computed(() =>
@@ -200,18 +192,30 @@ let timer: ReturnType<typeof setInterval> | undefined;
 let refreshRevision = 0;
 const TOKENS_EVERY = 12_000;
 let tokensAt = 0;
+let tokensRevision = 0;
+const ticketTokens = ref<Record<string, TicketTokens>>({});
 async function refresh() {
-  if (!props.brainSessionId) return;
+  const brain = props.brainSessionId;
+  if (!brain) return;
   const revision = ++refreshRevision;
   try {
-    const next = await listRequirements(props.brainSessionId);
+    const next = await listRequirements(brain);
     if (revision !== refreshRevision) return;
     views.value = next;
     loadError.value = "";
     // Token sums read each worker's whole history, so they are asked for less often than the ledger moves.
     if (Date.now() - tokensAt >= TOKENS_EVERY) {
       tokensAt = Date.now();
-      void refreshTicketTokens(props.brainSessionId).catch(() => undefined);
+      const tokenRequest = ++tokensRevision;
+      const midnight = new Date(tokensAt);
+      midnight.setHours(0, 0, 0, 0);
+      void loadTicketTokens(brain, midnight.toISOString())
+        .then(tokens => {
+          if (tokenRequest === tokensRevision) ticketTokens.value = tokens;
+        })
+        .catch(() => {
+          if (tokenRequest === tokensRevision) ticketTokens.value = {};
+        });
     }
     void listEndpointHolds()
       .then(holds => (endpointHolds.value = holds))
@@ -236,6 +240,9 @@ watch(
   () => props.brainSessionId,
   () => {
     tokensAt = 0;
+    ++tokensRevision;
+    ++refreshRevision;
+    views.value = [];
     ticketTokens.value = {};
     void refresh();
   },
@@ -383,6 +390,26 @@ function primary(item: AttentionItem) {
 // A row's one main action and its menu follow the ticket's state; the same
 // ones in the drawer, on the requirement's page and in the waiting list.
 const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { session: !!sessionOf(ticket) });
+/** The one thing a list row still shows as a button: answering or accepting, the person's to do. */
+function rowPill(ticket: Ticket) {
+  const actions = rowActions(ticket);
+  const primary = actions.primary;
+  if (primary && (primary.id === "answer" || primary.id === "accept")) return primary;
+  const opens = primary?.id === "open" || actions.menu.some(action => action.id === "open");
+  return approvalPill(ticket) && opens ? { id: "open" as const, label: "Approve…" } : undefined;
+}
+/** An approval its row cannot decide inline (no request card below it) is opened in its session. */
+const approvalPill = (ticket: Ticket) => ticketAttention(ticket)?.kind === "approval" && !ticket.approvals?.length;
+/** What the pill leads to, so a stopped worker with a question reads as "answer, and it goes on". */
+function pillHint(ticket: Ticket) {
+  const pill = rowPill(ticket);
+  if (pill?.id === "answer")
+    return isWorking(ticket)
+      ? t("Answer its question")
+      : t("Its worker has stopped for your answer; answering resumes it");
+  if (pill?.id === "open") return t("Its worker waits for your approval; open its session to decide");
+  return pill?.id === "accept" ? t("Accept the delivered work") : "";
+}
 const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
 type Place = "drawer" | "att" | "req";
 /** Where a row opened its one line to answer, nudge or move a ticket, if one is open. */
@@ -657,6 +684,15 @@ const ticketTip = (ticket: Ticket) =>
   ]
     .filter(Boolean)
     .join("\n");
+/** The row's hover, and why its tokens are not shown when no client counted them. */
+function rowTip(ticket: Ticket) {
+  const spent = ticketTokens.value[ticket.id];
+  const missing =
+    spent && !spent.available
+      ? t("Tokens unavailable: {reason}", { reason: t(tokensReason(spent.unmeasured[0]?.reason)) })
+      : "";
+  return [ticketTip(ticket), missing].filter(Boolean).join("\n");
+}
 /** A cancelled ticket's worker is stopped; where the work it left stays. */
 function cancelledNote(ticket: Ticket) {
   if (ticket.stage !== "cancelled" || !ticket.session_id) return "";
@@ -767,30 +803,6 @@ const drawerScope = computed(() =>
     .filter(Boolean)
     .join(" · "),
 );
-const slotEditor = ref<HTMLElement>();
-const slotToggle = ref<HTMLButtonElement>();
-const slotEditorOpen = ref(false);
-
-function dismissSlotEditor(event: MouseEvent) {
-  const target = event.target;
-  if (!(target instanceof Node) || slotToggle.value?.contains(target) || slotEditor.value?.contains(target)) return;
-  slotEditorOpen.value = false;
-}
-
-function closeSlotEditor() {
-  slotEditorOpen.value = false;
-  slotToggle.value?.focus();
-}
-
-watch(slotEditorOpen, (open, _, onCleanup) => {
-  if (!open) return;
-  document.addEventListener("click", dismissSlotEditor, true);
-  onCleanup(() => document.removeEventListener("click", dismissSlotEditor, true));
-});
-watch(drawerOpen, open => {
-  if (!open) slotEditorOpen.value = false;
-});
-
 const toastAnchor = ref<HTMLElement>();
 const layer = inject(ticketToastTarget, undefined);
 watch(toastAnchor, node => {
@@ -1401,33 +1413,6 @@ async function setUp() {
               </template>
               <span class="dh-gap" />
               <button
-                ref="slotToggle"
-                type="button"
-                role="menuitem"
-                class="slot-toggle"
-                :title="t('Worker sessions running at once; your own sessions do not count')"
-                :aria-expanded="slotEditorOpen"
-                @click="slotEditorOpen = !slotEditorOpen"
-                @keydown.esc.stop="closeSlotEditor"
-              >
-                <span class="dh-check" />{{ t("Running at once") }}<span class="dh-n">{{ running }}/{{ slots }}</span>
-              </button>
-              <div v-if="slotEditorOpen" ref="slotEditor" class="slot-inline" @keydown.esc.stop="closeSlotEditor">
-                <SlotStepper />
-                <RouterLink class="slot-more" to="/settings/preferences#super-agent" :aria-label="t('More settings')">
-                  {{ t("More options") }} <Icon name="chevron" :size="12" />
-                </RouterLink>
-              </div>
-              <span
-                v-if="nativeChatLoad"
-                class="dh-stat"
-                role="menuitem"
-                aria-disabled="true"
-                :title="t('Native chat processes Tendly supervises, of the most it can run at once')"
-                >{{ nativeChatNote
-                }}<span class="dh-n">{{ nativeChatLoad.running }}/{{ nativeChatLoad.limit }}</span></span
-              >
-              <button
                 type="button"
                 role="menuitem"
                 :disabled="busy === 'pause' || schedulerSaving || !schedulerReady"
@@ -1453,6 +1438,13 @@ async function setUp() {
           </button>
         </header>
 
+        <TicketPanelSummary
+          v-if="brainSessionId"
+          :tickets="allTickets"
+          :tokens="ticketTokens"
+          :now="now"
+          :profiles="profiles"
+        />
         <div ref="drawerScroll" class="drawer-scroll">
           <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
@@ -1528,7 +1520,7 @@ async function setUp() {
             />
             <template v-if="view.requirement.status !== 'draft' && !collapsed.has(view.requirement.id)">
               <template v-for="ticket in rows(view)" :key="ticket.id">
-                <!-- A ticket is one line: its state's dot, its title, and a word or its one action. -->
+                <!-- A ticket is one line: its worker's icon with the stage as a badge, its title, and a word or its one action. -->
                 <div
                   :data-ticket="ticket.id"
                   :class="[
@@ -1544,20 +1536,22 @@ async function setUp() {
                     role="button"
                     tabindex="0"
                     class="tr openable"
-                    :title="ticketTip(ticket)"
+                    :title="rowTip(ticket)"
                     @click="showTicket(ticket.id)"
                     @keydown.enter.self="showTicket(ticket.id)"
                     @keydown.space.self.prevent="showTicket(ticket.id)"
                   >
-                    <span :class="['dt', ticketStatus(ticket).tone]" />
+                    <TicketStateIcon class="dt-icon" :ticket="ticket" :size="14" />
                     <span class="nm"
                       ><span class="tr-key">{{ ticket.key }}</span
-                      >{{ ticket.title }}</span
+                      ><span class="tr-title">{{ ticket.title }}</span></span
                     >
                     <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
                          reports the turn itself, so when it is saying the worker is on one the word
                          would repeat it and stands down (ACT-DES §7.4). -->
-                    <span v-if="!runChipSaysRunning(ticket)" class="tr-st">{{ ticketStatusText(ticket, t, now) }}</span>
+                    <span v-if="!runChipSaysRunning(ticket) && !rowPill(ticket)" class="tr-st">{{
+                      ticketStatusText(ticket, t, now)
+                    }}</span>
                   </div>
                   <input
                     v-if="reachable(ticket)"
@@ -1568,6 +1562,9 @@ async function setUp() {
                     @change="pick(ticket, ($event.target as HTMLInputElement).checked)"
                   />
                   <TicketRowActions
+                    quiet
+                    :approval="approvalPill(ticket)"
+                    :hint="pillHint(ticket)"
                     :ticket-key="ticket.key"
                     :actions="rowActions(ticket)"
                     :disabled="!!busy"
@@ -1576,7 +1573,7 @@ async function setUp() {
                     <!-- The badge slot picks up whatever the chip found: the activity of a running
                          worker and what the ticket has spent, the one answer to both rows. -->
                     <template #badge>
-                      <TicketRunChip compact :ticket="ticket" :tokens="ticketTokens[ticket.id]" />
+                      <TicketRunChip compact :dot="false" :ticket="ticket" :tokens="ticketTokens[ticket.id]" />
                     </template>
                   </TicketRowActions>
                 </div>
@@ -1631,7 +1628,13 @@ async function setUp() {
               <button type="button" class="tr openable" @click="showDetail(view.requirement.id)">
                 <span :class="['dt', view.requirement.status === 'done' ? 'ok' : 'idle']" />
                 <span class="nm">{{ view.requirement.title }}</span>
-                <span class="tr-st">{{ view.requirement.status === "done" ? t("Done") : t("Cancelled") }}</span>
+                <span class="tr-st">{{
+                  view.requirement.status === "done"
+                    ? t("Done")
+                    : settled(view)
+                      ? t("All tickets cancelled")
+                      : t("Cancelled")
+                }}</span>
               </button>
             </div>
           </details>
@@ -1691,6 +1694,9 @@ async function setUp() {
       @approve="act(`approve:${selected.requirement.id}`, () => approveRequirement(selected!.requirement.id))"
       @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
     >
+      <template #summary>
+        <TicketPanelSummary :tickets="allTickets" :tokens="ticketTokens" :now="now" :profiles="profiles" />
+      </template>
       <template #acceptance>
         <AcceptanceCondition
           v-for="(condition, index) in selected.requirement.acceptance"
@@ -1707,6 +1713,7 @@ async function setUp() {
     </RequirementDetails>
     <TicketDetails
       v-if="ticketDetail"
+      :tokens="ticketTokens[ticketDetail.id]"
       :key="`${ticketDetail.id}:${restartingTicket}`"
       :ticket="ticketDetail"
       :profiles="profiles"
@@ -2304,6 +2311,7 @@ async function setUp() {
 }
 /* drawer */
 .orch-drawer {
+  --badge-ground: var(--sunken);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -2881,36 +2889,6 @@ async function setUp() {
   margin: var(--space-1) var(--space-2);
   background: var(--line);
 }
-/* A number the panel shows, not a choice: the native-chat count beside the slots. */
-.dh-stat {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: 32px;
-  padding: 0 var(--space-3) 0 var(--space-2);
-  color: var(--faint);
-  font-size: var(--text-sm);
-  white-space: nowrap;
-}
-.slot-inline {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-1) var(--space-2) var(--space-2) 29px;
-  color: var(--muted);
-  font-size: var(--text-xs);
-}
-.slot-more {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-  color: var(--muted);
-  text-decoration: none;
-}
-.slot-more:hover {
-  color: var(--ink);
-}
 .drawer-scroll {
   padding: var(--space-1) var(--space-3) var(--space-5);
 }
@@ -3007,26 +2985,45 @@ async function setUp() {
   gap: 0;
 }
 .tr {
-  grid-template-columns: 8px minmax(0, 1fr) auto;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 0 10px;
+  gap: 0 var(--space-2);
   min-height: 32px;
-  padding: 0 var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-1);
 }
 @media (hover: hover) {
   .tr.openable:hover {
+    --badge-ground: color-mix(in srgb, var(--fill), var(--sunken));
     background: var(--fill);
   }
 }
 .tr .dt {
+  justify-self: center;
   width: 8px;
   height: 8px;
 }
 .tr .nm {
   grid-column: 2;
 }
+/* The key is how a ticket is named, so it stays whole; the title gives way. */
+.tr .nm {
+  display: flex;
+  min-width: 0;
+}
 .tr-key {
+  flex: none;
   color: var(--faint);
+}
+.tr-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* "⋯" shows on the row under the pointer or holding focus; a touch screen always shows it. */
+@media (hover: hover) and (pointer: fine) {
+  .tr-line:not(:hover):not(:focus-within) :deep(.tr-end.quiet .tr-more-btn:not([aria-expanded="true"])) {
+    opacity: 0;
+  }
 }
 .tr-st {
   max-width: 10em;
@@ -3063,7 +3060,7 @@ async function setUp() {
 .tr-pick {
   position: absolute;
   top: 50%;
-  left: 5px;
+  left: 4px;
   width: 14px;
   height: 14px;
   margin: 0;
@@ -3079,13 +3076,13 @@ async function setUp() {
   .tr-line:hover .tr-pick {
     opacity: 1;
   }
-  .tr-line:hover:has(.tr-pick) .dt {
+  .tr-line:hover:has(.tr-pick) .dt-icon {
     visibility: hidden;
   }
 }
-.tr-line.picking:has(.tr-pick) .dt,
-.tr-line:has(.tr-pick:checked) .dt,
-.tr-line:has(.tr-pick:focus-visible) .dt {
+.tr-line.picking:has(.tr-pick) .dt-icon,
+.tr-line:has(.tr-pick:checked) .dt-icon,
+.tr-line:has(.tr-pick:focus-visible) .dt-icon {
   visibility: hidden;
 }
 .narrow .tr {

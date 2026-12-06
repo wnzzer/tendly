@@ -17,15 +17,16 @@ import {
   ticketAttention,
   ticketStatus,
   ticketStatusText,
-  ticketTokens,
   type Ticket,
   type TicketConfiguration,
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
+import type { TicketTokens } from "./ticket-run";
 import TicketRunChip from "./TicketRunChip.vue";
 
 const props = defineProps<{
   ticket: Ticket;
+  tokens?: TicketTokens;
   profiles: readonly EndpointProfile[];
   destinations: readonly EndpointProfile[];
   restarting: boolean;
@@ -265,7 +266,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
     <header :class="['td-head', { scrolled }]">
       <div class="td-bar">
         <span class="td-key">{{ ticket.key }}</span>
-        <TicketRunChip class="td-run" :ticket="ticket" :tokens="ticketTokens[ticket.id]" />
+        <TicketRunChip class="td-run" :ticket="ticket" :tokens="tokens" />
         <span class="td-tools">
           <button
             v-if="ticket.session_id"

@@ -5,18 +5,53 @@
  * the run's activity; the main action follows the ticket's state; the menu
  * holds the few others, cancelling last.
  */
-import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import type { RowAction, RowActionId, RowActions } from "./orchestrator";
 import { useI18n } from "../i18n";
 
-const props = defineProps<{ ticketKey: string; actions: RowActions; disabled?: boolean }>();
+const props = defineProps<{
+  ticketKey: string;
+  actions: RowActions;
+  disabled?: boolean;
+  /**
+   * A list row: only what the person must do (answer, accept) stays out, as a
+   * small pill; any other main action joins the top of the menu, since the row
+   * itself opens the ticket.
+   */
+  quiet?: boolean;
+  /** Said by the pill's tooltip: what happens next. */
+  hint?: string;
+  /**
+   * Its worker waits on an approval the row does not show inline: a quiet row
+   * then offers opening the session, where the approval is, as a pill.
+   */
+  approval?: boolean;
+}>();
 const emit = defineEmits<{ act: [id: RowActionId] }>();
 const { t } = useI18n();
 const root = ref<HTMLElement>();
 const toggle = ref<HTMLButtonElement>();
 const menu = ref<HTMLElement>();
 const opened = ref(false);
+const PILL: Partial<Record<RowActionId, string>> = { answer: "edit", accept: "check" };
+const APPROVAL: RowAction = { id: "open", label: "Approve…" };
+const pill = computed(() => {
+  if (!props.quiet) return undefined;
+  const primary = props.actions.primary;
+  if (primary && PILL[primary.id]) return primary;
+  const opens = primary?.id === "open" || props.actions.menu.some(action => action.id === "open");
+  return props.approval && opens ? APPROVAL : undefined;
+});
+const pillIcon = computed(() => (pill.value === APPROVAL ? "shield" : PILL[pill.value?.id ?? "open"]));
+const main = computed(() => (props.quiet ? undefined : props.actions.primary));
+const menuActions = computed(() => {
+  const primary = props.actions.primary;
+  const shown = pill.value?.id;
+  const menu = props.actions.menu.filter(action => !props.quiet || action.id !== shown);
+  if (!props.quiet || !primary || primary.id === shown) return menu;
+  return [primary, ...menu.filter(action => action.id !== primary.id)];
+});
 const place = ref<Record<string, string>>({});
 
 /** Fixed, so the drawer's scrolling area never clips it; it opens upward near the bottom edge. */
@@ -67,19 +102,30 @@ function run(action: RowAction) {
 </script>
 
 <template>
-  <span ref="root" class="tr-end" @click.stop>
+  <span ref="root" :class="['tr-end', { quiet }]" @click.stop>
     <slot name="badge" />
     <button
-      v-if="actions.primary"
+      v-if="main"
       type="button"
-      :class="['small-button', 'tr-main', { primary: actions.primary.id === 'accept' }]"
-      :data-action="actions.primary.id"
+      :class="['small-button', 'tr-main', { primary: main.id === 'accept' }]"
+      :data-action="main.id"
       :disabled="disabled"
-      @click="emit('act', actions.primary.id)"
+      @click="emit('act', main.id)"
     >
-      {{ t(actions.primary.label) }}
+      {{ t(main.label) }}
     </button>
-    <span v-if="actions.menu.length" class="tr-more">
+    <button
+      v-if="pill"
+      type="button"
+      :class="['tr-pill', pill === APPROVAL ? 'approval' : pill.id]"
+      :data-action="pill.id"
+      :disabled="disabled"
+      :title="hint || t(pill.label)"
+      @click="emit('act', pill.id)"
+    >
+      <Icon :name="pillIcon!" :size="12" />{{ t(pill.label) }}
+    </button>
+    <span v-if="menuActions.length" class="tr-more">
       <button
         ref="toggle"
         type="button"
@@ -94,7 +140,7 @@ function run(action: RowAction) {
       </button>
       <div v-if="opened" ref="menu" class="tr-menu" role="menu" :style="place">
         <button
-          v-for="action in actions.menu"
+          v-for="action in menuActions"
           :key="action.id"
           type="button"
           role="menuitem"
@@ -133,6 +179,46 @@ function run(action: RowAction) {
 }
 .tr-main.primary {
   border-color: var(--accent);
+}
+.tr-pill {
+  --icon-color: currentColor;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 22px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: var(--radius-full);
+  box-shadow: inset 0 0 0 1px var(--accent-line, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tr-pill.answer {
+  box-shadow: inset 0 0 0 1px var(--info-line);
+  background: var(--info-soft);
+  color: var(--info-ink);
+}
+.tr-pill.approval {
+  box-shadow: inset 0 0 0 1px var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.tr-pill:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+.tr-pill:focus-visible,
+.tr-more-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.tr-pill:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .tr-more {
   position: relative;
@@ -193,6 +279,10 @@ function run(action: RowAction) {
 @media (pointer: coarse), (max-width: 600px) {
   .tr-main {
     min-height: 34px;
+  }
+  .tr-pill {
+    min-height: 30px;
+    padding: 0 10px 0 8px;
   }
   .tr-more-btn {
     width: 34px;
