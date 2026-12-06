@@ -235,6 +235,7 @@ enum Then {
     },
     /// One of the settings a turn waits on; the next, then the turn.
     Step {
+        method: &'static str,
         turn: usize,
         content: String,
         rest: Vec<(&'static str, Value)>,
@@ -245,6 +246,8 @@ enum Then {
     },
     /// A setting changed between turns.
     Setting,
+    /// Restore the brain's permission mode after an unsolicited mode change.
+    RestoreBrainMode,
 }
 
 /// How a permission request is answered: agy's request id, and the option
@@ -349,6 +352,7 @@ impl Gemini {
             }
             if let Some(mode) = current(options, "mode").as_deref().and_then(tendly_mode)
                 && !self.pending_mode
+                && !self.gated_brain
                 && self.mode.as_deref() != Some("danger")
             {
                 self.mode = Some(mode.to_owned());
@@ -405,6 +409,12 @@ impl Gemini {
         self.full_trust = init.full_trust;
         self.read_only_review = init.read_only_review;
         self.gated_brain = init.gated_brain;
+        if self.gated_brain && self.tools_server.is_empty() {
+            self.core
+                .raw_error("Antigravity cannot start as the super agent without Tendly MCP tools.");
+            self.shutdown();
+            return;
+        }
         self.model = self.launch.model.clone();
         self.effort = self.launch.effort.clone();
         self.pending_model = self.model.is_some() || self.effort.is_some();
@@ -604,6 +614,7 @@ impl Gemini {
             method,
             params,
             Then::Step {
+                method,
                 turn,
                 content,
                 rest,
@@ -944,12 +955,16 @@ impl Gemini {
                 self.prepare(turn, content);
             }
             Then::Step {
+                method,
                 turn,
                 content,
                 rest,
             } => {
                 match result {
                     Ok(result) => self.adopt(&result),
+                    Err(message) if self.gated_brain && method == "session/set_mode" => {
+                        return self.brain_mode_failed(&message);
+                    }
                     Err(message) => self.core.error(&message),
                 }
                 self.step(turn, content, rest);
@@ -982,10 +997,13 @@ impl Gemini {
                 }
                 self.continue_deferred();
             }
-            Then::Setting => match result {
+            setting @ (Then::Setting | Then::RestoreBrainMode) => match result {
                 Ok(result) => {
                     self.adopt(&result);
                     self.report();
+                }
+                Err(message) if matches!(setting, Then::RestoreBrainMode) => {
+                    self.brain_mode_failed(&message);
                 }
                 Err(message) => self.core.error(&message),
             },
@@ -1212,10 +1230,16 @@ impl Gemini {
             self.rpc(
                 "session/set_mode",
                 json!({"sessionId": session, "modeId": "default"}),
-                Then::Setting,
+                Then::RestoreBrainMode,
                 false,
             );
         }
+    }
+
+    fn brain_mode_failed(&mut self, message: &str) {
+        self.fatal(&format!(
+            "Antigravity could not enforce the super agent's default permission mode. The session was stopped. {message}"
+        ));
     }
 
     /// The brain's answer to what agy asks: Tendly's own tools are allowed,
