@@ -1184,8 +1184,7 @@ async fn dispatch_review(
                 Err(error) => Err(error.message),
             }
         } else {
-            let load = state.chats.load();
-            if load.running >= load.limit {
+            if let Err(load) = crate::conversations::admit_chat(state) {
                 reasons.push(format!(
                     "native chat slots are full ({}/{} running: {})",
                     load.running,

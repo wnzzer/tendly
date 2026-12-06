@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
-import { createSSRApp } from "vue";
+import { createSSRApp, h } from "vue";
 import { renderToString } from "vue/server-renderer";
 
-let server, Summary, orchestrator;
+let server, Summary, Popover, orchestrator;
 before(async () => {
   server = await createServer({
     configFile: false,
@@ -17,6 +17,7 @@ before(async () => {
     optimizeDeps: { noDiscovery: true },
   });
   Summary = (await server.ssrLoadModule("/src/features/TicketPanelSummary.vue")).default;
+  Popover = (await server.ssrLoadModule("/src/features/TicketSlotsPopover.vue")).default;
   orchestrator = await server.ssrLoadModule("/src/features/orchestrator.ts");
   (await server.ssrLoadModule("/src/i18n/index.ts")).useI18n().setLocale("en");
 });
@@ -48,22 +49,27 @@ const tokens = (total, today, changes) => ({
   unmeasured: [],
   ...changes,
 });
-const render = props => {
-  const app = createSSRApp(Summary, { now, ...props });
+const mount = (component, props) => {
+  const app = createSSRApp(component, props);
   app.component("RouterLink", {
     props: ["to"],
     setup:
       (_, { slots }) =>
       () =>
-        slots.default?.(),
+        h("a", null, slots.default?.()),
   });
   return renderToString(app);
 };
+const render = props => mount(Summary, { now, ...props });
 const settle = settings => {
   orchestrator.schedulerSettings.value = settings;
   orchestrator.schedulerReady.value = true;
 };
-const text = html => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+const text = html =>
+  html
+    .replace(/<!--.*?-->/g, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ");
 
 test("it counts the workers in a turn and names only the tool each is calling", async () => {
   const html = await render({
@@ -76,20 +82,23 @@ test("it counts the workers in a turn and names only the tool each is calling", 
     tokens: { a: tokens(2_000, 500), b: tokens(1_000, 1_000), c: tokens(0, 0) },
   });
   const words = text(html);
-  assert.match(words, /Active workers 2 /);
-  assert.match(words, /A Ticket a Bash/);
-  assert.match(words, /B Ticket b —/);
+  assert.match(words, / 2 Active workers /);
+  assert.match(words, / A Bash /);
+  assert.match(words, / B — /);
   assert.doesNotMatch(words, /Edit/);
   // d has a worker but no report yet, so both sums say they are incomplete.
-  assert.match(words, /Total tokens 3k\+/);
+  assert.match(words, / 3k\+ tok /);
   assert.match(words, /Today 1\.5k\+/);
 });
 
-test("with nothing reported it shows a dash, not an estimate", async () => {
-  const words = text(await render({ tickets: [ticket("a")], tokens: {} }));
-  assert.match(words, /Total tokens — /);
-  assert.match(words, /Today — /);
-  assert.match(words, /No active workers/);
+test("with nothing reported it leaves the sums and the empty state out, and estimates nothing", async () => {
+  const html = await render({ tickets: [ticket("a")], tokens: {} });
+  const words = text(html);
+  assert.match(words, / 0 Active workers /);
+  assert.doesNotMatch(words, /tok|Today|—\s*$/);
+  assert.doesNotMatch(words, /No active workers/);
+  // No worker in a turn: no list of tools, not an empty one.
+  assert.doesNotMatch(html, /class="tools"/);
 });
 
 test("a day counted from another midnight is not passed off as today", async () => {
@@ -97,11 +106,11 @@ test("a day counted from another midnight is not passed off as today", async () 
     today: { since: new Date(2026, 11, 5).toISOString(), available: true, total: 800, undated: 0 },
   });
   const words = text(await render({ tickets: [ticket("a")], tokens: { a: stale } }));
-  assert.match(words, /Total tokens 800 /);
-  assert.match(words, /Today — /);
+  assert.match(words, / 800 tok /);
+  assert.doesNotMatch(words, /Today/);
 });
 
-test("slots show what the scheduler counts, each endpoint's limit and the native processes", async () => {
+test("the line is one row of text with no card around it, and the details stay out of it", async () => {
   const endpoint = "11111111-2222-3333-4444-555555555555";
   settle({
     slots: 2,
@@ -109,13 +118,61 @@ test("slots show what the scheduler counts, each endpoint's limit and the native
     slots_in_use: { total: 2, by_endpoint: { [endpoint]: 1 } },
     native_chats: { running: 5, limit: 32, activity: { working: 2, idle: 3 } },
   });
-  const words = text(
-    await render({ tickets: [ticket("a")], tokens: {}, profiles: [{ id: endpoint, name: "Claude max" }] }),
-  );
+  const html = await render({ tickets: [ticket("a")], tokens: {}, profiles: [{ id: endpoint, name: "Claude max" }] });
+  const words = text(html);
   assert.match(words, /Slots 2\/2 Full/);
+  // The stepper, the endpoint limits and the native processes are behind the slots, not on the panel.
+  assert.match(html, /<button[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"[^>]*data-slots/);
+  assert.doesNotMatch(html, /slot-stepper|role="dialog"/);
+  assert.doesNotMatch(words, /Claude max|Native chats|Running at once/);
+});
+
+test("the slots' panel holds the limit, each endpoint's own, and the native processes once, explained", async () => {
+  const endpoint = "11111111-2222-3333-4444-555555555555";
+  settle({
+    slots: 2,
+    per_endpoint: { [endpoint]: 1 },
+    slots_in_use: { total: 2, by_endpoint: { [endpoint]: 1 } },
+    native_chats: { running: 5, limit: 32, activity: { working: 2, idle: 3 } },
+  });
+  const html = await mount(Popover, { profiles: [{ id: endpoint, name: "Claude max" }] });
+  const words = text(html);
+  assert.match(html, /role="dialog"/);
+  assert.match(html, /slot-stepper/);
+  assert.match(words, /Running at once/);
+  assert.match(words, /All slots are taken/);
   assert.match(words, /Claude max 1\/1/);
-  assert.match(words, /Native chats 5\/32/);
-  assert.match(words, /2 Working on a turn, 3 Idle between turns/);
+  assert.equal(words.match(/Native chats/g).length, 1);
+  assert.match(words, /Native chats 5\/32 2 Working on a turn, 3 Idle between turns/);
+  assert.match(words, /Client processes alive on this machine at once \(Claude Code, Codex, agy and the like\)/);
+  assert.match(words, /protects the machine&#39;s memory and CPU|protects the machine's memory and CPU/);
+  assert.doesNotMatch(html, /data-native-warning/);
+});
+
+test("native processes reach the line only near their limit or after a refused start", async () => {
+  const line = async native_chats => {
+    settle({ slots: 4, slots_in_use: { total: 1, by_endpoint: {} }, native_chats });
+    return await render({ tickets: [ticket("a")], tokens: {} });
+  };
+  assert.doesNotMatch(await line({ running: 25, limit: 32 }), /data-native-warning/);
+  const near = await line({ running: 26, limit: 32 });
+  assert.match(near, /class="[^"]*native-warning near[^"]*"/);
+  assert.match(text(near), /Native chats 26\/32 /);
+  assert.doesNotMatch(text(near), /start refused/);
+  const refused = await line({ running: 32, limit: 32, refused_secs_ago: 5 });
+  assert.match(refused, /class="[^"]*native-warning refused[^"]*"/);
+  assert.match(text(refused), /Native chats 32\/32 · start refused/);
+  // The panel that opens says what to do about it.
+  assert.match(text(await mount(Popover, {})), /A start was just refused: the native process limit is reached/);
+
+  const { nativeChatsWarning } = orchestrator;
+  assert.equal(nativeChatsWarning(null), null);
+  assert.equal(nativeChatsWarning({ running: 0, limit: 32 }), null);
+  assert.equal(nativeChatsWarning({ running: 7, limit: 8 }), "near");
+  // An old refusal, with room again, is no longer news; null from the server is no refusal.
+  assert.equal(nativeChatsWarning({ running: 3, limit: 32, refused_secs_ago: 121 }), null);
+  assert.equal(nativeChatsWarning({ running: 3, limit: 32, refused_secs_ago: null }), null);
+  assert.equal(nativeChatsWarning({ running: 3, limit: 32, refused_secs_ago: 120 }), "refused");
 });
 
 test("slots not yet counted by the server show a dash, and a paused dispatch says so", async () => {
@@ -124,5 +181,41 @@ test("slots not yet counted by the server show a dash, and a paused dispatch say
   assert.match(words, /Slots —\/4 Paused/);
   assert.doesNotMatch(words, /Native chats/);
   settle({ slots: 4, slots_in_use: { total: 1, by_endpoint: {} } });
-  assert.match(text(await render({ tickets: [ticket("a")], tokens: {} })), /Slots 1\/4 Total/);
+  const counted = text(await render({ tickets: [ticket("a")], tokens: {} }));
+  assert.match(counted, /Slots 1\/4 /);
+  assert.doesNotMatch(counted, /Full|Paused/);
+});
+
+test("saving a new native process limit moves the limit shown beside the count", async () => {
+  const fetched = globalThis.fetch;
+  let stored = { slots: 4, native_chat_limit: 32 };
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method === "PUT") {
+      const body = JSON.parse(init.body);
+      // The read-only parts are never sent back.
+      assert.equal("native_chats" in body, false);
+      assert.equal("slots_in_use" in body, false);
+      stored = body;
+      return new Response(JSON.stringify(stored), { headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(
+      JSON.stringify({
+        ...stored,
+        native_chats: { running: 30, limit: stored.native_chat_limit },
+        slots_in_use: { total: 0, by_endpoint: {} },
+      }),
+      { headers: { "Content-Type": "application/json" } },
+    );
+  };
+  try {
+    await orchestrator.refreshSchedulerSettings();
+    assert.equal(orchestrator.nativeChatsWarning(orchestrator.schedulerSettings.value.native_chats), "near");
+    await orchestrator.updateSchedulerSettings(() => ({ native_chat_limit: 64 }));
+    const saved = orchestrator.schedulerSettings.value;
+    assert.equal(saved.native_chat_limit, 64);
+    assert.deepEqual(saved.native_chats, { running: 30, limit: 64 });
+    assert.equal(orchestrator.nativeChatsWarning(saved.native_chats), null);
+  } finally {
+    globalThis.fetch = fetched;
+  }
 });

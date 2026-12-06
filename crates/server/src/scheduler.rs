@@ -44,6 +44,10 @@ fn default_reserve() -> u8 {
     20
 }
 
+fn default_native_chat_limit() -> usize {
+    crate::conversations::CHAT_LIMIT
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -71,6 +75,12 @@ pub struct Settings {
     /// Collect routine wake events for this long before messaging an idle brain.
     #[serde(default = "default_brain_window_ms")]
     pub brain_window_ms: u64,
+    /// The most native chat processes that may run at once on this host
+    /// (default 32): every client Tendly supervises counts, the person's own
+    /// sessions as well as workers. It protects the host's memory and CPU, so
+    /// it can be moved but not switched off.
+    #[serde(default = "default_native_chat_limit")]
+    pub native_chat_limit: usize,
 }
 
 impl Default for Settings {
@@ -85,6 +95,7 @@ impl Default for Settings {
             paused: false,
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
             brain_window_ms: default_brain_window_ms(),
+            native_chat_limit: default_native_chat_limit(),
         }
     }
 }
@@ -96,10 +107,22 @@ fn settings_path(state: &AppState) -> std::path::PathBuf {
 }
 
 pub fn settings(state: &AppState) -> Settings {
-    std::fs::read(settings_path(state))
+    let mut settings: Settings = std::fs::read(settings_path(state))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // A file edited by hand cannot take the protection away, or past what a
+    // host carries: the limit that is applied is always within its range.
+    settings.native_chat_limit = settings.native_chat_limit.clamp(
+        crate::conversations::MIN_CHAT_LIMIT,
+        crate::conversations::MAX_CHAT_LIMIT,
+    );
+    settings
+}
+
+/// The most native chat processes that may run at once, as the person set it.
+pub fn native_chat_limit(state: &AppState) -> usize {
+    settings(state).native_chat_limit
 }
 
 /// Why a session did not start on its own: the person paused dispatch.
@@ -179,6 +202,14 @@ pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), 
     if settings.brain_window_ms > MAX_BRAIN_WINDOW_MS {
         return Err(ApiError::bad(format!(
             "brain_window_ms must be between 0 and {MAX_BRAIN_WINDOW_MS}"
+        )));
+    }
+    let chat_limits = crate::conversations::MIN_CHAT_LIMIT..=crate::conversations::MAX_CHAT_LIMIT;
+    if !chat_limits.contains(&settings.native_chat_limit) {
+        return Err(ApiError::bad(format!(
+            "native_chat_limit must be between {} and {}",
+            chat_limits.start(),
+            chat_limits.end()
         )));
     }
     if settings.quota_reserve_percent > 50

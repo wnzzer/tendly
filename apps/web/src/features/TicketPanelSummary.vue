@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
-import SlotStepper from "./SlotStepper.vue";
+import TicketSlotsPopover from "./TicketSlotsPopover.vue";
 import {
-  nativeChatActivity,
-  nativeChatDetail,
   nativeChats,
+  nativeChatsWarning,
+  nativeChatsWarningText,
   schedulerReady,
   schedulerSettings,
   type Ticket,
@@ -15,12 +15,14 @@ import {
 import { formatTokens, type TicketTokens } from "./ticket-run";
 
 /**
- * The head of the ticket panel: what is moving now and what it costs. Folded,
- * one line -- workers in a turn, slots taken of the limit, native processes,
- * tokens in all and today. Open, the tool each worker is calling (its name
- * only), the slot limit to change, each endpoint's own limit and what the
- * native processes are doing. What no one reported shows "—"; nothing is
- * estimated.
+ * The head of the ticket panel, one quiet line: workers in a turn, slots taken
+ * of the limit, tokens in all and today. While workers run, the tool each is
+ * calling (its name only) follows on a line of its own. The slots open a small
+ * panel with what can be changed or is rarely needed: the limit, each
+ * endpoint's own, and the native processes with a sentence on what they are.
+ * The native processes come up on the line itself only when they matter --
+ * near their limit, or when a start was just refused for it. What no one
+ * reported is left out or shows "—"; nothing is estimated.
  */
 const props = defineProps<{
   tickets: readonly Ticket[];
@@ -29,30 +31,6 @@ const props = defineProps<{
   profiles?: readonly EndpointProfile[];
 }>();
 const { t } = useI18n();
-
-/** Open or folded as the person last left it; first seen, open on a wide screen and folded on a phone. */
-const OPEN_KEY = "tendly.panel-summary-open";
-function initiallyOpen() {
-  try {
-    const kept = localStorage.getItem(OPEN_KEY);
-    if (kept) return kept === "1";
-    return !window.matchMedia("(max-width: 600px)").matches;
-  } catch {
-    return true;
-  }
-}
-const opened = ref(typeof window === "undefined" ? true : initiallyOpen());
-function toggled(event: Event) {
-  // A <details> rendered open fires "toggle" too; only a change the person made is kept.
-  const open = (event.target as HTMLDetailsElement).open;
-  if (open === opened.value) return;
-  opened.value = open;
-  try {
-    localStorage.setItem(OPEN_KEY, opened.value ? "1" : "0");
-  } catch {
-    /* Private browsing: it opens as it would the first time. */
-  }
-}
 
 const active = computed(() =>
   props.tickets.filter(ticket => ticket.session_id && ticket.activity === "working" && ticket.stage !== "cancelled"),
@@ -105,23 +83,10 @@ const slots = computed(() => {
     ),
   };
 });
-const endpointName = (id: string) => props.profiles?.find(profile => profile.id === id)?.name ?? id.slice(0, 8);
-/** Each endpoint with a limit of its own, and how many of its workers run now. */
-const endpoints = computed(() => {
-  const settings = schedulerSettings.value;
-  return Object.entries(settings.per_endpoint ?? {})
-    .map(([id, limit]) => ({
-      id,
-      name: endpointName(id),
-      limit,
-      used: settings.slots_in_use ? (settings.slots_in_use.by_endpoint[id] ?? 0) : undefined,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-});
 const native = computed(() => nativeChats(schedulerSettings.value));
-const nativeDetail = computed(() =>
-  native.value ? nativeChatDetail(native.value, activity => t(nativeChatActivity(activity))) : "",
-);
+/** Why the native processes are on the line at all; nothing while they are well under their limit. */
+const nativeWarning = computed(() => nativeChatsWarning(native.value));
+const nativeWarningText = computed(() => (nativeWarning.value ? t(nativeChatsWarningText(nativeWarning.value)) : ""));
 const slotTitle = computed(() =>
   [
     t("Worker sessions running at once; your own sessions do not count"),
@@ -131,116 +96,169 @@ const slotTitle = computed(() =>
     .filter(Boolean)
     .join("\n"),
 );
+
+/** The slots' panel: open on a click, shut by Esc, a click elsewhere or following its link. */
+const root = ref<HTMLElement>(),
+  slotButton = ref<HTMLButtonElement>(),
+  open = ref(false);
+function close(focus = false) {
+  if (!open.value) return;
+  open.value = false;
+  if (focus) slotButton.value?.focus();
+}
+function onOutside(event: PointerEvent) {
+  if (open.value && !root.value?.contains(event.target as Node)) open.value = false;
+}
+onMounted(() => document.addEventListener("pointerdown", onOutside));
+onBeforeUnmount(() => document.removeEventListener("pointerdown", onOutside));
 </script>
 
 <template>
-  <details class="panel-summary" :open="opened" @toggle="toggled">
-    <summary>
-      <Icon class="summary-arrow" name="chevron" :size="12" />
-      <span class="summary-metrics">
-        <span
-          >{{ t("Active workers") }} <b>{{ active.length }}</b></span
-        >
-        <span :class="['slot-metric', { full: slots.full, paused: slots.paused }]" :title="slotTitle" data-slots
-          >{{ t("Slots") }}
-          <span class="slot-bar" aria-hidden="true"
-            ><i v-for="(used, index) in slots.markers" :key="index" :class="{ used }" /></span
-          ><b>{{ slots.used ?? "—" }}/{{ slots.limit }}</b
-          ><em v-if="slots.paused" class="slot-flag">{{ t("Paused") }}</em
-          ><em v-else-if="slots.full" class="slot-flag">{{ t("Full") }}</em></span
-        >
-        <span v-if="native" :title="t('Native chat processes Tendly supervises, of the most it can run at once')"
-          >{{ t("Native chats") }} <b>{{ native.running }}/{{ native.limit }}</b></span
-        >
-        <span :title="t('Reported worker tokens across all tickets. + indicates incomplete data.')"
-          >{{ t("Total tokens") }} <b>{{ count(totals.cumulative) }}</b></span
-        >
-        <span :title="t('Reported worker tokens since local midnight. + indicates incomplete data.')"
-          >{{ t("Today") }} <b>{{ count(totals.today) }}</b></span
-        >
-      </span>
-    </summary>
+  <div ref="root" class="panel-status" @keydown.esc="open && ($event.stopPropagation(), close(true))">
+    <div class="status-line">
+      <span :class="['status-item', 'workers', { on: active.length }]"
+        ><i class="status-dot" aria-hidden="true" /><b>{{ active.length }}</b> {{ t("Active workers") }}</span
+      >
+      <button
+        ref="slotButton"
+        type="button"
+        :class="['status-item', 'slot-metric', { full: slots.full, paused: slots.paused }]"
+        :title="slotTitle"
+        aria-haspopup="dialog"
+        :aria-expanded="open"
+        data-slots
+        @click="open = !open"
+      >
+        {{ t("Slots") }}
+        <span class="slot-bar" aria-hidden="true"
+          ><i v-for="(used, index) in slots.markers" :key="index" :class="{ used }" /></span
+        ><b>{{ slots.used ?? "—" }}/{{ slots.limit }}</b
+        ><em v-if="slots.paused" class="slot-flag">{{ t("Paused") }}</em
+        ><em v-else-if="slots.full" class="slot-flag">{{ t("Full") }}</em
+        ><Icon class="slot-caret" name="chevron" :size="10" />
+      </button>
+      <button
+        v-if="native && nativeWarning"
+        type="button"
+        :class="['status-item', 'native-warning', nativeWarning]"
+        :title="nativeWarningText"
+        data-native-warning
+        @click="open = true"
+      >
+        {{ t("Native chats") }} <b>{{ native.running }}/{{ native.limit }}</b
+        ><template v-if="nativeWarning === 'refused'"> · {{ t("start refused") }}</template>
+      </button>
+      <span
+        v-if="totals.cumulative.known"
+        class="status-item tokens"
+        :title="t('Reported worker tokens across all tickets. + indicates incomplete data.')"
+        ><b>{{ count(totals.cumulative) }}</b
+        ><small>{{ t("tok") }}</small></span
+      >
+      <span
+        v-if="totals.today.known"
+        class="status-item tokens"
+        :title="t('Reported worker tokens since local midnight. + indicates incomplete data.')"
+        >{{ t("Today") }} <b>{{ count(totals.today) }}</b></span
+      >
+    </div>
     <ul v-if="active.length" class="tools" :aria-label="t('Current tools')">
-      <li v-for="ticket in active" :key="ticket.id">
-        <span class="worker-title" :title="ticket.title"
-          ><span class="worker-key">{{ ticket.key }}</span> {{ ticket.title }}</span
-        >
-        <strong class="worker-tool" :title="ticket.run?.tool || undefined">{{ ticket.run?.tool || "—" }}</strong>
+      <li v-for="ticket in active" :key="ticket.id" :title="ticket.title">
+        <span class="worker-key">{{ ticket.key }}</span>
+        <span class="worker-tool">{{ ticket.run?.tool || "—" }}</span>
       </li>
     </ul>
-    <p v-else class="tools">{{ t("No active workers") }}</p>
-    <div class="slots">
-      <div class="slot-line">
-        <span>{{ t("Running at once") }}</span>
-        <SlotStepper />
-        <RouterLink class="slot-more" to="/settings/preferences#super-agent">
-          {{ t("More options") }} <Icon name="chevron" :size="12" />
-        </RouterLink>
-      </div>
-      <ul v-if="endpoints.length" class="endpoint-list" :aria-label="t('Limits per endpoint')">
-        <li v-for="endpoint in endpoints" :key="endpoint.id" :class="{ full: (endpoint.used ?? 0) >= endpoint.limit }">
-          <span class="endpoint-name" :title="endpoint.name">{{ endpoint.name }}</span>
-          <b>{{ endpoint.used ?? "—" }}/{{ endpoint.limit }}</b>
-        </li>
-      </ul>
-      <p v-if="native" class="native-line">
-        {{ t("Native chats") }} <b>{{ native.running }}/{{ native.limit }}</b
-        ><template v-if="nativeDetail"> · {{ nativeDetail }}</template>
-      </p>
-    </div>
-  </details>
+    <TicketSlotsPopover v-if="open" class="slot-popover" :profiles="profiles" @close="close()" />
+  </div>
 </template>
 
 <style scoped>
-.panel-summary {
+/* No card: the line sits on the panel like its header does, in the small muted type of a ticket's state word. */
+.panel-status {
+  position: relative;
   flex: none;
   min-width: 0;
   margin: 0 var(--space-3) var(--space-2);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--fill);
+  padding: 0 var(--space-2);
   color: var(--muted);
   font-size: var(--text-xs);
   line-height: 1.5;
 }
-summary {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2);
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  list-style: none;
-}
-summary:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
-}
-summary::-webkit-details-marker {
-  display: none;
-}
-.summary-arrow {
-  flex: none;
-}
-details[open] .summary-arrow {
-  transform: rotate(90deg);
-}
-.summary-metrics {
+/* Items part by a middle dot hung in the gap; one that would start a wrapped line falls outside and is clipped. */
+.status-line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px var(--space-3);
+  gap: 0 var(--space-3);
+  margin: 0 -5px;
+  padding: 0 5px;
+  overflow-x: clip;
 }
-.summary-metrics > span {
+.status-item {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-height: 24px;
   white-space: nowrap;
 }
+.status-item + .status-item::before {
+  content: "·";
+  position: absolute;
+  left: calc(var(--space-3) / -2);
+  color: var(--faint);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
 b {
-  color: var(--ink);
-  font-weight: 600;
+  color: var(--ink-soft);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+}
+.status-dot {
+  flex: none;
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  margin-right: 2px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--faint);
+}
+.workers.on .status-dot {
+  background: var(--focus);
+  box-shadow: none;
+  animation: status-pulse 1.6s ease-in-out infinite;
+}
+.workers.on b {
+  color: var(--ink);
+}
+button.status-item {
+  margin: 0 -5px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+/* The button's own inset must not move the dot that parts it from the item before. */
+.status-item + button.status-item::before {
+  left: calc(var(--space-3) / -2 + 5px);
+}
+@media (hover: hover) {
+  button.status-item:hover {
+    background: var(--fill);
+    color: var(--ink);
+  }
+}
+.slot-metric[aria-expanded="true"] {
+  background: var(--fill);
+  color: var(--ink);
+}
+button.status-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 /* The slots: a short bar of cells, filled for each one taken; amber with a word when none is left. */
 .slot-bar {
@@ -248,8 +266,8 @@ b {
   gap: 2px;
 }
 .slot-bar i {
-  width: 4px;
-  height: 10px;
+  width: 3px;
+  height: 9px;
   border-radius: var(--radius-xs);
   background: var(--line-strong);
 }
@@ -260,94 +278,82 @@ b {
   background: var(--warn);
 }
 .slot-flag {
-  padding: 0 5px;
-  border-radius: var(--radius-full);
-  background: var(--warn-soft);
   color: var(--warn-ink);
   font-style: normal;
-  font-weight: 500;
 }
 .slot-metric.paused .slot-flag {
-  background: var(--sunken);
   color: var(--muted);
 }
-.tools,
-.slots {
-  margin: 0;
-  padding: var(--space-2);
-  border-top: 1px solid var(--line);
+.slot-caret {
+  flex: none;
+  color: var(--faint);
+  transform: rotate(90deg);
 }
-ul.tools {
-  display: grid;
-  gap: var(--space-1);
-  max-height: 8rem;
+.slot-metric[aria-expanded="true"] .slot-caret {
+  transform: rotate(-90deg);
+}
+/* Only there when it matters, so it may be warm: the one colored thing on the line. */
+.native-warning,
+.native-warning b {
+  color: var(--warn-ink);
+}
+.tokens small {
+  margin-left: -2px;
+  color: var(--faint);
+  font-size: inherit;
+}
+.tokens b {
+  color: var(--muted);
+  font-weight: 400;
+}
+/* Who is in a turn and the tool each is in: names only, under the line and in step with its text. */
+.tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-3);
+  max-height: 4.5em;
+  margin: 0;
+  padding: 0 0 2px 13px;
   overflow: auto;
   list-style: none;
 }
-.tools li,
-.endpoint-list li {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) fit-content(50%);
-  gap: var(--space-2);
-}
-.worker-title,
-.worker-tool,
-.endpoint-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.tools li {
+  display: inline-flex;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
   white-space: nowrap;
 }
 .worker-key {
+  flex: none;
   color: var(--faint);
 }
 .worker-tool {
-  color: var(--ink);
-  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-soft);
+  text-overflow: ellipsis;
 }
-.slots {
-  display: grid;
-  gap: var(--space-2);
+.slot-popover {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  left: 0;
+  z-index: 6;
 }
-.slot-line {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
+@keyframes status-pulse {
+  50% {
+    opacity: 0.35;
+  }
 }
-.slot-line :deep(.slot-stepper button) {
-  min-width: 28px;
-  min-height: 26px;
-}
-.slot-more {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-  color: var(--muted);
-  text-decoration: none;
-}
-.slot-more:hover {
-  color: var(--ink);
-}
-.endpoint-list {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.endpoint-list li.full b {
-  color: var(--warn-ink);
-}
-.native-line {
-  margin: 0;
+@media (prefers-reduced-motion: reduce) {
+  .workers.on .status-dot {
+    animation: none;
+  }
 }
 @media (pointer: coarse), (max-width: 600px) {
-  summary {
-    min-height: 40px;
-  }
-  .slot-line :deep(.slot-stepper button) {
-    min-width: 36px;
-    min-height: 34px;
+  .status-item {
+    min-height: 32px;
   }
 }
 </style>

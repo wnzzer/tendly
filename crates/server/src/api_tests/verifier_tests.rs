@@ -752,7 +752,7 @@ async fn unavailable_review_waits_and_retries_when_a_slot_opens() {
     assert_eq!(status, StatusCode::CREATED, "{fallback}");
 
     let mut holders = Vec::new();
-    let load = f.state.chats.load();
+    let load = crate::conversations::chat_load(&f.state);
     for _ in load.running..load.limit {
         let runtime = Arc::new(conversations::ChatRuntime::for_test());
         let supervisor = tokio::spawn(std::future::pending::<()>());

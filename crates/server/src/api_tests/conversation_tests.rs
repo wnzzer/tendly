@@ -1892,7 +1892,7 @@ async fn a_start_that_never_becomes_ready_releases_its_place() {
     .err()
     .expect("a client that never answers does not start");
     assert!(error.message.contains("timed out"), "{}", error.message);
-    let load = fixture.state.chats.load();
+    let load = crate::conversations::chat_load(&fixture.state);
     assert_eq!(
         load.running, 0,
         "a start that never came up holds no place: {load:?}"
@@ -1915,7 +1915,7 @@ async fn a_start_that_fails_releases_its_place() {
     .await
     .err()
     .expect("a client that cannot start does not start");
-    assert_eq!(fixture.state.chats.load().running, 0);
+    assert_eq!(crate::conversations::chat_load(&fixture.state).running, 0);
     assert!(matches!(
         fixture.state.store.get_session(id).unwrap().unwrap().status,
         tendly_domain::SessionStatus::Failed
@@ -1935,13 +1935,13 @@ async fn a_client_that_exits_on_its_own_frees_its_place() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(fixture.state.chats.load().running, 1);
+    assert_eq!(crate::conversations::chat_load(&fixture.state).running, 1);
     conversations::say(&fixture.state, id, "SIMULATE_EXIT".into())
         .await
         .unwrap();
     wait_event(&fixture, id, "exit", None).await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fixture.state.chats.load().running != 0 {
+        while crate::conversations::chat_load(&fixture.state).running != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1962,7 +1962,7 @@ async fn stopping_a_session_frees_its_place() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(fixture.state.chats.load().running, 1);
+    assert_eq!(crate::conversations::chat_load(&fixture.state).running, 1);
     let (status, body) = call(
         fixture.app(),
         "POST",
@@ -1971,7 +1971,7 @@ async fn stopping_a_session_frees_its_place() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(fixture.state.chats.load().running, 0);
+    assert_eq!(crate::conversations::chat_load(&fixture.state).running, 0);
 }
 
 /// A registration nothing stands behind any more is released by the next look
@@ -2007,7 +2007,7 @@ async fn a_registration_nothing_stands_behind_is_released_by_the_count() {
     let exited_id = Uuid::new_v4();
     state.chats.register_for_test(exited_id, exited);
 
-    let load = state.chats.load();
+    let load = crate::conversations::chat_load(state);
     assert_eq!(load.running, 1, "{load:?}");
     assert_eq!(load.released, 2, "{load:?}");
     assert_eq!(load.activity.get("idle"), Some(&1), "{load:?}");
@@ -2074,13 +2074,152 @@ async fn the_limit_refusal_names_the_count_and_the_panel_reads_the_same_one() {
         conversations::CHAT_LIMIT
     );
     assert_eq!(settings["native_chats"]["released"], 0);
+    // The refusal is there for the panel to warn about, and the limit it was
+    // measured against is the default the person has not moved.
+    assert!(
+        settings["native_chats"]["refused_secs_ago"].is_u64(),
+        "{settings}"
+    );
+    assert_eq!(settings["native_chat_limit"], conversations::CHAT_LIMIT);
     // The slots themselves are unchanged: this ticket does not move the limit.
     assert_eq!(settings["slots"], 4);
 
     // Releasing one makes room again.
     holders[0].retire();
     assert_eq!(
-        fixture.state.chats.load().running,
+        crate::conversations::chat_load(&fixture.state).running,
         conversations::CHAT_LIMIT - 1
     );
+}
+
+/// The limit is the person's to move: a lower one refuses sooner and names
+/// itself, a higher one lets the refused start through, and the refusal the
+/// panel warned about is forgotten once a start gets its place.
+#[tokio::test]
+async fn the_native_chat_limit_follows_the_setting() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let lowered = conversations::MIN_CHAT_LIMIT;
+    let (status, saved) = call(
+        fixture.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "native_chat_limit": lowered }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["native_chat_limit"], lowered);
+    for _ in 0..lowered {
+        let runtime = Arc::new(conversations::ChatRuntime::for_test());
+        runtime.supervised_by(tokio::spawn(std::future::pending::<()>()));
+        fixture
+            .state
+            .chats
+            .register_for_test(Uuid::new_v4(), runtime);
+    }
+    let start = format!("/api/sessions/{id}/start");
+    let (status, body) = call(fixture.app(), "POST", &start, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"],
+        format!(
+            "At most {lowered} native chat processes can run at once ({lowered} running: {lowered} idle)"
+        )
+    );
+    let load = crate::conversations::chat_load(&fixture.state);
+    assert_eq!(load.limit, lowered);
+    assert!(load.refused_secs_ago.is_some(), "{load:?}");
+
+    // One place more, and the same start goes through.
+    let (status, saved) = call(
+        fixture.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "native_chat_limit": lowered + 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, body) = call(fixture.app(), "POST", &start, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, settings) = call(
+        fixture.app(),
+        "GET",
+        "/api/orchestrator/settings",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(settings["native_chat_limit"], lowered + 1);
+    assert_eq!(settings["native_chats"]["limit"], lowered + 1);
+    assert_eq!(settings["native_chats"]["running"], lowered + 1);
+    assert!(
+        settings["native_chats"]["refused_secs_ago"].is_null(),
+        "{settings}"
+    );
+}
+
+/// The protection can be moved, not removed: a limit outside its range is
+/// refused when saved, and one written into the file by hand is brought back
+/// into the range before it is applied.
+#[tokio::test]
+async fn the_native_chat_limit_stays_within_its_range() {
+    let fixture = chat_fixture();
+    for limit in [
+        0,
+        conversations::MIN_CHAT_LIMIT - 1,
+        conversations::MAX_CHAT_LIMIT + 1,
+    ] {
+        let (status, body) = call(
+            fixture.app(),
+            "PUT",
+            "/api/orchestrator/settings",
+            json!({ "slots": 4, "native_chat_limit": limit }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{limit}: {body}");
+    }
+    assert_eq!(
+        crate::conversations::chat_load(&fixture.state).limit,
+        conversations::CHAT_LIMIT,
+        "a refused save changes nothing"
+    );
+    for limit in [conversations::MIN_CHAT_LIMIT, conversations::MAX_CHAT_LIMIT] {
+        let (status, body) = call(
+            fixture.app(),
+            "PUT",
+            "/api/orchestrator/settings",
+            json!({ "slots": 4, "native_chat_limit": limit }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limit}: {body}");
+        assert_eq!(crate::conversations::chat_load(&fixture.state).limit, limit);
+    }
+
+    // Settings saved before the limit could be set keep the default.
+    let path = fixture.state.state_dir.join("orchestrator.json");
+    std::fs::write(&path, r#"{"slots":3}"#).unwrap();
+    assert_eq!(
+        crate::conversations::chat_load(&fixture.state).limit,
+        conversations::CHAT_LIMIT
+    );
+    for (written, applied) in [
+        (0, conversations::MIN_CHAT_LIMIT),
+        (100_000, conversations::MAX_CHAT_LIMIT),
+    ] {
+        std::fs::write(
+            &path,
+            json!({ "slots": 3, "native_chat_limit": written }).to_string(),
+        )
+        .unwrap();
+        let (status, settings) = call(
+            fixture.app(),
+            "GET",
+            "/api/orchestrator/settings",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        assert_eq!(settings["slots"], 3);
+        assert_eq!(settings["native_chat_limit"], applied);
+        assert_eq!(settings["native_chats"]["limit"], applied);
+    }
 }

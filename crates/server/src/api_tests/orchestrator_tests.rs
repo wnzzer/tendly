@@ -5192,7 +5192,7 @@ async fn a_cancelled_ticket_frees_the_native_chat_place_its_worker_held() {
         .parse()
         .unwrap();
     wait_event(&f, worker, "turn", Some("completed")).await;
-    let before = f.state.chats.load();
+    let before = crate::conversations::chat_load(&f.state);
     assert_eq!(before.running, 2, "the brain and its worker: {before:?}");
     assert_eq!(before.activity.values().sum::<usize>(), before.running);
 
@@ -5204,7 +5204,7 @@ async fn a_cancelled_ticket_frees_the_native_chat_place_its_worker_held() {
     )
     .await;
     assert_eq!(cancelled["isError"], false, "{cancelled}");
-    let after = f.state.chats.load();
+    let after = crate::conversations::chat_load(&f.state);
     assert_eq!(after.running, 1, "only the brain is left: {after:?}");
     assert!(!crate::agent::live(&f.state, worker));
 
@@ -5221,7 +5221,7 @@ async fn a_cancelled_ticket_frees_the_native_chat_place_its_worker_held() {
     )
     .await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(f.state.chats.load().running, 0);
+    assert_eq!(crate::conversations::chat_load(&f.state).running, 0);
 }
 
 /// A restart replaces a worker: the old session's place is released before the
@@ -5239,7 +5239,7 @@ async fn restarting_a_ticket_frees_the_old_workers_place() {
         .parse()
         .unwrap();
     wait_event(&f, old, "turn", Some("completed")).await;
-    assert_eq!(f.state.chats.load().running, 2);
+    assert_eq!(crate::conversations::chat_load(&f.state).running, 2);
 
     let (code, restarted) = call(
         f.app(),
@@ -5256,13 +5256,13 @@ async fn restarting_a_ticket_frees_the_old_workers_place() {
         .unwrap();
     assert_ne!(new, old);
     wait_event(&f, new, "turn", Some("completed")).await;
-    let load = f.state.chats.load();
+    let load = crate::conversations::chat_load(&f.state);
     assert_eq!(load.running, 2, "the brain and the new worker: {load:?}");
     assert!(crate::agent::live(&f.state, brain));
     assert!(!crate::agent::live(&f.state, old));
     assert!(crate::agent::live(&f.state, new));
     f.state.chats.shutdown().await;
-    assert_eq!(f.state.chats.load().running, 0);
+    assert_eq!(crate::conversations::chat_load(&f.state).running, 0);
 }
 
 /// Tokens come only from what the clients reported, summed over every worker

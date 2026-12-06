@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import SlotStepper from "./SlotStepper.vue";
 import {
+  DEFAULT_NATIVE_CHATS,
   endpointLimits,
   MAX_WORKER_SLOTS,
+  NATIVE_CHAT_LIMITS,
   refreshSchedulerSettings,
   schedulerReady,
   schedulerSaving,
@@ -16,6 +18,16 @@ function saveEndpointLimit(id: string, event: Event) {
   select.value = String(schedulerSettings.value.per_endpoint?.[id] ?? "");
   void updateSchedulerSettings(current => ({ per_endpoint: endpointLimits(current, id, limit) })).catch(() =>
     showToast(t("Could not save worker slots"), { tone: "error" }),
+  );
+}
+
+function saveNativeChatLimit(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const limit = Number(select.value);
+  // Shown as saved only once it is: until then the select keeps the limit in force.
+  select.value = String(schedulerSettings.value.native_chat_limit ?? "");
+  void updateSchedulerSettings(() => ({ native_chat_limit: limit })).catch(() =>
+    showToast(t("Could not save the native process limit"), { tone: "error" }),
   );
 }
 
@@ -282,6 +294,33 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         </span>
         <SlotStepper reserve />
       </div>
+      <!-- Only where the server can change it: an older one keeps the limit it was built with. -->
+      <label v-if="schedulerSettings.native_chat_limit !== undefined" class="preference-row">
+        <span>
+          <strong>{{ t("Native process limit") }}</strong>
+          <small>{{
+            t(
+              "The most client processes (Claude Code, Codex, agy and the like) alive on this machine at once, your own sessions included. Raising it uses more memory and CPU; lowering it ends nothing that is running.",
+            )
+          }}</small>
+        </span>
+        <select
+          data-native-chat-limit
+          :value="schedulerSettings.native_chat_limit"
+          :disabled="!schedulerReady || schedulerSaving"
+          @change="saveNativeChatLimit"
+        >
+          <option
+            v-if="!NATIVE_CHAT_LIMITS.some(n => n === schedulerSettings.native_chat_limit)"
+            :value="schedulerSettings.native_chat_limit"
+          >
+            {{ schedulerSettings.native_chat_limit }}
+          </option>
+          <option v-for="n in NATIVE_CHAT_LIMITS" :key="n" :value="n">
+            {{ n === DEFAULT_NATIVE_CHATS ? t("{n} (default)", { n }) : n }}
+          </option>
+        </select>
+      </label>
       <details>
         <summary class="preference-row">
           <span

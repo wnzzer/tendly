@@ -158,8 +158,9 @@ const label = computed(() =>
 .run-time {
   color: var(--muted);
 }
+/* What it has spent is a note beside the row, not its state: the quietest text on it. */
 .run-tokens {
-  color: var(--ink-soft);
+  color: var(--muted);
 }
 .run-tokens small {
   margin-left: 2px;

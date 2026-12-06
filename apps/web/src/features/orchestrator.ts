@@ -403,6 +403,9 @@ export interface SchedulerSettings {
   paused?: boolean;
   /** Maximum seconds an acceptance command check may run (default 900). */
   check_timeout_secs?: number;
+  /** The most native chat processes that may run at once on this host
+   * (default 32). Absent from a server that cannot change it. */
+  native_chat_limit?: number;
   /** Read-only: native chat processes Tendly supervises, and the most it may
    * run at once. The same count a refused start names. Never sent back. */
   native_chats?: NativeChats;
@@ -417,6 +420,9 @@ export interface NativeChats {
   activity?: Record<string, number>;
   /** Registrations the server released because nothing was behind them. */
   released?: number;
+  /** Seconds since a start was last refused for the limit; none when none
+   * was, or when a later start got its place. */
+  refused_secs_ago?: number | null;
 }
 /** Everything but the read-only parts: sending `native_chats` or `slots_in_use` back is refused. */
 function settingsToSave(settings: SchedulerSettings): SchedulerSettings {
@@ -427,6 +433,30 @@ export const MAX_WORKER_SLOTS = 16;
 /** What the panel shows beside the slots: none until the server has said. */
 export function nativeChats(settings: SchedulerSettings): NativeChats | null {
   return settings.native_chats ?? null;
+}
+/** The server takes 8 to 128 for `native_chat_limit`; these are the steps offered. */
+export const DEFAULT_NATIVE_CHATS = 32;
+export const NATIVE_CHAT_LIMITS = [8, 16, 24, 32, 48, 64, 96, 128] as const;
+/** From this share of the limit on, the panel says so. */
+const NATIVE_CHATS_NEAR = 0.8;
+/** A refusal is news for this long: the scheduler retries a refused start within a minute. */
+const NATIVE_CHATS_REFUSED_SECS = 120;
+/**
+ * Whether the native processes are worth a line of their own in the panel:
+ * `refused` when a start was just turned away for the limit, `near` from 80%
+ * of it on, nothing otherwise -- well under the limit it is nobody's concern.
+ */
+export function nativeChatsWarning(load: NativeChats | null): "refused" | "near" | null {
+  if (!load || load.limit <= 0) return null;
+  const refused = load.refused_secs_ago;
+  if (typeof refused === "number" && refused <= NATIVE_CHATS_REFUSED_SECS) return "refused";
+  return load.running >= load.limit * NATIVE_CHATS_NEAR ? "near" : null;
+}
+/** What that warning says, as copy the UI can translate. */
+export function nativeChatsWarningText(warning: "refused" | "near"): string {
+  return warning === "refused"
+    ? "A start was just refused: the native process limit is reached. End sessions you no longer need, or raise it."
+    : "Close to the limit: at the limit, new sessions and workers do not start.";
 }
 /** The server's word for what a chat is doing, as copy the UI can translate. */
 export function nativeChatActivity(activity: string): string {
@@ -480,7 +510,12 @@ export async function updateSchedulerSettings(update: (current: SchedulerSetting
     const current = await getSettings();
     const saved = await saveSettings({ ...current, ...update(current) });
     // The answer to a save carries only what was saved; the counts read just before stay shown.
-    schedulerSettings.value = { ...saved, native_chats: current.native_chats, slots_in_use: current.slots_in_use };
+    // The limit is the one part of the count a save can move.
+    const chats = current.native_chats && {
+      ...current.native_chats,
+      limit: saved.native_chat_limit ?? current.native_chats.limit,
+    };
+    schedulerSettings.value = { ...saved, native_chats: chats, slots_in_use: current.slots_in_use };
   } finally {
     schedulerSaving.value = false;
   }
