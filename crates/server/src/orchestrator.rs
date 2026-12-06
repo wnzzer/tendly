@@ -2063,6 +2063,10 @@ pub fn routes() -> Router<AppState> {
             get(get_object),
         )
         .route(
+            "/api/orchestrator/brains/{id}/recent-refs",
+            get(recent_refs),
+        )
+        .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
         )
@@ -2085,6 +2089,26 @@ async fn get_object(
     Ok(Json(
         object_view(&state, brain, reference, query.detail, query.events).await?,
     ))
+}
+
+/// The composer's "recently mentioned" candidates (docs/super-agent.md, 聊天框候选):
+/// the last three requirements or tickets the person sent a message to from
+/// this brain, with their current name and state. Read-only; no model.
+async fn recent_refs(
+    State(state): State<AppState>,
+    Path(brain): Path<SessionId>,
+) -> Result<Json<Value>, ApiError> {
+    let refs = db(&state, move |store| {
+        let mut out = Vec::new();
+        for (reference, at) in store.recent_person_targets(brain, 3)? {
+            if let Some(object) = store.object(&reference)? {
+                out.push(json!({ "ref": reference, "at": at, "name": object.name, "state": object.state }));
+            }
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(json!({ "refs": refs })))
 }
 
 async fn object_view(

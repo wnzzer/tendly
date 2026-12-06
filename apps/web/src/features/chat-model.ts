@@ -121,6 +121,11 @@ export type ChatItem =
       steered?: boolean;
       usage?: TurnUsage;
       provider?: string;
+      /** In the super agent's pane: how a message the person sent there fared, and to whom. */
+      sent?: {
+        delivery: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain" | "failed";
+        target?: string;
+      };
     }
   | ToolItem
   | {

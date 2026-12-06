@@ -51,6 +51,18 @@ import ChatPermissionChip from "./ChatPermissionChip.vue";
 import ChatEndpointChoices from "./ChatEndpointChoices.vue";
 import { profileUsable, unusableReason } from "./profile-preferences";
 import BrainNotice from "./BrainNotice.vue";
+import BrainTargetChip from "./BrainTargetChip.vue";
+import {
+  DELIVERY_LABEL,
+  TOAST_MS,
+  brainReceipts,
+  deliveryToast,
+  waitingForDelivery,
+  withBrainReceipts,
+  type BrainReceipt,
+  type DeliveryToast,
+} from "./brain-delivery";
+import { brainCandidates, brainTargets, closedTarget, targetState, type BrainTarget } from "./brain-targets";
 import { brainSwitchChoices } from "./brain-client-switch";
 import { coordinators, refreshBrains, switchBrainClient } from "./orchestrator";
 import { loadPreferences } from "./preferences";
@@ -228,25 +240,7 @@ const view = computed(() => conversationView(events.value, running.value));
 const orchestrator = inject(ORCHESTRATOR_CHAT, undefined);
 const serverRouted = computed(() => !!orchestrator || managedTicketSessions.value.has(props.session.id));
 const composerChoice = ref<string>();
-const composerTargets = computed(() =>
-  (orchestrator?.views.value ?? []).flatMap(view => {
-    const requirement = view.requirement;
-    return [
-      {
-        value: `requirement:${requirement.id}`,
-        ref: { kind: "requirement", id: requirement.id } as ObjectRef,
-        label: requirement.title,
-        state: requirement.status,
-      },
-      ...view.tickets.map(ticket => ({
-        value: `ticket:${ticket.id}`,
-        ref: { kind: "ticket", id: ticket.id } as ObjectRef,
-        label: `${requirement.title} › ${ticket.key} · ${ticket.title}`,
-        state: ticket.stage,
-      })),
-    ];
-  }),
-);
+const composerTargets = computed(() => brainTargets(orchestrator?.views.value ?? []));
 const composerTargetValue = computed(
   () =>
     composerChoice.value ??
@@ -254,16 +248,131 @@ const composerTargetValue = computed(
 );
 const composerTarget = computed(() => composerTargets.value.find(target => target.value === composerTargetValue.value));
 const composerTargetClosed = computed(
-  () =>
-    composerTargetValue.value !== "" &&
-    (!composerTarget.value || ["cancelled", "done", "delivered"].includes(composerTarget.value.state)),
+  () => composerTargetValue.value !== "" && (!composerTarget.value || closedTarget(composerTarget.value.state)),
 );
+/** The name a message to `target` is shown going to: a ticket with its requirement. */
+const targetName = (target?: BrainTarget) =>
+  !target ? t("Super agent") : target.ref.kind === "ticket" ? `${target.requirement} › ${target.label}` : target.label;
 watch(
   () => props.session.id,
   () => {
     composerChoice.value = undefined;
+    candidatesDismissed.value = "";
+    deliveryNote.value = undefined;
+    void loadRecentTargets();
   },
 );
+
+// What the person addressed lately from this brain, newest first: the
+// candidates' "recently mentioned" and the picker's shortcuts.
+const recentTargets = ref<string[]>([]);
+async function loadRecentTargets() {
+  if (!orchestrator || isPreview.value) return;
+  const id = props.session.id;
+  try {
+    const result = await request<{ refs: { ref: ObjectRef }[] }>(
+      `/api/orchestrator/brains/${encodeURIComponent(id)}/recent-refs`,
+    );
+    if (props.session.id === id) recentTargets.value = result.refs.map(item => `${item.ref.kind}:${item.ref.id}`);
+  } catch {
+    // Candidates fall back to keys, titles and the focused requirement.
+  }
+}
+onMounted(() => void loadRecentTargets());
+
+// Rule-based candidates under the caret (docs/super-agent.md, 聊天框候选): at
+// most three, offered and never bound on their own.
+const candidatesDismissed = ref(""),
+  candidateIndex = ref(0);
+const composerCandidates = computed(() => {
+  if (!orchestrator || isPreview.value || draft.value.pending) return [];
+  return brainCandidates(
+    draft.value.text,
+    composerTargets.value,
+    recentTargets.value,
+    orchestrator.focusedRequirement?.value,
+  ).filter(target => target.value !== composerTargetValue.value);
+});
+const candidateKey = computed(() => composerCandidates.value.map(target => target.value).join(","));
+const candidatesOpen = computed(
+  () => composerCandidates.value.length > 0 && candidatesDismissed.value !== candidateKey.value,
+);
+watch(candidateKey, () => {
+  candidateIndex.value = 0;
+});
+watch(
+  () => draft.value.text.trim() === "",
+  empty => {
+    if (empty) candidatesDismissed.value = "";
+  },
+);
+function bindCandidate(target: BrainTarget) {
+  composerChoice.value = target.value;
+  candidatesDismissed.value = "";
+  void nextTick(() => composerInput.value?.focus());
+}
+function dismissCandidates() {
+  candidatesDismissed.value = candidateKey.value;
+}
+
+// Each message's delivery shows beside it. Only what is out of the ordinary
+// also raises a short toast (docs/super-agent.md, 投递提示规则).
+const sentReceipts = computed(() => brainReceipts(draft.value));
+const deliveryNote = ref<DeliveryToast>();
+let deliveryNoteTimer: ReturnType<typeof setTimeout> | undefined;
+function showDeliveryNote(note?: DeliveryToast) {
+  clearTimeout(deliveryNoteTimer);
+  deliveryNote.value = note;
+  if (note) deliveryNoteTimer = setTimeout(() => (deliveryNote.value = undefined), TOAST_MS);
+}
+const deliveryNoteText = computed(() => {
+  const note = deliveryNote.value;
+  if (!note) return "";
+  return t(note.text, { target: sentReceipts.value.get(note.messageId)?.target ?? t("the target") });
+});
+function recordReceipt(messageId: string, receipt: BrainReceipt) {
+  sentReceipts.value.set(messageId, receipt);
+  showDeliveryNote(deliveryToast(messageId, receipt));
+}
+// A toast says what happened once: when the message moves on, it goes.
+watch(
+  () => deliveryNote.value && sentReceipts.value.get(deliveryNote.value.messageId)?.delivery,
+  delivery => {
+    if (deliveryNote.value && delivery !== deliveryNote.value.delivery) showDeliveryNote(undefined);
+  },
+);
+// A queued or parked message is asked after until it is delivered or closed.
+let deliveryPoll: ReturnType<typeof setInterval> | undefined;
+async function refreshWaiting() {
+  const brain = props.session.id;
+  for (const [id, receipt] of sentReceipts.value) {
+    if (!receipt.targetRef || !waitingForDelivery(receipt.delivery)) continue;
+    try {
+      const view = await request<{ message?: { delivery?: BrainReceipt["delivery"]; reason?: string | null } }>(
+        `/api/orchestrator/brains/${encodeURIComponent(brain)}/objects/${encodeURIComponent(`message:${id}`)}?detail=true`,
+      );
+      const delivery = view.message?.delivery;
+      if (delivery && delivery !== receipt.delivery) {
+        receipt.delivery = delivery;
+        if (view.message?.reason) receipt.reason = view.message.reason;
+      }
+    } catch {
+      // Asked again on the next tick.
+    }
+  }
+}
+watch(
+  () => [...sentReceipts.value.values()].some(receipt => receipt.targetRef && waitingForDelivery(receipt.delivery)),
+  waiting => {
+    clearInterval(deliveryPoll);
+    deliveryPoll = waiting ? setInterval(() => void refreshWaiting(), 4000) : undefined;
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => {
+  clearInterval(deliveryPoll);
+  clearTimeout(deliveryNoteTimer);
+});
 
 async function copyComposerReference() {
   if (!composerTarget.value) return;
@@ -279,6 +388,7 @@ const displayItems = computed(() => {
     ? view.value.items.filter(item => !(item.type === "tool" && inDock(item)))
     : view.value.items;
   if (orchestrator?.conversationOnly.value) items = items.filter(isConversation);
+  if (orchestrator) items = withBrainReceipts(items, sentReceipts.value);
   return toolRuns(items);
 });
 /** The requirement a run of tool calls planned, when this is a brain in the super agent's pane. */
@@ -1790,6 +1900,18 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
   if (!pending || isPreview.value) return;
   const { id: messageId, content } = pending;
   error.value = "";
+  // In the super agent's pane each message keeps its own receipt (brain-delivery.ts).
+  const routed = orchestrator
+    ? {
+        text: content,
+        target: pending.targetRef
+          ? (composerTargets.value.find(item => item.ref.id === pending.targetRef?.id)?.label ??
+            t("Target unavailable"))
+          : undefined,
+        targetRef: pending.targetRef,
+        after: view.value.items.at(-1)?.id,
+      }
+    : undefined;
   try {
     const receipt = await request<RoutingReceipt>(
       `${sessionPath(id)}/conversation/${pending.steer ? "steer" : "message"}`,
@@ -1803,10 +1925,22 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
     if (receipt.delivery === "closed") {
       target.pending = undefined;
       if (!target.text) target.text = pending.text;
-      if (props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
+      if (routed) {
+        if (props.session.id === id)
+          recordReceipt(messageId, { ...routed, delivery: "closed", reason: receipt.reason });
+      } else if (props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
       return;
     }
     settleAccepted(target, messageId, content, receipt);
+    if (routed) {
+      recordReceipt(messageId, { ...routed, delivery: receipt.delivery ?? "delivered" });
+      if (routed.targetRef) void loadRecentTargets();
+      if (props.session.id === id && mounted.value) {
+        emit("changed");
+        void load();
+      }
+      return;
+    }
     const deliveryNotice = {
       delivered: "Message delivered.",
       steered: "Sent into the running turn.",
@@ -1832,7 +1966,10 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
       }
       requeue();
     } else settleFailed(target, messageId, content, cause);
-    if (props.session.id === id && mounted.value) error.value = errorMessage(cause);
+    if (routed && !deliveryUncertain(cause)) {
+      if (props.session.id === id)
+        recordReceipt(messageId, { ...routed, delivery: "failed", reason: errorMessage(cause) });
+    } else if (props.session.id === id && mounted.value) error.value = errorMessage(cause);
   }
 }
 async function explicitOpen() {
@@ -2164,6 +2301,27 @@ function keydown(event: KeyboardEvent) {
   )
     return;
   if (answerFromKeys(event)) return;
+  // Candidates take only keys that never send: Tab binds, Alt+arrows choose,
+  // Esc closes. Enter still sends to the target already bound.
+  if (candidatesOpen.value) {
+    const count = composerCandidates.value.length;
+    if (event.key === "Tab" && !event.shiftKey) {
+      event.preventDefault();
+      bindCandidate(composerCandidates.value[candidateIndex.value] ?? composerCandidates.value[0]);
+      return;
+    }
+    if (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault();
+      candidateIndex.value = (candidateIndex.value + (event.key === "ArrowDown" ? 1 : count - 1)) % count;
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissCandidates();
+      return;
+    }
+  }
   if (event.key !== "Enter") return;
   // Shift+Enter keeps the native newline behavior; plain Enter and Ctrl/⌘
   // Enter submit. Repeated keydown is suppressed to avoid duplicate turns.
@@ -2462,7 +2620,7 @@ function keydown(event: KeyboardEvent) {
         @range="onRowsRange"
       >
         <OrchestratorReports v-if="item.type === 'message' && reportBatch(item)" :text="item.text" />
-        <article v-else-if="item.type === 'message'" :class="['chat-message', item.role]">
+        <article v-else-if="item.type === 'message'" :class="['chat-message', item.role, { 'has-sent': !!item.sent }]">
           <div class="chat-message-label">
             <Icon
               v-if="item.role === 'assistant' && orchestrator"
@@ -2498,6 +2656,11 @@ function keydown(event: KeyboardEvent) {
           />
           <div class="chat-message-foot">
             <div class="chat-message-actions"><CopyButton :text="item.text" label="Copy message" compact /></div>
+            <span v-if="item.sent" :class="['chat-sent-state', 'is-' + item.sent.delivery]"
+              ><span v-if="item.sent.target" class="chat-sent-target" :title="item.sent.target"
+                ><Icon name="arrow" :size="10" />{{ item.sent.target }}</span
+              ><i aria-hidden="true" />{{ t(DELIVERY_LABEL[item.sent.delivery]) }}</span
+            >
             <span
               v-if="item.role === 'assistant' && item.usage"
               class="chat-turn-usage"
@@ -2665,7 +2828,11 @@ function keydown(event: KeyboardEvent) {
           ></span
         >
       </div>
-      <p v-if="draft.pending || draft.notice" class="chat-delivery" role="status">
+      <p
+        v-if="draft.pending || (draft.notice && !orchestrator)"
+        :class="['chat-delivery', { 'is-quiet': !!orchestrator }]"
+        role="status"
+      >
         {{
           t(
             draft.notice ??
@@ -2837,22 +3004,22 @@ function keydown(event: KeyboardEvent) {
     />
     <div :class="['chat-composer-wrap', { 'has-dock': !!$slots['before-composer'] }]">
       <slot name="before-composer" />
-      <div v-if="orchestrator && !isPreview" class="chat-routing-target">
-        <label>
-          <span>{{ t("Send to") }}</span>
-          <select :value="composerTargetValue" @change="composerChoice = ($event.target as HTMLSelectElement).value">
-            <option value="">{{ t("Super agent") }}</option>
-            <option v-if="composerTargetValue && !composerTarget" :value="composerTargetValue">
-              {{ t("Target unavailable") }}
-            </option>
-            <option v-for="target in composerTargets" :key="target.value" :value="target.value">
-              {{ target.label }} · {{ t(target.state) }}
-            </option>
-          </select>
-        </label>
-        <button v-if="composerTarget" type="button" class="chat-link" @click="copyComposerReference">
-          {{ t("Copy reference") }}
-        </button>
+      <div v-if="orchestrator" :class="['chat-delivery-anchor', { 'is-phone': mobile }]">
+        <Transition name="chat-delivery-toast">
+          <div
+            v-if="orchestrator && deliveryNote"
+            :key="deliveryNote.messageId + deliveryNote.delivery"
+            :class="['chat-delivery-toast', 'is-' + deliveryNote.tone]"
+            role="status"
+          >
+            <Icon :name="deliveryNote.tone === 'info' ? 'clock' : 'info'" :size="14" /><span>{{
+              deliveryNoteText
+            }}</span
+            ><button type="button" :aria-label="t('Dismiss')" @click="showDeliveryNote(undefined)">
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+        </Transition>
       </div>
       <form :class="['chat-composer', { 'is-phone': mobile }]" @submit.prevent="send()">
         <div v-if="branchConfirm" class="chat-endpoint-confirm">
@@ -3112,6 +3279,37 @@ function keydown(event: KeyboardEvent) {
           <Icon name="info" :size="13" /><span>{{ endpointProblem }}</span
           ><strong>{{ t("Switch endpoint") }}</strong>
         </button>
+        <Transition name="chat-candidates">
+          <div v-if="candidatesOpen" class="chat-candidates" role="listbox" :aria-label="t('Possible targets')">
+            <span class="chat-candidates-lead"><Icon name="spark" :size="12" />{{ t("Did you mean") }}</span>
+            <button
+              v-for="(target, index) in composerCandidates"
+              :key="target.value"
+              type="button"
+              role="option"
+              :aria-selected="index === candidateIndex"
+              :class="{ highlighted: index === candidateIndex }"
+              :title="targetName(target) + ' · ' + t(targetState(target.state))"
+              @mousedown.prevent="bindCandidate(target)"
+              @mouseenter="candidateIndex = index"
+            >
+              <Icon :name="target.ref.kind === 'requirement' ? 'layout' : 'ticket'" :size="12" /><span>{{
+                target.label
+              }}</span
+              ><small>{{ t(targetState(target.state)) }}</small>
+            </button>
+            <small class="chat-candidates-hint">{{
+              t("Tab to bind · Esc to close · binding sends nothing")
+            }}</small><button
+              type="button"
+              class="chat-candidates-close"
+              :aria-label="t('Dismiss')"
+              @mousedown.prevent="dismissCandidates"
+            >
+              <Icon name="close" :size="11" />
+            </button>
+          </div>
+        </Transition>
         <div class="chat-composer-controls">
           <input
             ref="fileInput"
@@ -3131,7 +3329,14 @@ function keydown(event: KeyboardEvent) {
             <Icon name="plus" :size="18" />
           </button>
           <div class="chat-chip-strip">
-            <ChatBranchChip
+            <BrainTargetChip
+              v-if="orchestrator && !isPreview"
+              :targets="composerTargets"
+              :value="composerTargetValue"
+              :recent="recentTargets"
+              @pick="composerChoice = $event"
+              @copy="copyComposerReference"
+            /><ChatBranchChip
               v-if="!orchestrator && repoState"
               ref="branchMenu"
               :session="session"
@@ -3826,24 +4031,236 @@ function keydown(event: KeyboardEvent) {
   position: absolute;
   inset: -10px -4px;
 }
-.chat-routing-target {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.25rem 0.75rem;
-  font-size: 0.75rem;
+/* Super agent's pane: where a message went and how it fared, quietly beside it. */
+.chat-delivery-anchor {
+  position: relative;
+  height: 0;
+  width: calc(100% - 32px);
+  max-width: 48rem;
+  margin: 0 auto;
 }
-.chat-routing-target label {
-  display: flex;
+.chat-delivery-anchor.is-phone {
+  width: calc(100% - 20px);
+}
+.chat-sent-target {
+  display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 3px;
   min-width: 0;
+  max-width: 16em;
+  margin-right: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.chat-routing-target select {
+.chat-sent-target svg {
+  flex-shrink: 0;
+}
+.chat-sent-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 8px;
+  font-size: var(--text-xs);
+  color: var(--faint);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.chat-sent-state i {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--ok);
+}
+.chat-sent-state.is-queued i {
+  background: var(--info);
+  animation: chat-sent-pulse 1.6s ease-in-out infinite;
+}
+.chat-sent-state.is-parked,
+.chat-sent-state.is-uncertain {
+  color: var(--warn-ink);
+}
+.chat-sent-state.is-parked i,
+.chat-sent-state.is-uncertain i {
+  background: var(--warn);
+}
+.chat-sent-state.is-closed,
+.chat-sent-state.is-failed {
+  color: var(--danger-ink);
+}
+.chat-sent-state.is-closed i,
+.chat-sent-state.is-failed i {
+  background: var(--danger);
+}
+@keyframes chat-sent-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.chat-pane.is-phone .chat-message.user.has-sent .chat-message-foot {
+  display: block;
+}
+.chat-pane.is-phone .chat-message.user.has-sent .chat-message-actions {
+  display: none;
+}
+/* Only an out-of-the-ordinary result raises this, and it leaves on its own. */
+.chat-delivery-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  z-index: 5;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: max-content;
+  max-width: min(32rem, calc(100% - 16px));
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--info-line);
+  border-radius: var(--radius-lg);
+  background: var(--elevated);
+  box-shadow: var(--shadow-lg);
+  color: var(--info-ink);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  transform: translateX(-50%);
+}
+.chat-delivery-toast > svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+.chat-delivery-toast.is-warning {
+  border-color: var(--warn-line);
+  color: var(--warn-ink);
+}
+.chat-delivery-toast.is-danger {
+  border-color: var(--danger-line);
+  color: var(--danger-ink);
+}
+.chat-delivery-toast > span {
+  color: var(--ink-soft);
+}
+.chat-delivery-toast > button {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-delivery-toast > button:hover {
+  background: var(--fill);
+  color: var(--ink);
+}
+.chat-delivery-toast-enter-active,
+.chat-delivery-toast-leave-active {
+  transition:
+    opacity var(--duration-fast),
+    transform var(--duration-fast);
+}
+.chat-delivery-toast-enter-from,
+.chat-delivery-toast-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 6px);
+}
+.chat-delivery.is-quiet {
+  padding: 4px 16px;
+  background: none;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: right;
+}
+/* Rule-based candidates at the tail of the box: offered, never bound on their own. */
+.chat-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 0 6px;
+  padding: 5px 6px;
+  border: 1px dashed var(--accent-line);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  font-size: var(--text-xs);
+}
+.chat-candidates-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.chat-candidates > button[role="option"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
   max-width: 100%;
-  color: inherit;
-  background: var(--surface, transparent);
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  transition:
+    background var(--duration-fast),
+    border-color var(--duration-fast);
+}
+.chat-candidates > button[role="option"] > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 18em;
+}
+.chat-candidates > button[role="option"] small {
+  color: var(--muted);
+}
+.chat-candidates > button.highlighted {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.chat-candidates-hint {
+  margin-left: auto;
+  color: var(--muted);
+}
+.chat-candidates-close {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-candidates-close:hover {
+  background: var(--fill);
+}
+.chat-composer.is-phone .chat-candidates-hint {
+  display: none;
+}
+.chat-candidates-enter-active,
+.chat-candidates-leave-active {
+  transition:
+    opacity var(--duration-fast),
+    transform var(--duration-fast);
+}
+.chat-candidates-enter-from,
+.chat-candidates-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
 }
 .chat-composer {
   flex-shrink: 0;
@@ -4046,6 +4463,9 @@ function keydown(event: KeyboardEvent) {
   .chat-working-mark,
   .chat-working-mark[data-motion="hop"],
   .chat-working-letter {
+    animation: none;
+  }
+  .chat-sent-state.is-queued i {
     animation: none;
   }
 }
