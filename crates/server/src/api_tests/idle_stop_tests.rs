@@ -17,7 +17,12 @@ use chrono::Utc;
 async fn set(f: &Fixture, changes: Value) {
     let (_, mut settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
     let settings = settings.as_object_mut().unwrap();
-    for read_only in ["native_chats", "slots_in_use", "disk_readings"] {
+    for read_only in [
+        "native_chats",
+        "slots_in_use",
+        "disk_readings",
+        "endpoint_load",
+    ] {
         settings.remove(read_only);
     }
     for (key, value) in changes.as_object().unwrap() {
@@ -315,7 +320,12 @@ async fn brains_own_sessions_and_awaited_helpers_are_kept() {
     assert_eq!(settings["native_chats"]["idle_stop"]["minutes"], 0);
     // Out of range is refused.
     let (_, mut current) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
-    for read_only in ["native_chats", "slots_in_use", "disk_readings"] {
+    for read_only in [
+        "native_chats",
+        "slots_in_use",
+        "disk_readings",
+        "endpoint_load",
+    ] {
         current.as_object_mut().unwrap().remove(read_only);
     }
     current["idle_stop_minutes"] = json!(crate::idle_stop::MAX_MINUTES + 1);
