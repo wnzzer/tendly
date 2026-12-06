@@ -9,7 +9,8 @@
 import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
-import { ticketStatus, ticketStatusText, type Ticket } from "./orchestrator";
+import RiskBadge from "./RiskBadge.vue";
+import { riskEditable, ticketStatus, ticketStatusText, type Ticket } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
 import { useI18n } from "../i18n";
 
@@ -80,10 +81,11 @@ function open(event: Event, ticketId: string) {
           @keydown.space.self.prevent="chat?.showTicket(ticket.id)"
         >
           <span :class="['dt', ticketStatus(ticket).tone]" />
-          <span class="nm" :title="ticket.title"
-            ><span class="plan-key">{{ ticket.key }}</span
-            ><InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)"
-          /></span>
+          <span class="nm" :title="ticket.title">
+            <RiskBadge :ticket="ticket" :editable="riskEditable(ticket)" show-zero @edit="chat?.editRisk?.(ticket)" />
+            <span class="plan-key">{{ ticket.key }}</span>
+            <InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)" />
+          </span>
           <span class="sub"
             ><span :class="['st', ticketStatus(ticket).tone]">{{ ticketStatusText(ticket, t) }}</span> ·
             {{ executorLine(ticket) }}</span
@@ -184,7 +186,7 @@ function open(event: Event, ticketId: string) {
   text-overflow: ellipsis;
 }
 .plan-key {
-  margin-right: 6px;
+  margin-inline: 6px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }

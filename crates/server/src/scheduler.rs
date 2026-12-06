@@ -773,6 +773,8 @@ pub fn task_message(
             Deliverable::Code => "code, committed on your branch, for review and merge",
             Deliverable::File => "a file, at the path the task names",
             Deliverable::Conclusion => "a conclusion, in your ready report",
+            Deliverable::Release =>
+                "a release or production operation, with evidence in your ready report",
             Deliverable::External =>
                 "something done outside this machine; say exactly what in your ready report",
         }
@@ -1065,32 +1067,36 @@ pub fn notify_brain(state: &AppState, brain: SessionId, target: Ref, text: Strin
     wake();
 }
 
-/// A worker reported: a ticket it reports ready waits for acceptance (and its
-/// automated acceptance checks run immediately), and the brain hears of it at
-/// its next idle moment.
+/// Move a ready worker's ticket to review. Call under CHANGES, in the
+/// same critical section as writing the report, so acceptance cannot race
+/// ahead of the sensitive-path check for a newer report.
+pub(crate) async fn ready_transition(
+    state: &AppState,
+    session: SessionId,
+) -> Result<Option<TicketId>, ApiError> {
+    let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
+        return Ok(None);
+    };
+    if !matches!(ticket.stage, TicketStage::Running | TicketStage::Review) {
+        return Ok(None);
+    }
+    crate::orchestrator::prepare_ready_ticket(state, &mut ticket).await?;
+    ticket.stage = TicketStage::Review;
+    ticket.updated_at = Utc::now();
+    let id = ticket.id;
+    db(state, move |store| store.update_ticket(&ticket)).await?;
+    Ok(Some(id))
+}
+
+/// Start the checks for a ready report after it and its ticket are saved.
 pub async fn reported(
     state: &AppState,
     session: SessionId,
     report: ReportState,
+    ready_ticket: Option<TicketId>,
 ) -> Result<(), ApiError> {
-    // A worker that reports is at work again, whatever held it up.
     crate::stall::clear(state, session).await?;
     crate::verifier::worker_reported(state, session, report).await?;
-    let mut ready_ticket = None;
-    if report == ReportState::Ready {
-        let _change = CHANGES.lock().await;
-        if let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
-            && matches!(ticket.stage, TicketStage::Running | TicketStage::Review)
-        {
-            // Ready again while it waits: automatically checked conditions
-            // must pass for the new report.
-            ticket.stage = TicketStage::Review;
-            ticket.updated_at = Utc::now();
-            let id = ticket.id;
-            db(state, move |store| store.update_ticket(&ticket)).await?;
-            ready_ticket = Some(id);
-        }
-    }
     if let Some(ticket_id) = ready_ticket {
         crate::orchestrator::evaluate_ticket(state, ticket_id, true).await?;
         crate::verifier::review(state, ticket_id).await;

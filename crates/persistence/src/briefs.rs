@@ -22,6 +22,15 @@ pub struct BriefRevision {
     pub created_at: String,
 }
 
+/// Stored as a JSON list; anything unreadable reads as none.
+fn paths(text: String) -> Vec<String> {
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn paths_json(paths: &[String]) -> String {
+    serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_owned())
+}
+
 /// How many past versions Tendly keeps per workspace.
 pub const REVISIONS_KEPT: usize = 20;
 
@@ -30,7 +39,7 @@ impl Store {
         let connection = self.connection.lock().expect("sqlite lock");
         connection
             .query_row(
-                "SELECT directories, verify, constraints, pitfalls, updated_at, updated_by
+                "SELECT directories, verify, constraints, pitfalls, updated_at, updated_by, sensitive_paths
                  FROM workspace_briefs WHERE workspace_id=?1",
                 [workspace.to_string()],
                 |row| {
@@ -41,6 +50,7 @@ impl Store {
                             verify: row.get(1)?,
                             constraints: row.get(2)?,
                             pitfalls: row.get(3)?,
+                            sensitive_paths: paths(row.get(6)?),
                         },
                         updated_at: row.get(4)?,
                         updated_by: row.get(5)?,
@@ -62,11 +72,11 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO workspace_briefs
-                (workspace_id, directories, verify, constraints, pitfalls, updated_at, updated_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                (workspace_id, directories, verify, constraints, pitfalls, updated_at, updated_by, sensitive_paths)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(workspace_id) DO UPDATE SET
                 directories=?2, verify=?3, constraints=?4, pitfalls=?5,
-                updated_at=?6, updated_by=?7",
+                updated_at=?6, updated_by=?7, sensitive_paths=?8",
             params![
                 workspace.to_string(),
                 body.directories,
@@ -75,12 +85,13 @@ impl Store {
                 body.pitfalls,
                 now,
                 actor,
+                paths_json(&body.sensitive_paths),
             ],
         )?;
         tx.execute(
             "INSERT INTO workspace_brief_revisions
-                (workspace_id, directories, verify, constraints, pitfalls, actor, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (workspace_id, directories, verify, constraints, pitfalls, actor, created_at, sensitive_paths)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 workspace.to_string(),
                 body.directories,
@@ -89,6 +100,7 @@ impl Store {
                 body.pitfalls,
                 actor,
                 now,
+                paths_json(&body.sensitive_paths),
             ],
         )?;
         tx.execute(
@@ -115,7 +127,7 @@ impl Store {
     ) -> Result<Vec<BriefRevision>> {
         let connection = self.connection.lock().expect("sqlite lock");
         let mut statement = connection.prepare(
-            "SELECT id, directories, verify, constraints, pitfalls, actor, created_at
+            "SELECT id, directories, verify, constraints, pitfalls, actor, created_at, sensitive_paths
              FROM workspace_brief_revisions WHERE workspace_id=?1
              ORDER BY id DESC LIMIT ?2",
         )?;
@@ -129,6 +141,7 @@ impl Store {
                         verify: row.get(2)?,
                         constraints: row.get(3)?,
                         pitfalls: row.get(4)?,
+                        sensitive_paths: paths(row.get(7)?),
                     },
                     actor: row.get(5)?,
                     created_at: row.get(6)?,
@@ -150,6 +163,8 @@ pub struct BriefInput {
     pub constraints: String,
     #[serde(default)]
     pub pitfalls: String,
+    #[serde(default)]
+    pub sensitive_paths: Vec<String>,
 }
 
 impl BriefInput {
@@ -159,6 +174,7 @@ impl BriefInput {
             verify: self.verify,
             constraints: self.constraints,
             pitfalls: self.pitfalls,
+            sensitive_paths: self.sensitive_paths,
         }
     }
 }

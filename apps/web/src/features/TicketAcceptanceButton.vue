@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useI18n } from "../i18n";
-import { reviewInProgress, ticketAcceptanceActions, type Ticket } from "./orchestrator";
+import { forceOffered, reviewInProgress, ticketAcceptanceActions, type Ticket } from "./orchestrator";
 
 const props = defineProps<{ ticket: Ticket; disabled: boolean; force?: boolean }>();
 const emit = defineEmits<{ accept: [] }>();
@@ -11,7 +11,7 @@ const actions = computed(() => ticketAcceptanceActions(props.ticket));
 
 <template>
   <button
-    v-if="actions && (!force || actions.force)"
+    v-if="actions && (!force || forceOffered(ticket))"
     type="button"
     :class="['small-button', { primary: !force }]"
     :disabled="disabled || (!force && ticket.review_report_confirmed && !!reviewInProgress(ticket))"

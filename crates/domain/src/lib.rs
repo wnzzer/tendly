@@ -2,8 +2,10 @@ mod memory;
 mod references;
 pub use references::*;
 mod orchestration;
+mod risk;
 pub use memory::*;
 pub use orchestration::*;
+pub use risk::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

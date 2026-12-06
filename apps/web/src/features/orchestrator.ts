@@ -36,7 +36,7 @@ export interface RoutingReceipt {
 
 export type TicketStage = "draft" | "queued" | "running" | "review" | "delivered" | "cancelled";
 export type RequirementStatus = "draft" | "active" | "done" | "cancelled";
-export type Deliverable = "code" | "file" | "conclusion" | "external";
+export type Deliverable = "code" | "file" | "conclusion" | "external" | "release";
 export type ReportState = "progress" | "waiting" | "ready" | "blocked" | "failed" | "no_action";
 
 export type AcceptanceStatus = "pending" | "running" | "passed" | "failed" | "skipped";
@@ -167,6 +167,66 @@ export interface QuotaReserve {
   message?: string | null;
 }
 
+/**
+ * How much acceptance a ticket needs (docs/super-agent.md, "风险档位"): R0 a
+ * read-only conclusion, R1 ordinary code, R2 sensitive code, R3 a release or
+ * production. Tendly's rules only raise it; only the person lowers it, with a
+ * reason.
+ */
+export type RiskTier = "R0" | "R1" | "R2" | "R3";
+export const RISK_TIERS: readonly RiskTier[] = ["R0", "R1", "R2", "R3"];
+/** Who set a ticket's tier: inferred, the brain's plan, one of Tendly's rules, or the person. */
+export type RiskSource = "default" | "brain" | "rule" | "person";
+/** What "accept anyway" takes at a tier (crates/domain/src/risk.rs). */
+export type ForcePolicy = "allowed" | "needs_reason" | "emergency_only";
+export interface RiskChange {
+  from?: RiskTier | null;
+  to: RiskTier;
+  by: RiskSource;
+  reason?: string | null;
+  paths?: string[];
+  at: string;
+}
+export interface Risk {
+  tier: RiskTier;
+  source: RiskSource;
+  reason?: string | null;
+  /** Sensitive paths the worker's change touched, when a path rule raised it. */
+  paths?: string[];
+  history?: RiskChange[];
+}
+/** The person accepted a ticket with conditions still unmet. */
+export interface ForcedAcceptance {
+  tier: RiskTier;
+  reason?: string | null;
+  /** Released from the requirement page in an emergency (R3). */
+  emergency?: boolean;
+  unmet?: string[];
+  at: string;
+}
+/** A requirement's tier: its highest live ticket's, and where that came from. */
+export interface RequirementRisk {
+  tier: RiskTier;
+  source: RiskSource;
+  reason?: string | null;
+  paths?: string[];
+  ticket_id: string;
+  key: string;
+  /** Live tickets by tier, only the tiers that have any. */
+  counts?: Partial<Record<RiskTier, number>>;
+}
+export interface RequirementOverride {
+  ticket_id: string;
+  key: string;
+  tier: RiskTier;
+  reason?: string | null;
+  emergency?: boolean;
+  unmet?: string[];
+  at: string;
+}
+/** The longest reason the server keeps for a tier or an override, in characters. */
+export const RISK_REASON_LIMIT = 500;
+
 export interface Ticket {
   kind?: string;
   follow_up_to?: string;
@@ -231,6 +291,10 @@ export interface Ticket {
   verifier_activity?: string;
   /** While a worker's turn runs: when it began and the tool it is in (its name only). */
   run?: { turn_started_at: string; tool: string | null } | null;
+  /** Its risk tier; absent from a server older than tiers. */
+  risk?: Risk | null;
+  force_policy?: ForcePolicy;
+  forced?: ForcedAcceptance | null;
 }
 
 export interface Requirement {
@@ -244,6 +308,12 @@ export interface Requirement {
   acceptance: Acceptance[];
   created_at: string;
   updated_at: string;
+  /** Null before it has tickets; absent from a server older than tiers. */
+  risk?: RequirementRisk | null;
+  /** Tickets the person delivered with conditions unmet. */
+  overrides?: RequirementOverride[];
+  /** An R2 or R3 ticket was delivered with conditions unmet. */
+  partially_accepted?: boolean;
 }
 
 export interface Progress {
@@ -588,10 +658,27 @@ export const saveSettings = (settings: SchedulerSettings) =>
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);
-export const acceptTicket = (ticket: Ticket, force = false) =>
+export const acceptTicket = (ticket: Ticket, force = false, reason?: string) =>
   post(`/tickets/${encodeURIComponent(ticket.id)}/accept`, {
     report_id: ticket.delivery_report?.id ?? null,
     ...(force ? { force: true } : {}),
+    ...(force && reason?.trim() ? { reason: reason.trim() } : {}),
+  });
+/** The person sets a ticket's tier; lowering it needs a reason. */
+export const setTicketRisk = (id: string, risk: RiskTier, reason?: string) =>
+  request<RequirementView>(
+    `${base}/tickets/${encodeURIComponent(id)}/risk`,
+    json("PUT", { risk, ...(reason?.trim() ? { reason: reason.trim() } : {}) }),
+  );
+/**
+ * The only way past an R3 ticket's unmet conditions: from its requirement
+ * page, with a reason, after the person confirmed a second time.
+ */
+export const emergencyRelease = (requirementId: string, reason: string, ticketIds?: readonly string[]) =>
+  post(`/requirements/${encodeURIComponent(requirementId)}/emergency-release`, {
+    reason: reason.trim(),
+    confirmed: true,
+    ...(ticketIds ? { ticket_ids: ticketIds } : {}),
   });
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
@@ -701,6 +788,61 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   return undefined;
 }
 
+/** A ticket's tier, or none from a server older than tiers. */
+export const ticketTier = (ticket: Pick<Ticket, "risk">): RiskTier | undefined => ticket.risk?.tier ?? undefined;
+const tierRank = (tier: RiskTier) => RISK_TIERS.indexOf(tier);
+/** Lowering a tier is the person's to do, and needs a reason. */
+export const riskLowering = (from: RiskTier | undefined, to: RiskTier) => !!from && tierRank(to) < tierRank(from);
+/** The tier a row shows as a badge: R0 reads as nothing special and stays hidden. */
+export const riskBadge = (ticket: Pick<Ticket, "risk">): RiskTier | undefined => {
+  const tier = ticketTier(ticket);
+  return tier && tier !== "R0" ? tier : undefined;
+};
+/** The sensitive paths that raised it, for the hint beside its badge. */
+export const sensitivePaths = (ticket: Pick<Ticket, "risk">): string[] =>
+  ticket.risk?.source === "rule" ? (ticket.risk.paths ?? []) : [];
+/** What "accept anyway" takes for this ticket; a server older than tiers allows it. */
+export function forcePolicy(ticket: Pick<Ticket, "risk" | "force_policy">): ForcePolicy {
+  if (ticket.force_policy) return ticket.force_policy;
+  const tier = ticketTier(ticket);
+  return tier === "R3" ? "emergency_only" : tier === "R2" ? "needs_reason" : "allowed";
+}
+/** The automated conditions still unmet, as the server counts them for an override. */
+export const unmetAutomated = (ticket: Pick<Ticket, "acceptance">): Acceptance[] =>
+  ticket.acceptance.filter(
+    condition => (!condition.met || condition.status === "skipped") && condition.kind !== "person",
+  );
+/**
+ * Whether a row or the ticket's page offers "accept anyway": never at R3,
+ * whose unmet conditions only the requirement page's emergency release passes.
+ */
+export const forceOffered = (ticket: Ticket) =>
+  !!ticketAcceptanceActions(ticket)?.force && forcePolicy(ticket) !== "emergency_only";
+/** The R3 tickets of a requirement waiting for acceptance with automated conditions unmet. */
+export const emergencyCandidates = (view: RequirementView): Ticket[] =>
+  view.requirement.status === "active"
+    ? view.tickets.filter(
+        ticket => ticket.stage === "review" && ticketTier(ticket) === "R3" && unmetAutomated(ticket).length > 0,
+      )
+    : [];
+/** Whether the person may still change a ticket's tier: until it is delivered or cancelled. */
+export const riskEditable = (ticket: Pick<Ticket, "stage" | "risk">) =>
+  !!ticket.risk && ticket.stage !== "delivered" && ticket.stage !== "cancelled";
+/** Who set a tier, as copy the UI can translate. */
+export const RISK_SOURCE_LABEL: Record<RiskSource, string> = {
+  default: "Default",
+  brain: "Super agent",
+  rule: "Tendly rule",
+  person: "You",
+};
+/** What a tier means, as copy the UI can translate. */
+export const RISK_TIER_LABEL: Record<RiskTier, string> = {
+  R0: "Read-only conclusion",
+  R1: "Ordinary change",
+  R2: "Sensitive change",
+  R3: "Release or production",
+};
+
 /** The row can deliver in one click only when every condition is already met. */
 export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "details"; force: boolean } | undefined {
   if (
@@ -791,7 +933,13 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
       const acceptance = ticketAcceptanceActions(ticket);
       if (!acceptance) return rows(undefined, ...open);
       if (!acceptance.force) return rows(ROW.accept, ...open);
-      return rows(ROW.conditions, hasAutoChecks(ticket.acceptance) ? ROW.recheck : undefined, ROW.force, ROW.message);
+      // An R3 ticket is never forced from its row: only its requirement page releases it.
+      return rows(
+        ROW.conditions,
+        hasAutoChecks(ticket.acceptance) ? ROW.recheck : undefined,
+        forcePolicy(ticket) === "emergency_only" ? undefined : ROW.force,
+        ROW.message,
+      );
     }
   }
   // Between turns with nothing reported: a nudge is what helps; while it works, its session.

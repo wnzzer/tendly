@@ -624,6 +624,17 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
 
     let mut first = ticket(&f, "A", &[], "code");
     first["review"] = json!(false);
+    assert_eq!(
+        call(
+            f.app(),
+            "PUT",
+            "/api/preferences",
+            json!({"auto_deliver_low_risk": false})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let planned = tool_text(
         &agent_call(
             &f,
@@ -1797,6 +1808,18 @@ async fn stale_ready_reports_are_rejected_by_acceptance_and_the_brain_tool() {
     assert_eq!(view["tickets"][0]["delivery_report"]["id"], latest);
 }
 
+async fn process_ready(f: &Fixture, worker: Uuid) {
+    let ticket = {
+        let _change = crate::orchestrator::CHANGES.lock().await;
+        crate::scheduler::ready_transition(&f.state, worker)
+            .await
+            .unwrap()
+    };
+    crate::scheduler::reported(&f.state, worker, ReportState::Ready, ticket)
+        .await
+        .unwrap();
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn automatic_delivery_rechecks_when_a_new_ready_report_arrives_mid_command() {
@@ -1854,15 +1877,11 @@ async fn automatic_delivery_rechecks_when_a_new_ready_report_arrives_mid_command
     };
 
     ready("v2");
-    crate::scheduler::reported(&f.state, worker, ReportState::Ready)
-        .await
-        .unwrap();
+    process_ready(&f, worker).await;
     wait_for_check("started-v2").await;
 
     let v3 = ready("v3");
-    crate::scheduler::reported(&f.state, worker, ReportState::Ready)
-        .await
-        .unwrap();
+    process_ready(&f, worker).await;
     assert!(
         !cwd.join("started-v3").exists(),
         "only one command round may run"
@@ -1890,6 +1909,17 @@ async fn automatic_delivery_rechecks_when_a_new_ready_report_arrives_mid_command
 #[tokio::test]
 async fn large_dependency_handoffs_fit_launch_and_restart_and_legacy_reports_are_missing() {
     let (f, brain, token, _, spare) = stall_fixture().await;
+    assert_eq!(
+        call(
+            f.app(),
+            "PUT",
+            "/api/preferences",
+            json!({"auto_deliver_low_risk": false})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let (requirement, ids) = approved(
         &f,
         &token,
@@ -6154,5 +6184,295 @@ async fn a_question_offers_replies_a_command_and_a_check_that_answers_it_when_do
     let answer = &view["tickets"][0]["last_report"]["ask"]["answer"];
     assert_eq!(answer["by"], "brain", "{view}");
     assert_eq!(answer["text"], "A, as the person said");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn risk_tiers_gate_automatic_delivery_and_manual_overrides() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let mut r1 = ticket(&f, "R1", &[], "file");
+    r1["acceptance"] = json!([{"kind": "file", "label": "Artifact", "path": "artifact.txt"}]);
+    std::fs::write(f.path.join("repo/artifact.txt"), "verified").unwrap();
+    let mut r2 = ticket(&f, "R2", &[], "external");
+    r2["risk"] = json!("R0");
+    let mut r3 = ticket(&f, "R3", &[], "conclusion");
+    r3["risk"] = json!("R3");
+    let mut hold = ticket(&f, "HOLD", &[], "conclusion");
+    hold["acceptance"] = json!([{"kind": "person", "label": "Look at the screenshot"}]);
+    let (req, ids) = approved(
+        &f,
+        &token,
+        json!([ticket(&f, "R0", &[], "conclusion"), r1, r2, r3, hold]),
+    )
+    .await;
+    let view = view_of(&f, &req).await;
+    assert_eq!(view["requirement"]["risk"]["tier"], "R3");
+    assert_eq!(view["tickets"][2]["risk"]["source"], "rule");
+    assert_eq!(view["tickets"][2]["risk"]["tier"], "R2");
+
+    let r2 = &ids["R2"];
+    let lower = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "update", "ticket_id": r2, "changes": {"risk": "R1"}
+        }),
+    )
+    .await;
+    assert_eq!(lower["isError"], true, "{lower}");
+    let risk_url = format!("/api/orchestrator/tickets/{r2}/risk");
+    assert_eq!(
+        call(f.app(), "PUT", &risk_url, json!({"risk": "R1"}))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, lowered) = call(
+        f.app(),
+        "PUT",
+        &risk_url,
+        json!({
+            "risk": "R1", "reason": "Sandbox operation"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lowered}");
+    let change = lowered["tickets"][2]["risk"]["history"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(change["by"], "person");
+    assert_eq!(change["from"], "R2");
+    assert_eq!(change["reason"], "Sandbox operation");
+    let edit = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "update", "ticket_id": r2,
+            "changes": {"title": "Updated sandbox operation", "deliverable": "external"}
+        }),
+    )
+    .await;
+    assert_eq!(edit["isError"], false, "{edit}");
+    assert_eq!(view_of(&f, &req).await["tickets"][2]["risk"]["tier"], "R1");
+    assert_eq!(
+        call(f.app(), "PUT", &risk_url, json!({"risk": "R2"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    for key in ["R0", "R1", "R2", "R3", "HOLD"] {
+        set_stage(&f, &json!(ids[key]), TicketStage::Review);
+        if key != "R1" {
+            crate::orchestrator::evaluate_ticket(&f.state, ids[key].parse().unwrap(), false)
+                .await
+                .unwrap();
+        }
+    }
+    crate::orchestrator::evaluate_ticket(&f.state, ids["R1"].parse().unwrap(), false)
+        .await
+        .unwrap();
+    let view = view_of(&f, &req).await;
+    for index in [0, 1] {
+        assert_eq!(view["tickets"][index]["stage"], "delivered");
+    }
+    for index in [2, 3, 4] {
+        assert_eq!(view["tickets"][index]["stage"], "review");
+    }
+    let accept_url = |key: &str| format!("/api/orchestrator/tickets/{}/accept", ids[key]);
+    assert_eq!(
+        call(f.app(), "POST", &accept_url("R2"), json!({"force": true}))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, partial) = call(
+        f.app(),
+        "POST",
+        &accept_url("R2"),
+        json!({
+            "force": true, "reason": "Read-back checked manually"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{partial}");
+    assert_eq!(partial["requirement"]["partially_accepted"], true);
+    assert_eq!(
+        partial["requirement"]["overrides"][0]["reason"],
+        "Read-back checked manually"
+    );
+
+    assert_eq!(
+        call(
+            f.app(),
+            "POST",
+            &accept_url("R3"),
+            json!({
+                "force": true, "reason": "Regression rollback"
+            })
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let emergency = format!("/api/orchestrator/requirements/{req}/emergency-release");
+    assert_eq!(
+        call(
+            f.app(),
+            "POST",
+            &emergency,
+            json!({"reason": "Regression rollback"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, released) = call(
+        f.app(),
+        "POST",
+        &emergency,
+        json!({
+            "reason": "Regression rollback", "confirmed": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["tickets"][3]["stage"], "delivered");
+    assert_eq!(released["tickets"][3]["forced"]["emergency"], true);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabling_auto_delivery_during_review_adds_a_person_condition() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let mut artifact = ticket(&f, "A", &[], "file");
+    artifact["acceptance"] = json!([{"kind": "file", "label": "Artifact", "path": "artifact.txt"}]);
+    std::fs::write(f.path.join("repo/artifact.txt"), "verified").unwrap();
+    let (_, ids) = approved(&f, &token, json!([artifact])).await;
+    let id = ids["A"].parse().unwrap();
+    set_stage(&f, &json!(ids["A"]), TicketStage::Review);
+    let store = &f.state.store;
+    assert_eq!(store.ticket(id).unwrap().unwrap().acceptance.len(), 1);
+    assert_eq!(
+        call(
+            f.app(),
+            "PUT",
+            "/api/preferences",
+            json!({"auto_deliver_low_risk": false})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    crate::orchestrator::evaluate_ticket(&f.state, id, false)
+        .await
+        .unwrap();
+    let updated = store.ticket(id).unwrap().unwrap();
+    assert_eq!(updated.stage, TicketStage::Review);
+    assert!(updated.acceptance[0].met);
+    assert_eq!(
+        updated.acceptance[1].check,
+        tendly_domain::AcceptanceCheck::Person
+    );
+    assert!(!updated.acceptance[1].met);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn ready_commit_touching_sensitive_paths_raises_the_tier_before_delivery() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let id = ids["A"].parse().unwrap();
+    let store = &f.state.store;
+    let workspace = store.get_session(brain).unwrap().unwrap().workspace_id;
+    let repo = f.path.join("repo");
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    std::fs::create_dir_all(repo.join("migrations")).unwrap();
+    std::fs::write(repo.join("migrations/new.sql"), "SELECT 1;").unwrap();
+    git(&repo, &["add", "migrations/new.sql"]);
+    git(&repo, &["commit", "-qm", "Sensitive change"]);
+    let brief = tendly_domain::WorkspaceBrief {
+        sensitive_paths: vec!["migrations/".into()],
+        ..Default::default()
+    };
+    store.save_brief(workspace, &brief, "person").unwrap();
+    let worker = store
+        .create_session(workspace, ProviderKind::Codex, "Worker")
+        .unwrap();
+    let mut entry = store.ticket(id).unwrap().unwrap();
+    entry.stage = TicketStage::Running;
+    entry.session_id = Some(worker.id);
+    entry.review_base = Some(base);
+    entry.risk_record = None;
+    store.update_ticket(&entry).unwrap();
+    assert_eq!(entry.tier(), tendly_domain::RiskTier::R0);
+    store
+        .add_report(
+            worker.id,
+            NewReport {
+                state: ReportState::Ready,
+                summary: "Committed the change",
+                detail: None,
+                question: None,
+            },
+        )
+        .unwrap();
+    process_ready(&f, worker.id).await;
+    let updated = store.ticket(id).unwrap().unwrap();
+    assert_eq!(updated.stage, TicketStage::Review);
+    assert_eq!(updated.tier(), tendly_domain::RiskTier::R2);
+    assert_eq!(updated.risk().paths, ["migrations/new.sql"]);
+    assert!(
+        updated
+            .acceptance
+            .iter()
+            .any(|c| c.check == tendly_domain::AcceptanceCheck::Review)
+    );
+    let mut lowered = updated;
+    let mut risk = lowered.risk();
+    risk.set_by_person(
+        tendly_domain::RiskTier::R1,
+        Some("Sandbox fixture".into()),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    lowered.risk_record = Some(risk);
+    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered)
+        .await
+        .unwrap();
+    assert_eq!(lowered.tier(), tendly_domain::RiskTier::R1);
+    let mut risk = lowered.risk();
+    risk.set_by_person(
+        tendly_domain::RiskTier::R0,
+        Some("Read-only sandbox fixture".into()),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    lowered.risk_record = Some(risk);
+    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered)
+        .await
+        .unwrap();
+    assert_eq!(lowered.tier(), tendly_domain::RiskTier::R0);
+    std::fs::write(repo.join("migrations/another.sql"), "SELECT 2;").unwrap();
+    git(&repo, &["add", "migrations/another.sql"]);
+    git(&repo, &["commit", "-qm", "Another sensitive change"]);
+    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered)
+        .await
+        .unwrap();
+    assert_eq!(lowered.tier(), tendly_domain::RiskTier::R2);
     f.state.chats.shutdown().await;
 }

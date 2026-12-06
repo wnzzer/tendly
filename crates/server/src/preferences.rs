@@ -51,6 +51,10 @@ pub struct Preferences {
     pub automatic_review_repair: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_repair_limit: Option<u8>,
+    /// R0/R1 tickets deliver themselves once every command, file and review
+    /// condition passes. On unless turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_deliver_low_risk: Option<bool>,
     /// Official account IDs whose endpoint quota badge the user has hidden.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_account_quotas: Vec<Uuid>,
@@ -87,6 +91,7 @@ impl Default for Preferences {
             cross_review: None,
             automatic_review_repair: None,
             review_repair_limit: None,
+            auto_deliver_low_risk: None,
             hidden_account_quotas: Vec::new(),
             resource_monitoring: None,
             appearance: None,
@@ -115,6 +120,10 @@ impl Preferences {
 
     pub fn agent_tools(&self) -> bool {
         self.agent_tools != Some(false)
+    }
+
+    pub fn auto_deliver_low_risk(&self) -> bool {
+        self.auto_deliver_low_risk != Some(false)
     }
 }
 

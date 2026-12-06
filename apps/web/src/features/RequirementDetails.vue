@@ -9,9 +9,13 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
+import RiskBadge from "./RiskBadge.vue";
 import TicketStateIcon from "./TicketStateIcon.vue";
 import TicketRowActions from "./TicketRowActions.vue";
 import {
+  emergencyCandidates,
+  riskEditable,
+  RISK_SOURCE_LABEL,
   requirementCancellable,
   segments,
   since,
@@ -46,12 +50,16 @@ const emit = defineEmits<{
   approve: [];
   recheck: [];
   cancel: [];
+  editRisk: [ticket: Ticket];
+  emergency: [];
 }>();
 const { t } = useI18n();
 const dialog = ref<HTMLDialogElement>();
 const body = ref<HTMLElement>();
 
 const requirement = computed(() => props.view.requirement);
+const riskOwner = computed(() => props.view.tickets.find(ticket => ticket.id === requirement.value.risk?.ticket_id));
+const canRelease = computed(() => emergencyCandidates(props.view).length > 0);
 const progress = computed(() => props.view.progress);
 const bar = computed(() => segments(progress.value).filter(segment => segment.stage !== "queued"));
 const showCancelled = ref(false);
@@ -161,6 +169,21 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
         </span>
       </div>
       <h2>{{ requirement.title }}</h2>
+      <div v-if="requirement.risk" class="rq-status">
+        <strong>{{ requirement.risk.tier }}</strong>
+        <span :title="requirement.risk.reason || undefined">
+          {{ t(RISK_SOURCE_LABEL[requirement.risk.source]) }} · {{ requirement.risk.key }}
+        </span>
+        <button
+          v-if="riskOwner && riskEditable(riskOwner)"
+          type="button"
+          class="small-button"
+          :disabled="busy"
+          @click="emit('editRisk', riskOwner)"
+        >
+          {{ t("Change risk tier") }}
+        </button>
+      </div>
       <div class="rq-status">
         <template v-if="requirement.status === 'draft'">
           <span class="rq-dot" />
@@ -169,7 +192,10 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
         </template>
         <template v-else>
           <span v-if="done" class="rq-dot ok" />
-          <span v-if="done" class="rq-word ok">{{ t("Done") }}</span>
+          <span v-if="requirement.partially_accepted" class="rq-word">{{
+            t("Partially accepted (manual override)")
+          }}</span>
+          <span v-else-if="done" class="rq-word ok">{{ t("Done") }}</span>
           <span v-else-if="dropped" class="rq-word">{{ t("Cancelled") }}</span>
           <span v-else-if="progress.tickets" class="rq-seg" :title="t('estimated by stage')"
             ><i
@@ -185,6 +211,15 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
         </template>
         <span class="rq-primary">
           <button
+            v-if="canRelease"
+            type="button"
+            class="small-button danger"
+            :disabled="busy"
+            @click="emit('emergency')"
+          >
+            {{ t("Emergency release") }}
+          </button>
+          <button
             v-if="requirement.status === 'draft'"
             type="button"
             class="small-button primary"
@@ -199,6 +234,11 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
 
     <div ref="body" class="rq-body" @scroll.passive="scrolled = ($event.target as HTMLElement).scrollTop > 0">
       <slot name="summary" />
+      <ul v-if="requirement.partially_accepted" class="rq-sec">
+        <li v-for="override in requirement.overrides" :key="override.ticket_id">
+          {{ override.key }} · {{ override.tier }} · {{ override.reason }}
+        </li>
+      </ul>
       <section v-if="goal" class="rq-sec">
         <p :class="['rq-text', { folded: goalLong && !goalOpen }]">{{ goal }}</p>
         <button v-if="goalLong" type="button" class="rq-more" :aria-expanded="goalOpen" @click="goalOpen = !goalOpen">
@@ -232,6 +272,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               <span :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]">{{
                 ticketStatusText(ticket, t, now)
               }}</span>
+              <RiskBadge :ticket="ticket" :editable="riskEditable(ticket)" @edit="emit('editRisk', ticket)" />
               <TicketRowActions
                 quiet
                 :approval="ticketAttention(ticket)?.kind === 'approval'"

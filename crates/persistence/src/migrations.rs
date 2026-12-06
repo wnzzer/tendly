@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 40;
+pub(crate) const SCHEMA_VERSION: i64 = 42;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -439,7 +439,11 @@ impl Store {
         migrate_orchestration_refs(&tx)?;
         migrate_delivery_report(&tx)?;
         tx.execute_batch(REPORT_ASKS_SQL)?;
-        migrate_review_follow_up(&tx)?;
+        migrate_columns(
+            &tx,
+            include_str!("../../../migrations/0040_review_follow_up.sql"),
+        )?;
+        migrate_columns(&tx, include_str!("../../../migrations/0042_risk_tiers.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -499,11 +503,11 @@ impl Store {
     }
 }
 
-/// 0040, one statement at a time: a column already there (from an earlier
-/// build or another branch's schema) is left alone, so the step is idempotent
-/// whatever version it starts from.
-fn migrate_review_follow_up(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    for statement in include_str!("../../../migrations/0040_review_follow_up.sql")
+/// 0040 and 0042, one statement at a time: a column already there (from an
+/// earlier build or another branch's schema) is left alone, so the step is
+/// idempotent whatever version it starts from.
+fn migrate_columns(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<()> {
+    for statement in sql
         .split(';')
         .map(|statement| {
             statement
