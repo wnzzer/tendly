@@ -875,6 +875,26 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     .await;
     assert_eq!(code, StatusCode::OK, "{set}");
     assert_eq!(set["paused"], false);
+    // The settings say which slots are taken, as the scheduler counts them:
+    // B runs on its endpoint; queued C takes none.
+    let (_, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
+    let view = view_of(&f, &requirement).await;
+    let b = &view["tickets"][1];
+    assert_eq!(b["stage"], "running", "{view}");
+    assert_eq!(settings["slots_in_use"]["total"], 1, "{settings}");
+    assert_eq!(
+        settings["slots_in_use"]["by_endpoint"][b["endpoint_id"].as_str().unwrap()],
+        1,
+        "{settings}"
+    );
+    assert_eq!(
+        settings["slots_in_use"]["by_endpoint"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1,
+        "{settings}"
+    );
     // A ticket whose endpoint cannot run it is held, saying why, and never
     // started on it.
     crate::scheduler::pass(&f.state).await;

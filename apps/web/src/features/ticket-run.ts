@@ -85,6 +85,13 @@ export function runChipSaysRunning(ticket: Ticket): boolean {
   return kind === "working" || kind === "starting";
 }
 
+/** Why a ticket's tokens are missing or partial, as an English sentence to translate. */
+export function tokensReason(reason: TokensText["reason"]): string {
+  return reason === "terminal_session"
+    ? "a terminal-mode worker, whose client reports no token counts"
+    : "a worker whose client has not reported a finished turn yet";
+}
+
 export interface TokensText {
   /** "12k", or "—" when no worker of the ticket could be measured. */
   text: string;

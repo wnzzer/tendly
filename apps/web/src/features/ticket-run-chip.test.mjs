@@ -82,3 +82,18 @@ test("a ticket that is not in flight shows only its tokens, and nothing when it 
   const queued = await render({ ticket: ticket({ stage: "queued", session_id: null, run: null }) });
   assert.doesNotMatch(queued, /run-chip/);
 });
+
+test("in a list row only a turn in progress and a real count show; a missing count is left to the tooltip", async () => {
+  const gone = { session_id: "x", provider: "codex", reason: "terminal_session" };
+  const idle = await render({
+    compact: true,
+    ticket: ticket({ activity: "stopped", run: null }),
+    tokens: tokens({ available: false, total: 0, measured_sessions: 0, unmeasured: [gone] }),
+  });
+  assert.doesNotMatch(idle, /run-chip/);
+  const counted = await render({ compact: true, ticket: ticket({ activity: "idle", run: null }), tokens: tokens() });
+  assert.doesNotMatch(counted, /Worker idle<\/span>/);
+  assert.match(counted, /13k<small/);
+  const working = await render({ compact: true, ticket: ticket(), tokens: tokens() });
+  assert.match(working, /Bash/);
+});

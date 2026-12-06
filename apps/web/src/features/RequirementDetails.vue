@@ -225,13 +225,14 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             <TicketStateIcon class="rq-state" :ticket="ticket" />
             <span class="rq-name"
               ><span class="rq-key">{{ ticket.key }}</span
-              >{{ ticket.title }}</span
+              ><span class="rq-title">{{ ticket.title }}</span></span
             >
             <span class="rq-end">
               <span :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]">{{
                 ticketStatusText(ticket, t, now)
               }}</span>
               <TicketRowActions
+                quiet
                 :ticket-key="ticket.key"
                 :actions="rowActions(ticket)"
                 :disabled="busy"
@@ -523,6 +524,11 @@ h3 span {
 .rq-row .rq-state {
   grid-row: 1;
 }
+@media (hover: hover) and (pointer: fine) {
+  .rq-row:not(:hover):not(:focus-within):not(.focus) :deep(.tr-end.quiet .tr-more-btn:not([aria-expanded="true"])) {
+    opacity: 0;
+  }
+}
 .rq-row:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
@@ -531,11 +537,17 @@ h3 span {
   opacity: 0.6;
 }
 .rq-name {
-  overflow: hidden;
+  display: flex;
+  min-width: 0;
   white-space: nowrap;
+}
+.rq-title {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 .rq-key {
+  flex: none;
   margin-right: var(--space-2);
   color: var(--muted);
   font-variant-numeric: tabular-nums;

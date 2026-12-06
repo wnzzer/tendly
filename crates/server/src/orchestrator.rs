@@ -3833,7 +3833,27 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let mut view = serde_json::to_value(crate::scheduler::configured_settings(&state).await?)
         .map_err(ApiError::internal)?;
     view["native_chats"] = json!(state.chats.load());
+    view["slots_in_use"] = slots_in_use(&state).await?;
     Ok(Json(view))
+}
+
+/// The slots taken now, across every super agent, counted as the scheduler
+/// counts them: running tickets that are not held up, and of those, how many
+/// run on each endpoint.
+async fn slots_in_use(state: &AppState) -> Result<Value, ApiError> {
+    let running = db(state, |store| store.tickets_in_stage(TicketStage::Running)).await?;
+    let mut by_endpoint = serde_json::Map::new();
+    let mut total = 0u64;
+    for ticket in running.iter().filter(|ticket| ticket.stall.is_none()) {
+        total += 1;
+        if let Some(endpoint) = ticket.endpoint_id {
+            let count = by_endpoint
+                .entry(endpoint.to_string())
+                .or_insert_with(|| json!(0));
+            *count = json!(count.as_u64().unwrap_or(0) + 1);
+        }
+    }
+    Ok(json!({ "total": total, "by_endpoint": by_endpoint }))
 }
 
 async fn put_settings(
