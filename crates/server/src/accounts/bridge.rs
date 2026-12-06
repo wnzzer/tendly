@@ -58,6 +58,7 @@ pub(super) async fn bridge(
         for key in spec.env_remove { command.env_remove(key); } command.envs(spec.env);
         if let Some(proxy) = record.proxy_url.as_deref() {
             command.envs(proxy_environment(proxy));
+            command.env("NO_PROXY", "").env("no_proxy", "");
         } else {
             // An account with no proxy configured stays direct rather than
             // silently inheriting whatever the host shell happened to export.

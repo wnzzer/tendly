@@ -419,7 +419,7 @@ impl ClientAdapter for Gemini {
         let rows = parse_model_list(output);
         Some(if rows.is_empty() {
             Err(ApiError::bad(
-                "agy listed no models. Sign this account in to Google first.",
+                "agy listed no models. Check the account's sign-in and network connection.",
             ))
         } else {
             crate::model_catalog::parse_models(json!({ "data": rows }), "agy://models".into())

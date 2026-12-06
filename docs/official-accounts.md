@@ -56,9 +56,11 @@ Claude 的 quota reset 仍不提供。CPA/CLIProxyAPI 的 `reset-quota` 主要�
 
 Anthropic 官方说明：未经批准，不允许第三方开发者为产品提供 claude.ai 登录或额度，包括基于 Agent SDK 的产品。这里的实现不新增登录流程、不交换 token、不代理模型请求，只在用户主动点击时读取本机官方登录上下文并调用官方 usage endpoint；遇到官方拒绝或接口变化，应明确提示 unavailable，而不是伪造数字。
 
-## Gemini（Antigravity）：额度来自 `agy -p /quota`
+## Gemini（Antigravity）：用 `agy usage` 查询登录和额度
 
-agy 自己管理 Google 登录；Tendly 只读 `antigravity-cli/antigravity-oauth-token` 里的邮箱判断是否已登录，不读 token。额度来自 `agy -p /quota` 的输出（每行「模型组 / 窗口 / 剩余百分比 / 重置时间」），取第一组（Gemini Models）的 5 小时与每周窗口；agy 对尚未开始的窗口报 `1970-01-01` 作为重置时间，按「没有重置时间」处理。这个查询不消耗模型额度，但每次都要联网做一次静默登录（约 5–8 秒）；本机到 Google 的网络偶发 TLS 握手超时时，agy 会超过 45 秒没有输出，此次查询记为失败并按退避重试，失败原因写进账号的 `error` 与 `quota_refresh.last_error`（排查时看 `~/.gemini/antigravity-cli/log/cli-*.log`）。
+agy 自己管理 Google 登录，可以使用 macOS 登录钥匙串。Tendly 通过无需交互的 `agy usage` 查询登录和额度：收到额度就确认已登录，收到 agy 明确的登录提示就显示未登录，联网或客户端异常会显示查询失败。只有旧版 agy 明确不支持 `usage` 时，才检查旧文件 `antigravity-cli/antigravity-oauth-token`，确认有登录记录后调用 `agy -p /quota`。Tendly 不返回令牌或 agy 的原始诊断输出。
+
+额度查询使用账号代理，不消耗模型额度，最多等待 45 秒。解析第一组（Gemini Models）的 5 小时与每周窗口。尚未开始的窗口会报告 `1970-01-01`，界面显示为没有重置时间。查询失败会按下节退避。打开「自动查询剩余额度」后，即使 agy 确认未登录，Tendly 也会继续按 5 分钟间隔检查，发现登录或登出后更新状态。也可在「设置 → 官方账号」选中账号，点「刷新官方状态」或「查询用量」。
 
 ## 额度自动刷新、过旧标记与「已用尽」
 

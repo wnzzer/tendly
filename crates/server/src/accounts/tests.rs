@@ -1042,6 +1042,108 @@ fn agy_view(base: &AccountView, used: f64, resets_in: i64) -> AccountView {
 }
 
 #[tokio::test]
+async fn gemini_refresh_updates_the_quota_cache_and_endpoint_sign_in() {
+    let f = Fixture::new();
+    let account = f.create(ProviderKind::Gemini).await;
+    let proxy = "http://127.0.0.1:7890";
+    let Json(configured) = set_proxy(
+        State(f.state.clone()),
+        RoutePath(account.id),
+        Json(ProxyPatch {
+            proxy_url: Some(proxy.into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(configured.proxy_url.as_deref(), Some(proxy));
+    f.state
+        .store
+        .set_preferences(&json!({"auto_refresh_accounts":[account.id]}))
+        .unwrap();
+    let bridge = f.root.join("native-bridge");
+    fs::create_dir(&bridge).unwrap();
+    fs::write(bridge.join("history.mjs"), "").unwrap();
+    fs::write(
+        bridge.join("account.mjs"),
+        r#"import { existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const input = createInterface({ input: process.stdin });
+input.once('line', line => {
+  const job = JSON.parse(line);
+  if (job.provider !== 'gemini' || job.action !== 'usage' ||
+      process.env.HTTPS_PROXY !== 'http://127.0.0.1:7890' ||
+      process.env.NO_PROXY !== '') process.exit(1);
+  const signedIn = existsSync(`${job.config_dir}/fixture-signed-in`);
+  console.log(JSON.stringify({ type: 'view', view: {
+    status: signedIn ? 'signed_in' : 'signed_out',
+    checked_at: new Date().toISOString(),
+    limits: signedIn ? { primary: { used_percent: 25, window_kind: 'five_hour' } } : null,
+    capabilities: { login: false, refresh_token: false, quota: false, reset_quota: false, logout: false, usage: true },
+    usage: { availability: signedIn ? 'available' : 'not_reported', source: 'agy_quota' },
+  } }));
+  input.close();
+  process.stdin.destroy();
+});"#,
+    )
+    .unwrap();
+    write_usage_cache(
+        &f.state,
+        account.id,
+        &CachedUsage {
+            limits: agy_view(&account, 80.0, 3600).limits.unwrap(),
+            checked_at: "2026-11-30T00:00:00Z".into(),
+            source: Some("agy_quota".into()),
+        },
+    );
+    let profile = f
+        .state
+        .store
+        .get_endpoint_profile(account.profile_id)
+        .unwrap()
+        .unwrap();
+
+    refresh_due(&f.state).await;
+    let signed_out = view(&f.state, account.id).unwrap();
+    assert_eq!(signed_out.status, "signed_out");
+    assert_eq!(signed_out.usage.unwrap().availability, "not_reported");
+    let quota = signed_out.quota_refresh.unwrap();
+    assert!(quota.stale);
+    assert_eq!(quota.failures, 0);
+    assert!(quota.last_error.is_none());
+    assert_eq!(
+        crate::endpoint_usability::of(&f.state, &profile)
+            .await
+            .unwrap()
+            .0,
+        Some(crate::endpoint_usability::Reason::SignedOut)
+    );
+
+    let signed_in_path = Path::new(&account.storage_path).join("fixture-signed-in");
+    fs::write(signed_in_path, "").unwrap();
+    let signed_in = refresh(
+        State(f.state.clone()),
+        RoutePath(account.id),
+        Json(Refresh {
+            refresh_token: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(signed_in.status, "signed_in");
+    assert!(!signed_in.quota_refresh.unwrap().stale);
+    let cached = read_usage_cache(&f.state, account.id).unwrap();
+    assert_eq!(cached.checked_at, signed_in.checked_at.unwrap());
+    assert_eq!(cached.limits.primary.unwrap().used_percent, 25.0);
+    assert!(
+        crate::endpoint_usability::of(&f.state, &profile)
+            .await
+            .unwrap()
+            .usable()
+    );
+}
+
+#[tokio::test]
 async fn old_cached_figures_are_marked_stale_and_failures_are_remembered() {
     let f = Fixture::new();
     let account = f.create(ProviderKind::Gemini).await;

@@ -1,7 +1,5 @@
-// Gemini accounts, through Google's Antigravity CLI (agy). Sign-in happens in
-// agy itself; Tendly reads who is signed in and asks agy for the account's
-// quota (`agy -p /quota`). The OAuth token is never read out: only the email
-// agy stores beside it.
+// Antigravity owns sign-in and knows where its credentials are stored. Its
+// non-interactive `usage` command reads quota without starting a conversation.
 import { spawnNative as spawn } from './native-spawn.mjs';
 import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,16 +7,24 @@ import { join } from 'node:path';
 import { clean, noCapabilities } from './account-common.mjs';
 
 const MAX_OUTPUT = 64 * 1024;
+const QUOTA_TIMEOUT = 45000;
 
-/** Who agy holds a sign-in for in this home, by email only. */
-export async function signedInEmail(home) {
+// Only these fixed messages may cross the bridge. agy can put account data
+// in its diagnostics, and filesystem errors can expose private paths.
+class QuotaError extends Error {}
+
+/** Older agy needs a local sign-in before running the print-mode quota command. */
+async function legacySignIn(home) {
   try {
     const raw = await readFile(join(home, 'antigravity-cli', 'antigravity-oauth-token'), 'utf8');
     if (raw.length > MAX_OUTPUT) return { signedIn: false };
     const stored = JSON.parse(raw);
     const signedIn = !!stored && typeof stored === 'object' && !!stored.token && typeof stored.token === 'object';
     return { signedIn, email: signedIn ? clean(stored.id_token_email, 200) : undefined };
-  } catch { return { signedIn: false }; }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { signedIn: false };
+    throw new QuotaError('The legacy Antigravity sign-in file could not be read.');
+  }
 }
 
 const WINDOWS = [
@@ -27,7 +33,7 @@ const WINDOWS = [
 ];
 
 /**
- * `agy -p /quota` prints one window per line: the model group, the window,
+ * `agy usage` and the old `/quota` command print one window per line: the model group, the window,
  * what is left of it and when it resets, tab-separated:
  * `Gemini Models<TAB>Five Hour Limit Remaining<TAB>99%<TAB>2026-11-25T16:14:10Z`.
  * The first group, agy's own Gemini models, fills the account's two windows;
@@ -67,38 +73,73 @@ async function withHome(job, env, run) {
   } finally { await rm(home, { recursive: true, force: true }); }
 }
 
-function quota(job, env, signal) {
-  return withHome(job, env, home => new Promise((resolveQuota, rejectQuota) => {
-    let output = '';
-    const child = spawn(job.program || 'agy', ['-p', '/quota'], { cwd: home.HOME ?? job.config_dir, env: home, stdio: ['ignore', 'pipe', 'ignore'] });
-    const timer = setTimeout(() => { child.kill('SIGKILL'); rejectQuota(new Error('agy /quota did not answer within 45 seconds; it may not be able to reach Google.')); }, 45000);
+/** @returns {Promise<{output: string, diagnostic: string, code: number | null}>} */
+function runQuota(job, args, env, cwd, signal, timeout) {
+  return new Promise((resolveQuota, rejectQuota) => {
+    let output = '', diagnostic = '';
+    const child = spawn(job.program || 'agy', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const finish = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish();
+      rejectQuota(new QuotaError('agy did not answer within 45 seconds; it may not be able to reach Google.'));
+    }, timeout);
     const abort = () => child.kill('SIGKILL');
     signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => { output += chunk; if (output.length > MAX_OUTPUT) child.kill('SIGKILL'); });
-    child.once('error', () => { clearTimeout(timer); rejectQuota(new Error('Native Antigravity client (agy) is unavailable.')); });
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { output += chunk; if (output.length > MAX_OUTPUT) abort(); });
+    child.stderr.on('data', chunk => { diagnostic += chunk; if (diagnostic.length > MAX_OUTPUT) abort(); });
+    child.once('error', () => { finish(); rejectQuota(new QuotaError('Native Antigravity client (agy) is unavailable.')); });
     child.once('close', code => {
-      clearTimeout(timer); signal?.removeEventListener('abort', abort);
-      if (code === 0) resolveQuota(output); else rejectQuota(new Error(`agy /quota exited with ${code ?? 'a signal'}; see agy's log under antigravity-cli/log.`));
+      finish();
+      if (output.length > MAX_OUTPUT || diagnostic.length > MAX_OUTPUT) {
+        rejectQuota(new QuotaError('agy exceeded the account usage output limit.'));
+      } else {
+        resolveQuota({ output, diagnostic, code });
+      }
     });
-  }));
+  });
 }
 
 /** @param {any} job @param {{ emit?: (event: object) => void, env?: Record<string, string|undefined>, signal?: AbortSignal }} options */
 export async function geminiAccount(job, { emit = () => {}, env, signal }) {
-  const { signedIn, email } = await signedInEmail(job.config_dir);
   const capabilities = { ...noCapabilities(), usage: true };
   /** @type {Record<string, any>} */
-  let view = { status: signedIn ? 'signed_in' : 'signed_out', ...(email ? { email } : {}), checked_at: new Date().toISOString(), capabilities };
-  if (job.action === 'usage' && signedIn) {
-    try {
-      const limits = parseQuota(await quota(job, env, signal));
-      view = { ...view, limits, usage: { availability: Object.keys(limits).length ? 'available' : 'not_reported', source: 'agy_quota' } };
-    } catch (cause) {
-      // Say why, so a timeout (agy could not reach Google) is told from a refusal.
-      const error = cause instanceof Error ? cause.message : 'agy could not read this account\'s quota.';
-      view = { ...view, error, limits: {}, usage: { availability: 'query_failed', source: 'agy_quota' } };
-    }
+  let view;
+  const usage = availability => ({ availability, source: 'agy_quota' });
+  const signedOut = () => ({ status: 'signed_out', error: 'Antigravity is signed out. Sign in with agy, then refresh official status.', usage: usage('not_reported') });
+  try {
+    view = await withHome(job, env, async home => {
+      const cwd = home.HOME ?? job.config_dir;
+      const deadline = Date.now() + QUOTA_TIMEOUT;
+      let result = await runQuota(job, ['usage'], home, cwd, signal, QUOTA_TIMEOUT);
+      let email;
+      if (result.code === 1 && /^(?:Error:\s*)?unknown subcommand: usage\s*$/im.test(result.diagnostic)) {
+        const legacy = await legacySignIn(job.config_dir);
+        if (!legacy.signedIn) return signedOut();
+        email = legacy.email;
+        result = await runQuota(job, ['-p', '/quota'], home, cwd, signal, deadline - Date.now());
+      }
+      // Match only agy's explicit sign-in instruction. Transport and other
+      // failures do not establish anything about the account's sign-in.
+      if (result.code === 1 && /^(?:Error:\s*)?Please sign in to view account usage\./im.test(result.diagnostic)) {
+        return signedOut();
+      }
+      if (result.code !== 0) {
+        throw new QuotaError(`agy usage exited with ${result.code ?? 'a signal'}; see agy's log under antigravity-cli.`);
+      }
+      const limits = parseQuota(result.output);
+      if (!Object.keys(limits).length) {
+        return { status: 'error', error: 'agy did not report account quota.', usage: usage('not_reported') };
+      }
+      return { status: 'signed_in', ...(email ? { email } : {}), limits, usage: usage('available') };
+    });
+  } catch (cause) {
+    const error = cause instanceof QuotaError ? cause.message : 'agy could not read this account’s quota.';
+    view = { status: 'error', error, usage: usage('query_failed') };
   }
+  view = { ...view, checked_at: new Date().toISOString(), capabilities };
   emit({ type: 'view', view }); return view;
 }

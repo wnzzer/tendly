@@ -188,6 +188,13 @@ pub(super) fn note_attempt(
                 inner.exhausted.remove(&id);
             }
         }
+        Ok(view) if provider == ProviderKind::Gemini && view.status == "signed_out" => {
+            // A confirmed sign-out is a normal state. Check again at the
+            // usual interval so signing in outside Tendly is picked up.
+            entry.failures = 0;
+            entry.not_before = None;
+            entry.last_error = None;
+        }
         failed => {
             let (retry_after, error) = match failed {
                 Ok(view) => (
