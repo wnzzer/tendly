@@ -1094,18 +1094,6 @@ async function setUp() {
             persist
           />
           <span class="orch-spacer" />
-          <div v-if="clientSwitchSupported" class="orch-client">
-            <button
-              type="button"
-              class="orch-client-chip"
-              :aria-label="t('Client: {client}', { client: providerLabel(brain.provider) })"
-              :title="t('Client changes…')"
-              @click="clientHistoryOpen = true"
-            >
-              <ProviderIcon :provider="brain.provider" :size="13" />
-              <span>{{ providerLabel(brain.provider) }}</span>
-            </button>
-          </div>
           <button
             v-if="!drawerOpen && !narrow"
             type="button"
@@ -1892,26 +1880,6 @@ async function setUp() {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-}
-.orch-client {
-  position: relative;
-}
-.orch-client-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-full);
-  background: var(--surface);
-  color: var(--muted);
-  font: inherit;
-  font-size: var(--text-xs);
-  cursor: pointer;
-}
-.orch-client-chip:hover {
-  color: var(--text);
-  border-color: var(--line-strong, var(--line));
 }
 .orch-spacer {
   flex: 1;
