@@ -61,6 +61,9 @@ pub struct ChatManager {
     /// saved preference. A choice made while the client is stopped waits here
     /// instead of being refused.
     permissions: Arc<Mutex<HashMap<SessionId, String>>>,
+    /// When a start was last refused because the limit was reached; cleared
+    /// by the next start the limit lets through. What the panel warns about.
+    refused: Arc<Mutex<Option<Instant>>>,
 }
 /// How long stopping a conversation waits for it to end. Its supervisor may
 /// still be starting the client (an in-process adapter allows 5 s for that)
@@ -68,10 +71,17 @@ pub struct ChatManager {
 /// "still shutting down" for a conversation that is ending normally.
 const STOP_WAIT: Duration = Duration::from_secs(12);
 
-/// The most native chat processes that may run at once. Not a setting: it is
-/// what the host is expected to carry, so a conversation that leaks its place
+/// The most native chat processes that may run at once, unless the person
+/// set another number (`native_chat_limit` in the scheduling settings). It is
+/// what a host is expected to carry, so a conversation that leaks its place
 /// keeps everything after it from starting.
 pub(crate) const CHAT_LIMIT: usize = 32;
+/// The range the person may move that limit in. The floor leaves room for a
+/// super agent, its default four workers, a reviewer and a session or two of
+/// the person's own; the ceiling is past what one machine's memory carries
+/// in native clients. Neither end switches the protection off.
+pub(crate) const MIN_CHAT_LIMIT: usize = 8;
+pub(crate) const MAX_CHAT_LIMIT: usize = 128;
 
 /// How long a registration that never named a process may stand before what
 /// was starting it is counted as gone. Longer than every adapter's own start
@@ -93,6 +103,9 @@ pub struct ChatLoad {
     pub activity: BTreeMap<&'static str, usize>,
     /// Registrations this look released, because nothing was behind them.
     pub released: usize,
+    /// Seconds since a start was last refused because the limit was reached.
+    /// None when none was, or when a later start got its place.
+    pub refused_secs_ago: Option<u64>,
 }
 
 impl ChatLoad {
@@ -113,6 +126,19 @@ impl ChatLoad {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// The native-chat count against the limit the person set.
+pub(crate) fn chat_load(state: &AppState) -> ChatLoad {
+    state.chats.load(crate::scheduler::native_chat_limit(state))
+}
+
+/// Whether one more native chat may start now, under the limit the person
+/// set; the refusing count otherwise.
+pub(crate) fn admit_chat(state: &AppState) -> std::result::Result<ChatLoad, ChatLoad> {
+    state
+        .chats
+        .admit(crate::scheduler::native_chat_limit(state))
 }
 
 pub(crate) fn pending_permissions(state: &AppState, session: SessionId) -> Vec<Value> {
@@ -303,10 +329,11 @@ impl ChatRuntime {
     }
 }
 impl ChatManager {
-    /// The native-chat count, after releasing every registration nothing
-    /// stands behind any more. The limit check and the panel both read it
-    /// here, so the number a refusal names is the number the panel shows.
-    pub fn load(&self) -> ChatLoad {
+    /// The native-chat count against `limit`, after releasing every
+    /// registration nothing stands behind any more. The limit check and the
+    /// panel both read it here (through [`chat_load`] and [`admit_chat`]), so
+    /// the number a refusal names is the number the panel shows.
+    pub fn load(&self, limit: usize) -> ChatLoad {
         let mut released = 0;
         let mut activity: BTreeMap<&'static str, usize> = BTreeMap::new();
         let sessions = self.sessions.lock().expect("chat sessions");
@@ -325,10 +352,30 @@ impl ChatManager {
         }
         ChatLoad {
             running: activity.values().sum(),
-            limit: CHAT_LIMIT,
+            limit,
             activity,
             released,
+            refused_secs_ago: self
+                .refused
+                .lock()
+                .expect("chat refusals")
+                .map(|at| at.elapsed().as_secs()),
         }
+    }
+    /// Whether one more native chat may start under `limit`: the count it was
+    /// let through at, or the count that refused it. A refusal is remembered
+    /// for the panel until a later start gets its place.
+    pub fn admit(&self, limit: usize) -> std::result::Result<ChatLoad, ChatLoad> {
+        let mut load = self.load(limit);
+        let mut refused = self.refused.lock().expect("chat refusals");
+        if load.running >= load.limit {
+            *refused = Some(Instant::now());
+            load.refused_secs_ago = Some(0);
+            return Err(load);
+        }
+        *refused = None;
+        load.refused_secs_ago = None;
+        Ok(load)
     }
     /// Process ids of the conversations still running, for resource reporting.
     pub fn process_ids(&self) -> Vec<(SessionId, u32)> {

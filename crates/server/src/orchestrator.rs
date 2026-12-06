@@ -3884,7 +3884,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     // the one place that also releases what nothing stands behind any more.
     let mut view = serde_json::to_value(crate::scheduler::configured_settings(&state).await?)
         .map_err(ApiError::internal)?;
-    view["native_chats"] = json!(state.chats.load());
+    view["native_chats"] = json!(crate::conversations::chat_load(&state));
     view["slots_in_use"] = slots_in_use(&state).await?;
     Ok(Json(view))
 }

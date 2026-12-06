@@ -2977,8 +2977,9 @@ async function setUp() {
 .gh-line .review {
   background: color-mix(in srgb, var(--ok) 45%, var(--line));
 }
+/* Under way is not done: a tint of the line, well short of the delivered green. */
 .gh-line .running {
-  background: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 32%, var(--line));
 }
 .tr-line {
   align-items: center;

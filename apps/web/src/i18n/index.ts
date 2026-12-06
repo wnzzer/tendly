@@ -68,9 +68,19 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Working on a turn": "正在处理",
   "Idle between turns": "空闲中",
   "Waiting for approval": "等待批准",
-  "Native chat processes Tendly supervises, of the most it can run at once":
-    "Tendly 正在运行的原生对话进程数，以及同时运行的上限",
   "More options": "更多",
+  "start refused": "启动被拒",
+  "Client processes alive on this machine at once (Claude Code, Codex, agy and the like), your own sessions included. The limit protects the machine's memory and CPU.":
+    "本机同时活着的 Claude Code、Codex、agy 等客户端进程数（含你自己开的会话）。上限用于保护本机内存和 CPU。",
+  "Close to the limit: at the limit, new sessions and workers do not start.":
+    "已接近上限：到上限后，新的会话和 worker 都起不来。",
+  "A start was just refused: the native process limit is reached. End sessions you no longer need, or raise it.":
+    "刚有启动被拒：原生进程已到上限。结束不用的会话，或调高上限。",
+  "Native process limit": "原生进程上限",
+  "The most client processes (Claude Code, Codex, agy and the like) alive on this machine at once, your own sessions included. Raising it uses more memory and CPU; lowering it ends nothing that is running.":
+    "本机同时活着的 Claude Code、Codex、agy 等客户端进程数上限（含你自己开的会话）。调高会占用更多内存和 CPU；调低不会结束正在运行的进程。",
+  "Could not save the native process limit": "无法保存原生进程上限",
+  "{n} (default)": "{n}（默认）",
   "Change…": "修改…",
   "Prepare new worktrees": "准备新 worktree",
   "A new worktree has only the files Git tracks. Before a session starts in one Tendly made for it, this fills in the rest.":
@@ -879,7 +889,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Turn in progress": "回合进行中",
   "Active workers": "工作中",
   "Current tools": "正在调用的工具",
-  "No active workers": "当前没有 worker 在执行回合",
   "Reported worker tokens across all tickets. + indicates incomplete data.":
     "该超级 agent 下所有工单的 worker 已上报 Token，+ 表示统计不完整。",
   "Reported worker tokens since local midnight. + indicates incomplete data.":

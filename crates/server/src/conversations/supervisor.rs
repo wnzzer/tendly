@@ -39,8 +39,7 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         // begun emitting the next conversation's events.
         state.chats.stop(id).await?;
     }
-    let load = state.chats.load();
-    if load.running >= load.limit {
+    if let Err(load) = super::admit_chat(state) {
         // The count comes back with what it is made of: a number that does not
         // match what the person sees has to say why.
         return Err(ApiError::conflict(format!(

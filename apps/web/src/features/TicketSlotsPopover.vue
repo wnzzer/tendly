@@ -1,0 +1,178 @@
+<script setup lang="ts">
+import { computed } from "vue";
+import type { EndpointProfile } from "@tendly/protocol";
+import { useI18n } from "../i18n";
+import Icon from "./Icon.vue";
+import SlotStepper from "./SlotStepper.vue";
+import {
+  nativeChatActivity,
+  nativeChatDetail,
+  nativeChats,
+  nativeChatsWarning,
+  nativeChatsWarningText,
+  schedulerReady,
+  schedulerSettings,
+} from "./orchestrator";
+
+/**
+ * What the slots on the panel's status line open: the limit to change, each
+ * endpoint's own limit, and the native processes -- the one place they are
+ * counted, with a sentence on what they are. All of it is rarely needed, so
+ * none of it stays on the panel. Where it sits is the opener's business.
+ */
+const props = defineProps<{ profiles?: readonly EndpointProfile[] }>();
+const emit = defineEmits<{ close: [] }>();
+const { t } = useI18n();
+
+const slots = computed(() => {
+  const settings = schedulerSettings.value;
+  const used = schedulerReady.value ? settings.slots_in_use?.total : undefined;
+  return { full: used !== undefined && used >= settings.slots, paused: !!settings.paused };
+});
+const endpointName = (id: string) => props.profiles?.find(profile => profile.id === id)?.name ?? id.slice(0, 8);
+/** Each endpoint with a limit of its own, and how many of its workers run now. */
+const endpoints = computed(() => {
+  const settings = schedulerSettings.value;
+  return Object.entries(settings.per_endpoint ?? {})
+    .map(([id, limit]) => ({
+      id,
+      name: endpointName(id),
+      limit,
+      used: settings.slots_in_use ? (settings.slots_in_use.by_endpoint[id] ?? 0) : undefined,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+});
+const native = computed(() => nativeChats(schedulerSettings.value));
+const nativeDetail = computed(() =>
+  native.value ? nativeChatDetail(native.value, activity => t(nativeChatActivity(activity))) : "",
+);
+const nativeWarning = computed(() => nativeChatsWarning(native.value));
+</script>
+
+<template>
+  <div class="slots-popover" role="dialog" :aria-label="t('Slots')">
+    <div class="pop-row">
+      <span class="pop-label">{{ t("Running at once") }}</span>
+      <SlotStepper />
+    </div>
+    <p class="pop-note">{{ t("Worker sessions running at once; your own sessions do not count") }}</p>
+    <p v-if="slots.paused" class="pop-note">{{ t("Dispatch paused") }}</p>
+    <p v-else-if="slots.full" class="pop-note warn">{{ t("All slots are taken: queued tickets wait for one") }}</p>
+    <template v-if="endpoints.length">
+      <h4>{{ t("Limits per endpoint") }}</h4>
+      <ul class="endpoint-list" :aria-label="t('Limits per endpoint')">
+        <li v-for="endpoint in endpoints" :key="endpoint.id" :class="{ full: (endpoint.used ?? 0) >= endpoint.limit }">
+          <span class="endpoint-name" :title="endpoint.name">{{ endpoint.name }}</span>
+          <b>{{ endpoint.used ?? "—" }}/{{ endpoint.limit }}</b>
+        </li>
+      </ul>
+    </template>
+    <template v-if="native">
+      <h4 class="pop-row">
+        <span>{{ t("Native chats") }}</span><b :class="{ warn: nativeWarning }"
+          >{{ native.running }}/{{ native.limit }}</b
+        >
+      </h4>
+      <p v-if="nativeDetail" class="pop-note">{{ nativeDetail }}</p>
+      <p class="pop-note">
+        {{
+          t(
+            "Client processes alive on this machine at once (Claude Code, Codex, agy and the like), your own sessions included. The limit protects the machine's memory and CPU.",
+          )
+        }}
+      </p>
+      <p v-if="nativeWarning" class="pop-note warn" data-native-warning>
+        {{ t(nativeChatsWarningText(nativeWarning)) }}
+      </p>
+    </template>
+    <RouterLink class="pop-more" to="/settings/preferences#super-agent" @click="emit('close')">
+      {{ t("More options") }} <Icon name="chevron" :size="12" />
+    </RouterLink>
+  </div>
+</template>
+
+<style scoped>
+.slots-popover {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+.pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.pop-label {
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+h4 {
+  margin: var(--space-1) 0 0;
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+b {
+  color: var(--ink-soft);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+h4 b {
+  font-weight: 600;
+}
+.pop-note {
+  margin: 0;
+}
+.pop-note.warn,
+b.warn {
+  color: var(--warn-ink);
+}
+.pop-row :deep(.slot-stepper button) {
+  min-width: 28px;
+  min-height: 26px;
+}
+.endpoint-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.endpoint-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-2);
+}
+.endpoint-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.endpoint-list li.full b {
+  color: var(--warn-ink);
+}
+.pop-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  justify-self: end;
+  color: var(--muted);
+  text-decoration: none;
+}
+.pop-more:hover {
+  color: var(--ink);
+}
+@media (pointer: coarse), (max-width: 600px) {
+  .pop-row :deep(.slot-stepper button) {
+    min-width: 36px;
+    min-height: 34px;
+  }
+}
+</style>
