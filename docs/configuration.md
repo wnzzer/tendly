@@ -20,6 +20,7 @@ Commands, state directory, credentials, host-configuration reuse, per-session en
 | `tendly mcp`     | Tendly's [agent tools](agent-tools.md) as a stdio MCP server |
 | `tendly update`  | Install the latest npm release over this install (see below)   |
 | `tendly update --check` | Only say whether a newer release exists                 |
+| `tendly update --official` | Install a release your npm registry has not synced, from registry.npmjs.org |
 
 If a start fails, the command prints the reason from the log and exits with a non-zero code. On Windows, `tendly stop` ends the gateway and its agents at once, since Windows has no gentler signal to send a background console program.
 
@@ -38,6 +39,8 @@ A unit or agent at that path that `tendly service install` did not write is left
 ### Updating
 
 `tendly update`, or **Settings → Updates** in the page, runs `npm install -g @wnzzer/tendly@<latest>` with `--prefix` set to wherever this copy is installed, so it replaces this install rather than adding one where npm points today. The latest version is looked up through the server's own npm, which keeps any registry mirror or proxy npm is configured with. A single-file release or a source build is not updated; the page shows the release link instead.
+
+If that registry is a mirror (npmmirror, a company proxy) that lags the official one, the release can exist on registry.npmjs.org while the mirror still has no binary package for this machine for it. Installing it through the mirror would leave a Tendly with no binary, so it is not offered; the server asks registry.npmjs.org as well (only when the configured registry is a different one, and a failure or timeout there is ignored) and, when the official registry has a newer release with this machine's binary, the page and the top bar say **your npm mirror has not synced it yet**. The button then installs that version with `--registry https://registry.npmjs.org/`, so the main package and the platform package both come from the official registry; when the install is not writable the page shows that command instead. `tendly update --official` does the same from a terminal. Once the mirror catches up, updating goes through your registry as before.
 
 While there is an update to finish, the page's top bar shows an icon for it: the new version number while a release is available, **Restart to finish updating** once it is installed. Hovering names the current and new versions; clicking opens the release notes link and the same install and restart steps as Settings → Updates. It cannot be dismissed. It is read from the server on every page load and every 30 minutes, so it survives reloads and restarts and goes away only when the server runs the newest version. A failed check or an install that cannot update itself shows nothing there; Settings → Updates explains those.
 

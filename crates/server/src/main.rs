@@ -256,7 +256,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     // Replaces the install, not the running gateway: no state directory needed.
     if action == "update" {
-        return update::command(env::args().any(|argument| argument == "--check")).await;
+        return update::command(
+            env::args().any(|argument| argument == "--check"),
+            env::args().any(|argument| argument == "--official"),
+        )
+        .await;
     }
     // Asks the running server for a session's launch and runs it here, in this
     // terminal: no state directory or database of its own.

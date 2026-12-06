@@ -31,6 +31,18 @@ test("a failed check is not reported as up to date", () => {
   assert.equal(updateStage(base), "available");
 });
 
+test("a release only the official registry has is told apart from being up to date", () => {
+  const behind = { ...base, latest: "0.1.27", available: false, mirror_behind: "0.1.30" };
+  assert.equal(updateStage(behind), "mirror-behind");
+  assert.equal(updateStage({ ...behind, mirror_behind: null }), "current");
+  // A server older than this field says nothing about it.
+  assert.equal(updateStage({ ...behind, mirror_behind: undefined }), "current");
+  // Something the mirror does have, or a restart waiting, comes first.
+  assert.equal(updateStage({ ...behind, available: true, latest: "0.1.29" }), "available");
+  assert.equal(updateStage({ ...behind, installed: "0.1.29" }), "restart");
+  assert.equal(updateHint(behind), "mirror-behind");
+});
+
 test("the top bar shows an update until it is finished, and nothing otherwise", () => {
   assert.equal(updateHint(undefined), undefined);
   assert.equal(updateHint(base), "available");

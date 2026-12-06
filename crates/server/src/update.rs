@@ -33,10 +33,16 @@ use tendly_domain::{AgentRole, SessionStatus};
 use tokio::process::Command;
 
 pub const PACKAGE: &str = "@wnzzer/tendly";
+/// Where releases are published first. A mirror lags it by minutes to hours,
+/// and caches a missing package as missing for as long.
+pub const OFFICIAL_REGISTRY: &str = "https://registry.npmjs.org/";
 /// How long a registry answer stands. Opening settings repeatedly should not
 /// cost a registry round trip each time; a deliberate check skips this.
 const CHECK_TTL: Duration = Duration::from_secs(10 * 60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// The official registry is a second opinion, not the check itself: when it
+/// cannot be reached the check goes on as if it had not been asked.
+const OFFICIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// What a supervised gateway exits with after an update restart: EX_TEMPFAIL,
 /// so a unit with `Restart=on-failure` brings it back as `Restart=always` does.
@@ -51,7 +57,7 @@ static EXECUTABLE: OnceLock<Option<PathBuf>> = OnceLock::new();
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The version an update put on disk, until a restart runs it.
 static INSTALLED: Mutex<Option<String>> = Mutex::new(None);
-static LATEST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+static LATEST: Mutex<Option<(Instant, Latest)>> = Mutex::new(None);
 /// One install at a time: two npm runs over the same prefix corrupt it.
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -161,6 +167,13 @@ fn manual_command(install: Option<&NpmInstall>, writable: bool) -> String {
     }
 }
 
+/// The same install, by hand, from the official registry: for a release the
+/// configured registry does not have yet.
+fn official_command(version: &str, writable: bool) -> String {
+    let sudo = if !writable && cfg!(unix) { "sudo " } else { "" };
+    format!("{sudo}npm install -g {PACKAGE}@{version} --registry {OFFICIAL_REGISTRY}")
+}
+
 fn npm() -> Command {
     let mut command = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
     command.stdin(Stdio::null()).kill_on_drop(true);
@@ -197,22 +210,103 @@ fn platform_package(executable: &Path) -> Option<String> {
     None
 }
 
+/// What the registry lookups found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Latest {
+    /// The newest version this machine's npm can fully install: its main
+    /// package and the binary for this machine are both visible.
+    pub version: String,
+    /// A newer release the official registry has, binary included, that the
+    /// configured registry does not show yet.
+    pub mirror_behind: Option<String>,
+}
+
+/// `--registry <url>` for a lookup or install that must not use the configured one.
+fn on_registry(command: &mut Command, registry: Option<&str>) {
+    if let Some(registry) = registry {
+        command.args(["--registry", registry]);
+    }
+}
+
+/// `npm view <spec> version`, `None` when npm cannot see it or did not answer.
+async fn view_version(spec: &str, registry: Option<&str>, limit: Duration) -> Option<String> {
+    let mut command = npm();
+    command.args(["view", spec, "version"]);
+    on_registry(&mut command, registry);
+    match tokio::time::timeout(limit, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Whether npm can see `package@version` yet.
 ///
 /// The binary is an optional dependency, and npm skips one it cannot find
 /// without failing the install. For a few minutes after a release the
 /// registry can serve the new main package and not yet the new platform one;
 /// an update then replaced a working install with one that had no binary.
-async fn published(package: &str, version: &str) -> bool {
-    let answer = tokio::time::timeout(
-        CHECK_TIMEOUT,
-        npm()
-            .args(["view", &format!("{package}@{version}"), "version"])
-            .output(),
+async fn published(package: &str, version: &str, registry: Option<&str>) -> bool {
+    let limit = if registry.is_some() {
+        OFFICIAL_TIMEOUT
+    } else {
+        CHECK_TIMEOUT
+    };
+    view_version(&format!("{package}@{version}"), registry, limit)
+        .await
+        .as_deref()
+        == Some(version)
+}
+
+/// Whether `registry`, as npm prints it, is the official one.
+fn is_official(registry: &str) -> bool {
+    registry
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(OFFICIAL_REGISTRY.trim_end_matches('/'))
+}
+
+/// A newer release the official registry has and the configured one does not.
+///
+/// `official` is the official registry's newest version, if it answered, and
+/// `has_binary` whether it also has this machine's binary at that version.
+/// Offering a version without the binary would install a Tendly that cannot
+/// start, so it counts as not there yet.
+fn behind_official(effective: &str, official: Option<&str>, has_binary: bool) -> Option<String> {
+    official
+        .filter(|official| newer(official, effective) && has_binary)
+        .map(str::to_owned)
+}
+
+/// Ask the official registry whether a newer release exists than `effective`.
+/// Silent about every way that can go wrong: this is an extra hint.
+async fn official_ahead(effective: &str, platform: Option<&str>) -> Option<String> {
+    let mut config = npm();
+    config.args(["config", "get", "registry"]);
+    let configured = tokio::time::timeout(CHECK_TIMEOUT, config.output())
+        .await
+        .ok()?
+        .ok()?;
+    // Already on the official registry: nothing could be ahead of it.
+    if !configured.status.success() || is_official(&String::from_utf8_lossy(&configured.stdout)) {
+        return None;
+    }
+    let official = view_version(
+        &format!("{PACKAGE}@latest"),
+        Some(OFFICIAL_REGISTRY),
+        OFFICIAL_TIMEOUT,
     )
-    .await;
-    matches!(answer, Ok(Ok(output)) if output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == version)
+    .await
+    .filter(|version| version_key(version).is_some());
+    let has_binary = match (&official, platform) {
+        (Some(version), Some(package)) if newer(version, effective) => {
+            published(package, version, Some(OFFICIAL_REGISTRY)).await
+        }
+        (Some(_), None) => true,
+        _ => false,
+    };
+    behind_official(effective, official.as_deref(), has_binary)
 }
 
 /// The newest published version, as this machine's npm sees it.
@@ -222,12 +316,16 @@ async fn published(package: &str, version: &str) -> bool {
 /// install itself will use. A version whose binary for this machine npm
 /// cannot see yet is not offered: it is still arriving, and installing it
 /// would leave no binary at all.
-pub async fn latest(force: bool) -> std::result::Result<String, String> {
+///
+/// When that registry is not the official one, the official one is asked too,
+/// so a release the mirror has not caught up with is reported as
+/// `mirror_behind` instead of looking like no release at all.
+pub async fn latest(force: bool) -> std::result::Result<Latest, String> {
     if !force
-        && let Some((at, version)) = LATEST.lock().expect("update cache").as_ref()
+        && let Some((at, found)) = LATEST.lock().expect("update cache").as_ref()
         && at.elapsed() < CHECK_TTL
     {
-        return Ok(version.clone());
+        return Ok(found.clone());
     }
     let output = tokio::time::timeout(
         CHECK_TIMEOUT,
@@ -248,14 +346,25 @@ pub async fn latest(force: bool) -> std::result::Result<String, String> {
     if version_key(&version).is_none() {
         return Err(format!("npm reported an unreadable version: {version:?}"));
     }
-    if let Some(package) = executable().and_then(platform_package)
-        && !published(&package, &version).await
-    {
-        // Not cached, so it is offered as soon as it arrives.
-        return Ok(env!("CARGO_PKG_VERSION").to_owned());
+    let platform = executable().and_then(platform_package);
+    let ready = match &platform {
+        Some(package) => published(package, &version, None).await,
+        None => true,
+    };
+    let effective = if ready {
+        version
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    };
+    let found = Latest {
+        mirror_behind: official_ahead(&effective, platform.as_deref()).await,
+        version: effective,
+    };
+    // A version still arriving is not cached, so it is offered as soon as it does.
+    if ready {
+        *LATEST.lock().expect("update cache") = Some((Instant::now(), found.clone()));
     }
-    *LATEST.lock().expect("update cache") = Some((Instant::now(), version.clone()));
-    Ok(version)
+    Ok(found)
 }
 
 /// The last lines of a tool's error output, or `fallback` when it said nothing.
@@ -272,19 +381,26 @@ fn tail(output: &[u8], fallback: &str) -> String {
 }
 
 /// Install `version` over this npm install and return the version now on disk.
-pub async fn install(install: &NpmInstall, version: &str) -> std::result::Result<String, String> {
+///
+/// With `registry` set, every package of the install (the main one and the
+/// binary's) comes from that registry; otherwise from the configured one.
+pub async fn install(
+    install: &NpmInstall,
+    version: &str,
+    registry: Option<&str>,
+) -> std::result::Result<String, String> {
     let _only = INSTALLING
         .try_lock()
         .map_err(|_| "An update is already being installed".to_owned())?;
     let program = executable().ok_or("Cannot locate the Tendly executable")?;
     if let Some(package) = platform_package(program)
-        && !published(&package, version).await
+        && !published(&package, version, registry).await
     {
         return Err(format!(
             "{version} is still being published: npm cannot see {package}@{version} yet. Try again in a few minutes."
         ));
     }
-    let installed = npm_install_version(install, program, version).await;
+    let installed = npm_install_version(install, program, version, registry).await;
     if let Ok(on_disk) = &installed {
         *INSTALLED.lock().expect("update state") = Some(on_disk.clone());
         return installed;
@@ -296,7 +412,7 @@ pub async fn install(install: &NpmInstall, version: &str) -> std::result::Result
         return installed;
     }
     let reason = installed.unwrap_err();
-    match npm_install_version(install, program, running).await {
+    match npm_install_version(install, program, running, registry).await {
         Ok(_) => Err(format!(
             "{reason}. {running} was put back, so Tendly still starts."
         )),
@@ -332,21 +448,21 @@ async fn npm_install_version(
     install: &NpmInstall,
     program: &Path,
     version: &str,
+    registry: Option<&str>,
 ) -> std::result::Result<String, String> {
-    let output = tokio::time::timeout(
-        INSTALL_TIMEOUT,
-        npm()
-            .arg("install")
-            .arg("--global")
-            .arg("--prefix")
-            .arg(npm_prefix(&install.prefix))
-            .args(["--no-fund", "--no-audit"])
-            .arg(format!("{PACKAGE}@{version}"))
-            .output(),
-    )
-    .await
-    .map_err(|_| "npm install did not finish within 10 minutes".to_owned())?
-    .map_err(|error| format!("Could not run npm: {error}"))?;
+    let mut command = npm();
+    command
+        .arg("install")
+        .arg("--global")
+        .arg("--prefix")
+        .arg(npm_prefix(&install.prefix))
+        .args(["--no-fund", "--no-audit"]);
+    on_registry(&mut command, registry);
+    command.arg(format!("{PACKAGE}@{version}"));
+    let output = tokio::time::timeout(INSTALL_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "npm install did not finish within 10 minutes".to_owned())?
+        .map_err(|error| format!("Could not run npm: {error}"))?;
     if !output.status.success() {
         return Err(tail(&output.stderr, "npm install failed"));
     }
@@ -460,18 +576,24 @@ pub struct UpdateStatus {
     /// How many of those are ticket workers, whose work a restart cuts off.
     running_workers: usize,
     check_error: Option<String>,
+    /// A newer release the official npm registry has and the configured one
+    /// does not show yet (a lagging mirror). Not `available`: the button
+    /// installs it from the official registry only when asked to.
+    mirror_behind: Option<String>,
+    /// The by-hand install of `mirror_behind` from the official registry.
+    official_command: Option<String>,
 }
 
 async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
     let current = env!("CARGO_PKG_VERSION");
     let install = executable().and_then(npm_install);
     let writable = install.as_ref().is_some_and(writable);
-    let (latest, check_error) = match &install {
+    let (latest, mirror_behind, check_error) = match &install {
         Some(_) => match latest(force).await {
-            Ok(version) => (Some(version), None),
-            Err(error) => (None, Some(error)),
+            Ok(found) => (Some(found.version), found.mirror_behind, None),
+            Err(error) => (None, None, Some(error)),
         },
-        None => (None, None),
+        None => (None, None, None),
     };
     let installed = INSTALLED.lock().expect("update state").clone();
     let (sessions, workers) = db(state, |store| {
@@ -507,6 +629,10 @@ async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
         running_sessions,
         running_workers,
         check_error,
+        official_command: mirror_behind
+            .as_deref()
+            .map(|version| official_command(version, writable)),
+        mirror_behind,
     })
 }
 
@@ -516,6 +642,13 @@ struct CheckQuery {
     refresh: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct ApplyQuery {
+    /// Install the release the configured registry lacks, from the official one.
+    #[serde(default)]
+    official: bool,
+}
+
 async fn read(
     State(state): State<AppState>,
     Query(query): Query<CheckQuery>,
@@ -523,7 +656,10 @@ async fn read(
     Ok(Json(status(&state, query.refresh).await?))
 }
 
-async fn apply(State(state): State<AppState>) -> Result<Json<UpdateStatus>> {
+async fn apply(
+    State(state): State<AppState>,
+    Query(query): Query<ApplyQuery>,
+) -> Result<Json<UpdateStatus>> {
     let install = executable().and_then(npm_install).ok_or_else(|| {
         ApiError::conflict("This install was not made by npm; update it the way it was installed")
     })?;
@@ -534,7 +670,17 @@ async fn apply(State(state): State<AppState>) -> Result<Json<UpdateStatus>> {
             manual_command(Some(&install), false)
         )));
     }
-    let version = latest(true).await.map_err(ApiError::conflict)?;
+    let found = latest(true).await.map_err(ApiError::conflict)?;
+    let (version, registry) = if query.official {
+        let version = found.mirror_behind.ok_or_else(|| {
+            ApiError::conflict(
+                "The official npm registry has no newer Tendly with a binary for this machine",
+            )
+        })?;
+        (version, Some(OFFICIAL_REGISTRY))
+    } else {
+        (found.version, None)
+    };
     if !newer(&version, env!("CARGO_PKG_VERSION")) {
         return Err(ApiError::conflict(format!(
             "Already up to date ({version})"
@@ -550,18 +696,24 @@ async fn apply(State(state): State<AppState>) -> Result<Json<UpdateStatus>> {
         )));
     }
     tracing::info!(%version, prefix = %install.prefix.display(), "installing update");
-    install_or_report(&install, &version).await?;
+    install_or_report(&install, &version, registry).await?;
     Ok(Json(status(&state, false).await?))
 }
 
-async fn install_or_report(npm_install: &NpmInstall, version: &str) -> Result<String> {
-    install(npm_install, version).await.map_err(|error| {
-        tracing::warn!(%error, "update failed");
-        ApiError {
-            status: axum::http::StatusCode::BAD_GATEWAY,
-            message: error,
-        }
-    })
+async fn install_or_report(
+    npm_install: &NpmInstall,
+    version: &str,
+    registry: Option<&str>,
+) -> Result<String> {
+    install(npm_install, version, registry)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "update failed");
+            ApiError {
+                status: axum::http::StatusCode::BAD_GATEWAY,
+                message: error,
+            }
+        })
 }
 
 #[derive(Serialize)]
@@ -622,7 +774,13 @@ pub fn routes() -> Router<AppState> {
 ///
 /// Installs but does not restart, like the page: a running gateway keeps its
 /// sessions until someone restarts it, and this says how.
-pub async fn command(check_only: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
+///
+/// `--official` installs a release the configured registry has not caught up
+/// with, from the official registry.
+pub async fn command(
+    check_only: bool,
+    official: bool,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let current = env!("CARGO_PKG_VERSION");
     let program = executable().ok_or("Cannot locate the Tendly executable")?;
     let Some(found) = npm_install(program) else {
@@ -633,14 +791,36 @@ pub async fn command(check_only: bool) -> std::result::Result<(), Box<dyn std::e
         );
         return Ok(());
     };
-    let version = latest(true).await?;
-    if !newer(&version, current) {
-        println!("Tendly {current} is up to date");
-        return Ok(());
-    }
+    let release = latest(true).await?;
+    let (version, registry) = match (official, release.mirror_behind.as_deref()) {
+        (true, Some(version)) => (version.to_owned(), Some(OFFICIAL_REGISTRY)),
+        (true, None) => {
+            println!(
+                "Tendly {current}: the official npm registry has nothing newer with a binary for this machine"
+            );
+            return Ok(());
+        }
+        (false, behind) => {
+            if !newer(&release.version, current) {
+                println!("Tendly {current} is up to date");
+                if let Some(behind) = behind {
+                    println!(
+                        "Tendly {behind} is on the official npm registry, which your npm registry has not synced yet. Run `tendly update --official` to install it from there."
+                    );
+                }
+                return Ok(());
+            }
+            (release.version, None)
+        }
+    };
     if check_only {
         println!(
-            "Tendly {version} is available (this is {current}). Run `tendly update` to install it."
+            "Tendly {version} is available (this is {current}). Run `tendly update{}` to install it.",
+            if registry.is_some() {
+                " --official"
+            } else {
+                ""
+            }
         );
         return Ok(());
     }
@@ -653,7 +833,7 @@ pub async fn command(check_only: bool) -> std::result::Result<(), Box<dyn std::e
         .into());
     }
     println!("Installing Tendly {version} (this is {current})…");
-    let installed = install(&found, &version).await?;
+    let installed = install(&found, &version, registry).await?;
     println!(
         "Installed Tendly {installed}.\n\nA running gateway keeps the old version until it restarts, which stops its\nrunning sessions. When ready: tendly restart (or restart the service that\nruns it, or use Settings → Updates in the page)."
     );
@@ -763,5 +943,60 @@ mod tests {
             assert!(manual_command(Some(&install), false).starts_with("sudo "));
         }
         assert!(manual_command(None, true).starts_with("https://"));
+    }
+
+    #[test]
+    fn the_official_registry_is_recognised_however_npm_prints_it() {
+        assert!(is_official("https://registry.npmjs.org/\n"));
+        assert!(is_official("https://registry.npmjs.org"));
+        assert!(is_official("HTTPS://Registry.NPMJS.org/"));
+        assert!(!is_official("https://registry.npmmirror.com/"));
+        assert!(!is_official("https://registry.npmjs.org.evil.example/"));
+    }
+
+    #[test]
+    fn a_lagging_mirror_is_reported_only_for_a_release_with_this_machines_binary() {
+        // The mirror shows 0.1.150; the official registry has 0.1.151 and its binary.
+        assert_eq!(
+            behind_official("0.1.150", Some("0.1.151"), true).as_deref(),
+            Some("0.1.151")
+        );
+        // The binary is not there yet either: installing would leave none.
+        assert_eq!(behind_official("0.1.150", Some("0.1.151"), false), None);
+        // The mirror has caught up, or is ahead: nothing to say.
+        assert_eq!(behind_official("0.1.151", Some("0.1.151"), true), None);
+        assert_eq!(behind_official("0.1.152", Some("0.1.151"), true), None);
+        // The official registry did not answer: the check stays as it was.
+        assert_eq!(behind_official("0.1.150", None, true), None);
+    }
+
+    #[test]
+    fn the_official_command_names_the_registry_and_the_version() {
+        let command = official_command("0.1.151", true);
+        assert_eq!(
+            command,
+            "npm install -g @wnzzer/tendly@0.1.151 --registry https://registry.npmjs.org/"
+        );
+        if cfg!(unix) {
+            assert!(official_command("0.1.151", false).starts_with("sudo npm install -g "));
+        }
+    }
+
+    #[test]
+    fn a_lookup_or_install_goes_to_the_registry_it_is_given() {
+        let args = |registry| {
+            let mut command = npm();
+            on_registry(&mut command, registry);
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args(Some(OFFICIAL_REGISTRY)),
+            ["--registry", "https://registry.npmjs.org/"]
+        );
+        assert!(args(None).is_empty());
     }
 }
