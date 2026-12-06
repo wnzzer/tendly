@@ -29,7 +29,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tendly_domain::SessionStatus;
+use tendly_domain::{AgentRole, SessionStatus};
 use tokio::process::Command;
 
 pub const PACKAGE: &str = "@wnzzer/tendly";
@@ -457,6 +457,8 @@ pub struct UpdateStatus {
     restart: RestartMode,
     /// Sessions a restart would stop.
     running_sessions: usize,
+    /// How many of those are ticket workers, whose work a restart cuts off.
+    running_workers: usize,
     check_error: Option<String>,
 }
 
@@ -472,8 +474,14 @@ async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
         None => (None, None),
     };
     let installed = INSTALLED.lock().expect("update state").clone();
-    let running_sessions = db(state, |store| store.list_sessions(None))
-        .await?
+    let (sessions, workers) = db(state, |store| {
+        Ok((
+            store.list_sessions(None)?,
+            store.sessions_with_role(AgentRole::Worker, false)?,
+        ))
+    })
+    .await?;
+    let running: Vec<_> = sessions
         .iter()
         .filter(|session| {
             matches!(
@@ -481,7 +489,10 @@ async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
                 SessionStatus::Running | SessionStatus::Starting | SessionStatus::Waiting
             )
         })
-        .count();
+        .map(|session| session.id)
+        .collect();
+    let running_sessions = running.len();
+    let running_workers = running.iter().filter(|id| workers.contains(id)).count();
     Ok(UpdateStatus {
         current,
         available: latest
@@ -494,6 +505,7 @@ async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
         command: manual_command(install.as_ref(), writable),
         restart: restart_mode(&state.state_dir),
         running_sessions,
+        running_workers,
         check_error,
     })
 }

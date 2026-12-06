@@ -2717,6 +2717,26 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Restarting…": "重启中…",
   "Stop sessions and restart": "结束会话并重启",
   "Restart now": "立即重启",
+  "Tendly {from} → {to} is installed. Restart to finish updating.": "Tendly {from} → {to} 已安装，重启以完成更新",
+  "Update available: {from} → {to}": "有新版本：{from} → {to}",
+  "Tendly update": "Tendly 更新",
+  "Restart to finish updating": "重启以完成更新",
+  "A new Tendly is available": "Tendly 有新版本",
+  "installed, not running yet": "已安装，尚未运行",
+  "latest release": "最新版本",
+  "Installing interrupts nothing. The new version runs after a restart, which you choose.":
+    "安装不会中断任何会话；何时重启由你决定，重启后才运行新版本。",
+  "Update now": "立即更新",
+  "Release notes": "更新说明",
+  "This install belongs to another user (usually installed with sudo). Run this on the server:":
+    "当前安装属于其他用户（通常是用 sudo 装的）。请在服务器上运行：",
+  "No session is running. Restarting takes Tendly offline for a few seconds.":
+    "当前没有运行中的会话。重启会让 Tendly 短暂离线几秒。",
+  "Restarting stops {count} running sessions, {workers} of them ticket workers. Their history stays; start them again afterwards.":
+    "重启会结束 {count} 个运行中的会话，其中 {workers} 个是工单 worker。历史记录会保留，重启后可再次启动。",
+  "Restarting stops running sessions; you will see how many before it happens.":
+    "重启会结束运行中的会话，确认前会先告诉你有几个。",
+  "Settings → Updates": "设置 → 更新",
   "From a terminal: tendly update installs the same way, and tendly update --check only looks.":
     "也可以在终端运行：tendly update 以同样方式安装，tendly update --check 只检查不安装。",
   "Wait for the current turn and approvals to finish before changing this.": "请等当前回合和待确认的权限处理完再修改。",

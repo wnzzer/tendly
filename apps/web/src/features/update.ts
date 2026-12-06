@@ -1,3 +1,4 @@
+import { ref } from "vue";
 import { json, request } from "./api";
 import type { BackendHealth } from "./backend-capabilities";
 
@@ -13,6 +14,8 @@ export interface UpdateStatus {
   command: string;
   restart: "daemon" | "supervisor" | "manual";
   running_sessions: number;
+  /** Of those, ticket workers. Absent from a server older than the header hint. */
+  running_workers?: number;
   check_error: string | null;
 }
 
@@ -30,8 +33,41 @@ export function updateStage(status: UpdateStatus): UpdateStage {
   return status.writable ? "available" : "needs-permission";
 }
 
-export const readUpdate = (refresh = false) => request<UpdateStatus>(`/update${refresh ? "?refresh=true" : ""}`);
-export const installUpdate = () => request<UpdateStatus>("/update", json("POST"));
+/**
+ * What the top bar shows, if anything. It stays for as long as there is
+ * something to do -- a newer release, or one installed and waiting for a
+ * restart -- and is gone once the server runs the newest version. There is no
+ * dismissing it: it costs one small icon, and only finishing the update
+ * clears it. A failed check or an install that cannot update itself shows
+ * nothing here; Settings → Updates explains those.
+ */
+export type UpdateHint = "restart" | "available" | "needs-permission";
+export function updateHint(status: UpdateStatus | undefined): UpdateHint | undefined {
+  if (!status) return undefined;
+  const stage = updateStage(status);
+  return stage === "restart" || stage === "available" || stage === "needs-permission" ? stage : undefined;
+}
+
+/** The release page for a version, where its notes are. */
+export const releaseNotesUrl = (version: string) =>
+  `https://github.com/wnzzer/tendly/releases/tag/v${encodeURIComponent(version)}`;
+
+/**
+ * The last status any part of the page read, shared so the top bar and
+ * Settings → Updates agree: installing from either turns both into "restart".
+ */
+export const sharedUpdate = ref<UpdateStatus>();
+
+/** How often the top bar asks again; the server caches the registry answer for 10 minutes. */
+export const UPDATE_POLL_MS = 30 * 60_000;
+
+function shared(status: UpdateStatus) {
+  sharedUpdate.value = status;
+  return status;
+}
+export const readUpdate = (refresh = false) =>
+  request<UpdateStatus>(`/update${refresh ? "?refresh=true" : ""}`).then(shared);
+export const installUpdate = () => request<UpdateStatus>("/update", json("POST")).then(shared);
 export const restartForUpdate = () => request<{ restart: UpdateStatus["restart"] }>("/update/restart", json("POST"));
 
 /**
