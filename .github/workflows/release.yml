@@ -413,7 +413,7 @@ jobs:
       # One list of hashes for the whole release, so a download can be checked
       # without trusting the page it came from.
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - uses: taiki-e/install-action@v2
         with:
           tool: git-cliff
