@@ -6,17 +6,19 @@
 
 | 角色 | 能用的客户端 | Tendly 工具 | 原生工具 |
 | --- | --- | --- | --- |
-| 大脑 `brain` | Claude Code、Codex、Antigravity（agy），可由人原地切换 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码；Antigravity 的原生工具去不掉，只能“问了再拒”（见下文「Antigravity 当大脑」） |
+| 大脑 `brain` | Claude Code、Codex、Antigravity（agy），可由人原地切换 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_note`、`tendly_brief`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码；Antigravity 的原生工具去不掉，只能“问了再拒”（见下文「Antigravity 当大脑」） |
 | 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage`、`tendly_show`（仅限自己 worktree 内的文件与自身会话/Git 变更） | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
 
 细节见 [Agent tools · Roles](agent-tools.md#roles)。角色只能在会话停止时设置（`PUT /api/sessions/:id/role`）。
 
 ## Antigravity 当大脑
 
-依据 2026-12-04 对 agy 1.5.23 的隔离实验。大脑和其他 agy 会话一样使用统一架构下的 gemini 目录（端点指向的账号目录或用户自己的 `~/.gemini`），Tendly 不另开私有目录，也不改用户的 agy 配置。
+新建超级 agent 时可选择 Antigravity，也可从输入框的端点菜单原地切换。Tendly 沿用端点指向的 Gemini 账号目录。若端点显示未登录，先在设置的官方账号页刷新登录状态。
 
 - **角色**：完整的大脑说明（含 MCP instructions，agy 不会把它读进提示词）和备忘快照，通过 ACP `session/new` 的 `_meta.antigravity.systemPrompt.append` 写入；`/clear` 新开会话时再写一次，`session/resume` 不带（再带会叠加、不会替换）。`initialize` 没有宣告 `systemPrompt.append` 时拒绝以大脑启动。
+- **MCP 与收件箱**：新建、接续和 `/clear` 都通过 ACP 的 `mcpServers` 注册 Tendly 的会话级 MCP，使用与其他大脑相同的工具和工单账本。worker 汇报、待审批通知、忙时合并和持久汇报游标走下文的共用收件箱。缺少 MCP 启动配置时，对话会报错并停止。
 - **权限闸**：固定 agy 的 `default` 模式（问了再做），忽略端点和偏好的权限模式、`--dangerously-skip-permissions` 和 worktree 全信任；模式被切走会切回。每个 `session/request_permission` 都由 Tendly 回答：`toolCall.name` 以 `mcp_tendly_` 开头的放行，其余一律选 `reject_once`，不弹给人。agy 的提问（`elicitation/create`）回 `decline`。被拒后 agy 会立即结束回合，Tendly 在对话里写明原因。只能在结构化对话里当大脑。
+- **权限模式错误**：如果 agy 拒绝设置或恢复 `default`，Tendly 会在对话中显示错误并停止会话。重新开启前可更新 agy，或从端点菜单换成另一客户端。
 - **降级（永久）**：做不到“工具根本不存在”的硬白名单（自定义 agent 白名单实测会静默回退或丢掉 MCP 工具）。不发权限请求的工具拦不到：工作区内读文件、`list_resources`、`read_resource`、`manage_task`；用户 `permissions.allow` 命中的命令也不发请求。用户的全局 MCP 会被带进来，调用时被拒。
 - **提示**：新建时选 Antigravity，以及大脑运行时（头部“工具收窄有限”标记），显示同一个提示：权限风险（含只读检测到的 allow 规则条数、按类型计数和全局 MCP 名称，检测失败退回通用说法）和效果预期。`GET /api/orchestrator/brain-exposure?provider=&endpoint_profile_id=` 或 `?session_id=` 返回检测结果，只给计数和名称，不给规则原文。
 - **插话**：回合进行中再发 `session/prompt`，agy 会把它并入当前回合，并立即以不带 usage 的 `end_turn` 回答之前的 prompt；只有最新一个 prompt 的回答才结束回合。agy 拒绝并入时，这条消息改为下一轮发出。

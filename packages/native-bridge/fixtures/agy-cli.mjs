@@ -16,7 +16,8 @@ if(args[0]==='models'){
 log({event:'args',args});
 // An agy that no longer says it takes a system prompt.
 const takesPrompt=process.env.TENDLY_AGY_NO_SYSTEM_PROMPT!=='1';
-let sessions=0,asked=0,session,held;
+const refuseModeAt=Number(process.env.TENDLY_AGY_REFUSE_MODE_AT);
+let sessions=0,asked=0,modeChanges=0,session,held;
 const waiting=new Map();
 const ask=(method,params)=>new Promise(resolve=>{const id=`agy-${++asked}`;waiting.set(id,resolve);send({jsonrpc:'2.0',id,method,params});});
 const update=update=>send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update}});
@@ -74,6 +75,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   if(method==='initialize')answer(id,{protocolVersion:1,agentCapabilities:{loadSession:true,_meta:{antigravity:{tier:true,...(takesPrompt?{systemPrompt:{append:true}}:{})}}},authMethods:[]});
   else if(method==='session/new'){session=`agy-session-${++sessions}`;answer(id,opened());}
   else if(method==='session/resume'){session=params.sessionId;answer(id,opened());}
+  else if(method==='session/set_mode'&&++modeChanges===refuseModeAt)send({jsonrpc:'2.0',id,error:{code:-32602,message:'Unsupported mode'}});
   else if(method==='session/set_mode'||method==='session/set_config_option')answer(id,{});
   else if(method==='session/cancel'){if(held){answer(held,{stopReason:'cancelled',usage});held=undefined;}}
   else if(method==='session/prompt'){

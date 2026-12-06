@@ -2270,6 +2270,9 @@ async fn agy_in(
     for (key, value) in extra {
         env.insert((*key).to_owned(), (*value).to_owned());
     }
+    if brain {
+        env.extend(agy_brain_identity());
+    }
     let adapter = crate::gemini_chat::adapter(&env, &[]);
     let mut init = init_for(&GEMINI, &dir, args);
     init.gated_brain = brain;
@@ -2307,6 +2310,17 @@ fn permissions(run: &Run) -> Vec<(String, Value)> {
         .collect()
 }
 const ROLE: &str = "--tendly-role-prompt";
+
+fn agy_brain_identity() -> BTreeMap<String, String> {
+    [
+        ("TENDLY_URL", "http://127.0.0.1:9"),
+        ("TENDLY_AGENT_TOKEN", "fixture-secret-value"),
+        ("TENDLY_SESSION_ID", "fixture-brain"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect()
+}
 
 #[tokio::test]
 async fn agy_brain_runs_only_tendlys_tools_and_never_asks_the_person() {
@@ -2433,6 +2447,67 @@ async fn agy_brain_role_goes_with_new_conversations_only() {
         new[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
         "BE THE BRAIN"
     );
+    let servers = &new[0]["params"]["mcpServers"];
+    assert_eq!(servers, &resumed[0]["params"]["mcpServers"]);
+    assert_eq!(servers[0]["name"], "tendly");
+    assert_eq!(servers[0]["args"], json!(["mcp"]));
+    assert_eq!(
+        servers[0]["env"],
+        json!([
+            {"name":"TENDLY_URL","value":"http://127.0.0.1:9"},
+            {"name":"TENDLY_AGENT_TOKEN","value":"fixture-secret-value"},
+            {"name":"TENDLY_SESSION_ID","value":"fixture-brain"},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn agy_brain_stops_before_prompt_if_default_mode_is_refused() {
+    let run = agy_in(
+        "agy-brain-mode-refused",
+        true,
+        &[ROLE, "BE THE BRAIN"],
+        None,
+        &[("TENDLY_AGY_REFUSE_MODE_AT", "1")],
+        [
+            send_message(1, "hello"),
+            Wait(|e| {
+                e["type"] == "error"
+                    && e["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("could not enforce"))
+            }),
+            finished(1, "failed"),
+            Wait(|e| e["type"] == "exit"),
+        ],
+    )
+    .await;
+    assert_eq!(frames(&run, "session/set_mode").len(), 1);
+    assert!(frames(&run, "session/prompt").is_empty());
+}
+
+#[tokio::test]
+async fn agy_brain_stops_if_its_default_mode_cannot_be_restored() {
+    let run = agy_in(
+        "agy-brain-mode-restore-refused",
+        true,
+        &[ROLE, "BE THE BRAIN"],
+        None,
+        &[("TENDLY_AGY_REFUSE_MODE_AT", "2")],
+        [
+            send_message(1, "switch"),
+            Wait(|e| {
+                e["type"] == "error"
+                    && e["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("could not enforce"))
+            }),
+            Wait(|e| e["type"] == "exit"),
+        ],
+    )
+    .await;
+    assert_eq!(frames(&run, "session/set_mode").len(), 2);
+    assert_eq!(frames(&run, "session/prompt").len(), 1);
 }
 
 #[tokio::test]
@@ -2491,6 +2566,7 @@ async fn agy_brain_will_not_start_where_agy_takes_no_system_prompt() {
     let log = dir.join("native.jsonl");
     let mut env = environment(&log);
     env.insert("TENDLY_AGY_NO_SYSTEM_PROMPT".into(), "1".into());
+    env.extend(agy_brain_identity());
     let mut adapter = crate::gemini_chat::adapter(&env, &[]);
     let mut init = init_for(&GEMINI, &dir, &[ROLE, "BE THE BRAIN"]);
     init.gated_brain = true;

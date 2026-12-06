@@ -4447,6 +4447,51 @@ async fn switching_a_brains_client_moves_it_in_place_and_keeps_its_work() {
     assert_eq!(status, StatusCode::OK, "{exposure}");
     assert_eq!(exposure["gated"], true);
     assert_eq!(exposure["exposure"]["source"], "tendly");
+
+    // The shared scheduler holds the switched brain's inbox while the
+    // transport fixture is busy and waiting for approval.
+    say(&f, brain.id, "SIMULATE_APPROVAL").await;
+    wait_until("the fixture approval", || {
+        !crate::conversations::pending_permissions(&f.state, brain.id).is_empty()
+    })
+    .await;
+    f.state
+        .store
+        .add_report(
+            worker.id,
+            NewReport {
+                state: ReportState::Ready,
+                summary: "Gemini inbox decision",
+                detail: None,
+                question: None,
+            },
+        )
+        .unwrap();
+    set_brain_window(&f, 0).await;
+    crate::scheduler::pass(&f.state).await;
+    assert!(inbox_messages(&f, brain.id).is_empty());
+    assert_eq!(
+        f.state.store.pending_reports(brain.id, 10).unwrap().len(),
+        1
+    );
+
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{}/conversation/approval", brain.id),
+        json!({"request_id": "fixture-approval", "decision": "accept"}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    wait_told(&f, brain.id, "Gemini inbox decision").await;
+    assert_eq!(inbox_messages(&f, brain.id).len(), 1);
+    assert!(
+        f.state
+            .store
+            .pending_reports(brain.id, 10)
+            .unwrap()
+            .is_empty()
+    );
     f.state.chats.shutdown().await;
 }
 
