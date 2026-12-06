@@ -184,7 +184,12 @@ pub(crate) async fn notify_running(state: &AppState) -> Result<(), ApiError> {
         else {
             continue;
         };
-        if ticket.stall.is_some() {
+        if ticket.stall.is_some()
+            || matches!(
+                ticket.routing.work_phase,
+                Some(tendly_domain::WorkPhase::Verification | tendly_domain::WorkPhase::WrapUp)
+            )
+        {
             continue;
         }
         if let std::collections::hash_map::Entry::Vacant(entry) = assessed.entry(ticket.endpoint_id)
@@ -215,7 +220,7 @@ pub(crate) async fn notify_running(state: &AppState) -> Result<(), ApiError> {
         .reserve_notices
         .lock()
         .unwrap()
-        .retain(|session, notice| !notice.sent || seen.contains(session));
+        .retain(|session, _| seen.contains(session));
     Ok(())
 }
 

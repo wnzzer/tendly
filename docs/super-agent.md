@@ -30,9 +30,9 @@
 | 执行会话权限 | 执行者在自己的 worktree 里用 `trusted`（已实现：启动时切到不询问模式），不隔离的执行者按你的默认设置；大脑保持各自的权限模式。Pi 本来就不问。 |
 | 大脑默认客户端 | Claude Code；可选 Codex 或 Antigravity。选用或切换到 Antigravity 时会展示权限风险与效果预期。 |
 | 几个超级 agent | 任意多个，各有名字、一段对话和自己的需求与工单；槽位全局共用。人可以在调度台原地切换客户端，保留会话和账本，并开启新的原生上下文（见「项目内换客户端」）。 |
-| 选端点 | 没有默认端点。新建超级 agent 必须明确选一个可用端点（预选这个客户端上次用过且仍可用的；不可用的置灰写原因）。大脑给每张工单写 `endpoint_id`（缺了 `tendly_ticket` 拒绝），按 `tendly_list endpoints` 里的 `usable`、余额和额度选；读数过期先刷新。调度器遇到不可用端点不启动 worker，把工单标为「端点不可用」阻塞并写明原因，端点恢复后自动开工。见 [端点配置](endpoint-profiles.md)。 |
+| 选端点 | 没有默认端点。新建超级 agent 必须明确选一个可用端点（预选这个客户端上次用过且仍可用的；不可用的置灰写原因）。大脑给每张工单写 `endpoint_id`（缺了 `tendly_ticket` 拒绝），按 `tendly_list endpoints` 里的 `usable`、余额和额度选；读数过期先刷新。派发时可按额度、并发及近期故障改派备选端点。所有候选都不可用时，工单留在队列并显示原因。见 [端点配置](endpoint-profiles.md)。 |
 | 没汇报 | 一轮正常结束却没 `tendly_report`：提醒一次；再不报就在工单行里标"空闲·未汇报"（灰字，不进等你处理栏，由超级 agent 跟进）（已实现）。 |
-| worker 中断 | 额度用尽、被限流、认证失败、回合失败或进程自己退出：工单仍是 `running`，但标为受阻（`stall`，带原因和重置时间），以 `blocked` 汇报进「等你处理」并投给大脑，不再提醒它汇报，也不占槽位；额度、限流、认证这三类还会暂停该端点派新工单，到重置时间为止（没给时间就分别暂停 1 小时、5 分钟、30 分钟）（已实现，见下文「Worker 中断与换端点续做」）。 |
+| worker 中断 | 额度用尽、被限流、认证失败、回合失败或进程自己退出：工单仍是 `running`，但标为受阻（`stall`，带原因和重置时间），在「等你处理」显示，受阻时释放槽位。额度、限流和鉴权故障优先自动换端点，无法继续时由调度器发出 `blocked` 汇报；额度、限流、认证这三类还会暂停该端点派新工单，到重置时间为止（没给时间就分别暂停 1 小时、5 分钟、30 分钟）（已实现，见下文「Worker 中断与换端点续做」）。 |
 | 已开工的单换人 | 不取消重建，用 `restart` 换客户端或端点：同一个 worktree 和分支，起新的 worker 会话接着做，旧会话留着可查看（已实现）。 |
 | 取消工单 | 取消一张单（或整个需求）时，Tendly 中断它的 worker 正在跑的回合、撤回它在等的权限确认、停掉会话，槽位随即空出给排队的单；worktree、分支和没提交的改动都保留，会话记录也留着可查看。取消结果（`tendly_ticket cancel` 返回的 `worker` / `workers`）和界面都注明「worker 已停止，工作目录保留在 <worktree 路径>」。停不下来（客户端还在关）时取消照常生效但报冲突，再取消一次会再停（已实现）。 |
 | 某家做不到的 | 按 `/api/clients` 的 `capabilities` 明确降级并写明原因，不伪造（已实现）。 |
@@ -44,10 +44,10 @@
 | 事件 | 投递给大脑 |
 | --- | --- |
 | worker 的 `progress` | 每条都写入账本并显示在界面，但**不单独唤醒大脑**。同一张工单的连续进度折叠成最新一条；大脑下一次有事要处理时，随批附上每张工单最新的一行待送进度。 |
-| `ready`、`blocked`、worker 的 `failed`、stall | 进入决策批次。直接报 `failed` 表示 worker 无法继续，和 `blocked` 一样交给大脑处理。 |
+| `ready`、`blocked`、worker 的 `failed`、stall | 进入决策批次。直接报 `failed` 表示 worker 无法继续。系统负责的端点切换只写入工单，达到自动切换上限或无备选时才投递受阻通知。 |
 | worker 提问 | 用 `waiting` 和 `question` 提交，问题随批交给大脑，也对人可见。带问题的 `waiting` 是要人决定的，必须唤醒。可附 `options`（一键答复）、`command`（复制按钮）和只读 `check`（Tendly 定时检测，成立即自动答复并让 worker 继续），见 [agent-tools.md](agent-tools.md)。机械问题大脑可用 `tendly_session message` 代答，工单行显示“大脑已代答”。 |
 | `waiting` 但没有问题 | worker 在等 Tendly 或外部工作（例如依赖的工单还没交付、别处还在跑），调度器会接手，不唤醒大脑，只留在账本和界面。`no_action` 同样留在账本和界面。 |
-| 启动失败、额度低于保留线 | 启动失败随批通知，同一工单以相同错误重试时合并为一次。运行中的 worker 低于保留线时，随批建议换端点。 |
+| 启动失败、额度低于保留线 | 启动失败随批通知，同一工单以相同错误重试时合并为一次。低于保留线时优先自动移走编码工单。仍需处理的额度提醒随批送达。 |
 | 验收结果 | 自动修复期间，阻塞清单发回原 worker，修复汇报和复审结果留在工单。自动修复停止、强制交付后的复审发现阻塞、文件检查失败、命令分诊为真实失败，或没有可用验收 agent 处理的失败时，进入决策批次。已判为环境问题的失败及重跑结果留在条件详情；单项验收通过会更新工单。 |
 | 需求全部交付 | 最后一张有效工单交付且需求本身的条件满足时，随批通知大脑。 |
 | 原生权限审批 | 这是唯一按需唤醒的 `progress`：大脑空闲时立即投递审批通知，大脑忙时在回合结束后投递。人通过面板处理的审批始终即时呈现。 |
@@ -208,7 +208,7 @@ PUT /api/orchestrator/brains/:id/client
 - **人的最终决定权**：工单详情和顶部「等你处理」共用验收状态和操作。普通「验收」会确认 `person` 条件，并触发尚未满足的命令和文件检查。详情也可「重新检查」，或选择「仍然验收」手动覆盖未满足的条件（自动条件记录 `manual: true`）。工单交付后各入口同步移除验收按钮，并唤起下游依赖工单。
 ### 验收 agent
 
-- **交叉审查**：worker 报 `ready` 后，Tendly 优先选择不同客户端，同一优先级内先试 Pi 或 Gemini。不同客户端都起不来时，可用同客户端的其他端点。可用且未低于保留线即可参与，余量未知也可参与。暂无合格端点或原生进程槽位满时，条件保留为「待复审」，详情列出原因，调度器间隔至少 30 秒重试，也可以手动重查。已有阻塞结论时，仍须复审通过或由你覆盖。
+- **交叉审查**：worker 报 `ready` 后，Tendly 优先选择不同客户端，始终避开作者所用端点。同一优先级按过去 24 小时的成功率和最近失败时间排序。有近期失败的端点按退避时间重试，REVSKIP 仍按工单和端点限制重试次数并合并重复通知。派工共用同一份端点健康记录。未知余量可参与，已低于保留线的端点等待额度恢复。暂无合格端点或原生进程槽位满时，条件保留为「待复审」，详情列出原因，调度器间隔至少 30 秒重试，也可以手动重查。已有阻塞结论时，仍须复审通过或由你覆盖。
 - **审查内容**：只读审查会话（`reviewer`）收到工单任务和验收条件，通过 `tendly_review_diff` 分页读取与 worker 启动时基线提交相比的 diff。小、中、大 diff 使用不同的审查深度。审查关注正确性、漏做的要求、安全和明显回归。工单详情显示审查会话的客户端、端点和模型。
 - **自动修复**：代码工单的复审有阻塞时，Tendly 将阻塞清单发回原 worker。worker 只修这些问题，提交后再报 `ready`。Tendly 重跑命令和文件条件，并优先复用原 reviewer。首选项可以关闭自动修复或更改轮次上限，默认最多自动修复 2 轮。达到上限、worker 用 `waiting` 说明不同意或会话消失时，Tendly 停止自动修复，并把各轮摘要合并通知大脑一次。
 - **增量复审**：每轮记录审查时的 HEAD、结论、阻塞和建议。从第 2 轮起，reviewer 根据上一轮阻塞清单和两次 HEAD 的增量来复审，完整 diff 供参考。仅上轮仍未修复的阻塞，以及增量引入的正确性、安全或数据丢失问题可以阻塞。其他发现记为非阻塞建议。工单详情可展开各轮结论。审查运行中代码发生变化时，结论需要重新检查。
@@ -277,9 +277,9 @@ PUT /api/orchestrator/brains/:id/client
 worker 停下来却没有汇报的情况，Tendly 自己检测出来，而不是让工单一直停在 `running`：
 
 - **检测**：在三个时机检查。一是每轮结束时；二是客户端进程自己退出或出错时（人或 Tendly 主动停止的不算）；三是调度器每次巡检时，看哪些工单的 worker 已经停了、最后一轮又是失败的，比如 Tendly 重启后。判断时先看结构化信号，也就是失败的回合和各家 bridge 发出的 `error` 事件（Claude Code 的 `is_error`、Codex 的回合错误、Antigravity 的 `session/prompt` 失败、Pi 的 `stopReason: error`），再按 `crates/server/src/stall.rs` 里的规则匹配文案，分成额度、限流和认证三类。回复文案只是兜底：只用特征明确的规则，而且回复不超过 600 字、命中位置在开头 80 字以内才算，免得 worker 只是在讨论额度时被误判。重置时间从 `Resets in 3h51m26s`、`try again in 2 hours 5 minutes`、`limit reached|<unix 时间>` 这类文字里读出来。
-- **标记和通知**：工单记下 `stall`（种类、一句话原因，例如「哈基米 pro 额度用尽，3h51m 后重置」、客户端原话、重置时间），同时以 worker 的名义记一条 `blocked` 汇报。这样它和其他汇报一样进入「等你处理」，也按批投给大脑，并附上 `tendly_ticket restart` 的提示。worker 再次汇报，或者之后某一轮正常结束，受阻标记就会清除。
-- **端点暂停**：额度、限流、认证这三类出现时，Tendly 会暂停该端点，到重置时间为止，在此之前不再往这个端点派新工单。没用这个端点的工单照常派。暂停记录只在内存里，重启后就没了；这个端点上有一轮正常完成，或者人在 `DELETE /api/orchestrator/endpoint-holds/:id` 手动解除，暂停都会提前结束。
-- **换端点续做**：`POST /api/orchestrator/tickets/:id/restart` 或大脑调用 `tendly_ticket restart`，可以给 `running`（包括受阻）的工单换客户端、端点、模型或深度。旧 worker 如果还在跑会先停掉，但会话保留，对话可以随时查看。新 worker 在同一个 worktree 和分支里启动，首条消息是原始任务，再加一句说明：它在接续一个中断的 worker，先看 `git status`、`git log`、`git diff` 了解进度再继续。账本的 `restarts` 里记下每次换端点的来源、去向、操作人（`brain` 或 `person`）和原因。界面上的按钮可以调用 `orchestrator.ts` 里的 `restartTicket`。
+- **标记和通知**：工单记下 `stall`（种类、一句话原因，例如「哈基米 pro 额度用尽，3h51m 后重置」、客户端原话、重置时间），额度、限流和认证故障先尝试自动换端点。有备选但暂时无法派发时，工单等待并显示原因。没有备选、连续自动切换达到 3 次后的下一次故障，以及普通回合失败或进程退出，会以 `blocked` 通知大脑。worker 再次汇报，或者之后某一轮正常结束，受阻标记就会清除。
+- **端点暂停**：额度、限流、认证这三类出现时，Tendly 会暂停该端点，到重置时间为止，在此之前不再往这个端点派新工单。没用这个端点的工单照常派。端点健康样本保存在账本，服务重启后仍按近期记录退避。故障后起始的成功回合或人在 `DELETE /api/orchestrator/endpoint-holds/:id` 的操作可提前解除暂停。
+- **换端点续做**：`POST /api/orchestrator/tickets/:id/restart` 或大脑调用 `tendly_ticket restart`，可以给 `running`（包括受阻）的工单换客户端、端点、模型或深度。旧 worker 如果还在跑会先停掉，但会话保留，对话可以随时查看。新 worker 在同一个 worktree 和分支里启动，首条消息是原始任务，再加一句说明：它在接续一个中断的 worker，先看 `git status`、`git log`、`git diff` 了解进度再继续。账本的 `restarts` 里记下每次换端点的来源、去向、操作者（`brain`、`person` 或 `automatic`）和原因。自动接手成功留在工单行与详情，原端点恢复后继续用当前 worker。界面上的按钮可以调用 `orchestrator.ts` 里的 `restartTicket`。
 
 ### 执行会话：同组 tab
 
@@ -310,12 +310,12 @@ worker 停下来却没有汇报的情况，Tendly 自己检测出来，而不是
 
 1. **账本**（需求、工单、验收条件、完成度和关键路径已实现，见 [API](api.md)；派工记录和待投递队列随调度器做）：需求（验收条件）、工单（交付物类型、阶段、依赖、验收条件、预计改动范围、倾向的客户端和端点）、派工、待投递队列（先落库再执行，失败按 2 秒起翻倍到 1 分钟重试）。完成度、关键路径和验收进度都从账本算，不靠大脑。
 2. **`tendly_ticket`**（大脑，已实现）：plan / add / update / restart / cancel / list / get。大脑建的单默认是草案，你批准开工后排队；已开工的单不能再改，只能给执行者发消息、用 `restart` 换客户端或端点在同一 worktree 里续做，或取消（取消会停掉它的 worker，保留 worktree）。验收条件由 Tendly 自动判定（`command` / `file`）或由你手动确认/覆盖（`person` / `review` / 任意条件覆盖），满足全部条件即交付并唤起下游，需求全部交付且自身条件满足才算完成。
-3. **调度器**（已实现：起会话、槽位三层上限、失败退避重试、就绪转待验收、按唤醒规则合并投递；worker 汇报和投递游标落库。还没做：合并检查、按端点余额自动换端点）：server 内常驻任务。依赖完成且有空槽时，准备 worktree、以 `worker` 角色和 `trusted` 权限起会话、投递首条任务说明、记录派工；汇报回来更新工单，并按批合并后投给大脑。槽位限的是同时运行的执行会话，不是工单数：一个需求可以拆任意多张单，槽位满了就排队，有空槽时按依赖和优先级补上。上限分三层：全局默认 4 个（设置里可改）、每个需求的上限（免得一个大需求占满）、每个端点的上限（比如某个 key 只允许并发 2，大脑选端点时会避开占满的）。另给人留 1 个槽，你自己开的会话不会被派出去的活挡住。执行者内部自己开的子 agent 不计入。
+3. **调度器**：依赖完成且有空槽时，准备 worktree、选择符合并发和额度要求的端点、以 `worker` 角色和 `trusted` 权限启动会话并发送任务。worker 汇报和投递游标持久化，汇报按唤醒规则合并后投给大脑。槽位上限分为全局、需求、端点与订阅账号，全局默认 4 个。另给人留 1 个槽，你自己开的会话不会被派出去的活挡住。执行者内部自己开的子 agent 不计入。
 4. **UI**（已按原型实现：侧栏卡片和徽标、等你处理栏（批准开工、验收、回答 / 打开）、需求进度行、需求概览卡片（分段进度条、按阶段估算、还差的关键路径、验收条件勾选）、工单抽屉（按等谁排序、两行一条）、执行会话默认不进工作区列表、对话区里汇报按批折成一行（点开逐条，带 [打开]）、计划渲染成小表（草案带批准开工）、"只看对话"开关、抽屉里勾选工单后批量发送 / 引导 / 中断（发送只发给空闲的执行者，不支持引导的客户端下一轮收到，跳过的逐个说明原因）、等你处理栏的 ⌥↑ / ⌥↓ 切换和回车执行主操作、窄屏和手机上抽屉是底部面板、暂停派发（只是不再起新的执行者，在跑的照常进行和汇报，大脑查工单时会看到已暂停）；还没做：行内的轮次和改动量）：按上面的划分和原型实现，先做侧栏入口、等你处理栏、需求进度行、需求概览卡片和工单抽屉（只读），再做对话区的事件折叠、小表渲染和批量指令。
 
 ### Adjust worker slots
 
-Open **Settings → Preferences → Super agent** to set the global number of concurrent workers (1–16 in the interface). Lowering the limit leaves active workers running and delays new dispatch until a slot is free. Expand **Maximum per endpoint** to cap concurrent workers for a lower-quota account. **Unlimited** applies only the global scheduler limits to that endpoint.
+Open **Settings → Preferences → Super agent** to set the global number of concurrent workers (1–16 in the interface). Lowering the limit leaves active workers running and delays new dispatch until a slot is free. Set **Maximum per subscription account** for accounts shared across endpoint profiles. Expand **Maximum per endpoint** to cap a specific profile. With **Unlimited**, the other applicable scheduler limits still apply to that endpoint.
 
 The slot count in the desktop ticket drawer and mobile ticket sheet expands the same total-slot control inline, above the ticket list. Changes save immediately. The drawer also provides **Pause dispatch**. While paused, Tendly starts no session on its own: no queued ticket, no worker resumed after a restart or by the watchdog, no stopped session to take a queued agent message, no reviewer or verifier, and no stopped super agent or worker just because its page was opened (the composer's implied start, `POST /api/sessions/:id/start?automatic=true`, is refused with 409). The brain cannot message a stopped worker into starting or restart a ticket either; it is told dispatch is paused. Sessions already running carry on and still receive messages. The person's explicit starts (the Start button, sending a message, restarting a ticket) work as before. Held work waits, with the reason in the server log and on the agent-queue view (`held`), and the first scheduler pass after resuming handles it as usual. The brain can inspect the configured total and endpoint limits in the `scheduler` section of `tendly_status`. The API supports legacy limits up to 32 and rejects zero, values above 32, and caps for unknown endpoint profile IDs.
 ### 工单权限与原生审批
@@ -330,7 +330,9 @@ The slot count in the desktop ticket drawer and mobile ticket sheet expands the 
 
 首选项的「超级 agent」卡片默认保留 20% 额度，可调到 0–50%。展开「每个端点最多」可以覆盖单个端点的百分比，也可以为金额余额设置以该端点货币计的保留金额。
 
-任一额度窗口严格低于保留线时，新 worker 留在队列，工单显示剩余量及可用的重置时间。额度回升或窗口重置后自动恢复派工。已经运行的 worker 继续执行，「等你处理」显示提示，大脑在空闲时收到换端点续做的建议。普通会话仍可主动选用低于保留线的可用端点。
+派发时先检查首选端点的并发、额度保留线、可用性和最近故障，再按工单备选顺序查找。没有合格端点时，工单留在队列并列出原因。有多个端点绑定同一订阅账号时共用账号并发上限，默认 3，可在首选项调整 `account_soft_limit`。单端点可另设 `per_endpoint` 上限。槽位弹层显示每端点的当前并发、软上限与最近失败。计划与工单详情可查看备选端点。工具字段见 [派单端点设置](agent-tools.md#routing-tickets-to-backup-endpoints)。
+
+任一额度窗口严格低于保留线时，调度器优先在回合间迁移仍在编码的运行中工单。worker 可用 `tendly_report phase` 标记验证或收尾阶段，这些工单可留在当前端点。待回复的原生审批会阻止自动迁移。普通会话仍可主动选用低于保留线的可用端点。
 
 判定前会尝试刷新超过两倍查询间隔的额度读数。没有有效读数时，工单详情显示「额度未知」，调度继续按其他条件判断。
 

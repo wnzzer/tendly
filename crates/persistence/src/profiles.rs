@@ -126,3 +126,58 @@ fn key_header(p: &EndpointProfile) -> Result<Option<String>> {
         .map(|header| serde_json::to_string(header).map_err(conversion_error))
         .transpose()
 }
+
+#[derive(Debug, Clone)]
+pub struct EndpointOutcome {
+    pub endpoint: Uuid,
+    pub at: i64,
+    pub failure: Option<String>,
+    pub retry_at: Option<i64>,
+}
+
+impl Store {
+    /// Keep a bounded sample per endpoint across scheduler and reviewer restarts.
+    pub fn record_endpoint_outcome(&self, outcome: EndpointOutcome) -> Result<()> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let endpoint = outcome.endpoint.to_string();
+        tx.execute(
+            "INSERT INTO endpoint_outcomes(endpoint_id,at,failure,retry_at)
+             SELECT id,?2,?3,?4 FROM endpoint_profiles WHERE id=?1",
+            params![endpoint, outcome.at, outcome.failure, outcome.retry_at],
+        )?;
+        tx.execute(
+            "DELETE FROM endpoint_outcomes WHERE endpoint_id=?1 AND id < (
+                SELECT id FROM endpoint_outcomes WHERE endpoint_id=?1 ORDER BY id DESC LIMIT 1 OFFSET 31
+             )",
+            [endpoint],
+        )?;
+        tx.commit()
+    }
+
+    pub fn clear_endpoint_outcomes(&self, endpoint: Uuid) -> Result<bool> {
+        let changed = self.connection.lock().expect("sqlite lock").execute(
+            "DELETE FROM endpoint_outcomes WHERE endpoint_id=?1 AND failure IS NOT NULL",
+            [endpoint.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn endpoint_outcomes(&self, since: i64, now: i64) -> Result<Vec<EndpointOutcome>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut query = connection.prepare(
+            "SELECT endpoint_id,at,failure,retry_at FROM endpoint_outcomes
+             WHERE at >= ?1 OR retry_at > ?2 ORDER BY id DESC",
+        )?;
+        query
+            .query_map([since, now], |row| {
+                Ok(EndpointOutcome {
+                    endpoint: parse_uuid(row.get(0)?)?,
+                    at: row.get(1)?,
+                    failure: row.get(2)?,
+                    retry_at: row.get(3)?,
+                })
+            })?
+            .collect()
+    }
+}

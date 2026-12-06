@@ -79,42 +79,35 @@ impl Store {
         report: NewReport<'_>,
         cause: Option<&tendly_domain::Ref>,
     ) -> Result<AgentReport> {
-        let created_at = Utc::now();
         let mut connection = self.connection.lock().expect("sqlite lock");
         let tx = connection.transaction()?;
-        tx.execute(
-            "INSERT INTO agent_reports (session_id,state,summary,detail,question,created_at,review_repair)
-             VALUES (?1,?2,?3,?4,?5,?6,CASE WHEN ?2 IN ('ready','waiting') THEN EXISTS (
-                SELECT 1 FROM tickets t, json_each(t.acceptance) c
-                JOIN routed_messages m ON m.ref='message:' || json_extract(c.value, '$.review_retry.repair_message')
-                WHERE t.session_id=?1 AND t.stage='review' AND m.delivery IN ('dispatching','delivered')
-             ) ELSE 0 END)",
-            params![
-                session.to_string(),
-                report.state.as_str(),
-                report.summary,
-                report.detail,
-                report.question,
-                created_at.to_rfc3339(),
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        if let Some(cause) = cause {
-            tx.execute(
-                "UPDATE orchestration_events SET caused_by=?2 WHERE object_ref=?1 AND kind='report'",
-                params![tendly_domain::Ref::report(id).to_string(), cause.to_string()],
-            )?;
-        }
+        let result = insert_report(&tx, session, report, cause)?;
         tx.commit()?;
-        Ok(AgentReport {
-            id,
-            session_id: session,
-            state: report.state,
-            summary: report.summary.to_owned(),
-            detail: report.detail.map(str::to_owned),
-            question: report.question.map(str::to_owned),
-            created_at,
-        })
+        Ok(result)
+    }
+
+    /// Save the stall and its optional notification in one transaction.
+    pub fn save_worker_stall(
+        &self,
+        ticket: &tendly_domain::Ticket,
+        report: Option<NewReport<'_>>,
+    ) -> Result<()> {
+        let Some(session) = ticket.session_id else {
+            return Ok(());
+        };
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let updated = tx.execute(
+            "UPDATE tickets SET stall=?3, updated_at=?4 WHERE id=?1 AND session_id=?2 AND stage='running'",
+            params![ticket.id.to_string(), session.to_string(),
+                ticket.stall.as_ref().map(serde_json::to_string).transpose().map_err(conversion_error)?, ticket.updated_at.to_rfc3339()],
+        )?;
+        if updated > 0
+            && let Some(report) = report
+        {
+            insert_report(&tx, session, report, None)?;
+        }
+        tx.commit()
     }
 
     /// A session's newest reports, at most `limit`, oldest first.
@@ -231,5 +224,49 @@ fn report_row(session: SessionId, row: &rusqlite::Row<'_>) -> rusqlite::Result<A
         created_at: DateTime::parse_from_rfc3339(&created)
             .map_err(conversion_error)?
             .with_timezone(&Utc),
+    })
+}
+
+fn insert_report(
+    tx: &rusqlite::Transaction<'_>,
+    session: SessionId,
+    report: NewReport<'_>,
+    cause: Option<&tendly_domain::Ref>,
+) -> Result<AgentReport> {
+    let created_at = Utc::now();
+    tx.execute(
+            "INSERT INTO agent_reports (session_id,state,summary,detail,question,created_at,review_repair)
+             VALUES (?1,?2,?3,?4,?5,?6,CASE WHEN ?2 IN ('ready','waiting') THEN EXISTS (
+                SELECT 1 FROM tickets t, json_each(t.acceptance) c
+                JOIN routed_messages m ON m.ref='message:' || json_extract(c.value, '$.review_retry.repair_message')
+                WHERE t.session_id=?1 AND t.stage='review' AND m.delivery IN ('dispatching','delivered')
+             ) ELSE 0 END)",
+            params![
+                session.to_string(),
+                report.state.as_str(),
+                report.summary,
+                report.detail,
+                report.question,
+                created_at.to_rfc3339(),
+            ],
+        )?;
+    let id = tx.last_insert_rowid();
+    if let Some(cause) = cause {
+        tx.execute(
+            "UPDATE orchestration_events SET caused_by=?2 WHERE object_ref=?1 AND kind='report'",
+            params![
+                tendly_domain::Ref::report(id).to_string(),
+                cause.to_string()
+            ],
+        )?;
+    }
+    Ok(AgentReport {
+        id,
+        session_id: session,
+        state: report.state,
+        summary: report.summary.to_owned(),
+        detail: report.detail.map(str::to_owned),
+        question: report.question.map(str::to_owned),
+        created_at,
     })
 }

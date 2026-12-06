@@ -37,6 +37,12 @@ fn ticket(f: &Fixture, key: &str, depends_on: &[&str], deliverable: &str) -> Val
             "endpoint_id": f.endpoint("codex"), "deliverable": deliverable, "depends_on": depends_on })
 }
 
+fn pinned_ticket(f: &Fixture, key: &str, deliverable: &str) -> Value {
+    let mut plan = ticket(f, key, &[], deliverable);
+    plan["fallback_endpoints"] = json!([]);
+    plan
+}
+
 /// Move a ticket as the scheduler will, until it exists.
 fn set_stage(f: &Fixture, id: &Value, stage: TicketStage) {
     let id: uuid::Uuid = id.as_str().unwrap().parse().unwrap();
@@ -2493,6 +2499,7 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     let first_id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
     let second_id = second["id"].as_str().unwrap().to_owned();
     let mut quota = ticket(&f, "A", &[], "code");
+    quota["fallback_endpoints"] = json!([]);
     quota["task"] = json!("SIMULATE_QUOTA then do it");
     ticket_origin(&f);
     quota["base"] = json!("origin/test");
@@ -2562,7 +2569,7 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
         &f,
         &token,
         "tendly_ticket",
-        json!({ "action": "add", "requirement_id": requirement, "ticket": ticket(&f, "B", &[], "conclusion") }),
+        json!({ "action": "add", "requirement_id": requirement, "ticket": pinned_ticket(&f, "B", "conclusion") }),
     )
     .await;
     assert_eq!(added["isError"], false, "{added}");
@@ -2707,14 +2714,16 @@ async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_go
     .await;
     assert_eq!(code, StatusCode::CONFLICT);
 
-    // Once the endpoint resets, it gets tickets again.
-    assert!(crate::stall::release(first_id));
-    crate::stall::hold(
-        first_id,
-        tendly_domain::StallKind::Quota,
-        "reset while waiting for dispatch".into(),
-        chrono::Utc::now() - chrono::Duration::seconds(1),
-    );
+    // When the person confirms that the endpoint recovered, it gets tickets again.
+    let (code, released) = call(
+        f.app(),
+        "DELETE",
+        &format!("/api/orchestrator/endpoint-holds/{first_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(released["released"], true);
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][1]["stage"], "running", "{view}");
@@ -3671,7 +3680,7 @@ async fn quota_reserve_holds_dispatch_and_recovers_with_an_endpoint_override() {
     let (requirement, _) = approved(
         &f,
         &token,
-        json!([ticket(&f, "RESERVE", &[], "conclusion")]),
+        json!([pinned_ticket(&f, "RESERVE", "conclusion")]),
     )
     .await;
     crate::scheduler::pass(&f.state).await;
@@ -3722,8 +3731,12 @@ async fn stale_reserve_is_refreshed_and_missing_figures_do_not_block_dispatch() 
     let (f, _, token, _, _) = stall_fixture().await;
     let endpoint = f.endpoint("codex");
     reserve_balance(&f, endpoint, 18.0, 601);
-    let (requirement, _) =
-        approved(&f, &token, json!([ticket(&f, "STALE", &[], "conclusion")])).await;
+    let (requirement, _) = approved(
+        &f,
+        &token,
+        json!([pinned_ticket(&f, "STALE", "conclusion")]),
+    )
+    .await;
     crate::scheduler::pass(&f.state).await;
     let (balance, _) = crate::balances::load(&f.state, endpoint).await.unwrap();
     assert!(balance.attempted_at.is_some());
@@ -6154,5 +6167,178 @@ async fn a_question_offers_replies_a_command_and_a_check_that_answers_it_when_do
     let answer = &view["tickets"][0]["last_report"]["ask"]["answer"];
     assert_eq!(answer["by"], "brain", "{view}");
     assert_eq!(answer["text"], "A, as the person said");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn dispatch_uses_ordered_fallbacks_when_the_primary_reaches_its_worker_limit() {
+    let (f, _, token, primary, spare) = stall_fixture().await;
+    let (status, last) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"Last resort","provider":"codex","environment":{"FIXTURE_AUTH":{"kind":"literal","value":"third"}}}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{last}");
+    let primary_id = primary["id"].as_str().unwrap();
+    let spare_id = spare["id"].as_str().unwrap();
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({"slots":4,"per_endpoint":{(primary_id):1,(spare_id):1}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut preferred = ticket(&f, "SPREAD", &[], "conclusion");
+    preferred["fallback_endpoints"] = json!([spare["id"], last["id"]]);
+    preferred["providers"] = json!(["codex"]);
+    let (requirement, _) = approved(
+        &f,
+        &token,
+        json!([
+            pinned_ticket(&f, "PRIMARY", "conclusion"),
+            preferred,
+            pinned_ticket(&f, "WAIT", "conclusion")
+        ]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let tickets = view["tickets"].as_array().unwrap();
+    assert_eq!(tickets[0]["endpoint_id"], primary["id"]);
+    assert_eq!(tickets[1]["endpoint_id"], spare["id"]);
+    assert_eq!(tickets[1]["dispatch_switch"]["endpoint_id"], spare["id"]);
+    assert_eq!(tickets[1]["fallback_options"][0]["id"], last["id"]);
+    assert_eq!(tickets[2]["stage"], "queued");
+    assert!(
+        tickets[2]["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("concurrency")
+    );
+    let (_, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
+    let load = settings["endpoint_load"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|load| load["id"] == spare["id"])
+        .unwrap();
+    assert_eq!(load["running"], 1);
+    assert_eq!(load["soft_limit"], 1);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reported_rate_limit_replaces_the_worker_in_its_worktree_without_waking_the_brain() {
+    let (f, brain, token, primary, spare) = stall_fixture().await;
+    let mut planned = ticket(&f, "SWITCH", &[], "code");
+    planned["fallback_endpoints"] = json!([spare["id"]]);
+    let (requirement, _) = approved(&f, &token, json!([planned])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let original = &view["tickets"][0];
+    let old = original["session_id"].as_str().unwrap().parse().unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    let checkout = original["checkout_path"].as_str().unwrap();
+    std::fs::write(
+        std::path::Path::new(checkout).join("unfinished.txt"),
+        "unfinished",
+    )
+    .unwrap();
+    let worker_token = token_of(&f, old);
+    let spare_id = spare["id"].as_str().unwrap().parse().unwrap();
+    crate::endpoint_routing::record(
+        &f.state,
+        spare_id,
+        Some("Reviewer client stopped".into()),
+        None,
+    )
+    .await;
+    let report = agent_call(
+        &f, &worker_token, "tendly_report",
+        json!({"state":"blocked", "summary":"The endpoint rejected requests", "endpoint_failure":"rate_limit"}),
+    ).await;
+    assert_eq!(report["isError"], false, "{report}");
+    crate::scheduler::pass(&f.state).await;
+    let waiting = view_of(&f, &requirement).await;
+    assert_eq!(waiting["tickets"][0]["session_id"], original["session_id"]);
+    assert_eq!(waiting["tickets"][0]["stall"]["pending_failover"], true);
+    assert!(
+        waiting["tickets"][0]["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("Reviewer client stopped")
+    );
+    assert!(
+        f.state
+            .store
+            .brains_with_pending_decisions()
+            .unwrap()
+            .is_empty()
+    );
+    f.state.store.clear_endpoint_outcomes(spare_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            crate::scheduler::pass(&f.state).await;
+            let view = view_of(&f, &requirement).await;
+            let moved = &view["tickets"][0];
+            if moved["endpoint_id"] == spare["id"] {
+                assert_ne!(moved["session_id"], original["session_id"]);
+                assert_eq!(moved["checkout_path"], original["checkout_path"]);
+                assert_eq!(moved["checkout_branch"], original["checkout_branch"]);
+                assert_eq!(moved["restarts"][0]["by"], "automatic");
+                assert_eq!(moved["restarts"][0]["from_endpoint_id"], primary["id"]);
+                assert!(
+                    moved["restarts"][0]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("限流")
+                );
+                assert_eq!(moved["stall"], Value::Null);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(checkout).join("unfinished.txt")).unwrap(),
+        "unfinished"
+    );
+    assert!(
+        f.state
+            .store
+            .brains_with_pending_decisions()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!brain_told(&f, brain, "限流"));
+    let (_, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
+    let load = settings["endpoint_load"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|load| load["id"] == primary["id"])
+        .unwrap();
+    assert!(load["last_failure"].as_str().unwrap().contains("限流"));
+    assert!(load["cooldown"].is_string());
+    let (status, _) = call(
+        f.app(),
+        "DELETE",
+        &format!(
+            "/api/orchestrator/endpoint-holds/{}",
+            primary["id"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(
+        view_of(&f, &requirement).await["tickets"][0]["endpoint_id"],
+        spare["id"]
+    );
     f.state.chats.shutdown().await;
 }

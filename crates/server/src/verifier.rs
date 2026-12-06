@@ -183,13 +183,6 @@ async fn choose_triage(
 const REVIEW_RETRY_DELAY: TimeDelta = TimeDelta::seconds(30);
 const REVIEW_ENDPOINT_FAILURE_LIMIT: u8 = 4;
 
-fn reviewer_priority(worker: ProviderKind, provider: ProviderKind) -> (bool, bool) {
-    (
-        worker == provider,
-        !matches!(provider, ProviderKind::Pi | ProviderKind::Gemini),
-    )
-}
-
 fn uses_worker_endpoint(worker: &Session, profile: &EndpointProfile) -> bool {
     worker.endpoint_profile_id == Some(profile.id) && worker.provider == profile.provider
 }
@@ -198,25 +191,15 @@ async fn review_endpoint_eligible(
     state: &AppState,
     profile: &EndpointProfile,
     settings: &crate::scheduler::Settings,
+    pool: &crate::endpoint_routing::Pool,
     refresh: bool,
 ) -> Result<(), String> {
-    if let Some(hold) = crate::stall::held(profile.id) {
-        return Err(format!("paused until {} ({})", hold.until, hold.reason));
+    match crate::endpoint_routing::eligibility(state, pool, profile, settings, None, refresh).await
+    {
+        Ok(None) => Ok(()),
+        Ok(Some(reason)) => Err(reason),
+        Err(error) => Err(error.message),
     }
-    let reserve = crate::quota_reserve::assess(state, profile, settings, refresh)
-        .await
-        .map_err(|error| format!("could not check the reserve: {}", error.message))?;
-    // Refresh can turn unknown room into a fresh zero, even at a 0% reserve.
-    let usability = crate::endpoint_usability::of(state, profile)
-        .await
-        .map_err(|error| error.message)?;
-    if let Some(reason) = usability.0 {
-        return Err(reason.text().into());
-    }
-    if let Some(warning) = reserve.warning() {
-        return Err(warning.into());
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,17 +1241,25 @@ async fn dispatch_review(
     if let Err(reason) = check_disk(state, &ticket, &worker).await {
         return unavailable(state, &ticket, &indices, reason.into()).await;
     }
-    let mut profiles = match db(state, |store| store.list_endpoint_profiles()).await {
-        Ok(profiles) => profiles,
+    let pool = match crate::endpoint_routing::Pool::load(state).await {
+        Ok(pool) => pool,
         Err(error) => return unavailable(state, &ticket, &indices, error.message).await,
     };
-    profiles.retain(|profile| ProviderKind::AGENTS.contains(&profile.provider));
+    let mut profiles: Vec<_> = pool
+        .profiles
+        .iter()
+        .filter(|profile| ProviderKind::AGENTS.contains(&profile.provider))
+        .collect();
     profiles.sort_by_key(|profile| {
         let failures =
             endpoint_retry(&ticket, &indices, profile.id).map_or(0, |retry| retry.failures);
         (
+            profile.provider == worker.provider,
+            pool.health
+                .get(&profile.id)
+                .unwrap_or(&Default::default())
+                .rank(),
             failures,
-            reviewer_priority(worker.provider, profile.provider),
         )
     });
     let existing = match reviewer {
@@ -1285,8 +1276,8 @@ async fn dispatch_review(
     let mut prepared_job = None;
     let mut active_head = None;
     for profile in profiles {
-        let label = review_label(&profile);
-        if uses_worker_endpoint(&worker, &profile) {
+        let label = review_label(profile);
+        if uses_worker_endpoint(&worker, profile) {
             reasons.push(format!("{label}: the worker uses this endpoint"));
             continue;
         }
@@ -1303,7 +1294,8 @@ async fn dispatch_review(
                 continue;
             }
         }
-        if let Err(reason) = review_endpoint_eligible(state, &profile, &settings, true).await {
+        if let Err(reason) = review_endpoint_eligible(state, profile, &settings, &pool, true).await
+        {
             reasons.push(format!("{label}: {reason}"));
             continue;
         }
@@ -1330,7 +1322,9 @@ async fn dispatch_review(
         let at = Utc::now();
         let result = if let Some(session) = reuse {
             // Unlike launch, sending to a running session has no endpoint check.
-            if let Err(reason) = review_endpoint_eligible(state, &profile, &settings, false).await {
+            if let Err(reason) =
+                review_endpoint_eligible(state, profile, &settings, &pool, false).await
+            {
                 reasons.push(format!("{label}: {reason}"));
                 continue;
             }
@@ -1595,6 +1589,36 @@ async fn record_review(
             }
         }
         crate::orchestrator::save_ticket(state, current).await?;
+        for failure in failures {
+            let endpoint_failure = match failure.kind {
+                ReviewFailureKind::Quota => Some(StallKind::Quota),
+                ReviewFailureKind::RateLimit => Some(StallKind::RateLimit),
+                ReviewFailureKind::Auth => Some(StallKind::Auth),
+                _ => None,
+            };
+            if let Some(kind) = endpoint_failure {
+                let name = alternatives
+                    .iter()
+                    .find(|profile| profile.id == failure.endpoint)
+                    .map_or("Reviewer endpoint", |profile| profile.name.as_str());
+                let reset = crate::stall::classify(&failure.error).and_then(|(_, reset)| reset);
+                crate::stall::hold_failure(state, failure.endpoint, kind, reset, name).await;
+            } else {
+                let message = match failure.kind {
+                    ReviewFailureKind::Exited => "The reviewer client stopped",
+                    ReviewFailureKind::Launch => "Reviewer launch failed",
+                    ReviewFailureKind::Model => "Reviewer model unavailable",
+                    _ => "Reviewer turn failed",
+                };
+                crate::endpoint_routing::record(
+                    state,
+                    failure.endpoint,
+                    Some(message.into()),
+                    None,
+                )
+                .await;
+            }
+        }
         notices
     };
     if !notices.is_empty() {
@@ -2013,6 +2037,12 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         (saved, rerun_now)
     };
     if review {
+        if let Some(endpoint) = db(state, move |store| store.get_session(me))
+            .await?
+            .and_then(|session| session.endpoint_profile_id)
+        {
+            crate::endpoint_routing::record(state, endpoint, None, None).await;
+        }
         snapshots(|all| all.remove(&(ticket_id, index)));
     }
     drop(review_dispatch);
@@ -2076,14 +2106,6 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reviewers_prefer_another_client_then_pi_or_gemini() {
-        use ProviderKind::*;
-        assert!(reviewer_priority(ClaudeCode, Pi) < reviewer_priority(ClaudeCode, Codex));
-        assert!(reviewer_priority(Codex, Gemini) < reviewer_priority(Codex, ClaudeCode));
-        assert!(reviewer_priority(Pi, Codex) < reviewer_priority(Pi, Pi));
-    }
 
     #[test]
     fn an_equivalent_command_only_wraps_the_original() {

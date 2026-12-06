@@ -7,6 +7,7 @@
 //! may have any number, and the rest wait their turn. Sessions the person
 //! starts are not counted, so handed-out work never stands in their way.
 
+use crate::endpoint_routing::{self, Pool};
 use crate::orchestrator::CHANGES;
 use crate::{ApiError, AppState, db};
 use chrono::{DateTime, Utc};
@@ -44,6 +45,10 @@ fn default_disk_min_free_gib() -> u64 {
     20
 }
 
+fn default_account_soft_limit() -> usize {
+    3
+}
+
 fn default_reserve() -> u8 {
     20
 }
@@ -63,6 +68,8 @@ pub struct Settings {
     /// Endpoint profiles that allow fewer at once than `slots`.
     #[serde(default)]
     pub per_endpoint: HashMap<uuid::Uuid, usize>,
+    #[serde(default = "default_account_soft_limit")]
+    pub account_soft_limit: usize,
     #[serde(default = "default_reserve")]
     pub quota_reserve_percent: u8,
     #[serde(default)]
@@ -95,6 +102,7 @@ impl Default for Settings {
             slots: 4,
             per_requirement: None,
             per_endpoint: HashMap::new(),
+            account_soft_limit: default_account_soft_limit(),
             quota_reserve_percent: default_reserve(),
             endpoint_reserve_percent: HashMap::new(),
             endpoint_reserve_amount: HashMap::new(),
@@ -124,6 +132,7 @@ pub fn settings(state: &AppState) -> Settings {
         crate::conversations::MIN_CHAT_LIMIT,
         crate::conversations::MAX_CHAT_LIMIT,
     );
+    settings.account_soft_limit = settings.account_soft_limit.clamp(1, SLOTS_LIMIT);
     settings
 }
 
@@ -190,10 +199,14 @@ pub async fn configured_settings(state: &AppState) -> Result<Settings, ApiError>
 }
 
 pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiError> {
-    let limits = [Some(settings.slots), settings.per_requirement]
-        .into_iter()
-        .flatten()
-        .chain(settings.per_endpoint.values().copied());
+    let limits = [
+        Some(settings.slots),
+        settings.per_requirement,
+        Some(settings.account_soft_limit),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(settings.per_endpoint.values().copied());
     for limit in limits {
         if !(1..=SLOTS_LIMIT).contains(&limit) {
             return Err(ApiError::bad(format!(
@@ -314,34 +327,19 @@ pub fn base_error(ticket: TicketId) -> Option<String> {
     })
 }
 
-/// Why this ticket's endpoint cannot start its worker now, if it cannot.
-/// There is no default endpoint: a ticket planned before endpoints were
-/// required, without one, waits for the person to choose.
-pub(crate) async fn endpoint_block(
+/// Select a destination for a running worker, using the same policy as dispatch.
+pub(crate) async fn next_worker_endpoint(
     state: &AppState,
     ticket: &Ticket,
-) -> Result<Option<String>, ApiError> {
-    let Some(id) = ticket.endpoint_id else {
-        return Ok(Some(
-            "No endpoint chosen. Choose a usable endpoint for this ticket.".to_owned(),
-        ));
-    };
-    let Some(profile) = db(state, move |store| store.get_endpoint_profile(id)).await? else {
-        return Ok(Some(
-            "Its endpoint no longer exists. Choose another endpoint for this ticket.".to_owned(),
-        ));
-    };
+    limits: &Settings,
+    exclude: Option<uuid::Uuid>,
+) -> Result<Option<tendly_domain::EndpointProfile>, ApiError> {
+    let pool = Pool::load(state).await?;
+    let preferred = endpoint_routing::preferred(state).await?;
     Ok(
-        crate::endpoint_usability::for_model(state, &profile, ticket.model.as_deref())
+        endpoint_routing::select(state, ticket, limits, &pool, &preferred, exclude)
             .await?
-            .0
-            .map(|reason| {
-                format!(
-                    "Endpoint {} cannot be used: {}.",
-                    profile.name,
-                    reason.text()
-                )
-            }),
+            .profile,
     )
 }
 
@@ -427,6 +425,9 @@ pub async fn pass(state: &AppState) -> Duration {
             error.message
         );
     }
+    if let Err(error) = rebalance(state).await {
+        tracing::warn!("scheduler could not rebalance workers: {}", error.message);
+    }
     if let Err(error) = crate::quota_reserve::notify_running(state).await {
         tracing::warn!(
             "scheduler could not check running workers' reserves: {}",
@@ -456,39 +457,24 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
         return Ok(());
     }
     let requirements = db(state, |store| store.active_requirements()).await?;
-    // A ticket held up has no worker at work: it takes no slot.
-    let running: Vec<Ticket> = db(state, |store| store.tickets_in_stage(TicketStage::Running))
-        .await?
-        .into_iter()
-        .filter(|ticket| ticket.stall.is_none())
-        .collect();
-    let mut total = running.len();
-    let mut by_requirement: HashMap<uuid::Uuid, usize> = HashMap::new();
-    let mut by_endpoint: HashMap<uuid::Uuid, usize> = HashMap::new();
-    for ticket in &running {
-        *by_requirement.entry(ticket.requirement_id).or_default() += 1;
-        if let Some(endpoint) = ticket.endpoint_id {
-            *by_endpoint.entry(endpoint).or_default() += 1;
-        }
-    }
-    let per_requirement = limits.per_requirement.unwrap_or(limits.slots);
+    let preferred = endpoint_routing::preferred(state).await?;
     for requirement in requirements {
-        if total >= limits.slots {
-            break;
-        }
         let id = requirement.id;
         let tickets = db(state, move |store| store.tickets_of(id)).await?;
-        for ticket in tickets.iter().filter(|t| t.stage == TicketStage::Queued) {
-            if total >= limits.slots
-                || by_requirement.get(&id).copied().unwrap_or(0) >= per_requirement
-            {
-                break;
+        for ticket in tickets
+            .iter()
+            .filter(|ticket| ticket.stage == TicketStage::Queued)
+        {
+            if settings(state).paused {
+                return Ok(());
             }
-            if let Some(endpoint) = ticket.endpoint_id
-                && let Some(limit) = limits.per_endpoint.get(&endpoint)
-                && by_endpoint.get(&endpoint).copied().unwrap_or(0) >= *limit
-            {
-                continue;
+            let pool = Pool::load(state).await?;
+            let (total, by_requirement) = slots(&pool.running, id);
+            if total >= limits.slots {
+                return Ok(());
+            }
+            if by_requirement >= limits.per_requirement.unwrap_or(limits.slots) {
+                break;
             }
             if failed(|all| {
                 all.get(&ticket.id)
@@ -496,29 +482,166 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             }) {
                 continue;
             }
-            // Never started on an endpoint that cannot run it: held, saying why.
-            let reserve = crate::quota_reserve::for_ticket(state, ticket, &limits, true).await?;
-            if reserve.is_some_and(|reserve| reserve.below_reserve) {
+            let selected =
+                endpoint_routing::select(state, ticket, &limits, &pool, &preferred, None).await?;
+            if let Some(profile) = selected.profile {
                 blocked_map(|all| all.remove(&ticket.id));
-                continue;
-            }
-            if let Some(reason) = endpoint_block(state, ticket).await? {
-                tracing::info!(ticket = %ticket.id, "held: {reason}");
-                blocked_map(|all| all.insert(ticket.id, reason));
-                continue;
-            }
-            blocked_map(|all| all.remove(&ticket.id));
-            if endpoint_held(ticket).is_some() {
-                continue;
-            }
-            if start(state, &requirement, ticket.id, ticket.endpoint_id).await? {
-                total += 1;
-                *by_requirement.entry(id).or_default() += 1;
-                if let Some(endpoint) = ticket.endpoint_id {
-                    *by_endpoint.entry(endpoint).or_default() += 1;
-                }
+                start(state, &requirement, ticket, &profile, selected.reason).await?;
+            } else {
+                blocked_map(|all| all.insert(ticket.id, selected.reason));
             }
         }
+    }
+    Ok(())
+}
+
+fn slots(running: &[Ticket], requirement: uuid::Uuid) -> (usize, usize) {
+    let active = running.iter().filter(|ticket| ticket.stall.is_none());
+    (
+        active.clone().count(),
+        active
+            .filter(|ticket| ticket.requirement_id == requirement)
+            .count(),
+    )
+}
+
+pub(crate) const AUTO_SWITCH_LIMIT: usize = 3;
+
+async fn rebalance(state: &AppState) -> Result<(), ApiError> {
+    let limits = settings(state);
+    if limits.paused {
+        return Ok(());
+    }
+    let running = db(state, |store| store.tickets_in_stage(TicketStage::Running)).await?;
+    // Restore stopped work before proactively moving a worker that can still run.
+    for ticket in running
+        .iter()
+        .filter(|ticket| ticket.stall.is_some())
+        .chain(running.iter().filter(|ticket| ticket.stall.is_none()))
+    {
+        if dispatch_paused(state) {
+            break;
+        }
+        let Some(session) = ticket.session_id else {
+            continue;
+        };
+        let automatic = ticket
+            .restarts
+            .iter()
+            .filter(|restart| restart.by == "automatic")
+            .count();
+        let pending = ticket.stall.as_ref().filter(|stall| stall.pending_failover);
+        if ticket.stall.is_some() && pending.is_none() {
+            continue;
+        }
+        if automatic >= AUTO_SWITCH_LIMIT {
+            if pending.is_some() {
+                crate::stall::publish_blocked(
+                    state,
+                    ticket,
+                    "Automatic endpoint switch limit reached.",
+                )
+                .await?;
+            }
+            continue;
+        }
+        let activity = crate::agent_sessions::activity(state, session);
+        if pending.is_some() && !matches!(activity, "idle" | "stopped") {
+            continue;
+        }
+        let reason = if let Some(stall) = pending {
+            stall.reason.clone()
+        } else {
+            if activity != "idle"
+                || ticket.deliverable != Deliverable::Code
+                || matches!(
+                    ticket.routing.work_phase,
+                    Some(tendly_domain::WorkPhase::Verification | tendly_domain::WorkPhase::WrapUp)
+                )
+            {
+                continue;
+            }
+            let Some(warning) = crate::quota_reserve::for_ticket(state, ticket, &limits, true)
+                .await?
+                .and_then(|reserve| reserve.warning().map(str::to_owned))
+            else {
+                continue;
+            };
+            warning
+        };
+        let profile = if pending.is_some() {
+            let pool = Pool::load(state).await?;
+            let (total, by_requirement) = slots(&pool.running, ticket.requirement_id);
+            if total >= limits.slots
+                || by_requirement >= limits.per_requirement.unwrap_or(limits.slots)
+            {
+                blocked_map(|all| {
+                    all.insert(
+                        ticket.id,
+                        "Waiting for a worker slot to switch endpoints".into(),
+                    )
+                });
+                continue;
+            }
+            let preferred = endpoint_routing::preferred(state).await?;
+            let selected = endpoint_routing::select(
+                state,
+                ticket,
+                &limits,
+                &pool,
+                &preferred,
+                ticket.endpoint_id,
+            )
+            .await?;
+            if selected.profile.is_none() {
+                if selected.has_alternatives {
+                    blocked_map(|all| all.insert(ticket.id, selected.reason));
+                } else {
+                    crate::stall::publish_blocked(state, ticket, &selected.reason).await?;
+                }
+            }
+            selected.profile
+        } else {
+            next_worker_endpoint(state, ticket, &limits, ticket.endpoint_id).await?
+        };
+        let Some(profile) = profile else {
+            continue;
+        };
+        if activity == "stopped"
+            && let Err(load) = crate::conversations::admit_chat(state)
+        {
+            blocked_map(|all| {
+                all.insert(
+                    ticket.id,
+                    format!(
+                        "Native chat slots are full ({}/{})",
+                        load.running, load.limit
+                    ),
+                )
+            });
+            continue;
+        }
+        let paths = crate::disk::worker_paths(state, ticket).await?;
+        if !crate::disk::admit(state, ticket, &paths).await {
+            continue;
+        }
+        if let Err(error) =
+            crate::orchestrator::automatic_restart(state, ticket, &profile, reason).await
+        {
+            let current = crate::orchestrator::ticket_record(state, ticket.id).await?;
+            if let Some(session) = current
+                .session_id
+                .filter(|id| Some(*id) != ticket.session_id)
+            {
+                let diagnosis = crate::stall::diagnose("failed", &[error.message], None)
+                    .expect("failed launch diagnosis");
+                crate::stall::stalled(state, session, diagnosis).await?;
+            } else if pending.is_some() {
+                blocked_map(|all| all.insert(ticket.id, error.message));
+            }
+            continue;
+        }
+        blocked_map(|all| all.remove(&ticket.id));
     }
     Ok(())
 }
@@ -533,15 +656,11 @@ pub fn endpoint_held(ticket: &Ticket) -> Option<crate::stall::Hold> {
 async fn start(
     state: &AppState,
     requirement: &Requirement,
-    id: TicketId,
-    assessed_endpoint: Option<uuid::Uuid>,
+    before: &Ticket,
+    profile: &tendly_domain::EndpointProfile,
+    switch_reason: String,
 ) -> Result<bool, ApiError> {
-    let Some(before) = db(state, move |store| store.ticket(id)).await? else {
-        return Ok(false);
-    };
-    if before.stage != TicketStage::Queued || before.endpoint_id != assessed_endpoint {
-        return Ok(false);
-    }
+    let id = before.id;
     let dependencies = before.depends_on.clone();
     if !db(state, move |store| {
         store.dependencies_delivered(&dependencies)
@@ -550,8 +669,8 @@ async fn start(
     {
         return Ok(false);
     }
-    let paths = crate::disk::worker_paths(state, &before).await?;
-    if !crate::disk::admit(state, &before, &paths).await {
+    let paths = crate::disk::worker_paths(state, before).await?;
+    if !crate::disk::admit(state, before, &paths).await {
         if let Some(reason) = crate::disk::hold(state, id) {
             blocked_map(|all| all.insert(id, reason.into()));
         }
@@ -564,7 +683,7 @@ async fn start(
         let Some(mut ticket) = db(state, move |store| store.ticket(id)).await? else {
             return Ok(false);
         };
-        if ticket.stage != TicketStage::Queued || ticket.endpoint_id != assessed_endpoint {
+        if ticket != *before || dispatch_paused(state) {
             return Ok(false);
         }
         if !ticket.depends_on.is_empty() {
@@ -576,6 +695,21 @@ async fn start(
             if !ready {
                 return Ok(false);
             }
+        }
+        if ticket.endpoint_id != Some(profile.id) {
+            ticket.routing.dispatch_switch = Some(tendly_domain::EndpointSwitch {
+                endpoint_id: profile.id,
+                reason: if switch_reason.is_empty() {
+                    "The preferred endpoint is unavailable".into()
+                } else {
+                    switch_reason
+                },
+                at: Utc::now(),
+            });
+            ticket.provider = profile.provider;
+            ticket.endpoint_id = Some(profile.id);
+            ticket.model = None;
+            ticket.effort = None;
         }
         ticket.stage = TicketStage::Running;
         ticket.updated_at = Utc::now();
@@ -601,6 +735,14 @@ async fn start(
             Ok(true)
         }
         Err(error) => {
+            let endpoint_failure = if !blocked
+                && let Some((kind, resets)) = crate::stall::classify(&error.message)
+            {
+                crate::stall::hold_failure(state, profile.id, kind, resets, &profile.name).await;
+                true
+            } else {
+                false
+            };
             {
                 let _change = CHANGES.lock().await;
                 if let Some(mut current) = db(state, move |store| store.ticket(id)).await?
@@ -608,9 +750,18 @@ async fn start(
                 {
                     current.stage = TicketStage::Queued;
                     current.session_id = ticket.session_id;
+                    current.provider = before.provider;
+                    current.endpoint_id = before.endpoint_id;
+                    current.model = before.model.clone();
+                    current.effort = before.effort.clone();
+                    current.routing.dispatch_switch = before.routing.dispatch_switch.clone();
                     current.updated_at = Utc::now();
                     db(state, move |store| store.update_ticket(&current)).await?;
                 }
+            }
+            if endpoint_failure {
+                retry_now(id);
+                return Ok(false);
             }
             let changed = failed(|all| {
                 let previous = all.get(&id);

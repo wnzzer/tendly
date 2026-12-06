@@ -75,7 +75,9 @@ pub fn tool_definition() -> Value {
             "deliverable": { "type": "string", "enum": ["code", "file", "conclusion", "external"], "description": "What it hands over. Default code." },
             "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Local ticket keys or ticket IDs from any requirement of this super agent that must be delivered first." },
             "workspace": { "type": "string", "description": "Workspace name or id from tendly_list workspaces. May be omitted when only one workspace exists." },
-            "endpoint_id": { "type": "string", "description": "Required. Endpoint profile for its client: one tendly_list endpoints shows as usable, chosen by balance or quota. Below the quota reserve, plan/add/update/restart accept the endpoint with a warning and new workers stay queued. The default reserve is 20%. A ticket without an endpoint is refused." },
+            "endpoint_id": { "type": "string", "description": "Required. Endpoint profile for its client: one tendly_list endpoints shows as usable, chosen by balance or quota. If busy, below reserve, or temporarily unavailable, dispatch tries compatible backups. The default reserve is 20%. A ticket without an endpoint is refused." },
+            "fallback_endpoints": { "type": "array", "maxItems": 32, "uniqueItems": true, "items": { "type": "string", "format": "uuid" }, "description": "Ordered backup endpoint IDs. Omit to infer; [] pins the ticket to its primary endpoint." },
+            "providers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) }, "description": "Allowed clients including the primary; also filters explicit fallback endpoints." },
             "model": { "type": "string", "description": "A model from tendly_list endpoints; omit to use the endpoint configuration." },
             "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
             "isolated": { "type": "boolean", "description": "A worktree and branch of its own. Default true for code." },
@@ -113,7 +115,7 @@ pub fn tool_definition() -> Value {
                 "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
                 "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
-                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces. Set model or effort to an empty string to use the endpoint setting, base to an empty string to clear it, and push_to to [] to revoke pushes." }
+                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces. Set fallback_endpoints to null to restore inference or providers to [] to remove the client restriction. Set model or effort to an empty string to use the endpoint setting, base to an empty string to clear it, and push_to to [] to revoke pushes." }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -192,6 +194,8 @@ struct TicketInput {
     #[serde(default)]
     depends_on: Vec<String>,
     endpoint_id: Option<Uuid>,
+    fallback_endpoints: Option<Vec<Uuid>>,
+    providers: Option<Vec<ProviderKind>>,
     model: Option<String>,
     effort: Option<String>,
     isolated: Option<bool>,
@@ -213,6 +217,9 @@ struct Changes {
     deliverable: Option<Deliverable>,
     depends_on: Option<Vec<String>>,
     endpoint_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "fallback_update")]
+    fallback_endpoints: Option<Option<Vec<Uuid>>>,
+    providers: Option<Vec<ProviderKind>>,
     model: Option<String>,
     effort: Option<String>,
     isolated: Option<bool>,
@@ -221,6 +228,13 @@ struct Changes {
     scope: Option<Vec<String>>,
     acceptance: Option<Vec<Acceptance>>,
     review: Option<bool>,
+}
+
+fn fallback_update<'de, D>(input: D) -> Result<Option<Option<Vec<Uuid>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Vec<Uuid>>::deserialize(input).map(Some)
 }
 
 fn bounded(name: &str, value: &str, limit: usize) -> Result<(), ApiError> {
@@ -423,6 +437,72 @@ async fn configure_review(
 }
 
 /// A new ticket from what the plan says, its dependencies already resolved.
+async fn validate_routing(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
+    let allowed = |client| {
+        ProviderKind::AGENTS.contains(&client)
+            && ticket
+                .routing
+                .providers
+                .as_ref()
+                .is_none_or(|clients| clients.contains(&client))
+    };
+    if !allowed(ticket.provider)
+        || ticket.routing.providers.as_ref().is_some_and(|clients| {
+            clients
+                .iter()
+                .any(|client| !ProviderKind::AGENTS.contains(client))
+                || clients.iter().collect::<HashSet<_>>().len() != clients.len()
+        })
+    {
+        return Err(ApiError::bad(
+            "providers must contain the primary client and list each allowed agent client at most once",
+        ));
+    }
+    if let Some(ids) = ticket
+        .routing
+        .fallback_endpoints
+        .as_ref()
+        .filter(|ids| !ids.is_empty())
+    {
+        if ids.len() > 32 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+            return Err(ApiError::bad(
+                "fallback_endpoints accepts up to 32 distinct endpoints",
+            ));
+        }
+        let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
+        for id in ids {
+            if !profiles
+                .iter()
+                .any(|profile| profile.id == *id && allowed(profile.provider))
+            {
+                return Err(ApiError::bad(format!(
+                    "Unknown or disallowed fallback endpoint {id}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A plan with an explicit backup policy can be saved through an outage.
+async fn planned_endpoint(
+    state: &AppState,
+    id: Option<Uuid>,
+    provider: ProviderKind,
+    key: &str,
+    model: Option<&str>,
+    has_policy: bool,
+) -> Result<tendly_domain::EndpointProfile, ApiError> {
+    if has_policy
+        && let Some(id) = id
+        && let Some(profile) = db(state, move |store| store.get_endpoint_profile(id)).await?
+        && profile.provider == provider
+    {
+        return Ok(profile);
+    }
+    check_endpoint(state, id, provider, key, model).await
+}
+
 async fn new_ticket(
     state: &AppState,
     requirement: &Requirement,
@@ -436,12 +516,17 @@ async fn new_ticket(
     let workspace = resolve_workspace(state, input.workspace.as_deref()).await?;
     let provider = provider(&input.provider)?;
     let model = crate::app::optional(input.model);
-    let profile = check_endpoint(
+    let profile = planned_endpoint(
         state,
         input.endpoint_id,
         provider,
         input.key.trim(),
         model.as_deref(),
+        input.providers.is_some()
+            || input
+                .fallback_endpoints
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty()),
     )
     .await?;
     let effort = crate::app::optional(input.effort);
@@ -454,7 +539,7 @@ async fn new_ticket(
     let mut acceptance = conditions(input.acceptance, Acceptance::defaults(deliverable))?;
     configure_review(state, &mut acceptance, deliverable, input.review).await?;
     let now = Utc::now();
-    Ok(Ticket {
+    let ticket = Ticket {
         kind: None,
         follow_up_to: None,
         id: Uuid::new_v4(),
@@ -470,6 +555,11 @@ async fn new_ticket(
         },
         provider,
         endpoint_id: input.endpoint_id,
+        routing: tendly_domain::TicketRouting {
+            fallback_endpoints: input.fallback_endpoints,
+            providers: input.providers,
+            ..Default::default()
+        },
         model,
         effort,
         workspace_id: workspace,
@@ -487,7 +577,9 @@ async fn new_ticket(
         restarts: Vec::new(),
         created_at: now,
         updated_at: now,
-    })
+    };
+    validate_routing(state, &ticket).await?;
+    Ok(ticket)
 }
 
 /// Ticket ids for the keys a ticket depends on.
@@ -694,9 +786,13 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     view["start_error"] = json!(crate::scheduler::start_error(ticket.id));
     // Why a queued ticket is held before launch.
     view["blocked"] = json!(
-        (ticket.stage == TicketStage::Queued)
-            .then(|| crate::scheduler::blocked(ticket.id))
-            .flatten()
+        (ticket.stage == TicketStage::Queued
+            || ticket
+                .stall
+                .as_ref()
+                .is_some_and(|stall| stall.pending_failover))
+        .then(|| crate::scheduler::blocked(ticket.id))
+        .flatten()
     );
     view["base_error"] = json!(
         (ticket.stage == TicketStage::Queued)
@@ -740,12 +836,28 @@ async fn person_view(
 ) -> Result<Value, ApiError> {
     let mut view = requirement_view(requirement, tickets);
     let settings = crate::scheduler::settings(state);
+    let pool = crate::endpoint_routing::Pool::load(state).await?;
+    let preferred = crate::endpoint_routing::preferred(state).await?;
     for (index, ticket) in tickets.iter().enumerate() {
         if ticket.stage == TicketStage::Queued
             && let Some(hold) = crate::scheduler::endpoint_held(ticket)
         {
             view["tickets"][index]["held_endpoint"] = json!(hold);
         }
+        view["tickets"][index]["fallback_options"] = json!(
+            crate::endpoint_routing::candidates(ticket, &pool, &preferred)
+                .into_iter()
+                .filter(|id| Some(*id) != ticket.endpoint_id)
+                .map(|id| {
+                    let name = pool
+                        .profiles
+                        .iter()
+                        .find(|profile| profile.id == id)
+                        .map(|profile| profile.name.as_str());
+                    json!({"id": id, "name": name})
+                })
+                .collect::<Vec<_>>()
+        );
         let reserve = crate::quota_reserve::for_ticket(state, ticket, &settings, false).await?;
         view["tickets"][index]["quota_reserve"] = json!(reserve);
         let Some(session) = ticket.session_id else {
@@ -1015,6 +1127,12 @@ fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
         "model": ticket.model, "session_id": ticket.session_id,
         "review": ticket.review,
     });
+    if let Some(endpoints) = &ticket.routing.fallback_endpoints {
+        row["fallback_endpoints"] = json!(endpoints);
+    }
+    if let Some(providers) = &ticket.routing.providers {
+        row["providers"] = json!(providers);
+    }
     if let Some(restart) = ticket.restarts.last() {
         row["previous_session_id"] = json!(restart.from_session_id);
     }
@@ -1423,7 +1541,7 @@ async fn brain_call(
                 crate::scheduler::PAUSED_START
             )));
         }
-        let restarted = restart(state, ticket_id, to, "brain", false).await?;
+        let restarted = restart(state, ticket_id, to, "brain", RestartMode::Manual).await?;
         return Ok(json!({
             "restarted": restarted.id, "key": restarted.key, "session_id": restarted.session_id,
             "requirement_id": restarted.requirement_id, "previous_session_id": ticket.session_id,
@@ -1682,7 +1800,17 @@ async fn update(
     if let Some(endpoint) = changes.endpoint_id {
         ticket.endpoint_id = Some(endpoint);
     }
+    let routing_changed = changes.fallback_endpoints.is_some() || changes.providers.is_some();
+    if let Some(endpoints) = changes.fallback_endpoints {
+        ticket.routing.fallback_endpoints = endpoints;
+    }
+    if let Some(providers) = changes.providers {
+        ticket.routing.providers = (!providers.is_empty()).then_some(providers);
+    }
     let executor_changed = previous_executor != (ticket.provider, ticket.endpoint_id);
+    if routing_changed || executor_changed {
+        validate_routing(state, &ticket).await?;
+    }
     if executor_changed || changes.model.is_some() || changes.effort.is_some() {
         if executor_changed || changes.model.is_some() {
             ticket.model = crate::app::optional(changes.model);
@@ -1690,12 +1818,18 @@ async fn update(
         if executor_changed || changes.effort.is_some() {
             ticket.effort = crate::app::optional(changes.effort);
         }
-        let profile = check_endpoint(
+        let profile = planned_endpoint(
             state,
             ticket.endpoint_id,
             ticket.provider,
             &ticket.key,
             ticket.model.as_deref(),
+            ticket.routing.providers.is_some()
+                || ticket
+                    .routing
+                    .fallback_endpoints
+                    .as_ref()
+                    .is_some_and(|ids| !ids.is_empty()),
         )
         .await?;
         crate::ticket_models::validate(
@@ -2390,7 +2524,7 @@ pub(crate) async fn resume_restart(
             effort: ticket.effort.clone(),
         },
         "scheduler",
-        true,
+        RestartMode::Queued,
     )
     .await?;
     restarted
@@ -2398,13 +2532,47 @@ pub(crate) async fn resume_restart(
         .ok_or_else(|| ApiError::internal("Restart has no worker"))
 }
 
+enum RestartMode<'a> {
+    Manual,
+    Queued,
+    Automatic {
+        expected: &'a Ticket,
+        reason: String,
+    },
+}
+
+pub(crate) async fn automatic_restart(
+    state: &AppState,
+    ticket: &Ticket,
+    profile: &tendly_domain::EndpointProfile,
+    reason: String,
+) -> Result<Ticket, ApiError> {
+    restart(
+        state,
+        ticket.id,
+        RestartInput {
+            provider: Some(profile.provider.as_str().into()),
+            endpoint_id: Some(profile.id),
+            model: None,
+            effort: None,
+        },
+        "automatic",
+        RestartMode::Automatic {
+            expected: ticket,
+            reason,
+        },
+    )
+    .await
+}
+
 async fn restart(
     state: &AppState,
     id: TicketId,
     to: RestartInput,
     by: &str,
-    dispatching: bool,
+    mode: RestartMode<'_>,
 ) -> Result<Ticket, ApiError> {
+    let dispatching = !matches!(mode, RestartMode::Manual);
     // The scheduler already holds PASS while resuming a queued worker.
     let _pass = if dispatching {
         None
@@ -2425,6 +2593,26 @@ async fn restart(
             ticket.key
         )));
     }
+    let automatic = match mode {
+        RestartMode::Automatic { expected, reason } => {
+            if &ticket != expected || crate::scheduler::dispatch_paused(state) {
+                return Err(ApiError::conflict(
+                    "The ticket changed before automatic restart",
+                ));
+            }
+            let Some(session) = ticket.session_id else {
+                return Err(ApiError::conflict("The ticket has no worker to replace"));
+            };
+            if !matches!(
+                crate::agent_sessions::activity(state, session),
+                "idle" | "stopped"
+            ) {
+                return Err(ApiError::conflict("The current worker is active"));
+            }
+            Some(reason)
+        }
+        _ => None,
+    };
     let requirement = db(state, {
         let id = ticket.requirement_id;
         move |store| store.requirement(id)
@@ -2475,6 +2663,20 @@ async fn restart(
             ));
         }
     }
+    if automatic.is_some()
+        && (crate::scheduler::dispatch_paused(state)
+            || ticket_record(state, id).await? != ticket
+            || previous.as_ref().is_none_or(|worker| {
+                !matches!(
+                    crate::agent_sessions::activity(state, worker.id),
+                    "idle" | "stopped"
+                )
+            }))
+    {
+        return Err(ApiError::conflict(
+            "The ticket changed before automatic restart",
+        ));
+    }
     // One worker in a checkout at a time: the last one stops, if it runs.
     if let Some(old) = &previous
         && crate::agent::live(state, old.id)
@@ -2511,7 +2713,7 @@ async fn restart(
     next.endpoint_id = Some(endpoint);
     next.model = model.clone();
     next.effort = effort.clone();
-    let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
+    let reason = automatic.or_else(|| ticket.stall.as_ref().map(|stall| stall.reason.clone()));
     let continuation = format!(
         "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
         reason
@@ -2582,7 +2784,10 @@ async fn restart(
             .await?;
             let _change = CHANGES.lock().await;
             let mut current = ticket_record(state, id).await?;
-            if current.stage != TicketStage::Running || current.session_id != from.0 {
+            if current.stage != TicketStage::Running
+                || current.session_id != from.0
+                || (by == "automatic" && current != ticket)
+            {
                 db(state, move |store| store.delete_session(session)).await?;
                 return Err(ApiError::conflict("The ticket changed while restarting"));
             }
@@ -2627,7 +2832,7 @@ async fn restart_route(
             .map_err(|error| ApiError::bad(error.to_string()))?
             .unwrap_or_default()
     };
-    let ticket = restart(&state, id, to, "person", false).await?;
+    let ticket = restart(&state, id, to, "person", RestartMode::Manual).await?;
     let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
@@ -2638,8 +2843,16 @@ async fn list_holds() -> Json<Value> {
 }
 
 /// The person says an endpoint works again.
-async fn release_hold(Path(id): Path<Uuid>) -> Json<Value> {
-    Json(json!({ "released": crate::stall::release(id) }))
+async fn release_hold(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let cleared = db(&state, move |store| store.clear_endpoint_outcomes(id)).await?;
+    let released = crate::stall::release(id) || cleared;
+    if released {
+        crate::scheduler::wake();
+    }
+    Ok(Json(json!({"released": released})))
 }
 
 #[derive(Deserialize)]
@@ -3945,6 +4158,8 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
         .map_err(ApiError::internal)?;
     view["native_chats"] = json!(crate::conversations::chat_load(&state));
     view["slots_in_use"] = slots_in_use(&state).await?;
+    let pool = crate::endpoint_routing::Pool::load(&state).await?;
+    view["endpoint_load"] = json!(pool.telemetry(&crate::scheduler::settings(&state)));
     view["disk_readings"] = json!(crate::disk::readings(&state).await?);
     Ok(Json(view))
 }
@@ -3992,7 +4207,10 @@ fn needs_person(
     match ticket.stage {
         TicketStage::Queued => start_failed,
         TicketStage::Review => !matches!(activity, Some("working" | "starting")),
-        TicketStage::Running if ticket.stall.is_some() => true,
+        TicketStage::Running if ticket.stall.is_some() => ticket
+            .stall
+            .as_ref()
+            .is_some_and(|stall| !stall.pending_failover),
         TicketStage::Running => {
             activity == Some("waiting_for_approval")
                 || matches!(
@@ -4045,6 +4263,9 @@ fn checks_failed(conditions: &[Acceptance]) -> bool {
 /// having reported, or handed-over work sent back and being worked on. Not a
 /// worker idle after a turn without a report.
 async fn reads_running(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
+    if ticket.stall.is_some() {
+        return Ok(false);
+    }
     let working = |session| {
         matches!(
             crate::agent_sessions::activity(state, session),
@@ -4134,7 +4355,12 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                             _ => None,
                         };
                         let report_state = report.as_ref().map(|report| report.state);
-                        let worker_quota = ticket.stage == TicketStage::Running
+                        let switching = ticket
+                            .stall
+                            .as_ref()
+                            .is_some_and(|stall| stall.pending_failover);
+                        let worker_quota = !switching
+                            && ticket.stage == TicketStage::Running
                             && ticket
                                 .session_id
                                 .is_some_and(|id| worker_quota_exhausted(&state, id));
@@ -4158,6 +4384,14 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                             .is_some_and(|reserve| reserve.below_reserve)
                             && (ticket.stage == TicketStage::Queued
                                 || (ticket.stage == TicketStage::Running
+                                    && ticket.stall.is_none()
+                                    && !matches!(
+                                        ticket.routing.work_phase,
+                                        Some(
+                                            tendly_domain::WorkPhase::Verification
+                                                | tendly_domain::WorkPhase::WrapUp
+                                        )
+                                    )
                                     && ticket
                                         .session_id
                                         .is_some_and(|id| crate::agent::live(&state, id))));
@@ -4178,7 +4412,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                                 "key": ticket.key, "stage": ticket.stage, "activity": activity, "report": report_state,
                                 "start_failed": start_error.is_some(), "approvals": approvals,
                                 "worker_quota": worker_quota, "quota_reserve": quota_reserve,
-                                "stall": ticket.stall.as_ref().map(|stall| stall.kind),
+                                "stall": ticket.stall.as_ref().filter(|_| !switching).map(|stall| stall.kind),
                                 "quota": start_error.as_deref().is_some_and(quota_error)
                                     || blocked_report.is_some_and(|report| quota_error(&report.summary) || report.detail.as_deref().is_some_and(quota_error)),
                                 "acceptance_failed": checks_failed(&ticket.acceptance) || ticket.acceptance.iter().any(|condition|

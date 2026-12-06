@@ -470,6 +470,18 @@ test("a summary folds to one line", () => {
   assert.equal(ticketNote(ticket("A", "running", { last_report: report("progress", "Going\non") })), "Going on");
 });
 
+test("automatic failover waiting keeps its reason visible without asking the person to act", () => {
+  const waiting = ticket("A", "running", {
+    stall: { kind: "rate_limit", reason: "Primary was rate limited", pending_failover: true },
+    blocked: "Backup is at its concurrency limit",
+  });
+  assert.equal(ticketStatus(waiting).label, "Waiting for a backup endpoint");
+  assert.equal(ticketStatus(waiting).running, false);
+  assert.equal(ticketAttention(waiting), undefined);
+  assert.equal(ticketNote(waiting), "Primary was rate limited Backup is at its concurrency limit");
+  assert.equal(ticketRowActions(waiting, { session: true }).primary, undefined);
+});
+
 test("each condition says who decided it, and a wrapped command shows what ran", () => {
   const verified = { label: "Review", kind: "review", met: true, status: "passed", judged_by: "verifier" };
   assert.equal(conditionJudge(verified), "verifier");

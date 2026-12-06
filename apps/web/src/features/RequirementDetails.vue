@@ -16,6 +16,8 @@ import {
   segments,
   since,
   ticketAttention,
+  ticketFallbacks,
+  ticketNote,
   ticketOrder,
   ticketStatus,
   ticketStatusText,
@@ -71,7 +73,18 @@ const dropped = computed(() => requirement.value.status === "cancelled");
 
 const who = (ticket: Ticket) => {
   const executor = ticketExecutor(ticket, props.profiles, t);
-  return [executor.client, executor.model, props.after(ticket)].filter(Boolean).join(" · ");
+  const fallback = ticketFallbacks(ticket);
+  return [
+    executor.client,
+    executor.model,
+    props.after(ticket),
+    ticket.stall?.pending_failover ? ticketNote(ticket) : "",
+    requirement.value.status === "draft" && fallback
+      ? t("Fallback endpoints: {endpoints}", { endpoints: fallback })
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 };
 /** The tone a row's word takes: only what waits for the person, or broke, is colored. */
 const loud = (ticket: Ticket) => ["wait", "ask", "danger"].includes(ticketStatus(ticket).tone);

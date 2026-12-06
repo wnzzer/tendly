@@ -9,7 +9,7 @@ use tendly_domain::{
 
 const REQUIREMENT_COLUMNS: &str =
     "id,brain_session_id,title,goal,priority,status,acceptance,created_at,updated_at";
-const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to";
+const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,routing";
 
 /// A value stored as its serde name: `"draft"`, not `"\"draft\""`.
 fn name<T: serde::Serialize>(value: &T) -> String {
@@ -83,6 +83,7 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         restarts: from_json(row.get(20)?)?,
         base: row.get(21)?,
         push_to: from_json(row.get(22)?)?,
+        routing: from_json(row.get(28)?)?,
     })
 }
 
@@ -107,7 +108,7 @@ fn conditions_before(connection: &Connection, target: &Ref) -> Result<Vec<Accept
 
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)"),
+        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)"),
         params![
             ticket.id.to_string(),
             ticket.requirement_id.to_string(),
@@ -137,6 +138,7 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             ticket.review,
             ticket.kind,
             ticket.follow_up_to.map(|id| id.to_string()),
+            json(&ticket.routing),
             position,
         ],
     )?;
@@ -373,7 +375,7 @@ impl Store {
                     ELSE delivery_report_id END,
                 review_report_confirmed=CASE
                     WHEN stage='review' AND ?5='review' THEN review_report_confirmed OR ?23
-                    ELSE 0 END
+                    ELSE 0 END, routing=?25
              WHERE id=?1",
             params![
                 ticket.id.to_string(),
@@ -400,6 +402,7 @@ impl Store {
                 ticket.review,
                 confirmation.is_some(),
                 report_to_pin,
+                json(&ticket.routing),
             ],
         )?;
         if updated == 0 {

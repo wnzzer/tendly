@@ -137,6 +137,7 @@ export interface Stall {
   /** When the endpoint said its limit resets, if it said. */
   resets_at?: string | null;
   since: string;
+  pending_failover?: boolean;
 }
 
 /** A started ticket moved to a new worker session in the same checkout. */
@@ -147,7 +148,7 @@ export interface TicketRestart {
   to_session_id: string;
   to_provider: ProviderKind;
   to_endpoint_id: string | null;
-  by: "brain" | "person";
+  by: "brain" | "person" | "automatic" | "scheduler";
   reason?: string | null;
   at: string;
 }
@@ -159,6 +160,19 @@ export interface EndpointHold {
   reason: string;
   since: string;
   until: string;
+}
+
+export function ticketSwitches(ticket: Ticket) {
+  return [
+    ...(ticket.dispatch_switch ? [ticket.dispatch_switch] : []),
+    ...(ticket.restarts ?? [])
+      .filter(restart => restart.by === "automatic" && restart.to_endpoint_id && restart.reason)
+      .map(restart => ({ endpoint_id: restart.to_endpoint_id!, reason: restart.reason!, at: restart.at })),
+  ];
+}
+
+export function ticketFallbacks(ticket: Ticket) {
+  return ticket.fallback_options?.map(option => option.name ?? option.id).join(" → ") ?? "";
 }
 
 export interface QuotaReserve {
@@ -186,6 +200,11 @@ export interface Ticket {
   stage: TicketStage;
   provider: ProviderKind;
   endpoint_id: string | null;
+  fallback_endpoints?: string[];
+  providers?: ProviderKind[];
+  fallback_options?: { id: string; name: string | null }[];
+  dispatch_switch?: { endpoint_id: string; reason: string; at: string };
+  work_phase?: "coding" | "verification" | "wrap_up";
   model: string | null;
   effort: string | null;
   effective_model?: string | null;
@@ -439,6 +458,7 @@ export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;
   per_endpoint?: Record<string, number>;
+  account_soft_limit?: number;
   quota_reserve_percent?: number;
   endpoint_reserve_percent?: Record<string, number>;
   endpoint_reserve_amount?: Record<string, number>;
@@ -457,6 +477,18 @@ export interface SchedulerSettings {
   /** Read-only: the slots taken now across every super agent, as the
    * scheduler counts them, and of those how many run on each endpoint. */
   slots_in_use?: { total: number; by_endpoint: Record<string, number> };
+  endpoint_load?: EndpointLoad[];
+}
+export interface EndpointLoad {
+  id: string;
+  name: string;
+  running: number;
+  soft_limit: number;
+  account_running: number | null;
+  account_limit: number | null;
+  last_failure: string | null;
+  last_failed_at: string | null;
+  cooldown: string | null;
 }
 export interface NativeChats {
   running: number;
@@ -471,7 +503,7 @@ export interface NativeChats {
 }
 /** Strip scheduler telemetry before saving settings. */
 function settingsToSave(settings: SchedulerSettings): SchedulerSettings {
-  const { native_chats: _, slots_in_use: __, disk_readings: ___, ...rest } = settings;
+  const { native_chats: _, slots_in_use: __, disk_readings: ___, endpoint_load: ____, ...rest } = settings;
   return rest;
 }
 export const MAX_WORKER_SLOTS = 16;
@@ -565,6 +597,7 @@ export async function updateSchedulerSettings(update: (current: SchedulerSetting
       native_chats: chats,
       slots_in_use: current.slots_in_use,
       disk_readings: current.disk_readings,
+      endpoint_load: current.endpoint_load,
     };
   } finally {
     schedulerSaving.value = false;
@@ -678,12 +711,17 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
     return ticket.activity === "waiting_for_approval" ? { kind: "approval", text: "" } : undefined;
   }
   const report = ticket.last_report;
+  if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
   if (
     ticket.quota_reserve?.below_reserve &&
-    (ticket.stage === "queued" || (ticket.stage === "running" && !ticket.stall && ticket.activity !== "stopped"))
+    (ticket.stage === "queued" ||
+      (ticket.stage === "running" &&
+        !ticket.stall &&
+        ticket.activity !== "stopped" &&
+        ticket.work_phase !== "verification" &&
+        ticket.work_phase !== "wrap_up"))
   )
-    return { kind: "reserve", text: ticket.quota_reserve.message ?? "" };
-  if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
+    return { kind: "reserve", text: ticket.blocked ?? ticket.quota_reserve.message ?? "" };
   if (ticket.stage === "queued" && ticket.blocked) return { kind: "held", text: ticket.blocked };
   // Handed over, but the brain sent it back to work: nothing to accept until it hands over again.
   if (ticket.stage === "review" && isWorking(ticket)) return undefined;
@@ -691,7 +729,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.stage === "review")
     return { kind: "ready", text: ticket.delivery_report?.summary ?? report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
-  if (ticket.stall) return { kind: "stuck", text: ticket.stall.reason };
+  if (ticket.stall) return ticket.stall.pending_failover ? undefined : { kind: "stuck", text: ticket.stall.reason };
   if (ticket.quota_exhausted) return { kind: "stuck", text: report?.summary ?? "" };
   if (report?.state === "waiting" && !questionAnswered(report))
     return { kind: "question", text: report.question ?? report.summary };
@@ -777,6 +815,7 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
     if (need?.kind === "reserve") return rows(ROW.swapQueued);
     return rows(undefined, ROW.executor);
   }
+  if (ticket.stall?.pending_failover && !need) return rows(undefined, swap, ...open);
   switch (need?.kind) {
     case "approval":
       return rows(undefined, ...open);
@@ -870,6 +909,8 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   const diskHold = ticket.stage === "queued" && ticket.blocked;
   if (diskHold === "Disk space low, waiting for space" || diskHold === "Cannot read free disk space, waiting for space")
     return { tone: "wait", label: diskHold, waiting: true, running: false };
+  if (ticket.stall?.pending_failover && !need)
+    return { tone: "wait", label: "Waiting for a backup endpoint", waiting: false, running: false };
   if ((!need || need.kind === "ready") && reviewInProgress(ticket)) {
     return { tone: "run", label: "Under review", waiting: need?.kind === "ready", running: true };
   }
@@ -956,6 +997,7 @@ export function ticketBranches(ticket: Ticket, t: (source: string, values?: Reco
 /** The line under a ticket: what needs the person, else what its worker last said. */
 export function ticketNote(ticket: Ticket): string {
   if (ticket.start_error) return oneLine(ticket.start_error);
+  if (ticket.stall?.pending_failover) return oneLine([ticket.stall.reason, ticket.blocked].filter(Boolean).join("\n"));
   return oneLine(ticketAttention(ticket)?.text ?? ticket.last_report?.summary);
 }
 
@@ -1015,7 +1057,7 @@ export function counts(view: RequirementView): { running: number; waiting: numbe
   let running = 0,
     waiting = view.requirement.status === "draft" ? 1 : 0;
   for (const ticket of view.tickets) {
-    if (ticket.stage === "running") running++;
+    if (ticket.stage === "running" && !ticket.stall?.pending_failover) running++;
     if ((view.requirement.status === "active" || ticket.stage === "delivered") && ticketAttention(ticket)) waiting++;
   }
   return { running, waiting };

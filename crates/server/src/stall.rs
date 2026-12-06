@@ -1,9 +1,10 @@
 //! Workers that stop on their own (docs/super-agent.md, "Worker 中断"): the
 //! endpoint ran out of quota, limited the rate or refused the account, the
 //! client failed a turn, or its process ended. A ticket whose worker stopped
-//! that way is marked stalled, a `blocked` report is recorded for it -- so it
-//! waits for the person and its brain is told, like any report -- and an
-//! endpoint out of service gets no new tickets until it recovers.
+//! that way is marked stalled. The scheduler can replace a worker after
+//! an endpoint failure. When intervention is needed, a `blocked` report
+//! informs the person and brain. An endpoint out of service receives no new
+//! tickets until it recovers.
 //!
 //! What the client said is read from structured signals first (a failed turn,
 //! the error events the bridges emit), and only then from the words of its
@@ -85,6 +86,8 @@ const RULES: &[Rule] = &[
     rule("rate limit", StallKind::RateLimit, false),
     rule("429", StallKind::RateLimit, false),
     rule("authentication_error", StallKind::Auth, true),
+    rule("authentication failed", StallKind::Auth, true),
+    rule("expired credentials", StallKind::Auth, true),
     rule("invalid api key", StallKind::Auth, true),
     rule("invalid x-api-key", StallKind::Auth, true),
     rule("api key not valid", StallKind::Auth, true),
@@ -559,10 +562,22 @@ fn first_line(text: &str) -> String {
     cut
 }
 
-/// Hold up the ticket `session` works on: note why, hold its endpoint when
-/// the endpoint is the cause, and record a `blocked` report, which puts it
-/// in front of the person and is handed to its brain. False when the ticket
-/// is not running on that session, or is held up already.
+/// Record an endpoint outage for both worker dispatch and review.
+pub(crate) async fn hold_failure(
+    state: &AppState,
+    endpoint: Uuid,
+    kind: StallKind,
+    resets_in: Option<chrono::Duration>,
+    name: &str,
+) {
+    let until = Utc::now() + resets_in.unwrap_or_else(|| default_hold(kind));
+    let message = reason(kind, name, resets_in, "");
+    hold(endpoint, kind, message.clone(), until);
+    crate::endpoint_routing::record(state, endpoint, Some(message), Some(until)).await;
+}
+
+/// Hold up this worker. Endpoint failures give the scheduler the first chance
+/// to replace it. Other failures immediately need the brain's attention.
 pub async fn stalled(
     state: &AppState,
     session: SessionId,
@@ -574,69 +589,118 @@ pub async fn stalled(
     let endpoint = record.endpoint_profile_id;
     let name = endpoint_name(state, endpoint, record.provider).await?;
     let now = Utc::now();
-    let resets_at = diagnosis.resets_in.map(|left| now + left);
     let reason = reason(diagnosis.kind, &name, diagnosis.resets_in, &diagnosis.said);
-    {
-        let _change = CHANGES.lock().await;
-        let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
-        else {
-            return Ok(false);
-        };
-        if ticket.stage != TicketStage::Running || ticket.stall.is_some() {
-            return Ok(false);
-        }
-        ticket.stall = Some(Stall {
-            kind: diagnosis.kind,
-            reason: reason.clone(),
-            detail: Some(diagnosis.said.clone()),
-            session_id: session,
-            endpoint_id: endpoint,
-            resets_at,
-            since: now,
-        });
-        ticket.updated_at = now;
-        db(state, move |store| store.update_ticket(&ticket)).await?;
+    let _change = CHANGES.lock().await;
+    let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
+        return Ok(false);
+    };
+    if ticket.stage != TicketStage::Running || ticket.stall.is_some() {
+        return Ok(false);
     }
+    let pending_failover = diagnosis.kind.holds_endpoint()
+        && ticket
+            .routing
+            .fallback_endpoints
+            .as_ref()
+            .is_none_or(|ids| !ids.is_empty());
+    let stall = Stall {
+        kind: diagnosis.kind,
+        reason,
+        detail: Some(diagnosis.said),
+        session_id: session,
+        endpoint_id: endpoint,
+        resets_at: diagnosis.resets_in.map(|left| now + left),
+        since: now,
+        pending_failover,
+    };
     if diagnosis.kind.holds_endpoint()
         && let Some(endpoint) = endpoint
     {
-        hold(
-            endpoint,
-            diagnosis.kind,
-            reason.clone(),
-            resets_at.unwrap_or_else(|| now + default_hold(diagnosis.kind)),
-        );
+        hold_failure(state, endpoint, diagnosis.kind, diagnosis.resets_in, &name).await;
     }
-    let detail = format!(
-        "Noted by Tendly, not reported by the worker. The client said: {}\nRestart the ticket on another client or endpoint (tendly_ticket restart), keeping its worktree; or wait and message the worker.",
-        diagnosis.said
-    );
-    db(state, move |store| {
-        store.add_report(
-            session,
-            NewReport {
-                state: ReportState::Blocked,
-                summary: &reason,
-                detail: Some(&detail),
-                question: None,
-            },
-        )
-    })
-    .await?;
-    tracing::info!(session = %session, kind = ?diagnosis.kind, "a worker stopped; its ticket is held up");
+    ticket.stall = Some(stall);
+    ticket.updated_at = now;
+    save_stall(state, ticket, "").await?;
     crate::scheduler::wake();
     Ok(true)
 }
 
-/// A worker finished a turn normally: its ticket is no longer held up, and
-/// its endpoint works.
-async fn recovered(state: &AppState, session: SessionId) -> Result<(), ApiError> {
-    clear(state, session).await?;
-    if let Some(endpoint) = db(state, move |store| store.get_session(session))
-        .await?
-        .and_then(|record| record.endpoint_profile_id)
+async fn save_stall(
+    state: &AppState,
+    ticket: tendly_domain::Ticket,
+    explanation: &str,
+) -> Result<(), ApiError> {
+    let explanation = explanation.to_owned();
+    db(state, move |store| {
+        let report = ticket.stall.as_ref().filter(|stall| !stall.pending_failover);
+        let detail = report.map(|stall| format!(
+            "Noted by Tendly. The client said: {}\n{explanation}\nRestart the ticket on another client or endpoint (tendly_ticket restart), keeping its worktree; or wait and message the worker.",
+            stall.detail.as_deref().unwrap_or(&stall.reason)
+        ));
+        store.save_worker_stall(&ticket, report.map(|stall| NewReport {
+            state: ReportState::Blocked,
+            summary: &stall.reason,
+            detail: detail.as_deref(),
+            question: None,
+        }))
+    }).await
+}
+
+pub(crate) async fn publish_blocked(
+    state: &AppState,
+    expected: &tendly_domain::Ticket,
+    explanation: &str,
+) -> Result<(), ApiError> {
+    let _change = CHANGES.lock().await;
+    let mut ticket = crate::orchestrator::ticket_record(state, expected.id).await?;
+    if ticket.stage != TicketStage::Running || ticket.stall != expected.stall {
+        return Ok(());
+    }
+    if let Some(stall) = &mut ticket.stall
+        && stall.pending_failover
     {
+        stall.pending_failover = false;
+        ticket.updated_at = Utc::now();
+        save_stall(state, ticket, explanation).await?;
+    }
+    Ok(())
+}
+
+/// A normal turn that started after the incident demonstrates recovery.
+async fn recovered(state: &AppState, session: SessionId) -> Result<(), ApiError> {
+    let (record, turn) = db(state, move |store| {
+        Ok((
+            store.get_session(session)?,
+            store.last_worker_turn(session)?,
+        ))
+    })
+    .await?;
+    {
+        let _change = CHANGES.lock().await;
+        if let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
+            && let Some(stall) = &ticket.stall
+        {
+            if turn
+                .as_ref()
+                .is_none_or(|turn| turn.started_at <= stall.since)
+            {
+                return Ok(());
+            }
+            ticket.stall = None;
+            ticket.updated_at = Utc::now();
+            db(state, move |store| store.update_ticket(&ticket)).await?;
+        }
+    }
+    if let Some(endpoint) = record.and_then(|record| record.endpoint_profile_id) {
+        if let Some(hold) = held(endpoint)
+            && turn
+                .as_ref()
+                .is_none_or(|turn| turn.started_at <= hold.since)
+        {
+            return Ok(());
+        }
         release(endpoint);
+        crate::endpoint_routing::record(state, endpoint, None, None).await;
     }
     Ok(())
 }

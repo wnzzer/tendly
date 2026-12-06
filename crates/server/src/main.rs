@@ -30,6 +30,7 @@ mod directories;
 mod disk;
 mod embedded;
 mod endpoint_health;
+mod endpoint_routing;
 mod endpoint_usability;
 mod environment;
 mod file_routes;

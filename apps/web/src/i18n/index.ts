@@ -8,6 +8,17 @@ export const DEFAULT_LOCALE: Locale = "zh-CN";
 /** Only application-owned copy is translated. File names, session titles,
  * commands, provider messages, model IDs and API diagnostics remain untouched. */
 export const zhCN: Readonly<Record<string, string>> = {
+  "Workers per subscription account": "每个订阅账号的 Worker 并发",
+  "Profiles using the same account share this limit.": "同一账号的端点共用此上限。",
+  "Shared account {used}/{limit}": "账号合计 {used}/{limit}",
+  "Recent failure: {reason}": "最近失败：{reason}",
+  "Automatically switched to {endpoint}: {reason}": "自动换到 {endpoint}：{reason}",
+  "Waiting for a backup endpoint": "等待备选端点",
+  "Fallback endpoints": "备选端点",
+  "Fallback endpoints: {endpoints}": "备选端点：{endpoints}",
+  "Primary endpoint only": "仅使用首选端点",
+  "Allowed clients": "允许的客户端",
+  "Endpoint switches": "换端点记录",
   "Send to": "发送给",
   "Copy reference": "复制引用",
   "Target unavailable": "目标不可用",

@@ -22,6 +22,15 @@ function saveEndpointLimit(id: string, event: Event) {
   );
 }
 
+function saveAccountSoftLimit(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const limit = Number(select.value);
+  select.value = String(schedulerSettings.value.account_soft_limit ?? 3);
+  void updateSchedulerSettings(() => ({ account_soft_limit: limit })).catch(() =>
+    showToast(t("Could not save worker slots"), { tone: "error" }),
+  );
+}
+
 function saveNativeChatLimit(event: Event) {
   const select = event.target as HTMLSelectElement;
   const limit = Number(select.value);
@@ -348,6 +357,19 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           >
           <Icon name="chevron" :size="14" />
         </summary>
+        <label v-if="schedulerSettings.account_soft_limit !== undefined" class="preference-row">
+          <span>
+            <strong>{{ t("Workers per subscription account") }}</strong>
+            <small>{{ t("Profiles using the same account share this limit.") }}</small>
+          </span>
+          <select
+            :value="schedulerSettings.account_soft_limit"
+            :disabled="!schedulerReady || schedulerSaving"
+            @change="saveAccountSoftLimit"
+          >
+            <option v-for="n in 32" :key="n" :value="n">{{ n }}</option>
+          </select>
+        </label>
         <div v-for="profile in profiles" :key="profile.id">
           <label class="preference-row">
             <span

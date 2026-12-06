@@ -92,7 +92,7 @@ New `tendly_ticket` code tickets get a cross-review condition unless they alread
 
 For a review verdict, copy the `review_round` UUID from the current job message. Tendly accepts it only from the assigned reviewer while that round is active. A review already running with a job message from before round IDs were introduced can omit the field.
 
-`tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Reports are stored as they are: nothing is read out of a reply's text. `GET /api/sessions/:id/reports` lists them.
+`tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Use optional `phase: "coding" | "verification" | "wrap_up"` to tell dispatch how much implementation remains. On a `blocked` report, `endpoint_failure: "quota" | "rate_limit" | "auth"` identifies a failure of the worker's own endpoint. Tendly keeps the report as evidence and attempts automatic recovery before issuing a blocked notification. `GET /api/sessions/:id/reports` lists reports.
 
 A question can be made quick to answer. With a `question` (and only then) a report may add:
 
@@ -153,11 +153,20 @@ For isolated tickets, `tendly_ticket plan`, `add` and `update.changes` accept `b
 
 To cherry-pick a fix into the test branch before testing, set `"base": "origin/test"` and `"push_to": ["test"]`. Tell the worker to run `git cherry-pick <sha>` in its worktree and stop and report if it conflicts. After a successful pick, it can run `git push origin HEAD:test` and hand off for testing. Pushes must be fast-forward updates to the named branches. Worker instructions forbid force options, deleting remote branches and bypassing Git hooks.
 
+### Routing tickets to backup endpoints
+
+`tendly_ticket plan`, `add`, and `update.changes` accept the following optional fields.
+
+- `fallback_endpoints` is an ordered array of up to 32 profile IDs from `tendly_list endpoints`. An empty array keeps dispatch on the selected endpoint. An omitted field uses inference. Update it to `null` to restore inference.
+- `providers` lists allowed clients using `claude_code`, `codex`, `pi`, or `gemini`, including the primary client. It also restricts an explicit fallback list. Update it to `[]` to remove this restriction.
+
+Dispatch tries `endpoint_id` first, then the ordered alternatives. Inference considers the selected client by default. A scope under `apps/web`, `frontend`, or `ui` also admits Claude Code and Gemini. Within the allowed clients, Tendly considers the last-used profiles and recent endpoint health. A backup uses the model and thinking depth configured on that profile. Use `get` with `ticket_id` and `fields: ["details"]` to inspect the stored policy and switch history.
+
 ### 额度保留
 
 `tendly_list endpoints` 的 `below_reserve` 表示该端点是否低于保留线，`quota_reserve` 包含阈值、未知状态、提示及各窗口剩余和重置时间。选择 worker 端点时同时查看 `usable` 和 `below_reserve`。
 
-`tendly_ticket plan` 的 `warnings` 和 `add`、`update`、`restart` 的 `warning` 会提示低额度。工具接受这些选择，新 worker 等待额度恢复。已经运行的 worker 会继续执行，大脑收到提示后可用 `restart` 换端点并复用原工作树。
+`tendly_ticket plan` 的 `warnings` 和 `add`、`update`、`restart` 的 `warning` 会提示低额度。调度器优先找额度充足的备选端点。可用端点尚未腾出时，工单排队并显示原因。运行中的编码工单可以在回合间自动换端点，验证或收尾阶段可继续使用原端点。
 
 ### Brain query summaries
 

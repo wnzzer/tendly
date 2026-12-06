@@ -31,6 +31,7 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         session_id: None,
         created_by: "brain".to_owned(),
         stall: None,
+        routing: Default::default(),
         restarts: Vec::new(),
         created_at: Utc::now(),
         updated_at: Utc::now(),
