@@ -17,6 +17,7 @@ import {
   ticketAttention,
   ticketStatus,
   ticketStatusText,
+  type ProgressNote,
   type Ticket,
   type TicketConfiguration,
 } from "./orchestrator";
@@ -202,6 +203,22 @@ const report = computed(() => {
   const { stage, delivery_report, last_report } = props.ticket;
   return (stage === "review" ? (delivery_report ?? last_report) : (last_report ?? delivery_report)) ?? undefined;
 });
+/** The progress note: what is done, where it is and what comes next lead; the rest is a click away. */
+const noteMain = computed(() => noteFields(props.ticket.progress_note, ["done", "current", "next"]));
+const noteMore = computed(() => noteFields(props.ticket.progress_note, ["findings", "uncommitted"]));
+const noteOpen = ref(false);
+function noteFields(note: ProgressNote | null | undefined, keys: readonly (keyof ProgressNote)[]) {
+  const labels: Record<string, string> = {
+    done: "Done so far",
+    current: "Current step",
+    next: "Next steps",
+    findings: "Findings and decisions",
+    uncommitted: "Uncommitted changes",
+  };
+  return keys
+    .map(key => ({ key, label: labels[key], text: String(note?.[key] ?? "").trim() }))
+    .filter(field => field.text);
+}
 const reportState = computed(() =>
   report.value
     ? REPORT_STATE_LABEL[report.value.state]
@@ -357,6 +374,27 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           <p v-if="reportOpen" class="td-text td-soft">{{ report.detail }}</p>
           <button type="button" class="td-more" :aria-expanded="reportOpen" @click="reportOpen = !reportOpen">
             {{ t("Details") }}<Icon class="td-chevron" name="chevron" :size="11" />
+          </button>
+        </template>
+      </section>
+
+      <section v-if="noteMain.length || noteMore.length" class="td-sec td-note-sec">
+        <h3>
+          {{ t("Progress note") }}<span>{{ since(ticket.progress_note?.updated_at ?? "", now) }}</span>
+        </h3>
+        <div v-for="field in noteMain" :key="field.key" class="td-note-field">
+          <span class="td-label">{{ t(field.label) }}</span>
+          <p class="td-text">{{ field.text }}</p>
+        </div>
+        <template v-if="noteMore.length">
+          <template v-if="noteOpen">
+            <div v-for="field in noteMore" :key="field.key" class="td-note-field">
+              <span class="td-label">{{ t(field.label) }}</span>
+              <p class="td-text td-soft">{{ field.text }}</p>
+            </div>
+          </template>
+          <button type="button" class="td-more" :aria-expanded="noteOpen" @click="noteOpen = !noteOpen">
+            {{ t("Findings and uncommitted changes") }}<Icon class="td-chevron" name="chevron" :size="11" />
           </button>
         </template>
       </section>
@@ -695,6 +733,15 @@ h3 span {
 }
 .td-soft {
   color: var(--ink-soft);
+}
+.td-note-field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.td-note-field .td-label {
+  color: var(--muted);
+  font-size: var(--text-xs);
 }
 .td-task {
   color: var(--ink-soft);

@@ -83,6 +83,18 @@ export interface Acceptance {
   reruns?: number;
 }
 
+/** A ticket's progress note (see docs/agent-tools.md, tendly_report `notes`). */
+export interface ProgressNote {
+  done: string;
+  current: string;
+  next: string;
+  findings: string;
+  uncommitted: string;
+  /** How many updates it has had. */
+  revision: number;
+  updated_at: string;
+}
+
 export interface Report {
   id: number;
   state: ReportState;
@@ -207,6 +219,8 @@ export interface Ticket {
   blocked?: string | null;
   base_error?: string | null;
   last_report?: Report | null;
+  /** What its worker wrote for whoever takes over; kept by Tendly, not in the worktree. */
+  progress_note?: ProgressNote | null;
   /** The newest report that handed the work over (`ready`), kept past later progress reports. */
   delivery_report?: Report | null;
   /** Its worker's last finished turn ended without a report; Tendly reminds it once on its own. */

@@ -30,6 +30,8 @@ pub mod metrics;
 mod migrations;
 mod native_import;
 mod preferences;
+mod progress_notes;
+pub use progress_notes::{PROGRESS_FIELDS, ProgressNote, ProgressUpdate};
 mod profiles;
 mod roles;
 mod routed_messages;

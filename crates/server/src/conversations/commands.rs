@@ -167,15 +167,24 @@ pub(crate) async fn resume_hanging(
     else {
         return Ok(());
     };
-    let active_worker = db(state, move |store| store.ticket_of_session(id))
+    let Some(ticket) = db(state, move |store| store.ticket_of_session(id))
         .await?
-        .is_some_and(|ticket| {
+        .filter(|ticket| {
             ticket.stage == tendly_domain::TicketStage::Running && ticket.stall.is_none()
-        });
-    if !active_worker || !crate::worker_watchdog::claim_resume(state, id).await? {
+        })
+    else {
+        return Ok(());
+    };
+    if !crate::worker_watchdog::claim_resume(state, id).await? {
         return Ok(());
     }
-    agent_queue::enqueue_locked(state, id, content.to_owned()).await?;
+    let session = session_record(state, id).await?;
+    let directory = match session.checkout_path {
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None => crate::root(state, ticket.workspace_id).await.ok(),
+    };
+    let handoff = crate::progress_notes::load_handoff(state, ticket.id, directory).await;
+    agent_queue::enqueue_locked(state, id, content.to_owned(), &handoff).await?;
     persist(
         state,
         id,

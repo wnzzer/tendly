@@ -61,6 +61,7 @@ mod pi_chat;
 mod preferences;
 mod price_list;
 mod profile_routes;
+mod progress_notes;
 mod providers;
 mod pty_routes;
 mod quota_reserve;
