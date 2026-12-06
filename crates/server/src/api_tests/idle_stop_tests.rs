@@ -33,8 +33,38 @@ async fn set(f: &Fixture, changes: Value) {
     assert_eq!(code, StatusCode::OK, "{body}");
 }
 
-/// Make a session look idle since `minutes` ago.
-fn idle_for(f: &Fixture, session: Uuid, minutes: i64) {
+/// Wait until nothing more is coming for a worker's conversation. A worker
+/// whose turn ended without a report is asked once to report, from a task of
+/// its own, and that second turn ends later -- stamping the end of its last
+/// turn over whatever age a test gave it. Tendly has done with the worker
+/// when it is idle and the last turn it recorded is one that asked for nothing
+/// more.
+async fn quiet(f: &Fixture, session: Uuid) {
+    let is_worker =
+        f.state.store.session_role(session).unwrap() == Some(tendly_domain::AgentRole::Worker);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let settled = f.state.chats.get(session).is_none_or(|chat| chat.idle())
+                && (!is_worker
+                    || f.state
+                        .store
+                        .last_worker_turn(session)
+                        .unwrap()
+                        .is_some_and(|turn| !turn.reminded));
+            if settled {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker's reminder turn ends");
+}
+
+/// Make a session look idle since `minutes` ago, once it has stopped taking
+/// turns of its own.
+async fn idle_for(f: &Fixture, session: Uuid, minutes: i64) {
+    quiet(f, session).await;
     f.state
         .chats
         .get(session)
@@ -101,8 +131,8 @@ async fn a_delivered_tickets_idle_worker_and_reviewer_sleep_and_resume() {
     let told_before = brain_messages(&f, brain).len();
 
     // Not yet: idle for less than the default 15 minutes.
-    idle_for(&f, worker, 10);
-    idle_for(&f, reviewer, 10);
+    idle_for(&f, worker, 10).await;
+    idle_for(&f, reviewer, 10).await;
     crate::idle_stop::sweep(&f.state).await;
     assert!(live(&f, worker) && live(&f, reviewer));
     #[cfg(unix)]
@@ -121,8 +151,8 @@ async fn a_delivered_tickets_idle_worker_and_reviewer_sleep_and_resume() {
     assert!((4 * 60..=5 * 60).contains(&next), "{settings}");
 
     // Past it: both stopped, each with its reason.
-    idle_for(&f, worker, 16);
-    idle_for(&f, reviewer, 20);
+    idle_for(&f, worker, 16).await;
+    idle_for(&f, reviewer, 20).await;
     crate::idle_stop::sweep(&f.state).await;
     assert!(!live(&f, worker) && !live(&f, reviewer));
     let worker_record = f.state.store.get_session(worker).unwrap().unwrap();
@@ -188,7 +218,7 @@ async fn a_delivered_tickets_idle_worker_and_reviewer_sleep_and_resume() {
 async fn the_brain_resumes_a_delivered_worker_it_was_put_to_sleep() {
     let f = chat_fixture();
     let (brain, _, _, worker, _) = delivered(&f).await;
-    idle_for(&f, worker, 30);
+    idle_for(&f, worker, 30).await;
     crate::idle_stop::sweep(&f.state).await;
     assert!(!live(&f, worker));
     let sent = agent_call(
@@ -218,8 +248,8 @@ async fn a_repair_round_keeps_its_worker_and_reviewer() {
     told(&f, worker, &["Fix only these items", "fixture blocker"]).await;
     wait_event(&f, worker, "turn", Some("completed")).await;
 
-    idle_for(&f, worker, 60);
-    idle_for(&f, reviewer, 60);
+    idle_for(&f, worker, 60).await;
+    idle_for(&f, reviewer, 60).await;
     crate::idle_stop::sweep(&f.state).await;
     // The worker of a ticket in review is the one repair sends blockers to,
     // and the reviewer is the one meant to recheck them.
@@ -259,7 +289,7 @@ async fn brains_own_sessions_and_awaited_helpers_are_kept() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     for session in [brain, own, worker, reviewer] {
-        idle_for(&f, session, 600);
+        idle_for(&f, session, 600).await;
     }
     // A message a supervising agent queued for the worker waits for it.
     let queue = f.state.state_dir.join("agent-message-queue");
@@ -306,11 +336,13 @@ async fn a_cancelled_worker_waits_for_its_turn_approval_check_and_parked_message
     record.stage = TicketStage::Cancelled;
     f.state.store.update_ticket(&record).unwrap();
     // Keep the same worker binding, but drive its runtime state without
-    // racing the fixture client's asynchronous turn-completion events.
+    // racing the fixture client's asynchronous turn-completion events: let
+    // the reminder turn end first, since a stopped client takes no more.
+    quiet(&f, worker).await;
     f.state.chats.stop(worker).await.unwrap();
     let chat = conversations::ChatRuntime::stoppable_for_test();
     f.state.chats.register_for_test(worker, chat.clone());
-    idle_for(&f, worker, 60);
+    idle_for(&f, worker, 60).await;
 
     chat.busy_for_test(true);
     crate::idle_stop::sweep(&f.state).await;
@@ -415,8 +447,8 @@ async fn at_the_limit_the_helper_idle_longest_makes_room() {
     )
     .await;
     // Both past the 15-minute wait; the worker idle longer.
-    idle_for(&f, worker, 25);
-    idle_for(&f, reviewer, 20);
+    idle_for(&f, worker, 25).await;
+    idle_for(&f, reviewer, 20).await;
     let _held = fill(&f);
     let waiting = new_chat(&f).await;
     let (status, body) = call(
@@ -439,7 +471,7 @@ async fn at_the_limit_the_helper_idle_longest_makes_room() {
     assert_eq!(load.refused_secs_ago, None, "nothing was refused");
 
     // Just gone idle is not idle enough to give way: the start is refused.
-    idle_for(&f, reviewer, 1);
+    idle_for(&f, reviewer, 1).await;
     let another = new_chat(&f).await;
     let (status, body) = call(
         f.app(),
@@ -462,7 +494,7 @@ async fn a_running_tickets_worker_idle_for_hours_gives_way_only_at_the_limit() {
     let mut record = f.state.store.ticket(id).unwrap().unwrap();
     record.stage = tendly_domain::TicketStage::Running;
     f.state.store.update_ticket(&record).unwrap();
-    idle_for(&f, worker, 180);
+    idle_for(&f, worker, 180).await;
     crate::idle_stop::sweep(&f.state).await;
     assert!(
         live(&f, worker),
