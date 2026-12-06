@@ -908,8 +908,10 @@ impl Store {
             });
         }
         tx.execute("INSERT INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,?3)",params![id.to_string(),message_id,hash])?;
-        let mut message =
-            json!({"type":"message","id":message_id,"role":"user","text":content,"delta":false});
+        let mut message = json!({
+            "type":"message","id":message_id,"role":"user","text":content,"delta":false,
+            "recorded_at": Utc::now(),
+        });
         if steered {
             message["steered"] = json!(true);
         }

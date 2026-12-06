@@ -122,7 +122,24 @@ export const questionAnswered = (report: Report | null | undefined) =>
   report?.state === "waiting" && !!report.ask?.answer;
 
 /** What stopped a ticket's worker (see docs/super-agent.md, "Worker 中断"). */
-export type StallKind = "quota" | "rate_limit" | "auth" | "failed" | "exited";
+export type StallKind = "quota" | "rate_limit" | "auth" | "failed" | "exited" | "no_progress";
+
+export interface StallRecovery {
+  action: "resume_interrupted" | "interrupt_tool" | "restart" | "switch_endpoint";
+  reason: string;
+  at: string;
+}
+
+const RECOVERY_LABEL = {
+  resume_interrupted: "Automatic resume",
+  interrupt_tool: "Automatic interruption",
+  restart: "Automatic restart",
+  switch_endpoint: "Automatic endpoint switch",
+} as const;
+
+export function recoveryText(recovery: StallRecovery, t: (text: string, args?: Record<string, string>) => string) {
+  return t("{action}: {reason}", { action: t(RECOVERY_LABEL[recovery.action]), reason: t(recovery.reason) });
+}
 
 /** Why a started ticket is held up: its worker ran out of quota, failed a turn or exited. */
 export interface Stall {
@@ -147,7 +164,7 @@ export interface TicketRestart {
   to_session_id: string;
   to_provider: ProviderKind;
   to_endpoint_id: string | null;
-  by: "brain" | "person";
+  by: "brain" | "person" | "scheduler" | "watchdog";
   reason?: string | null;
   at: string;
 }
@@ -174,6 +191,7 @@ export interface Ticket {
   ref?: ObjectRef;
   last_progress_at?: string | null;
   watchdog_warning?: string | null;
+  stall_recoveries?: StallRecovery[];
   approvals?: PermissionRequest[];
   permission_mode?: string;
   id: string;
@@ -450,6 +468,9 @@ export interface SchedulerSettings {
    * (default 32). Absent from a server that cannot change it. */
   native_chat_limit?: number;
   disk_min_free_gib?: number;
+  watchdog_auto_recovery?: boolean;
+  watchdog_warning_secs?: number;
+  watchdog_recovery_secs?: number;
   disk_readings?: { path: string; available_bytes: number | null; low: boolean }[];
   /** Read-only: native chat processes Tendly supervises, and the most it may
    * run at once. The same count a refused start names. Never sent back. */

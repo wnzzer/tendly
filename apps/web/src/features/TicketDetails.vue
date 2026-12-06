@@ -12,6 +12,7 @@ import { REPORT_STATE_LABEL } from "./orchestrator-chat";
 import {
   acceptanceSummary,
   hasAutoChecks,
+  recoveryText,
   since,
   ticketAcceptanceActions,
   ticketAttention,
@@ -146,13 +147,14 @@ const notes = computed(() => {
       [
         ticket.start_error,
         need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
-          ? need.text === ticket.watchdog_warning
+          ? need.text === ticket.watchdog_warning || ticket.stall?.kind === "no_progress"
             ? t(need.text)
             : need.text
           : "",
         selected.value?.usable === false ? selected.value.reason_text : "",
         reserve?.message || (reserve?.unknown ? t("Quota unknown") : ""),
         ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : "",
+        ...(ticket.stall_recoveries ?? []).map(recovery => recoveryText(recovery, t)),
       ].filter((note): note is string => !!note),
     ),
   ];

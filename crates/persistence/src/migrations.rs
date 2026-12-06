@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 40;
+pub(crate) const SCHEMA_VERSION: i64 = 43;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -440,6 +440,12 @@ impl Store {
         migrate_delivery_report(&tx)?;
         tx.execute_batch(REPORT_ASKS_SQL)?;
         migrate_review_follow_up(&tx)?;
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('tickets') WHERE name='stall_recoveries'")?
+            .exists([])?
+        {
+            tx.execute_batch(include_str!("../../../migrations/0043_stall_recovery.sql"))?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {

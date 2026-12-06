@@ -32,6 +32,7 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         created_by: "brain".to_owned(),
         stall: None,
         restarts: Vec::new(),
+        stall_recoveries: Vec::new(),
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -250,6 +251,7 @@ fn review_follow_up_migration_runs_on_schema_38_39_and_partial_states() {
             .execute_batch(&format!(
                 "DROP INDEX tickets_follow_up_to;
                  ALTER TABLE tickets DROP COLUMN follow_up_to;
+                 ALTER TABLE tickets DROP COLUMN stall_recoveries;
                  {drops}
                  PRAGMA user_version={version};"
             ))
@@ -260,6 +262,7 @@ fn review_follow_up_migration_runs_on_schema_38_39_and_partial_states() {
             let upgraded = store.ticket(ticket.id).unwrap().unwrap();
             assert_eq!(upgraded.kind, None);
             assert_eq!(upgraded.follow_up_to, None);
+            assert!(upgraded.stall_recoveries.is_empty());
             assert_eq!(store.follow_up_ticket(ticket.id).unwrap(), None);
             connection = store.connection.into_inner().unwrap();
             let repair: i64 = connection

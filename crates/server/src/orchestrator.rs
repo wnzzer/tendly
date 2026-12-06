@@ -485,6 +485,7 @@ async fn new_ticket(
         created_by: created_by.to_owned(),
         stall: None,
         restarts: Vec::new(),
+        stall_recoveries: Vec::new(),
         created_at: now,
         updated_at: now,
     })
@@ -1413,6 +1414,7 @@ async fn brain_call(
             endpoint_id,
             model,
             effort,
+            watchdog: None,
         };
         let ticket = ticket_record(state, ticket_id).await?;
         owned(state, brain, ticket.requirement_id).await?;
@@ -2356,6 +2358,11 @@ pub(crate) struct RestartInput {
     #[serde(default)]
     model: Option<String>,
     effort: Option<String>,
+    #[serde(skip)]
+    watchdog: Option<(
+        crate::worker_watchdog::RecoveryGuard,
+        tendly_domain::StallRecovery,
+    )>,
 }
 
 /// Tickets being restarted now: one restart of a ticket at a time.
@@ -2388,6 +2395,7 @@ pub(crate) async fn resume_restart(
             endpoint_id: ticket.endpoint_id,
             model: ticket.model.clone(),
             effort: ticket.effort.clone(),
+            watchdog: None,
         },
         "scheduler",
         true,
@@ -2398,6 +2406,31 @@ pub(crate) async fn resume_restart(
         .ok_or_else(|| ApiError::internal("Restart has no worker"))
 }
 
+/// The watchdog holds PASS while it chooses a destination and restarts.
+pub(crate) async fn watchdog_restart(
+    state: &AppState,
+    ticket: &Ticket,
+    profile: tendly_domain::EndpointProfile,
+    guard: crate::worker_watchdog::RecoveryGuard,
+    attempt: &tendly_domain::StallRecovery,
+) -> Result<Ticket, ApiError> {
+    let same = ticket.endpoint_id == Some(profile.id);
+    restart(
+        state,
+        ticket.id,
+        RestartInput {
+            provider: Some(profile.provider.as_str().to_owned()),
+            endpoint_id: Some(profile.id),
+            model: same.then(|| ticket.model.clone()).flatten(),
+            effort: same.then(|| ticket.effort.clone()).flatten(),
+            watchdog: Some((guard, attempt.clone())),
+        },
+        "watchdog",
+        false,
+    )
+    .await
+}
+
 async fn restart(
     state: &AppState,
     id: TicketId,
@@ -2406,7 +2439,7 @@ async fn restart(
     dispatching: bool,
 ) -> Result<Ticket, ApiError> {
     // The scheduler already holds PASS while resuming a queued worker.
-    let _pass = if dispatching {
+    let _pass = if dispatching || to.watchdog.is_some() {
         None
     } else {
         Some(crate::scheduler::PASS.lock().await)
@@ -2453,6 +2486,11 @@ async fn restart(
     let queue = reserve
         .as_ref()
         .is_some_and(|reserve| reserve.below_reserve);
+    if queue && to.watchdog.is_some() {
+        return Err(ApiError::conflict(
+            "The restart endpoint is below its quota reserve",
+        ));
+    }
     if let Some(hold) = hold
         && !queue
     {
@@ -2476,7 +2514,13 @@ async fn restart(
         }
     }
     // One worker in a checkout at a time: the last one stops, if it runs.
-    if let Some(old) = &previous
+    if let Some((guard, attempt)) = &to.watchdog {
+        let _operation = state.operations.lock().await;
+        if !crate::worker_watchdog::claim_restart(state, &ticket, *guard, attempt).await? {
+            return Ok(ticket);
+        }
+        state.chats.stop(attempt.session_id).await?;
+    } else if let Some(old) = &previous
         && crate::agent::live(state, old.id)
     {
         state.chats.stop(old.id).await?;
@@ -2511,7 +2555,11 @@ async fn restart(
     next.endpoint_id = Some(endpoint);
     next.model = model.clone();
     next.effort = effort.clone();
-    let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
+    let reason = to
+        .watchdog
+        .as_ref()
+        .map(|(_, attempt)| attempt.reason.clone())
+        .or_else(|| ticket.stall.as_ref().map(|stall| stall.reason.clone()));
     let continuation = format!(
         "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
         reason
@@ -2534,12 +2582,24 @@ async fn restart(
             _ => "Its work, if any, is in this directory.".to_owned(),
         }
     );
-    let prompt = crate::scheduler::task_message(
-        &requirement,
-        &next,
-        &crate::scheduler::task_context(state, &requirement, &next).await?,
-        &continuation,
-    );
+    let root = match &reused {
+        Some(checkout) => Some(std::path::PathBuf::from(&checkout.path)),
+        None => crate::root(state, ticket.workspace_id).await.ok(),
+    };
+    let context = crate::scheduler::task_context(state, &requirement, &next).await?;
+    let mut prompt = crate::scheduler::task_message(&requirement, &next, &context, &continuation);
+    if let Some(root) = root {
+        let mut with_handoff = continuation;
+        let original = with_handoff.len();
+        crate::worker_watchdog::append_handoff(&root, &mut with_handoff).await;
+        if with_handoff.len() > original {
+            let handoff_prompt =
+                crate::scheduler::task_message(&requirement, &next, &context, &with_handoff);
+            if handoff_prompt.len() <= crate::conversations::MAX_MESSAGE_BYTES {
+                prompt = handoff_prompt;
+            }
+        }
+    }
     let start = crate::agent_sessions::Start {
         provider,
         prompt,

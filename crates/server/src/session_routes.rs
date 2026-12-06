@@ -390,6 +390,7 @@ pub(super) async fn stop_session(
     let _guard = state.operations.lock().await;
     session_record(&state, id).await?;
     stop_session_locked(&state, id).await?;
+    crate::conversations::record_worker_manual_stop(&state, id).await?;
     Ok(Json(session_record(&state, id).await?))
 }
 /// Ends a session's client and process; the caller holds the operations lock.

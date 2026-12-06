@@ -132,6 +132,24 @@ impl Store {
         Ok(reports)
     }
 
+    pub fn latest_worker_report(&self, session: SessionId) -> Result<Option<AgentReport>> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT id,state,summary,detail,question,created_at FROM agent_reports
+                 WHERE session_id=?1 AND instr(summary, ?2)!=1
+                   AND coalesce(instr(detail, ?3), 0)!=1 ORDER BY id DESC LIMIT 1",
+                params![
+                    session.to_string(),
+                    crate::WATCHDOG_NOTICE_PREFIX,
+                    crate::APPROVAL_DETAIL_PREFIX,
+                ],
+                |row| report_row(session, row),
+            )
+            .optional()
+    }
+
     pub fn report(&self, id: i64) -> Result<Option<AgentReport>> {
         self.connection.lock().expect("sqlite lock").query_row(
             "SELECT id,state,summary,detail,question,created_at,session_id FROM agent_reports WHERE id=?1",

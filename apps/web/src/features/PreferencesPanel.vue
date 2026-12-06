@@ -32,6 +32,34 @@ function saveNativeChatLimit(event: Event) {
   );
 }
 
+function saveWatchdogEnabled(event: Event) {
+  const field = event.target as HTMLInputElement;
+  const enabled = field.checked;
+  field.checked = !!schedulerSettings.value.watchdog_auto_recovery;
+  void updateSchedulerSettings(() => ({ watchdog_auto_recovery: enabled })).catch(() =>
+    showToast(t("Could not save worker recovery settings"), { tone: "error" }),
+  );
+}
+
+const watchdogThresholds = [
+  { key: "watchdog_warning_secs", label: "Warn after (minutes)" },
+  { key: "watchdog_recovery_secs", label: "Recover after (minutes)" },
+] as const;
+
+function saveWatchdogThreshold(key: (typeof watchdogThresholds)[number]["key"], event: Event) {
+  const field = event.target as HTMLInputElement;
+  const seconds = Math.round(field.valueAsNumber * 60);
+  field.value = String((schedulerSettings.value[key] ?? 0) / 60);
+  void updateSchedulerSettings(current => {
+    const warning = key === "watchdog_warning_secs" ? seconds : (current.watchdog_warning_secs ?? 1200);
+    const recovery = key === "watchdog_recovery_secs" ? seconds : (current.watchdog_recovery_secs ?? 2400);
+    if (!(warning >= 1 && warning < recovery && recovery <= 604800)) {
+      throw new Error(t("The recovery threshold must be later than the warning threshold."));
+    }
+    return { [key]: seconds };
+  }).catch(error => showToast(error.message || t("Could not save worker recovery settings"), { tone: "error" }));
+}
+
 function saveEndpointReserve(id: string, key: "endpoint_reserve_percent" | "endpoint_reserve_amount", event: Event) {
   const field = event.target as HTMLInputElement | HTMLSelectElement;
   const next = field.value;
@@ -338,6 +366,32 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         </select>
       </label>
       <DiskReclaimSettings />
+      <template v-if="schedulerSettings.watchdog_auto_recovery !== undefined">
+        <label class="preference-row">
+          <span>
+            <strong>{{ t("Automatic worker recovery") }}</strong>
+            <small>{{ t("Interrupt, restart or switch endpoints when a worker stops making progress.") }}</small>
+          </span>
+          <input
+            type="checkbox"
+            :checked="schedulerSettings.watchdog_auto_recovery"
+            :disabled="!schedulerReady || schedulerSaving"
+            @change="saveWatchdogEnabled"
+          />
+        </label>
+        <label v-for="threshold in watchdogThresholds" :key="threshold.key" class="preference-row">
+          <span>{{ t(threshold.label) }}</span>
+          <input
+            type="number"
+            min="0"
+            max="10080"
+            step="any"
+            :value="(schedulerSettings[threshold.key] ?? 0) / 60"
+            :disabled="!schedulerReady || schedulerSaving"
+            @change="saveWatchdogThreshold(threshold.key, $event)"
+          />
+        </label>
+      </template>
       <details>
         <summary class="preference-row">
           <span

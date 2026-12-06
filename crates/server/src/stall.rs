@@ -542,6 +542,7 @@ fn reason(kind: StallKind, name: &str, resets_in: Option<chrono::Duration>, said
         (StallKind::Auth, _) => format!("{name} 认证失败，需要重新登录或换 key"),
         (StallKind::Failed, _) => format!("{name} 回合失败：{}", first_line(said)),
         (StallKind::Exited, _) => format!("{name} 进程已退出：{}", first_line(said)),
+        (StallKind::NoProgress, _) => said.to_owned(),
     }
 }
 

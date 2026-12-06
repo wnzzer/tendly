@@ -87,6 +87,12 @@ pub struct Settings {
     /// it can be moved but not switched off.
     #[serde(default = "default_native_chat_limit")]
     pub native_chat_limit: usize,
+    #[serde(default = "crate::worker_watchdog::default_auto_recovery")]
+    pub watchdog_auto_recovery: bool,
+    #[serde(default = "crate::worker_watchdog::default_warning_secs")]
+    pub watchdog_warning_secs: u64,
+    #[serde(default = "crate::worker_watchdog::default_recovery_secs")]
+    pub watchdog_recovery_secs: u64,
 }
 
 impl Default for Settings {
@@ -103,6 +109,9 @@ impl Default for Settings {
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
             brain_window_ms: default_brain_window_ms(),
             native_chat_limit: default_native_chat_limit(),
+            watchdog_auto_recovery: crate::worker_watchdog::default_auto_recovery(),
+            watchdog_warning_secs: crate::worker_watchdog::default_warning_secs(),
+            watchdog_recovery_secs: crate::worker_watchdog::default_recovery_secs(),
         }
     }
 }
@@ -123,6 +132,13 @@ pub fn settings(state: &AppState) -> Settings {
     settings.native_chat_limit = settings.native_chat_limit.clamp(
         crate::conversations::MIN_CHAT_LIMIT,
         crate::conversations::MAX_CHAT_LIMIT,
+    );
+    settings.watchdog_warning_secs = settings
+        .watchdog_warning_secs
+        .clamp(1, crate::worker_watchdog::MAX_THRESHOLD_SECS - 1);
+    settings.watchdog_recovery_secs = settings.watchdog_recovery_secs.clamp(
+        settings.watchdog_warning_secs + 1,
+        crate::worker_watchdog::MAX_THRESHOLD_SECS,
     );
     settings
 }
@@ -190,6 +206,14 @@ pub async fn configured_settings(state: &AppState) -> Result<Settings, ApiError>
 }
 
 pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiError> {
+    if settings.watchdog_warning_secs == 0
+        || settings.watchdog_warning_secs >= settings.watchdog_recovery_secs
+        || settings.watchdog_recovery_secs > crate::worker_watchdog::MAX_THRESHOLD_SECS
+    {
+        return Err(ApiError::bad(
+            "Worker stall thresholds must satisfy 1 <= warning < recovery <= 604800 seconds",
+        ));
+    }
     let limits = [Some(settings.slots), settings.per_requirement]
         .into_iter()
         .flatten()
@@ -343,6 +367,60 @@ pub(crate) async fn endpoint_block(
                 )
             }),
     )
+}
+
+/// Select an eligible destination for a running worker. Load balancing can
+/// use the same interface and change how equally eligible endpoints are ranked.
+pub(crate) async fn next_worker_endpoint(
+    state: &AppState,
+    ticket: &Ticket,
+    limits: &Settings,
+    exclude: Option<uuid::Uuid>,
+) -> Result<Option<tendly_domain::EndpointProfile>, ApiError> {
+    let (mut profiles, running) = db(state, |store| {
+        Ok((
+            store.list_endpoint_profiles()?,
+            store.tickets_in_stage(TicketStage::Running)?,
+        ))
+    })
+    .await?;
+    profiles.sort_by_key(|profile| profile.provider != ticket.provider);
+    for profile in profiles {
+        if Some(profile.id) == exclude
+            || !tendly_domain::ProviderKind::AGENTS.contains(&profile.provider)
+            || !worker_client_available(state, profile.provider)
+            || crate::stall::held(profile.id).is_some()
+            || limits.per_endpoint.get(&profile.id).is_some_and(|limit| {
+                running
+                    .iter()
+                    .filter(|other| {
+                        other.id != ticket.id
+                            && other.stall.is_none()
+                            && other.endpoint_id == Some(profile.id)
+                    })
+                    .count()
+                    >= *limit
+            })
+            || !crate::endpoint_usability::for_model(state, &profile, None)
+                .await?
+                .usable()
+            || crate::quota_reserve::assess(state, &profile, limits, true)
+                .await?
+                .below_reserve
+        {
+            continue;
+        }
+        return Ok(Some(profile));
+    }
+    Ok(None)
+}
+
+fn worker_client_available(state: &AppState, provider: tendly_domain::ProviderKind) -> bool {
+    #[cfg(test)]
+    if state.chat_fixture.is_some() {
+        return true;
+    }
+    crate::clients::resolve(&state.state_dir, &provider).1 != crate::clients::ProgramSource::Missing
 }
 
 /// Why a ticket's worker has not started, while it is being retried.
