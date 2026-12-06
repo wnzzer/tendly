@@ -18,9 +18,16 @@ import {
  * What the slots on the panel's status line open: the limit to change, each
  * endpoint's own limit, and the native processes -- the one place they are
  * counted, with a sentence on what they are. All of it is rarely needed, so
- * none of it stays on the panel. Where it sits is the opener's business.
+ * none of it stays on the panel. The token sums are here too, as the line
+ * words them, because a narrow panel drops them from the line. Where it sits
+ * is the opener's business.
  */
-const props = defineProps<{ profiles?: readonly EndpointProfile[] }>();
+const props = defineProps<{
+  profiles?: readonly EndpointProfile[];
+  /** Tokens across all tickets and since local midnight; one nobody reported is left out. */
+  total?: string;
+  today?: string;
+}>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
 
@@ -84,6 +91,13 @@ const nativeWarning = computed(() => nativeChatsWarning(native.value));
       <p v-if="nativeWarning" class="pop-note warn" data-native-warning>
         {{ t(nativeChatsWarningText(nativeWarning)) }}
       </p>
+    </template>
+    <template v-if="total || today">
+      <h4 class="pop-row" data-tokens>
+        <span>{{ t("Tokens") }}</span><b>{{ total ?? "—" }}</b>
+      </h4>
+      <p v-if="today" class="pop-note">{{ t("Today") }} {{ today }}</p>
+      <p class="pop-note">{{ t("Reported worker tokens across all tickets. + indicates incomplete data.") }}</p>
     </template>
     <RouterLink class="pop-more" to="/settings/preferences#super-agent" @click="emit('close')">
       {{ t("More options") }} <Icon name="chevron" :size="12" />

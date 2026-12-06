@@ -788,13 +788,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
 </template>
 
 <style scoped>
-#super-agent summary {
-  cursor: pointer;
-}
-#super-agent details[open] summary > svg {
-  transform: rotate(90deg);
-}
-
 .preferences-page {
   min-width: 0;
 }
@@ -849,17 +842,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   background: var(--fill);
   color: var(--ink-soft);
 }
-.preference-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 9px 0;
-  border-top: 1px solid var(--border);
-}
-.preference-row.first {
-  border-top: 0;
-  padding-top: 0;
-}
+/* The rows themselves (.preference-row) are in preference-rows.css, shared with the sections that are components. */
 .preference-switch {
   appearance: none;
   flex: none;
@@ -894,39 +877,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   outline: 2px solid var(--focus, var(--focus));
   outline-offset: 2px;
 }
-.preference-row > span {
-  flex: 1;
-  min-width: 0;
-}
-.preference-row strong {
-  display: block;
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--ink);
-}
-.preference-row small {
-  display: block;
-  margin-top: 2px;
-  font-size: var(--text-xs);
-  line-height: 1.5;
-  color: var(--muted);
-}
-.preference-row :is(select, input[type="number"]) {
-  width: 190px;
-  flex-shrink: 0;
-  height: 32px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  font: inherit;
-  font-size: var(--text-sm);
-  color: var(--ink);
-}
-.preference-row select.danger {
-  color: var(--danger-ink);
-  border-color: var(--danger-line);
-}
 .preference-note {
   margin: -4px 0 8px;
   font-size: var(--text-xs);
@@ -935,17 +885,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
 }
 .preference-note.danger {
   color: var(--danger-ink);
-}
-@media (max-width: 520px) {
-  .preference-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
-  .preference-row :is(select, input[type="number"]) {
-    width: 100%;
-    height: 40px;
-  }
 }
 .root-input {
   width: 220px;

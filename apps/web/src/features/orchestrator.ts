@@ -9,6 +9,7 @@ import { computed, ref } from "vue";
 import { json, request } from "./api";
 import { permissionTarget, type PermissionRequest } from "./chat-approvals";
 import { profileUsable } from "./profile-preferences";
+import { formatDuration } from "./system-format";
 import type { RequirementNoticeState, TicketNoticeState } from "./ticket-notifications";
 import type { TicketTokens } from "./ticket-run";
 
@@ -913,6 +914,45 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   }
 }
 
+/** Where a ticket's review stands, when that is its state: the round, and for one under way how long and whether the report is already accepted. */
+function reviewRound(ticket: Ticket, label: string, now: number) {
+  const review = reviewInProgress(ticket);
+  if (label === "Under review" && review) {
+    const since = review.checked_at ? Date.parse(review.checked_at) : now;
+    return {
+      blocked: false,
+      round: (review.review_retry?.rounds?.length ?? 0) + 1,
+      minutes: Math.max(0, Math.floor((now - since) / 60000)),
+      accepted: !!ticket.review_report_confirmed,
+    };
+  }
+  if (label !== "Review blocked") return undefined;
+  const round = Math.max(1, ...ticket.acceptance.map(condition => condition.review_retry?.rounds?.length ?? 0));
+  return { blocked: true, round, minutes: 0, accepted: false };
+}
+
+/**
+ * The state for a ticket's row, whose column is narrow. A review is its round
+ * and how long it has run ("Review 2 · 7m"), with `accepted` for the mark that
+ * stands in for "Accepted · waiting for review"; `full` is the sentence
+ * `ticketStatusText` gives the details, for the hover. Any other state reads
+ * the same in both.
+ */
+export function ticketStatusBrief(
+  ticket: Ticket,
+  t: (source: string, values?: Record<string, string>) => string,
+  now = Date.now(),
+): { text: string; full: string; accepted: boolean; review: boolean } {
+  const full = ticketStatusText(ticket, t, now);
+  const review = reviewRound(ticket, ticketStatus(ticket).label, now);
+  if (!review) return { text: full, full, accepted: false, review: false };
+  const round = String(review.round);
+  const text = review.blocked
+    ? t("Review {round} blocked", { round })
+    : t("Review {round} · {elapsed}", { round, elapsed: formatDuration(review.minutes * 60) });
+  return { text, full, accepted: review.accepted, review: true };
+}
+
 /**
  * The state as a word or two. The watchdog's own sentence is the note under
  * it; beside the dot it says only how long nothing has moved.
@@ -923,17 +963,14 @@ export function ticketStatusText(
   now = Date.now(),
 ): string {
   const label = ticketStatus(ticket).label;
-  const review = reviewInProgress(ticket);
-  if (label === "Under review" && review) {
-    const since = review.checked_at ? Date.parse(review.checked_at) : now;
-    const minutes = Math.max(0, Math.floor((now - since) / 60000));
-    const round = (review.review_retry?.rounds?.length ?? 0) + 1;
-    const progress = t("Reviewing · Round {round} · {minutes} min", { round: String(round), minutes: String(minutes) });
-    return ticket.review_report_confirmed ? `${t("Accepted · waiting for review")} · ${progress}` : progress;
-  }
-  if (label === "Review blocked") {
-    const round = Math.max(1, ...ticket.acceptance.map(condition => condition.review_retry?.rounds?.length ?? 0));
-    return t("Review still blocked in round {round}", { round: String(round) });
+  const review = reviewRound(ticket, label, now);
+  if (review?.blocked) return t("Review still blocked in round {round}", { round: String(review.round) });
+  if (review) {
+    const progress = t("Reviewing · Round {round} · {minutes} min", {
+      round: String(review.round),
+      minutes: String(review.minutes),
+    });
+    return review.accepted ? `${t("Accepted · waiting for review")} · ${progress}` : progress;
   }
   if (!ticket.watchdog_warning || label !== ticket.watchdog_warning) return t(label);
   if (!ticket.last_progress_at) return t("Needs attention");

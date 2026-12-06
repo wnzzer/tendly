@@ -5,6 +5,7 @@ import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { createSSRApp, h } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { styleOf } from "../source-text.mjs";
 
 let server, Summary, Popover, orchestrator;
 before(async () => {
@@ -218,4 +219,27 @@ test("saving a new native process limit moves the limit shown beside the count",
   } finally {
     globalThis.fetch = fetched;
   }
+});
+
+test("the line is one row that cannot wrap, and what it drops for room is in the slots' panel", async () => {
+  const css = styleOf(new URL("./TicketPanelSummary.vue", import.meta.url));
+  const line = css.match(/^\.status-line\{[^}]*\}/m)?.[0];
+  assert.ok(line, "the line has a rule of its own");
+  assert.doesNotMatch(line, /flex-wrap/);
+  assert.match(css, /^\.status-item\{[^}]*flex:none[^}]*white-space:nowrap/m);
+
+  // On the server nothing is measured, so nothing has given way yet.
+  settle({ slots: 4, slots_in_use: { total: 1, by_endpoint: {} } });
+  const html = await render({ tickets: [ticket("a")], tokens: { a: tokens(3_000, 1_500) } });
+  assert.match(html, /class="status-line"[^>]*data-tightness="0"/);
+  assert.match(text(html), / 3k tok /);
+  assert.match(text(html), /Today 1\.5k/);
+
+  // The sums are in the panel the slots open, worded as on the line; with none reported it says nothing of them.
+  const panel = text(await mount(Popover, { total: "3k+", today: "1.5k+" }));
+  assert.match(panel, /Tokens 3k\+ /);
+  assert.match(panel, /Today 1\.5k\+ /);
+  assert.doesNotMatch(await mount(Popover, {}), /data-tokens/);
+  assert.match(text(await mount(Popover, { total: "800" })), /Tokens 800 /);
+  assert.doesNotMatch(text(await mount(Popover, { total: "800" })), /Today/);
 });

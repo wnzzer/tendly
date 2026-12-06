@@ -1,4 +1,5 @@
 @import url("./features/workflows.css");
+@import url("./features/preference-rows.css");
 
 /* Nerd Font icons for shell prompts (git branch, folder, OS marks). Symbols
    only, as a fallback behind the terminal's own font; the unicode-range means
