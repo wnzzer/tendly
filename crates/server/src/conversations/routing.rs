@@ -378,6 +378,10 @@ async fn route(
         RouteSubmission::New if to.closed => return Ok(initial),
         RouteSubmission::New => {}
     }
+    // A worker waiting on a question shows who answered it, until it reports again.
+    if let Some(id) = to.id {
+        crate::report_asks::answered(state, id, &message.refs.source_ref, &message.text).await;
+    }
     if start_recipient != StartRecipient::Never
         && let Some(id) = to.id
         && state.chats.get(id).is_none_or(|r| !r.running())

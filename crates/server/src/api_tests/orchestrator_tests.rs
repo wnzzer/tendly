@@ -6020,3 +6020,137 @@ async fn recent_refs_list_the_objects_the_person_last_addressed_from_the_brain()
     .await;
     assert_eq!(foreign["refs"], json!([]));
 }
+
+#[tokio::test]
+async fn a_question_offers_replies_a_command_and_a_check_that_answers_it_when_done() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    set_brain_window(&f, 0).await;
+    let (requirement, _) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    super::conversation_tests::wait_event(&f, worker, "turn", Some("completed")).await;
+    let worker_token = token_of(&f, worker);
+    let ask = |extras: Value| {
+        let mut arguments = json!({
+            "state": "waiting", "summary": "Needs the tag pushed",
+            "question": "Push the tag, then tell me"
+        });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extras.as_object().unwrap().clone());
+        arguments
+    };
+
+    // Extras go only with a question, and a check is held to reading.
+    let refused = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({ "state": "progress", "summary": "x", "options": ["A"] }),
+    )
+    .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    let refused = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        ask(json!({ "check": { "run": "git push origin v9" } })),
+    )
+    .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    let check =
+        json!({ "run": "git rev-parse --verify refs/tags/answer-ux-v9", "every_seconds": 30 });
+    let first = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        ask(json!({
+            "options": ["Done", "Skip"],
+            "command": "git push origin refs/tags/answer-ux-v9",
+            "check": check,
+        })),
+    )
+    .await;
+    assert_eq!(first["isError"], false, "{first}");
+    wait_told(&f, brain, "Replies offered: Done / Skip").await;
+    assert!(brain_told(&f, brain, "no answer is needed for that"));
+    let view = view_of(&f, &requirement).await;
+    let shown = &view["tickets"][0]["last_report"]["ask"];
+    assert_eq!(shown["options"], json!(["Done", "Skip"]), "{view}");
+    assert_eq!(shown["command"], "git push origin refs/tags/answer-ux-v9");
+    assert_eq!(shown["check"]["status"], "watching");
+
+    // Not done yet: it runs once and waits for its next turn.
+    crate::report_asks::sweep(&f.state).await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    let shown = &view["tickets"][0]["last_report"]["ask"];
+    assert_eq!(shown["check"]["status"], "watching", "{shown}");
+    assert_eq!(shown["check"]["runs"], 1, "{shown}");
+    assert!(shown["answer"].is_null());
+
+    // A newer question stops the old check; the tag now exists, so its own check answers it.
+    git(&f.path.join("repo"), &["tag", "answer-ux-v9"]);
+    let second = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        ask(json!({ "check": check })),
+    )
+    .await;
+    assert_eq!(second["isError"], false, "{second}");
+    crate::report_asks::sweep(&f.state).await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    let shown = &view["tickets"][0]["last_report"]["ask"];
+    assert_eq!(shown["check"]["status"], "met", "{shown}");
+    assert_eq!(shown["answer"]["by"], "auto", "{shown}");
+    let told = |words: &str| {
+        f.state
+            .store
+            .conversation(worker)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| {
+                event["role"] == "user"
+                    && event["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(words))
+            })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !told("Tendly detected it automatically") {
+            crate::conversations::drain_agent_queue(&f.state).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker is told the work is done");
+    wait_for_worker_idle(&f, worker).await;
+
+    // A plain question the brain answers shows that the brain answered it.
+    let third = agent_call(&f, &worker_token, "tendly_report",
+        json!({ "state": "waiting", "summary": "Pick", "question": "A or B?", "options": ["A", "B"] })).await;
+    assert_eq!(third["isError"], false, "{third}");
+    let receipt = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_session",
+            json!({ "action": "message", "session_id": worker, "text": "A, as the person said" }),
+        )
+        .await,
+    );
+    assert!(receipt["delivery"].is_string(), "{receipt}");
+    let view = view_of(&f, &requirement).await;
+    let answer = &view["tickets"][0]["last_report"]["ask"]["answer"];
+    assert_eq!(answer["by"], "brain", "{view}");
+    assert_eq!(answer["text"], "A, as the person said");
+    f.state.chats.shutdown().await;
+}

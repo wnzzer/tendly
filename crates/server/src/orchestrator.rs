@@ -751,6 +751,11 @@ async fn person_view(
         );
         entry["watchdog_warning"] = json!(observation.warning);
         entry["last_report"] = json!(report);
+        if let Some(report) = report.as_ref().filter(|report| report.question.is_some())
+            && let Some(ask) = crate::report_asks::view(state, report.id).await?
+        {
+            entry["last_report"]["ask"] = json!(ask);
+        }
         entry["delivery_report"] = json!(delivery);
         entry["unreported"] = json!(turn.is_some_and(|turn| !turn.reported));
         entry["approvals"] = json!(ticket_permissions(state, ticket).await);
@@ -2925,10 +2930,10 @@ impl Drop for CheckGuard {
 }
 
 #[derive(Clone)]
-struct CheckContext {
-    cwd: PathBuf,
-    env: BTreeMap<String, String>,
-    env_remove: Vec<String>,
+pub(crate) struct CheckContext {
+    pub(crate) cwd: PathBuf,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) env_remove: Vec<String>,
 }
 
 fn build_check_env(
@@ -3002,7 +3007,10 @@ fn build_check_env(
     })
 }
 
-async fn ticket_check_context(state: &AppState, ticket: &Ticket) -> Result<CheckContext, ApiError> {
+pub(crate) async fn ticket_check_context(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<CheckContext, ApiError> {
     let session = match ticket.session_id {
         Some(sid) => db(state, move |store| store.get_session(sid)).await?,
         None => None,

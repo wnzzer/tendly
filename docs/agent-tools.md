@@ -94,6 +94,18 @@ For a review verdict, copy the `review_round` UUID from the current job message.
 
 `tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Reports are stored as they are: nothing is read out of a reply's text. `GET /api/sessions/:id/reports` lists them.
 
+A question can be made quick to answer. With a `question` (and only then) a report may add:
+
+- `options`: up to 6 short replies (each at most 80 characters), e.g. `["A", "B"]` or `["Done"]`. The ticket row and the "Waiting for you" list show them as buttons; one click sends that reply to the worker. Typing an answer stays possible.
+- `command`: one command the person is asked to run (e.g. `git push origin refs/tags/v1.2.3`), shown in a code line with a copy button.
+- `check`: for a question that only waits for the person to do something outside ("tell me when X is done") which the worker can detect read-only. `{ "run": "git ls-remote --exit-code origin refs/tags/v1.2.3", "expect": "…", "every_seconds": 45, "timeout_minutes": 60 }`. Tendly runs `run` in the worker's own checkout every `every_seconds` (30–300, default 45) until `timeout_minutes` (1–240, default 60). When it exits 0, and its output contains `expect` if given, Tendly records the question as answered automatically and sends the worker "Done — Tendly detected it automatically", so it goes on without the person coming back. The row shows "Goes on by itself once done" while it watches.
+
+  `run` is one command without a shell, quotes, expansions or redirections, and only a read-only `git` subcommand (`ls-remote`, `rev-parse`, `show-ref`, `cat-file`, `log`, `describe`, `merge-base`, `status`) or `gh` (`release view|list`, `run view|list`, `pr view|checks|list`); options that write a file, run a program or open a browser (`--upload-pack`, `--output`, `-c`, `--web`, …) are refused. Each run has stdin closed, prompts disabled and a 20-second timeout. A check stops when the worker reports again, when its ticket leaves running or changes worker, when anyone answers the question, or when its time runs out (the row then asks for a manual answer). It waits while dispatch is paused and the worker is stopped.
+
+  Tendly, not the worker, polls: a worker looping inside its turn would keep the turn open, run into its client's command timeout, spend tokens and stop at a restart.
+
+Every question records who answered it (`person`, `brain` or `auto`) and what was said: a message from the person or from the brain (`tendly_session` `message`) to a worker whose newest report is an unanswered question answers it. The row then shows "You answered", "The brain answered" or "Detected done automatically" until the worker reports again, and the ticket no longer counts as waiting for the person. The brain sees a question's replies, command and check in its inbox line.
+
 A worker's turn that ends without a report is noticed by its turn, not its words: each finished turn is recorded with whether a report came during it. After a turn that completed without one, Tendly asks once (a message telling it to report and start nothing new). It does not ask after a turn you interrupted or one that failed, nor again after the turn its own reminder started, so a worker that will not report is left as it is and shown as unreported.
 
 For `tendly_session` with `action: "message"`, `mode` defaults to `"queue"`. An idle

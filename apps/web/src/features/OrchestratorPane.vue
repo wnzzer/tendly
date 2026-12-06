@@ -21,6 +21,7 @@ import Icon from "./Icon.vue";
 import AcceptanceCondition from "./AcceptanceCondition.vue";
 import TicketAcceptanceButton from "./TicketAcceptanceButton.vue";
 import TicketRowActions from "./TicketRowActions.vue";
+import TicketAsk from "./TicketAsk.vue";
 import TicketInline from "./TicketInline.vue";
 import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
@@ -1256,6 +1257,12 @@ async function setUp() {
                 />
               </span>
             </div>
+            <TicketAsk
+              v-if="item.ticket && item.kind === 'question'"
+              :ticket="item.ticket"
+              :busy="!!busy"
+              @reply="text => sendInline(item.ticket!, text)"
+            />
             <TicketInline
               v-if="item.ticket && inlineOf('att', item.ticket)"
               :key="`inline:${item.ticket.id}:${inlineOf('att', item.ticket)}`"
@@ -1578,6 +1585,7 @@ async function setUp() {
                   </TicketRowActions>
                 </div>
                 <p v-if="rowNote(ticket)" class="tr-note" :title="rowNote(ticket)">{{ rowNote(ticket) }}</p>
+                <TicketAsk :ticket="ticket" :busy="!!busy" @reply="text => sendInline(ticket, text)" />
                 <TicketInline
                   v-if="inlineOf('drawer', ticket)"
                   :key="`inline:${ticket.id}:${inlineOf('drawer', ticket)}`"
