@@ -19,12 +19,9 @@ export function normalizeClaudeLimits(payload, mappingBasis = 'status_line_windo
    */
   const window = value => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-    const explicitPercent = numeric(value.used_percentage);
-    const utilization = numeric(value.utilization);
-    // CPA/CLIProxyAPI's official usage response uses utilization as a
-    // percentage (36), while some native status payloads call the same field
-    // used_percentage. Accept a fractional utilization defensively too.
-    const percent = explicitPercent !== undefined ? explicitPercent : utilization === undefined ? undefined : utilization <= 1 ? utilization * 100 : utilization;
+    // Both sources report percentage points. In particular, OAuth utilization
+    // of 1 means 1% used, not a fully exhausted window.
+    const percent = numeric(mappingBasis === 'oauth_usage' ? value.utilization : value.used_percentage);
     if (percent === undefined || percent > 100) return undefined;
     return {
       used_percent: percent,
@@ -236,8 +233,9 @@ async function claudeUsage(job, env) {
       const limits = normalizeClaudeLimits(usage.value, 'oauth_usage');
       return {
         ...view,
+        checked_at: new Date().toISOString(),
         limits,
-      usage: {
+        usage: {
           availability: Object.keys(limits).length === 0 ? 'not_reported' : 'available',
           source: 'claude_oauth_usage',
           ...(credential.expiresAt !== undefined ? { credential_expires_at: credential.expiresAt } : {}),
@@ -272,12 +270,8 @@ async function claudeUsage(job, env) {
   }
   const limits = normalizeClaudeLimits(payload);
   const capturedAt = numeric(payload?.captured_at);
-  const resetTimestamp = value => numeric(value) !== undefined ? value : typeof value === 'string' && Number.isFinite(Date.parse(value)) ? Date.parse(value) / 1000 : undefined;
-  const resetsAt = [limits.primary?.resets_at, limits.secondary?.resets_at, limits.spend?.resets_at].map(resetTimestamp).filter(value => value !== undefined);
-  // The capture is a snapshot, so stale windows are reported as stale rather
-  // than shown as current. A window whose resets_at already passed is dropped.
   const now = Date.now() / 1000;
-  const fresh = resetsAt.length === 0 || resetsAt.some(value => value > now);
+  const fresh = capturedAt !== undefined && capturedAt <= now && now - capturedAt <= 30 * 60;
   return {
     ...view,
     limits,

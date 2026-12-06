@@ -524,6 +524,7 @@ fn a_short_window_never_has_more_left_than_the_week() {
         estimated_remaining_cost: Some(cost),
         low_confidence: low,
         observed_at: None,
+        stale: false,
     };
     // Five hours extrapolated from 2% comes out larger than the week holds.
     let mut rows = [

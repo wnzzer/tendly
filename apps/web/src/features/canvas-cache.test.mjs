@@ -69,6 +69,7 @@ test("legacy servers do not get shared-canvas, native history or native configur
     nativeHistory: false,
     directories: false,
     models: false,
+    endpointHealth: false,
     environment: false,
     structuredChat: false,
     accounts: false,

@@ -85,6 +85,7 @@ export interface Allowance {
   low_confidence: boolean;
   /** When the client last logged this reading, if it came from its session log rather than an account check. */
   observed_at: number | null;
+  stale?: boolean;
 }
 
 /** 1.2K, 34.5M, 1.1B: tokens at a glance. */

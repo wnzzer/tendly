@@ -83,8 +83,14 @@ pub(crate) async fn options(state: &AppState, profile: &EndpointProfile) -> Opti
     {
         ids.push(model.clone());
     }
+    let key = crate::endpoint_health::Key::new(state, profile);
     let models = ids
         .into_iter()
+        .filter(|id| {
+            let model = profile.model_aliases.get(id).unwrap_or(id);
+            state.endpoint_health.reason(key, Some(model))
+                != Some(crate::endpoint_usability::Reason::ModelUnavailable)
+        })
         .map(|id| {
             let entry = entries.iter().find(|entry| entry.id == id);
             Choice {
@@ -114,6 +120,14 @@ pub(crate) async fn validate(
     providers::validate_effort(effort)?;
     if let Some(model) = model {
         let options = options(state, profile).await;
+        if let Some(reason) = crate::endpoint_usability::health_reason(state, profile, Some(model))
+        {
+            return Err(ApiError::bad(format!(
+                "Endpoint {}: {}.",
+                profile.name,
+                reason.text()
+            )));
+        }
         if !options.models.iter().any(|choice| choice.id == model) {
             let available = options
                 .models

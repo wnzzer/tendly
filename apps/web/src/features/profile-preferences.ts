@@ -25,6 +25,9 @@ const REASONS: Record<EndpointUnusableReason, string> = {
   signed_out: "Signed out",
   quota_exhausted: "Usage limit used up",
   balance_exhausted: "Balance used up",
+  catalog_auth_rejected: "The model catalog rejected its credentials or account",
+  turn_auth_rejected: "Recent turns were rejected for credentials or account access",
+  model_unavailable: "Recent turns could not route to the selected model",
 };
 
 /** Why an endpoint cannot be chosen, untranslated (an i18n key), or "" when it can. */

@@ -34,6 +34,9 @@ pub enum Reason {
     QuotaExhausted,
     /// Its balance query last read zero or less.
     BalanceExhausted,
+    CatalogAuthRejected,
+    TurnAuthRejected,
+    ModelUnavailable,
 }
 
 impl Reason {
@@ -46,6 +49,11 @@ impl Reason {
             Reason::SignedOut => "Its account is signed out",
             Reason::QuotaExhausted => "Its account's usage limit is used up until it resets",
             Reason::BalanceExhausted => "Its balance is used up",
+            Reason::CatalogAuthRejected => "The model catalog rejected its credentials or account",
+            Reason::TurnAuthRejected => {
+                "Recent turns were rejected for credentials or account access"
+            }
+            Reason::ModelUnavailable => "Recent turns could not route to the selected model",
         }
     }
 }
@@ -72,11 +80,13 @@ pub struct Facts {
     pub account: Option<AccountFacts>,
     /// The last balance reading, when it has a balance query.
     pub balance: Option<f64>,
+    pub health: Option<Reason>,
 }
 
 #[derive(Default, Clone)]
 pub struct AccountFacts {
     pub signed_out: bool,
+    pub exhausted: bool,
     /// The highest used percentage among windows that have not reset yet.
     pub used_percent: Option<f64>,
 }
@@ -90,7 +100,7 @@ pub fn judge(profile: &EndpointProfile, facts: &Facts) -> Usability {
         if account.signed_out {
             return Usability(Some(Reason::SignedOut));
         }
-        if account.used_percent.is_some_and(|used| used >= 100.0) {
+        if account.exhausted || account.used_percent.is_some_and(|used| used >= 100.0) {
             return Usability(Some(Reason::QuotaExhausted));
         }
     } else if profile.native_config.is_none() {
@@ -109,7 +119,7 @@ pub fn judge(profile: &EndpointProfile, facts: &Facts) -> Usability {
     if facts.balance.is_some_and(|value| value <= 0.0) {
         return Usability(Some(Reason::BalanceExhausted));
     }
-    Usability(None)
+    Usability(facts.health)
 }
 
 /// A window counts until its reset time has passed; one with no reset time
@@ -140,6 +150,7 @@ fn account_facts(account: &crate::accounts::AccountView) -> AccountFacts {
         });
     AccountFacts {
         signed_out: account.status == "signed_out",
+        exhausted: account.exhausted.is_some(),
         used_percent,
     }
 }
@@ -158,24 +169,67 @@ pub async fn all(
     let axum::Json(accounts) = crate::accounts::list(axum::extract::State(state.clone())).await?;
     let mut judged = HashMap::with_capacity(profiles.len());
     for profile in profiles {
-        let facts = Facts {
+        judged.insert(
+            profile.id,
+            judge_profile(state, profile, &accounts, None).await?,
+        );
+    }
+    Ok(judged)
+}
+
+async fn judge_profile(
+    state: &AppState,
+    profile: &EndpointProfile,
+    accounts: &[crate::accounts::AccountView],
+    model: Option<&str>,
+) -> Result<Usability, ApiError> {
+    Ok(judge(
+        profile,
+        &Facts {
             key_resolves: key_resolves(state, profile.secret_ref.as_deref()),
             account: accounts
                 .iter()
                 .find(|account| account.profile_id == profile.id)
                 .map(account_facts),
             balance: crate::balances::last_value(state, profile.id).await?,
-        };
-        judged.insert(profile.id, judge(profile, &facts));
-    }
-    Ok(judged)
+            health: health_reason(state, profile, model),
+        },
+    ))
+}
+
+/// Ticket model overrides use the same connection, but only the failure
+/// evidence for the model that will actually be sent.
+pub(crate) fn health_reason(
+    state: &AppState,
+    profile: &EndpointProfile,
+    model: Option<&str>,
+) -> Option<Reason> {
+    let model = model
+        .map(|model| {
+            profile
+                .model_aliases
+                .get(model)
+                .map_or(model, String::as_str)
+                .to_owned()
+        })
+        .or_else(|| crate::providers::resolve_model(profile));
+    state.endpoint_health.reason(
+        crate::endpoint_health::Key::new(state, profile),
+        model.as_deref(),
+    )
 }
 
 pub async fn of(state: &AppState, profile: &EndpointProfile) -> Result<Usability, ApiError> {
-    Ok(all(state, std::slice::from_ref(profile))
-        .await?
-        .remove(&profile.id)
-        .unwrap_or(Usability(None)))
+    for_model(state, profile, None).await
+}
+
+pub(crate) async fn for_model(
+    state: &AppState,
+    profile: &EndpointProfile,
+    model: Option<&str>,
+) -> Result<Usability, ApiError> {
+    let axum::Json(accounts) = crate::accounts::list(axum::extract::State(state.clone())).await?;
+    judge_profile(state, profile, &accounts, model).await
 }
 
 /// The profile a create call names, refused with a clear 400 when it is
@@ -184,6 +238,7 @@ pub async fn require(
     state: &AppState,
     id: Option<Uuid>,
     provider: ProviderKind,
+    model: Option<&str>,
 ) -> Result<EndpointProfile, ApiError> {
     let id = id.ok_or_else(|| {
         ApiError::bad(format!(
@@ -202,13 +257,17 @@ pub async fn require(
             provider.label()
         )));
     }
-    refuse_unusable(state, &profile).await?;
+    refuse_unusable(state, &profile, model).await?;
     Ok(profile)
 }
 
 /// A 400 naming why, when the profile cannot start a session now.
-pub async fn refuse_unusable(state: &AppState, profile: &EndpointProfile) -> Result<(), ApiError> {
-    if let Some(reason) = of(state, profile).await?.0 {
+pub async fn refuse_unusable(
+    state: &AppState,
+    profile: &EndpointProfile,
+    model: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(reason) = for_model(state, profile, model).await?.0 {
         return Err(ApiError::bad(format!(
             "Endpoint {} cannot be used: {}. Choose another endpoint, or fix it in Settings → Endpoint profiles.",
             profile.name,
@@ -279,6 +338,7 @@ mod tests {
             account: Some(AccountFacts {
                 signed_out: true,
                 used_percent: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -287,6 +347,7 @@ mod tests {
             account: Some(AccountFacts {
                 signed_out: false,
                 used_percent: Some(100.0),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -295,6 +356,7 @@ mod tests {
             account: Some(AccountFacts {
                 signed_out: false,
                 used_percent: Some(77.0),
+                ..Default::default()
             }),
             ..Default::default()
         };

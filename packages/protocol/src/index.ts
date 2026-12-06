@@ -81,10 +81,11 @@ export interface EndpointProfile {
   /** Why not, when it cannot. */
   reason?: EndpointUnusableReason | null;
   reason_text?: string | null;
+  availability_retry?: boolean;
 }
 
 /** Why an endpoint cannot start a session (endpoint_usability.rs). */
-export type EndpointUnusableReason = "no_key" | "incomplete" | "signed_out" | "quota_exhausted" | "balance_exhausted";
+export type EndpointUnusableReason = "no_key" | "incomplete" | "signed_out" | "quota_exhausted" | "balance_exhausted" | "catalog_auth_rejected" | "turn_auth_rejected" | "model_unavailable";
 
 /** One request header carrying an endpoint's key: `x-api-key: {key}`, `Authorization: Bearer {key}`, `X-Token: {key}`. */
 export interface KeyHeader { name: string; value: string }

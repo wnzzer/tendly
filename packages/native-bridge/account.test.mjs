@@ -158,6 +158,15 @@ test('Claude status line usage keeps official window names and never invents a p
   const cpaLimits = normalizeClaudeLimits({ five_hour: { utilization: 36, resets_at: '2026-09-15T12:00:00Z' }, seven_day: { utilization: 72, resets_at: '2026-09-20T12:00:00Z' } }, 'oauth_usage');
   assert.equal(cpaLimits.primary.used_percent, 36); assert.equal(cpaLimits.primary.resets_at, 1789473600);
   assert.equal(cpaLimits.secondary.used_percent, 72); assert.equal(cpaLimits.secondary.window_kind, 'weekly'); assert.equal(cpaLimits.primary.mapping_basis, undefined);
+  for (const percent of [0, 0.5, 1, 2, 100]) {
+    const limits = normalizeClaudeLimits({
+      seven_day: { utilization: percent },
+      seven_day_opus: { utilization: 100 },
+      seven_day_sonnet: { utilization: 100 },
+    }, 'oauth_usage');
+    assert.equal(limits.primary, undefined);
+    assert.equal(limits.secondary.used_percent, percent);
+  }
 });
 test('Claude usage reads only the local status line capture path beside the account configuration', async () => {
   assert.equal(claudeStatusPath('/fixture/.claude', null), join('/fixture/.claude', 'tendly', 'statusline.json'));
@@ -174,13 +183,14 @@ test('Claude usage reads only the local status line capture path beside the acco
   assert.equal(missing.capabilities.reset_quota, false);
   await mkdir(join(directory, 'tendly'), { recursive: true });
   const capture = join(directory, 'tendly', 'statusline.json');
-  await writeFile(capture, JSON.stringify({ rate_limits: { five_hour: { used_percentage: 42, resets_at: 1900000000 } }, captured_at: 1899000000 }));
+  const now = Math.floor(Date.now() / 1000);
+  await writeFile(capture, JSON.stringify({ rate_limits: { five_hour: { used_percentage: 42, resets_at: now + 3600 } }, captured_at: now - 60 }));
   const available = await executeAccount(usageJob, {});
   assert.equal(available.usage.availability, 'available');
-  assert.equal(available.usage.captured_at, 1899000000);
+  assert.equal(available.usage.captured_at, now - 60);
   assert.equal(available.limits.primary.used_percent, 42);
-  // A capture whose window already reset is stale, not presented as current.
-  await writeFile(capture, JSON.stringify({ rate_limits: { five_hour: { used_percentage: 42, resets_at: 1000 } } }));
+  // Future reset timestamps cannot make an old capture current.
+  await writeFile(capture, JSON.stringify({ rate_limits: { seven_day: { used_percentage: 100, resets_at: now + 86400 } }, captured_at: now - 1860 }));
   assert.equal((await executeAccount(usageJob, {})).usage.availability, 'stale');
   await writeFile(capture, JSON.stringify({ session_id: 'no-limits-reported' }));
   const unreported = await executeAccount(usageJob, {});
@@ -263,7 +273,7 @@ test('a rate-limited query still prefers a usable local capture over an error', 
   await writeFile(join(directory, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-oauth-token' } }), { mode: 0o600 });
   const capturePath = claudeStatusPath(directory, directory);
   await mkdir(join(directory, 'tendly'), { recursive: true });
-  await writeFile(capturePath, JSON.stringify({ captured_at: 1899000000, rate_limits: { five_hour: { used_percentage: 12, resets_at: 4102444800 } } }));
+  await writeFile(capturePath, JSON.stringify({ captured_at: Math.floor(Date.now() / 1000), rate_limits: { five_hour: { used_percentage: 12, resets_at: 4102444800 } } }));
   const originalFetch = globalThis.fetch;
   try {
     globalThis.fetch = async () => new Response('{}', { status: 429 });

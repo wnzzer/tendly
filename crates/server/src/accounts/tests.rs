@@ -29,6 +29,8 @@ impl Fixture {
             watches: crate::file_watch::FileWatches::default(),
             accounts: AccountManager::default(),
             reserve_notices: Default::default(),
+            endpoint_health: Default::default(),
+            model_catalog: crate::model_catalog::catalog_cache(),
             brain_notices: Default::default(),
             security: crate::security::Security::for_test("127.0.0.1:8787".parse().unwrap(), None),
             tailnet: crate::tailscale::Tailnet::disabled(),
@@ -370,6 +372,7 @@ async fn a_paid_for_usage_reading_survives_refreshes_and_restarts() {
             ..Default::default()
         },
         checked_at: "2026-09-15T03:58:00Z".into(),
+        verified: true,
         source: Some("claude_oauth_usage".into()),
     };
     write_usage_cache(&f.state, account.id, &cached);
@@ -1153,6 +1156,7 @@ async fn old_cached_figures_are_marked_stale_and_failures_are_remembered() {
         &CachedUsage {
             limits: agy_view(&account, 40.0, 3600).limits.unwrap(),
             checked_at: "2026-12-02T10:07:00Z".into(),
+            verified: true,
             source: Some("agy_quota".into()),
         },
     );
@@ -1266,4 +1270,62 @@ async fn a_used_up_window_or_a_refused_session_marks_the_account_exhausted() {
 
 fn exhausted_for_test(f: &Fixture, profile: Uuid) -> Option<Exhaustion> {
     exhausted(&f.state, profile)
+}
+
+#[tokio::test]
+async fn only_current_verified_quota_can_block_an_endpoint() {
+    let f = Fixture::new();
+    let account = f.create(ProviderKind::ClaudeCode).await;
+    let profile = f
+        .state
+        .store
+        .get_endpoint_profile(account.profile_id)
+        .unwrap()
+        .unwrap();
+    let now = chrono::Utc::now();
+    let mut cached = CachedUsage {
+        limits: Limits {
+            secondary: Some(LimitWindow {
+                used_percent: 100.0,
+                resets_at: Some(json!((now + chrono::Duration::days(6)).timestamp())),
+                window_kind: Some(WindowKind::Weekly),
+                window_minutes: Some(10080.0),
+                mapping_basis: None,
+            }),
+            ..Default::default()
+        },
+        checked_at: now.to_rfc3339(),
+        source: Some("claude_oauth_usage".into()),
+        verified: false,
+    };
+    let check = async |stale: bool| {
+        let current = view(&f.state, account.id).unwrap();
+        assert_eq!(quota_summary(&current)["stale"], stale);
+        assert_eq!(current.exhausted.is_none(), stale);
+        assert_eq!(
+            reserve_quota(&f.state, profile.id, false).await.is_none(),
+            stale
+        );
+        let usable = crate::endpoint_usability::of(&f.state, &profile)
+            .await
+            .unwrap();
+        assert_eq!(
+            usable.0 == Some(crate::endpoint_usability::Reason::QuotaExhausted),
+            !stale
+        );
+    };
+    write_usage_cache(&f.state, account.id, &cached);
+    check(true).await;
+
+    cached.verified = true;
+    cached.checked_at = (now - chrono::Duration::minutes(31)).to_rfc3339();
+    write_usage_cache(&f.state, account.id, &cached);
+    check(true).await;
+
+    cached.checked_at = now.to_rfc3339();
+    write_usage_cache(&f.state, account.id, &cached);
+    check(false).await;
+
+    note_attempt(&f.state, account.id, account.provider, Err("query failed"));
+    check(true).await;
 }

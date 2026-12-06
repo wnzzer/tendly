@@ -144,6 +144,8 @@ pub struct ChatRuntime {
     busy: AtomicBool,
     last_turn_ended: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     quota_exhausted: AtomicBool,
+    endpoint: Option<(crate::endpoint_health::Key, Option<String>)>,
+    turn_health: Mutex<Option<(Instant, Option<crate::endpoint_health::TurnFailure>)>>,
     approvals: Mutex<std::collections::BTreeMap<String, Value>>,
     /// The process this conversation owns: the bridge, with the native client
     /// beneath it, or the native client itself. Known once it has started.
@@ -419,11 +421,25 @@ impl ChatRuntime {
             busy: AtomicBool::new(false),
             last_turn_ended: Mutex::default(),
             quota_exhausted: AtomicBool::new(false),
+            endpoint: None,
+            turn_health: Mutex::default(),
             approvals: Mutex::default(),
             pid: Mutex::new(None),
             worker: Mutex::default(),
             supervisor: Mutex::default(),
             registered: Instant::now(),
+        }
+    }
+    pub(crate) fn for_endpoint_test(
+        state: &crate::AppState,
+        profile: &tendly_domain::EndpointProfile,
+    ) -> Self {
+        Self {
+            endpoint: Some((
+                crate::endpoint_health::Key::new(state, profile),
+                crate::providers::resolve_model(profile),
+            )),
+            ..Self::for_test()
         }
     }
     /// A registration with a process and no supervisor, for the tests that

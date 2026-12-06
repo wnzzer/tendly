@@ -759,6 +759,11 @@ pub(crate) async fn list(
                 // Whether it can start a session now: a ticket or a spawn on
                 // one that cannot is refused or held (endpoint_usability.rs).
                 if let Some(usability) = judged.get(&profile.id) {
+                    // The catalog fetched above may have just rejected it.
+                    let usability =
+                        crate::endpoint_usability::Usability(usability.0.or_else(|| {
+                            crate::endpoint_usability::health_reason(state, profile, None)
+                        }));
                     let fields = usability.fields();
                     view["usable"] = fields["usable"].clone();
                     view["reason"] = fields["reason"].clone();

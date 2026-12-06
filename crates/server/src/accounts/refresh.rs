@@ -141,6 +141,8 @@ fn has_windows(limits: Option<&Limits>) -> bool {
 /// Whether a check produced current figures.
 pub(super) fn succeeded(plan: Plan, view: &AccountView) -> bool {
     has_windows(view.limits.as_ref())
+        && recent_figures(figures_at(view), Utc::now(), plan)
+        && !unverified_usage(view)
         && view
             .usage
             .as_ref()
@@ -272,9 +274,12 @@ fn window_name(slot: &str, view: &AccountView) -> &'static str {
 }
 
 /// When the figures on a view were read, if it has any.
-fn figures_at(view: &AccountView) -> Option<DateTime<Utc>> {
+pub(super) fn figures_at(view: &AccountView) -> Option<DateTime<Utc>> {
     if !has_windows(view.limits.as_ref()) {
         return None;
+    }
+    if let Some(captured_at) = view.usage.as_ref().and_then(|usage| usage.captured_at) {
+        return DateTime::from_timestamp(captured_at as i64, 0);
     }
     view.usage
         .as_ref()
@@ -304,11 +309,8 @@ pub(super) fn annotate(state: &AppState, id: Uuid, view: &mut AccountView) {
     };
     let automatic = automatic(&crate::preferences::load_blocking(state), id);
     let figures = figures_at(view);
-    let old = figures.is_some_and(|at| (now - at).to_std().unwrap_or_default() > plan.interval * 3);
-    let retained = view
-        .usage
-        .as_ref()
-        .is_some_and(|usage| usage.retained_checked_at.is_some() && usage.availability != "cached");
+    let stale = has_windows(view.limits.as_ref())
+        && (!recent_figures(figures, now, plan) || unverified_usage(view) || refresh.failures > 0);
     let next_check_at = automatic.then(|| {
         if refresh.forced {
             return now;
@@ -329,7 +331,7 @@ pub(super) fn annotate(state: &AppState, id: Uuid, view: &mut AccountView) {
     view.quota_refresh = Some(QuotaRefresh {
         automatic,
         figures_checked_at: figures.map(|at| at.to_rfc3339()),
-        stale: figures.is_some() && (old || retained || refresh.failures > 0),
+        stale,
         last_attempt_at: refresh.last_attempt_at,
         last_success_at: refresh.last_success_at.or(figures),
         next_check_at,
@@ -337,13 +339,21 @@ pub(super) fn annotate(state: &AppState, id: Uuid, view: &mut AccountView) {
         failures: refresh.failures,
     });
     view.exhausted = noted
-        .filter(|noted| noted.resets_at.is_none_or(|at| at > now))
+        .filter(|noted| {
+            noted.resets_at.map_or_else(
+                || recent_figures(Some(noted.noted_at), now, plan),
+                |at| at > now,
+            )
+        })
         .map(|noted| Exhaustion {
             resets_at: noted.resets_at,
             reason: noted.reason,
             noted_at: noted.noted_at,
         })
         .or_else(|| {
+            if stale {
+                return None;
+            }
             let (resets_at, slot) = used_up(view.limits.as_ref(), now)?;
             Some(Exhaustion {
                 resets_at: Some(resets_at),
@@ -599,9 +609,31 @@ pub fn spawn_refresher(state: AppState) {
 
 /// Figures become unknown for dispatch after two intervals without a reading.
 pub fn quota_figures_fresh(account: &AccountView) -> bool {
-    plan(account.provider).is_some_and(|plan| {
-        figures_at(account)
-            .is_some_and(|at| (Utc::now() - at).to_std().unwrap_or_default() <= plan.interval * 2)
+    figures_at(account).is_some()
+        && account
+            .quota_refresh
+            .as_ref()
+            .is_some_and(|refresh| !refresh.stale)
+}
+
+pub(crate) fn quota_observation_fresh(provider: ProviderKind, observed_at: i64) -> bool {
+    plan(provider).is_some_and(|plan| {
+        recent_figures(DateTime::from_timestamp(observed_at, 0), Utc::now(), plan)
+    })
+}
+
+fn recent_figures(at: Option<DateTime<Utc>>, now: DateTime<Utc>, plan: Plan) -> bool {
+    at.and_then(|at| (now - at).to_std().ok())
+        .is_some_and(|age| age <= plan.interval * 2)
+}
+
+fn unverified_usage(account: &AccountView) -> bool {
+    account.usage.as_ref().is_some_and(|usage| {
+        usage.availability == "stale"
+            || (usage.source.as_deref() == Some("status_line_capture")
+                && usage.availability == "available"
+                && usage.captured_at.is_none())
+            || (usage.retained_checked_at.is_some() && usage.availability != "cached")
     })
 }
 
@@ -650,7 +682,7 @@ pub async fn reserve_quota(
     quota_figures_fresh(&checked).then(|| quota_windows(&checked))
 }
 
-fn quota_windows(account: &AccountView) -> Vec<crate::quota_reserve::Window> {
+pub(crate) fn quota_windows(account: &AccountView) -> Vec<crate::quota_reserve::Window> {
     let now = Utc::now();
     let mut windows = Vec::new();
     if let Some(limits) = account.limits.as_ref() {

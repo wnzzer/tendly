@@ -18,6 +18,8 @@ pub(super) struct AppState {
     pub(super) chat_fixture: Option<PathBuf>,
     pub(super) chats: conversations::ChatManager,
     pub(super) watches: file_watch::FileWatches,
+    pub(super) model_catalog: Arc<model_catalog::Revalidating<model_catalog::ModelCatalog>>,
+    pub(super) endpoint_health: endpoint_health::Health,
     pub(super) reserve_notices: crate::quota_reserve::Notices,
     pub(super) brain_notices: crate::scheduler::BrainNotices,
     pub(super) accounts: accounts::AccountManager,

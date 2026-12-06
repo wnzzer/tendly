@@ -28,6 +28,7 @@ mod conversations;
 mod daemon;
 mod directories;
 mod embedded;
+mod endpoint_health;
 mod endpoint_usability;
 mod environment;
 mod file_routes;
@@ -387,6 +388,8 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         chats: conversations::ChatManager::default(),
         watches: file_watch::FileWatches::default(),
         accounts: accounts::AccountManager::new(),
+        model_catalog: model_catalog::catalog_cache(),
+        endpoint_health: Default::default(),
         reserve_notices: Default::default(),
         brain_notices: Default::default(),
         state_dir,
@@ -607,7 +610,7 @@ fn compressible(
 
 async fn health() -> Json<Value> {
     Json(
-        json!({"ok":true,"service":"tendly-server","platform":env::consts::OS,"mode":"trusted-single-user","api_version":2,"capabilities":["shared_canvas","native_configurations","native_history","host_directories","endpoint_models","model_probe",
+        json!({"ok":true,"service":"tendly-server","platform":env::consts::OS,"mode":"trusted-single-user","api_version":2,"capabilities":["shared_canvas","native_configurations","native_history","host_directories","endpoint_models","endpoint_health","model_probe",
             "model_probe_plan","session_environment","structured_chat","official_accounts","session_configuration","session_archive","account_import_native","agent_clients","ephemeral_sessions","session_model","workspace_file_search","session_terminal_escape","stored_secrets","custom_balances","agent_tools","self_update","resource_monitoring","tailnet","peers","host_roots","brain_client_switch"],"instance_label":env::var("TENDLY_INSTANCE_LABEL").ok(),"version":env!("CARGO_PKG_VERSION")}),
     )
 }

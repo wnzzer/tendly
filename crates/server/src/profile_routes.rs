@@ -115,6 +115,34 @@ pub(super) async fn discover_profile_models(
         .map(Json)
 }
 
+async fn refresh_profile_models(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<model_catalog::ModelCatalog>> {
+    let profile = db(&state, move |s| s.get_endpoint_profile(id))
+        .await?
+        .ok_or_else(|| ApiError::missing("Profile"))?;
+    model_catalog::refresh(&state, &profile).await.map(Json)
+}
+
+async fn retry_availability(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    let profile = db(&state, move |s| s.get_endpoint_profile(id))
+        .await?
+        .ok_or_else(|| ApiError::missing("Profile"))?;
+    let key = crate::endpoint_health::Key::new(&state, &profile);
+    state.endpoint_health.retry_turns(key);
+    crate::scheduler::wake();
+    if state.endpoint_health.reason(key, None)
+        == Some(crate::endpoint_usability::Reason::CatalogAuthRejected)
+    {
+        model_catalog::refresh(&state, &profile).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn ticket_model_options(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -122,8 +150,20 @@ async fn ticket_model_options(
     let profile = db(&state, move |s| s.get_endpoint_profile(id))
         .await?
         .ok_or_else(|| ApiError::missing("Profile"))?;
-    let profile = crate::endpoint_usability::require(&state, Some(id), profile.provider).await?;
-    Ok(Json(crate::ticket_models::options(&state, &profile).await))
+    use crate::endpoint_usability::Reason;
+    let unavailable = crate::endpoint_usability::of(&state, &profile).await?.0;
+    if let Some(reason) = unavailable.filter(|reason| *reason != Reason::ModelUnavailable) {
+        return Err(ApiError::bad(reason.text()));
+    }
+    let options = crate::ticket_models::options(&state, &profile).await;
+    if let Some(reason) = crate::endpoint_usability::of(&state, &profile)
+        .await?
+        .0
+        .filter(|reason| *reason != Reason::ModelUnavailable)
+    {
+        return Err(ApiError::bad(reason.text()));
+    }
+    Ok(Json(options))
 }
 
 /// Every profile, each with whether it can start a session now (`usable`)
@@ -143,6 +183,11 @@ pub(super) async fn list_profiles(State(state): State<AppState>) -> Result<Json<
         }
         view["quota_reserve"] =
             json!(crate::quota_reserve::assess(&state, &profile, &settings, false).await?);
+        view["availability_retry"] = json!(
+            state
+                .endpoint_health
+                .has_rejection(crate::endpoint_health::Key::new(&state, &profile))
+        );
         views.push(view);
     }
     Ok(Json(views))
@@ -332,7 +377,11 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route(
             "/api/endpoint-profiles/{id}/models",
-            get(discover_profile_models),
+            get(discover_profile_models).post(refresh_profile_models),
+        )
+        .route(
+            "/api/endpoint-profiles/{id}/availability/retry",
+            post(retry_availability),
         )
         .route(
             "/api/endpoint-profiles/import-native",

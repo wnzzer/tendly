@@ -23,6 +23,7 @@ import { SLOTS, followingRows, setSlot, slotState, slotSummary, type SlotVariabl
 import { effortLabel, modelEfforts } from "./reasoning-effort";
 import { useI18n } from "../i18n";
 import { backendCapabilities } from "./backend-capabilities";
+import { unusableReason } from "./profile-preferences";
 import ModalDialog from "./ModalDialog.vue";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -63,7 +64,8 @@ const editingNative = computed(() => editingProfile.value?.native_config);
 const editingManaged = computed(() => editingNative.value?.source_id.startsWith("account:"));
 const formVisible = ref(true),
   busy = ref(false),
-  discovering = ref(false);
+  discovering = ref(false),
+  retrying = ref(false);
 const error = ref(""),
   modelError = ref("");
 const models = ref<ModelCatalog>(),
@@ -506,15 +508,31 @@ async function discover() {
   const revision = ++discoveryRevision;
   discovering.value = true;
   modelError.value = "";
-  // Model discovery is not a child-process launch: never send draft environment
-  // values or secret references to that endpoint.
+  const stored = backendCapabilities.endpointHealth && !changed.value ? editing.value : undefined;
   try {
-    const result = await request<ModelCatalog>("/endpoint-profiles/discover-models", json("POST", payload(false)));
+    const result = stored
+      ? await request<ModelCatalog>(`/endpoint-profiles/${encodeURIComponent(stored)}/models`, { method: "POST" })
+      : await request<ModelCatalog>("/endpoint-profiles/discover-models", json("POST", payload(false)));
     if (revision === discoveryRevision) models.value = result;
   } catch (cause) {
     if (revision === discoveryRevision) modelError.value = errorMessage(cause);
   } finally {
     if (revision === discoveryRevision) discovering.value = false;
+    if (stored) emit("changed");
+  }
+}
+async function retryAvailability() {
+  const id = editing.value;
+  if (!id || changed.value || retrying.value) return;
+  retrying.value = true;
+  error.value = "";
+  try {
+    await request(`/endpoint-profiles/${encodeURIComponent(id)}/availability/retry`, { method: "POST" });
+  } catch (cause) {
+    if (editing.value === id) error.value = errorMessage(cause);
+  } finally {
+    retrying.value = false;
+    emit("changed");
   }
 }
 /**
@@ -970,6 +988,14 @@ onBeforeUnmount(() => {
             </header>
             <template v-if="editing">
               <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
+              <div v-if="backendCapabilities.endpointHealth && editingProfile?.availability_retry" class="setting-row">
+                <span class="setting-label" role="status">{{
+                  t(unusableReason(editingProfile) || "Recent turns could not route to one or more models")
+                }}</span>
+                <button type="button" class="small-button" :disabled="retrying || changed" @click="retryAvailability">
+                  {{ t("Retry availability") }}
+                </button>
+              </div>
               <div v-if="deleteId" class="confirmation-bar">
                 {{
                   t(
