@@ -1,7 +1,8 @@
 name: Check
 on:
-  # Branches only on push: a release tag calls this itself (release.yml), and
-  # publishes only once it passes.
+  # Branches only on push: a release tag reuses the successful run on main for
+  # the same commit, or calls this itself as a fallback (release.yml), and
+  # publishes only once a Check has passed.
   push:
     branches: ['**']
   pull_request:

@@ -18,9 +18,97 @@ permissions:
   contents: read
 
 jobs:
-  # The gate runs alongside builds for tags and manual validation.
+  # A tag normally points at a commit whose Check already ran on main. Reuse
+  # that result instead of running the same three-platform matrix again, which
+  # costs minutes and another chance at a flaky test. Only a successful push
+  # Check on main for exactly this commit, with every platform job green,
+  # counts. A Check still running is waited for (a bounded time). Anything
+  # else — none, failed, cancelled, a lookup error — leaves `reuse` false and
+  # the full `check` job below runs as the gate. Manual runs never reuse: they
+  # exist to exercise the whole pipeline.
+  gate:
+    name: main Check
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      reuse: ${{ steps.main-check.outputs.reuse }}
+    steps:
+      - id: main-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          reuse=false
+          # Check takes about 5 minutes; the atomic tag + main push starts both
+          # at once, so a run that exists is worth waiting for.
+          deadline=$((SECONDS + 15 * 60))
+          # Time for a Check run that has not shown up in the API yet.
+          grace=$((SECONDS + 90))
+          required='["test (ubuntu-latest)","test (macos-latest)","test (windows-latest)"]'
+          runs_url="repos/${REPO}/actions/workflows/check.yml/runs?head_sha=${SHA}&event=push&branch=main&per_page=100"
+          while :; do
+            if ! runs=$(gh api "$runs_url"); then
+              echo "::warning::Could not list Check runs; running the full gate."
+              break
+            fi
+            # Newest successful push run on main for this exact commit.
+            run_id=$(jq -r '
+              [.workflow_runs[]
+                | select(.head_sha == env.SHA and .head_branch == "main"
+                         and .event == "push" and .conclusion == "success")]
+              | sort_by(.created_at) | last | .id // empty' <<<"$runs")
+            if [ -n "$run_id" ]; then
+              if ! jobs=$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100"); then
+                echo "::warning::Could not list jobs of Check run ${run_id}; running the full gate."
+                break
+              fi
+              # Every job of the run succeeded and every required platform is there.
+              if jq -e --argjson required "$required" '
+                  (.jobs | length) > 0
+                  and all(.jobs[]; .conclusion == "success")
+                  and ([.jobs[].name] as $names | all($required[]; . as $r | $names | index($r)))
+                ' <<<"$jobs" >/dev/null; then
+                reuse=true
+                echo "Reusing successful main Check run ${run_id} for ${SHA}."
+              else
+                echo "Check run ${run_id} lacks a successful job on every platform; running the full gate."
+              fi
+              break
+            fi
+            pending=$(jq '[.workflow_runs[] | select(.status != "completed")] | length' <<<"$runs")
+            total=$(jq '.workflow_runs | length' <<<"$runs")
+            if [ "$pending" -gt 0 ] && [ "$SECONDS" -lt "$deadline" ]; then
+              echo "Check on main for ${SHA} is still running; waiting."
+              sleep 20
+              continue
+            fi
+            if [ "$total" -eq 0 ] && [ "$SECONDS" -lt "$grace" ]; then
+              echo "No Check run for ${SHA} yet; waiting briefly."
+              sleep 10
+              continue
+            fi
+            echo "No successful main Check for ${SHA} (runs: ${total}, running: ${pending}); running the full gate."
+            break
+          done
+          echo "reuse=${reuse}" >> "$GITHUB_OUTPUT"
+
+  # The full gate runs alongside builds for manual validation and for tags
+  # whose commit has no successful Check on main. `!cancelled()` lets it run
+  # when `gate` was skipped (manual runs) or failed; it stays off only when
+  # `gate` positively reported a reusable result.
   check:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: [gate]
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name == 'workflow_dispatch'
+        || (github.ref_type == 'tag' && needs.gate.outputs.reuse != 'true')
+      ) }}
     uses: ./.github/workflows/check.yml
 
   build:
@@ -156,8 +244,18 @@ jobs:
 
   npm:
     name: npm
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-    needs: [check, build]
+    # Both paths are explicit: the full Check passed, or `gate` found a
+    # successful main Check for this commit. A skipped or failed `check` with
+    # no positive reuse result never publishes.
+    if: >-
+      ${{ !cancelled()
+      && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+      && needs.build.result == 'success'
+      && (
+        needs.check.result == 'success'
+        || (needs.gate.result == 'success' && needs.gate.outputs.reuse == 'true')
+      ) }}
+    needs: [gate, check, build]
     # Runs on workflow_dispatch too, publishing nothing. Putting a package on
     # the registry cannot be undone — unpublishing is allowed only briefly and
     # burns the version number for good — so the job that does it should have
@@ -260,8 +358,15 @@ jobs:
           publish_package "${packages[main_index]}"
 
   publish:
-    needs: [check, build]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [gate, check, build]
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push' && github.ref_type == 'tag'
+      && needs.build.result == 'success'
+      && (
+        needs.check.result == 'success'
+        || (needs.gate.result == 'success' && needs.gate.outputs.reuse == 'true')
+      ) }}
     permissions:
       contents: write
     runs-on: ubuntu-latest

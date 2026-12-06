@@ -235,3 +235,16 @@ Windows 各步中位数：`cargo test` 1.95、`pnpm test` 0.78、`cargo clippy` 
 | Check Windows | — | 0.5/22/0 | — | 0.5/0/0 | — | — |
 | npm | — | — | — | — | 24.5/5/4 | — |
 | GitHub Release | — | — | — | — | — | 8/—/— |
+
+### 发版复用 main 上的 Check
+
+此前 tag 触发的 Release 会在三平台把 Check 重跑一遍作为闸门，约 8 分钟，也多一次撞上 macOS 偶发测试的机会（0.1.150、0.1.151 都是 main 的 Check 全绿，Release 闸门却因 macOS 偶发测试失败而需要重跑）。现在 `release.yml` 新增轻量的 `gate`（显示名 `main Check`）job，用内置 `GITHUB_TOKEN`（只读 `actions` 和 `contents`）查 GitHub API：
+
+- 找 `check.yml` 在 **同一 SHA、push 事件、`main` 分支**上的 run，取最近一次 `conclusion == success` 的，并要求它的 jobs 全部成功且 ubuntu、macOS、Windows 三个平台都在。满足就输出 `reuse=true`，完整的 `check` job 不再运行。
+- run 还在排队或运行：每 20 秒轮询一次，最多等 15 分钟。run 尚未出现（原子推送刚触发）：再多等约 90 秒。
+- 其余情况（没有 run、失败、取消、缺平台、超时、API 报错、`gate` job 本身失败）一律回退：`reuse` 不为 `true`，`check` 照旧运行完整闸门。
+- `workflow_dispatch` 不复用，行为不变；分支 push 的缓存预热也不涉及这些 job。
+- `npm` 和 `publish` 的条件改为：构建全部成功，并且（`check` 成功，或 `gate` 成功且 `reuse == true`）。两条路径都不会在未验证时发布；产物、签名、发包顺序不变。
+
+下次发版时需要实际观察：`gate` 日志是否写出 `Reusing successful main Check run …`，`check` 是否显示为 skipped，`npm` 和 `publish` 是否照常启动。
+
