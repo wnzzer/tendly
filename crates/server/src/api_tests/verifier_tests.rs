@@ -1223,8 +1223,7 @@ async fn a_requested_review_survives_reopening_sqlite_and_is_consumed_once() {
     let first = review_rounds(&f, reviewer)[0];
     let result = pass_review(&f, reviewer, first, "Passed with a follow-up pending").await;
     assert_eq!(result["isError"], false, "{result}");
-    f.state.chats.shutdown().await;
-    f.state.store = Arc::new(Store::open(&database).unwrap());
+    f.reopen_chat_store(&database).await;
     let reopened = f.state.store.ticket(id).unwrap().unwrap();
     assert_eq!(reopened.acceptance[0].status, AcceptanceStatus::Pending);
     assert!(
@@ -1282,8 +1281,7 @@ async fn review_backoff_survives_reopening_sqlite_and_recheck_clears_it() {
     assert_eq!(failed.failures, 1);
     assert!(failed.retry_at.unwrap() > chrono::Utc::now());
 
-    f.state.chats.shutdown().await;
-    f.state.store = Arc::new(Store::open(&database).unwrap());
+    f.reopen_chat_store(&database).await;
     let reopened = f.state.store.ticket(id).unwrap().unwrap();
     assert_eq!(reopened.acceptance[0].review_retry.as_ref(), Some(retry));
     age_review_retry(&f, id);

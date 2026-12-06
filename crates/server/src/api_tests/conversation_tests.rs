@@ -1776,22 +1776,11 @@ async fn queued_message_across_restart() -> (Fixture, SessionId) {
     .unwrap();
     assert_eq!(result["delivery"], "queued");
 
-    fixture.state.chats.stop(id).await.unwrap();
-    // The supervisor persists the final session status after the client exits.
-    // Wait for that write before reopening the database as a new process would.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let session = fixture.state.store.get_session(id).unwrap().unwrap();
-            if matches!(session.status, tendly_domain::SessionStatus::Stopped) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("fixture session did not stop");
-    fixture.state.chats = conversations::ChatManager::default();
-    fixture.state.store = Arc::new(Store::open(&database).unwrap());
+    fixture.reopen_chat_store(&database).await;
+    assert!(matches!(
+        fixture.state.store.get_session(id).unwrap().unwrap().status,
+        SessionStatus::Stopped
+    ));
     (fixture, id)
 }
 

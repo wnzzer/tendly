@@ -119,6 +119,17 @@ impl Fixture {
         router(self.state.clone())
     }
 
+    async fn reopen_chat_store(&mut self, database: &std::path::Path) {
+        self.state.chats.shutdown_and_join().await;
+        self.state.chats = conversations::ChatManager::default();
+        let old_store = std::mem::replace(
+            &mut self.state.store,
+            Arc::new(Store::open(":memory:").unwrap()),
+        );
+        drop(Arc::into_inner(old_store).expect("fixture tasks still hold the old store"));
+        self.state.store = Arc::new(Store::open(database).unwrap());
+    }
+
     /// An endpoint profile that can start a session of this client
     /// (endpoint_usability.rs): it carries an environment of its own, so it is
     /// not a blank home. There is no default endpoint; every session names one.

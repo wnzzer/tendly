@@ -457,6 +457,38 @@ fn legacy_database_upgrades_without_data_loss() {
 }
 
 #[test]
+fn reopening_a_wal_store_waits_for_an_active_writer() {
+    use std::{sync::Barrier, thread, time::Duration};
+
+    let fixture = TempProfileDatabase::new();
+    let writer = Store::open(&fixture.path).unwrap();
+    let mut connection = writer.connection.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let id = Uuid::new_v4();
+    tx.execute(
+        "INSERT INTO workspaces (id, name, root_path, created_at) VALUES (?1, 'Writer', '/fixture', ?2)",
+        params![id.to_string(), Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+
+    let opening = Barrier::new(2);
+    let reopened = thread::scope(|scope| {
+        let open = scope.spawn(|| {
+            opening.wait();
+            Store::open(&fixture.path)
+        });
+        opening.wait();
+        // Give the second connection time to try opening while the write lock is held.
+        thread::sleep(Duration::from_millis(250));
+        tx.commit().unwrap();
+        open.join().unwrap().unwrap()
+    });
+    assert_eq!(reopened.get_workspace(id).unwrap().unwrap().name, "Writer");
+}
+
+#[test]
 fn native_history_import_is_idempotent_and_survives_database_reopen() {
     let directory = std::env::temp_dir().join(format!("ad-native-history-{}", Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();

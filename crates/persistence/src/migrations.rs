@@ -191,11 +191,13 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        // Migrations always write. Take the write lock before reading the schema
+        // so SQLite can wait for a competing writer instead of upgrading a snapshot.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let tx = connection.transaction()?;
         tx.execute_batch(include_str!("../../../migrations/0001_metadata.sql"))?;
         if version < 2 {
             tx.execute_batch(include_str!("../../../migrations/0002_endpoint_models.sql"))?;
