@@ -1197,6 +1197,16 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         decisions.sort_by_key(|item| !approval(item));
         let checks: Vec<_> = checks.into_iter().map(|(_, notice)| notice).collect();
         let (decision_count, progress_count) = (decisions.len(), progress.len());
+        // What a question offers (replies, a command, an automatic check) goes with it.
+        for item in decisions.iter_mut() {
+            let id = item.report.id;
+            if item.report.question.is_some()
+                && let Some(ask) = db(state, move |store| store.report_ask(id)).await?
+                && let Some(question) = item.report.question.as_mut()
+            {
+                question.push_str(&crate::report_asks::brain_note(&ask));
+            }
+        }
         let mut message = reports_message_with_failures(&decisions, &checks);
         for notice in &lifecycle {
             append_line(&mut message, &notice.text);

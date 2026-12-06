@@ -143,7 +143,17 @@ function begin(text){
       return;
     }
     case 'mode-change':send({type:'system',subtype:'status',permissionMode:'acceptEdits'});done();return;
-    default:
+    default:{
+      // `tendly-call {"name":…,"arguments":…}` calls one of Tendly's tools as
+      // this session, the way the real client does through its MCP server.
+      const call=/tendly-call (\{.*\})\s*$/m.exec(text);
+      if(call&&process.env.TENDLY_URL){
+        fetch(process.env.TENDLY_URL.replace(/\/$/,'')+'/api/agent/call',{method:'POST',headers:{'content-type':'application/json','x-tendly-client':'agent',authorization:'Bearer '+process.env.TENDLY_AGENT_TOKEN},body:call[1]})
+          .then(response=>response.text()).catch(error=>String(error))
+          .then(body=>{reply('tendly-call: '+body.slice(0,400));result();});
+        return;
+      }
+    }
       if(text.startsWith('stream:')){
         const pieces=Number(text.slice(7))||200,id='msg-'+turn;let sent=0;
         send({type:'stream_event',event:{type:'message_start',message:{id}}});

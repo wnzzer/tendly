@@ -90,6 +90,14 @@ test("what a ticket needs from the person follows its stage and its last report"
     kind: "question",
     text: "Which key?",
   });
+  // Once answered (by the person, the brain or its automatic check) the worker goes on: nothing to do.
+  const answered = {
+    ...report("waiting", "Stuck", "Push?"),
+    ask: { report_id: 1, options: [], answer: { by: "auto", text: "", at: "" } },
+  };
+  assert.equal(ticketAttention(ticket("A", "running", { last_report: answered })), undefined);
+  const watching = { ...report("waiting", "Stuck", "Push?"), ask: { report_id: 1, options: ["Done"], answer: null } };
+  assert.equal(ticketAttention(ticket("A", "running", { last_report: watching })).kind, "question");
   assert.equal(ticketAttention(ticket("A", "running", { activity: "waiting_for_approval" })).kind, "approval");
   assert.equal(ticketAttention(ticket("A", "running", { last_report: report("failed", "No") })).kind, "stuck");
   // A worker out of quota is held up, whatever it said last.

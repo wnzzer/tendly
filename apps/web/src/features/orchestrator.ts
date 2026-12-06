@@ -78,8 +78,37 @@ export interface Report {
   summary: string;
   detail?: string | null;
   question?: string | null;
+  /** What a question offers beyond its text, and who answered it (only on a question). */
+  ask?: ReportAsk | null;
   created_at: string;
 }
+
+/** A worker's question made quick to answer (see docs/agent-tools.md, tendly_report). */
+export interface ReportAsk {
+  report_id: number;
+  /** Replies the person sends with one click. */
+  options: string[];
+  /** One command the person is asked to run; shown with a copy button. */
+  command?: string | null;
+  /** A read-only check Tendly runs; when it succeeds the worker goes on by itself. */
+  check?: {
+    run: string;
+    expect?: string | null;
+    every_seconds: number;
+    until: string;
+    status: "watching" | "met" | "expired" | "stopped";
+    runs: number;
+    next_at?: string | null;
+    last_at?: string | null;
+    last_output?: string | null;
+  } | null;
+  /** Who answered: the person, the brain, or the check (`auto`). */
+  answer?: { by: "person" | "brain" | "auto"; text: string; at: string } | null;
+}
+
+/** A question someone (the person, the brain or its check) already answered: the worker goes on. */
+export const questionAnswered = (report: Report | null | undefined) =>
+  report?.state === "waiting" && !!report.ask?.answer;
 
 /** What stopped a ticket's worker (see docs/super-agent.md, "Worker 中断"). */
 export type StallKind = "quota" | "rate_limit" | "auth" | "failed" | "exited";
@@ -649,7 +678,8 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.stage !== "running") return undefined;
   if (ticket.stall) return { kind: "stuck", text: ticket.stall.reason };
   if (ticket.quota_exhausted) return { kind: "stuck", text: report?.summary ?? "" };
-  if (report?.state === "waiting") return { kind: "question", text: report.question ?? report.summary };
+  if (report?.state === "waiting" && !questionAnswered(report))
+    return { kind: "question", text: report.question ?? report.summary };
   if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
   if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };
   if (ticket.watchdog_warning) return { kind: "watchdog", text: ticket.watchdog_warning };

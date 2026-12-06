@@ -298,8 +298,14 @@ fn upgrades_both_orders_of_0037_and_0038_without_rewriting_deliveries() {
                 connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                38,
+                crate::migrations::SCHEMA_VERSION,
             );
+            // A question's extras have their table whichever way the database came.
+            connection
+                .query_row("SELECT count(*) FROM report_asks", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
         }
     }
 }

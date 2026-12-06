@@ -60,8 +60,9 @@ const REPORTS_LIMIT: usize = 200;
 pub const WORKER_INSTRUCTIONS: &str = "\
 You are a worker in work Tendly supervises: you were given one piece of it, and the person (and a coordinating session) follow it through your reports, not through your replies.
 
-- Call tendly_report whenever how your work stands changes, and always before you end a turn. Use `progress` for news along the way; `ready` when it is done and ready for review, saying what changed and how you checked it; `waiting` with a `question` when you need the person's answer to go on; `blocked` when you cannot go on without something you do not have; `failed` when you tried and could not do it; `no_action` when there was nothing to do.
+- Call tendly_report whenever how your work stands changes, and always before you end a turn. Use `progress` for news along the way; `ready` when it is done and ready for review, saying what changed and how you checked it; `waiting` with a `question` when you need the person's answer to go on (see below); `blocked` when you cannot go on without something you do not have; `failed` when you tried and could not do it; `no_action` when there was nothing to do.
 - Keep `summary` to a sentence or two. Put the rest (files, commands you ran and their results) in `detail`.
+- Make a question quick to answer. Keep `question` short and self-contained. For a choice, add `options` (e.g. [\"A\", \"B\"]): the person answers with one click. When you need them to run a command, put exactly that command in `command`: they get a copy button. When you are only waiting for them to do something outside that you can detect read-only (a pushed tag, a published release, a finished CI run), add `check` with a read-only git or gh command (and `expect`, if the exit code alone does not tell): Tendly runs it in your checkout and tells you when it succeeds, so the person need not come back. Then end your turn; do not poll yourself.
 - Do only the work you were given. Work you find outside it goes in a report, not into your changes.
 - Your first message carries the workspace brief and the decisions recorded for this work. tendly_note with action=list lists the full records; you cannot write notes.
 - tendly_status tells you your directory and branch. Work only in that checkout. Do not switch branches, create worktrees, or change the user's main checkout. In your isolated worktree you may cherry-pick, commit and rebase local commits.
@@ -80,7 +81,7 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - Keep replies short. The person sees the tickets and reports in their own rows; do not repeat them, say what you decided and why.
 - You have no workspace of your own. Discover the registered repositories with tendly_list workspaces. Set workspace (name or id) on each ticket and each requirement-level command or file check. Omit it only when exactly one workspace exists. Use a ticket id to depend on a ticket in another requirement you own.
 - tendly_status shows your session and the scheduler’s total worker slots and endpoint caps.
-- tendly_session follows sessions you started: their results and reports, and a message to one of them.
+- tendly_session follows sessions you started: their results and reports, and a message to one of them. A worker's question that the person already settled in this conversation (a mechanical one) you may answer with a message to its ticket; the row shows that you answered it, and what you said. A question with an automatic check needs no answer: Tendly goes on by itself when the check succeeds.
 - Use the target_ref supplied with a message, and the refs in the ledger and inbox. For an exact object, use tendly_ticket with action object. Send to a worker by ticket ref so that a restart preserves the message.
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
 - When a worker stops by itself (its endpoint ran out of quota, limited the rate or refused it, or its client failed or exited), Tendly reports its ticket blocked with the reason, and starts nothing new on an endpoint out of quota until it resets. To go on, tendly_ticket restart moves the ticket to another provider or endpoint_id in the same worktree; do not cancel it and plan it again.
@@ -171,7 +172,7 @@ pub async fn role_of(state: &AppState, caller: Caller) -> Result<Option<AgentRol
 }
 
 fn report_tool() -> Value {
-    tool(
+    let mut tool = tool(
         "tendly_report",
         "Say how your work stands. Call it whenever that changes, and before you end a turn.",
         json!({
@@ -197,7 +198,15 @@ fn report_tool() -> Value {
             "required": ["state", "summary"],
             "additionalProperties": false
         }),
-    )
+    );
+    if let (Some(properties), Value::Object(extras)) = (
+        tool.pointer_mut("/inputSchema/properties")
+            .and_then(Value::as_object_mut),
+        crate::report_asks::schema_properties(),
+    ) {
+        properties.extend(extras);
+    }
+    tool
 }
 
 fn bounded<'a>(arguments: &'a Value, key: &str, limit: usize) -> Result<Option<&'a str>, ApiError> {
@@ -237,6 +246,7 @@ pub async fn report(
     if question.is_some() && report_state != ReportState::Waiting {
         return Err(ApiError::bad("A question goes with state waiting"));
     }
+    let ask = crate::report_asks::parse(arguments, question.is_some())?;
     let (summary, detail, question) = (
         summary.to_owned(),
         detail.map(str::to_owned),
@@ -280,6 +290,9 @@ pub async fn report(
         )
     })
     .await?;
+    if stored.question.is_some() {
+        crate::report_asks::store(state, stored.id, session, ask).await?;
+    }
     crate::scheduler::reported(state, session, report_state).await?;
     let reference = tendly_domain::Ref::report(stored.id);
     let event = db(state, {
