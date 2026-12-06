@@ -286,6 +286,7 @@ pub(super) async fn handle_event(
         Some("turn") => match event["status"].as_str() {
             Some("running") => {
                 runtime.quota_exhausted.store(false, Ordering::Release);
+                *runtime.turn_health.lock().unwrap() = Some((Instant::now(), None));
                 runtime.busy.store(true, Ordering::Release);
                 crate::agent_roles::turn_started(runtime);
             }
@@ -297,6 +298,18 @@ pub(super) async fn handle_event(
                 // Commit the terminal event before the runtime appears idle.
                 // A watchdog scan can otherwise see a dangling turn during completion.
                 persist(state, id, event.clone()).await?;
+                let evidence = runtime.turn_health.lock().unwrap().take();
+                if let (Some((key, model)), Some((started, failure))) =
+                    (&runtime.endpoint, evidence)
+                {
+                    state.endpoint_health.turn(
+                        *key,
+                        model.as_deref(),
+                        started,
+                        status == "completed",
+                        (status == "failed").then_some(failure).flatten(),
+                    );
+                }
                 runtime.busy.store(false, Ordering::Release);
                 crate::agent_roles::turn_ended(state, id, runtime, status).await;
                 crate::scheduler::wake();
@@ -304,13 +317,6 @@ pub(super) async fn handle_event(
             }
             _ => return Err(ApiError::bad("Invalid turn state")),
         },
-        Some("error")
-            if event["message"]
-                .as_str()
-                .is_some_and(crate::orchestrator::quota_error) =>
-        {
-            runtime.quota_exhausted.store(true, Ordering::Release);
-        }
         Some("approval") => {
             let request = event["id"]
                 .as_str()
@@ -387,6 +393,14 @@ pub(super) async fn handle_event(
         // and has it checked again at once (accounts/refresh.rs).
         Some("error") => {
             if let Some(message) = event["message"].as_str() {
+                if crate::orchestrator::quota_error(message) {
+                    runtime.quota_exhausted.store(true, Ordering::Release);
+                }
+                if let Some(failure) = crate::endpoint_health::turn_failure(message)
+                    && let Some((_, first)) = runtime.turn_health.lock().unwrap().as_mut()
+                {
+                    first.get_or_insert(failure);
+                }
                 crate::accounts::note_session_error(state, id, message).await;
             }
         }

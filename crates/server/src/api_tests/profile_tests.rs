@@ -1247,3 +1247,149 @@ async fn preferences_from_0_1_114_still_parse_beside_per_account_auto_refresh() 
     assert_eq!(prefs["official_auto_refresh"], true);
     assert_eq!(prefs["auto_refresh_accounts"], json!([account]));
 }
+
+#[tokio::test]
+async fn saved_model_catalog_auth_results_change_availability() {
+    let reply = Arc::new(std::sync::Mutex::new((
+        StatusCode::BAD_REQUEST,
+        "unsupported model list",
+    )));
+    let upstream = Router::new().route(
+        "/v1/models",
+        get({
+            let reply = reply.clone();
+            move || {
+                let reply = reply.clone();
+                async move { *reply.lock().unwrap() }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let id = f.endpoint("claude_code");
+    let path = format!("/api/endpoint-profiles/{id}");
+    let (_, updated) = call(f.app(), "PATCH", &path, json!({"endpoint_url":url})).await;
+    assert_eq!(updated["endpoint_url"], url);
+    let models = format!("{path}/models");
+    let listed = async || {
+        let (_, list) = call(f.app(), "GET", "/api/endpoint-profiles", Value::Null).await;
+        list.as_array().unwrap()[0].clone()
+    };
+
+    assert_eq!(listed().await["usable"], true);
+    assert_eq!(
+        call(f.app(), "POST", &models, Value::Null).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(listed().await["usable"], true);
+    for (code, body) in [
+        (
+            StatusCode::BAD_REQUEST,
+            "Your API key belongs to a disabled organization. fixture-private-body",
+        ),
+        (StatusCode::UNAUTHORIZED, "fixture-private-body"),
+        (StatusCode::FORBIDDEN, "fixture-private-body"),
+    ] {
+        *reply.lock().unwrap() = (code, body);
+        let (status, error) = call(f.app(), "POST", &models, Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!error.to_string().contains("fixture-private-body"));
+        assert_eq!(listed().await["reason"], "catalog_auth_rejected");
+        assert_eq!(listed().await["availability_retry"], true);
+
+        *reply.lock().unwrap() = (StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+        let retry = format!("{path}/availability/retry");
+        assert_eq!(
+            call(f.app(), "POST", &retry, Value::Null).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(listed().await["usable"], false);
+
+        *reply.lock().unwrap() = (StatusCode::OK, r#"{"data":[{"id":"fixture-model"}]}"#);
+        assert_eq!(
+            call(f.app(), "POST", &retry, Value::Null).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(listed().await["usable"], true);
+    }
+    serving.abort();
+}
+
+#[tokio::test]
+async fn only_consecutive_conclusive_turn_failures_block_a_connection_or_model() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = register(&f).await.parse().unwrap();
+    let id = f.endpoint("claude_code");
+    let session = f
+        .state
+        .store
+        .create_session_with_profile(workspace, ProviderKind::ClaudeCode, "test", Some(id))
+        .unwrap();
+    let mut profile = session.endpoint_snapshot.unwrap();
+    let runtime = conversations::ChatRuntime::for_endpoint_test(&f.state, &profile);
+    let event = async |value| {
+        conversations::handle_event_for_test(&f.state, session.id, &runtime, value)
+            .await
+            .unwrap();
+    };
+    let failed = async |messages: &[&str]| {
+        event(json!({"type":"turn","status":"running"})).await;
+        for message in messages {
+            event(json!({"type":"error","message":message})).await;
+        }
+        event(json!({"type":"turn","status":"failed"})).await;
+    };
+    let reason = async || {
+        crate::endpoint_usability::of(&f.state, &profile)
+            .await
+            .unwrap()
+            .0
+    };
+    use crate::endpoint_usability::Reason;
+    let auth = "Claude Code could not complete the turn (HTTP 400). Your API key belongs to a disabled organization.";
+    failed(&["request timed out"]).await;
+    failed(&["HTTP 400: request body is too large"]).await;
+    failed(&[auth, auth]).await;
+    assert_eq!(reason().await, None, "two errors in a turn count once");
+    failed(&["request timed out"]).await;
+    failed(&[auth]).await;
+    assert_eq!(reason().await, None, "unrelated failure broke the streak");
+    failed(&[auth]).await;
+    assert_eq!(reason().await, Some(Reason::TurnAuthRejected));
+    let retry = format!("/api/endpoint-profiles/{id}/availability/retry");
+    assert_eq!(
+        call(f.app(), "POST", &retry, Value::Null).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(reason().await, None);
+
+    failed(&["HTTP 400: select channel: no route for model test"]).await;
+    failed(&["400: {\"code\":\"model_not_found\"}"]).await;
+    assert_eq!(reason().await, Some(Reason::ModelUnavailable));
+    assert!(
+        crate::endpoint_usability::require(
+            &f.state,
+            Some(id),
+            profile.provider,
+            Some("different-model"),
+        )
+        .await
+        .is_ok()
+    );
+    event(json!({"type":"turn","status":"running"})).await;
+    event(json!({"type":"turn","status":"completed"})).await;
+    assert_eq!(reason().await, None);
+
+    failed(&[auth]).await;
+    failed(&[auth]).await;
+    profile.endpoint_url = Some("https://example.invalid/new".into());
+    assert_eq!(
+        crate::endpoint_usability::of(&f.state, &profile)
+            .await
+            .unwrap()
+            .0,
+        None
+    );
+}

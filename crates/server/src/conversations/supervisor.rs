@@ -127,6 +127,17 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         busy: AtomicBool::new(false),
         last_turn_ended: Mutex::default(),
         quota_exhausted: AtomicBool::new(false),
+        endpoint: session
+            .endpoint_snapshot
+            .as_ref()
+            .filter(|_| session.native_source_id.is_none() && session.environment.is_empty())
+            .map(|profile| {
+                (
+                    crate::endpoint_health::Key::new(state, profile),
+                    crate::providers::resolve_model(profile),
+                )
+            }),
+        turn_health: Mutex::default(),
         approvals: Mutex::default(),
         pid: Mutex::new(adapter.pid()),
         worker: Mutex::default(),

@@ -554,26 +554,21 @@ pub(super) async fn usage_locked(state: &AppState, record: AccountRecord) -> Res
     }
     // A reading the user spent an allowance on is persisted before anything
     // else can overwrite it, so it survives refreshes and restarts.
-    if current
-        .usage
-        .as_ref()
-        .is_some_and(|usage| usage.availability == "available")
+    if plan(provider).is_some_and(|plan| succeeded(plan, &current))
         && let Some(limits) = current.limits.clone()
-        && (limits.primary.is_some() || limits.secondary.is_some())
+        && let Some(checked_at) = figures_at(&current)
     {
         write_usage_cache(
             state,
             id,
             &CachedUsage {
                 limits,
-                checked_at: current
-                    .checked_at
-                    .clone()
-                    .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+                checked_at: checked_at.to_rfc3339(),
                 source: current
                     .usage
                     .as_ref()
                     .and_then(|usage| usage.source.clone()),
+                verified: true,
             },
         );
     }
@@ -587,10 +582,11 @@ pub(super) async fn usage_locked(state: &AppState, record: AccountRecord) -> Res
 pub(super) fn cached_view(state: &AppState, id: Uuid) -> Option<AccountView> {
     let cached = read_usage_cache(state, id)?;
     let mut view = view(state, id).ok()?;
+    let availability = cached.availability(view.provider);
     view.checked_at = Some(cached.checked_at);
     view.limits = Some(cached.limits);
     view.usage = Some(UsageView {
-        availability: "cached".into(),
+        availability,
         capture_path: None,
         captured_at: None,
         source: cached.source,
@@ -628,7 +624,9 @@ pub(super) fn retain_previous_usage(current: &mut AccountView, previous: Option<
         let before = previous.usage.as_ref();
         usage.source = before.and_then(|usage| usage.source.clone());
         usage.captured_at = before.and_then(|usage| usage.captured_at);
-        usage.retained_checked_at = previous.checked_at;
+        usage.retained_checked_at = before
+            .and_then(|usage| usage.retained_checked_at.clone())
+            .or(previous.checked_at);
     }
 }
 pub(super) async fn logout(

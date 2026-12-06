@@ -167,15 +167,19 @@ async fn switch_client(
     if !crate::adapters::adapter(input.provider).is_some_and(|client| client.can_coordinate()) {
         return Err(cannot_coordinate(input.provider));
     }
-    let profile =
-        crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider)
-            .await?;
+    let model = input.model.filter(|model| !model.trim().is_empty());
+    let profile = crate::endpoint_usability::require(
+        &state,
+        input.endpoint_profile_id,
+        input.provider,
+        model.as_deref(),
+    )
+    .await?;
     if let Some(reference) = &profile.native_config {
         crate::native_config::validate_reference(&state, &input.provider, reference)?;
     }
     // Nothing to change: say so before anything is stopped, so a rejected
     // request never leaves the brain without its client.
-    let model = input.model.filter(|model| !model.trim().is_empty());
     let effort = input.effort.filter(|effort| !effort.trim().is_empty());
     if session.provider == input.provider
         && session.endpoint_profile_id == Some(profile.id)

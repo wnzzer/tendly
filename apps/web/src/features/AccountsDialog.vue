@@ -491,7 +491,7 @@ async function checkUsage() {
         "warn",
       );
     else if (view.usage?.availability === "stale")
-      note(t("This capture predates its reset window, so it is shown as stale rather than current."), "warn");
+      note(t("This allowance reading is old. Check usage to get a current reading."), "warn");
     // Observed behaviour: repeated probing while refused does not recover, and
     // appears to push the allowance further out. So each consecutive refusal
     // doubles the wait instead of retrying on a fixed interval.
@@ -973,7 +973,7 @@ onBeforeUnmount(() => {
                 }}
               </p>
               <p v-else-if="selected.usage?.availability === 'stale'" class="account-quiet">
-                {{ t("The stored capture predates its reset window. It is shown as stale rather than current.") }}
+                {{ t("The stored allowance reading is old.") }}
               </p>
               <template v-if="selected.capabilities.quota">
                 <div class="account-limits">

@@ -614,7 +614,7 @@ async fn configuration(
         crate::providers::validate_profile(&profile)?;
         // Moving to another endpoint: only to one that can run it now.
         if switching.is_some() {
-            crate::endpoint_usability::refuse_unusable(&state, &profile).await?;
+            crate::endpoint_usability::refuse_unusable(&state, &profile, model.as_deref()).await?;
         }
         if let Some(reference) = &profile.native_config {
             // A model and a depth are launch choices the client still resolves

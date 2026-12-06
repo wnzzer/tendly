@@ -42,12 +42,12 @@ pub use manager::*;
 pub use native::*;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use refresh::exhausted;
-pub(crate) use refresh::reset_epoch;
 use refresh::*;
 pub use refresh::{
     Exhaustion, QuotaRefresh, note_session_error, quota_figures_fresh, quota_summary,
     reserve_quota, spawn_refresher,
 };
+pub(crate) use refresh::{quota_observation_fresh, quota_windows, reset_epoch};
 use storage::*;
 pub use types::*;
 use views::*;

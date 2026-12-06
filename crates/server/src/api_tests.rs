@@ -97,6 +97,8 @@ impl Fixture {
             chats: conversations::ChatManager::default(),
             watches: file_watch::FileWatches::default(),
             accounts: accounts::AccountManager::default(),
+            model_catalog: model_catalog::catalog_cache(),
+            endpoint_health: Default::default(),
             reserve_notices: Default::default(),
             brain_notices: Default::default(),
             security: security::Security::for_test(address, token),

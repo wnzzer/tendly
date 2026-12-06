@@ -66,6 +66,20 @@ pub(super) struct CachedUsage {
     pub(super) checked_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<String>,
+    // Older Claude readers could inflate utilization or timestamp a capture
+    // with the read time. Keep those figures for display only until refreshed.
+    #[serde(default)]
+    pub(super) verified: bool,
+}
+
+impl CachedUsage {
+    pub(super) fn availability(&self, provider: ProviderKind) -> String {
+        if provider == ProviderKind::ClaudeCode && !self.verified {
+            "stale".into()
+        } else {
+            "cached".into()
+        }
+    }
 }
 pub(super) fn usage_cache_path(state: &AppState, id: Uuid) -> Result<PathBuf> {
     Ok(directory(state, id)?.join("usage.json"))
@@ -111,15 +125,19 @@ pub(super) fn view(state: &AppState, id: Uuid) -> Result<AccountView> {
         .is_none_or(|limits| limits.primary.is_none() && limits.secondary.is_none())
         && let Some(cached) = read_usage_cache(state, id)
     {
+        let availability = cached.availability(record.provider);
         view.limits = Some(cached.limits);
         let usage = view.usage.get_or_insert_with(|| UsageView {
-            availability: "cached".into(),
+            availability: availability.clone(),
             capture_path: None,
             captured_at: None,
             source: None,
             retry_after_seconds: None,
             retained_checked_at: None,
         });
+        if availability == "stale" && usage.availability == "cached" {
+            usage.availability = availability;
+        }
         usage.source = cached.source;
         usage.retained_checked_at = Some(cached.checked_at);
     }

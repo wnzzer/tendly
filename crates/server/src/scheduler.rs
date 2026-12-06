@@ -254,16 +254,18 @@ pub(crate) async fn endpoint_block(
             "Its endpoint no longer exists. Choose another endpoint for this ticket.".to_owned(),
         ));
     };
-    Ok(crate::endpoint_usability::of(state, &profile)
-        .await?
-        .0
-        .map(|reason| {
-            format!(
-                "Endpoint {} cannot be used: {}.",
-                profile.name,
-                reason.text()
-            )
-        }))
+    Ok(
+        crate::endpoint_usability::for_model(state, &profile, ticket.model.as_deref())
+            .await?
+            .0
+            .map(|reason| {
+                format!(
+                    "Endpoint {} cannot be used: {}.",
+                    profile.name,
+                    reason.text()
+                )
+            }),
+    )
 }
 
 /// Why a ticket's worker has not started, while it is being retried.
@@ -522,8 +524,13 @@ async fn launch(
     let endpoint = ticket
         .endpoint_id
         .ok_or_else(|| ApiError::bad("Choose a usable endpoint for this ticket"))?;
-    let profile =
-        crate::endpoint_usability::require(state, Some(endpoint), ticket.provider).await?;
+    let profile = crate::endpoint_usability::require(
+        state,
+        Some(endpoint),
+        ticket.provider,
+        ticket.model.as_deref(),
+    )
+    .await?;
     crate::ticket_models::validate(
         state,
         &profile,

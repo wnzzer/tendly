@@ -1071,7 +1071,9 @@ async function refreshSessions() {
   }
 }
 let profileRefreshRevision = 0;
+let lastProfileRefresh = 0;
 async function refreshProfiles(imported?: EndpointProfile) {
+  lastProfileRefresh = Date.now();
   const own = ++profileRefreshRevision;
   if (imported) profiles.value = [imported, ...profiles.value.filter(profile => profile.id !== imported.id)];
   try {
@@ -1763,6 +1765,7 @@ onMounted(() => {
     }
     if (!document.hidden && !showAuth.value) {
       void refreshSessions();
+      if (backendCapabilities.endpointHealth && Date.now() - lastProfileRefresh >= 30_000) void refreshProfiles();
       void pingHost();
       for (const id of trackedPlaces()) void refreshGit(id);
     }

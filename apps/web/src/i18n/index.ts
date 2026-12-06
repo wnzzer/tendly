@@ -229,6 +229,12 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Not configured · needs a separate sign-in": "未完成配置 · 需单独登录",
   "Usage limit used up": "额度已用尽",
   "Balance used up": "余额已用尽",
+  "The model catalog rejected its credentials or account": "模型目录拒绝了此端点的凭证或账号",
+  "Recent turns were rejected for credentials or account access": "最近的回合因凭证或账号权限被拒绝",
+  "Recent turns could not route to the selected model": "最近的回合无法路由到所选模型",
+  "Recent turns could not route to one or more models": "最近的回合无法路由到部分模型",
+  "Retry availability": "重试可用性",
+  "Old data": "旧数据",
   "None of {provider}'s endpoints can be used now. Fix one, or add another, in Endpoint profiles.":
     "{provider} 的端点现在都不可用。请在端点配置里修好一个，或再添加一个。",
   "Choose an endpoint. There is no default; the one you used last is chosen next time.":
@@ -986,10 +992,9 @@ export const zhCN: Readonly<Record<string, string>> = {
     "该用量来自你手动查询时调用的 Claude 官方 OAuth 用量接口，不会在后台轮询。",
   "Usage above is a local snapshot the official client wrote for its status line. It is not a credential read or a private endpoint.":
     "上方用量来自官方客户端写入状态栏的本地快照，不是凭证读取或私有接口查询。",
-  "This capture predates its reset window, so it is shown as stale rather than current.":
-    "该快照早于其重置时间，因此标记为已过期而非当前值。",
-  "The stored capture predates its reset window. It is shown as stale rather than current.":
-    "已保存的快照早于其重置时间，显示为已过期而非当前值。",
+  "This allowance reading is old. Check usage to get a current reading.":
+    "这份额度数据已过期，可查询用量获取最新读数。",
+  "The stored allowance reading is old.": "已保存的额度数据已过期。",
   "Captured {time}": "快照时间 {time}",
   "Claude Code reports no reset credits and no managed quota reset. Usage above is a local snapshot the official client wrote for its status line, never a credential read or a private endpoint.":
     "Claude Code 不提供重置次数和托管额度重置。以上用量来自官方客户端自己写入状态栏的本地快照，不涉及读取凭证或调用非公开接口。",

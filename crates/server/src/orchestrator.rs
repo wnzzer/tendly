@@ -287,6 +287,7 @@ async fn check_endpoint(
     endpoint: Option<Uuid>,
     provider: ProviderKind,
     key: &str,
+    model: Option<&str>,
 ) -> Result<tendly_domain::EndpointProfile, ApiError> {
     if endpoint.is_none() {
         return Err(ApiError::bad(format!(
@@ -294,7 +295,7 @@ async fn check_endpoint(
             provider.label()
         )));
     }
-    crate::endpoint_usability::require(state, endpoint, provider).await
+    crate::endpoint_usability::require(state, endpoint, provider, model).await
 }
 
 /// Resolve a registered workspace, accepting ids and unambiguous names.
@@ -434,8 +435,15 @@ async fn new_ticket(
     bounded("task", &input.task, TASK_LIMIT)?;
     let workspace = resolve_workspace(state, input.workspace.as_deref()).await?;
     let provider = provider(&input.provider)?;
-    let profile = check_endpoint(state, input.endpoint_id, provider, input.key.trim()).await?;
     let model = crate::app::optional(input.model);
+    let profile = check_endpoint(
+        state,
+        input.endpoint_id,
+        provider,
+        input.key.trim(),
+        model.as_deref(),
+    )
+    .await?;
     let effort = crate::app::optional(input.effort);
     crate::ticket_models::validate(state, &profile, model.as_deref(), effort.as_deref()).await?;
     let deliverable = input.deliverable.unwrap_or(Deliverable::Code);
@@ -1642,14 +1650,20 @@ async fn update(
     }
     let executor_changed = previous_executor != (ticket.provider, ticket.endpoint_id);
     if executor_changed || changes.model.is_some() || changes.effort.is_some() {
-        let profile =
-            check_endpoint(state, ticket.endpoint_id, ticket.provider, &ticket.key).await?;
         if executor_changed || changes.model.is_some() {
             ticket.model = crate::app::optional(changes.model);
         }
         if executor_changed || changes.effort.is_some() {
             ticket.effort = crate::app::optional(changes.effort);
         }
+        let profile = check_endpoint(
+            state,
+            ticket.endpoint_id,
+            ticket.provider,
+            &ticket.key,
+            ticket.model.as_deref(),
+        )
+        .await?;
         crate::ticket_models::validate(
             state,
             &profile,
@@ -2232,7 +2246,6 @@ async fn set_executor(
         )));
     }
     let provider = provider(&input.provider)?;
-    let profile = check_endpoint(&state, input.endpoint_id, provider, &ticket.key).await?;
     let changed = (ticket.provider, ticket.endpoint_id) != (provider, input.endpoint_id);
     if changed || input.model.is_some() {
         ticket.model = crate::app::optional(input.model);
@@ -2240,6 +2253,14 @@ async fn set_executor(
     if changed || input.effort.is_some() {
         ticket.effort = crate::app::optional(input.effort);
     }
+    let profile = check_endpoint(
+        &state,
+        input.endpoint_id,
+        provider,
+        &ticket.key,
+        ticket.model.as_deref(),
+    )
+    .await?;
     crate::ticket_models::validate(
         &state,
         &profile,
@@ -2351,7 +2372,8 @@ async fn restart(
     let endpoint = to
         .endpoint_id
         .or_else(|| ticket.endpoint_id.filter(|_| provider == ticket.provider));
-    let profile = check_endpoint(state, endpoint, provider, &ticket.key).await?;
+    let model = crate::app::optional(to.model);
+    let profile = check_endpoint(state, endpoint, provider, &ticket.key, model.as_deref()).await?;
     let endpoint = profile.id;
     let hold = crate::stall::held(endpoint);
     let reserve = if dispatching {
@@ -2370,7 +2392,6 @@ async fn restart(
     {
         return Err(ApiError::conflict(hold.reason));
     }
-    let model = crate::app::optional(to.model);
     let effort = crate::app::optional(to.effort);
     crate::ticket_models::validate(state, &profile, model.as_deref(), effort.as_deref()).await?;
     let launch_effort =
@@ -4189,7 +4210,7 @@ async fn create_brain(
     }
     // Named, and usable now: there is no default endpoint to fall back on.
     let endpoint =
-        crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider)
+        crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider, None)
             .await?
             .id;
     let title = input

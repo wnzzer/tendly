@@ -398,6 +398,7 @@ async fn shared_canvas_uses_existing_authentication_and_health_capabilities() {
             "native_history",
             "host_directories",
             "endpoint_models",
+            "endpoint_health",
             "model_probe",
             "model_probe_plan",
             "session_environment",

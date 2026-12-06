@@ -18,6 +18,7 @@ export function capabilitiesFor(health: BackendHealth) {
     nativeHistory: has("native_history"),
     directories: has("host_directories"),
     models: has("endpoint_models"),
+    endpointHealth: has("endpoint_health", false),
     environment: has("session_environment", false),
     structuredChat: has("structured_chat", false),
     accounts: has("official_accounts", false),

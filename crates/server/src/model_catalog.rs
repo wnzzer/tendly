@@ -2,7 +2,10 @@
 use crate::{ApiError, providers};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 use tendly_domain::EndpointProfile;
 use url::Url;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -276,10 +279,16 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
 /// for a list that changes when the CLI is upgraded or the profile is edited.
 const CATALOG_FRESH: Duration = Duration::from_secs(300);
 
-fn catalogs() -> &'static std::sync::Arc<Revalidating<ModelCatalog>> {
-    static CATALOGS: std::sync::OnceLock<std::sync::Arc<Revalidating<ModelCatalog>>> =
-        std::sync::OnceLock::new();
-    CATALOGS.get_or_init(|| Revalidating::new(CATALOG_FRESH, Duration::from_secs(24 * 3600)))
+pub fn catalog_cache() -> std::sync::Arc<Revalidating<ModelCatalog>> {
+    Revalidating::new(CATALOG_FRESH, Duration::from_secs(24 * 3600))
+}
+
+fn cache_key(state: &crate::AppState, profile: &EndpointProfile) -> String {
+    let connection = crate::endpoint_health::Key::new(state, profile);
+    format!(
+        "{connection:?}:{}",
+        serde_json::to_string(profile).unwrap_or_default()
+    )
 }
 
 /// `discover`, through the cache: the key is the whole profile, so editing it
@@ -288,11 +297,25 @@ pub async fn discover_cached(
     state: &crate::AppState,
     profile: &EndpointProfile,
 ) -> Result<ModelCatalog, ApiError> {
-    let key = serde_json::to_string(profile).unwrap_or_default();
+    let key = cache_key(state, profile);
     let (state, profile) = (state.clone(), profile.clone());
-    catalogs()
-        .get(key, move || async move { discover(&state, &profile).await })
+    state
+        .model_catalog
+        .clone()
+        .get(key, move || async move {
+            discover_inner(&state, &profile, true).await
+        })
         .await
+}
+
+pub async fn refresh(
+    state: &crate::AppState,
+    profile: &EndpointProfile,
+) -> Result<ModelCatalog, ApiError> {
+    let key = cache_key(state, profile);
+    let catalog = discover_inner(state, profile, true).await?;
+    state.model_catalog.store(key, catalog.clone());
+    Ok(catalog)
 }
 
 /// Reads every profile's model list in the background as the server starts,
@@ -311,6 +334,14 @@ pub fn warm(state: crate::AppState) {
 pub async fn discover(
     state: &crate::AppState,
     profile: &EndpointProfile,
+) -> Result<ModelCatalog, ApiError> {
+    discover_inner(state, profile, false).await
+}
+
+async fn discover_inner(
+    state: &crate::AppState,
+    profile: &EndpointProfile,
+    saved: bool,
 ) -> Result<ModelCatalog, ApiError> {
     let state_dir = state.state_dir.as_path();
     providers::validate_profile(profile)?;
@@ -331,7 +362,18 @@ pub async fn discover(
         .as_deref()
         .map(|reference| crate::secrets::resolve_reference(state_dir, reference))
         .transpose()?;
-    fetch(profile, secret.as_deref()).await
+    let evidence = saved.then(|| {
+        (
+            &state.endpoint_health,
+            crate::endpoint_health::Key::with_secret(profile, secret.as_deref()),
+            Instant::now(),
+        )
+    });
+    let result = fetch(profile, secret.as_deref(), evidence).await;
+    if saved {
+        crate::scheduler::wake();
+    }
+    result
 }
 
 /// The models a client lists for its default account, asked in a scratch
@@ -464,7 +506,15 @@ async fn ask_client(
     let _ = child.wait().await;
     result
 }
-async fn fetch(profile: &EndpointProfile, secret: Option<&str>) -> Result<ModelCatalog, ApiError> {
+async fn fetch(
+    profile: &EndpointProfile,
+    secret: Option<&str>,
+    evidence: Option<(
+        &crate::endpoint_health::Health,
+        crate::endpoint_health::Key,
+        Instant,
+    )>,
+) -> Result<ModelCatalog, ApiError> {
     let url = list_url(profile)?;
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
@@ -495,8 +545,21 @@ async fn fetch(profile: &EndpointProfile, secret: Option<&str>) -> Result<ModelC
         ));
     }
     if !status.is_success() {
+        let rejected = match status.as_u16() {
+            401 | 403 => true,
+            400 => catalog_auth_error(&mut response).await,
+            _ => false,
+        };
+        if rejected && let Some((health, key, started)) = evidence {
+            health.catalog(key, started, true);
+        }
+        let detail = if rejected {
+            " Check API-key or account access."
+        } else {
+            ""
+        };
         return Err(ApiError::bad(format!(
-            "Model list request failed (HTTP {}). Check API-key access; subscription login cannot be reused by this API request.",
+            "Model list request failed (HTTP {}).{detail}",
             status.as_u16()
         )));
     }
@@ -520,7 +583,30 @@ async fn fetch(profile: &EndpointProfile, secret: Option<&str>) -> Result<ModelC
     let value = serde_json::from_slice(&bytes).map_err(|_| {
         ApiError::bad("Model endpoint returned non-JSON content; enter a model ID manually")
     })?;
-    parse_models(value, url.to_string())
+    let catalog = parse_models(value, url.to_string())?;
+    if let Some((health, key, started)) = evidence {
+        health.catalog(key, started, false);
+    }
+    Ok(catalog)
+}
+
+async fn catalog_auth_error(response: &mut reqwest::Response) -> bool {
+    const MAX_ERROR_BYTES: usize = 16 * 1024;
+    let mut body = Vec::new();
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return false,
+        };
+        if chunk.len() > MAX_ERROR_BYTES - body.len() {
+            return false;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // Provider diagnostics are used only for classification, never displayed
+    // or stored as evidence. A generic 400 leaves availability alone.
+    std::str::from_utf8(&body).is_ok_and(crate::endpoint_health::auth_error)
 }
 
 /// Models an official account can actually run, asked of that client itself.
@@ -806,6 +892,7 @@ mod tests {
         let result = fetch(
             &profile(format!("http://{address}/v1")),
             Some("fixture-only"),
+            None,
         )
         .await
         .unwrap();
@@ -854,9 +941,13 @@ mod tests {
             assert!(read > 0);
             s.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/secret\r\nContent-Length: 0\r\n\r\n").await.unwrap();
         });
-        let error = fetch(&profile(format!("http://{addr}/v1")), Some("fixture-only"))
-            .await
-            .unwrap_err();
+        let error = fetch(
+            &profile(format!("http://{addr}/v1")),
+            Some("fixture-only"),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(error.message.contains("redirect"));
         server.await.unwrap();
     }
@@ -885,7 +976,10 @@ mod tests {
         });
         let mut p = profile("http://models.invalid/v1".into());
         p.proxy_url = Some(format!("http://{address}"));
-        assert_eq!(fetch(&p, None).await.unwrap().models[0].id, "proxy-model");
+        assert_eq!(
+            fetch(&p, None, None).await.unwrap().models[0].id,
+            "proxy-model"
+        );
         server.await.unwrap();
     }
 }

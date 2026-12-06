@@ -77,7 +77,8 @@ const title = computed(() => {
     const refresh = account.value?.quota_refresh;
     if (refresh?.figures_checked_at)
       lines.push(t("Checked {time}", { time: new Date(refresh.figures_checked_at).toLocaleString(locale.value) }));
-    if (refresh?.stale) lines.push(refresh.last_error ? t(refresh.last_error) : t("Outdated"));
+    if (refresh?.stale) lines.push(t("Old data"));
+    if (refresh?.last_error) lines.push(t(refresh.last_error));
     return lines.join("\n");
   }
   if (!row.value || !reading.value) return "";
@@ -92,11 +93,13 @@ const title = computed(() => {
 </script>
 
 <template>
-  <span v-if="reading" :class="['balance-badge', balanceLevel(reading), { stale, busy }]" :title="title">{{
-    windowName && !exhausted
-      ? `${windowName} ${balanceShort(reading, locale, compact)}`
-      : balanceShort(reading, locale, compact)
-  }}</span>
+  <span v-if="reading" :class="['balance-badge', balanceLevel(reading), { stale, busy }]" :title="title"
+    >{{
+      windowName && !exhausted
+        ? `${windowName} ${balanceShort(reading, locale, compact)}`
+        : balanceShort(reading, locale, compact)
+    }}<template v-if="stale && account"> · {{ t("Old data") }}</template></span
+  >
 </template>
 
 <style scoped>
@@ -112,7 +115,7 @@ const title = computed(() => {
 .balance-badge.danger {
   color: var(--danger-ink);
 }
-.balance-badge.stale:not(.warn, .danger) {
+.balance-badge.stale {
   color: var(--muted);
 }
 .balance-badge.busy {

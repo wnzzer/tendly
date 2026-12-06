@@ -95,29 +95,20 @@ async fn room(
     profile: &tendly_domain::EndpointProfile,
     accounts: &[crate::accounts::AccountView],
 ) -> Option<(bool, f64)> {
-    if let Some(limits) = accounts
+    if let Some(account) = accounts
         .iter()
         .find(|account| account.profile_id == profile.id)
-        .and_then(|account| account.limits.as_ref())
+        .filter(|account| crate::accounts::quota_figures_fresh(account))
     {
-        let used = [limits.primary.as_ref(), limits.secondary.as_ref()]
+        let left = crate::accounts::quota_windows(account)
             .into_iter()
-            .flatten()
-            .map(|window| window.used_percent)
-            .fold(None, |most: Option<f64>, used| {
-                Some(most.map_or(used, |most| most.max(used)))
-            });
-        if let Some(used) = used {
-            return (used < 100.0).then_some((true, 100.0 - used));
+            .map(|window| window.remaining_percent)
+            .reduce(f64::min);
+        if let Some(left) = left {
+            return (left > 0.0).then_some((true, left));
         }
     }
-    let balance = crate::balances::summary(state, profile.id)
-        .await
-        .unwrap_or(Value::Null);
-    if let Some(value) = balance["reading"]["value"]
-        .as_str()
-        .and_then(|value| value.trim().parse::<f64>().ok())
-    {
+    if let Ok(Some(value)) = crate::balances::last_value(state, profile.id).await {
         return (value > 0.0).then_some((true, value));
     }
     Some((false, 0.0))

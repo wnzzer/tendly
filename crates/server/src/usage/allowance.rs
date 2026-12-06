@@ -39,6 +39,7 @@ pub struct Allowance {
     /// Set when the reading came from the client's own session log rather
     /// than an account check: when the client last reported it.
     pub observed_at: Option<i64>,
+    pub stale: bool,
 }
 
 pub(crate) struct LoggedLimits {
@@ -289,8 +290,9 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
             let logged = crate::adapters::adapter(provider)
                 .and_then(|client| client.logged_limits(Path::new(&account.storage_path)));
             let checked_at = account
-                .checked_at
-                .as_deref()
+                .quota_refresh
+                .as_ref()
+                .and_then(|refresh| refresh.figures_checked_at.as_deref())
                 .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
                 .map(|at| at.timestamp());
             let prefer_logged = logged.as_ref().is_some_and(|logged| {
@@ -305,6 +307,15 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                 continue;
             };
             let limits = &limits;
+            let stale = observed_at.map_or_else(
+                || {
+                    account
+                        .quota_refresh
+                        .as_ref()
+                        .is_some_and(|refresh| refresh.stale)
+                },
+                |observed_at| !crate::accounts::quota_observation_fresh(provider, observed_at),
+            );
             // When the percentage was read: use logged after it is not in it.
             let read_at = observed_at.or(checked_at).unwrap_or(now);
             let first_row = rows.len();
@@ -344,7 +355,7 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                 // yet, and it starts with the next message, so it has no reset
                 // time until then.
                 let expired = resets_at <= now;
-                let (start, used_percent, resets_at) = if expired {
+                let (start, used_percent, resets_at) = if expired && !stale {
                     (resets_at, 0.0, None)
                 } else {
                     (
@@ -364,11 +375,13 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                 let history = learned
                     .entry(format!("{}/{window}/{}", account.id, tier.unwrap_or("")))
                     .or_default();
-                let can_estimate = provider != ProviderKind::ClaudeCode
-                    || (tier.is_some()
-                        && account.usage.as_ref().is_some_and(|usage| {
-                            usage.availability == "available" && usage.retained_checked_at.is_none()
-                        }));
+                let can_estimate = !stale
+                    && (provider != ProviderKind::ClaudeCode
+                        || (tier.is_some()
+                            && account.usage.as_ref().is_some_and(|usage| {
+                                usage.availability == "available"
+                                    && usage.retained_checked_at.is_none()
+                            })));
                 if can_estimate
                     && let (Some(resets_at), Some(size)) =
                         (resets_at, window_size(used_percent, tokens, cost))
@@ -398,6 +411,7 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                     estimated_remaining_cost: remaining_cost,
                     low_confidence: low,
                     observed_at,
+                    stale,
                 });
             }
             bound_by_longer(&mut rows[first_row..]);

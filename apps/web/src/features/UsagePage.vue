@@ -215,7 +215,7 @@ const QUOTA_NOTICES: Partial<Record<NonNullable<AccountView["usage"]>["availabil
   unauthorized:
     "The official Claude usage endpoint rejected the stored credential. Sign in again with Claude Code, then query again.",
   rate_limited: "The official Claude usage endpoint is rate limited right now. Wait a moment, then query again.",
-  stale: "This capture predates its reset window, so it is shown as stale rather than current.",
+  stale: "This allowance reading is old. Check usage to get a current reading.",
 };
 async function refreshQuota(id: string) {
   if (quotaBusy.value || quotaWait(id) > 0) return;
@@ -395,8 +395,8 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
             <span class="quota-percent">{{ Math.max(0, 100 - Math.round(row.used_percent)) }}%</span>
             <span class="quota-bar"><i :style="{ width: Math.max(0, 100 - row.used_percent) + '%' }" /></span>
             <small class="quota-meta"
-              >{{ resetText(row)
-              }}<template v-if="row.low_confidence && row.estimated_remaining_tokens !== null">
+              >{{ resetText(row) }}<template v-if="row.stale"> · {{ t("Old data") }}</template
+              ><template v-if="row.low_confidence && row.estimated_remaining_tokens !== null">
                 · {{ t("rough estimate") }}</template
               ><template v-if="row.observed_at">
                 ·
