@@ -92,7 +92,7 @@ New `tendly_ticket` code tickets get a cross-review condition unless they alread
 
 For a review verdict, copy the `review_round` UUID from the current job message. Tendly accepts it only from the assigned reviewer while that round is active. A review already running with a job message from before round IDs were introduced can omit the field.
 
-`tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Reports are stored as they are: nothing is read out of a reply's text. `GET /api/sessions/:id/reports` lists them.
+`tendly_report` takes a `state` (`progress`, `waiting`, `ready`, `blocked`, `failed`, `no_action`), a short `summary`, an optional `detail`, and, only with `waiting`, a `question` for the person. Use optional `phase: "coding" | "verification" | "wrap_up"` to tell dispatch how much implementation remains. On a `blocked` report, `endpoint_failure: "quota" | "rate_limit" | "auth"` identifies a failure of the worker's own endpoint. Tendly keeps the report as evidence and attempts automatic recovery before issuing a blocked notification. `GET /api/sessions/:id/reports` lists reports.
 
 A report may also carry `notes`, the ticket's **progress note**: an object with the text fields `done`, `current` (the step it is on), `next`, `findings` (key findings and decisions) and `uncommitted` (what is changed and not yet committed), each at most 3,000 characters and none holding a credential. A field sent replaces that field's text (so a worker repeats what still holds), a field left out keeps it, and an empty string clears it. The note belongs to the ticket, not to the session: Tendly keeps it in its own database (`ticket_progress_notes`, migration 0045), never in a file in the worktree, where a commit, a merge or the removal of the checkout could take it away or carry it into the diff. Only the ticket's current worker may write it; a session a restart replaced is refused. The worker instructions ask for an update at each important point (a plan settled, a step finished, before a long build or test, before anything that may cut it off), not with every report. The result of a report that carried notes includes `notes_revision`. When a restart or a change of endpoint or client gives the ticket a new worker, its first message carries the newest note and a summary of the worktree (see [Super agent](super-agent.md#换端点续做)); the person reads the same note in the ticket's detail.
 
@@ -161,11 +161,20 @@ Set optional `risk` (`R0`, `R1`, `R2`, or `R3`) and `risk_reason` on tickets in 
 
 Only the person can lower a tier, and the ledger records their reason. R0/R1 are delivered automatically after their automated checks pass by default. Add a `person` condition when a person must check the result, such as confirming a screenshot. R2/R3 require human acceptance and cross-review even when the cross-review preference is off.
 
+### Routing tickets to backup endpoints
+
+`tendly_ticket plan`, `add`, and `update.changes` accept the following optional fields.
+
+- `fallback_endpoints` is an ordered array of up to 32 profile IDs from `tendly_list endpoints`. An empty array keeps dispatch on the selected endpoint. An omitted field uses inference. Update it to `null` to restore inference.
+- `providers` lists allowed clients using `claude_code`, `codex`, `pi`, or `gemini`, including the primary client. It also restricts an explicit fallback list. Update it to `[]` to remove this restriction.
+
+Dispatch tries `endpoint_id` first, then the ordered alternatives. Inference considers the selected client by default. A scope under `apps/web`, `frontend`, or `ui` also admits Claude Code and Gemini. Within the allowed clients, Tendly considers the last-used profiles and recent endpoint health. A backup uses the model and thinking depth configured on that profile. Use `get` with `ticket_id` and `fields: ["details"]` to inspect the stored policy and switch history.
+
 ### 额度保留
 
 `tendly_list endpoints` 的 `below_reserve` 表示该端点是否低于保留线，`quota_reserve` 包含阈值、未知状态、提示及各窗口剩余和重置时间。选择 worker 端点时同时查看 `usable` 和 `below_reserve`。
 
-`tendly_ticket plan` 的 `warnings` 和 `add`、`update`、`restart` 的 `warning` 会提示低额度。工具接受这些选择，新 worker 等待额度恢复。已经运行的 worker 会继续执行，大脑收到提示后可用 `restart` 换端点并复用原工作树。
+`tendly_ticket plan` 的 `warnings` 和 `add`、`update`、`restart` 的 `warning` 会提示低额度。调度器优先找额度充足的备选端点。可用端点尚未腾出时，工单排队并显示原因。运行中的编码工单可以在回合间自动换端点，验证或收尾阶段可继续使用原端点。
 
 ### Brain query summaries
 

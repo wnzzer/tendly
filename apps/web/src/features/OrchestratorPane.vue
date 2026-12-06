@@ -84,8 +84,10 @@ import {
   isWorking,
   ticketOrder,
   ticketBranches,
+  ticketNote,
   ticketStatus,
   ticketStatusBrief,
+  ticketSwitches,
   workerAsleep,
   reviewInProgress,
   reviewRepair,
@@ -757,6 +759,12 @@ function rowState(ticket: Ticket) {
   const repair = attempts ? t("Repair {round}", { round: String(attempts) }) : "";
   return { ...state, repair, tip: state.review ? [state.full, repair].filter(Boolean).join(" · ") : undefined };
 }
+function automaticSwitchNote(ticket: Ticket) {
+  const move = ticketSwitches(ticket).at(-1);
+  if (!move) return "";
+  const endpoint = props.profiles.find(profile => profile.id === move.endpoint_id)?.name ?? move.endpoint_id;
+  return t("Automatically switched to {endpoint}: {reason}", { endpoint, reason: move.reason });
+}
 /** The row's hover, and why its tokens are not shown when no client counted them. */
 function rowTip(ticket: Ticket) {
   const spent = ticketTokens.value[ticket.id];
@@ -764,7 +772,8 @@ function rowTip(ticket: Ticket) {
     spent && !spent.available
       ? t("Tokens unavailable: {reason}", { reason: t(tokensReason(spent.unmeasured[0]?.reason)) })
       : "";
-  return [ticketTip(ticket), missing].filter(Boolean).join("\n");
+  const moved = automaticSwitchNote(ticket);
+  return [ticketTip(ticket), moved !== rowHint(ticket) && moved, missing].filter(Boolean).join("\n");
 }
 /** A cancelled ticket's worker is stopped; where the work it left stays. */
 function cancelledNote(ticket: Ticket) {
@@ -781,6 +790,7 @@ function cancelledNote(ticket: Ticket) {
  */
 function rowHint(ticket: Ticket) {
   if (ticket.approvals?.length) return "";
+  if (ticket.stall?.pending_failover) return ticketNote(ticket);
   const need = ticketAttention(ticket);
   if (need?.kind === "ready") {
     const labels = unmetLabels(ticket);
@@ -790,6 +800,7 @@ function rowHint(ticket: Ticket) {
     cancelledNote(ticket) ||
     ticket.held_endpoint?.reason ||
     oneLine(ticket.start_error || (ticket.stall?.kind === "no_progress" ? t(ticket.stall.reason) : need?.text)) ||
+    automaticSwitchNote(ticket) ||
     afterOf(ticket)
   );
 }

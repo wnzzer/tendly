@@ -33,6 +33,7 @@ mod preferences;
 mod progress_notes;
 pub use progress_notes::{PROGRESS_FIELDS, ProgressNote, ProgressUpdate};
 mod profiles;
+pub use profiles::EndpointOutcome;
 mod roles;
 mod routed_messages;
 pub use routed_messages::{MessageRoute, RouteSubmission};

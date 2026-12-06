@@ -82,7 +82,12 @@ fn disk_notices(f: &Fixture, brain: Uuid) -> usize {
 async fn set_minimum(f: &Fixture, gib: u64) -> StatusCode {
     let (_, mut settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
     let settings = settings.as_object_mut().unwrap();
-    for read_only in ["native_chats", "slots_in_use", "disk_readings"] {
+    for read_only in [
+        "native_chats",
+        "slots_in_use",
+        "disk_readings",
+        "endpoint_load",
+    ] {
         settings.remove(read_only);
     }
     settings.insert("disk_min_free_gib".into(), json!(gib));

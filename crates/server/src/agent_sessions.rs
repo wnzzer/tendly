@@ -442,7 +442,6 @@ where
     )
     .await?;
     let id = created.id;
-    adopt(id).await?;
     let mut checkout = (None, None, None);
     if let Some(reused) = reused {
         let label = reused
@@ -471,7 +470,9 @@ where
             }));
         }
         checkout = (Some(reused.path), reused.branch, reused.base);
-    } else if isolated {
+    }
+    adopt(id).await?;
+    if checkout.0.is_none() && isolated {
         let moved = match crate::checkouts::isolate_child(state, id, branch, base, ticket_git).await
         {
             Ok(moved) => moved,

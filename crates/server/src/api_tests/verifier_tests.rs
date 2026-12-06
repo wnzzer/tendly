@@ -1291,6 +1291,8 @@ async fn review_backoff_survives_reopening_sqlite_and_recheck_clears_it() {
     crate::verifier::retry_reviews(&f.state).await.unwrap();
     assert_eq!(f.state.store.agent_children(worker).unwrap(), [reviewer]);
 
+    // With the shared cooldown elapsed, a manual recheck clears the ticket budget.
+    f.state.store.clear_endpoint_outcomes(endpoint).unwrap();
     let (status, view) = call(
         f.app(),
         "POST",
@@ -1394,6 +1396,7 @@ async fn failed_reviewer_backs_off_then_stays_pending_and_notifies_once_per_erro
                 .unwrap()
                 .retry_at = Some(chrono::Utc::now() - chrono::TimeDelta::seconds(1));
             f.state.store.update_ticket(&row).unwrap();
+            f.state.store.clear_endpoint_outcomes(endpoint).unwrap();
             crate::scheduler::pass(&f.state).await;
         }
     }
@@ -1424,6 +1427,7 @@ async fn failed_reviewer_backs_off_then_stays_pending_and_notifies_once_per_erro
         })
         .count();
     assert_eq!(notices, 1);
+    f.state.store.clear_endpoint_outcomes(endpoint).unwrap();
     let (status, view) = call(
         f.app(),
         "POST",
@@ -1953,4 +1957,49 @@ async fn force_accept_preserves_active_and_pending_reviews_and_drafts_a_follow_u
         assert_eq!(repair_brain_messages(&f, brain, "Follow-up fix draft"), 1);
         f.state.chats.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn a_recently_failed_gemini_reviewer_yields_to_a_healthy_claude_endpoint() {
+    let f = chat_fixture();
+    let (_, requirement, _, _, _) = started_with(
+        &f,
+        json!([{ "label": "Peer review", "kind": "review" }]),
+        true,
+    )
+    .await;
+    let (status, gemini) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name":"Gemini","provider":"gemini","environment":{"FIXTURE_AUTH":{"kind":"literal","value":"test"}}}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{gemini}");
+    let gemini_id = gemini["id"].as_str().unwrap().parse().unwrap();
+    let claude = f
+        .state
+        .store
+        .list_endpoint_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.provider == ProviderKind::ClaudeCode)
+        .unwrap();
+    f.state
+        .store
+        .record_endpoint_outcome(tendly_persistence::EndpointOutcome {
+            endpoint: gemini_id,
+            // The immediate cooldown has elapsed; history should still inform ordering.
+            at: chrono::Utc::now().timestamp() - 120,
+            failure: Some("The reviewer client stopped".into()),
+            retry_at: None,
+        })
+        .unwrap();
+    crate::endpoint_routing::record(&f.state, claude.id, None, None).await;
+    super::orchestrator_tests::set_paused(&f, false).await;
+    let view = until(&f, &requirement, |view| {
+        view["tickets"][0]["reviewer"].is_object()
+    })
+    .await;
+    assert_eq!(view["tickets"][0]["reviewer"]["provider"], "claude_code");
+    f.state.chats.shutdown().await;
 }

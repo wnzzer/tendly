@@ -41,14 +41,30 @@ const endpointName = (id: string) => props.profiles?.find(profile => profile.id 
 /** Each endpoint with a limit of its own, and how many of its workers run now. */
 const endpoints = computed(() => {
   const settings = schedulerSettings.value;
-  return Object.entries(settings.per_endpoint ?? {})
-    .map(([id, limit]) => ({
+  const loads =
+    settings.endpoint_load?.map(load => ({
+      id: load.id,
+      name: load.name,
+      limit: load.soft_limit,
+      used: load.running,
+      failure: load.last_failure,
+      at: load.last_failed_at,
+      cooldown: load.cooldown,
+      accountRunning: load.account_running,
+      accountLimit: load.account_limit,
+    })) ??
+    Object.entries(settings.per_endpoint ?? {}).map(([id, limit]) => ({
       id,
       name: endpointName(id),
       limit,
       used: settings.slots_in_use ? (settings.slots_in_use.by_endpoint[id] ?? 0) : undefined,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+      failure: null,
+      at: null,
+      cooldown: null,
+      accountRunning: null,
+      accountLimit: null,
+    }));
+  return loads.sort((a, b) => a.name.localeCompare(b.name));
 });
 const native = computed(() => nativeChats(schedulerSettings.value));
 const nativeDetail = computed(() =>
@@ -76,6 +92,21 @@ const idleStop = computed(() => {
         <li v-for="endpoint in endpoints" :key="endpoint.id" :class="{ full: (endpoint.used ?? 0) >= endpoint.limit }">
           <span class="endpoint-name" :title="endpoint.name">{{ endpoint.name }}</span>
           <b>{{ endpoint.used ?? "—" }}/{{ endpoint.limit }}</b>
+          <small
+            v-if="endpoint.accountRunning !== null && endpoint.accountRunning !== endpoint.used"
+            class="endpoint-state"
+            >{{
+              t("Shared account {used}/{limit}", { used: endpoint.accountRunning, limit: endpoint.accountLimit ?? "—" })
+            }}</small
+          >
+          <small
+            v-if="endpoint.failure"
+            class="endpoint-state"
+            :title="
+              [endpoint.cooldown, endpoint.at && new Date(endpoint.at).toLocaleString()].filter(Boolean).join(' · ')
+            "
+            >{{ t("Recent failure: {reason}", { reason: endpoint.failure }) }}</small
+          >
         </li>
       </ul>
     </template>
@@ -164,11 +195,17 @@ b.warn {
   margin: 0;
   padding: 0;
   list-style: none;
+  max-height: 12rem;
+  overflow: auto;
 }
 .endpoint-list li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--space-2);
+  gap: 0 var(--space-2);
+}
+.endpoint-state {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
 }
 .endpoint-name {
   overflow: hidden;

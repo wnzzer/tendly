@@ -61,6 +61,7 @@ pub const WORKER_INSTRUCTIONS: &str = "\
 You are a worker in work Tendly supervises: you were given one piece of it, and the person (and a coordinating session) follow it through your reports, not through your replies.
 
 - Call tendly_report whenever how your work stands changes, and always before you end a turn. Use `progress` for news along the way; `ready` when it is done and ready for review, saying what changed and how you checked it; `waiting` with a `question` when you need the person's answer to go on (see below); `blocked` when you cannot go on without something you do not have; `failed` when you tried and could not do it; `no_action` when there was nothing to do.
+- For a ticket, report `phase` as `verification` or `wrap_up` when intensive coding is done. If your own endpoint blocks you, use `blocked` with `endpoint_failure` set to `quota`, `rate_limit` or `auth`. Tendly can continue the ticket on a backup endpoint.
 - Keep `summary` to a sentence or two. Put the rest (files, commands you ran and their results) in `detail`.
 - Keep your progress note current with `notes` on tendly_report (done, current, next, findings, uncommitted), at the important points and not with every report: once you have read enough to settle a plan, when a step is done, before a long build or test, and before anything that may cut you off. If you are replaced (a restart, a changed endpoint or client), the next worker gets that note and a git summary of the worktree, and goes on from them; what you did not write there, it does not know. The note lives in Tendly, not in the worktree: do not write it to a file, and commit your work as you go so the worktree shows it too.
 - If your first message has a handoff section, you are taking over from an earlier worker: its changes are in the worktree already. Read them and go on; do not redo or rewrite them.
@@ -184,6 +185,8 @@ fn report_tool() -> Value {
                 "state": { "type": "string", "enum": ReportState::ALL.map(|state| state.as_str()) },
                 "summary": { "type": "string", "description": "A sentence or two." },
                 "detail": { "type": "string", "description": "Files, commands run and their results, decisions made." },
+                "phase": { "type": "string", "enum": ["coding", "verification", "wrap_up"], "description": "Current ticket phase. Report verification or wrap_up when intensive implementation is finished." },
+                "endpoint_failure": { "type": "string", "enum": ["quota", "rate_limit", "auth"], "description": "With blocked, identify a failure of this worker's own endpoint so Tendly can switch it." },
                 "question": { "type": "string", "description": "Only with state waiting: what you need the coordinating session or the person to answer." },
                 "notes": crate::progress_notes::schema_property(),
                 "operation": {
@@ -246,6 +249,26 @@ pub async fn report(
             "That report detail prefix is reserved for native approvals",
         ));
     }
+    let phase = arguments
+        .get("phase")
+        .map(|value| {
+            serde_json::from_value::<tendly_domain::WorkPhase>(value.clone())
+                .map_err(|_| ApiError::bad("phase must be coding, verification or wrap_up"))
+        })
+        .transpose()?;
+    let endpoint_failure = arguments
+        .get("endpoint_failure")
+        .map(|value| {
+            serde_json::from_value::<tendly_domain::StallKind>(value.clone())
+                .ok()
+                .filter(|kind| report_state == ReportState::Blocked && kind.holds_endpoint())
+                .ok_or_else(|| {
+                    ApiError::bad(
+                        "endpoint_failure must be quota, rate_limit or auth and goes with blocked",
+                    )
+                })
+        })
+        .transpose()?;
     let question = bounded(arguments, "question", QUESTION_LIMIT)?;
     if question.is_some() && report_state != ReportState::Waiting {
         return Err(ApiError::bad("A question goes with state waiting"));
@@ -290,6 +313,59 @@ pub async fn report(
     } else {
         None
     };
+    if let Some(phase) = phase {
+        let _change = crate::orchestrator::CHANGES.lock().await;
+        if let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await?
+            && ticket.stage == tendly_domain::TicketStage::Running
+        {
+            ticket.routing.work_phase = Some(phase);
+            crate::orchestrator::save_ticket(state, ticket).await?;
+        }
+    }
+    let endpoint_blocked = if report_state == ReportState::Blocked {
+        let classified = crate::stall::classify_reply(&summary);
+        let diagnosis = endpoint_failure
+            .map(|kind| {
+                (
+                    kind,
+                    crate::stall::resets_in(
+                        &format!("{} {}", summary, detail.as_deref().unwrap_or_default())
+                            .to_lowercase(),
+                    ),
+                )
+            })
+            .or(classified);
+        if let Some((kind, resets_in)) = diagnosis {
+            crate::stall::stalled(
+                state,
+                session,
+                crate::stall::Diagnosis {
+                    kind,
+                    said: summary.clone(),
+                    resets_in,
+                },
+            )
+            .await?
+                || db(state, move |store| store.ticket_of_session(session))
+                    .await?
+                    .is_some_and(|ticket| {
+                        ticket
+                            .stall
+                            .is_some_and(|stall| stall.kind.holds_endpoint())
+                    })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    // The scheduler sends a blocked notification if it cannot recover. Keep
+    // the worker's original evidence in the ledger without a second wake.
+    let report_state = if endpoint_blocked {
+        ReportState::Progress
+    } else {
+        report_state
+    };
     let cause = operation_ref.clone();
     let (stored, ready_ticket) = {
         let _change = if report_state == ReportState::Ready {
@@ -329,7 +405,9 @@ pub async fn report(
         }
         None => None,
     };
-    crate::scheduler::reported(state, session, report_state, ready_ticket).await?;
+    if !endpoint_blocked {
+        crate::scheduler::reported(state, session, report_state, ready_ticket).await?;
+    }
     let reference = tendly_domain::Ref::report(stored.id);
     let event = db(state, {
         let reference = reference.clone();

@@ -453,6 +453,15 @@ impl Store {
             &tx,
             include_str!("../../../migrations/0043_stall_recovery.sql"),
         )?;
+        // 0044 adds a column and creates a table, so it runs whole, once.
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('tickets') WHERE name='routing'")?
+            .exists([])?
+        {
+            tx.execute_batch(include_str!(
+                "../../../migrations/0044_endpoint_routing.sql"
+            ))?;
+        }
         tx.execute_batch(PROGRESS_NOTES_SQL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;

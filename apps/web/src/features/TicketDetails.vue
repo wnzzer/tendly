@@ -16,6 +16,8 @@ import {
   since,
   ticketAcceptanceActions,
   ticketAttention,
+  ticketFallbacks,
+  ticketSwitches,
   ticketStatus,
   ticketStatusText,
   type ProgressNote,
@@ -128,7 +130,7 @@ const conditions = computed(() => acceptanceSummary(props.ticket.acceptance));
 const acceptance = computed(() => ticketAcceptanceActions(props.ticket));
 /** Running on a worker that stopped or ran short: moving it is what to do, so it is the one loud button. */
 const restartFirst = computed(
-  () => props.ticket.stage === "running" && !!(props.ticket.stall || props.ticket.quota_reserve?.below_reserve),
+  () => ["stuck", "reserve"].includes(ticketAttention(props.ticket)?.kind ?? "") && props.ticket.stage === "running",
 );
 const restartInMenu = computed(() => props.ticket.stage === "running" && !restartFirst.value);
 const hasMenu = computed(
@@ -147,6 +149,8 @@ const notes = computed(() => {
     ...new Set(
       [
         ticket.start_error,
+        ticket.stall?.pending_failover ? ticket.stall.reason : "",
+        ticket.stall?.pending_failover ? ticket.blocked : "",
         need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
           ? need.text === ticket.watchdog_warning || ticket.stall?.kind === "no_progress"
             ? t(need.text)
@@ -184,6 +188,11 @@ const properties = computed(() => {
     ],
   ].filter(([, value]) => value);
 });
+const switches = computed(() => ticketSwitches(props.ticket).reverse());
+const fallbackList = computed(() => ticketFallbacks(props.ticket));
+function endpointName(id: string) {
+  return props.profiles.find(profile => profile.id === id)?.name ?? id;
+}
 const branches = computed(() => {
   const ticket = props.ticket;
   return [
@@ -366,6 +375,18 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
         <div class="td-checklist"><slot name="acceptance" /></div>
       </section>
 
+      <section v-if="switches.length" class="td-sec">
+        <h3>{{ t("Endpoint switches") }}</h3>
+        <p v-for="move in switches" :key="move.at" class="td-text" :title="new Date(move.at).toLocaleString()">
+          {{
+            t("Automatically switched to {endpoint}: {reason}", {
+              endpoint: endpointName(move.endpoint_id),
+              reason: move.reason,
+            })
+          }}
+        </p>
+      </section>
+
       <section v-if="report" class="td-sec">
         <h3>
           {{ t("Latest report") }}<span>{{ reportState }} · {{ since(report.created_at, now) }}</span>
@@ -451,6 +472,14 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           </p>
         </form>
         <dl class="td-props">
+          <template v-if="fallbackList || ticket.fallback_endpoints?.length === 0">
+            <dt>{{ t("Fallback endpoints") }}</dt>
+            <dd>{{ fallbackList || t("Primary endpoint only") }}</dd>
+          </template>
+          <template v-if="ticket.providers?.length">
+            <dt>{{ t("Allowed clients") }}</dt>
+            <dd>{{ ticket.providers.map(providerLabel).join(", ") }}</dd>
+          </template>
           <template v-for="[label, value] in properties" :key="label">
             <dt>{{ label }}</dt>
             <dd>{{ value }}</dd>
