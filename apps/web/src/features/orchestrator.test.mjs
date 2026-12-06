@@ -26,6 +26,8 @@ import {
   requirementCancellable,
   ticketNote,
   ticketStatus,
+  ticketStatusBrief,
+  ticketStatusText,
   ticketCheckout,
   ticketFileReference,
   ticketOrder,
@@ -389,6 +391,74 @@ test("a ticket sent back to work after handing over reads as running, not as wai
   assert.deepEqual(ticketStatus(back), { tone: "run", label: "Running", waiting: false, running: true });
   const views = [{ requirement: requirement("active"), tickets: [back], progress: progress({ review: 1 }, 1) }];
   assert.equal(attention(views).length, 0);
+});
+
+test("a row tells a review short and keeps the sentence for the hover and the details", () => {
+  const now = Date.parse("2026-12-06T12:00:00Z");
+  const zh = (source, values = {}) =>
+    (zhCN[source] ?? source).replace(/\{(\w+)\}/g, (whole, name) => values[name] ?? whole);
+  const en = (source, values = {}) => source.replace(/\{(\w+)\}/g, (whole, name) => values[name] ?? whole);
+  const round = { session_id: "v", verdict: "blocking", summary: "", issues: ["x"], at: "" };
+  const reviewing = (minutes, rounds, extra = {}) =>
+    ticket("A", "review", {
+      acceptance: [
+        {
+          kind: "review",
+          label: "Cross-review",
+          met: false,
+          status: "running",
+          checked_at: new Date(now - minutes * 60000).toISOString(),
+          review_retry: { rounds },
+        },
+      ],
+      ...extra,
+    });
+
+  // Round 2, seven minutes in, the report already accepted: what the narrow column cut off.
+  const accepted = reviewing(7, [round], { review_report_confirmed: true });
+  assert.equal(ticketStatusText(accepted, zh, now), "已认可·等复审 · 复审中 · 第 2 轮 · 已 7 分钟");
+  assert.deepEqual(ticketStatusBrief(accepted, zh, now), {
+    text: "复审 2 · 7m",
+    full: "已认可·等复审 · 复审中 · 第 2 轮 · 已 7 分钟",
+    accepted: true,
+    review: true,
+  });
+  // Not yet accepted: no mark; past the hour the time is still two units at most.
+  const first = ticketStatusBrief(reviewing(65, []), en, now);
+  assert.deepEqual(first, {
+    text: "Review 1 · 1h 5m",
+    full: "Reviewing · Round 1 · 65 min",
+    accepted: false,
+    review: true,
+  });
+  assert.equal(ticketStatusBrief(reviewing(0, []), en, now).text, "Review 1 · 0m");
+
+  const blocked = ticket("B", "review", {
+    acceptance: [
+      {
+        kind: "review",
+        label: "Cross-review",
+        met: false,
+        status: "failed",
+        review_retry: { rounds: [round, round], repair_stopped: "limit" },
+      },
+    ],
+  });
+  assert.equal(ticketStatus(blocked).label, "Review blocked");
+  assert.deepEqual(ticketStatusBrief(blocked, zh, now), {
+    text: "复审 2 阻塞",
+    full: "复审第 2 轮仍阻塞",
+    accepted: false,
+    review: true,
+  });
+
+  // Every other state is the same word in the row as in the details.
+  for (const other of [ticket("C", "queued"), ticket("D", "delivered"), ticket("E", "running", { session_id: "s" })]) {
+    const brief = ticketStatusBrief(other, zh, now);
+    assert.equal(brief.text, ticketStatusText(other, zh, now));
+    assert.equal(brief.text, brief.full);
+    assert.equal(brief.review, false);
+  }
 });
 
 test("ticket status: only what the person must act on waits; quiet states stay quiet", () => {

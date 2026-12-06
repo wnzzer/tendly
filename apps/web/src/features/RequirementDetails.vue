@@ -18,7 +18,7 @@ import {
   ticketAttention,
   ticketOrder,
   ticketStatus,
-  ticketStatusText,
+  ticketStatusBrief,
   type RequirementView,
   type RowActionId,
   type RowActions,
@@ -229,9 +229,12 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               ><span class="rq-title">{{ ticket.title }}</span></span
             >
             <span class="rq-end">
-              <span :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]">{{
-                ticketStatusText(ticket, t, now)
-              }}</span>
+              <!-- A review reads short, as on the panel's rows; its sentence is the hover and the ticket's page. -->
+              <span
+                :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]"
+                :title="ticketStatusBrief(ticket, t, now).review ? ticketStatusBrief(ticket, t, now).full : undefined"
+                >{{ ticketStatusBrief(ticket, t, now).text }}</span
+              >
               <TicketRowActions
                 quiet
                 :approval="ticketAttention(ticket)?.kind === 'approval'"

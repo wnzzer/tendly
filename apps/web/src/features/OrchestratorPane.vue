@@ -76,7 +76,7 @@ import {
   ticketOrder,
   ticketBranches,
   ticketStatus,
-  ticketStatusText,
+  ticketStatusBrief,
   reviewInProgress,
   reviewRepair,
   unmetConditions,
@@ -688,6 +688,16 @@ const ticketTip = (ticket: Ticket) =>
   ]
     .filter(Boolean)
     .join("\n");
+/**
+ * The word at a row's end. A review is told short (its round, its minutes); the
+ * sentence it stands for and how many repairs it took are the word's own hover.
+ */
+function rowState(ticket: Ticket) {
+  const state = ticketStatusBrief(ticket, t, now.value);
+  const attempts = reviewRepair(ticket)?.repair_attempts;
+  const repair = attempts ? t("Repair {round}", { round: String(attempts) }) : "";
+  return { ...state, repair, tip: state.review ? [state.full, repair].filter(Boolean).join(" · ") : undefined };
+}
 /** The row's hover, and why its tokens are not shown when no client counted them. */
 function rowTip(ticket: Ticket) {
   const spent = ticketTokens.value[ticket.id];
@@ -1547,13 +1557,19 @@ async function setUp() {
                     <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
                          reports the turn itself, so when it is saying the worker is on one the word
                          would repeat it and stands down (ACT-DES §7.4). -->
+                    <!-- A review is its round and its minutes here, a check standing for a report already
+                         accepted; the sentence, and the repairs so far, are in the word's hover and the details. -->
                     <span
                       v-if="reviewInProgress(ticket) || (!runChipSaysRunning(ticket) && !rowPill(ticket))"
-                      class="tr-st"
-                      >{{ ticketStatusText(ticket, t, now) }}</span
+                      :class="['tr-st', { review: rowState(ticket).review }]"
+                      :title="rowState(ticket).tip"
+                      :aria-label="rowState(ticket).tip"
+                      ><Icon v-if="rowState(ticket).accepted" class="tr-st-mark" name="check" :size="11" />{{
+                        rowState(ticket).text
+                      }}</span
                     >
-                    <span v-if="reviewRepair(ticket)?.repair_attempts" class="tr-st">
-                      {{ t("Repair {round}", { round: String(reviewRepair(ticket)?.repair_attempts) }) }}
+                    <span v-if="rowState(ticket).repair && !rowState(ticket).review" class="tr-st">
+                      {{ rowState(ticket).repair }}
                     </span>
                   </div>
                   <input
@@ -3025,6 +3041,19 @@ async function setUp() {
   font-size: var(--text-xs);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+/* A review's round and minutes are short and are the point: never cut. */
+.tr-st.review {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  max-width: none;
+  font-variant-numeric: tabular-nums;
+}
+.tr-st-mark {
+  flex: none;
+  color: var(--ok-ink);
 }
 .tr-line.faded {
   opacity: 0.55;
