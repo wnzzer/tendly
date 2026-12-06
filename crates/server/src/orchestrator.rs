@@ -748,6 +748,12 @@ async fn person_view(
         }
         let reserve = crate::quota_reserve::for_ticket(state, ticket, &settings, false).await?;
         view["tickets"][index]["quota_reserve"] = json!(reserve);
+        let ticket_id = ticket.id;
+        view["tickets"][index]["progress_note"] =
+            db(state, move |store| store.progress_note(ticket_id))
+                .await?
+                .as_ref()
+                .map_or(Value::Null, crate::progress_notes::view);
         let Some(session) = ticket.session_id else {
             continue;
         };
@@ -2507,6 +2513,7 @@ async fn restart(
     let reused = previous.as_ref().and_then(|old| {
         old.checkout_path
             .clone()
+            .filter(|path| std::path::Path::new(path).is_dir())
             .map(|path| crate::agent_sessions::Reused {
                 path,
                 branch: old.checkout_branch.clone(),
@@ -2519,6 +2526,10 @@ async fn restart(
     next.model = model.clone();
     next.effort = effort.clone();
     let reason = ticket.stall.as_ref().map(|stall| stall.reason.clone());
+    // A started isolated ticket whose last worker has no checkout to hand on
+    // (its session was removed, or its worktree was): the new worker starts in
+    // a fresh worktree, so the earlier uncommitted changes are not there.
+    let checkout_lost = reused.is_none() && ticket.isolated;
     let continuation = format!(
         "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
         reason
@@ -2538,15 +2549,18 @@ async fn restart(
                     .map(|branch| format!(" on branch {branch}"))
                     .unwrap_or_default()
             ),
+            _ if checkout_lost => "Its worktree is no longer available to Tendly, so this is a new worktree and its uncommitted changes are NOT here; its commits may still be on its branch (git branch --list 'tendly/*'). Use the progress note below.".to_owned(),
             _ => "Its work, if any, is in this directory.".to_owned(),
         }
     );
-    let prompt = crate::scheduler::task_message(
-        &requirement,
-        &next,
-        &crate::scheduler::task_context(state, &requirement, &next).await?,
-        &continuation,
-    );
+    let mut context = crate::scheduler::task_context(state, &requirement, &next).await?;
+    let directory = match &reused {
+        Some(reused) => Some(std::path::PathBuf::from(&reused.path)),
+        None if ticket.isolated => None,
+        None => crate::root(state, ticket.workspace_id).await.ok(),
+    };
+    context.handoff = Some(crate::progress_notes::load_handoff(state, id, directory).await);
+    let prompt = crate::scheduler::task_message(&requirement, &next, &context, &continuation);
     let start = crate::agent_sessions::Start {
         provider,
         prompt,

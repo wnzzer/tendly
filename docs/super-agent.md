@@ -281,6 +281,8 @@ worker 停下来却没有汇报的情况，Tendly 自己检测出来，而不是
 - **标记和通知**：工单记下 `stall`（种类、一句话原因，例如「哈基米 pro 额度用尽，3h51m 后重置」、客户端原话、重置时间），同时以 worker 的名义记一条 `blocked` 汇报。这样它和其他汇报一样进入「等你处理」，也按批投给大脑，并附上 `tendly_ticket restart` 的提示。worker 再次汇报，或者之后某一轮正常结束，受阻标记就会清除。
 - **端点暂停**：额度、限流、认证这三类出现时，Tendly 会暂停该端点，到重置时间为止，在此之前不再往这个端点派新工单。没用这个端点的工单照常派。暂停记录只在内存里，重启后就没了；这个端点上有一轮正常完成，或者人在 `DELETE /api/orchestrator/endpoint-holds/:id` 手动解除，暂停都会提前结束。
 - **换端点续做**：`POST /api/orchestrator/tickets/:id/restart` 或大脑调用 `tendly_ticket restart`，可以给 `running`（包括受阻）的工单换客户端、端点、模型或深度。旧 worker 如果还在跑会先停掉，但会话保留，对话可以随时查看。新 worker 在同一个 worktree 和分支里启动，首条消息是原始任务，再加一句说明：它在接续一个中断的 worker，先看 `git status`、`git log`、`git diff` 了解进度再继续。账本的 `restarts` 里记下每次换端点的来源、去向、操作人（`brain` 或 `person`）和原因。界面上的按钮可以调用 `orchestrator.ts` 里的 `restartTicket`。
+- **进度笔记与接手**：只靠 worktree 里的改动，换人会丢掉前任已经读过的代码、定下的方案和还没写盘的思路。所以 worker 用 `tendly_report` 的 `notes` 字段（`done`、`current`、`next`、`findings`、`uncommitted`，各不超过 3000 字符，不得含密钥）在重要节点更新工单的进度笔记；它存在 Tendly 的数据库里（`ticket_progress_notes`，迁移 0045），不是 worktree 里的文件——文件会被提交、合并，或随 worktree 一起被清理。`restart`（包括人点的、大脑调用的，以及额度回落后调度器自动续做的）起新 worker 时，首条消息在“接续”那句话之后追加：最新的进度笔记，以及 worktree 现在的 `git status --short --branch`、`git diff --stat HEAD` 和最近 5 条提交，并明确要求先接手已有改动、核对笔记与实际是否一致（不一致以 worktree 为准并在首份汇报里说明）、不要重写。这一段连同笔记最多占 12 KiB，整条消息仍受 32 KiB 上限约束；笔记超出时每个字段按份额截断并标明截掉多少字节，依赖工单的交付汇报用剩下的空间。没有笔记时也会给出 git 摘要，并说明前任没留笔记。工单详情显示最新笔记（已完成、当前步骤、下一步在前，发现/决定与未提交改动折叠）。
+- **中断恢复与改动保留**：看门狗恢复同一个 worker 的中断回合时，恢复消息也带上同样的进度笔记与工作树摘要。普通重启停止旧 worker，并把原 checkout 路径和分支绑定给新会话，未执行 reset、checkout、clean 或 stash。Claude 额度耗尽可能发生在编辑工具执行前，已想好但尚未写盘的工作要靠此前提交的进度笔记接续。旧版本在归档并删除当前 worker 会话后会丢失工单到 checkout 的关联。现在运行中或等待调度的工单保留当前会话记录，须先换 worker 或取消工单才能删除。对于关联已经丢失或目录已被移除的旧工单，重启会创建新工作树，提示新 worker 查找前任分支，并附上仍可读取的进度笔记。
 
 ### 执行会话：同组 tab
 

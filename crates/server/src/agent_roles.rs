@@ -62,6 +62,8 @@ You are a worker in work Tendly supervises: you were given one piece of it, and 
 
 - Call tendly_report whenever how your work stands changes, and always before you end a turn. Use `progress` for news along the way; `ready` when it is done and ready for review, saying what changed and how you checked it; `waiting` with a `question` when you need the person's answer to go on (see below); `blocked` when you cannot go on without something you do not have; `failed` when you tried and could not do it; `no_action` when there was nothing to do.
 - Keep `summary` to a sentence or two. Put the rest (files, commands you ran and their results) in `detail`.
+- Keep your progress note current with `notes` on tendly_report (done, current, next, findings, uncommitted), at the important points and not with every report: once you have read enough to settle a plan, when a step is done, before a long build or test, and before anything that may cut you off. If you are replaced (a restart, a changed endpoint or client), the next worker gets that note and a git summary of the worktree, and goes on from them; what you did not write there, it does not know. The note lives in Tendly, not in the worktree: do not write it to a file, and commit your work as you go so the worktree shows it too.
+- If your first message has a handoff section, you are taking over from an earlier worker: its changes are in the worktree already. Read them and go on; do not redo or rewrite them.
 - Make a question quick to answer. Keep `question` short and self-contained. For a choice, add `options` (e.g. [\"A\", \"B\"]): the person answers with one click. When you need them to run a command, put exactly that command in `command`: they get a copy button. When you are only waiting for them to do something outside that you can detect read-only (a pushed tag, a published release, a finished CI run), add `check` with a read-only git or gh command (and `expect`, if the exit code alone does not tell): Tendly runs it in your checkout and tells you when it succeeds, so the person need not come back. Then end your turn; do not poll yourself.
 - Do only the work you were given. Work you find outside it goes in a report, not into your changes.
 - Your first message carries the workspace brief and the decisions recorded for this work. tendly_note with action=list lists the full records; you cannot write notes.
@@ -182,6 +184,7 @@ fn report_tool() -> Value {
                 "summary": { "type": "string", "description": "A sentence or two." },
                 "detail": { "type": "string", "description": "Files, commands run and their results, decisions made." },
                 "question": { "type": "string", "description": "Only with state waiting: what you need the coordinating session or the person to answer." },
+                "notes": crate::progress_notes::schema_property(),
                 "operation": {
                     "type": "object",
                     "description": "Optional receipt for an external operation already performed within the ticket's authorization.",
@@ -247,6 +250,16 @@ pub async fn report(
         return Err(ApiError::bad("A question goes with state waiting"));
     }
     let ask = crate::report_asks::parse(arguments, question.is_some())?;
+    let notes = crate::progress_notes::parse(arguments)?;
+    if notes.is_some() {
+        // The note is the ticket's; a session that works on none has no use for one.
+        let has_ticket = db(state, move |store| store.ticket_of_session(session)).await?;
+        if has_ticket.is_none() {
+            return Err(ApiError::bad(
+                "notes belong to a ticket's current worker; this session has no ticket (a restart may have replaced it)",
+            ));
+        }
+    }
     let (summary, detail, question) = (
         summary.to_owned(),
         detail.map(str::to_owned),
@@ -293,6 +306,15 @@ pub async fn report(
     if stored.question.is_some() {
         crate::report_asks::store(state, stored.id, session, ask).await?;
     }
+    let note = match notes {
+        Some(update) => {
+            db(state, move |store| {
+                store.update_progress_note(session, &update)
+            })
+            .await?
+        }
+        None => None,
+    };
     crate::scheduler::reported(state, session, report_state).await?;
     let reference = tendly_domain::Ref::report(stored.id);
     let event = db(state, {
@@ -300,10 +322,12 @@ pub async fn report(
         move |store| store.object_event(&reference)
     })
     .await?;
-    Ok(
-        json!({ "recorded": stored.id, "state": stored.state, "ref": reference,
-        "event_id": event.map(|event| event.event_id), "operation_ref": operation_ref }),
-    )
+    let mut result = json!({ "recorded": stored.id, "state": stored.state, "ref": reference,
+        "event_id": event.map(|event| event.event_id), "operation_ref": operation_ref });
+    if let Some(note) = note {
+        result["notes_revision"] = json!(note.revision);
+    }
+    Ok(result)
 }
 
 /// What the conversation keeps about its running turn, for a worker: when

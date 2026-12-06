@@ -466,6 +466,19 @@ pub(super) async fn discard_session(
             "Archive this session before deleting it.",
         ));
     }
+    if db(&state, move |store| store.ticket_of_session(id))
+        .await?
+        .is_some_and(|ticket| {
+            matches!(
+                ticket.stage,
+                tendly_domain::TicketStage::Running | tendly_domain::TicketStage::Queued
+            )
+        })
+    {
+        return Err(ApiError::conflict(
+            "Restart or cancel the ticket before deleting its current worker.",
+        ));
+    }
     state.chats.stop(id).await?;
     if let Some(runtime) = state.runtime.get(&id.to_string()) {
         runtime

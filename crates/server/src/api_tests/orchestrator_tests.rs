@@ -1,10 +1,11 @@
 //! The super agent's ledger: the brain plans with tendly_ticket, the person
 //! approves and accepts, and how far the work is comes from the ledger.
 
-use super::agent_roles_tests::{agent_call, running};
+use super::agent_roles_tests::{agent_call, running, tools_of};
 use super::conversation_tests::wait_event;
 use super::*;
 use std::collections::HashMap;
+use std::path::Path;
 use tendly_domain::ReportState;
 use tendly_domain::TicketStage;
 use tendly_persistence::NewReport;
@@ -3743,6 +3744,16 @@ async fn restart_below_the_reserve_queues_then_resumes_in_the_original_checkout(
     let started = &view_of(&f, &requirement).await["tickets"][0];
     assert_eq!(started["stage"], "running");
     assert!(started["checkout_path"].is_string());
+    let old = started["session_id"].as_str().unwrap().parse().unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    let report = agent_call(
+        &f,
+        &token_of(&f, old),
+        "tendly_report",
+        json!({"state":"progress","summary":"Plan settled","notes":{"current":"Continue after quota recovery"}}),
+    )
+    .await;
+    assert_eq!(report["isError"], false, "{report}");
     reserve_balance(&f, endpoint, 18.0, 0);
     let reply = tool_text(
         &agent_call(
@@ -3769,6 +3780,14 @@ async fn restart_below_the_reserve_queues_then_resumes_in_the_original_checkout(
     assert_ne!(resumed["session_id"], started["session_id"]);
     assert_eq!(resumed["checkout_path"], started["checkout_path"]);
     assert_eq!(resumed["endpoint_id"], endpoint.to_string());
+    let new = resumed["session_id"].as_str().unwrap().parse().unwrap();
+    let events = wait_event(&f, new, "message", None).await;
+    assert!(events.iter().any(|event| {
+        event["role"] == "user"
+            && event["text"].as_str().is_some_and(|text| {
+                text.contains("Continue after quota recovery") && text.contains("$ git status")
+            })
+    }));
     f.state.chats.shutdown().await;
 }
 
@@ -3962,6 +3981,23 @@ async fn watchdog_worker(f: &Fixture, token: &str) -> (String, Uuid) {
 async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked() {
     let (f, brain, token, _, _) = stall_fixture().await;
     let (requirement, worker) = watchdog_worker(&f, &token).await;
+    let report = agent_call(
+        &f,
+        &token_of(&f, worker),
+        "tendly_report",
+        json!({"state":"progress","summary":"Plan settled","notes":{"next":"Resume the existing implementation"}}),
+    )
+    .await;
+    assert_eq!(report["isError"], false, "{report}");
+    let checkout = f
+        .state
+        .store
+        .get_session(worker)
+        .unwrap()
+        .unwrap()
+        .checkout_path
+        .unwrap();
+    std::fs::write(Path::new(&checkout).join("resume-wip.txt"), "wip").unwrap();
     for attempt in 0..2 {
         tokio::time::timeout(Duration::from_secs(10), async {
             while crate::conversations::stop_if_idle(&f.state, worker)
@@ -3998,6 +4034,16 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
         .await
         .unwrap();
     let events = f.state.store.conversation(worker).unwrap().events;
+    let resume = events
+        .iter()
+        .find_map(|event| {
+            event["text"].as_str().filter(|text| {
+                event["role"] == "user" && text.contains("Your turn was interrupted.")
+            })
+        })
+        .unwrap();
+    assert!(resume.contains("Resume the existing implementation"));
+    assert!(resume.contains("?? resume-wip.txt"));
     assert_eq!(
         events
             .iter()
@@ -6154,5 +6200,338 @@ async fn a_question_offers_replies_a_command_and_a_check_that_answers_it_when_do
     let answer = &view["tickets"][0]["last_report"]["ask"]["answer"];
     assert_eq!(answer["by"], "brain", "{view}");
     assert_eq!(answer["text"], "A, as the person said");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_workers_progress_note_and_worktree_reach_the_worker_that_replaces_it() {
+    let (f, _brain, token, _first, spare) = stall_fixture().await;
+    let (requirement, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    let old_token = token_of(&f, old);
+    let old_checkout = f
+        .state
+        .store
+        .get_session(old)
+        .unwrap()
+        .unwrap()
+        .checkout_path
+        .expect("an isolated worker has a worktree");
+    // Work that is on disk but not committed: the next worker must be shown it.
+    std::fs::write(Path::new(&old_checkout).join("half-done.txt"), "wip").unwrap();
+
+    // The tool offers the note, and a report may carry it.
+    let tools = tools_of(&f, &old_token).await;
+    let report_tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "tendly_report")
+        .unwrap();
+    assert!(
+        report_tool["inputSchema"]["properties"]["notes"]["properties"]["uncommitted"].is_object()
+    );
+    let first = agent_call(
+        &f,
+        &old_token,
+        "tendly_report",
+        json!({ "state": "progress", "summary": "Read the code", "notes": {
+            "done": "Read crates/server/src/scheduler.rs; the plan is a new table",
+            "current": "Writing half-done.txt",
+            "next": "Wire it into restart",
+            "findings": "Decision: keep the note in Tendly state, not in the worktree",
+        }}),
+    )
+    .await;
+    assert_eq!(first["isError"], false, "{first}");
+    assert_eq!(tool_text(&first)["notes_revision"], 1);
+    // A field left out keeps its text; an empty one clears it.
+    let second = agent_call(
+        &f,
+        &old_token,
+        "tendly_report",
+        json!({ "state": "progress", "summary": "Started writing", "notes": {
+            "current": "Wiring restart", "uncommitted": "half-done.txt: placeholder, not working", "next": "" }}),
+    )
+    .await;
+    assert_eq!(tool_text(&second)["notes_revision"], 2, "{second}");
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    let note = f.state.store.progress_note(ticket_id).unwrap().unwrap();
+    assert_eq!(
+        note.done,
+        "Read crates/server/src/scheduler.rs; the plan is a new table"
+    );
+    assert_eq!(note.current, "Wiring restart");
+    assert_eq!(note.next, "");
+    assert_eq!(note.session_id, Some(old));
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["progress_note"]["current"],
+        "Wiring restart"
+    );
+    assert_eq!(view["tickets"][0]["progress_note"]["revision"], 2);
+
+    // Bad notes are refused whole, and do not touch the stored note or add a report.
+    let reports = f.state.store.reports(old, 50).unwrap().len();
+    for notes in [
+        json!({ "plan": "x" }),
+        json!({}),
+        json!({ "done": 3 }),
+        json!({ "done": "x".repeat(crate::progress_notes::FIELD_LIMIT + 1) }),
+        json!({ "done": "token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789" }),
+    ] {
+        let refused = agent_call(
+            &f,
+            &old_token,
+            "tendly_report",
+            json!({ "state": "progress", "summary": "x", "notes": notes }),
+        )
+        .await;
+        assert_eq!(refused["isError"], true, "{refused}");
+    }
+    assert_eq!(f.state.store.reports(old, 50).unwrap().len(), reports);
+    assert_eq!(
+        f.state
+            .store
+            .progress_note(ticket_id)
+            .unwrap()
+            .unwrap()
+            .revision,
+        2
+    );
+
+    // A restart on another endpoint: the new worker's first message carries the note,
+    // the worktree as it stands, and the instruction to take over and not rewrite.
+    let (code, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": spare["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{restarted}");
+    let new: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(new, old);
+    assert_eq!(
+        f.state
+            .store
+            .get_session(new)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .as_deref(),
+        Some(old_checkout.as_str()),
+        "the same worktree"
+    );
+    let events = wait_event(&f, new, "message", None).await;
+    let prompt = events
+        .iter()
+        .find(|event| event["role"] == "user")
+        .and_then(|event| event["text"].as_str())
+        .expect("the new worker receives its first message");
+    assert!(prompt.len() <= crate::conversations::MAX_MESSAGE_BYTES);
+    for expected in [
+        "Handoff from the earlier worker",
+        "Read crates/server/src/scheduler.rs; the plan is a new table",
+        "Wiring restart",
+        "Decision: keep the note in Tendly state",
+        "half-done.txt: placeholder, not working",
+        "$ git status --short --branch",
+        "?? half-done.txt",
+        "Do not redo or rewrite work that is already in the worktree",
+    ] {
+        assert!(
+            prompt.contains(expected),
+            "missing {expected:?} in {prompt}"
+        );
+    }
+    assert!(!prompt.contains("\nNext:"), "a cleared field is not listed");
+    // The replaced worker can no longer write the ticket's note.
+    let late = agent_call(
+        &f,
+        &old_token,
+        "tendly_report",
+        json!({ "state": "progress", "summary": "late", "notes": { "done": "stale" } }),
+    )
+    .await;
+    assert_eq!(late["isError"], true, "{late}");
+    assert_eq!(
+        f.state
+            .store
+            .progress_note(ticket_id)
+            .unwrap()
+            .unwrap()
+            .done,
+        "Read crates/server/src/scheduler.rs; the plan is a new table"
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restart_without_a_note_still_shows_the_worktree_and_a_huge_note_is_cut_to_its_budget() {
+    let (f, _brain, token, _first, spare) = stall_fixture().await;
+    let mut big = ticket(&f, "A", &[], "code");
+    big["task"] = json!("x".repeat(9_000));
+    let (requirement, ids) = approved(&f, &token, json!([big])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+
+    // No note was ever written: the first message says so and still has the git state.
+    let (code, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": spare["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{restarted}");
+    let middle: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let events = wait_event(&f, middle, "message", None).await;
+    let prompt = events
+        .iter()
+        .find(|event| event["role"] == "user")
+        .and_then(|event| event["text"].as_str())
+        .unwrap();
+    assert!(prompt.contains("It left no progress note"), "{prompt}");
+    assert!(prompt.contains("$ git status --short --branch"));
+    wait_event(&f, middle, "turn", Some("completed")).await;
+
+    // Five full fields are more than the handoff may take: each is cut, and the message fits.
+    let middle_token = token_of(&f, middle);
+    let field = |character: &str| character.repeat(crate::progress_notes::FIELD_LIMIT);
+    let result = agent_call(
+        &f,
+        &middle_token,
+        "tendly_report",
+        json!({ "state": "progress", "summary": "Lots to say", "notes": {
+            "done": field("甲"), "current": field("乙"), "next": field("丙"),
+            "findings": field("丁"), "uncommitted": field("戊") }}),
+    )
+    .await;
+    assert_eq!(result["isError"], false, "{result}");
+    let (code, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": spare["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{restarted}");
+    let last: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let events = wait_event(&f, last, "message", None).await;
+    let prompt = events
+        .iter()
+        .find(|event| event["role"] == "user")
+        .and_then(|event| event["text"].as_str())
+        .unwrap();
+    assert!(
+        prompt.len() <= crate::conversations::MAX_MESSAGE_BYTES,
+        "{}",
+        prompt.len()
+    );
+    assert!(prompt.contains("bytes cut]"));
+    for character in ['甲', '乙', '丙', '丁', '戊'] {
+        assert!(prompt.contains(character), "{character} was dropped");
+    }
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restart_whose_worktree_cannot_be_handed_on_says_so_and_still_carries_the_note() {
+    let (f, _brain, token, _first, spare) = stall_fixture().await;
+    let (requirement, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, old, "turn", Some("completed")).await;
+    let result = agent_call(
+        &f,
+        &token_of(&f, old),
+        "tendly_report",
+        json!({ "state": "progress", "summary": "Mapped it", "notes": {
+            "findings": "The restart code is in orchestrator.rs; edit continuation there" }}),
+    )
+    .await;
+    assert_eq!(result["isError"], false, "{result}");
+    let old_checkout = f
+        .state
+        .store
+        .get_session(old)
+        .unwrap()
+        .unwrap()
+        .checkout_path;
+
+    // The worker's session record goes away (archived, then deleted), taking the
+    // ticket's link to its worktree with it.
+    f.state.chats.stop(old).await.unwrap();
+    f.state.store.set_session_archived(old, true).unwrap();
+    let (code, body) = call(
+        f.app(),
+        "DELETE",
+        &format!("/api/sessions/{old}"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    // Simulate an older Tendly installation that allowed the deletion.
+    assert!(f.state.store.delete_session(old).unwrap());
+    let (code, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{}/restart", ids["A"]),
+        json!({ "endpoint_id": spare["id"] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{restarted}");
+    let new: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let session = f.state.store.get_session(new).unwrap().unwrap();
+    assert_ne!(session.checkout_path, old_checkout, "a new worktree");
+    let events = wait_event(&f, new, "message", None).await;
+    let prompt = events
+        .iter()
+        .find(|event| event["role"] == "user")
+        .and_then(|event| event["text"].as_str())
+        .unwrap();
+    assert!(
+        prompt.contains("uncommitted changes are NOT here"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Its work, if any, is in this directory"));
+    assert!(prompt.contains("edit continuation there"));
+    // Its worktree is not the new worker's, so no git summary is claimed for it.
+    assert!(!prompt.contains("$ git status"), "{prompt}");
     f.state.chats.shutdown().await;
 }

@@ -379,6 +379,11 @@ fn upgrades_both_orders_of_0037_and_0038_without_rewriting_deliveries() {
                     row.get::<_, i64>(0)
                 })
                 .unwrap();
+            connection
+                .query_row("SELECT count(*) FROM ticket_progress_notes", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
         }
     }
 }
@@ -985,4 +990,117 @@ fn references_survive_v36_upgrade_worker_replacement_and_deletion() {
         Some(work_ref)
     );
     assert_eq!(store.historical_ticket_id(child.id).unwrap(), None);
+}
+
+#[test]
+fn a_progress_note_merges_updates_belongs_to_the_current_worker_and_goes_with_its_ticket() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, ticket, worker) = brain_fixture(&store, "A");
+    assert_eq!(store.progress_note(ticket.id).unwrap(), None);
+    let update = |done: Option<&str>, next: Option<&str>| ProgressUpdate {
+        done: done.map(str::to_owned),
+        next: next.map(str::to_owned),
+        ..ProgressUpdate::default()
+    };
+
+    let first = store
+        .update_progress_note(worker.id, &update(Some("read the code"), Some("write it")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (first.revision, first.done.as_str(), first.next.as_str()),
+        (1, "read the code", "write it")
+    );
+    assert_eq!(first.session_id, Some(worker.id));
+    // What an update leaves out stays; an empty field clears.
+    let second = store
+        .update_progress_note(worker.id, &update(None, Some("")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (second.revision, second.done.as_str(), second.next.as_str()),
+        (2, "read the code", "")
+    );
+    assert!(!second.is_blank());
+    assert_eq!(store.progress_note(ticket.id).unwrap(), Some(second));
+
+    // A session that works on no ticket (one a restart replaced) writes nothing.
+    let stranger = store
+        .create_session(
+            store.get_session(worker.id).unwrap().unwrap().workspace_id,
+            ProviderKind::Codex,
+            "Replaced",
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .update_progress_note(stranger.id, &update(Some("x"), None))
+            .unwrap(),
+        None
+    );
+    // The next worker of the ticket continues the same note.
+    let mut moved = store.ticket(ticket.id).unwrap().unwrap();
+    moved.session_id = Some(stranger.id);
+    store.update_ticket(&moved).unwrap();
+    let third = store
+        .update_progress_note(stranger.id, &update(None, Some("go on")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (third.revision, third.done.as_str(), third.session_id),
+        (3, "read the code", Some(stranger.id))
+    );
+
+    // The note outlives its worker sessions, and not its ticket.
+    store.set_session_archived(worker.id, true).unwrap();
+    assert!(store.delete_session(worker.id).unwrap());
+    assert!(store.progress_note(ticket.id).unwrap().is_some());
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM tickets WHERE id=?1", [ticket.id.to_string()])
+        .unwrap();
+    assert_eq!(store.progress_note(ticket.id).unwrap(), None);
+}
+
+#[test]
+fn the_progress_note_table_is_added_to_a_database_that_has_none_and_survives_reopening() {
+    let path = std::env::temp_dir().join(format!("tendly-progress-note-{}.db", Uuid::new_v4()));
+    let ticket_id;
+    {
+        let store = Store::open(&path).unwrap();
+        let (_, _, ticket, worker) = brain_fixture(&store, "A");
+        ticket_id = ticket.id;
+        store
+            .update_progress_note(
+                worker.id,
+                &ProgressUpdate {
+                    current: Some("halfway".into()),
+                    ..ProgressUpdate::default()
+                },
+            )
+            .unwrap();
+        // As a database from before the table: dropped, and marked as old as 40.
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE ticket_progress_notes; PRAGMA user_version=40;")
+            .unwrap();
+    }
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.progress_note(ticket_id).unwrap(), None);
+        assert_eq!(
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            crate::migrations::SCHEMA_VERSION
+        );
+    }
+    let _ = std::fs::remove_file(&path);
 }

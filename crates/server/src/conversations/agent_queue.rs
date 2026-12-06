@@ -103,13 +103,24 @@ pub(crate) async fn agent_message(
 
 // Called with the operations lock held, so recovery and ordinary messages
 // share the same durable queue and cannot race delivery.
-pub(super) async fn enqueue_locked(state: &AppState, id: SessionId, text: String) -> Result<()> {
+pub(super) async fn enqueue_locked(
+    state: &AppState,
+    id: SessionId,
+    text: String,
+    handoff: &crate::scheduler::Handoff,
+) -> Result<()> {
     let mut pending = Pending {
         id: uuid::Uuid::new_v4(),
         text,
         reopen: true,
     };
     merge_pending(state, id, &mut pending).await?;
+    let budget = super::MAX_MESSAGE_BYTES.saturating_sub(pending.text.len());
+    pending.text.push_str(&crate::progress_notes::handoff_text(
+        handoff.note.as_ref(),
+        handoff.git.as_deref(),
+        budget,
+    ));
     validate_message(&pending.input())?;
     save(state, id, &pending)?;
     crate::scheduler::wake();

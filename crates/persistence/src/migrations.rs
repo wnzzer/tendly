@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 41;
+pub(crate) const SCHEMA_VERSION: i64 = 45;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -11,6 +11,8 @@ const DELIVERY_REPORT_SQL: &str =
 /// Idempotent, so it runs on every open: a database another build already
 /// marked 39 (or later work numbered the same) still gets the table.
 const REPORT_ASKS_SQL: &str = include_str!("../../../migrations/0039_report_asks.sql");
+/// Idempotent, so it runs on every open, like the report asks table.
+const PROGRESS_NOTES_SQL: &str = include_str!("../../../migrations/0045_ticket_progress_notes.sql");
 const REVIEW_CONFIRMATION_SQL: &str =
     "ALTER TABLE tickets ADD COLUMN review_report_confirmed INTEGER NOT NULL DEFAULT 0;";
 
@@ -443,6 +445,7 @@ impl Store {
         tx.execute_batch(REPORT_ASKS_SQL)?;
         migrate_review_follow_up(&tx)?;
         migrate_session_stop_reason(&tx)?;
+        tx.execute_batch(PROGRESS_NOTES_SQL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {

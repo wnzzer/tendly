@@ -817,9 +817,21 @@ pub fn task_message(
         }
     }
     message.push_str(
-        "\nReport with tendly_report as you go, and with state ready when it is done. When delivering files for the person to inspect, you can open them in Tendly with tendly_show.",
+        "\nReport with tendly_report as you go, and with state ready when it is done. At important milestones update the ticket progress note with tendly_report notes (done, current, next, findings, uncommitted) so a replacement can continue. When delivering files for the person to inspect, you can open them in Tendly with tendly_show.",
     );
     message.push_str(continuation);
+    // The worker this one replaces: its note and the worktree as it stands.
+    // Capped, so the dependencies below still get what is left of the message.
+    if let Some(handoff) = &context.handoff {
+        let budget = crate::conversations::MAX_MESSAGE_BYTES
+            .saturating_sub(message.len())
+            .min(crate::progress_notes::HANDOFF_BUDGET);
+        message.push_str(&crate::progress_notes::handoff_text(
+            handoff.note.as_ref(),
+            handoff.git.as_deref(),
+            budget,
+        ));
+    }
     append_dependency_handoffs(&mut message, context);
     message
 }
@@ -829,7 +841,7 @@ fn omitted_report_text(bytes: usize) -> String {
 }
 
 /// Divide the budget equally, redistributing an entry's unused share when it fits.
-fn dependency_preview_share(mut budget: usize, mut sizes: Vec<usize>) -> usize {
+pub(crate) fn dependency_preview_share(mut budget: usize, mut sizes: Vec<usize>) -> usize {
     sizes.sort_unstable();
     for (index, size) in sizes.iter().enumerate() {
         let share = budget / (sizes.len() - index);
@@ -912,8 +924,18 @@ pub struct TicketContext {
     pub brief: Option<String>,
     /// The notes that apply to this requirement, already cut to theirs.
     pub notes: Option<String>,
+    /// What the worker this one replaces left behind; none on a first start.
+    pub handoff: Option<Handoff>,
     /// Approved outputs of this ticket's direct dependencies.
     dependencies: Vec<(TicketId, String, String, Option<tendly_domain::AgentReport>)>,
+}
+
+/// What a replacing worker is given of its predecessor: the ticket's progress
+/// note and a git summary of the worktree.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Handoff {
+    pub note: Option<tendly_persistence::ProgressNote>,
+    pub git: Option<String>,
 }
 
 /// Read the relevant workspace memory and delivered dependency reports.
@@ -956,6 +978,7 @@ pub async fn task_context(
             brief,
             notes,
             dependencies,
+            handoff: None,
         }),
         // Memory is extra: a record Tendly cannot read must not keep a worker
         // from starting. It is logged, and the ticket goes out as it did
