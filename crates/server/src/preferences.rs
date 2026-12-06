@@ -47,6 +47,10 @@ pub struct Preferences {
     /// Automatically add cross-review when planning a code ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_review_repair: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_repair_limit: Option<u8>,
     /// Official account IDs whose endpoint quota badge the user has hidden.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_account_quotas: Vec<Uuid>,
@@ -81,6 +85,8 @@ impl Default for Preferences {
             clients: BTreeMap::new(),
             agent_tools: None,
             cross_review: None,
+            automatic_review_repair: None,
+            review_repair_limit: None,
             hidden_account_quotas: Vec::new(),
             resource_monitoring: None,
             appearance: None,

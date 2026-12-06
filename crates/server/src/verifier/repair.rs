@@ -1,0 +1,340 @@
+use super::*;
+use tendly_domain::{Deliverable, Ref, RefKind, ReportState, ReviewRetry};
+
+const DEFAULT_REPAIR_LIMIT: u8 = 2;
+
+fn control(ticket: &Ticket) -> Option<&ReviewRetry> {
+    ticket
+        .acceptance
+        .iter()
+        .find(|c| c.check == AcceptanceCheck::Review)?
+        .review_retry
+        .as_ref()
+}
+
+fn control_mut(ticket: &mut Ticket) -> &mut ReviewRetry {
+    ticket
+        .acceptance
+        .iter_mut()
+        .find(|c| c.check == AcceptanceCheck::Review)
+        .expect("ticket with a review condition")
+        .review_retry
+        .get_or_insert_default()
+}
+
+fn blockers(ticket: &Ticket) -> Vec<&str> {
+    ticket
+        .acceptance
+        .iter()
+        .filter(|c| c.check == AcceptanceCheck::Review && c.status == AcceptanceStatus::Failed)
+        .filter_map(|c| {
+            c.verifier
+                .as_ref()
+                .filter(|note| note.verdict == Verdict::Blocking)
+        })
+        .flat_map(|note| note.issues.iter().map(String::as_str))
+        .collect()
+}
+
+fn summaries(ticket: &Ticket) -> String {
+    ticket
+        .acceptance
+        .iter()
+        .filter_map(|c| c.review_retry.as_ref().map(|retry| (c, retry)))
+        .flat_map(|(c, retry)| {
+            retry.rounds.iter().enumerate().map(move |(index, round)| {
+                format!(
+                    "{} · round {}: {}\n{}",
+                    c.label,
+                    index + 1,
+                    round.summary,
+                    round.issues.join("\n")
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn repair_job(ticket: &Ticket, issues: &[&str]) -> String {
+    format!(
+        "Review of {} found {} blocking items. Fix only these items. Leave everything else unchanged. Commit the fixes and report ready. If you disagree, report waiting and explain why.\n\n- {}",
+        ticket.key,
+        issues.len(),
+        issues.join("\n- "),
+    )
+}
+
+async fn escalate(state: &AppState, mut ticket: Ticket, reason: String) -> Result<(), ApiError> {
+    let retry = control_mut(&mut ticket);
+    retry.repair_message = None;
+    retry.repair_stopped = Some(reason.clone());
+    let ticket = crate::orchestrator::save_ticket(state, ticket).await?;
+    let mut failures = Vec::new();
+    if let Some(condition) = ticket
+        .acceptance
+        .iter()
+        .find(|c| c.check == AcceptanceCheck::Review && c.status == AcceptanceStatus::Failed)
+    {
+        let mut item = crate::orchestrator::failed_item(condition);
+        item.analysis = Some(format!(
+            "{}\nAutomatic repair stopped: {reason}\n\nReview rounds:\n{}",
+            item.analysis.unwrap_or_default(),
+            summaries(&ticket)
+        ));
+        failures.push(item);
+    }
+    tell_brain(state, &ticket, failures).await;
+    Ok(())
+}
+
+pub(super) async fn reconcile(state: &AppState, id: TicketId) -> Result<(), ApiError> {
+    let _change = CHANGES.lock().await;
+    let mut ticket = crate::orchestrator::ticket_record(state, id).await?;
+    if ticket.stage != TicketStage::Review {
+        return Ok(());
+    }
+    let issues = blockers(&ticket);
+    if issues.is_empty()
+        || control(&ticket).is_some_and(|retry| retry.repair_stopped.is_some())
+        || ticket.acceptance.iter().any(|c| {
+            is_running_review(c)
+                || requested_review(c)
+                || (needs_review(c) && c.status == AcceptanceStatus::Pending)
+        })
+    {
+        return Ok(());
+    }
+    let Some(worker) = ticket
+        .session_id
+        .filter(|id| state.chats.get(*id).is_some_and(|chat| chat.running()))
+    else {
+        return escalate(state, ticket, "The worker session is gone.".into()).await;
+    };
+    if let Some(message) = control(&ticket).and_then(|retry| retry.repair_message) {
+        let reference = Ref::uuid(RefKind::Message, message);
+        match db(state, move |store| store.message_status(&reference))
+            .await?
+            .as_ref()
+            .and_then(|status| status["delivery"].as_str())
+        {
+            Some("closed" | "uncertain") => {
+                return escalate(
+                    state,
+                    ticket,
+                    "The repair message could not reach its worker.".into(),
+                )
+                .await;
+            }
+            Some(_) => return Ok(()),
+            None => {
+                return crate::conversations::routing::queue_review_repair(
+                    state,
+                    worker,
+                    message,
+                    repair_job(&ticket, &issues),
+                    id,
+                )
+                .await;
+            }
+        }
+    }
+    let preferences = crate::preferences::load(state).await?;
+    if preferences.automatic_review_repair == Some(false) || ticket.deliverable != Deliverable::Code
+    {
+        return escalate(
+            state,
+            ticket,
+            "Automatic review repair is disabled for this ticket.".into(),
+        )
+        .await;
+    }
+    let attempts = control(&ticket).map_or(0, |retry| retry.repair_attempts);
+    if attempts
+        >= preferences
+            .review_repair_limit
+            .unwrap_or(DEFAULT_REPAIR_LIMIT)
+    {
+        return escalate(
+            state,
+            ticket,
+            "The automatic review repair limit was reached.".into(),
+        )
+        .await;
+    }
+    let job = repair_job(&ticket, &issues);
+    let message = Uuid::new_v4();
+    let retry = control_mut(&mut ticket);
+    retry.repair_attempts += 1;
+    retry.repair_message = Some(message);
+    crate::orchestrator::save_ticket(state, ticket).await?;
+    crate::conversations::routing::queue_review_repair(state, worker, message, job, id).await
+}
+
+pub(crate) async fn worker_reported(
+    state: &AppState,
+    session: SessionId,
+    report: ReportState,
+) -> Result<(), ApiError> {
+    if !matches!(report, ReportState::Ready | ReportState::Waiting) {
+        return Ok(());
+    }
+    let _change = CHANGES.lock().await;
+    let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
+        return Ok(());
+    };
+    let Some(message) = control(&ticket).and_then(|retry| retry.repair_message) else {
+        return Ok(());
+    };
+    if ticket.stage != TicketStage::Review {
+        return Ok(());
+    }
+    let reference = Ref::uuid(RefKind::Message, message);
+    let status = db(state, move |store| store.message_status(&reference)).await?;
+    if report == ReportState::Waiting {
+        if status
+            .as_ref()
+            .and_then(|status| status["delivery"].as_str())
+            .is_some_and(|delivery| matches!(delivery, "dispatching" | "delivered"))
+        {
+            let report = db(state, move |store| {
+                store.last_report_in_state(session, ReportState::Waiting)
+            })
+            .await?;
+            let reason = report.map_or_else(
+                || "The worker declined the repair.".into(),
+                |report| {
+                    format!(
+                        "The worker declined the repair: {}\n{}\n{}",
+                        report.summary,
+                        report.detail.unwrap_or_default(),
+                        report.question.unwrap_or_default()
+                    )
+                },
+            );
+            escalate(state, ticket, reason).await?;
+        }
+    } else {
+        control_mut(&mut ticket).repair_message = None;
+        for condition in ticket.acceptance.iter_mut().filter(|c| needs_review(c)) {
+            let retry = condition.review_retry.get_or_insert_default();
+            if !retry.paused {
+                retry.requested = true;
+            }
+        }
+        crate::orchestrator::save_ticket(state, ticket).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn preserve_after_delivery(state: &AppState, ticket: &mut Ticket) {
+    if !ticket.acceptance.iter().any(continues_after_delivery) {
+        return;
+    }
+    let head = match worker_of(state, ticket).await {
+        Ok(worker) => checkout_head(state, &worker).await,
+        Err(_) => None,
+    };
+    for condition in ticket
+        .acceptance
+        .iter_mut()
+        .filter(|c| continues_after_delivery(c))
+    {
+        let running = is_running_review(condition);
+        let retry = condition.review_retry.get_or_insert_default();
+        retry.post_delivery = true;
+        retry.delivery_head.clone_from(&head);
+        if !running && !retry.paused {
+            retry.requested = true;
+        }
+    }
+}
+
+fn continues_after_delivery(condition: &Acceptance) -> bool {
+    needs_review(condition)
+        && (requested_review(condition)
+            || matches!(
+                condition.status,
+                AcceptanceStatus::Running | AcceptanceStatus::Pending
+            ))
+}
+
+pub(super) async fn follow_up(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
+    if ticket.acceptance.iter().any(post_delivery) {
+        return Ok(());
+    }
+    let evidence = ticket
+        .acceptance
+        .iter()
+        .filter_map(|condition| {
+            let retry = condition.review_retry.as_ref()?;
+            let note = retry.rounds.last()?;
+            (retry.delivery_head.is_some() && note.verdict == Verdict::Blocking)
+                .then_some((retry.delivery_head.as_deref()?, &note.issues))
+        })
+        .collect::<Vec<_>>();
+    let Some((head, _)) = evidence.first() else {
+        return Ok(());
+    };
+    let id = ticket.id;
+    if db(state, move |store| store.follow_up_ticket(id))
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let now = Utc::now();
+    let new_id = Uuid::new_v4();
+    let mut draft = ticket.clone();
+    draft.id = new_id;
+    draft.key = format!("FIX-{}", &new_id.simple().to_string()[..8]);
+    draft.title = format!("Follow-up fix: {}", ticket.title);
+    let issues = evidence
+        .iter()
+        .flat_map(|(_, issues)| issues.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    draft.task = format!(
+        "Fix the post-delivery review blockers of {} [{}]. Start from the delivered commit {head}.\n\n- {}",
+        ticket.key,
+        Ref::uuid(RefKind::Ticket, id),
+        issues.join("\n- ")
+    );
+    draft.kind = Some("fix".into());
+    draft.follow_up_to = Some(id);
+    // Tickets are created by a brain or a person; the brain owns this draft.
+    draft.created_by = "brain".into();
+    draft.stage = TicketStage::Draft;
+    draft.session_id = None;
+    draft.isolated = true;
+    draft.base = Some((*head).into());
+    draft.review_base = None;
+    draft.review = Some(true);
+    draft.depends_on = vec![id];
+    draft.push_to.clear();
+    draft.stall = None;
+    draft.restarts.clear();
+    draft.acceptance = vec![
+        Acceptance::person("Confirm the follow-up fixes"),
+        Acceptance {
+            check: AcceptanceCheck::Review,
+            label: "Cross-review".into(),
+            ..Acceptance::person("Cross-review")
+        },
+    ];
+    draft.created_at = now;
+    draft.updated_at = now;
+    db(state, move |store| store.add_ticket(&draft)).await?;
+    let (requirement, _) = crate::orchestrator::load(state, ticket.requirement_id).await?;
+    crate::scheduler::notify_brain(
+        state,
+        requirement.brain_session_id,
+        Ref::uuid(RefKind::Ticket, new_id),
+        format!(
+            "\n- Post-delivery review of {} found blockers. Follow-up fix draft [{}].\n  - {}",
+            ticket.key,
+            Ref::uuid(RefKind::Ticket, new_id),
+            issues.join("\n  - ")
+        ),
+    );
+    Ok(())
+}

@@ -32,6 +32,8 @@ export type Preferences = Record<AgentProviderKind, ProviderPreference> & {
   hidden_account_quotas?: string[];
   agent_tools?: boolean;
   cross_review?: boolean;
+  automatic_review_repair?: boolean;
+  review_repair_limit?: number;
   resource_monitoring?: boolean;
   appearance?: string;
   terminal_appearance?: string;

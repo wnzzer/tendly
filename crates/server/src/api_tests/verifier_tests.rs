@@ -384,6 +384,12 @@ async fn a_review_runs_on_another_client_and_a_command_is_never_the_verifiers_to
     assert_eq!(view["tickets"][0]["acceptance"][1]["met"], false);
     assert_eq!(view["tickets"][0]["acceptance"][1]["status"], "failed");
 
+    // With automatic repair disabled, a blocking verdict goes to the brain.
+    let mut preferences = crate::preferences::load(&f.state).await.unwrap();
+    preferences.automatic_review_repair = Some(false);
+    crate::preferences::save(&f.state, &preferences)
+        .await
+        .unwrap();
     // Blocking: the condition fails with the issues, and the brain and the
     // person hear of it.
     let blocking = agent_call(
@@ -1685,4 +1691,265 @@ async fn plans_default_to_cross_review_and_respect_ticket_and_preference_opt_out
         1
     );
     f.state.chats.shutdown().await;
+}
+
+async fn current_reviewer(f: &Fixture, requirement: &str) -> Uuid {
+    let view = view_of(f, requirement).await;
+    view["tickets"][0]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn block_review(f: &Fixture, reviewer: Uuid, round: Uuid, issue: &str) -> Value {
+    agent_call(
+        f,
+        &token_of(f, reviewer),
+        "tendly_verdict",
+        json!({
+            "condition": 0, "review_round": round, "verdict": "blocking",
+            "summary": issue, "issues": [issue], "suggestions": ["Optional cleanup"],
+        }),
+    )
+    .await
+}
+
+async fn worker_review_report(f: &Fixture, worker: Uuid, state: &str, summary: &str) {
+    let result = agent_call(f, &token_of(f, worker), "tendly_report", json!({
+        "state": state, "summary": summary,
+        "question": if state == "waiting" { json!("Can we keep the original behavior?") } else { Value::Null },
+    })).await;
+    assert_eq!(result["isError"], false, "{result}");
+}
+
+fn repair_brain_messages(f: &Fixture, brain: Uuid, text: &str) -> usize {
+    f.state
+        .store
+        .conversation(brain)
+        .unwrap()
+        .events
+        .iter()
+        .filter(|event| {
+            event["role"] == "user"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(text))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn automatic_repair_rechecks_the_increment_and_escalates_once_at_the_default_limit() {
+    let f = chat_fixture();
+    let (brain, requirement, ticket, worker, worktree) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let id = ticket.parse().unwrap();
+    let reviewer = current_reviewer(&f, &requirement).await;
+    wait_event(&f, reviewer, "turn", Some("completed")).await;
+
+    for round in 0..3 {
+        let review_id = review_rounds(&f, reviewer)[round];
+        let issue = format!("fixture blocker {}", round + 1);
+        let verdict = block_review(&f, reviewer, review_id, &issue).await;
+        assert_eq!(verdict["isError"], false, "{verdict}");
+        let stored = f.state.store.ticket(id).unwrap().unwrap();
+        let retry = stored.acceptance[0].review_retry.as_ref().unwrap();
+        assert_eq!(retry.rounds.len(), round + 1);
+        assert!(retry.reviewed_head.is_some());
+        assert_eq!(retry.rounds[round].suggestions, ["Optional cleanup"]);
+        if round == 2 {
+            assert!(retry.repair_message.is_none());
+            assert!(retry.repair_stopped.as_deref().unwrap().contains("limit"));
+            break;
+        }
+        assert_eq!(usize::from(retry.repair_attempts), round + 1);
+        told(&f, worker, &["Fix only these items", &issue]).await;
+        wait_event(&f, worker, "turn", Some("completed")).await;
+        assert!(!said_to(&f, brain, &issue));
+
+        std::fs::write(worktree.join("feature.txt"), format!("repair {round}\n")).unwrap();
+        git(&worktree, &["add", "feature.txt"]);
+        git(&worktree, &["commit", "-qm", "Repair"]);
+        worker_review_report(&f, worker, "ready", "repair handoff").await;
+        told(
+            &f,
+            reviewer,
+            &[
+                &issue,
+                "incremental diff",
+                "full diff (omit condition) is for reference only",
+                "data-loss",
+            ],
+        )
+        .await;
+        assert_eq!(current_reviewer(&f, &requirement).await, reviewer);
+        // A repair handoff is Tendly's to recheck: it never wakes the brain.
+        crate::scheduler::pass(&f.state).await;
+        assert!(!said_to(&f, brain, "repair handoff"));
+        let diff = tool_text(
+            &agent_call(
+                &f,
+                &token_of(&f, reviewer),
+                "tendly_review_diff",
+                json!({"condition": 0}),
+            )
+            .await,
+        );
+        assert!(
+            diff["diff"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("+repair {round}"))
+        );
+        wait_event(&f, reviewer, "turn", Some("completed")).await;
+    }
+    told(
+        &f,
+        brain,
+        &[
+            "automatic review repair limit",
+            "fixture blocker 1",
+            "fixture blocker 2",
+            "fixture blocker 3",
+        ],
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(
+        repair_brain_messages(&f, brain, "automatic review repair limit"),
+        1
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_worker_declining_automatic_repair_escalates_once_with_its_reason() {
+    let f = chat_fixture();
+    let (brain, requirement, ticket, worker, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let reviewer = current_reviewer(&f, &requirement).await;
+    wait_event(&f, reviewer, "turn", Some("completed")).await;
+    let verdict = block_review(
+        &f,
+        reviewer,
+        review_rounds(&f, reviewer)[0],
+        "fixture disagreement",
+    )
+    .await;
+    assert_eq!(verdict["isError"], false, "{verdict}");
+    told(&f, worker, &["Fix only these items"]).await;
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    worker_review_report(
+        &f,
+        worker,
+        "waiting",
+        "The current format is required for compatibility.",
+    )
+    .await;
+    told(
+        &f,
+        brain,
+        &[
+            "worker declined",
+            "fixture disagreement",
+            "required for compatibility",
+        ],
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    assert_eq!(repair_brain_messages(&f, brain, "worker declined"), 1);
+    // The waiting report is folded into the escalation, not sent again.
+    assert_eq!(
+        repair_brain_messages(&f, brain, "Can we keep the original behavior?"),
+        1
+    );
+    let stored = f
+        .state
+        .store
+        .ticket(ticket.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.acceptance[0]
+            .review_retry
+            .as_ref()
+            .unwrap()
+            .repair_stopped
+            .is_some()
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn force_accept_preserves_active_and_pending_reviews_and_drafts_a_follow_up() {
+    for paused in [false, true] {
+        let f = chat_fixture();
+        let (brain, requirement, ticket, worker, _) = started_with(
+            &f,
+            json!([{ "label": "Peer review", "kind": "review" }]),
+            paused,
+        )
+        .await;
+        let id: Uuid = ticket.parse().unwrap();
+        let view = view_of(&f, &requirement).await;
+        let report_id = view["tickets"][0]["delivery_report"]["id"].clone();
+        let reviewer = if paused {
+            None
+        } else {
+            Some(current_reviewer(&f, &requirement).await)
+        };
+        let (status, accepted) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{ticket}/accept"),
+            json!({"report_id": report_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(accepted["tickets"][0]["stage"], "review");
+        assert_eq!(accepted["tickets"][0]["review_report_confirmed"], true);
+        let (status, delivered) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{ticket}/accept"),
+            json!({"force": true, "report_id": report_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{delivered}");
+        assert_eq!(delivered["tickets"][0]["stage"], "delivered");
+        assert_eq!(delivered["tickets"][0]["acceptance"][0]["manual"], true);
+        let pin = delivered["tickets"][0]["acceptance"][0]["review_retry"]["delivery_head"].clone();
+        assert_eq!(pin.as_str().map(str::len), Some(40), "{delivered}");
+        if paused {
+            super::orchestrator_tests::set_paused(&f, false).await;
+            crate::scheduler::pass(&f.state).await;
+        }
+        let active = current_reviewer(&f, &requirement).await;
+        assert!(reviewer.is_none_or(|reviewer| reviewer == active));
+        wait_event(&f, active, "turn", Some("completed")).await;
+        let round = review_rounds(&f, active)[0];
+        let verdict = block_review(&f, active, round, "Fixture post-delivery blocker").await;
+        assert_eq!(verdict["isError"], false, "{verdict}");
+        let duplicate = block_review(&f, active, round, "Fixture post-delivery blocker").await;
+        assert_eq!(duplicate["isError"], true, "{duplicate}");
+        told(
+            &f,
+            brain,
+            &["Follow-up fix draft", "Fixture post-delivery blocker"],
+        )
+        .await;
+        let view = view_of(&f, &requirement).await;
+        assert_eq!(view["tickets"].as_array().unwrap().len(), 2);
+        assert_eq!(view["tickets"][0]["stage"], "delivered");
+        assert_eq!(view["tickets"][0]["acceptance"][0]["met"], true);
+        assert_eq!(view["tickets"][0]["acceptance"][0]["judged_by"], "person");
+        assert_eq!(view["tickets"][1]["stage"], "draft");
+        assert_eq!(view["tickets"][1]["kind"], "fix");
+        assert_eq!(view["tickets"][1]["follow_up_to"], json!(id));
+        assert_eq!(view["tickets"][1]["base"], pin);
+        assert!(!said_to(&f, worker, "Fix only these items"));
+        assert_eq!(repair_brain_messages(&f, brain, "Follow-up fix draft"), 1);
+        f.state.chats.shutdown().await;
+    }
 }

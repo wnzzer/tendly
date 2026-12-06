@@ -83,7 +83,12 @@ impl Store {
         let mut connection = self.connection.lock().expect("sqlite lock");
         let tx = connection.transaction()?;
         tx.execute(
-            "INSERT INTO agent_reports (session_id,state,summary,detail,question,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO agent_reports (session_id,state,summary,detail,question,created_at,review_repair)
+             VALUES (?1,?2,?3,?4,?5,?6,CASE WHEN ?2 IN ('ready','waiting') THEN EXISTS (
+                SELECT 1 FROM tickets t, json_each(t.acceptance) c
+                JOIN routed_messages m ON m.ref='message:' || json_extract(c.value, '$.review_retry.repair_message')
+                WHERE t.session_id=?1 AND t.stage='review' AND m.delivery IN ('dispatching','delivered')
+             ) ELSE 0 END)",
             params![
                 session.to_string(),
                 report.state.as_str(),

@@ -44,6 +44,9 @@ const COMMAND_LIMIT: usize = 2_000;
 static QUEUE: Mutex<Option<HashMap<SessionId, Vec<String>>>> = Mutex::new(None);
 /// What the checkout looked like when a job was handed out, by ticket and
 /// condition: a verdict on code that changed meanwhile is refused.
+mod repair;
+pub(crate) use repair::{preserve_after_delivery, worker_reported};
+
 static SNAPSHOTS: Mutex<Option<HashMap<(TicketId, usize), u64>>> = Mutex::new(None);
 
 fn queue<T>(use_it: impl FnOnce(&mut HashMap<SessionId, Vec<String>>) -> T) -> T {
@@ -75,6 +78,7 @@ pub fn tool_definition() -> Value {
                 "review_round": { "type": "string", "description": "For a code review, copy the review_round UUID from the current job message. Omit for command triage." },
                 "verdict": { "type": "string", "enum": ["pass", "blocking", "environment", "real_failure"], "description": "pass or blocking for a review; environment or real_failure for a failed command." },
                 "summary": { "type": "string", "description": "A sentence or two: what you found." },
+                "suggestions": { "type": "array", "items": { "type": "string" }, "description": "Non-blocking review findings." },
                 "issues": { "type": "array", "items": { "type": "string" }, "description": "With blocking: each problem, with file and line where you can." },
                 "rerun": { "type": "boolean", "description": "With environment: have Tendly run the command again (default true)." },
                 "command": { "type": "string", "description": "With environment: an equivalent command to run instead, the original with a wrapper before it (corepack, npx, env NAME=value, uv run, poetry run, bundle exec, mise exec --)." }
@@ -239,6 +243,11 @@ pub async fn session_of(state: &AppState, ticket: &Ticket, role: AgentRole) -> O
         }
     }
     None
+}
+
+async fn checkout_head(state: &AppState, worker: &Session) -> Option<String> {
+    let dir = crate::checkouts::session_cwd(state, worker).await.ok()?;
+    crate::workspace_io::valid_rev(&dir, "HEAD").await.ok()
 }
 
 async fn worker_of(state: &AppState, ticket: &Ticket) -> Result<Session, String> {
@@ -569,11 +578,14 @@ async fn worker_diff(
     state: &AppState,
     worker: &Session,
     ticket: &Ticket,
+    incremental_base: Option<&str>,
 ) -> Result<String, ApiError> {
     use crate::workspace_io::{COMMIT_TIMEOUT, run_git, valid_rev};
 
     let dir = crate::checkouts::session_cwd(state, worker).await?;
-    let base = if let Some(base) = &ticket.review_base {
+    let base = if let Some(base) = incremental_base {
+        valid_rev(&dir, base).await?
+    } else if let Some(base) = &ticket.review_base {
         base.clone()
     } else if let Some(base) = worker.checkout_base.as_deref() {
         let base = valid_rev(&dir, base).await?;
@@ -592,20 +604,25 @@ async fn worker_diff(
     } else {
         "HEAD".to_owned()
     };
-    let (out, _, ok) = run_git(
-        &dir,
-        vec![
-            "diff".into(),
-            "--no-ext-diff".into(),
-            "--no-textconv".into(),
-            base,
-            "--".into(),
-        ],
-        COMMIT_TIMEOUT,
-    )
-    .await?;
+    let delivery = delivery_head(ticket);
+    let mut args = vec![
+        "diff".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        base,
+    ];
+    if let Some(head) = delivery {
+        args.push(head.into());
+    } else if incremental_base.is_some() {
+        args.push("HEAD".into());
+    }
+    args.push("--".into());
+    let (out, _, ok) = run_git(&dir, args, COMMIT_TIMEOUT).await?;
     if !ok {
         return Err(ApiError::conflict("Could not read the worker's diff"));
+    }
+    if delivery.is_some() || incremental_base.is_some() {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
     }
     let (untracked, _, ok) = run_git(
         &dir,
@@ -630,8 +647,8 @@ const DIFF_PAGE: usize = 16_000;
 pub fn diff_tool() -> Value {
     tool(
         "tendly_review_diff",
-        "Read the worker's branch diff against its baseline, including tracked uncommitted changes. Read all pages by passing next_offset until it is null.",
-        json!({"type":"object", "properties":{"offset":{"type":"integer","minimum":0,"description":"Byte offset from next_offset. Omit for the first page."}}}),
+        "Read the full review diff, or pass condition to read that condition's incremental diff. Follow next_offset until it is null.",
+        json!({"type":"object", "properties":{"offset":{"type":"integer","minimum":0,"description":"Byte offset from next_offset. Omit for the first page."},"condition":{"type":"integer","minimum":0,"description":"Review condition number for the incremental diff."}}}),
     )
 }
 
@@ -658,7 +675,21 @@ pub async fn read_diff(
     let ticket = db(state, move |store| store.ticket_of_session(worker.id))
         .await?
         .ok_or_else(|| ApiError::missing("Ticket"))?;
-    let patch = worker_diff(state, &worker, &ticket).await?;
+    let base = if let Some(index) = arguments.get("condition") {
+        let condition = index
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| ticket.acceptance.get(index))
+            .filter(|condition| condition.check == AcceptanceCheck::Review)
+            .ok_or_else(|| ApiError::bad("condition must be a review condition number"))?;
+        condition
+            .review_retry
+            .as_ref()
+            .and_then(|retry| retry.reviewed_head.as_deref())
+    } else {
+        None
+    };
+    let patch = worker_diff(state, &worker, &ticket, base).await?;
     let offset = arguments
         .get("offset")
         .and_then(Value::as_u64)
@@ -689,15 +720,45 @@ fn review_job(
         ),
     };
     let asked: Vec<String> = indices.iter().map(|i| format!("[{i}]")).collect();
+    let mut instructions = String::new();
+    for &index in indices {
+        let condition = &ticket.acceptance[index];
+        let Some(retry) = &condition.review_retry else {
+            continue;
+        };
+        let Some(previous) = retry.rounds.last() else {
+            continue;
+        };
+        instructions.push_str(&format!(
+            "\nCondition [{index}] · review round {}. Previous blockers:\n{}\n",
+            retry.rounds.len() + 1,
+            if previous.issues.is_empty() {
+                "(none)".into()
+            } else {
+                previous.issues.join("\n")
+            },
+        ));
+        if let Some(head) = &retry.reviewed_head {
+            instructions.push_str(&format!(
+                "Read the incremental diff ({head}..HEAD) via tendly_review_diff with condition {index}. The full diff (omit condition) is for reference only. ",
+            ));
+        } else {
+            instructions.push_str("The previous HEAD was unavailable. Use the full diff and identify changes using your previous review context. ");
+        }
+        instructions.push_str("For this condition, only an unresolved previous blocker or a correctness, safety, or data-loss issue introduced by this increment may block. Put every other finding in suggestions (non-blocking).\n");
+    }
     (
         format!(
-            "Review ticket {key}: {title}\n\nRead the worker's diff ({bytes} bytes) with tendly_review_diff. For this review, {budget}. Use read-only tools on the checkout. Check correctness, missing task requirements, safety and obvious regressions. {scratch}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
+            "Review ticket {key}: {title}\n\nUse read-only tools. For first-round conditions, read the full diff ({bytes} bytes) with tendly_review_diff, {budget}, and check correctness, missing task requirements, safety and obvious regressions. {scratch}{instructions}{delivery}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
             key = ticket.key,
             title = ticket.title,
             task = ticket.task.trim(),
             conditions = conditions_list(ticket),
             asked = asked.join(", "),
             scratch = crate::disk::SCRATCH_INSTRUCTION,
+            delivery = delivery_head(ticket).map_or_else(String::new, |head| format!(
+                "\nThis is post-delivery evidence for commit {head}. Read files at that commit (git show {head}:path)."
+            )),
         ),
         effort,
     )
@@ -819,10 +880,35 @@ enum ReviewRequest {
     Automatic,
 }
 
-fn requested_review(condition: &Acceptance) -> bool {
+fn reviewing(ticket: &Ticket) -> bool {
+    ticket.stage == TicketStage::Review
+        || (ticket.stage == TicketStage::Delivered && ticket.acceptance.iter().any(post_delivery))
+}
+
+fn delivery_head(ticket: &Ticket) -> Option<&str> {
+    if ticket.stage != TicketStage::Delivered {
+        return None;
+    }
+    ticket
+        .acceptance
+        .iter()
+        .find_map(|condition| condition.review_retry.as_ref()?.delivery_head.as_deref())
+}
+
+fn post_delivery(condition: &Acceptance) -> bool {
+    condition
+        .review_retry
+        .as_ref()
+        .is_some_and(|retry| retry.post_delivery)
+}
+
+fn needs_review(condition: &Acceptance) -> bool {
     condition.check == AcceptanceCheck::Review
-        && !condition.met
-        && !condition.manual
+        && ((!condition.met && !condition.manual) || post_delivery(condition))
+}
+
+fn requested_review(condition: &Acceptance) -> bool {
+    needs_review(condition)
         && condition
             .review_retry
             .as_ref()
@@ -830,9 +916,7 @@ fn requested_review(condition: &Acceptance) -> bool {
 }
 
 fn waiting_for_reviewer(condition: &Acceptance) -> bool {
-    condition.check == AcceptanceCheck::Review
-        && !condition.met
-        && !condition.manual
+    needs_review(condition)
         && condition.status == AcceptanceStatus::Pending
         && !condition
             .review_retry
@@ -886,7 +970,15 @@ pub(crate) async fn retire_scratch(state: &AppState, ticket: TicketId, session: 
 }
 
 pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
-    let tickets = db(state, |store| store.tickets_in_stage(TicketStage::Review)).await?;
+    let tickets = db(state, |store| {
+        let mut tickets = store.tickets_in_stage(TicketStage::Review)?;
+        tickets.extend(store.delivered_reviews()?);
+        Ok(tickets)
+    })
+    .await?;
+    for ticket in &tickets {
+        repair::reconcile(state, ticket.id).await?;
+    }
     for ticket in tickets {
         if ticket.acceptance.iter().any(|c| {
             is_running_review(c)
@@ -903,10 +995,7 @@ pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
 const REVIEW_TURN_FAILED: &str = "Reviewer turn failed";
 
 fn is_running_review(condition: &Acceptance) -> bool {
-    condition.check == AcceptanceCheck::Review
-        && !condition.met
-        && !condition.manual
-        && condition.status == AcceptanceStatus::Running
+    needs_review(condition) && condition.status == AcceptanceStatus::Running
 }
 
 async fn recover_failed_review(
@@ -1064,7 +1153,7 @@ async fn process_review(state: &AppState, ticket_id: TicketId, request: ReviewRe
     let Ok(ticket) = prepare_review(state, ticket_id, request).await else {
         return;
     };
-    if ticket.stage != TicketStage::Review {
+    if !reviewing(&ticket) {
         return;
     }
     // A reviewer is a session Tendly would start on its own. While dispatch
@@ -1108,7 +1197,7 @@ async fn prepare_review(
 ) -> Result<Ticket, ApiError> {
     let _change = CHANGES.lock().await;
     let mut ticket = crate::orchestrator::ticket_record(state, ticket_id).await?;
-    if ticket.stage != TicketStage::Review {
+    if !reviewing(&ticket) {
         return Ok(ticket);
     }
     let mut changed = false;
@@ -1121,11 +1210,7 @@ async fn prepare_review(
             condition.output = Some(format!("{REVIEW_UNAVAILABLE}previous dispatch was skipped"));
             changed = true;
         }
-        if request != ReviewRequest::Automatic
-            && condition.check == AcceptanceCheck::Review
-            && !condition.met
-            && !condition.manual
-        {
+        if request != ReviewRequest::Automatic && needs_review(condition) {
             let retry = condition.review_retry.get_or_insert_default();
             if request == ReviewRequest::Recheck {
                 retry.paused = false;
@@ -1153,7 +1238,7 @@ async fn dispatch_review(
     reviewer: Option<SessionId>,
 ) -> Result<(), ApiError> {
     let ticket = crate::orchestrator::ticket_record(state, ticket_id).await?;
-    if ticket.stage != TicketStage::Review {
+    if !reviewing(&ticket) {
         return Ok(());
     }
     let indices: Vec<usize> = ticket
@@ -1198,6 +1283,7 @@ async fn dispatch_review(
     let settings = crate::scheduler::settings(state);
     let round = Uuid::new_v4();
     let mut prepared_job = None;
+    let mut active_head = None;
     for profile in profiles {
         let label = review_label(&profile);
         if uses_worker_endpoint(&worker, &profile) {
@@ -1224,23 +1310,22 @@ async fn dispatch_review(
         let (job, effort) = match &prepared_job {
             Some(job) => job,
             None => {
-                let patch = match worker_diff(state, &worker, &ticket).await {
+                let patch = match worker_diff(state, &worker, &ticket, None).await {
                     Ok(patch) => patch,
                     Err(error) => {
                         return unavailable(state, &ticket, &indices, error.message).await;
                     }
+                };
+                active_head = match delivery_head(&ticket) {
+                    Some(head) => Some(head.to_owned()),
+                    None => checkout_head(state, &worker).await,
                 };
                 remember(state, &ticket, &indices).await;
                 prepared_job.insert(review_job(&ticket, &indices, patch.len(), round))
             }
         };
         let reuse = existing.as_ref().filter(|session| {
-            crate::agent::live(state, session.id)
-                && session.endpoint_profile_id == Some(profile.id)
-                && session
-                    .endpoint_snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.effort.as_deref() == Some(*effort))
+            crate::agent::live(state, session.id) && session.endpoint_profile_id == Some(profile.id)
         });
         let at = Utc::now();
         let result = if let Some(session) = reuse {
@@ -1296,6 +1381,7 @@ async fn dispatch_review(
                             reviewer,
                         },
                         at,
+                        head: active_head,
                     },
                 )
                 .await;
@@ -1341,6 +1427,7 @@ enum ReviewOutcome {
     Started {
         round: ReviewRound,
         at: DateTime<Utc>,
+        head: Option<String>,
     },
     Waiting {
         reason: String,
@@ -1402,7 +1489,7 @@ async fn record_review(
     let notices = {
         let _change = CHANGES.lock().await;
         let mut current = crate::orchestrator::ticket_record(state, ticket_id).await?;
-        if current.stage != TicketStage::Review {
+        if !reviewing(&current) {
             return Ok(());
         }
         let indices: Vec<_> = indices
@@ -1410,8 +1497,7 @@ async fn record_review(
             .copied()
             .filter(|&index| {
                 current.acceptance.get(index).is_some_and(|condition| {
-                    !condition.met
-                        && !condition.manual
+                    needs_review(condition)
                         && condition.checked_at == ticket.acceptance[index].checked_at
                 })
             })
@@ -1467,8 +1553,10 @@ async fn record_review(
                 retry.requested = false;
             }
             match &outcome {
-                ReviewOutcome::Started { round, at } => {
-                    condition.review_retry.get_or_insert_default().round = Some(*round);
+                ReviewOutcome::Started { round, at, head } => {
+                    let retry = condition.review_retry.get_or_insert_default();
+                    retry.round = Some(*round);
+                    retry.active_head.clone_from(head);
                     condition.status = AcceptanceStatus::Running;
                     condition.checked_at = Some(*at);
                     condition.output = Some(format!(
@@ -1641,13 +1729,13 @@ fn equivalent(original: &str, proposed: &str) -> Result<String, ApiError> {
     Ok(proposed.to_owned())
 }
 
-fn issues_of(arguments: &Value) -> Result<Vec<String>, ApiError> {
-    let Some(list) = arguments.get("issues") else {
+fn issue_list(arguments: &Value, field: &str) -> Result<Vec<String>, ApiError> {
+    let Some(list) = arguments.get(field) else {
         return Ok(Vec::new());
     };
     let list = list
         .as_array()
-        .ok_or_else(|| ApiError::bad("issues is a list of strings"))?;
+        .ok_or_else(|| ApiError::bad(format!("{field} is a list of strings")))?;
     if list.len() > ISSUES_LIMIT {
         return Err(ApiError::bad(format!("At most {ISSUES_LIMIT} issues")));
     }
@@ -1663,7 +1751,7 @@ fn issues_of(arguments: &Value) -> Result<Vec<String>, ApiError> {
 }
 
 fn validate_verdict_condition(ticket: &Ticket, index: usize) -> Result<(), ApiError> {
-    if ticket.stage != TicketStage::Review {
+    if !reviewing(ticket) {
         return Err(ApiError::conflict(format!(
             "Ticket {} is no longer waiting for acceptance",
             ticket.key
@@ -1676,7 +1764,7 @@ fn validate_verdict_condition(ticket: &Ticket, index: usize) -> Result<(), ApiEr
     if condition.status == AcceptanceStatus::Skipped {
         return Err(ApiError::conflict("This review was skipped"));
     }
-    if condition.manual {
+    if (ticket.stage == TicketStage::Delivered || condition.manual) && !post_delivery(condition) {
         return Err(ApiError::conflict(
             "The person already decided this condition",
         ));
@@ -1745,7 +1833,8 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
             "summary is longer than {SUMMARY_LIMIT} characters"
         )));
     }
-    let issues = issues_of(arguments)?;
+    let issues = issue_list(arguments, "issues")?;
+    let suggestions = issue_list(arguments, "suggestions")?;
     let rerun = arguments
         .get("rerun")
         .and_then(Value::as_bool)
@@ -1820,11 +1909,13 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         None
     };
 
-    let note = VerifierNote {
+    let mut note = VerifierNote {
         session_id: me,
         verdict,
         summary: summary.to_owned(),
         issues,
+        suggestions,
+        reviewed_head: None,
         at: Utc::now(),
     };
     let (saved, rerun_now) = {
@@ -1834,27 +1925,36 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         if review {
             validate_review_verdict(state, &current, index, me, round).await?;
         }
+        let evidence_only = current.stage == TicketStage::Delivered;
         let condition = &mut current.acceptance[index];
         let now = Utc::now();
         let mut rerun_now = false;
         match verdict {
             Verdict::Pass => {
                 // Keep the verdict below, but leave acceptance to the requested round.
-                condition.met = !requested_review(condition);
-                condition.met_at = condition.met.then_some(now);
+                condition.met = evidence_only || !requested_review(condition);
+                if !evidence_only {
+                    condition.met_at = condition.met.then_some(now);
+                }
                 condition.status = if condition.met {
                     AcceptanceStatus::Passed
                 } else {
                     AcceptanceStatus::Pending
                 };
-                condition.judged_by = Some(Judge::Verifier);
+                if !evidence_only {
+                    condition.judged_by = Some(Judge::Verifier);
+                }
                 condition.output = None;
             }
             Verdict::Blocking => {
-                condition.met = false;
-                condition.met_at = None;
+                if !evidence_only {
+                    condition.met = false;
+                    condition.met_at = None;
+                }
                 condition.status = AcceptanceStatus::Failed;
-                condition.judged_by = Some(Judge::Verifier);
+                if !evidence_only {
+                    condition.judged_by = Some(Judge::Verifier);
+                }
                 let mut output = summary.to_owned();
                 for issue in &note.issues {
                     output.push_str(&format!("\n- {issue}"));
@@ -1888,14 +1988,26 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
             }
         }
         condition.checked_at = Some(now);
+        if review {
+            let retry = condition.review_retry.get_or_insert_default();
+            note.reviewed_head = retry.active_head.take();
+            retry.reviewed_head.clone_from(&note.reviewed_head);
+            retry.rounds.push(note.clone());
+        }
         condition.verifier = Some(note);
         if review && let Some(retry) = &mut condition.review_retry {
+            if evidence_only && !retry.requested {
+                retry.post_delivery = false;
+            }
             retry.round = None;
             retry.paused = false;
             for endpoint in retry.endpoints.values_mut() {
                 endpoint.failures = 0;
                 endpoint.retry_at = None;
             }
+        }
+        if evidence_only && review {
+            repair::follow_up(state, &current).await?;
         }
         let saved = crate::orchestrator::save_ticket(state, current).await?;
         (saved, rerun_now)
@@ -1906,6 +2018,9 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     drop(review_dispatch);
     let condition = &saved.acceptance[index];
     let answer = match verdict {
+        Verdict::Pass | Verdict::Blocking if saved.stage == TicketStage::Delivered => {
+            json!({ "recorded": verdict.as_str(), "next": "Recorded as post-delivery evidence." })
+        }
         Verdict::Pass if !condition.met => {
             json!({ "recorded": "pass", "next": "Recorded. A follow-up review was already requested." })
         }
@@ -1914,13 +2029,8 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
             json!({ "recorded": "pass", "next": "Recorded. Nothing more is needed for this condition." })
         }
         Verdict::Blocking => {
-            tell_brain(
-                state,
-                &saved,
-                vec![crate::orchestrator::failed_item(condition)],
-            )
-            .await;
-            json!({ "recorded": "blocking", "next": "Recorded; the coordinating session and the person are told." })
+            repair::reconcile(state, ticket_id).await?;
+            json!({ "recorded": "blocking", "next": "Recorded. Tendly handles the next step." })
         }
         Verdict::Environment if rerun_now => {
             if let Err(error) = crate::orchestrator::rerun_command(state, ticket_id, index).await {

@@ -19,6 +19,8 @@ const VERDICT: Record<Verdict, string> = {
   real_failure: "Verifier: real failure",
 };
 const note = computed(() => props.condition.verifier ?? null);
+const rounds = computed(() => props.condition.review_retry?.rounds ?? []);
+const notes = computed(() => (rounds.value.length ? rounds.value : note.value ? [note.value] : []));
 </script>
 
 <template>
@@ -31,9 +33,20 @@ const note = computed(() => props.condition.verifier ?? null);
         {{ t("Open verifier") }}
       </button>
     </p>
-    <ul v-if="note?.issues?.length" class="acm-issues">
-      <li v-for="(issue, index) in note.issues" :key="index">{{ issue }}</li>
-    </ul>
+    <div v-for="(entry, round) in notes" :key="round">
+      <p v-if="rounds.length" class="acm-line">
+        {{ t("Review round {round}", { round: String(round + 1) }) }} · {{ entry.summary }}
+      </p>
+      <ul v-if="entry.issues?.length" class="acm-issues">
+        <li v-for="(issue, index) in entry.issues" :key="index">{{ issue }}</li>
+      </ul>
+      <template v-if="entry.suggestions?.length">
+        <p class="acm-line">{{ t("Non-blocking suggestions") }}</p>
+        <ul class="acm-issues">
+          <li v-for="(suggestion, index) in entry.suggestions" :key="index">{{ suggestion }}</li>
+        </ul>
+      </template>
+    </div>
     <code v-if="condition.run_as" class="acm-run">{{
       t("Run as {command} (proposed by the verifier, instead of {original})", {
         command: condition.run_as,

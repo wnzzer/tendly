@@ -77,6 +77,8 @@ import {
   ticketBranches,
   ticketStatus,
   ticketStatusText,
+  reviewInProgress,
+  reviewRepair,
   unmetConditions,
   waitingOn,
   workingAfterDelivery,
@@ -157,7 +159,8 @@ const open = computed(() =>
     view =>
       (view.requirement.status === "draft" ||
         view.requirement.status === "active" ||
-        view.tickets.some(workingAfterDelivery)) &&
+        view.tickets.some(workingAfterDelivery) ||
+        view.tickets.some(ticket => reviewInProgress(ticket) || (ticket.kind === "fix" && ticket.stage === "draft"))) &&
       !settled(view),
   ),
 );
@@ -1544,9 +1547,14 @@ async function setUp() {
                     <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
                          reports the turn itself, so when it is saying the worker is on one the word
                          would repeat it and stands down (ACT-DES §7.4). -->
-                    <span v-if="!runChipSaysRunning(ticket) && !rowPill(ticket)" class="tr-st">{{
-                      ticketStatusText(ticket, t, now)
-                    }}</span>
+                    <span
+                      v-if="reviewInProgress(ticket) || (!runChipSaysRunning(ticket) && !rowPill(ticket))"
+                      class="tr-st"
+                      >{{ ticketStatusText(ticket, t, now) }}</span
+                    >
+                    <span v-if="reviewRepair(ticket)?.repair_attempts" class="tr-st">
+                      {{ t("Repair {round}", { round: String(reviewRepair(ticket)?.repair_attempts) }) }}
+                    </span>
                   </div>
                   <input
                     v-if="reachable(ticket)"
@@ -1738,6 +1746,14 @@ async function setUp() {
         />
       </template>
       <template #acceptance>
+        <p v-if="ticketDetail.follow_up_to">
+          {{
+            t("Follow-up to {ticket}", {
+              ticket: ticketDetail.depends_on_keys[0] || ticketDetail.follow_up_to,
+            })
+          }}
+        </p>
+        <p v-if="reviewRepair(ticketDetail)?.repair_stopped">{{ reviewRepair(ticketDetail)?.repair_stopped }}</p>
         <AcceptanceCondition
           v-for="(condition, index) in ticketDetail.acceptance"
           :key="index"

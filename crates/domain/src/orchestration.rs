@@ -154,6 +154,22 @@ pub struct ReviewRetry {
     /// The dispatched round that may still record a verdict on this condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<ReviewRound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds: Vec<VerifierNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_head: Option<String>,
+    #[serde(default)]
+    pub post_delivery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_head: Option<String>,
+    #[serde(default)]
+    pub repair_attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_message: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +255,10 @@ pub struct VerifierNote {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_head: Option<String>,
     pub at: DateTime<Utc>,
 }
 
@@ -306,6 +326,10 @@ pub struct Ticket {
     pub title: String,
     /// The complete, self-contained task its worker is sent.
     pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_to: Option<TicketId>,
     pub deliverable: Deliverable,
     pub stage: TicketStage,
     pub provider: ProviderKind,
