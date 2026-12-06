@@ -13,6 +13,7 @@ export interface TicketTokens {
   output: number;
   cached: number;
   total: number;
+  today?: { since: string; available: boolean; total: number; undated: number };
   sessions: number;
   measured_sessions: number;
   unmeasured: { session_id: string; provider: string; reason: "terminal_session" | "no_turn_reported" }[];

@@ -847,6 +847,14 @@ export const zhCN: Readonly<Record<string, string>> = {
   "just now": "刚刚",
   "Last progress {n} min ago": "最后进展 {n} 分钟前",
   "Turn in progress": "回合进行中",
+  "Active workers": "工作中",
+  "Current tools": "正在调用的工具",
+  "No active workers": "当前没有 worker 在执行回合",
+  "Reported worker tokens across all tickets. + indicates incomplete data.":
+    "该超级 agent 下所有工单的 worker 已上报 Token，+ 表示统计不完整。",
+  "Reported worker tokens since local midnight. + indicates incomplete data.":
+    "自浏览器本地午夜起 worker 已上报的 Token，+ 表示统计不完整。",
+  "Under cross-review": "交叉审查中",
   "Worker starting": "Worker 启动中",
   "Worker idle": "Worker 空闲",
   "Worker stopped": "Worker 已停止",

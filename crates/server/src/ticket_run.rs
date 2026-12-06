@@ -10,12 +10,16 @@
 //!   one and each one a restart replaced -- from the `usage` events the clients
 //!   emitted. A session with none (a terminal-mode worker, whose client writes
 //!   no structured events) is named as unmeasured; nothing is estimated.
+//!   Given `since` (the start of the person's day, from their browser), the
+//!   same sum from that instant on, by when each report was stored; a report
+//!   stored before reports carried a time is counted as `undated`, not placed.
 use crate::{ApiError, AppState, db};
 use axum::{
     Json, Router,
     extract::{Query, State},
     routing::get,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tendly_domain::{InteractionMode, SessionId, Ticket};
@@ -32,6 +36,8 @@ pub fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 struct BrainQuery {
     brain_session_id: SessionId,
+    /// RFC 3339: also sum each ticket's tokens from this instant on.
+    since: Option<String>,
 }
 
 /// Every worker session a ticket has had, current first, none twice.
@@ -112,29 +118,32 @@ pub(crate) async fn run_view(state: &AppState, session: SessionId) -> Value {
 }
 
 /// One ticket's tokens, summed over its worker sessions.
-pub(crate) async fn ticket_tokens(state: &AppState, ticket: &Ticket) -> Result<Value, ApiError> {
-    let sessions = worker_sessions(ticket);
-    let wanted = sessions.clone();
-    let (totals, records) = db(state, move |store| {
-        let totals = store.session_token_usage(&wanted)?;
+pub(crate) async fn ticket_tokens(
+    state: &AppState,
+    ticket: &Ticket,
+    since: Option<DateTime<Utc>>,
+) -> Result<Value, ApiError> {
+    let wanted = worker_sessions(ticket);
+    let (usage, records) = db(state, move |store| {
+        let usage = store.session_usage(&wanted, since)?;
         let mut records = Vec::new();
         for id in &wanted {
             if let Some(session) = store.get_session(*id)? {
                 records.push(session);
             }
         }
-        Ok((totals, records))
+        Ok((usage, records))
     })
     .await?;
     let (mut input, mut output, mut cached, mut measured) = (0u64, 0u64, 0u64, 0u64);
     let mut unmeasured = Vec::new();
     for session in &records {
-        match totals.get(&session.id) {
+        match usage.get(&session.id) {
             Some(spent) => {
                 measured += 1;
-                input += spent.input;
-                output += spent.output;
-                cached += spent.cached;
+                input += spent.total.input;
+                output += spent.total.output;
+                cached += spent.total.cached;
             }
             None => unmeasured.push(json!({
                 "session_id": session.id,
@@ -150,7 +159,7 @@ pub(crate) async fn ticket_tokens(state: &AppState, ticket: &Ticket) -> Result<V
             })),
         }
     }
-    Ok(json!({
+    let mut body = json!({
         "available": measured > 0,
         "input": input,
         "output": output,
@@ -159,7 +168,28 @@ pub(crate) async fn ticket_tokens(state: &AppState, ticket: &Ticket) -> Result<V
         "sessions": records.len(),
         "measured_sessions": measured,
         "unmeasured": unmeasured,
-    }))
+    });
+    if let Some(since) = since {
+        let (mut input, mut output, mut cached, mut reports, mut undated) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        for spent in usage.values() {
+            input += spent.since.input;
+            output += spent.since.output;
+            cached += spent.since.cached;
+            reports += spent.since.reports;
+            undated += spent.undated;
+        }
+        body["today"] = json!({
+            "since": since,
+            "available": reports > 0 || (measured > 0 && undated == 0),
+            "input": input,
+            "output": output,
+            "cached": cached,
+            "total": input + output,
+            "undated": undated,
+        });
+    }
+    Ok(body)
 }
 
 /// Tokens by ticket, for a brain's requirements.
@@ -168,6 +198,15 @@ async fn usage(
     Query(query): Query<BrainQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let brain = query.brain_session_id;
+    let since = query
+        .since
+        .as_deref()
+        .map(|text| {
+            DateTime::parse_from_rfc3339(text)
+                .map(|at| at.with_timezone(&Utc))
+                .map_err(|_| ApiError::bad("since must be an RFC 3339 time"))
+        })
+        .transpose()?;
     let requirements = db(&state, move |store| store.requirements_of(brain)).await?;
     let mut tickets = serde_json::Map::new();
     for requirement in requirements {
@@ -176,7 +215,10 @@ async fn usage(
             if worker_sessions(&ticket).is_empty() {
                 continue;
             }
-            tickets.insert(ticket.id.to_string(), ticket_tokens(&state, &ticket).await?);
+            tickets.insert(
+                ticket.id.to_string(),
+                ticket_tokens(&state, &ticket, since).await?,
+            );
         }
     }
     Ok(Json(json!({ "tickets": tickets })))

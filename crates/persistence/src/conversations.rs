@@ -10,6 +10,14 @@ pub struct SessionTokens {
     pub cached: u64,
 }
 
+/// All measured turn usage and, when requested, its breakdown by time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionUsage {
+    pub total: SessionTokens,
+    pub since: SessionTokens,
+    pub undated: u64,
+}
+
 use super::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -571,33 +579,59 @@ impl Store {
         &self,
         sessions: &[SessionId],
     ) -> Result<std::collections::HashMap<SessionId, SessionTokens>> {
+        Ok(self
+            .session_usage(sessions, None)?
+            .into_iter()
+            .map(|(id, usage)| (id, usage.total))
+            .collect())
+    }
+
+    /// Sum all reports and the requested window in one pass per worker.
+    /// A session with no turn report has no entry.
+    pub fn session_usage(
+        &self,
+        sessions: &[SessionId],
+        since: Option<DateTime<Utc>>,
+    ) -> Result<std::collections::HashMap<SessionId, SessionUsage>> {
         let conn = self.connection.lock().expect("sqlite lock");
         let mut statement = conn.prepare(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(json_extract(event_json,'$.turn.input')),0),
-                    COALESCE(SUM(json_extract(event_json,'$.turn.output')),0),
-                    COALESCE(SUM(json_extract(event_json,'$.turn.cached')),0)
-             FROM conversation_events
-             WHERE session_id=?1
-               AND json_extract(event_json,'$.type')='usage'
-               AND json_type(event_json,'$.turn')='object'",
+            "SELECT COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(cached),0),
+                    COUNT(*) FILTER (WHERE at >= cutoff),
+                    COALESCE(SUM(input) FILTER (WHERE at >= cutoff),0),
+                    COALESCE(SUM(output) FILTER (WHERE at >= cutoff),0),
+                    COALESCE(SUM(cached) FILTER (WHERE at >= cutoff),0),
+                    COUNT(*) FILTER (WHERE cutoff IS NOT NULL AND at IS NULL)
+             FROM (SELECT json_extract(event_json,'$.turn.input') AS input,
+                          json_extract(event_json,'$.turn.output') AS output,
+                          json_extract(event_json,'$.turn.cached') AS cached,
+                          CASE WHEN ?2 IS NOT NULL THEN julianday(json_extract(event_json,'$.at')) END AS at,
+                          julianday(?2) AS cutoff
+                   FROM conversation_events
+                   WHERE session_id=?1
+                     AND json_extract(event_json,'$.type')='usage'
+                     AND json_type(event_json,'$.turn')='object')",
         )?;
+        let since = since.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
         let mut totals = std::collections::HashMap::new();
         for session in sessions {
-            let (reports, input, output, cached): (i64, i64, i64, i64) = statement
-                .query_row([session.to_string()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?;
-            if reports > 0 {
-                totals.insert(
-                    *session,
-                    SessionTokens {
-                        reports: reports as u64,
-                        input: input.max(0) as u64,
-                        output: output.max(0) as u64,
-                        cached: cached.max(0) as u64,
-                    },
-                );
+            let usage = statement.query_row(params![session.to_string(), since], |row| {
+                let count = |col| Ok::<_, rusqlite::Error>(row.get::<_, i64>(col)?.max(0) as u64);
+                let tokens = |col| {
+                    Ok::<_, rusqlite::Error>(SessionTokens {
+                        reports: count(col)?,
+                        input: count(col + 1)?,
+                        output: count(col + 2)?,
+                        cached: count(col + 3)?,
+                    })
+                };
+                Ok(SessionUsage {
+                    total: tokens(0)?,
+                    since: tokens(4)?,
+                    undated: count(8)?,
+                })
+            })?;
+            if usage.total.reports > 0 {
+                totals.insert(*session, usage);
             }
         }
         Ok(totals)
@@ -952,6 +986,10 @@ pub(super) fn append(
         |r| r.get(0),
     )?;
     event["seq"] = json!(seq);
+    // A turn's cost is dated when it is stored, so it can be summed by day.
+    if event["type"] == "usage" && event["turn"].is_object() && event.get("at").is_none() {
+        event["at"] = json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
     let encoded = serde_json::to_string(&event).map_err(conversion_error)?;
     if encoded.len() > 256 * 1024 {
         return Err(rusqlite::Error::InvalidQuery);

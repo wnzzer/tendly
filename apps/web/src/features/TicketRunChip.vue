@@ -11,7 +11,16 @@ import { elapsedText, formatTokens, ticketRun, ticketTokensText, type TicketToke
  * tokens are what its clients reported across every worker the ticket has had.
  * A count no client reported shows "—" and says why; nothing is estimated.
  */
-const props = defineProps<{ ticket: Ticket; tokens?: TicketTokens; compact?: boolean }>();
+const props = withDefaults(
+  defineProps<{
+    ticket: Ticket;
+    tokens?: TicketTokens;
+    compact?: boolean;
+    /** Its own dot; a row whose icon already carries the state leaves it out. */
+    dot?: boolean;
+  }>(),
+  { dot: true },
+);
 const { t } = useI18n();
 
 const run = computed(() => ticketRun(props.ticket));
@@ -87,7 +96,7 @@ const label = computed(() =>
     :title="label"
   >
     <template v-if="run">
-      <i class="run-dot" aria-hidden="true" />
+      <i v-if="dot" class="run-dot" aria-hidden="true" />
       <span class="run-what" aria-hidden="true">{{ what }}</span>
       <span v-if="elapsed" class="run-time" aria-hidden="true">{{ elapsed }}</span>
     </template>

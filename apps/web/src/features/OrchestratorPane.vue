@@ -8,6 +8,9 @@
 import { SESSION_ACTIONS } from "./session-actions-context";
 import TicketDetails from "./TicketDetails.vue";
 import TicketRunChip from "./TicketRunChip.vue";
+import TicketPanelSummary from "./TicketPanelSummary.vue";
+import type { TicketTokens } from "./ticket-run";
+import TicketStateIcon from "./TicketStateIcon.vue";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
@@ -52,8 +55,7 @@ import {
   recheckRequirement,
   recheckTicket,
   refreshSchedulerSettings,
-  refreshTicketTokens,
-  ticketTokens,
+  loadTicketTokens,
   schedulerSettings as settings,
   schedulerReady,
   schedulerSaving,
@@ -200,18 +202,30 @@ let timer: ReturnType<typeof setInterval> | undefined;
 let refreshRevision = 0;
 const TOKENS_EVERY = 12_000;
 let tokensAt = 0;
+let tokensRevision = 0;
+const ticketTokens = ref<Record<string, TicketTokens>>({});
 async function refresh() {
-  if (!props.brainSessionId) return;
+  const brain = props.brainSessionId;
+  if (!brain) return;
   const revision = ++refreshRevision;
   try {
-    const next = await listRequirements(props.brainSessionId);
+    const next = await listRequirements(brain);
     if (revision !== refreshRevision) return;
     views.value = next;
     loadError.value = "";
     // Token sums read each worker's whole history, so they are asked for less often than the ledger moves.
     if (Date.now() - tokensAt >= TOKENS_EVERY) {
       tokensAt = Date.now();
-      void refreshTicketTokens(props.brainSessionId).catch(() => undefined);
+      const tokenRequest = ++tokensRevision;
+      const midnight = new Date(tokensAt);
+      midnight.setHours(0, 0, 0, 0);
+      void loadTicketTokens(brain, midnight.toISOString())
+        .then(tokens => {
+          if (tokenRequest === tokensRevision) ticketTokens.value = tokens;
+        })
+        .catch(() => {
+          if (tokenRequest === tokensRevision) ticketTokens.value = {};
+        });
     }
     void listEndpointHolds()
       .then(holds => (endpointHolds.value = holds))
@@ -236,6 +250,9 @@ watch(
   () => props.brainSessionId,
   () => {
     tokensAt = 0;
+    ++tokensRevision;
+    ++refreshRevision;
+    views.value = [];
     ticketTokens.value = {};
     void refresh();
   },
@@ -1453,6 +1470,7 @@ async function setUp() {
           </button>
         </header>
 
+        <TicketPanelSummary v-if="brainSessionId" :tickets="allTickets" :tokens="ticketTokens" :now="now" />
         <div ref="drawerScroll" class="drawer-scroll">
           <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
@@ -1528,7 +1546,7 @@ async function setUp() {
             />
             <template v-if="view.requirement.status !== 'draft' && !collapsed.has(view.requirement.id)">
               <template v-for="ticket in rows(view)" :key="ticket.id">
-                <!-- A ticket is one line: its state's dot, its title, and a word or its one action. -->
+                <!-- A ticket is one line: its worker's icon with the stage as a badge, its title, and a word or its one action. -->
                 <div
                   :data-ticket="ticket.id"
                   :class="[
@@ -1549,7 +1567,7 @@ async function setUp() {
                     @keydown.enter.self="showTicket(ticket.id)"
                     @keydown.space.self.prevent="showTicket(ticket.id)"
                   >
-                    <span :class="['dt', ticketStatus(ticket).tone]" />
+                    <TicketStateIcon class="dt-icon" :ticket="ticket" :size="14" />
                     <span class="nm"
                       ><span class="tr-key">{{ ticket.key }}</span
                       >{{ ticket.title }}</span
@@ -1576,7 +1594,7 @@ async function setUp() {
                     <!-- The badge slot picks up whatever the chip found: the activity of a running
                          worker and what the ticket has spent, the one answer to both rows. -->
                     <template #badge>
-                      <TicketRunChip compact :ticket="ticket" :tokens="ticketTokens[ticket.id]" />
+                      <TicketRunChip compact :dot="false" :ticket="ticket" :tokens="ticketTokens[ticket.id]" />
                     </template>
                   </TicketRowActions>
                 </div>
@@ -1691,6 +1709,9 @@ async function setUp() {
       @approve="act(`approve:${selected.requirement.id}`, () => approveRequirement(selected!.requirement.id))"
       @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
     >
+      <template #summary>
+        <TicketPanelSummary :tickets="allTickets" :tokens="ticketTokens" :now="now" />
+      </template>
       <template #acceptance>
         <AcceptanceCondition
           v-for="(condition, index) in selected.requirement.acceptance"
@@ -1707,6 +1728,7 @@ async function setUp() {
     </RequirementDetails>
     <TicketDetails
       v-if="ticketDetail"
+      :tokens="ticketTokens[ticketDetail.id]"
       :key="`${ticketDetail.id}:${restartingTicket}`"
       :ticket="ticketDetail"
       :profiles="profiles"
@@ -2304,6 +2326,7 @@ async function setUp() {
 }
 /* drawer */
 .orch-drawer {
+  --badge-ground: var(--sunken);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -3007,18 +3030,20 @@ async function setUp() {
   gap: 0;
 }
 .tr {
-  grid-template-columns: 8px minmax(0, 1fr) auto;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 0 10px;
+  gap: 0 var(--space-2);
   min-height: 32px;
-  padding: 0 var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-1);
 }
 @media (hover: hover) {
   .tr.openable:hover {
+    --badge-ground: color-mix(in srgb, var(--fill), var(--sunken));
     background: var(--fill);
   }
 }
 .tr .dt {
+  justify-self: center;
   width: 8px;
   height: 8px;
 }
@@ -3063,7 +3088,7 @@ async function setUp() {
 .tr-pick {
   position: absolute;
   top: 50%;
-  left: 5px;
+  left: 4px;
   width: 14px;
   height: 14px;
   margin: 0;
@@ -3079,13 +3104,13 @@ async function setUp() {
   .tr-line:hover .tr-pick {
     opacity: 1;
   }
-  .tr-line:hover:has(.tr-pick) .dt {
+  .tr-line:hover:has(.tr-pick) .dt-icon {
     visibility: hidden;
   }
 }
-.tr-line.picking:has(.tr-pick) .dt,
-.tr-line:has(.tr-pick:checked) .dt,
-.tr-line:has(.tr-pick:focus-visible) .dt {
+.tr-line.picking:has(.tr-pick) .dt-icon,
+.tr-line:has(.tr-pick:checked) .dt-icon,
+.tr-line:has(.tr-pick:focus-visible) .dt-icon {
   visibility: hidden;
 }
 .narrow .tr {

@@ -378,11 +378,10 @@ export const listRequirements = (brainId: string) =>
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,
   ).then(body => body.requirements);
 /** Tokens by ticket id, over every worker session each has had. */
-export const ticketTokens = ref<Record<string, TicketTokens>>({});
-export const refreshTicketTokens = (brainId: string) =>
+export const loadTicketTokens = (brainId: string, since: string) =>
   request<{ tickets: Record<string, TicketTokens> }>(
-    `${base}/usage?brain_session_id=${encodeURIComponent(brainId)}`,
-  ).then(body => (ticketTokens.value = body.tickets));
+    `${base}/usage?brain_session_id=${encodeURIComponent(brainId)}&since=${encodeURIComponent(since)}`,
+  ).then(body => body.tickets);
 export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;

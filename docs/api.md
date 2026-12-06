@@ -39,7 +39,7 @@ A session's `role` gives it a part in supervised work, and with it the Tendly ag
 ```text
 GET  /api/orchestrator/requirements?brain_session_id=     -> {requirements:[{requirement,tickets,progress}]}
 GET  /api/orchestrator/requirements/:id                   -> {requirement,tickets,progress}
-GET  /api/orchestrator/usage?brain_session_id=            -> {tickets:{<ticket id>:{available,input,output,cached,total,sessions,measured_sessions,unmeasured:[{session_id,provider,reason}]}}} (tokens the clients reported, summed over every worker session a ticket has had, restarts included; a session with no report is listed under `unmeasured` with `terminal_session` or `no_turn_reported`, never estimated)
+GET  /api/orchestrator/usage?brain_session_id=[&since=]   -> {tickets:{<ticket id>:{available,input,output,cached,total,today?:{since,available,input,output,cached,total,undated},sessions,measured_sessions,unmeasured:[{session_id,provider,reason}]}}} (tokens the clients reported, summed over every worker session a ticket has had, restarts included; a session with no report is listed under `unmeasured` with `terminal_session` or `no_turn_reported`, never estimated. With `since` (RFC 3339, the client's local midnight) each ticket also gets `today`: the same sum over reports stored from that instant on; reports stored before turns were dated are counted in `undated`, not placed in a day; a bad `since` is 400)
 POST /api/orchestrator/requirements/:id/approve           (draft -> active; its draft tickets are queued; 409 otherwise)
 POST /api/orchestrator/requirements/:id/cancel
 POST /api/orchestrator/requirements/:id/acceptance/:index [{met}]
