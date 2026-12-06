@@ -537,7 +537,11 @@ async fn native_models(
     let directory = providers::private_dir(
         &std::env::temp_dir().join(format!("tendly-models-{}", uuid::Uuid::new_v4())),
     )?;
-    let spec = crate::native_config::build(state, &profile.provider, reference, directory.clone())?;
+    let mut spec =
+        crate::native_config::build(state, &profile.provider, reference, directory.clone())?;
+    if let Some(proxy) = profile.proxy_url.as_deref() {
+        crate::launch::route_through(&mut spec.env, proxy);
+    }
     let client = crate::adapters::agent(profile.provider)?;
     let catalog_args = client
         .catalog_args()

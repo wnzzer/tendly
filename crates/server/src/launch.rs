@@ -213,7 +213,7 @@ fn configuration_revision(state: &AppState, session: &Session) -> Result<u64, Ap
 
 /// Send a launch through `proxy`, in both cases so an inherited lowercase
 /// variable cannot win, and with no host exemption to slip past it.
-fn route_through(environment: &mut BTreeMap<String, String>, proxy: &str) {
+pub(crate) fn route_through(environment: &mut BTreeMap<String, String>, proxy: &str) {
     for key in [
         "HTTP_PROXY",
         "HTTPS_PROXY",

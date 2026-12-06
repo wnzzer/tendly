@@ -343,6 +343,11 @@ pub(super) async fn refresh(
 /// Read the account's state, which for Codex carries its quota, and note how
 /// the check went. The caller holds the account's operation lock.
 pub(super) async fn read_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
+    if record.provider == ProviderKind::Gemini {
+        // agy's read-only usage command is also its sign-in check. Save any
+        // figures it reports just as the explicit usage action does.
+        return usage_locked(state, record).await;
+    }
     let (id, provider) = (record.id, record.provider);
     if let Err(error) = run_operation(
         state,
