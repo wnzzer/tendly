@@ -193,6 +193,55 @@ impl Store {
         tx.commit()
     }
 
+    /// The requirements and tickets the person most recently addressed from
+    /// this brain’s ledger, newest first, each named once. Brain-global messages
+    /// and closed deliveries do not count.
+    pub fn recent_person_targets(
+        &self,
+        brain: SessionId,
+        limit: usize,
+    ) -> Result<Vec<(Ref, DateTime<Utc>)>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(
+            "WITH requirements AS (
+                 SELECT ref FROM orchestration_objects
+                 WHERE parent_ref=?1 AND ref LIKE 'requirement:%'
+             ), targets AS (
+                 SELECT ref FROM requirements
+                 UNION ALL
+                 SELECT ref FROM orchestration_objects
+                 WHERE parent_ref IN (SELECT ref FROM requirements) AND ref LIKE 'ticket:%'
+             ), latest AS (
+                 SELECT MAX(e.seq) AS seq FROM targets t
+                 JOIN orchestration_events e ON e.target_ref=t.ref
+                 JOIN routed_messages m ON m.ref=e.object_ref
+                 WHERE e.kind='message' AND e.source_ref=?2 AND m.delivery!='closed'
+                 GROUP BY t.ref ORDER BY seq DESC LIMIT ?3
+             )
+             SELECT e.target_ref,e.at FROM latest JOIN orchestration_events e USING(seq)
+             ORDER BY e.seq DESC",
+        )?;
+        statement
+            .query_map(
+                params![
+                    Ref::uuid(RefKind::Session, brain).to_string(),
+                    Ref::person().to_string(),
+                    limit as i64
+                ],
+                |row| {
+                    let target = row
+                        .get::<_, String>(0)?
+                        .parse::<Ref>()
+                        .map_err(|error| conversion_error(std::io::Error::other(error)))?;
+                    let at = DateTime::parse_from_rfc3339(&row.get::<_, String>(1)?)
+                        .map(|time| time.with_timezone(&Utc))
+                        .map_err(conversion_error)?;
+                    Ok((target, at))
+                },
+            )?
+            .collect()
+    }
+
     pub fn message_status(&self, reference: &Ref) -> Result<Option<Value>> {
         self.connection.lock().expect("sqlite lock").query_row(
             "SELECT m.delivery,m.session_id,m.status_reason,o.replaces

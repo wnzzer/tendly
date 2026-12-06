@@ -13,6 +13,7 @@ const paths: Record<string, string> = {
   closeAll: "M8 3h13v13 M3 8h13v13H3z M7 12l5 5 M12 12l-5 5",
   folder: "M3 7V5h6l2 3h10v12H3z",
   file: "M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8 M8 17h6",
+  ticket: "M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4z M15 7v2 M15 11v2 M15 15v2",
   git: "M6 3v12a5 5 0 0 0 10 0V8 M3 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0 M13 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
   superAgent: SUPER_AGENT_ICONS[SUPER_AGENT_ICON],
   spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z",

@@ -5696,3 +5696,63 @@ async fn ticket_messages_acknowledge_busy_steering_and_follow_a_replacement_once
     assert_eq!(refused["isError"], true, "{refused}");
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn recent_refs_list_the_objects_the_person_last_addressed_from_the_brain() {
+    use tendly_domain::{Ref, RefKind};
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "conclusion"),
+            ticket(&f, "B", &[], "conclusion"),
+            ticket(&f, "C", &[], "conclusion")
+        ]),
+    )
+    .await;
+    let path = format!("/api/orchestrator/brains/{}/recent-refs", brain.id);
+    let (status, empty) = call(f.app(), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["refs"], json!([]));
+
+    let a = Ref::uuid(RefKind::Ticket, ids["A"].parse().unwrap());
+    let b = Ref::uuid(RefKind::Ticket, ids["B"].parse().unwrap());
+    let c = Ref::uuid(RefKind::Ticket, ids["C"].parse().unwrap());
+    let r = Ref::uuid(RefKind::Requirement, requirement.parse().unwrap());
+    for target in [&c, &a, &r, &b, &a] {
+        let (status, receipt) = call(
+            f.app(),
+            "POST",
+            &format!("/api/sessions/{}/conversation/message", brain.id),
+            json!({"id": Uuid::new_v4(), "target_ref": target, "content": "note"}),
+        )
+        .await;
+        assert!(status.is_success(), "{receipt}");
+    }
+    let (status, recent) = call(f.app(), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    let refs: Vec<Value> = recent["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["ref"].clone())
+        .collect();
+    // Newest first, each object once, at most three; C fell off the end.
+    assert_eq!(refs, vec![json!(a), json!(b), json!(r)], "{recent}");
+    assert_eq!(recent["refs"][0]["name"], "A · Ticket A");
+    assert!(recent["refs"][0]["state"].is_string());
+
+    // Another brain sees none of them.
+    let (other, _) = brain_with_token(&f).await;
+    let (_, foreign) = call(
+        f.app(),
+        "GET",
+        &format!("/api/orchestrator/brains/{}/recent-refs", other.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(foreign["refs"], json!([]));
+}
