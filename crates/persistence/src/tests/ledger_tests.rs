@@ -1111,3 +1111,101 @@ fn the_progress_note_table_is_added_to_a_database_that_has_none_and_survives_reo
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// A database a 0.1.150 (40) or 0.1.151 (41) build left behind reaches the
+/// 0.1.152 schema in one open, keeps its tickets, and opening it again
+/// changes nothing: 0041 to 0045 are each applied only when missing.
+#[test]
+fn upgrades_from_40_and_41_through_0045_idempotently() {
+    for version in [40, 41] {
+        let store = Store::open(":memory:").unwrap();
+        let (_, _, ticket, worker) = brain_fixture(&store, "A");
+        let connection = store.connection.into_inner().unwrap();
+        // Undo 0042 to 0045 (and 0041 for a version-40 database).
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE tickets DROP COLUMN risk;
+                 ALTER TABLE tickets DROP COLUMN forced;
+                 ALTER TABLE workspace_briefs DROP COLUMN sensitive_paths;
+                 ALTER TABLE workspace_brief_revisions DROP COLUMN sensitive_paths;
+                 ALTER TABLE tickets DROP COLUMN stall_recoveries;
+                 DROP INDEX endpoint_outcomes_recent;
+                 DROP TABLE endpoint_outcomes;
+                 ALTER TABLE tickets DROP COLUMN routing;
+                 DROP TABLE ticket_progress_notes;
+                 {}
+                 PRAGMA user_version={version};",
+                if version == 40 {
+                    "ALTER TABLE sessions DROP COLUMN stop_reason;"
+                } else {
+                    ""
+                }
+            ))
+            .unwrap();
+        let mut connection = connection;
+        let mut schema: Option<Vec<String>> = None;
+        for _ in 0..2 {
+            let store = Store::open_connection(connection).unwrap();
+            let upgraded = store.ticket(ticket.id).unwrap().unwrap();
+            assert_eq!(upgraded.id, ticket.id);
+            assert!(upgraded.risk_record.is_none());
+            assert!(upgraded.forced.is_none());
+            assert!(upgraded.stall_recoveries.is_empty());
+            assert_eq!(upgraded.routing, tendly_domain::TicketRouting::default());
+            assert_eq!(store.progress_note(ticket.id).unwrap(), None);
+            assert!(store.get_session(worker.id).unwrap().is_some());
+            connection = store.connection.into_inner().unwrap();
+            for (table, column) in [
+                ("sessions", "stop_reason"),
+                ("tickets", "risk"),
+                ("tickets", "forced"),
+                ("workspace_briefs", "sensitive_paths"),
+                ("workspace_brief_revisions", "sensitive_paths"),
+                ("tickets", "stall_recoveries"),
+                ("tickets", "routing"),
+            ] {
+                assert!(
+                    connection
+                        .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")
+                        .unwrap()
+                        .exists([table, column])
+                        .unwrap(),
+                    "{table}.{column} after upgrading from {version}"
+                );
+            }
+            for name in [
+                "endpoint_outcomes",
+                "endpoint_outcomes_recent",
+                "ticket_progress_notes",
+            ] {
+                assert!(
+                    connection
+                        .prepare("SELECT 1 FROM sqlite_master WHERE name=?1")
+                        .unwrap()
+                        .exists([name])
+                        .unwrap(),
+                    "{name} after upgrading from {version}"
+                );
+            }
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                crate::migrations::SCHEMA_VERSION,
+            );
+            // The second open leaves the schema exactly as the first left it.
+            let now: Vec<String> = connection
+                .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            if let Some(before) = &schema {
+                assert_eq!(before, &now, "reopening changed the schema");
+            }
+            schema = Some(now);
+        }
+    }
+    assert_eq!(crate::migrations::SCHEMA_VERSION, 45);
+}
