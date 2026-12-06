@@ -102,6 +102,40 @@ pub fn settings(state: &AppState) -> Settings {
         .unwrap_or_default()
 }
 
+/// Why a session did not start on its own: the person paused dispatch.
+pub const PAUSED_START: &str =
+    "Dispatch is paused by the person: Tendly starts no session on its own until they resume it";
+
+/// Whether the person paused dispatch. While paused, nothing Tendly would
+/// start on its own starts: queued tickets, workers resumed after a restart,
+/// queued agent messages to stopped sessions, reviewers and verifiers, and a
+/// stopped super agent opened in a page. What already runs goes on, and the
+/// person's own explicit starts still work. Resuming dispatch lets the next
+/// scheduler pass handle all of it as usual.
+pub fn dispatch_paused(state: &AppState) -> bool {
+    settings(state).paused
+}
+
+/// Sessions whose start a pause held, so the reason is logged once per pause
+/// rather than on every pass.
+static HELD_STARTS: Mutex<Option<std::collections::HashSet<SessionId>>> = Mutex::new(None);
+
+/// Record that `id` was not started because dispatch is paused, and why.
+pub fn held_start(id: SessionId, what: &str) {
+    let first = HELD_STARTS
+        .lock()
+        .expect("held starts")
+        .get_or_insert_with(Default::default)
+        .insert(id);
+    if first {
+        tracing::info!(session = %id, "{what} not started: {PAUSED_START}");
+    }
+}
+
+fn forget_held_starts() {
+    HELD_STARTS.lock().expect("held starts").take();
+}
+
 pub fn check_timeout(state: &AppState) -> Duration {
     Duration::from_secs(
         settings(state)
@@ -308,6 +342,9 @@ pub fn spawn(state: AppState) {
 /// Start what can start, then tell brains what their workers reported.
 pub async fn pass(state: &AppState) -> Duration {
     let _pass = PASS.lock().await;
+    if !dispatch_paused(state) {
+        forget_held_starts();
+    }
     crate::conversations::drain_agent_queue(state).await;
     if let Err(error) = crate::stall::sweep(state).await {
         tracing::warn!(

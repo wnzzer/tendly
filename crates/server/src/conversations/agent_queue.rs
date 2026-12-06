@@ -136,7 +136,14 @@ pub(super) async fn view(
     Path(id): Path<SessionId>,
 ) -> Result<Json<Value>> {
     session_record(&state, id).await?;
-    Ok(Json(json!(load(&state, id)?)))
+    let mut view = json!(load(&state, id)?);
+    if view.is_object()
+        && !state.chats.get(id).is_some_and(|r| r.running())
+        && crate::scheduler::dispatch_paused(&state)
+    {
+        view["held"] = json!(crate::scheduler::PAUSED_START);
+    }
+    Ok(Json(view))
 }
 
 pub(crate) async fn drain_agent_queue(state: &AppState) {
@@ -187,6 +194,11 @@ async fn deliver(state: &AppState, id: SessionId) -> Result<()> {
             {
                 return Ok(());
             }
+            // Resuming a worker reopens its native conversation: never on
+            // Tendly's own while the person has paused dispatch.
+            if held_while_paused(state, id, "worker resume") {
+                return Ok(());
+            }
             let session = session_record(state, id).await?;
             let _ = send_locked(state, &session, pending.input(), true).await?;
             return remove(state, id);
@@ -216,6 +228,21 @@ async fn deliver(state: &AppState, id: SessionId) -> Result<()> {
     {
         return Ok(());
     }
+    if held_while_paused(state, id, "queued agent message") {
+        return Ok(());
+    }
     let _ = send_locked(state, &session, pending.input(), true).await?;
     remove(state, id)
+}
+
+/// A stopped session stays stopped while dispatch is paused: the message
+/// waits in the queue, and the first pass after resuming delivers it. A
+/// running session still gets it, since nothing has to start.
+fn held_while_paused(state: &AppState, id: SessionId, what: &str) -> bool {
+    if state.chats.get(id).is_some_and(|r| r.running()) || !crate::scheduler::dispatch_paused(state)
+    {
+        return false;
+    }
+    crate::scheduler::held_start(id, what);
+    true
 }

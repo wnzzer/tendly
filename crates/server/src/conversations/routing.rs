@@ -329,6 +329,21 @@ async fn route(
             Some("The target is closed"),
         ));
     }
+    // A super agent may not start a stopped session while the person has
+    // paused dispatch; the person's own messages still start one.
+    if start_recipient != StartRecipient::Never
+        && message.refs.source_ref.kind != RefKind::Person
+        && !to.closed
+        && let Some(id) = to.id
+        && state.chats.get(id).is_none_or(|r| !r.running())
+        && crate::scheduler::dispatch_paused(state)
+    {
+        crate::scheduler::held_start(id, "message recipient");
+        return Err(ApiError::conflict(format!(
+            "{}; the session is stopped and this message was not sent. Send it again after dispatch resumes.",
+            crate::scheduler::PAUSED_START
+        )));
+    }
     let initial = if to.closed {
         receipt(&message, &to, "closed", Some("The target is closed"))
     } else if to

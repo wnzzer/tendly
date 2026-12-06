@@ -33,6 +33,16 @@ async fn claude_profile(f: &Fixture) -> Uuid {
 /// its worker's first turn done. Returns the brain, requirement, ticket and
 /// worker, and the worker's worktree.
 async fn started(f: &Fixture, acceptance: Value) -> (Uuid, String, String, Uuid, PathBuf) {
+    started_with(f, acceptance, false).await
+}
+
+/// As `started`, with dispatch paused just before the worker reports ready
+/// when `pause_before_ready` says so.
+async fn started_with(
+    f: &Fixture,
+    acceptance: Value,
+    pause_before_ready: bool,
+) -> (Uuid, String, String, Uuid, PathBuf) {
     codex_profile(f).await;
     claude_profile(f).await;
     let review = acceptance
@@ -105,6 +115,9 @@ async fn started(f: &Fixture, acceptance: Value) -> (Uuid, String, String, Uuid,
     std::fs::write(worktree.join("feature.txt"), "feature").unwrap();
     git(&worktree, &["add", "feature.txt"]);
     git(&worktree, &["commit", "-q", "-m", "Add feature"]);
+    if pause_before_ready {
+        super::orchestrator_tests::set_paused(f, true).await;
+    }
     let reported = agent_call(
         f,
         &token_of(f, worker),
@@ -201,6 +214,44 @@ async fn pass_review(f: &Fixture, reviewer: Uuid, round: Uuid, summary: &str) ->
         json!({"condition": 0, "verdict": "pass", "review_round": round, "summary": summary}),
     )
     .await
+}
+
+#[tokio::test]
+async fn paused_dispatch_starts_no_reviewer_until_resumed() {
+    let f = chat_fixture();
+    let (_, requirement, _, _, _) = started_with(
+        &f,
+        json!([{ "label": "Peer review", "kind": "review" }]),
+        true,
+    )
+    .await;
+    for _ in 0..3 {
+        crate::scheduler::pass(&f.state).await;
+        crate::verifier::retry_reviews(&f.state).await.unwrap();
+    }
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stage"], "review", "{view}");
+    assert!(
+        view["tickets"][0]["reviewer"]["session_id"].is_null(),
+        "{view}"
+    );
+    assert!(
+        f.state
+            .store
+            .list_sessions(None)
+            .unwrap()
+            .iter()
+            .all(|session| f.state.store.session_role(session.id).unwrap()
+                != Some(tendly_domain::AgentRole::Reviewer)),
+        "no reviewer session while paused"
+    );
+    // Resumed, the review recorded while paused is dispatched as usual.
+    super::orchestrator_tests::set_paused(&f, false).await;
+    until(&f, &requirement, |v| {
+        v["tickets"][0]["reviewer"]["session_id"].is_string()
+    })
+    .await;
+    f.state.chats.shutdown().await;
 }
 
 #[tokio::test]

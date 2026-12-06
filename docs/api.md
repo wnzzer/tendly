@@ -120,7 +120,7 @@ session the user has been treating as durable.
 
 `handoff_source_id` optionally copies a source conversation into a new structured session. The server persists the history and includes up to 64 KiB of recent conversation text with the first message, using the same mechanism as endpoint changes. Tool output is excluded; `/clear` boundaries are respected.
 
-`interaction_mode` is `"pty"` or `"structured"`. The HTTP default remains `pty` for backwards compatibility; the current Web client requests `structured` for new Agent sessions when the backend advertises it. Terminal cannot use structured mode. `/start` dispatches to the session's selected runtime. `/message {content}` is the legacy PTY input endpoint and rejects structured sessions; use the receipt-bearing conversation endpoint below instead.
+`interaction_mode` is `"pty"` or `"structured"`. The HTTP default remains `pty` for backwards compatibility; the current Web client requests `structured` for new Agent sessions when the backend advertises it. Terminal cannot use structured mode. `/start` dispatches to the session's selected runtime; `?automatic=true` marks a start the client only implies (focusing a stopped chat), which is refused with 409 for a super agent, worker, reviewer or verifier while dispatch is paused. `/message {content}` is the legacy PTY input endpoint and rejects structured sessions; use the receipt-bearing conversation endpoint below instead.
 
 The WebSocket only **attaches**; it never starts/restarts a process. Binary frames carry raw terminal data. Client text controls:
 

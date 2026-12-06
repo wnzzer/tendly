@@ -351,6 +351,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Image preview": "图片预览",
   "Open original": "打开原图",
   "Queued by Super Agent": "超级 agent 排队的消息",
+  "Waits: dispatch is paused": "等待中：派发已暂停，恢复后再送达",
+  "Dispatch is paused, so this session was not started on its own. Start it yourself, or resume dispatch.":
+    "派发已暂停，因此没有自动启动这个会话。需要时请手动启动，或恢复派发。",
   "Queued messages": "排队中的消息",
   Next: "下一条",
   "Interrupt the agent and send this now": "中断 Agent 并立即发送这条",

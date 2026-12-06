@@ -382,7 +382,13 @@ pub async fn deliver(state: &AppState) {
         all.retain(|_, jobs| !jobs.is_empty());
         all.keys().copied().collect()
     });
+    let paused = crate::scheduler::dispatch_paused(state);
     for verifier in waiting {
+        // A stopped verifier is not reopened on Tendly's own while paused.
+        if paused && !crate::agent::live(state, verifier) {
+            crate::scheduler::held_start(verifier, "verifier");
+            continue;
+        }
         deliver_to(state, verifier).await;
     }
 }
@@ -990,6 +996,18 @@ async fn process_review(state: &AppState, ticket_id: TicketId, request: ReviewRe
         return;
     };
     if ticket.stage != TicketStage::Review {
+        return;
+    }
+    // A reviewer is a session Tendly would start on its own. While dispatch
+    // is paused the request stays recorded, and the first pass after the
+    // person resumes it dispatches the review; their own recheck still runs.
+    if request != ReviewRequest::Recheck && crate::scheduler::dispatch_paused(state) {
+        // The automatic retry asks on every pass: only a new request is logged.
+        if request == ReviewRequest::Ready {
+            tracing::info!(ticket = %ticket_id, "review not dispatched: {}", crate::scheduler::PAUSED_START);
+        } else {
+            tracing::debug!(ticket = %ticket_id, "review not dispatched: {}", crate::scheduler::PAUSED_START);
+        }
         return;
     }
     let reviewer = session_of(state, &ticket, AgentRole::Reviewer).await;

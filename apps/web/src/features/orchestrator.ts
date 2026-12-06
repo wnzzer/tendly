@@ -325,6 +325,16 @@ export const switchBrainClient = (id: string, input: BrainClientSwitchInput) =>
       ...(input.interrupt && { interrupt: true }),
     }),
   );
+/** What the person addressed lately from this brain, newest first, as `kind:id` values. */
+export const loadRecentRefs = (brainId: string) =>
+  request<{ refs: { ref: ObjectRef }[] }>(`${base}/brains/${encodeURIComponent(brainId)}/recent-refs`).then(body =>
+    body.refs.map(item => `${item.ref.kind}:${item.ref.id}`),
+  );
+/** Where one routed message stands now, as the brain's ledger has it. */
+export const loadMessageDelivery = (brainId: string, messageId: string) =>
+  request<{ message?: { delivery?: RoutingReceipt["delivery"]; reason?: string | null } }>(
+    `${base}/brains/${encodeURIComponent(brainId)}/objects/${encodeURIComponent(`message:${messageId}`)}?detail=true`,
+  ).then(view => view.message);
 /** Every client move of one super agent, newest first. */
 export const listBrainClientSwitches = (id: string, limit = 20) =>
   request<{ switches: BrainClientSwitch[] }>(

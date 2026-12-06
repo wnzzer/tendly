@@ -64,7 +64,7 @@ import {
 } from "./brain-delivery";
 import { brainCandidates, brainTargets, closedTarget, targetState, type BrainTarget } from "./brain-targets";
 import { brainSwitchChoices } from "./brain-client-switch";
-import { coordinators, refreshBrains, switchBrainClient } from "./orchestrator";
+import { coordinators, loadMessageDelivery, loadRecentRefs, refreshBrains, switchBrainClient } from "./orchestrator";
 import { loadPreferences } from "./preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
@@ -270,12 +270,12 @@ async function loadRecentTargets() {
   if (!orchestrator || isPreview.value) return;
   const id = props.session.id;
   try {
-    const result = await request<{ refs: { ref: ObjectRef }[] }>(
-      `/api/orchestrator/brains/${encodeURIComponent(id)}/recent-refs`,
-    );
-    if (props.session.id === id) recentTargets.value = result.refs.map(item => `${item.ref.kind}:${item.ref.id}`);
-  } catch {
-    // Candidates fall back to keys, titles and the focused requirement.
+    const refs = await loadRecentRefs(id);
+    if (props.session.id === id) recentTargets.value = refs;
+  } catch (cause) {
+    // Candidates fall back to keys, titles and the focused requirement, but a
+    // failure is said: a wrong path once hid this list for good.
+    console.warn("Could not load the super agent's recently mentioned objects:", errorMessage(cause));
   }
 }
 onMounted(() => void loadRecentTargets());
@@ -343,21 +343,25 @@ watch(
 );
 // A queued or parked message is asked after until it is delivered or closed.
 let deliveryPoll: ReturnType<typeof setInterval> | undefined;
+const deliveryPollWarned = new Map<string, string>();
 async function refreshWaiting() {
   const brain = props.session.id;
   for (const [id, receipt] of sentReceipts.value) {
     if (!receipt.targetRef || !waitingForDelivery(receipt.delivery)) continue;
     try {
-      const view = await request<{ message?: { delivery?: BrainReceipt["delivery"]; reason?: string | null } }>(
-        `/api/orchestrator/brains/${encodeURIComponent(brain)}/objects/${encodeURIComponent(`message:${id}`)}?detail=true`,
-      );
-      const delivery = view.message?.delivery;
+      const message = await loadMessageDelivery(brain, id);
+      const delivery = message?.delivery;
       if (delivery && delivery !== receipt.delivery) {
         receipt.delivery = delivery;
-        if (view.message?.reason) receipt.reason = view.message.reason;
+        if (message?.reason) receipt.reason = message.reason;
       }
-    } catch {
-      // Asked again on the next tick.
+    } catch (cause) {
+      // Asked again on the next tick; a failure that repeats is said once.
+      const why = errorMessage(cause);
+      if (deliveryPollWarned.get(id) !== why) {
+        deliveryPollWarned.set(id, why);
+        console.warn(`Could not read the delivery of message ${id}:`, why);
+      }
     }
   }
 }
@@ -1607,14 +1611,23 @@ onBeforeUnmount(() => {
  * commands available before the first message rather than after it: both are
  * announced at startup, and starting sends no prompt, so nothing is spent. */
 let wakeAttempted = "";
+const HELD_WAKE =
+  "Dispatch is paused, so this session was not started on its own. Start it yourself, or resume dispatch.";
 async function wake() {
   if (isPreview.value || !supported.value || running.value || loading.value) return;
   if (props.session.interaction_mode !== "structured" && mode.value !== "structured") return;
   const id = props.session.id;
   if (wakeAttempted === id || sessionConnections.get(id).pending) return;
   wakeAttempted = id;
-  sessionConnections.requestOpen(id);
+  // Implied, not asked for: while dispatch is paused the server keeps a super
+  // agent or worker stopped, and the pane says why instead of starting it.
+  sessionConnections.requestOpen(id, { automatic: true });
   await load(true);
+  if (props.session.id === id && sessionConnections.get(id).held) {
+    notice.value = HELD_WAKE;
+    // Focusing again asks again, so resuming dispatch is all it takes.
+    wakeAttempted = "";
+  }
 }
 /**
  * A message written while the agent works has three ways out, in order of
@@ -1626,7 +1639,8 @@ async function wake() {
  * cannot take is queued rather than lost. See message-queue.ts for the queue.
  */
 const queued = computed(() => messageQueue.get(props.session.id));
-const agentQueued = ref<{ id: string; text: string } | null>(null);
+/** A message a supervising agent queued; `held` says why it waits (dispatch paused). */
+const agentQueued = ref<{ id: string; text: string; held?: string } | null>(null);
 watch(
   () => [props.session.id, mode.value, isPreview.value] as const,
   ([id, currentMode, preview], _, onCleanup) => {
@@ -1636,7 +1650,7 @@ watch(
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
       try {
-        const pending = await request<{ id: string; text: string } | null>(
+        const pending = await request<{ id: string; text: string; held?: string } | null>(
           `${sessionPath(id)}/conversation/agent-queue`,
         );
         if (active) agentQueued.value = pending;
@@ -3177,7 +3191,10 @@ function keydown(event: KeyboardEvent) {
         <div v-if="queued.length || agentQueued" class="chat-queue" role="list" :aria-label="t('Queued messages')">
           <div v-if="agentQueued" class="chat-queued" role="listitem">
             <span class="chat-queued-mark">{{ t("Queued by Super Agent") }}</span>
-            <p :title="agentQueued.text">{{ agentQueued.text }}</p>
+            <p :title="agentQueued.held ?? agentQueued.text">
+              {{ agentQueued.text
+              }}<small v-if="agentQueued.held" class="chat-queued-files"> · {{ t("Waits: dispatch is paused") }}</small>
+            </p>
           </div>
           <div v-for="(item, index) in queued" :key="item.id" class="chat-queued" role="listitem">
             <span class="chat-queued-mark">{{ index === 0 ? t("Next") : index + 1 }}</span>

@@ -248,10 +248,33 @@ pub(super) async fn session_launch_plan(
     })))
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct StartQuery {
+    /// The start is implied by a gesture (focusing a stopped chat's composer),
+    /// not asked for. Such a start is declined for a super agent, worker,
+    /// reviewer or verifier while the person has paused dispatch.
+    #[serde(default)]
+    automatic: bool,
+}
+
 pub(super) async fn start_session(
     State(state): State<AppState>,
     Path(id): Path<SessionId>,
+    Query(query): Query<StartQuery>,
 ) -> Result<Json<Session>> {
+    if query.automatic
+        && !state.chats.get(id).is_some_and(|chat| chat.running())
+        && crate::scheduler::dispatch_paused(&state)
+        && db(&state, move |store| store.session_role(id))
+            .await?
+            .is_some()
+    {
+        crate::scheduler::held_start(id, "implied start of an orchestrated session");
+        return Err(ApiError::conflict(format!(
+            "{}. Start it yourself, or resume dispatch.",
+            crate::scheduler::PAUSED_START
+        )));
+    }
     crate::worktree_setup::ready_for(&state, id).await;
     let _guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;

@@ -4014,6 +4014,174 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
     wait_told(&f, brain, "Worker blocked after automatic resume").await;
 }
 
+/// Pause or resume dispatch, as the drawer's menu does.
+pub(super) async fn set_paused(f: &Fixture, paused: bool) {
+    let mut settings = crate::scheduler::settings(&f.state);
+    settings.paused = paused;
+    crate::scheduler::save_settings(&f.state, &settings)
+        .await
+        .unwrap();
+}
+
+async fn stop_idle(f: &Fixture, id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::conversations::stop_if_idle(&f.state, id)
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn paused_dispatch_starts_no_worker_resume_or_implied_brain_start_until_resumed() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (_, worker) = watchdog_worker(&f, &token).await;
+    stop_idle(&f, worker).await;
+    // As after a restart: the worker's last turn never finished.
+    f.state
+        .store
+        .append_conversation_event(
+            worker,
+            json!({"type":"turn", "id": "dangling", "status":"running"}),
+        )
+        .unwrap();
+    set_paused(&f, true).await;
+    crate::worker_watchdog::sweep(&f.state, chrono::Duration::zero(), 3, 50)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        crate::scheduler::pass(&f.state).await;
+    }
+    // The resume waits in the queue, saying why; the native conversation is
+    // not reopened.
+    assert!(!crate::agent::live(&f.state, worker));
+    assert_eq!(crate::agent_sessions::activity(&f.state, worker), "stopped");
+    let (code, queued) = call(
+        f.app(),
+        "GET",
+        &format!("/api/sessions/{worker}/conversation/agent-queue"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{queued}");
+    assert_eq!(queued["held"], crate::scheduler::PAUSED_START, "{queued}");
+    assert!(
+        queued["text"]
+            .as_str()
+            .unwrap()
+            .contains("Your turn was interrupted."),
+        "{queued}"
+    );
+
+    // Opening the stopped super agent's page implies a start: declined while
+    // paused. The person's explicit start is not.
+    stop_idle(&f, brain).await;
+    let implied = format!("/api/sessions/{brain}/start?automatic=true");
+    let (code, body) = call(f.app(), "POST", &implied, json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("Dispatch is paused"), "{body}");
+    assert!(!crate::agent::live(&f.state, brain));
+    let (code, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(crate::agent::live(&f.state, brain));
+    // A session with no orchestration role is not dispatch: it still wakes.
+    let plain = super::conversation_tests::new_chat(&f).await;
+    stop_idle(&f, plain).await;
+    let (code, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{plain}/start?automatic=true"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(crate::agent::live(&f.state, plain));
+
+    // Resumed, the next pass handles the queue as usual.
+    set_paused(&f, false).await;
+    crate::scheduler::pass(&f.state).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::agent_sessions::activity(&f.state, worker) != "idle" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let events = f.state.store.conversation(worker).unwrap().events;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["role"] == "user"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Your turn was interrupted.")))
+            .count(),
+        1
+    );
+    let (_, queued) = call(
+        f.app(),
+        "GET",
+        &format!("/api/sessions/{worker}/conversation/agent-queue"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(queued, Value::Null);
+    stop_idle(&f, brain).await;
+    let (code, body) = call(f.app(), "POST", &implied, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(crate::agent::live(&f.state, brain));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn paused_dispatch_keeps_the_brain_from_starting_or_restarting_workers() {
+    let (f, token, work, worker) = delivered_worker_fixture().await;
+    assert!(!crate::agent::live(&f.state, worker));
+    set_paused(&f, true).await;
+    let message = json!({
+        "action": "message", "session_id": worker, "text": "Legacy follow-up"
+    });
+    let refused = agent_call(&f, &token, "tendly_session", message.clone()).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        refused.to_string().contains("Dispatch is paused"),
+        "{refused}"
+    );
+    assert!(!crate::agent::live(&f.state, worker));
+    let restart = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "restart", "ticket_id": work.id }),
+    )
+    .await;
+    assert_eq!(restart["isError"], true, "{restart}");
+    assert!(
+        restart.to_string().contains("Dispatch is paused"),
+        "{restart}"
+    );
+    assert_eq!(
+        f.state.store.ticket(work.id).unwrap().unwrap().session_id,
+        Some(worker)
+    );
+
+    set_paused(&f, false).await;
+    let receipt = tool_text(&agent_call(&f, &token, "tendly_session", message).await);
+    assert_eq!(receipt["delivery"], "delivered", "{receipt}");
+    assert!(crate::agent::live(&f.state, worker));
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn watchdog_reports_stale_progress_and_scope_drift_but_accepts_normal_progress() {
     let (f, brain, token, _, _) = stall_fixture().await;

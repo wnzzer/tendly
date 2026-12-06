@@ -337,3 +337,35 @@ test("fuzzy sessions match subsequences, Chinese and fullwidth case variants", (
     ["Codex", "code review x"],
   );
 });
+test("an implied open asks the server as automatic, and a declined start is held rather than failed", async () => {
+  const seen = [];
+  const declined = Object.assign(new Error("Dispatch is paused by the person"), { status: 409 });
+  let answer = () => Promise.reject(declined);
+  const state = createSessionConnections((s, options) => {
+    seen.push(options);
+    return answer(s);
+  });
+  state.requestOpen("test", { automatic: true });
+  assert.equal(await state.ensure(session()), undefined);
+  assert.deepEqual(seen, [{ automatic: true }]);
+  assert.equal(state.get("test").state, "ended");
+  assert.equal(state.get("test").held, "Dispatch is paused by the person");
+  assert.equal(state.get("test").error, undefined);
+  // An explicit open is not automatic, and clears what was held.
+  answer = s => Promise.resolve({ ...s, status: "running" });
+  state.requestOpen("test");
+  assert.equal(state.get("test").held, undefined);
+  await state.ensure(session());
+  assert.deepEqual(seen, [{ automatic: true }, { automatic: false }]);
+  assert.equal(state.get("test").state, "attached");
+});
+test("an explicit open that the server refuses still fails, saying why", async () => {
+  const state = createSessionConnections(() =>
+    Promise.reject(Object.assign(new Error("Endpoint unusable"), { status: 409 })),
+  );
+  state.requestOpen("test");
+  await state.ensure(session());
+  assert.equal(state.get("test").state, "failed");
+  assert.equal(state.get("test").error, "Endpoint unusable");
+  assert.equal(state.get("test").held, undefined);
+});

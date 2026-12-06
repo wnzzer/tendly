@@ -1389,6 +1389,13 @@ async fn brain_call(
         };
         let ticket = ticket_record(state, ticket_id).await?;
         owned(state, brain, ticket.requirement_id).await?;
+        // A restart starts a new worker: the person's to do while paused.
+        if crate::scheduler::dispatch_paused(state) {
+            return Err(ApiError::conflict(format!(
+                "{}; the ticket was not restarted. Restart it after dispatch resumes, or ask the person to.",
+                crate::scheduler::PAUSED_START
+            )));
+        }
         let restarted = restart(state, ticket_id, to, "brain", false).await?;
         return Ok(json!({
             "restarted": restarted.id, "key": restarted.key, "session_id": restarted.session_id,

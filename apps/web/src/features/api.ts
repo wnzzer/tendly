@@ -55,6 +55,10 @@ export function onMachineOf(sessionId: string, path: string): string {
 /** Same-origin transport; Vite proxies /api during local development. */
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = init.method ?? "GET";
+  // `request` adds the prefix itself: `/api/...` here would go to `/api/api/...`,
+  // a 404 that callers tend to swallow. Fail loudly instead.
+  if (path === "/api" || path.startsWith("/api/"))
+    throw new Error(`request() takes a path without the /api prefix, got ${path}`);
   let response: Response;
   try {
     response = await fetch(`/api${routed(path)}`, {

@@ -1695,6 +1695,53 @@ async fn agent_messages_merge_and_follow_the_active_turn() {
 
 #[tokio::test]
 async fn a_queued_agent_message_is_delivered_after_reopening_state() {
+    let (fixture, id) = queued_message_across_restart().await;
+    crate::scheduler::pass(&fixture.state).await;
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["role"] == "user" && e["text"] == "After restart")
+    );
+}
+
+#[tokio::test]
+async fn a_queued_agent_message_waits_for_resumed_dispatch_after_reopening_state() {
+    let (fixture, id) = queued_message_across_restart().await;
+    super::orchestrator_tests::set_paused(&fixture, true).await;
+    for _ in 0..3 {
+        crate::scheduler::pass(&fixture.state).await;
+    }
+    // Paused: the stopped session is not started to take the message.
+    assert!(!crate::agent::live(&fixture.state, id));
+    let path = format!("/api/sessions/{id}/conversation/agent-queue");
+    let (_, queued) = call(fixture.app(), "GET", &path, Value::Null).await;
+    assert_eq!(queued["text"], "After restart", "{queued}");
+    assert_eq!(queued["held"], crate::scheduler::PAUSED_START, "{queued}");
+    assert!(
+        !fixture
+            .state
+            .store
+            .conversation(id)
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e["role"] == "user" && e["text"] == "After restart")
+    );
+    super::orchestrator_tests::set_paused(&fixture, false).await;
+    crate::scheduler::pass(&fixture.state).await;
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["role"] == "user" && e["text"] == "After restart")
+    );
+    fixture.state.chats.shutdown().await;
+}
+
+/// A session with an agent message queued behind a busy turn, then Tendly
+/// stopped and its state reopened as a new process would.
+async fn queued_message_across_restart() -> (Fixture, SessionId) {
     let mut fixture = chat_fixture();
     let database = fixture.path.join("restart.sqlite");
     fixture.state.store = Arc::new(Store::open(&database).unwrap());
@@ -1745,13 +1792,7 @@ async fn a_queued_agent_message_is_delivered_after_reopening_state() {
     .expect("fixture session did not stop");
     fixture.state.chats = conversations::ChatManager::default();
     fixture.state.store = Arc::new(Store::open(&database).unwrap());
-    crate::scheduler::pass(&fixture.state).await;
-    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
-    assert!(
-        events
-            .iter()
-            .any(|e| e["role"] == "user" && e["text"] == "After restart")
-    );
+    (fixture, id)
 }
 
 /// A client that answers nothing after being asked to start: `hang` waits for
