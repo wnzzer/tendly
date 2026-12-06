@@ -453,6 +453,28 @@ pub fn routes() -> Router<AppState> {
 }
 
 #[cfg(test)]
+impl ChatManager {
+    pub(crate) async fn shutdown_and_join(&self) {
+        self.shutdown().await;
+        let supervisors: Vec<_> = self
+            .sessions
+            .lock()
+            .expect("chat sessions")
+            .values()
+            .filter_map(|runtime| runtime.supervisor.lock().expect("chat supervisor").take())
+            .collect();
+        // Stop can return before the supervisor persists the final session status.
+        tokio::time::timeout(STOP_WAIT, async {
+            for supervisor in supervisors {
+                supervisor.await.expect("fixture chat supervisor");
+            }
+        })
+        .await
+        .expect("fixture chat supervisors did not exit");
+    }
+}
+
+#[cfg(test)]
 impl ChatRuntime {
     /// A running client with nothing behind it.
     pub(crate) fn for_test() -> Self {
