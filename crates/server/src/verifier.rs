@@ -190,6 +190,21 @@ fn reviewer_priority(worker: ProviderKind, provider: ProviderKind) -> (bool, boo
     )
 }
 
+/// The higher of a reviewer's effort for the diff size and the least its
+/// tier allows.
+fn at_least(effort: &'static str, least: Option<&'static str>) -> &'static str {
+    let rank = |level: &str| {
+        crate::providers::EFFORT_LEVELS
+            .iter()
+            .position(|known| *known == level)
+            .unwrap_or(0)
+    };
+    match least {
+        Some(least) if rank(least) > rank(effort) => least,
+        _ => effort,
+    }
+}
+
 fn uses_worker_endpoint(worker: &Session, profile: &EndpointProfile) -> bool {
     worker.endpoint_profile_id == Some(profile.id) && worker.provider == profile.provider
 }
@@ -574,6 +589,67 @@ pub async fn pin_baseline(state: &AppState, id: SessionId) -> Result<(), ApiErro
     Ok(())
 }
 
+/// The commit a ticket's work is compared with: the worker's starting
+/// commit, or where its branch left its base.
+async fn review_base(
+    dir: &std::path::Path,
+    worker: &Session,
+    ticket: &Ticket,
+) -> Result<String, ApiError> {
+    use crate::workspace_io::{COMMIT_TIMEOUT, run_git, valid_rev};
+    if let Some(base) = &ticket.review_base {
+        return Ok(base.clone());
+    }
+    let Some(base) = worker.checkout_base.as_deref() else {
+        return Ok("HEAD".to_owned());
+    };
+    let base = valid_rev(dir, base).await?;
+    let (out, _, ok) = run_git(
+        dir,
+        vec!["merge-base".into(), base, "HEAD".into()],
+        COMMIT_TIMEOUT,
+    )
+    .await?;
+    if !ok {
+        return Err(ApiError::conflict(
+            "Could not find the worker branch's merge base",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+/// The paths in the worker's committed range, including both sides of a rename.
+pub(crate) async fn changed_paths(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Result<Vec<String>, ApiError> {
+    use crate::workspace_io::{COMMIT_TIMEOUT, run_git};
+    let worker = worker_of(state, ticket).await.map_err(ApiError::conflict)?;
+    let dir = crate::checkouts::session_cwd(state, &worker).await?;
+    let base = review_base(&dir, &worker, ticket).await?;
+    let (out, _, ok) = run_git(
+        &dir,
+        vec![
+            "diff".into(),
+            "--name-only".into(),
+            "-z".into(),
+            "--no-renames".into(),
+            base,
+            "HEAD".into(),
+            "--".into(),
+        ],
+        COMMIT_TIMEOUT,
+    )
+    .await?;
+    if !ok {
+        return Err(ApiError::conflict("Could not list the worker's changes"));
+    }
+    Ok(String::from_utf8_lossy(&out)
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
+}
+
 async fn worker_diff(
     state: &AppState,
     worker: &Session,
@@ -585,24 +661,8 @@ async fn worker_diff(
     let dir = crate::checkouts::session_cwd(state, worker).await?;
     let base = if let Some(base) = incremental_base {
         valid_rev(&dir, base).await?
-    } else if let Some(base) = &ticket.review_base {
-        base.clone()
-    } else if let Some(base) = worker.checkout_base.as_deref() {
-        let base = valid_rev(&dir, base).await?;
-        let (out, _, ok) = run_git(
-            &dir,
-            vec!["merge-base".into(), base, "HEAD".into()],
-            COMMIT_TIMEOUT,
-        )
-        .await?;
-        if !ok {
-            return Err(ApiError::conflict(
-                "Could not find the worker branch's merge base",
-            ));
-        }
-        String::from_utf8_lossy(&out).trim().to_owned()
     } else {
-        "HEAD".to_owned()
+        review_base(&dir, worker, ticket).await?
     };
     let delivery = delivery_head(ticket);
     let mut args = vec![
@@ -1283,6 +1343,14 @@ async fn dispatch_review(
             reasons.push(format!("{label}: the worker uses this endpoint"));
             continue;
         }
+        let tier = ticket.tier();
+        if tier.requires_other_client() && profile.provider == worker.provider {
+            reasons.push(format!(
+                "{label}: an {} ticket is reviewed on another client than the worker's",
+                tier.as_str()
+            ));
+            continue;
+        }
         if let Some(retry) = endpoint_retry(&ticket, &indices, profile.id) {
             if retry.failures >= REVIEW_ENDPOINT_FAILURE_LIMIT {
                 reasons.push(format!(
@@ -1318,7 +1386,15 @@ async fn dispatch_review(
             }
         };
         let reuse = existing.as_ref().filter(|session| {
-            crate::agent::live(state, session.id) && session.endpoint_profile_id == Some(profile.id)
+            crate::agent::live(state, session.id)
+                && session.endpoint_profile_id == Some(profile.id)
+                && (!tier.requires_review() || {
+                    session
+                        .endpoint_snapshot
+                        .as_ref()
+                        .and_then(|p| p.effort.as_deref())
+                        .is_some_and(|effort| matches!(effort, "high" | "xhigh" | "max"))
+                })
         });
         let at = Utc::now();
         let result = if let Some(session) = reuse {
@@ -1365,7 +1441,7 @@ async fn dispatch_review(
                 (profile.provider, profile.id),
                 AgentRole::Reviewer,
                 job.clone(),
-                Some((*effort).into()),
+                Some(at_least(effort, ticket.tier().least_review_effort()).into()),
             )
             .await
         };
@@ -1488,6 +1564,8 @@ async fn record_review(
             .filter(|profile| {
                 ProviderKind::AGENTS.contains(&profile.provider)
                     && !uses_worker_endpoint(&worker, profile)
+                    && (!ticket.tier().requires_other_client()
+                        || profile.provider != worker.provider)
             })
             .collect::<Vec<_>>()
     } else {
@@ -1506,6 +1584,7 @@ async fn record_review(
             .filter(|&index| {
                 current.acceptance.get(index).is_some_and(|condition| {
                     needs_review(condition)
+                        && condition.id == ticket.acceptance[index].id
                         && condition.checked_at == ticket.acceptance[index].checked_at
                 })
             })

@@ -95,6 +95,7 @@ export interface OrchestratorChat {
   /** The endpoints a ticket's executor may be given. */
   profiles: Ref<readonly EndpointProfile[]>;
   showTicket: (ticketId: string) => void;
+  editRisk?: (ticket: Ticket) => void;
 }
 export const ORCHESTRATOR_CHAT: InjectionKey<OrchestratorChat> = Symbol("orchestrator-chat");
 

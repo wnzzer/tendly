@@ -9,7 +9,7 @@ use tendly_domain::{
 
 const REQUIREMENT_COLUMNS: &str =
     "id,brain_session_id,title,goal,priority,status,acceptance,created_at,updated_at";
-const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to";
+const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,risk,forced";
 
 /// A value stored as its serde name: `"draft"`, not `"\"draft\""`.
 fn name<T: serde::Serialize>(value: &T) -> String {
@@ -83,6 +83,14 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         restarts: from_json(row.get(20)?)?,
         base: row.get(21)?,
         push_to: from_json(row.get(22)?)?,
+        risk_record: row
+            .get::<_, Option<String>>(28)?
+            .map(from_json)
+            .transpose()?,
+        forced: row
+            .get::<_, Option<String>>(29)?
+            .map(from_json)
+            .transpose()?,
     })
 }
 
@@ -107,7 +115,7 @@ fn conditions_before(connection: &Connection, target: &Ref) -> Result<Vec<Accept
 
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)"),
+        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)"),
         params![
             ticket.id.to_string(),
             ticket.requirement_id.to_string(),
@@ -137,6 +145,8 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             ticket.review,
             ticket.kind,
             ticket.follow_up_to.map(|id| id.to_string()),
+            ticket.risk_record.as_ref().map(json),
+            ticket.forced.as_ref().map(json),
             position,
         ],
     )?;
@@ -366,7 +376,7 @@ impl Store {
         // The delivery trigger links to the last acceptance event.
         orchestration_refs::sync_conditions(&tx, &target, &ticket.acceptance, &prior)?;
         let updated = tx.execute(
-            "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=CASE WHEN stage='delivered' AND ?5='delivered' THEN updated_at ELSE ?15 END,stall=?16,restarts=?17,base=?18,push_to=?19,effort=?20,review_base=?21,review=?22,
+            "UPDATE tickets SET title=?2,task=?3,deliverable=?4,stage=?5,provider=?6,endpoint_id=?7,model=?8,workspace_id=?9,isolated=?10,scope=?11,depends_on=?12,acceptance=?13,session_id=?14,updated_at=CASE WHEN stage='delivered' AND ?5='delivered' THEN updated_at ELSE ?15 END,stall=?16,restarts=?17,base=?18,push_to=?19,effort=?20,review_base=?21,review=?22,risk=?25,forced=?26,
                 delivery_report_id=CASE
                     WHEN stage='review' AND (?23 OR ?5='delivered') THEN ?24
                     WHEN stage='review' AND ?5!='review' THEN NULL
@@ -400,6 +410,8 @@ impl Store {
                 ticket.review,
                 confirmation.is_some(),
                 report_to_pin,
+                ticket.risk_record.as_ref().map(json),
+                ticket.forced.as_ref().map(json),
             ],
         )?;
         if updated == 0 {

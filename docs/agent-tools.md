@@ -155,6 +155,12 @@ For isolated tickets, `tendly_ticket plan`, `add` and `update.changes` accept `b
 
 To cherry-pick a fix into the test branch before testing, set `"base": "origin/test"` and `"push_to": ["test"]`. Tell the worker to run `git cherry-pick <sha>` in its worktree and stop and report if it conflicts. After a successful pick, it can run `git push origin HEAD:test` and hand off for testing. Pushes must be fast-forward updates to the named branches. Worker instructions forbid force options, deleting remote branches and bypassing Git hooks.
 
+### Ticket risk tiers
+
+Set optional `risk` (`R0`, `R1`, `R2`, or `R3`) and `risk_reason` on tickets in `plan` and `add`, or in `update.changes`. Use R0 for read-only conclusions, R1 for ordinary code, R2 for sensitive code, and R3 for release or production. With no tier specified, a conclusion with no push targets defaults to R0 and other work to R1. A main, master, or release push target or a `release` deliverable raises the ticket to R3. An external deliverable is at least R2. A ready change matching a workspace brief's sensitive paths raises it to R2.
+
+Only the person can lower a tier, and the ledger records their reason. R0/R1 are delivered automatically after their automated checks pass by default. Add a `person` condition when a person must check the result, such as confirming a screenshot. R2/R3 require human acceptance and cross-review even when the cross-review preference is off.
+
 ### 额度保留
 
 `tendly_list endpoints` 的 `below_reserve` 表示该端点是否低于保留线，`quota_reserve` 包含阈值、未知状态、提示及各窗口剩余和重置时间。选择 worker 端点时同时查看 `usable` 和 `below_reserve`。
@@ -205,9 +211,11 @@ including after context compaction.
 
 The brain reads and maintains a workspace's brief, the stable ground rules
 every ticket there would otherwise repeat: `directories`, `verify`,
-`constraints` and `pitfalls`. `action: "get"` returns it with who last
+`constraints`, `pitfalls` and `sensitive_paths`. `action: "get"` returns it with who last
 changed it; `action: "update"` replaces only the sections given and keeps
 the rest. `workspace_id` is required.
+
+`sensitive_paths` is an array of repository-relative files, directories or globs such as `migrations/`, `*.proto`, and `crates/**/auth.rs`. The person maintains it in the workspace brief. Update it through the tool only when the person asks.
 
 The brief is capped at 4,000 bytes (1,200 per section) and refuses anything
 that looks like a secret. Every write is recorded with its author, and the

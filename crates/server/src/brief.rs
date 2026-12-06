@@ -37,6 +37,8 @@ enum Action {
         constraints: Option<String>,
         #[serde(default)]
         pitfalls: Option<String>,
+        #[serde(default)]
+        sensitive_paths: Option<Vec<String>>,
     },
 }
 
@@ -50,7 +52,7 @@ struct Request {
 pub(crate) fn tool_definition() -> Value {
     tool(
         "tendly_brief",
-        "Read or update a workspace's brief: the stable ground rules every ticket there should not have to repeat (where things are, the commands that verify a change, branch and deployment constraints, known network or credential pitfalls). Updating replaces the parts you give and keeps the rest. Never put a secret in it: say where the credential lives instead.",
+        "Read or update a workspace's brief: the stable ground rules every ticket there should not have to repeat (where things are, the commands that verify a change, branch and deployment constraints, known network or credential pitfalls), and sensitive_paths: repository-relative directories, files or globs (`migrations/`, `*.proto`, `crates/**/auth.rs`) whose change makes a ticket R2 when its worker reports ready. The person keeps sensitive_paths; change them only when the person asks. Updating replaces the parts you give and keeps the rest. Never put a secret in it: say where the credential lives instead.",
         json!({
             "type": "object",
             "properties": {
@@ -59,7 +61,8 @@ pub(crate) fn tool_definition() -> Value {
                 "directories": {"type":"string"},
                 "verify": {"type":"string"},
                 "constraints": {"type":"string"},
-                "pitfalls": {"type":"string"}
+                "pitfalls": {"type":"string"},
+                "sensitive_paths": {"type":"array","items":{"type":"string"},"maxItems": WorkspaceBrief::MAX_SENSITIVE_PATHS}
             },
             "required": ["action", "workspace_id"],
             "additionalProperties": false
@@ -90,6 +93,7 @@ pub(crate) async fn call(
             verify,
             constraints,
             pitfalls,
+            sensitive_paths,
         } => {
             let current = db(state, move |store| store.brief(workspace))
                 .await?
@@ -100,6 +104,7 @@ pub(crate) async fn call(
                 verify: verify.unwrap_or(current.verify),
                 constraints: constraints.unwrap_or(current.constraints),
                 pitfalls: pitfalls.unwrap_or(current.pitfalls),
+                sensitive_paths: sensitive_paths.unwrap_or(current.sensitive_paths),
             }
             .checked()
             .map_err(ApiError::bad)?;
@@ -123,6 +128,7 @@ fn view(workspace: WorkspaceId, brief: Option<Brief>) -> Value {
         "verify": body.verify,
         "constraints": body.constraints,
         "pitfalls": body.pitfalls,
+        "sensitive_paths": body.sensitive_paths,
         "updated_at": updated_at,
         "updated_by": updated_by,
         "max_bytes": WorkspaceBrief::MAX_BYTES,
@@ -205,6 +211,9 @@ pub(super) struct BriefUpdate {
     verify: String,
     constraints: String,
     pitfalls: String,
+    /// Kept as it is when a form from before sensitive paths leaves it out.
+    #[serde(default)]
+    sensitive_paths: Option<Vec<String>>,
 }
 
 pub(super) async fn put_brief(
@@ -213,11 +222,19 @@ pub(super) async fn put_brief(
     Json(input): Json<BriefUpdate>,
 ) -> Result<Json<Value>, ApiError> {
     crate::workspace(&state, id).await?;
+    let sensitive_paths = match input.sensitive_paths {
+        Some(paths) => paths,
+        None => db(&state, move |store| store.brief(id))
+            .await?
+            .map(|brief| brief.body.sensitive_paths)
+            .unwrap_or_default(),
+    };
     let body = WorkspaceBrief {
         directories: input.directories,
         verify: input.verify,
         constraints: input.constraints,
         pitfalls: input.pitfalls,
+        sensitive_paths,
     }
     .checked()
     .map_err(ApiError::bad)?;
@@ -247,6 +264,17 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/workspaces/{id}/brief/revisions", get(brief_revisions))
 }
 
+/// The sensitive paths a workspace's brief lists, none when it has no brief.
+pub(crate) async fn sensitive_paths(
+    state: &AppState,
+    workspace: WorkspaceId,
+) -> Result<Vec<String>, ApiError> {
+    Ok(db(state, move |store| store.brief(workspace))
+        .await?
+        .map(|brief| brief.body.sensitive_paths)
+        .unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +292,7 @@ mod tests {
             // The whole brief may be longer than what one worker's message
             // carries, so this part is the one that gets cut.
             pitfalls: "坑".repeat(WorkspaceBrief::MAX_SECTION_BYTES / 3),
+            sensitive_paths: Vec::new(),
         };
         store.save_brief(workspace.id, &body, "person").unwrap();
         let text = worker_text(&store, workspace.id).unwrap().unwrap();

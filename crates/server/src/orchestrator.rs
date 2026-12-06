@@ -21,9 +21,10 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable, Judge,
-    ProviderKind, Ref, RefKind, ReportState, Requirement, RequirementId, RequirementStatus,
-    Session, SessionId, Ticket, TicketId, TicketStage,
+    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable,
+    ForcePolicy, ForcedAcceptance, Judge, ProviderKind, Ref, RefKind, ReportState, Requirement,
+    RequirementId, RequirementStatus, Risk, RiskSource, RiskTier, Session, SessionId, Ticket,
+    TicketId, TicketStage,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -72,7 +73,7 @@ pub fn tool_definition() -> Value {
             "title": { "type": "string" },
             "task": { "type": "string", "description": "The complete, self-contained task its worker is sent: it sees nothing else." },
             "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) },
-            "deliverable": { "type": "string", "enum": ["code", "file", "conclusion", "external"], "description": "What it hands over. Default code." },
+            "deliverable": { "type": "string", "enum": ["code", "file", "conclusion", "external", "release"], "description": "What it hands over. Use release for a release or production operation. Default code." },
             "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Local ticket keys or ticket IDs from any requirement of this super agent that must be delivered first." },
             "workspace": { "type": "string", "description": "Workspace name or id from tendly_list workspaces. May be omitted when only one workspace exists." },
             "endpoint_id": { "type": "string", "description": "Required. Endpoint profile for its client: one tendly_list endpoints shows as usable, chosen by balance or quota. Below the quota reserve, plan/add/update/restart accept the endpoint with a warning and new workers stay queued. The default reserve is 20%. A ticket without an endpoint is refused." },
@@ -82,7 +83,9 @@ pub fn tool_definition() -> Value {
             "base": { "type": "string", "description": "Isolated ticket starting Git ref, such as origin/test, a local branch or a tag. Fetches before resolving. Omit to use the workspace's current branch." },
             "push_to": { "type": "array", "items": { "type": "string" }, "description": "Existing branch names on origin this isolated worker may update by fast-forward only. Default empty. Never use force, force-with-lease or delete." },
             "scope": { "type": "array", "items": { "type": "string" }, "description": "Paths it expects to change." },
-            "review": { "type": "boolean", "description": "Code tickets get a cross-review condition by default unless disabled in Preferences. Set false to omit cross-review on this ticket." },
+            "review": { "type": "boolean", "description": "Code tickets get a cross-review condition by default unless disabled in Preferences. Set false to omit cross-review on this ticket (not allowed from R2 up)." },
+            "risk": { "type": "string", "enum": ["R0", "R1", "R2", "R3"], "description": "Risk tier. R0 read-only conclusion; R1 ordinary code; R2 sensitive code (public interfaces or protocols, database migrations, permissions/approvals/security, persisted formats, several repositories); R3 release or production. Default: R0 for a conclusion with no push_to, else R1. Tendly only raises it: push_to main/master/release* or a release deliverable makes R3, an external deliverable at least R2, and a ready worker whose change touches a sensitive path in the workspace brief makes R2. You cannot lower a tier; only the person can. R0/R1 deliver automatically once every command/file/review condition passes (add a person condition yourself when the person must look, e.g. a UI screenshot); R2/R3 wait for the person and keep a cross-review on another client." },
+            "risk_reason": { "type": "string", "description": "One line on why this tier." },
             "acceptance": acceptance
         },
         "required": ["key", "title", "task", "provider", "endpoint_id"]
@@ -201,6 +204,8 @@ struct TicketInput {
     scope: Vec<String>,
     acceptance: Option<Vec<Acceptance>>,
     review: Option<bool>,
+    risk: Option<RiskTier>,
+    risk_reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -221,6 +226,8 @@ struct Changes {
     scope: Option<Vec<String>>,
     acceptance: Option<Vec<Acceptance>>,
     review: Option<bool>,
+    risk: Option<RiskTier>,
+    risk_reason: Option<String>,
 }
 
 fn bounded(name: &str, value: &str, limit: usize) -> Result<(), ApiError> {
@@ -269,6 +276,9 @@ fn conditions(
             condition.verifier = None;
             condition.reruns = 0;
             condition.review_retry = None;
+            // Only Tendly's own default is implicit: a person check the plan
+            // names is the person's to confirm.
+            condition.implicit = false;
             condition.id = Uuid::new_v4();
             Ok(condition)
         })
@@ -398,28 +408,92 @@ async fn validate_branches(
     Ok(())
 }
 
+/// Add or drop the cross-review condition. From R2 up a ticket keeps
+/// its review whatever the plan or the preference says; an R0 conclusion
+/// gets none unless asked.
 async fn configure_review(
     state: &AppState,
     acceptance: &mut Vec<Acceptance>,
     deliverable: Deliverable,
     review: Option<bool>,
+    tier: RiskTier,
 ) -> Result<(), ApiError> {
+    let required = tier.requires_review();
+    if required || !auto_delivery(state).await {
+        ensure_person_condition(acceptance, deliverable);
+    }
     if review == Some(false) {
+        if required {
+            return Err(ApiError::bad(format!(
+                "An {} ticket keeps its cross-review; review: false is only for R0/R1",
+                tier.as_str()
+            )));
+        }
         acceptance.retain(|condition| condition.check != AcceptanceCheck::Review);
-    } else if deliverable == Deliverable::Code
+    } else if (required || deliverable == Deliverable::Code)
         && !acceptance
             .iter()
             .any(|condition| condition.check == AcceptanceCheck::Review)
         && (review == Some(true)
-            || crate::preferences::load(state).await?.cross_review != Some(false))
+            || required
+            || (tier != RiskTier::R0
+                && crate::preferences::load(state).await?.cross_review != Some(false)))
     {
-        acceptance.push(Acceptance {
-            id: Uuid::new_v4(),
-            check: AcceptanceCheck::Review,
-            ..Acceptance::person("Cross-review")
-        });
+        acceptance.push(review_condition());
     }
     Ok(())
+}
+
+fn ensure_person_condition(acceptance: &mut Vec<Acceptance>, deliverable: Deliverable) -> bool {
+    if acceptance
+        .iter()
+        .any(|condition| condition.check == AcceptanceCheck::Person)
+    {
+        return false;
+    }
+    acceptance.extend(Acceptance::defaults(deliverable));
+    true
+}
+
+fn review_condition() -> Acceptance {
+    Acceptance {
+        id: Uuid::new_v4(),
+        check: AcceptanceCheck::Review,
+        ..Acceptance::person("Cross-review")
+    }
+}
+
+/// A higher gate needs a new review and a fresh human decision, even if
+/// the ticket already had lower-tier acceptance evidence.
+fn reset_review_gate(acceptance: &mut [Acceptance]) {
+    for condition in acceptance {
+        match condition.check {
+            AcceptanceCheck::Review | AcceptanceCheck::Person => {
+                let mut pending = Acceptance::person(&condition.label);
+                pending.check = condition.check.clone();
+                pending.implicit = condition.implicit;
+                *condition = pending;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A reason as given, trimmed, `None` when empty.
+fn risk_reason(reason: Option<String>) -> Result<Option<String>, ApiError> {
+    let reason = reason
+        .map(|reason| reason.trim().to_owned())
+        .filter(|reason| !reason.is_empty());
+    if reason
+        .as_ref()
+        .is_some_and(|reason| reason.chars().count() > tendly_domain::RISK_REASON_LIMIT)
+    {
+        return Err(ApiError::bad(format!(
+            "risk_reason is longer than {} characters",
+            tendly_domain::RISK_REASON_LIMIT
+        )));
+    }
+    Ok(reason)
 }
 
 /// A new ticket from what the plan says, its dependencies already resolved.
@@ -452,8 +526,15 @@ async fn new_ticket(
     let push_to = input.push_to.unwrap_or_default();
     validate_branches(state, workspace, isolated, base.as_deref(), &push_to).await?;
     let mut acceptance = conditions(input.acceptance, Acceptance::defaults(deliverable))?;
-    configure_review(state, &mut acceptance, deliverable, input.review).await?;
     let now = Utc::now();
+    let risk = Risk::assign(
+        input.risk,
+        risk_reason(input.risk_reason)?,
+        deliverable,
+        &push_to,
+        now,
+    );
+    configure_review(state, &mut acceptance, deliverable, input.review, risk.tier).await?;
     Ok(Ticket {
         kind: None,
         follow_up_to: None,
@@ -485,6 +566,8 @@ async fn new_ticket(
         created_by: created_by.to_owned(),
         stall: None,
         restarts: Vec::new(),
+        risk_record: Some(risk),
+        forced: None,
         created_at: now,
         updated_at: now,
     })
@@ -688,6 +771,9 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     let mut ticket = ticket.clone();
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
+    // A ticket from before tiers reads with the tier it is treated as.
+    view["risk"] = json!(ticket.risk());
+    view["force_policy"] = json!(ticket.tier().force());
     view["ref"] = json!(Ref::uuid(RefKind::Ticket, ticket.id));
     view["parent_ref"] = json!(Ref::uuid(RefKind::Requirement, ticket.requirement_id));
     view["session_ref"] = json!(ticket.session_id.map(|id| Ref::uuid(RefKind::Session, id)));
@@ -713,6 +799,32 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
     view
 }
 
+/// A requirement's tier is its highest live ticket's, with where that came
+/// from; `null` before it has tickets.
+fn requirement_risk(tickets: &[Ticket]) -> Value {
+    let Some(top) = tickets
+        .iter()
+        .filter(|t| live(t))
+        .max_by_key(|t| (t.tier(), std::cmp::Reverse(t.created_at)))
+    else {
+        return Value::Null;
+    };
+    let risk = top.risk();
+    json!({
+        "tier": risk.tier,
+        "source": risk.source,
+        "reason": risk.reason,
+        "paths": risk.paths,
+        "ticket_id": top.id,
+        "key": top.key,
+        "counts": RiskTier::ALL
+            .iter()
+            .map(|tier| (tier.as_str(), tickets.iter().filter(|t| live(t) && t.tier() == *tier).count()))
+            .filter(|(_, count)| *count > 0)
+            .collect::<BTreeMap<_, _>>(),
+    })
+}
+
 /// A requirement with its tickets and how far it is.
 fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     let mut requirement = requirement.clone();
@@ -723,6 +835,27 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     let keys: HashMap<TicketId, String> = tickets.iter().map(|t| (t.id, t.key.clone())).collect();
     let mut header = json!(requirement);
     header["ref"] = json!(Ref::uuid(RefKind::Requirement, requirement.id));
+    header["risk"] = requirement_risk(tickets);
+    header["overrides"] = json!(
+        tickets
+            .iter()
+            .filter_map(|t| t.forced.as_ref().map(|forced| (t, forced)))
+            .filter(|(t, _)| t.stage == TicketStage::Delivered)
+            .map(|(t, forced)| json!({
+                "ticket_id": t.id, "key": t.key, "tier": forced.tier,
+                "reason": forced.reason, "emergency": forced.emergency,
+                "unmet": forced.unmet, "at": forced.at,
+            }))
+            .collect::<Vec<_>>()
+    );
+    // Overriding an R2 or R3 ticket's unmet conditions leaves the
+    // requirement partly accepted, whatever its status says.
+    header["partially_accepted"] = json!(tickets.iter().any(|t| {
+        t.stage == TicketStage::Delivered
+            && t.forced
+                .as_ref()
+                .is_some_and(|forced| forced.tier >= RiskTier::R2)
+    }));
     json!({
         "requirement": header,
         "tickets": tickets.iter().map(|t| ticket_view(t, &keys)).collect::<Vec<_>>(),
@@ -1026,7 +1159,7 @@ fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
         "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
         "provider": ticket.provider, "endpoint_id": ticket.endpoint_id,
         "model": ticket.model, "session_id": ticket.session_id,
-        "review": ticket.review,
+        "review": ticket.review, "risk": ticket.tier(),
     });
     if let Some(restart) = ticket.restarts.last() {
         row["previous_session_id"] = json!(restart.from_session_id);
@@ -1147,6 +1280,11 @@ async fn brain_ticket_summary(
 ) -> Result<Value, ApiError> {
     let report = latest_ticket_report(state, ticket).await?;
     let mut row = ticket_view(ticket, keys);
+    let risk = ticket.risk();
+    row["risk"] = json!({
+        "tier": risk.tier,
+        "source": risk.source,
+    });
     row["task"] = json!(preview(&ticket.task));
     row["task_chars"] = json!(ticket.task.chars().count());
     let mut conditions = ticket.acceptance.clone();
@@ -1656,7 +1794,6 @@ async fn plan(
         "requirement_id": requirement.id,
         "status": requirement.status,
         "warnings": warnings,
-        "warnings": warnings,
         "tickets": tickets.iter().map(|t| json!({ "key": t.key, "id": t.id })).collect::<Vec<_>>(),
         "next": "A draft: the person approves the start in Tendly. Tell them briefly what you planned; the plan itself is shown to them.",
     }))
@@ -1734,6 +1871,10 @@ async fn update(
     if changes.base.is_some() {
         ticket.base = ticket_base(changes.base)?;
     }
+    let push_targets_changed = changes
+        .push_to
+        .as_ref()
+        .is_some_and(|targets| *targets != ticket.push_to);
     if let Some(push_to) = changes.push_to {
         ticket.push_to = push_to;
     }
@@ -1766,12 +1907,46 @@ async fn update(
     if changes.review.is_some() {
         ticket.review = changes.review;
     }
-    if changes.review.is_some() || deliverable_changed || acceptance_changed {
+    // The brain may raise the tier, never lower it; the rules raise it on a
+    // new deliverable or push target.
+    let mut risk = ticket.risk();
+    let tier_before = risk.tier;
+    let now = Utc::now();
+    let reason = risk_reason(changes.risk_reason)?;
+    if let Some(named) = changes.risk {
+        if named < risk.tier {
+            return Err(ApiError::bad(format!(
+                "Ticket {} is {}; only the person can lower a tier",
+                ticket.key,
+                risk.tier.as_str()
+            )));
+        }
+        if named > risk.tier {
+            risk.raise(
+                named,
+                RiskSource::Brain,
+                reason.unwrap_or_else(|| "raised by the brain".to_owned()),
+                Vec::new(),
+                now,
+            );
+        }
+    }
+    if deliverable_changed || push_targets_changed || ticket.risk_record.is_none() {
+        risk.apply_rules(ticket.deliverable, &ticket.push_to, now);
+    }
+    let tier_changed = risk.tier != tier_before || ticket.risk_record.is_none();
+    ticket.risk_record = Some(risk);
+    if changes.review.is_some() || deliverable_changed || acceptance_changed || tier_changed {
+        let tier = ticket.tier();
+        if tier.requires_review() && changes.review.is_none() && ticket.review == Some(false) {
+            ticket.review = None;
+        }
         configure_review(
             state,
             &mut ticket.acceptance,
             ticket.deliverable,
             ticket.review,
+            tier,
         )
         .await?;
     }
@@ -2073,6 +2248,14 @@ pub fn routes() -> Router<AppState> {
             post(recheck_requirement),
         )
         .route("/api/orchestrator/tickets/{id}/accept", post(accept))
+        .route(
+            "/api/orchestrator/tickets/{id}/risk",
+            axum::routing::put(set_risk),
+        )
+        .route(
+            "/api/orchestrator/requirements/{id}/emergency-release",
+            post(emergency_release),
+        )
         .route(
             "/api/orchestrator/tickets/{id}/acceptance/{index}",
             post(check_ticket),
@@ -2668,6 +2851,10 @@ async fn release_hold(Path(id): Path<Uuid>) -> Json<Value> {
 struct CheckInput {
     met: bool,
     report_id: Option<i64>,
+    /// Why the person marks an automated condition met by hand: required
+    /// from R2 up.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2677,6 +2864,9 @@ struct AcceptInput {
     #[serde(default)]
     force: bool,
     report_id: Option<i64>,
+    /// Why the person overrides unmet conditions: required from R2 up.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// `{"met": false}` takes a tick back; no body, or `null`, sets it.
@@ -2684,6 +2874,7 @@ fn check_from(body: &[u8]) -> Result<CheckInput, ApiError> {
     let default = || CheckInput {
         met: true,
         report_id: None,
+        reason: None,
     };
     match serde_json::from_slice::<Option<CheckInput>>(body) {
         _ if body.iter().all(u8::is_ascii_whitespace) => Ok(default()),
@@ -2753,6 +2944,34 @@ async fn check_ticket(
         let _change = CHANGES.lock().await;
         let input = check_from(&body)?;
         let mut ticket = ticket_record(&state, id).await?;
+        // Marking an unmet automated condition met by hand is an override,
+        // gated by the tier like "accept anyway".
+        if input.met
+            && let Some(condition) = ticket.acceptance.get(index)
+            && condition.check != AcceptanceCheck::Person
+            && (!condition.met || condition.status == AcceptanceStatus::Skipped)
+        {
+            let tier = ticket.tier();
+            let reason = risk_reason(input.reason)?;
+            force_gate(tier, reason.as_deref(), false)?;
+            if tier.force() != ForcePolicy::Allowed || reason.is_some() {
+                let mut unmet = ticket
+                    .forced
+                    .take()
+                    .map(|forced| forced.unmet)
+                    .unwrap_or_default();
+                if !unmet.contains(&condition.label) {
+                    unmet.push(condition.label.clone());
+                }
+                ticket.forced = Some(ForcedAcceptance {
+                    tier,
+                    reason,
+                    emergency: false,
+                    unmet,
+                    at: Utc::now(),
+                });
+            }
+        }
         tick(&mut ticket.acceptance, index, input.met)?;
         let requirement = ticket.requirement_id;
         let delivered = if input.met && ticket.stage == TicketStage::Review {
@@ -2776,21 +2995,96 @@ async fn check_ticket(
 
 /// The person accepts what a ticket handed over: each of their conditions
 /// on it is met, any unmet automated checks are re-evaluated (or overridden
-/// when `force: true`), and it is delivered once every condition is met.
+/// when `force: true`, as the ticket's tier allows), and it is delivered once
+/// every condition is met.
 async fn accept(
     State(state): State<AppState>,
     Path(id): Path<TicketId>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let input = accept_from(&body)?;
-    let (requirement, needs_eval, delivered) = {
+    let requirement = accept_ticket(&state, id, input, false).await?;
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, requirement).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// What overriding unmet conditions takes at a tier: nothing at R0/R1, a
+/// reason at R2, and at R3 the requirement page's emergency release.
+fn force_gate(tier: RiskTier, reason: Option<&str>, emergency: bool) -> Result<(), ApiError> {
+    match tier.force() {
+        ForcePolicy::Allowed => Ok(()),
+        ForcePolicy::NeedsReason if reason.is_none() => Err(ApiError::bad(format!(
+            "Accepting an {} ticket with unmet conditions needs a reason",
+            tier.as_str()
+        ))),
+        ForcePolicy::NeedsReason => Ok(()),
+        ForcePolicy::EmergencyOnly if !emergency => Err(ApiError::conflict(format!(
+            "An {} ticket with unmet conditions is released only from its requirement page (emergency release, with a reason)",
+            tier.as_str()
+        ))),
+        ForcePolicy::EmergencyOnly if reason.is_none() => {
+            Err(ApiError::bad("An emergency release needs a reason"))
+        }
+        ForcePolicy::EmergencyOnly => Ok(()),
+    }
+}
+
+fn unmet_automated(ticket: &Ticket) -> Vec<String> {
+    ticket
+        .acceptance
+        .iter()
+        .filter(|c| {
+            (!c.met || c.status == AcceptanceStatus::Skipped) && c.check != AcceptanceCheck::Person
+        })
+        .map(|c| c.label.clone())
+        .collect()
+}
+
+/// Accept one ticket for the person; the requirement it belongs to.
+async fn accept_ticket(
+    state: &AppState,
+    id: TicketId,
+    input: AcceptInput,
+    emergency: bool,
+) -> Result<RequirementId, ApiError> {
+    let reason = risk_reason(input.reason)?;
+    let (requirement, needs_eval, delivered, needs_legacy_review) = {
         let _change = CHANGES.lock().await;
-        let mut ticket = ticket_record(&state, id).await?;
+        let mut ticket = ticket_record(state, id).await?;
         ensure_review(&ticket)?;
-        if input.force {
-            crate::verifier::preserve_after_delivery(&state, &mut ticket).await;
+        let tier = ticket.tier();
+        let needs_legacy_review = tier.requires_review()
+            && ticket.risk_record.is_none()
+            && !ticket
+                .acceptance
+                .iter()
+                .any(|c| c.check == AcceptanceCheck::Review);
+        if needs_legacy_review {
+            configure_review(
+                state,
+                &mut ticket.acceptance,
+                ticket.deliverable,
+                None,
+                tier,
+            )
+            .await?;
         }
         let now = Utc::now();
+        if input.force {
+            force_gate(tier, reason.as_deref(), emergency)?;
+            let unmet = unmet_automated(&ticket);
+            if !unmet.is_empty() || emergency {
+                ticket.forced = Some(ForcedAcceptance {
+                    tier,
+                    reason: reason.clone(),
+                    emergency,
+                    unmet,
+                    at: now,
+                });
+            }
+            crate::verifier::preserve_after_delivery(state, &mut ticket).await;
+        }
         for condition in &mut ticket.acceptance {
             if (!condition.met || condition.status == AcceptanceStatus::Skipped)
                 && (input.force || condition.check == AcceptanceCheck::Person)
@@ -2820,16 +3114,167 @@ async fn accept(
                         AcceptanceCheck::File { .. } | AcceptanceCheck::Command { .. }
                     )
             });
-        let delivered = confirm_ticket_report(&state, ticket, input.report_id).await?;
+        let delivered = confirm_ticket_report(state, ticket, input.report_id).await?;
         if delivered {
-            settle(&state, requirement).await?;
+            settle(state, requirement).await?;
         }
-        (requirement, needs_eval, delivered)
+        (requirement, needs_eval, delivered, needs_legacy_review)
     };
     if needs_eval {
+        evaluate_ticket(state, id, false).await?;
+    }
+    if delivered {
+        maybe_evaluate_requirement(state, requirement).await?;
+    } else if needs_legacy_review && !input.force {
+        crate::verifier::review(state, id).await;
+    }
+    Ok(requirement)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmergencyInput {
+    reason: String,
+    /// The second confirmation: the person read what they are releasing.
+    #[serde(default)]
+    confirmed: bool,
+    /// The R3 tickets to release; all waiting ones when absent.
+    #[serde(default)]
+    ticket_ids: Option<Vec<TicketId>>,
+}
+
+/// The only way past an R3 ticket's unmet conditions: from its requirement
+/// page, with a reason and a second confirmation. Each released ticket keeps
+/// the reason and the conditions it skipped.
+async fn emergency_release(
+    State(state): State<AppState>,
+    Path(id): Path<RequirementId>,
+    Json(input): Json<EmergencyInput>,
+) -> Result<Json<Value>, ApiError> {
+    if !input.confirmed {
+        return Err(ApiError::bad(
+            "Confirm the emergency release (confirmed: true)",
+        ));
+    }
+    let reason = risk_reason(Some(input.reason))?
+        .ok_or_else(|| ApiError::bad("An emergency release needs a reason"))?;
+    let (requirement, tickets) = load(&state, id).await?;
+    if requirement.status != RequirementStatus::Active {
+        return Err(ApiError::conflict(
+            "Only an active requirement has tickets to release",
+        ));
+    }
+    let waiting: Vec<&Ticket> = tickets
+        .iter()
+        .filter(|t| t.stage == TicketStage::Review && t.tier() == RiskTier::R3)
+        .collect();
+    let chosen: Vec<&Ticket> = match &input.ticket_ids {
+        Some(ids) => {
+            if let Some(missing) = ids.iter().find(|id| !waiting.iter().any(|t| t.id == **id)) {
+                return Err(ApiError::conflict(format!(
+                    "Ticket {missing} is not an R3 ticket waiting for acceptance in this requirement"
+                )));
+            }
+            waiting
+                .into_iter()
+                .filter(|t| ids.contains(&t.id))
+                .collect()
+        }
+        None => waiting,
+    };
+    if chosen.is_empty() {
+        return Err(ApiError::conflict(
+            "No R3 ticket of this requirement waits for acceptance",
+        ));
+    }
+    let mut released = Vec::new();
+    for ticket in chosen {
+        let report = ticket_handoff_report(&state, ticket)
+            .await?
+            .map(|report| report.id);
+        accept_ticket(
+            &state,
+            ticket.id,
+            AcceptInput {
+                force: true,
+                report_id: report,
+                reason: Some(reason.clone()),
+            },
+            true,
+        )
+        .await?;
+        released.push(ticket.key.clone());
+    }
+    crate::scheduler::notify_brain(
+        &state,
+        requirement.brain_session_id,
+        Ref::uuid(RefKind::Requirement, id),
+        format!(
+            "\n- Requirement \"{}\": the person released R3 ticket(s) {} in an emergency, with conditions unmet. Reason: {reason}",
+            requirement.title,
+            released.join(", ")
+        ),
+    );
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RiskInput {
+    risk: RiskTier,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// The person sets a ticket's tier, from the plan, the ticket or the
+/// requirement page. Lowering needs a reason; every change is recorded.
+async fn set_risk(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+    Json(input): Json<RiskInput>,
+) -> Result<Json<Value>, ApiError> {
+    let (requirement, stage) = {
+        let _change = CHANGES.lock().await;
+        let mut ticket = ticket_record(&state, id).await?;
+        if matches!(
+            ticket.stage,
+            TicketStage::Delivered | TicketStage::Cancelled
+        ) {
+            return Err(ApiError::conflict(format!(
+                "Ticket {} is closed; its tier no longer gates anything",
+                ticket.key
+            )));
+        }
+        let mut risk = ticket.risk();
+        let changed = risk
+            .set_by_person(input.risk, input.reason, Utc::now())
+            .map_err(ApiError::bad)?;
+        if changed || ticket.risk_record.is_none() {
+            if input.risk.requires_review() && !ticket.tier().requires_review() {
+                reset_review_gate(&mut ticket.acceptance);
+            }
+            ticket.risk_record = Some(risk);
+            if input.risk.requires_review() && ticket.review == Some(false) {
+                ticket.review = None;
+            }
+            configure_review(
+                &state,
+                &mut ticket.acceptance,
+                ticket.deliverable,
+                ticket.review,
+                input.risk,
+            )
+            .await?;
+            ticket = save_ticket(&state, ticket).await?;
+        }
+        (ticket.requirement_id, ticket.stage)
+    };
+    if stage == TicketStage::Review {
+        // A lower tier may now deliver itself; a higher one may need a review.
         evaluate_ticket(&state, id, false).await?;
-    } else if delivered {
-        maybe_evaluate_requirement(&state, requirement).await?;
+        crate::verifier::review(&state, id).await;
     }
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
@@ -2906,13 +3351,138 @@ pub(crate) async fn condition_met(state: &AppState, ticket: Ticket) -> Result<()
 }
 
 fn ticket_conditions_met(ticket: &Ticket) -> bool {
-    ticket
+    (!ticket.tier().requires_review()
+        || (ticket
+            .acceptance
+            .iter()
+            .any(|c| c.check == AcceptanceCheck::Review)
+            && ticket
+                .acceptance
+                .iter()
+                .any(|c| c.check == AcceptanceCheck::Person)))
+        && ticket
+            .acceptance
+            .iter()
+            .all(|condition| condition.met && condition.status != AcceptanceStatus::Skipped)
+}
+
+/// When a worker reports ready, a change under one of its workspace's
+/// sensitive paths (the brief) raises the ticket to R2. Rules never lower a
+/// tier. A change Tendly cannot list is left to the tier the ticket had.
+pub(crate) async fn prepare_ready_ticket(
+    state: &AppState,
+    ticket: &mut Ticket,
+) -> Result<(), ApiError> {
+    if ticket.tier() < RiskTier::R2 {
+        let patterns = crate::brief::sensitive_paths(state, ticket.workspace_id).await?;
+        if !patterns.is_empty() {
+            match crate::verifier::changed_paths(state, ticket).await {
+                Ok(changed) => {
+                    let hits: Vec<String> = tendly_domain::sensitive_hits(&patterns, &changed)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    let mut risk = ticket.risk();
+                    let mut acknowledged = None;
+                    let mut lowered = false;
+                    for change in risk.history.iter().rev() {
+                        if change.by == RiskSource::Rule {
+                            acknowledged = lowered.then_some(change);
+                            break;
+                        }
+                        lowered |= change.by == RiskSource::Person
+                            && change.from.is_some_and(|from| from >= RiskTier::R2)
+                            && change.to < RiskTier::R2;
+                    }
+                    if let Some(first) = hits
+                        .iter()
+                        .find(|path| acknowledged.is_none_or(|change| !change.paths.contains(path)))
+                    {
+                        let reason = format!("changed a sensitive path: {first}");
+                        risk.raise(RiskTier::R2, RiskSource::Rule, reason, hits, Utc::now());
+                        reset_review_gate(&mut ticket.acceptance);
+                        ticket.risk_record = Some(risk);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not list ticket {}'s changes for its sensitive paths: {}",
+                        ticket.key,
+                        error.message
+                    );
+                }
+            }
+        }
+    }
+    let tier = ticket.tier();
+    if tier.requires_review() || !auto_delivery(state).await {
+        if tier.requires_review() && ticket.review == Some(false) {
+            ticket.review = None;
+        }
+        configure_review(
+            state,
+            &mut ticket.acceptance,
+            ticket.deliverable,
+            ticket.review,
+            tier,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether low-risk tickets deliver themselves (Preferences, on unless
+/// turned off).
+pub(crate) async fn auto_delivery(state: &AppState) -> bool {
+    crate::preferences::load(state)
+        .await
+        .map_or(true, |preferences| preferences.auto_deliver_low_risk())
+}
+
+fn implicit_person(condition: &Acceptance) -> bool {
+    condition.implicit && condition.check == AcceptanceCheck::Person
+}
+
+/// Apply the current delivery preference to a low-risk ticket in review.
+/// Return whether a person condition was added or confirmed.
+fn apply_delivery_preference(ticket: &mut Ticket, enabled: bool) -> bool {
+    let tier = ticket.tier();
+    if ticket.stage != TicketStage::Review || !tier.delivers_itself() {
+        return false;
+    }
+    if !enabled {
+        return ensure_person_condition(&mut ticket.acceptance, ticket.deliverable);
+    }
+    if !ticket
         .acceptance
         .iter()
+        .filter(|condition| !implicit_person(condition))
         .all(|condition| condition.met && condition.status != AcceptanceStatus::Skipped)
+    {
+        return false;
+    }
+    let now = Utc::now();
+    let mut confirmed = false;
+    for condition in ticket.acceptance.iter_mut().filter(|c| implicit_person(c)) {
+        if condition.met {
+            continue;
+        }
+        condition.met = true;
+        condition.met_at = Some(now);
+        condition.status = AcceptanceStatus::Passed;
+        condition.checked_at = Some(now);
+        condition.judged_by = Some(Judge::Tendly);
+        condition.output = Some(format!(
+            "Delivered automatically at {}: every other condition passed.",
+            tier.as_str()
+        ));
+        confirmed = true;
+    }
+    confirmed
 }
 
 async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, ApiError> {
+    let changed = apply_delivery_preference(&mut ticket, auto_delivery(state).await);
     if ticket.stage == TicketStage::Review && ticket_conditions_met(&ticket) {
         ticket.stage = TicketStage::Delivered;
         ticket.updated_at = Utc::now();
@@ -2920,6 +3490,9 @@ async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, Ap
             store.update_ticket_with_report(&ticket, None)
         })
         .await;
+    }
+    if changed {
+        save_ticket(state, ticket).await?;
     }
     Ok(false)
 }
@@ -3333,6 +3906,9 @@ impl CheckedReport {
         if ticket.session_id != self.session {
             return Ok(None);
         }
+        if deliver {
+            apply_delivery_preference(&mut ticket, auto_delivery(state).await);
+        }
         if deliver && ticket.stage == TicketStage::Review && ticket_conditions_met(&ticket) {
             ticket.stage = TicketStage::Delivered;
         }
@@ -3406,8 +3982,11 @@ async fn evaluate_ticket_round(
     if file_targets.is_empty() && cmd_targets.is_empty() {
         let result = {
             let _change = CHANGES.lock().await;
-            let current = ticket_record(state, ticket_id).await?;
-            if current.stage != TicketStage::Review || !ticket_conditions_met(&current) {
+            let mut current = ticket_record(state, ticket_id).await?;
+            let changed = apply_delivery_preference(&mut current, auto_delivery(state).await);
+            if current.stage != TicketStage::Review
+                || (!changed && !ticket_conditions_met(&current))
+            {
                 return Ok(());
             }
             let result = checked.save(state, current, true).await?;
@@ -3419,6 +3998,9 @@ async fn evaluate_ticket_round(
         drop(guard);
         if result.is_none() {
             return evaluate_ticket(state, ticket_id, true).await;
+        }
+        if result == Some(true) {
+            maybe_evaluate_requirement(state, requirement.id).await?;
         }
         return Ok(());
     }

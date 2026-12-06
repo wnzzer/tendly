@@ -157,11 +157,16 @@ pub(super) async fn reconcile(state: &AppState, id: TicketId) -> Result<(), ApiE
         .await;
     }
     let attempts = control(&ticket).map_or(0, |retry| retry.repair_attempts);
-    if attempts
-        >= preferences
-            .review_repair_limit
-            .unwrap_or(DEFAULT_REPAIR_LIMIT)
-    {
+    let limit = ticket
+        .tier()
+        .repair_limit(preferences.review_repair_limit.unwrap_or(
+            if ticket.tier().requires_review() {
+                3
+            } else {
+                DEFAULT_REPAIR_LIMIT
+            },
+        ));
+    if attempts >= limit {
         return escalate(
             state,
             ticket,
@@ -320,6 +325,7 @@ pub(super) async fn follow_up(state: &AppState, ticket: &Ticket) -> Result<(), A
     draft.push_to.clear();
     draft.stall = None;
     draft.restarts.clear();
+    draft.forced = None;
     draft.acceptance = vec![
         Acceptance::person("Confirm the follow-up fixes"),
         Acceptance {

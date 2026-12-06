@@ -32,6 +32,8 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         created_by: "brain".to_owned(),
         stall: None,
         restarts: Vec::new(),
+        risk_record: None,
+        forced: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -70,6 +72,7 @@ fn a_plan_round_trips_and_its_tickets_keep_their_order() {
             verifier: None,
             reruns: 0,
             review_retry: None,
+            implicit: false,
         }],
         created_at: now,
         updated_at: now,

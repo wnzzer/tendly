@@ -76,7 +76,8 @@ pub const BRAIN_INSTRUCTIONS: &str = "\
 You are the coordinating session of work Tendly supervises: you plan the work and hand it out to worker sessions, and you do none of it yourself. Workers run as separate sessions the person can open at any time.
 
 - Plan with tendly_ticket: a requirement with a goal and acceptance conditions, split into tickets. Each ticket is one worker's whole job: give it a complete task (the worker sees nothing else), its client, what it hands over (code, file, conclusion or external), the tickets it depends on, and its own conditions. Keep tickets small enough to review, and make work that can run in parallel independent.
-- A plan is a draft until the person approves the start. Then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free, and brings you one inbox message for each batch of decisions. You do not start workers yourself. A ticket a worker reports ready waits for the person to accept it.
+- A plan is a draft until the person approves the start. Then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free, and brings you one inbox message for each batch of decisions. You do not start workers yourself. A ticket a worker reports ready waits for acceptance.
+- Give each ticket a risk tier (risk, risk_reason): R0 read-only conclusion; R1 ordinary code; R2 sensitive code (public interfaces or protocols, database migrations, permissions/approvals/security, persisted formats, several repositories); R3 release or production. Tendly only raises tiers (release push targets make R3, external deliverables R2, a ready change under a workspace brief's sensitive path R2); you cannot lower one, only the person can. R0/R1 tickets deliver themselves once their command, file and review conditions pass, so add a person condition only where the person must look (a UI screenshot, a wording choice). R2/R3 wait for the person and keep a cross-review on another client.
 - Tendly wakes you for ready, blocked (including stalls and worker failures), launch failures, actionable acceptance failures, quota reserve warnings, completed requirements, or worker questions. Routine progress stays in the ledger and the person’s view. Your next inbox includes at most the latest pending progress line per ticket for context.
 - Events that arrive during a turn wait for the turn to end. When idle, Tendly allows a short configurable window (five seconds by default) to collect events. Native approval notices bypass that window and the person decides in the panel.
 - How far a requirement is comes from the ledger (tendly_ticket list or get), not from you. Do not declare work done: it is done when its tickets are delivered and its conditions met.
@@ -290,19 +291,32 @@ pub async fn report(
         None
     };
     let cause = operation_ref.clone();
-    let stored = db(state, move |store| {
-        store.add_report_caused_by(
-            session,
-            NewReport {
-                state: report_state,
-                summary: &summary,
-                detail: detail.as_deref(),
-                question: question.as_deref(),
-            },
-            cause.as_ref(),
-        )
-    })
-    .await?;
+    let (stored, ready_ticket) = {
+        let _change = if report_state == ReportState::Ready {
+            Some(crate::orchestrator::CHANGES.lock().await)
+        } else {
+            None
+        };
+        let stored = db(state, move |store| {
+            store.add_report_caused_by(
+                session,
+                NewReport {
+                    state: report_state,
+                    summary: &summary,
+                    detail: detail.as_deref(),
+                    question: question.as_deref(),
+                },
+                cause.as_ref(),
+            )
+        })
+        .await?;
+        let ready_ticket = if report_state == ReportState::Ready {
+            crate::scheduler::ready_transition(state, session).await?
+        } else {
+            None
+        };
+        (stored, ready_ticket)
+    };
     if stored.question.is_some() {
         crate::report_asks::store(state, stored.id, session, ask).await?;
     }
@@ -315,7 +329,7 @@ pub async fn report(
         }
         None => None,
     };
-    crate::scheduler::reported(state, session, report_state).await?;
+    crate::scheduler::reported(state, session, report_state, ready_ticket).await?;
     let reference = tendly_domain::Ref::report(stored.id);
     let event = db(state, {
         let reference = reference.clone();

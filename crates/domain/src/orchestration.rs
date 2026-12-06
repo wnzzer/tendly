@@ -38,6 +38,8 @@ pub enum Deliverable {
     Conclusion,
     /// Something done outside Tendly, confirmed by the person.
     External,
+    /// A release or a production operation.
+    Release,
 }
 
 /// Where a ticket is. Moves forward only on what Tendly saw happen.
@@ -141,6 +143,16 @@ pub struct Acceptance {
     /// Dispatch history survives a new reviewer session and a server restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_retry: Option<ReviewRetry>,
+    /// The person check Tendly added because the plan named none. At R0/R1,
+    /// with automatic delivery on, Tendly confirms it itself once every
+    /// other condition passes; a person check the brain named is never
+    /// implicit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub implicit: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +292,7 @@ impl Acceptance {
             verifier: None,
             reruns: 0,
             review_retry: None,
+            implicit: false,
         }
     }
     /// Status taking legacy rows into account (older rows may have `met: true`
@@ -293,12 +306,15 @@ impl Acceptance {
     }
     /// What a ticket of this kind must meet when its plan names nothing.
     pub fn defaults(deliverable: Deliverable) -> Vec<Acceptance> {
-        vec![Acceptance::person(match deliverable {
-            Deliverable::Code => "Diff reviewed",
-            Deliverable::File => "File accepted",
-            Deliverable::Conclusion => "Conclusion adopted",
-            Deliverable::External => "Confirmed done",
-        })]
+        vec![Acceptance {
+            implicit: true,
+            ..Acceptance::person(match deliverable {
+                Deliverable::Code => "Diff reviewed",
+                Deliverable::File => "File accepted",
+                Deliverable::Conclusion => "Conclusion adopted",
+                Deliverable::External | Deliverable::Release => "Confirmed done",
+            })
+        }]
     }
 }
 
@@ -364,8 +380,31 @@ pub struct Ticket {
     /// Each time it was moved to a new worker session, oldest first.
     #[serde(default)]
     pub restarts: Vec<Restart>,
+    /// Its risk tier and where it came from. Absent on a ticket from before
+    /// tiers: [`Ticket::risk`] infers one.
+    #[serde(default, rename = "risk", skip_serializing_if = "Option::is_none")]
+    pub risk_record: Option<crate::Risk>,
+    /// The person accepted it with conditions still unmet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced: Option<crate::ForcedAcceptance>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Ticket {
+    /// Its tier, inferred for a ticket from before tiers.
+    pub fn risk(&self) -> crate::Risk {
+        self.risk_record
+            .clone()
+            .unwrap_or_else(|| crate::Risk::legacy(self.deliverable, &self.push_to))
+    }
+
+    pub fn tier(&self) -> crate::RiskTier {
+        self.risk_record
+            .as_ref()
+            .map(|risk| risk.tier)
+            .unwrap_or_else(|| crate::default_tier(self.deliverable, &self.push_to))
+    }
 }
 
 /// What stopped a ticket's worker.

@@ -19,6 +19,8 @@ interface BriefView {
   verify: string;
   constraints: string;
   pitfalls: string;
+  /** Absent from a server older than risk tiers. */
+  sensitive_paths?: string[];
   updated_at?: string | null;
   updated_by?: string | null;
   max_bytes: number;
@@ -61,6 +63,35 @@ const empty = (): Record<SectionKey, string> => ({
 });
 const fields = ref(empty());
 const saved = ref(empty());
+/**
+ * Paths whose change makes a ticket R2, one per line: a directory, a file or a
+ * glob, relative to the repository root. The person keeps them; the brain
+ * changes them only when asked.
+ */
+const MAX_SENSITIVE_PATHS = 40;
+const MAX_SENSITIVE_PATH_BYTES = 200;
+const pathsText = ref("");
+const savedPaths = ref("");
+/** False on a server without sensitive paths: the field is not offered. */
+const pathsSupported = ref(false);
+const sensitivePaths = computed(() => [
+  ...new Set(
+    pathsText.value
+      .split("\n")
+      .map(line => line.trim().replace(/^\.\//, ""))
+      .filter(Boolean),
+  ),
+]);
+const pathProblem = computed(() => {
+  const paths = sensitivePaths.value;
+  if (paths.length > MAX_SENSITIVE_PATHS) return t("At most {count} sensitive paths.", { count: MAX_SENSITIVE_PATHS });
+  const long = paths.find(path => bytes(path) > MAX_SENSITIVE_PATH_BYTES);
+  if (long) return t("{path} is longer than {limit} bytes.", { path: long, limit: MAX_SENSITIVE_PATH_BYTES });
+  const outside = paths.find(path => path.startsWith("/") || path.split("/").includes(".."));
+  if (outside) return t("{path} must be relative to the repository root.", { path: outside });
+  return "";
+});
+const showPaths = (paths: readonly string[] | undefined) => (paths ?? []).join("\n");
 const limits = ref({ max_bytes: 4000, max_section_bytes: 1200 });
 const updated = ref<{ at?: string | null; by?: string | null }>({});
 const loading = ref(true);
@@ -73,7 +104,11 @@ const overlong = computed(() =>
   SECTIONS.filter(section => bytes(fields.value[section.key]) > limits.value.max_section_bytes),
 );
 const tooLong = computed(() => overlong.value.length > 0 || total.value > limits.value.max_bytes);
-const dirty = computed(() => SECTIONS.some(section => fields.value[section.key] !== saved.value[section.key]));
+const dirty = computed(
+  () =>
+    SECTIONS.some(section => fields.value[section.key] !== saved.value[section.key]) ||
+    pathsText.value.trim() !== savedPaths.value.trim(),
+);
 const editorName = computed(() => {
   const by = updated.value.by;
   if (!by) return "";
@@ -91,6 +126,8 @@ onMounted(async () => {
       pitfalls: brief.pitfalls,
     };
     saved.value = { ...fields.value };
+    pathsSupported.value = Array.isArray(brief.sensitive_paths);
+    pathsText.value = savedPaths.value = showPaths(brief.sensitive_paths);
     limits.value = { max_bytes: brief.max_bytes, max_section_bytes: brief.max_section_bytes };
     updated.value = { at: brief.updated_at, by: brief.updated_by };
   } catch (cause) {
@@ -101,11 +138,12 @@ onMounted(async () => {
 });
 
 async function save() {
-  if (busy.value || !dirty.value || tooLong.value) return;
+  if (busy.value || !dirty.value || tooLong.value || pathProblem.value) return;
   busy.value = true;
   error.value = "";
   try {
-    const brief = await request<BriefView>(`${workspacePath(props.workspace.id)}/brief`, json("PUT", fields.value));
+    const body = pathsSupported.value ? { ...fields.value, sensitive_paths: sensitivePaths.value } : fields.value;
+    const brief = await request<BriefView>(`${workspacePath(props.workspace.id)}/brief`, json("PUT", body));
     fields.value = {
       directories: brief.directories,
       verify: brief.verify,
@@ -113,6 +151,7 @@ async function save() {
       pitfalls: brief.pitfalls,
     };
     saved.value = { ...fields.value };
+    pathsText.value = savedPaths.value = showPaths(brief.sensitive_paths);
     updated.value = { at: brief.updated_at, by: brief.updated_by };
     emit("close");
   } catch (cause) {
@@ -156,6 +195,29 @@ async function save() {
         />
         <span class="form-help">{{ t(section.hint) }}</span>
       </label>
+      <label v-if="pathsSupported">
+        <span class="brief-label"
+          >{{ t("Sensitive paths") }}
+          <small :class="{ over: sensitivePaths.length > MAX_SENSITIVE_PATHS }">
+            {{ sensitivePaths.length }}/{{ MAX_SENSITIVE_PATHS }}
+          </small></span
+        >
+        <textarea
+          v-model="pathsText"
+          class="brief-field mono"
+          rows="4"
+          spellcheck="false"
+          autocomplete="off"
+          :disabled="busy || loading"
+          placeholder="migrations/&#10;*.proto&#10;crates/**/auth.rs"
+        />
+        <span class="form-help">{{
+          t(
+            "One per line: a directory, a file or a glob, relative to the repository root. When a worker's change touches one, its ticket becomes R2 and waits for you. You keep this list; the super agent changes it only when you ask.",
+          )
+        }}</span>
+        <span v-if="pathProblem" class="form-help over" role="alert">{{ pathProblem }}</span>
+      </label>
       <p class="form-help" :class="{ over: tooLong }">
         {{ t("{bytes} of {limit} bytes used.", { bytes: total, limit: limits.max_bytes }) }}
       </p>
@@ -165,7 +227,10 @@ async function save() {
       </p>
       <div class="dialog-actions">
         <button type="button" class="secondary-button" :disabled="busy" @click="emit('close')">
-          {{ t("Cancel") }}</button><button class="primary-button" :disabled="busy || loading || !dirty || tooLong">
+          {{ t("Cancel") }}</button><button
+          class="primary-button"
+          :disabled="busy || loading || !dirty || tooLong || !!pathProblem"
+        >
           {{ busy ? t("Saving…") : t("Save") }}
         </button>
       </div>
@@ -197,5 +262,8 @@ async function save() {
   resize: vertical;
   background: var(--surface);
   color: var(--ink);
+}
+.brief-field.mono {
+  font: var(--text-sm)/1.5 var(--mono);
 }
 </style>

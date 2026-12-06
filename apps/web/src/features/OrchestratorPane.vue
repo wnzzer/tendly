@@ -6,6 +6,8 @@
  * State stays in compact rows the conversation cannot wash away.
  */
 import { SESSION_ACTIONS } from "./session-actions-context";
+import RiskBadge from "./RiskBadge.vue";
+import RiskDialog from "./RiskDialog.vue";
 import TicketDetails from "./TicketDetails.vue";
 import TicketRunChip from "./TicketRunChip.vue";
 import TicketPanelSummary from "./TicketPanelSummary.vue";
@@ -34,6 +36,12 @@ import { agentClient, providerLabel } from "./clients";
 import BrainNotice from "./BrainNotice.vue";
 import {
   acceptTicket,
+  emergencyCandidates,
+  emergencyRelease,
+  forceOffered,
+  forcePolicy,
+  setTicketRisk,
+  type RiskTier,
   approveRequirement,
   cancelRequirement,
   cancelTicket,
@@ -350,8 +358,53 @@ const acceptBlocked = ref<string | null>(null);
 function recheck(id: string) {
   void act(`recheck:${id}`, () => recheckTicket(id));
 }
+type RiskAction =
+  { kind: "edit" | "force"; ticket: Ticket } | { kind: "emergency"; view: RequirementView; tickets: Ticket[] };
+const riskAction = ref<RiskAction>();
+const riskError = ref("");
+function openRiskAction(action: RiskAction) {
+  riskError.value = "";
+  riskAction.value = action;
+}
+async function submitRiskAction(reason: string, tier?: RiskTier) {
+  const action = riskAction.value;
+  if (!action || busy.value) return;
+  busy.value = "risk";
+  try {
+    let view: RequirementView;
+    if (action.kind === "emergency") {
+      view = await emergencyRelease(
+        action.view.requirement.id,
+        reason,
+        action.tickets.map(ticket => ticket.id),
+      );
+    } else if (action.kind === "force") {
+      view = await acceptTicket(action.ticket, true, reason);
+    } else {
+      if (!tier) return;
+      view = await setTicketRisk(action.ticket.id, tier, reason);
+    }
+    refreshRevision++;
+    views.value = views.value.map(current => (current.requirement.id === view.requirement.id ? view : current));
+    riskAction.value = undefined;
+    await refresh();
+  } catch (error) {
+    riskError.value = errorMessage(error);
+  } finally {
+    busy.value = "";
+  }
+}
+function openEmergency(view: RequirementView) {
+  const tickets = emergencyCandidates(view);
+  if (tickets.length) openRiskAction({ kind: "emergency", view, tickets });
+}
 async function handleAccept(ticket: Ticket, force = false) {
   if (busy.value || !ticketAcceptanceActions(ticket)) return;
+  if (force && !forceOffered(ticket)) return;
+  if (force && forcePolicy(ticket) === "needs_reason") {
+    openRiskAction({ kind: "force", ticket });
+    return;
+  }
   busy.value = `accept:${ticket.id}`;
   try {
     const view = await acceptTicket(ticket, force);
@@ -638,6 +691,7 @@ provide(ORCHESTRATOR_CHAT, {
   busy,
   profiles: computed(() => props.profiles),
   showTicket,
+  editRisk: ticket => openRiskAction({ kind: "edit", ticket }),
   approve: id => void act(`approve:${id}`, () => approveRequirement(id)),
   openTicket: id => {
     const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
@@ -666,6 +720,7 @@ const DELIVERABLE: Record<Deliverable, string> = {
   file: "File",
   conclusion: "Conclusion",
   external: "External",
+  release: "Release or production",
 };
 /** What a waiting item is called in one line. */
 const itemTitle = (item: AttentionItem) =>
@@ -1555,8 +1610,9 @@ async function setUp() {
                     <TicketStateIcon class="dt-icon" :ticket="ticket" :size="14" />
                     <span class="nm"
                       ><span class="tr-key">{{ ticket.key }}</span
-                      ><span class="tr-title">{{ ticket.title }}</span></span
-                    >
+                      ><span class="tr-title">{{ ticket.title }}</span>
+                      <RiskBadge :ticket="ticket" />
+                    </span>
                     <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
                          reports the turn itself, so when it is saying the worker is on one the word
                          would repeat it and stands down (ACT-DES §7.4). -->
@@ -1712,6 +1768,8 @@ async function setUp() {
       :row-actions="rowActions"
       @close="detailId = undefined"
       @open-ticket="showTicket"
+      @edit-risk="ticket => openRiskAction({ kind: 'edit', ticket })"
+      @emergency="openEmergency(selected)"
       @act="(ticket, id) => perform(ticket, id, 'req')"
       @cancel="ask({ kind: 'requirement', view: selected! })"
       @approve="act(`approve:${selected.requirement.id}`, () => approveRequirement(selected!.requirement.id))"
@@ -1811,6 +1869,29 @@ async function setUp() {
       </template>
     </TicketDetails>
   </Teleport>
+  <RiskDialog
+    v-if="riskAction"
+    :title="
+      t(
+        riskAction.kind === 'edit'
+          ? 'Change risk tier'
+          : riskAction.kind === 'force'
+            ? 'Accept anyway'
+            : 'Emergency release',
+      )
+    "
+    :subject="
+      riskAction.kind === 'emergency'
+        ? riskAction.tickets.map(ticket => ticket.key).join(', ')
+        : riskAction.ticket.title
+    "
+    :current="riskAction.kind === 'edit' ? riskAction.ticket.risk?.tier : undefined"
+    :emergency="riskAction.kind === 'emergency'"
+    :error="riskError"
+    :busy="!!busy"
+    @close="riskAction = undefined"
+    @submit="submitRiskAction"
+  />
   <ModalDialog
     v-if="confirming"
     :title="
@@ -3020,6 +3101,7 @@ async function setUp() {
 /* The key is how a ticket is named, so it stays whole; the title gives way. */
 .tr .nm {
   display: flex;
+  align-items: center;
   min-width: 0;
 }
 .tr-key {

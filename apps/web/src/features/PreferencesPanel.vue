@@ -179,7 +179,7 @@ async function update(provider: PreferenceProvider, field: "effort" | "permissio
 }
 /** Off is stored as `false`; on is the default, so it is stored as nothing. */
 async function setSwitch(
-  key: "agent_tools" | "resource_monitoring" | "cross_review" | "automatic_review_repair",
+  key: "agent_tools" | "resource_monitoring" | "cross_review" | "automatic_review_repair" | "auto_deliver_low_risk",
   on: boolean,
 ) {
   const next: Preferences = JSON.parse(JSON.stringify(preferences.value));
@@ -754,6 +754,25 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
             :disabled="saving"
             :aria-label="t('Cross-review code tickets')"
             @change="setSwitch('cross_review', ($event.target as HTMLInputElement).checked)"
+          />
+        </label>
+        <label class="preference-row">
+          <span>
+            <strong>{{ t("Deliver low-risk tickets automatically") }}</strong>
+            <small>{{
+              t(
+                "R0/R1 tickets are delivered once every command, file and review condition passes. A check the plan asks you for still waits for you; R2/R3 always wait.",
+              )
+            }}</small>
+          </span>
+          <input
+            type="checkbox"
+            class="preference-switch"
+            role="switch"
+            :checked="preferences.auto_deliver_low_risk !== false"
+            :disabled="saving"
+            :aria-label="t('Deliver low-risk tickets automatically')"
+            @change="setSwitch('auto_deliver_low_risk', ($event.target as HTMLInputElement).checked)"
           />
         </label>
         <label class="preference-row">

@@ -65,6 +65,10 @@ pub struct WorkspaceBrief {
     /// The network, credential and tooling traps that have cost time here.
     #[serde(default)]
     pub pitfalls: String,
+    /// Paths whose change makes a ticket sensitive (R2): a directory, a file
+    /// or a glob, relative to the repository root. The person keeps them.
+    #[serde(default)]
+    pub sensitive_paths: Vec<String>,
 }
 
 impl WorkspaceBrief {
@@ -72,6 +76,9 @@ impl WorkspaceBrief {
     pub const MAX_SECTION_BYTES: usize = 1_200;
     /// The longest the whole brief may be, in UTF-8 bytes.
     pub const MAX_BYTES: usize = 4_000;
+    /// The most sensitive-path entries, and the longest one in bytes.
+    pub const MAX_SENSITIVE_PATHS: usize = 40;
+    pub const MAX_SENSITIVE_PATH_BYTES: usize = 200;
 
     /// Trimmed, with every cap and the secret check applied. The error is
     /// what the person or the brain is told.
@@ -84,6 +91,35 @@ impl WorkspaceBrief {
         ] {
             *section = section.trim().to_owned();
         }
+        let mut paths: Vec<String> = Vec::new();
+        for path in std::mem::take(&mut self.sensitive_paths) {
+            let path = path.trim().trim_start_matches("./").to_owned();
+            if path.is_empty() || paths.contains(&path) {
+                continue;
+            }
+            if path.len() > Self::MAX_SENSITIVE_PATH_BYTES {
+                return Err(format!(
+                    "A sensitive path is longer than {} bytes",
+                    Self::MAX_SENSITIVE_PATH_BYTES
+                ));
+            }
+            if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+                return Err(format!(
+                    "Sensitive path {path} must be relative to the repository root"
+                ));
+            }
+            if contains_secret(&path) {
+                return Err("A sensitive path looks like it carries a secret".to_owned());
+            }
+            paths.push(path);
+        }
+        if paths.len() > Self::MAX_SENSITIVE_PATHS {
+            return Err(format!(
+                "At most {} sensitive paths",
+                Self::MAX_SENSITIVE_PATHS
+            ));
+        }
+        self.sensitive_paths = paths;
         for (name, section) in self.sections() {
             if section.len() > Self::MAX_SECTION_BYTES {
                 return Err(format!(
@@ -120,7 +156,7 @@ impl WorkspaceBrief {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len() == 0 && self.sensitive_paths.is_empty()
     }
 
     /// The brief as the lines handed to a worker or the brain, cut to `budget`
@@ -137,6 +173,13 @@ impl WorkspaceBrief {
             text.push_str(name);
             text.push_str(": ");
             text.push_str(section);
+        }
+        if !self.sensitive_paths.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("sensitive paths (a change here makes a ticket R2): ");
+            text.push_str(&self.sensitive_paths.join(", "));
         }
         if text.is_empty() {
             return None;

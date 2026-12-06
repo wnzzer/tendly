@@ -146,6 +146,7 @@ fn a_brief_round_trips_with_a_bounded_audit_trail() {
         verify: "pnpm check".to_owned(),
         constraints: "Never switch branches in the main checkout".to_owned(),
         pitfalls: "Jump host only answers on the office network".to_owned(),
+        sensitive_paths: vec!["migrations/".to_owned(), "*.proto".to_owned()],
     };
     let saved = store.save_brief(workspace.id, &body, "person").unwrap();
     assert_eq!(saved.body, body);
