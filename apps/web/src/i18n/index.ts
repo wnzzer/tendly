@@ -2767,6 +2767,17 @@ export const zhCN: Readonly<Record<string, string>> = {
     "Tendly {version} 已发布。安装不会中断任何会话，重启后生效。",
   "Installing… (this can take a minute)": "安装中…（可能需要一分钟）",
   "Install {version}": "安装 {version}",
+  "Tendly {version} is out, but your npm registry has not synced it yet.":
+    "Tendly {version} 已发布，但你的 npm 源还没同步到。",
+  "Install {version} from npmjs.org": "从 npmjs.org 安装 {version}",
+  "Or wait for the mirror to sync; it installs from your registry as usual then.":
+    "也可以等镜像同步后，再按平常方式从你的源安装。",
+  "{to} is out; your npm mirror has not synced it yet": "{to} 已发布，你的 npm 镜像还没同步",
+  "Your npm mirror is behind": "你的 npm 镜像滞后",
+  "on npmjs.org": "npmjs.org 上",
+  "Your npm mirror has not synced this release yet. You can install it from npmjs.org now.":
+    "你的 npm 镜像还没同步这个版本，可先从 npmjs.org 安装。",
+  "Install from npmjs.org": "从 npmjs.org 安装",
   "Tendly {version} is available, but this install belongs to another user (usually installed with sudo). Run this on the server:":
     "Tendly {version} 已发布，但当前安装属于其他用户（通常是用 sudo 装的）。请在服务器上运行：",
   "Copy command": "复制命令",

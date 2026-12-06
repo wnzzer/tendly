@@ -492,12 +492,12 @@ Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listin
 
 ```text
 GET  /api/update[?refresh=true]
-POST /api/update
+POST /api/update[?official=true]
 POST /api/update/restart
 ```
 
-Requires `self_update`. `GET` reports `current`, the `latest` release npm sees (cached for ten minutes; `refresh=true` asks again), whether it is `available`, a version already `installed` and waiting for a restart, the install `method` (`npm` or `manual`), whether the server's user can replace it (`writable`), the `command` to run by hand when it cannot, how a restart would happen (`restart`: `daemon` | `supervisor` | `manual`), how many sessions a restart would stop (`running_sessions`) and how many of those are ticket workers (`running_workers`), and `check_error` when the lookup failed.
+Requires `self_update`. `GET` reports `current`, the `latest` release npm sees (cached for ten minutes; `refresh=true` asks again), whether it is `available`, a version already `installed` and waiting for a restart, the install `method` (`npm` or `manual`), whether the server's user can replace it (`writable`), the `command` to run by hand when it cannot, how a restart would happen (`restart`: `daemon` | `supervisor` | `manual`), how many sessions a restart would stop (`running_sessions`) and how many of those are ticket workers (`running_workers`), and `check_error` when the lookup failed. `mirror_behind` is a newer release that registry.npmjs.org has, with this machine's binary, and the configured npm registry does not show yet (a lagging mirror); it is not `available`, and `official_command` is the by-hand install of it from the official registry. Both are null unless the configured registry differs from the official one and the official one answered.
 
-`POST /api/update` installs the latest release over this npm install and verifies the binary now reports it; it answers with the new status. It is refused with 409 for a non-npm or unwritable install, when already current, or when that version is already installed; npm failures answer 502 with npm's last lines. Nothing restarts.
+`POST /api/update` installs the latest release over this npm install and verifies the binary now reports it; it answers with the new status. It is refused with 409 for a non-npm or unwritable install, when already current, or when that version is already installed; npm failures answer 502 with npm's last lines. `?official=true` installs `mirror_behind` instead, with `--registry https://registry.npmjs.org/` for the whole install; 409 when there is no `mirror_behind`. Nothing restarts.
 
 `POST /api/update/restart` answers first and then restarts after a moment; 409 when `restart` is `manual`. The page then polls `/api/health` until it reports the new version. See [Configuration → Updating](configuration.md#updating).

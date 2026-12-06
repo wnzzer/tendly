@@ -44,7 +44,11 @@ const root = ref<HTMLElement>(),
   trigger = ref<HTMLButtonElement>(),
   panel = ref<HTMLElement>();
 
-const target = computed(() => status.value?.installed ?? status.value?.latest ?? "");
+const target = computed(() =>
+  hint.value === "mirror-behind"
+    ? (status.value?.mirror_behind ?? "")
+    : (status.value?.installed ?? status.value?.latest ?? ""),
+);
 const title = computed(() => {
   if (!status.value || !hint.value) return "";
   return hint.value === "restart"
@@ -52,7 +56,9 @@ const title = computed(() => {
         from: status.value.current,
         to: target.value,
       })
-    : t("Update available: {from} → {to}", { from: status.value.current, to: target.value });
+    : hint.value === "mirror-behind"
+      ? t("{to} is out; your npm mirror has not synced it yet", { to: target.value })
+      : t("Update available: {from} → {to}", { from: status.value.current, to: target.value });
 });
 
 async function refresh() {
@@ -108,11 +114,11 @@ function escape(event: KeyboardEvent) {
   trigger.value?.focus();
 }
 
-async function install() {
+async function install(official = false) {
   busy.value = "installing";
   error.value = "";
   try {
-    await installUpdate();
+    await installUpdate(official);
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
@@ -196,14 +202,30 @@ function settings() {
         :aria-label="t('Tendly update')"
       >
         <header>
-          <strong>{{ t(hint === "restart" ? "Restart to finish updating" : "A new Tendly is available") }}</strong>
+          <strong>{{
+            t(
+              hint === "restart"
+                ? "Restart to finish updating"
+                : hint === "mirror-behind"
+                  ? "Your npm mirror is behind"
+                  : "A new Tendly is available",
+            )
+          }}</strong>
           <button type="button" class="icon-button" :aria-label="t('Close')" @click="close">
             <Icon name="close" :size="14" />
           </button>
         </header>
         <p class="update-pop-versions">
           <span>{{ status.current }}</span><Icon name="arrow" :size="13" /><b>{{ target }}</b>
-          <small>{{ t(hint === "restart" ? "installed, not running yet" : "latest release") }}</small>
+          <small>{{
+            t(
+              hint === "restart"
+                ? "installed, not running yet"
+                : hint === "mirror-behind"
+                  ? "on npmjs.org"
+                  : "latest release",
+            )
+          }}</small>
         </p>
 
         <template v-if="hint === 'available'">
@@ -211,7 +233,7 @@ function settings() {
             {{ t("Installing interrupts nothing. The new version runs after a restart, which you choose.") }}
           </p>
           <div class="update-pop-actions">
-            <button type="button" class="primary-button" :disabled="!!busy" @click="install">
+            <button type="button" class="primary-button" :disabled="!!busy" @click="install()">
               <Icon name="download" :size="14" />{{
                 t(busy === "installing" ? "Installing… (this can take a minute)" : "Update now")
               }}
@@ -219,6 +241,31 @@ function settings() {
             <a class="secondary-button" :href="releaseNotesUrl(target)" target="_blank" rel="noopener noreferrer">{{
               t("Release notes")
             }}</a>
+          </div>
+        </template>
+
+        <template v-else-if="hint === 'mirror-behind'">
+          <p class="update-pop-note">
+            {{ t("Your npm mirror has not synced this release yet. You can install it from npmjs.org now.") }}
+          </p>
+          <template v-if="status.writable">
+            <div class="update-pop-actions">
+              <button type="button" class="primary-button" :disabled="!!busy" @click="install(true)">
+                <Icon name="download" :size="14" />{{
+                  t(busy === "installing" ? "Installing… (this can take a minute)" : "Install from npmjs.org")
+                }}
+              </button>
+              <a class="secondary-button" :href="releaseNotesUrl(target)" target="_blank" rel="noopener noreferrer">{{
+                t("Release notes")
+              }}</a>
+            </div>
+          </template>
+          <div v-else-if="status.official_command" class="update-pop-command">
+            <code>{{ status.official_command }}</code><CopyButton
+              :text="status.official_command"
+              :label="t('Copy command')"
+              compact
+            />
           </div>
         </template>
 

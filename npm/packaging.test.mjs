@@ -148,6 +148,24 @@ test('the publish loop does not feed the package list to npm on stdin', async ()
   }
 });
 
+// Publishing exits 0 on "already published", and a mirror or dist-tag can name
+// a version whose platform package is missing. The only answer that counts is
+// the official registry's, asked per package and per exact version.
+test('a tag publish is read back from the official registry, package by package', async () => {
+  const workflow = await readFile(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  const step = workflow.slice(workflow.indexOf('name: Verify on the official registry'));
+  const verify = step.slice(0, step.indexOf('\n  publish:'));
+  assert.match(verify, /if: steps\.version\.outputs\.dry_run == ''/, 'a dry run publishes nothing to look for');
+  assert.match(verify, /mapfile -t packages < dist-npm\/publish-order\.txt/);
+  assert.match(
+    verify,
+    /npm view "\$\{name\}@\$\{VERSION\}" version --registry https:\/\/registry\.npmjs\.org\/ <\/dev\/null/,
+  );
+  assert.match(verify, /for attempt in/, 'a just-published package can take a moment to show');
+  assert.match(verify, /exit "\$missing"/, 'a missing package fails the job');
+  assert.doesNotMatch(verify, /dist-tag/);
+});
+
 test('the published version always matches the workspace it was built from', async () => {
   const cargo = await readFile(path.join(root, 'Cargo.toml'), 'utf8');
   const version = cargo.match(/^version = "([^"]+)"/m)[1];

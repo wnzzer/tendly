@@ -35,11 +35,11 @@ async function load(refresh = false) {
 }
 onMounted(() => load());
 
-async function install() {
+async function install(official = false) {
   busy.value = "installing";
   error.value = "";
   try {
-    status.value = await installUpdate();
+    status.value = await installUpdate(official);
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
@@ -112,13 +112,39 @@ async function restart() {
             )
           }}
         </p>
-        <button type="button" class="primary-button" :disabled="!!busy" @click="install">
+        <button type="button" class="primary-button" :disabled="!!busy" @click="install()">
           <Icon name="download" :size="14" />{{
             t(busy === "installing" ? "Installing… (this can take a minute)" : "Install {version}", {
               version: status!.latest!,
             })
           }}
         </button>
+      </div>
+
+      <div v-else-if="stage === 'mirror-behind'" class="update-state warn">
+        <p>
+          {{
+            t("Tendly {version} is out, but your npm registry has not synced it yet.", {
+              version: status!.mirror_behind!,
+            })
+          }}
+        </p>
+        <button v-if="status!.writable" type="button" class="primary-button" :disabled="!!busy" @click="install(true)">
+          <Icon name="download" :size="14" />{{
+            t(busy === "installing" ? "Installing… (this can take a minute)" : "Install {version} from npmjs.org", {
+              version: status!.mirror_behind!,
+            })
+          }}
+        </button>
+        <div v-else-if="status!.official_command" class="update-command">
+          <code>{{ status!.official_command }}</code><CopyButton
+            :text="status!.official_command"
+            :label="t('Copy command')"
+          />
+        </div>
+        <p class="update-hint">
+          {{ t("Or wait for the mirror to sync; it installs from your registry as usual then.") }}
+        </p>
       </div>
 
       <div v-else-if="stage === 'needs-permission'" class="update-state">

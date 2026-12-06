@@ -109,4 +109,18 @@ Because a reused Check is the one `main` already ran, a flaky failure there is n
 
 If the Check or build fails before either destination publishes, delete the remote and local tag, fix the commit, rerun preflight, and tag and push the corrected commit. For example, with `version` still set, run `git push origin --delete "refs/tags/v${version}"` and `git tag -d "v${version}"`. If publication has started, keep the tag and rerun the failed jobs on the same commit. The npm job skips versions already in the registry and waits for all platform packages before publishing the main package.
 
+### Checking a release
+
+The npm job ends with a **Verify on the official registry** step: for the main package and each of the five platform packages it runs `npm view @wnzzer/<pkg>@<version> version --registry https://registry.npmjs.org/`, retrying for about a minute, and fails the job if any is missing. A tag push only counts as published when that step is green.
+
+Do the same by hand with the official registry, one package and one exact version at a time. Do not use `dist-tags` (`latest` can name a version whose platform package is missing or moves while a publish is half done) and do not use the machine's default registry (a mirror such as npmmirror can serve the main package without the platform ones, and caches a 404 for a while):
+
+```sh
+for p in tendly tendly-darwin-arm64 tendly-darwin-x64 tendly-linux-x64 tendly-linux-arm64 tendly-win32-x64; do
+  npm view "@wnzzer/$p@${version}" version --registry https://registry.npmjs.org/
+done
+```
+
+Each line must print `${version}`; take the package list from `dist-npm/publish-order.txt` if it differs. People whose npm points at a lagging mirror see "your npm mirror has not synced it yet" in the update hint until it catches up, and can install from the official registry meanwhile (see [Configuration → Updating](configuration.md#updating)).
+
 Land Rust toolchain upgrades and dependency changes on `main` ahead of the version commit when you want the first release to use a warm cache. Change the Rust pin in `rust-toolchain.toml`. The push starts a cache-only build for each target. If a cache was evicted, `gh workflow run release.yml --ref main` can rebuild it. Manual runs build artifacts and exercise npm packaging with `--dry-run`.

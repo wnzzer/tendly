@@ -17,6 +17,13 @@ export interface UpdateStatus {
   /** Of those, ticket workers. Absent from a server older than the header hint. */
   running_workers?: number;
   check_error: string | null;
+  /**
+   * A newer release the official npm registry has and the configured one (a
+   * lagging mirror) does not show yet. Absent from an older server.
+   */
+  mirror_behind?: string | null;
+  /** Installs `mirror_behind` by hand from the official registry. */
+  official_command?: string | null;
 }
 
 /**
@@ -24,12 +31,13 @@ export interface UpdateStatus {
  * a waiting restart beats a newer release, and an install the server cannot
  * touch is shown as a command before any version comparison.
  */
-export type UpdateStage = "restart" | "manual" | "needs-permission" | "check-failed" | "available" | "current";
+export type UpdateStage =
+  "restart" | "manual" | "needs-permission" | "check-failed" | "available" | "mirror-behind" | "current";
 export function updateStage(status: UpdateStatus): UpdateStage {
   if (status.installed) return "restart";
   if (status.method !== "npm") return "manual";
   if (status.check_error) return "check-failed";
-  if (!status.available) return "current";
+  if (!status.available) return status.mirror_behind ? "mirror-behind" : "current";
   return status.writable ? "available" : "needs-permission";
 }
 
@@ -38,14 +46,17 @@ export function updateStage(status: UpdateStatus): UpdateStage {
  * something to do -- a newer release, or one installed and waiting for a
  * restart -- and is gone once the server runs the newest version. There is no
  * dismissing it: it costs one small icon, and only finishing the update
- * clears it. A failed check or an install that cannot update itself shows
+ * clears it. A release the user's npm mirror has not synced yet counts too:
+ * it is the one case where "nothing to do" would be wrong. A failed check or an install that cannot update itself shows
  * nothing here; Settings → Updates explains those.
  */
-export type UpdateHint = "restart" | "available" | "needs-permission";
+export type UpdateHint = "restart" | "available" | "needs-permission" | "mirror-behind";
 export function updateHint(status: UpdateStatus | undefined): UpdateHint | undefined {
   if (!status) return undefined;
   const stage = updateStage(status);
-  return stage === "restart" || stage === "available" || stage === "needs-permission" ? stage : undefined;
+  return stage === "restart" || stage === "available" || stage === "needs-permission" || stage === "mirror-behind"
+    ? stage
+    : undefined;
 }
 
 /** The release page for a version, where its notes are. */
@@ -67,7 +78,9 @@ function shared(status: UpdateStatus) {
 }
 export const readUpdate = (refresh = false) =>
   request<UpdateStatus>(`/update${refresh ? "?refresh=true" : ""}`).then(shared);
-export const installUpdate = () => request<UpdateStatus>("/update", json("POST")).then(shared);
+/** `official`: install the release the configured registry lacks, from registry.npmjs.org. */
+export const installUpdate = (official = false) =>
+  request<UpdateStatus>(`/update${official ? "?official=true" : ""}`, json("POST")).then(shared);
 export const restartForUpdate = () => request<{ restart: UpdateStatus["restart"] }>("/update/restart", json("POST"));
 
 /**

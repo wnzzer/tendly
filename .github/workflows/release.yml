@@ -357,6 +357,37 @@ jobs:
           fi
           publish_package "${packages[main_index]}"
 
+      # Read back from the official registry itself, never the runner's default
+      # or a mirror: publishing exits 0 on "already published", and a mirror or
+      # dist-tag can say a version exists when it does not (or the reverse).
+      # The registry can take a moment to show what was just uploaded, so each
+      # package gets a few tries. A dry run publishes nothing to look for.
+      - name: Verify on the official registry
+        if: steps.version.outputs.dry_run == ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mapfile -t packages < dist-npm/publish-order.txt
+          missing=0
+          for pkg in "${packages[@]}"; do
+            name="@wnzzer/${pkg}"
+            found=""
+            for attempt in 1 2 3 4 5 6; do
+              found=$(npm view "${name}@${VERSION}" version --registry https://registry.npmjs.org/ </dev/null 2>/dev/null || true)
+              [[ "$found" == "$VERSION" ]] && break
+              echo "  ${name}@${VERSION} not visible yet (attempt ${attempt}/6)"
+              sleep 10
+            done
+            if [[ "$found" == "$VERSION" ]]; then
+              echo "= ${name}@${VERSION} is on registry.npmjs.org"
+            else
+              echo "::error::${name}@${VERSION} is not on registry.npmjs.org" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
+
   publish:
     needs: [gate, check, build]
     if: >-
