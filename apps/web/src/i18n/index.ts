@@ -81,6 +81,17 @@ export const zhCN: Readonly<Record<string, string>> = {
     "本机同时活着的 Claude Code、Codex、agy 等客户端进程数上限（含你自己开的会话）。调高会占用更多内存和 CPU；调低不会结束正在运行的进程。",
   "Could not save the native process limit": "无法保存原生进程上限",
   "{n} (default)": "{n}（默认）",
+  "Put idle helpers to sleep": "空闲子会话自动休眠",
+  "Stops the worker of a delivered or cancelled ticket, or a reviewer with nothing left to review, once it has been idle this long. Its history stays and it resumes when you or the super agent write to it. At the native process limit, the ones idle longest make room first.":
+    "已交付或已取消工单的 worker、已出结论的复审会话空闲这么久后自动停止。历史保留，你或超级 agent 给它发消息即恢复。原生进程到上限时，先让最久未用的让出名额。",
+  "Could not save automatic sleep": "无法保存自动休眠设置",
+  "{n} min": "{n} 分钟",
+  Asleep: "已自动休眠",
+  "Idle helpers are not put to sleep automatically": "空闲子会话不会自动休眠",
+  "{count} idle · asleep in {minutes} min": "空闲 {count} 个（将在 {minutes} 分钟后自动休眠）",
+  "{count} idle · going to sleep now": "空闲 {count} 个（即将自动休眠）",
+  "Finished workers and reviewers go to sleep after {minutes} min idle":
+    "已结束工单的 worker 和复审会话空闲 {minutes} 分钟后自动休眠",
   "Change…": "修改…",
   "Prepare new worktrees": "准备新 worktree",
   "A new worktree has only the files Git tracks. Before a session starts in one Tendly made for it, this fills in the rest.":

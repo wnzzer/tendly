@@ -229,6 +229,10 @@ export interface Ticket {
   verifier_session_id?: string | null;
   reviewer?: { session_id: string; provider: Ticket["provider"]; endpoint?: string | null; model?: string | null };
   verifier_activity?: string;
+  /** Why Tendly stopped its worker on its own once idle (its work was over), while it stays stopped. */
+  worker_stop_reason?: string | null;
+  /** The same for its reviewer or verifier. */
+  verifier_stop_reason?: string | null;
   /** While a worker's turn runs: when it began and the tool it is in (its name only). */
   run?: { turn_started_at: string; tool: string | null } | null;
 }
@@ -449,6 +453,9 @@ export interface SchedulerSettings {
   /** The most native chat processes that may run at once on this host
    * (default 32). Absent from a server that cannot change it. */
   native_chat_limit?: number;
+  /** Minutes a finished worker or reviewer may sit idle before it is stopped
+   * (default 15, 0 off). Absent from a server that does not stop them. */
+  idle_stop_minutes?: number;
   disk_min_free_gib?: number;
   disk_readings?: { path: string; available_bytes: number | null; low: boolean }[];
   /** Read-only: native chat processes Tendly supervises, and the most it may
@@ -468,6 +475,39 @@ export interface NativeChats {
   /** Seconds since a start was last refused for the limit; none when none
    * was, or when a later start got its place. */
   refused_secs_ago?: number | null;
+  /** Idle helpers whose work is over (workers of delivered or cancelled
+   * tickets, reviewers with a verdict) and when the first is put to sleep. */
+  idle_stop?: IdleStop;
+}
+export interface IdleStop {
+  /** Minutes idle before they are stopped; 0 when that is off. */
+  minutes: number;
+  /** How many sit idle now, waiting for it. */
+  idle: number;
+  /** Seconds until the first of them is stopped. */
+  next_secs?: number | null;
+}
+/** The waits offered for putting idle helpers to sleep, in minutes; 0 is off. */
+export const IDLE_STOP_CHOICES = [0, 5, 15, 30, 60, 120] as const;
+export const DEFAULT_IDLE_STOP_MINUTES = 15;
+/** The popover's line on idle helpers, as copy to translate and its values. */
+export function idleStopLine(load: NativeChats | null): { text: string; values?: Record<string, string> } | null {
+  const idle = load?.idle_stop;
+  if (!idle) return null;
+  if (idle.minutes <= 0) return { text: "Idle helpers are not put to sleep automatically" };
+  if (idle.idle > 0) {
+    const minutes = Math.ceil((idle.next_secs ?? 0) / 60);
+    return minutes > 0
+      ? {
+          text: "{count} idle · asleep in {minutes} min",
+          values: { count: String(idle.idle), minutes: String(minutes) },
+        }
+      : { text: "{count} idle · going to sleep now", values: { count: String(idle.idle) } };
+  }
+  return {
+    text: "Finished workers and reviewers go to sleep after {minutes} min idle",
+    values: { minutes: String(idle.minutes) },
+  };
 }
 /** Strip scheduler telemetry before saving settings. */
 function settingsToSave(settings: SchedulerSettings): SchedulerSettings {
@@ -664,6 +704,10 @@ export interface AttentionItem {
 /** Whether a ticket's worker is in a turn now (or starting one). */
 export const isWorking = (ticket: Pick<Ticket, "activity">) =>
   ticket.activity === "working" || ticket.activity === "starting";
+
+/** Its worker was put to sleep by Tendly once its work was over, and is still stopped. */
+export const workerAsleep = (ticket: Pick<Ticket, "activity" | "worker_stop_reason">) =>
+  (ticket.activity ?? "stopped") === "stopped" && !!ticket.worker_stop_reason;
 
 export const workingAfterDelivery = (ticket: Ticket) =>
   ticket.stage === "delivered" &&
@@ -921,6 +965,15 @@ export function ticketStatusText(
   ticket: Ticket,
   t: (source: string, values?: Record<string, string>) => string,
   now = Date.now(),
+): string {
+  const text = statusWords(ticket, t, now);
+  return workerAsleep(ticket) ? `${text} · ${t("Asleep")}` : text;
+}
+
+function statusWords(
+  ticket: Ticket,
+  t: (source: string, values?: Record<string, string>) => string,
+  now: number,
 ): string {
   const label = ticketStatus(ticket).label;
   const review = reviewInProgress(ticket);

@@ -422,6 +422,11 @@ pub struct Session {
     /// share a default name can be told apart in a list.
     #[serde(default)]
     pub preview: Option<String>,
+    /// Why Tendly stopped this session on its own (an idle worker or reviewer
+    /// whose work was over), until its status next changes. It resumes like
+    /// any stopped session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -32,7 +32,10 @@ async fn claude_profile(f: &Fixture) -> Uuid {
 /// A Codex brain with a plan of one Codex ticket, approved and started, and
 /// its worker's first turn done. Returns the brain, requirement, ticket and
 /// worker, and the worker's worktree.
-async fn started(f: &Fixture, acceptance: Value) -> (Uuid, String, String, Uuid, PathBuf) {
+pub(super) async fn started(
+    f: &Fixture,
+    acceptance: Value,
+) -> (Uuid, String, String, Uuid, PathBuf) {
     started_with(f, acceptance, false).await
 }
 
@@ -144,7 +147,7 @@ async fn until(f: &Fixture, requirement: &str, done: impl Fn(&Value) -> bool) ->
     .unwrap_or_else(|_| panic!("the ledger did not get there"))
 }
 
-fn said_to(f: &Fixture, session: Uuid, needle: &str) -> bool {
+pub(super) fn said_to(f: &Fixture, session: Uuid, needle: &str) -> bool {
     f.state
         .store
         .conversation(session)
@@ -154,7 +157,7 @@ fn said_to(f: &Fixture, session: Uuid, needle: &str) -> bool {
         .any(|e| e["role"] == "user" && e["text"].as_str().is_some_and(|t| t.contains(needle)))
 }
 
-async fn told(f: &Fixture, session: Uuid, needles: &[&str]) {
+pub(super) async fn told(f: &Fixture, session: Uuid, needles: &[&str]) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let all = f
@@ -189,7 +192,7 @@ fn error_text(result: &Value) -> String {
         .to_owned()
 }
 
-fn review_rounds(f: &Fixture, reviewer: Uuid) -> Vec<Uuid> {
+pub(super) fn review_rounds(f: &Fixture, reviewer: Uuid) -> Vec<Uuid> {
     f.state
         .store
         .conversation(reviewer)
@@ -206,7 +209,7 @@ fn review_rounds(f: &Fixture, reviewer: Uuid) -> Vec<Uuid> {
         .collect()
 }
 
-async fn pass_review(f: &Fixture, reviewer: Uuid, round: Uuid, summary: &str) -> Value {
+pub(super) async fn pass_review(f: &Fixture, reviewer: Uuid, round: Uuid, summary: &str) -> Value {
     agent_call(
         f,
         &token_of(f, reviewer),
@@ -1693,7 +1696,7 @@ async fn plans_default_to_cross_review_and_respect_ticket_and_preference_opt_out
     f.state.chats.shutdown().await;
 }
 
-async fn current_reviewer(f: &Fixture, requirement: &str) -> Uuid {
+pub(super) async fn current_reviewer(f: &Fixture, requirement: &str) -> Uuid {
     let view = view_of(f, requirement).await;
     view["tickets"][0]["reviewer"]["session_id"]
         .as_str()
@@ -1702,7 +1705,7 @@ async fn current_reviewer(f: &Fixture, requirement: &str) -> Uuid {
         .unwrap()
 }
 
-async fn block_review(f: &Fixture, reviewer: Uuid, round: Uuid, issue: &str) -> Value {
+pub(super) async fn block_review(f: &Fixture, reviewer: Uuid, round: Uuid, issue: &str) -> Value {
     agent_call(
         f,
         &token_of(f, reviewer),
@@ -1715,7 +1718,7 @@ async fn block_review(f: &Fixture, reviewer: Uuid, round: Uuid, issue: &str) -> 
     .await
 }
 
-async fn worker_review_report(f: &Fixture, worker: Uuid, state: &str, summary: &str) {
+pub(super) async fn worker_review_report(f: &Fixture, worker: Uuid, state: &str, summary: &str) {
     let result = agent_call(f, &token_of(f, worker), "tendly_report", json!({
         "state": state, "summary": summary,
         "question": if state == "waiting" { json!("Can we keep the original behavior?") } else { Value::Null },

@@ -175,6 +175,18 @@ impl Store {
         Ok(Some(report))
     }
 
+    /// Whether a check is still watching for something on this session's
+    /// behalf: the worker waits on it, so it is not idle in any useful sense.
+    pub fn session_watching(&self, session: SessionId) -> Result<bool> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .prepare(
+                "SELECT 1 FROM report_asks WHERE session_id=?1 AND check_status='watching' LIMIT 1",
+            )?
+            .exists([session.to_string()])
+    }
+
     /// Checks to run now, oldest due first.
     pub fn due_checks(&self, now: DateTime<Utc>) -> Result<Vec<ReportAsk>> {
         let connection = self.connection.lock().expect("sqlite lock");

@@ -701,17 +701,7 @@ pub async fn sweep_for_test(state: &AppState) {
 }
 
 async fn sweep(state: &AppState) {
-    let scan = state.clone();
-    if let Ok(records) = tokio::task::spawn_blocking(move || artifacts(&scan)).await {
-        for (_, item) in records
-            .into_iter()
-            .filter(|(_, item)| item.kind == Kind::Scratch)
-        {
-            if live(state, item.session) {
-                crate::verifier::retire_scratch(state, item.ticket, item.session).await;
-            }
-        }
-    }
+    // The idle policy owns stopping reviewers. Reclaim only their stopped sessions' scratch.
     if let Err(error) = reclaim(state, Selection::Scratch).await {
         tracing::warn!(message = %error.message, "could not sweep verifier scratch directories");
     }

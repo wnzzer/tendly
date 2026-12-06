@@ -48,6 +48,11 @@ fn save(state: &AppState, id: SessionId, pending: &Pending) -> Result<()> {
     fs::rename(staging, path).map_err(ApiError::internal)
 }
 
+/// Whether a supervising agent's message waits here for this session.
+pub(crate) fn has_pending(state: &AppState, id: SessionId) -> bool {
+    directory(state).join(id.to_string()).exists()
+}
+
 fn remove(state: &AppState, id: SessionId) -> Result<()> {
     fs::remove_file(directory(state).join(id.to_string())).map_err(ApiError::internal)
 }

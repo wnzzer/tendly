@@ -48,6 +48,10 @@ fn default_reserve() -> u8 {
     20
 }
 
+fn default_idle_stop_minutes() -> u64 {
+    crate::idle_stop::DEFAULT_MINUTES
+}
+
 fn default_native_chat_limit() -> usize {
     crate::conversations::CHAT_LIMIT
 }
@@ -87,6 +91,12 @@ pub struct Settings {
     /// it can be moved but not switched off.
     #[serde(default = "default_native_chat_limit")]
     pub native_chat_limit: usize,
+    /// Minutes a worker of a delivered or cancelled ticket, or a reviewer or
+    /// verifier with nothing left to review, may sit idle before Tendly stops
+    /// it (default 15; 0 turns that off, along with making room at the
+    /// native-chat limit). See crate::idle_stop.
+    #[serde(default = "default_idle_stop_minutes")]
+    pub idle_stop_minutes: u64,
 }
 
 impl Default for Settings {
@@ -103,6 +113,7 @@ impl Default for Settings {
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
             brain_window_ms: default_brain_window_ms(),
             native_chat_limit: default_native_chat_limit(),
+            idle_stop_minutes: default_idle_stop_minutes(),
         }
     }
 }
@@ -222,6 +233,12 @@ pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), 
             "native_chat_limit must be between {} and {}",
             chat_limits.start(),
             chat_limits.end()
+        )));
+    }
+    if settings.idle_stop_minutes > crate::idle_stop::MAX_MINUTES {
+        return Err(ApiError::bad(format!(
+            "idle_stop_minutes must be between 0 and {}",
+            crate::idle_stop::MAX_MINUTES
         )));
     }
     if settings.quota_reserve_percent > 50
@@ -421,6 +438,7 @@ pub async fn pass(state: &AppState) -> Duration {
         forget_held_starts();
     }
     crate::conversations::drain_agent_queue(state).await;
+    crate::idle_stop::sweep_due(state).await;
     if let Err(error) = crate::stall::sweep(state).await {
         tracing::warn!(
             "scheduler could not look for stopped workers: {}",

@@ -52,6 +52,9 @@ export interface Session {
   /** The last thing the user said here, one short line, for telling sessions apart in a list. */
   preview?: string | null;
   error: string | null;
+  /** Why Tendly stopped it on its own -- a worker or reviewer idle after its
+   * work was over -- until its status next changes. It resumes as usual. */
+  stop_reason?: string | null;
 }
 
 export interface EndpointProfile {

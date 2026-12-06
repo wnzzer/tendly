@@ -36,6 +36,13 @@ fn blockers(ticket: &Ticket) -> Vec<&str> {
         .collect()
 }
 
+/// Whether automatic repair is still working through a blocking review: the
+/// worker has (or will be sent) the blockers, and nobody stopped the loop.
+pub(super) fn repairing(ticket: &Ticket) -> bool {
+    !blockers(ticket).is_empty()
+        && control(ticket).is_none_or(|retry| retry.repair_stopped.is_none())
+}
+
 fn summaries(ticket: &Ticket) -> String {
     ticket
         .acceptance

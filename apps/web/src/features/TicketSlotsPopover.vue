@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
 import SlotStepper from "./SlotStepper.vue";
 import {
+  idleStopLine,
   nativeChatActivity,
   nativeChatDetail,
   nativeChats,
@@ -47,6 +48,10 @@ const nativeDetail = computed(() =>
   native.value ? nativeChatDetail(native.value, activity => t(nativeChatActivity(activity))) : "",
 );
 const nativeWarning = computed(() => nativeChatsWarning(native.value));
+const idleStop = computed(() => {
+  const line = idleStopLine(native.value);
+  return line ? t(line.text, line.values) : "";
+});
 </script>
 
 <template>
@@ -74,6 +79,7 @@ const nativeWarning = computed(() => nativeChatsWarning(native.value));
         >
       </h4>
       <p v-if="nativeDetail" class="pop-note">{{ nativeDetail }}</p>
+      <p v-if="idleStop" class="pop-note" data-idle-stop>{{ idleStop }}</p>
       <p class="pop-note">
         {{
           t(

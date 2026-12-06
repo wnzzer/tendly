@@ -144,6 +144,7 @@ pub(crate) fn session_row(r: &rusqlite::Row<'_>) -> Result<Session> {
         checkout_path: r.get(19)?,
         checkout_branch: r.get(20)?,
         checkout_base: r.get(23)?,
+        stop_reason: r.get(24)?,
         resume_configuration_revision: r.get(21)?,
         preview: r
             .get::<_, Option<String>>(22)?
