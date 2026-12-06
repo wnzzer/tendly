@@ -96,6 +96,21 @@ async fn set_minimum(f: &Fixture, gib: u64) -> StatusCode {
     code
 }
 
+/// A scheduler test must not depend on how much space the host has left: the
+/// fixture starts with the gate off, so a ticket starts even where a build
+/// host's disk is nearly full.
+#[tokio::test]
+async fn fixtures_start_tickets_whatever_the_host_has_free() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    assert_eq!(crate::scheduler::settings(&f.state).disk_min_free_gib, 0);
+    let (_, ticket) = queued_ticket(&f).await;
+    assert!(crate::disk::admit(&f.state, &ticket, &[]).await);
+    assert_eq!(crate::disk::hold(&f.state, ticket.id), None);
+    // The gate itself still works once a test asks for it.
+    assert_eq!(set_minimum(&f, 1_000_000).await, StatusCode::OK);
+    assert!(!crate::disk::admit(&f.state, &ticket, &[]).await);
+}
+
 #[tokio::test]
 async fn low_disk_holds_the_ticket_queued_and_tells_the_brain_once() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
