@@ -67,7 +67,11 @@ test('a super agent switches client from the ordinary endpoint menu, only when i
   assert.equal(moved.id, brain.id, 'the same session');
   assert.equal(moved.endpoint_profile_id, codex.id);
   await brainPane.locator('.chat-boundary').filter({ hasText: 'Codex' }).first().waitFor();
-  await page.locator('.orch-client-chip').filter({ hasText: 'Codex' }).waitFor();
+  await menu.locator('summary').filter({ hasText: 'Codex fixture' }).waitFor();
+  assert.equal(await page.locator('.orch-client-chip').count(), 0);
+  await page.locator('.orch-more > button').click();
+  await page.getByRole('menuitem', { name: '客户端变更记录…' }).click();
+  await page.getByRole('dialog', { name: '客户端变更记录' }).locator('.client-history-line').filter({ hasText: /Claude Code.*Codex/ }).waitFor();
   assert.equal(await page.locator('[data-pane-id="orchestrator"]').count(), 1, 'the pane did not route to a new session');
   const { switches } = await api(`/orchestrator/brains/${brain.id}/client-switches`);
   assert.equal(switches.length, 1);

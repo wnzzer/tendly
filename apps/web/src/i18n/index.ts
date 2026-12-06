@@ -3264,7 +3264,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   // Moving a super agent to another client in place.
   "Client changes": "客户端变更记录",
   "Client changes…": "客户端变更记录…",
-  "Client: {client}": "客户端：{client}",
   "Move this super agent to {provider}?": "把这个超级 agent 切到 {provider}？",
   "It keeps this session, its tickets, queued reports and audit record. A new native conversation starts in {provider}; this conversation goes to it as text only, without tool output or permission decisions.":
     "会话、工单、排队中的汇报和审计记录都保留。{provider} 会开一段新的原生对话；当前对话只以文本交给它，不带工具输出和权限决定。",
