@@ -28,8 +28,19 @@ fn terminal_ticket(stage: TicketStage) -> bool {
 async fn recipient(state: &AppState, route: &MessageRoute) -> Result<Recipient> {
     let target = route.refs.target_ref.clone();
     let requested = route.requested_session;
+    let route_id = route.id;
     let allow_delivered_worker = route.allow_delivered_worker;
     let person = route.refs.source_ref.kind == RefKind::Person;
+    let repair_ticket = (route.refs.source_ref == Ref::system() && target.kind == RefKind::Session)
+        .then(|| {
+            route
+                .refs
+                .caused_by
+                .as_ref()
+                .filter(|cause| cause.kind == RefKind::Ticket)
+        })
+        .flatten()
+        .and_then(Ref::uuid_id);
     db(state, move |store| {
         let Some(object) = store.object(&target)? else {
             return Ok(Recipient {
@@ -98,6 +109,27 @@ async fn recipient(state: &AppState, route: &MessageRoute) -> Result<Recipient> 
             }
             _ => None,
         };
+        // A review repair goes to the ticket's worker. The brain's batched
+        // wake shares the system source and ticket cause, so it is excluded.
+        let repair_ticket = match repair_ticket.map(|id| store.ticket(id)).transpose()? {
+            Some(Some(ticket)) => {
+                let brain = store
+                    .requirement(ticket.requirement_id)?
+                    .map(|requirement| requirement.brain_session_id);
+                (requested != brain).then_some(ticket)
+            }
+            _ => None,
+        };
+        if let Some(ticket) = repair_ticket {
+            closed |= ticket.stage != TicketStage::Review
+                || ticket.session_id != requested
+                || !ticket.acceptance.iter().any(|condition| {
+                    condition
+                        .review_retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.repair_message == Some(route_id))
+                });
+        }
         if let Some(id) = id {
             closed |= store
                 .get_session(id)?
@@ -536,12 +568,49 @@ pub(super) async fn import(
     text: String,
     ticket: Uuid,
 ) -> Result<()> {
+    enqueue_system_message(
+        state,
+        id,
+        text,
+        session,
+        Ref::uuid(RefKind::Ticket, ticket),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn queue_review_repair(
+    state: &AppState,
+    session: SessionId,
+    id: Uuid,
+    text: String,
+    ticket: Uuid,
+) -> Result<()> {
+    enqueue_system_message(
+        state,
+        id,
+        text,
+        session,
+        Ref::uuid(RefKind::Session, session),
+        Some(Ref::uuid(RefKind::Ticket, ticket)),
+    )
+    .await
+}
+
+async fn enqueue_system_message(
+    state: &AppState,
+    id: Uuid,
+    text: String,
+    session: SessionId,
+    target_ref: Ref,
+    caused_by: Option<Ref>,
+) -> Result<()> {
     let message = MessageRoute {
         id,
         refs: RefEnvelope {
-            target_ref: Ref::uuid(RefKind::Ticket, ticket),
+            target_ref,
             source_ref: Ref::system(),
-            caused_by: None,
+            caused_by,
             supersedes: None,
         },
         requested_session: Some(session),

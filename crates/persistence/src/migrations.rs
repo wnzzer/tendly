@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 38;
+pub(crate) const SCHEMA_VERSION: i64 = 40;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -435,6 +435,7 @@ impl Store {
         // A standalone 0038 build can already be at 38 without the S9 schema.
         migrate_orchestration_refs(&tx)?;
         migrate_delivery_report(&tx)?;
+        migrate_review_follow_up(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -492,4 +493,33 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// 0040, one statement at a time: a column already there (from an earlier
+/// build or another branch's schema) is left alone, so the step is idempotent
+/// whatever version it starts from.
+fn migrate_review_follow_up(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    for statement in include_str!("../../../migrations/0040_review_follow_up.sql")
+        .split(';')
+        .map(|statement| {
+            statement
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|statement| !statement.trim().is_empty())
+    {
+        let words: Vec<&str> = statement.split_whitespace().collect();
+        if let ["ALTER", "TABLE", table, "ADD", "COLUMN", column, ..] = words.as_slice() {
+            let present = tx
+                .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")?
+                .exists([table, column])?;
+            if present {
+                continue;
+            }
+        }
+        tx.execute_batch(&statement)?;
+    }
+    Ok(())
 }

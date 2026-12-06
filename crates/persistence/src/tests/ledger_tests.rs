@@ -6,6 +6,8 @@ use tendly_domain::{
 
 fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticket {
     Ticket {
+        kind: None,
+        follow_up_to: None,
         id: Uuid::new_v4(),
         requirement_id: requirement.id,
         key: key.to_owned(),
@@ -225,6 +227,66 @@ fn upgrading_a_delivery_with_a_rewritten_timestamp_leaves_its_report_missing() {
 }
 
 #[test]
+fn review_follow_up_migration_runs_on_schema_38_39_and_partial_states() {
+    // 38: this branch's base. 39: another branch's 0039 merged first.
+    // Partial: one column already there; the rest must still be added.
+    for (version, drops) in [
+        (
+            38,
+            "ALTER TABLE tickets DROP COLUMN kind; ALTER TABLE agent_reports DROP COLUMN review_repair;",
+        ),
+        (
+            39,
+            "ALTER TABLE tickets DROP COLUMN kind; ALTER TABLE agent_reports DROP COLUMN review_repair;",
+        ),
+        (39, "ALTER TABLE agent_reports DROP COLUMN review_repair;"),
+    ] {
+        let store = Store::open(":memory:").unwrap();
+        let (_, _, ticket, worker) = brain_fixture(&store, "A");
+        let ready = report(&store, worker.id, ReportState::Ready, "Done", None);
+        let connection = store.connection.into_inner().unwrap();
+        connection
+            .execute_batch(&format!(
+                "DROP INDEX tickets_follow_up_to;
+                 ALTER TABLE tickets DROP COLUMN follow_up_to;
+                 {drops}
+                 PRAGMA user_version={version};"
+            ))
+            .unwrap();
+        let mut connection = connection;
+        for _ in 0..2 {
+            let store = Store::open_connection(connection).unwrap();
+            let upgraded = store.ticket(ticket.id).unwrap().unwrap();
+            assert_eq!(upgraded.kind, None);
+            assert_eq!(upgraded.follow_up_to, None);
+            assert_eq!(store.follow_up_ticket(ticket.id).unwrap(), None);
+            connection = store.connection.into_inner().unwrap();
+            let repair: i64 = connection
+                .query_row(
+                    "SELECT review_repair FROM agent_reports WHERE id=?1",
+                    [ready.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(repair, 0);
+            assert!(
+                connection
+                    .prepare("SELECT 1 FROM sqlite_master WHERE name='tickets_follow_up_to'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                crate::migrations::SCHEMA_VERSION,
+            );
+        }
+    }
+}
+
+#[test]
 fn upgrades_both_orders_of_0037_and_0038_without_rewriting_deliveries() {
     for version in [36, 37, 38] {
         let store = Store::open(":memory:").unwrap();
@@ -298,7 +360,7 @@ fn upgrades_both_orders_of_0037_and_0038_without_rewriting_deliveries() {
                 connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                38,
+                crate::migrations::SCHEMA_VERSION,
             );
         }
     }

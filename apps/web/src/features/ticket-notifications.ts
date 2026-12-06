@@ -17,6 +17,7 @@ export interface TicketNoticeState {
   stall?: StallKind | null;
   acceptance_failed?: boolean;
   acceptance_running?: boolean;
+  follow_up_to?: string;
 }
 
 export interface RequirementNoticeState {
@@ -34,6 +35,7 @@ const copy = {
   endpoint: { title: "{key} blocked", icon: "shield", tone: "warn", action: "Change endpoint" },
   endpointQuota: { title: "{key} blocked: quota exhausted", icon: "shield", tone: "warn", action: "Change endpoint" },
   failed: { title: "{key} acceptance failed", icon: "close", tone: "danger", action: "View" },
+  followUp: { title: "{key} follow-up fix drafted", icon: "clipboard", tone: "warn", action: "View" },
   requirementFailed: { title: "Acceptance failed", icon: "close", tone: "danger", action: "View" },
   done: { title: "Requirement complete", icon: "check", tone: "ok", action: "View" },
 } as const;
@@ -50,6 +52,7 @@ export interface TicketUpdate {
 }
 
 function ticketKind(ticket: TicketNoticeState): TicketUpdate["kind"] | undefined {
+  if (ticket.stage === "draft" && ticket.follow_up_to) return "followUp";
   if (ticket.stage === "queued" && ticket.start_failed) return ticket.quota ? "endpointQuota" : "endpoint";
   if (ticket.stage !== "running" && ticket.stage !== "review") return;
   if (ticket.acceptance_failed) return "failed";

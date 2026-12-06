@@ -966,6 +966,7 @@ pub async fn reported(
 ) -> Result<(), ApiError> {
     // A worker that reports is at work again, whatever held it up.
     crate::stall::clear(state, session).await?;
+    crate::verifier::worker_reported(state, session, report).await?;
     let mut ready_ticket = None;
     if report == ReportState::Ready {
         let _change = CHANGES.lock().await;

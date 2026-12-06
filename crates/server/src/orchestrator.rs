@@ -455,6 +455,8 @@ async fn new_ticket(
     configure_review(state, &mut acceptance, deliverable, input.review).await?;
     let now = Utc::now();
     Ok(Ticket {
+        kind: None,
+        follow_up_to: None,
         id: Uuid::new_v4(),
         requirement_id: requirement.id,
         key: input.key.trim().to_owned(),
@@ -650,7 +652,21 @@ fn critical_path(tickets: &[Ticket]) -> (Vec<String>, Vec<String>) {
 fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
     let running = is_check_running(target);
     for condition in conditions {
-        condition.review_retry = None;
+        // Dispatch bookkeeping stays internal; review rounds and repair
+        // progress are what the person and the brain read.
+        condition.review_retry = condition.review_retry.take().and_then(|retry| {
+            let public = tendly_domain::ReviewRetry {
+                requested: retry.requested,
+                rounds: retry.rounds,
+                reviewed_head: retry.reviewed_head,
+                post_delivery: retry.post_delivery,
+                delivery_head: retry.delivery_head,
+                repair_attempts: retry.repair_attempts,
+                repair_stopped: retry.repair_stopped,
+                ..Default::default()
+            };
+            (public != tendly_domain::ReviewRetry::default()).then_some(public)
+        });
         // A review stays running while its verifier works on it; a command
         // or file whose runner is gone (a restart) did not finish.
         if condition.status == AcceptanceStatus::Running
@@ -751,6 +767,12 @@ async fn person_view(
         );
         entry["watchdog_warning"] = json!(observation.warning);
         entry["last_report"] = json!(report);
+        if ticket.stage == TicketStage::Review {
+            let id = ticket.id;
+            let ready = delivery.as_ref().map(|report| report.id);
+            entry["review_report_confirmed"] =
+                json!(db(state, move |store| store.review_report_confirmed(id, ready)).await?);
+        }
         entry["delivery_report"] = json!(delivery);
         entry["unreported"] = json!(turn.is_some_and(|turn| !turn.reported));
         entry["approvals"] = json!(ticket_permissions(state, ticket).await);
@@ -2723,6 +2745,9 @@ async fn accept(
         let _change = CHANGES.lock().await;
         let mut ticket = ticket_record(&state, id).await?;
         ensure_review(&ticket)?;
+        if input.force {
+            crate::verifier::preserve_after_delivery(&state, &mut ticket).await;
+        }
         let now = Utc::now();
         for condition in &mut ticket.acceptance {
             if (!condition.met || condition.status == AcceptanceStatus::Skipped)
@@ -2730,8 +2755,14 @@ async fn accept(
             {
                 condition.met = true;
                 condition.met_at = Some(now);
-                condition.status = AcceptanceStatus::Passed;
-                condition.checked_at = Some(now);
+                if !condition
+                    .review_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.post_delivery)
+                {
+                    condition.status = AcceptanceStatus::Passed;
+                    condition.checked_at = Some(now);
+                }
                 condition.judged_by = Some(Judge::Person);
                 if condition.check != AcceptanceCheck::Person {
                     condition.manual = true;
@@ -4051,6 +4082,14 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                 "id": requirement.id, "title": requirement.title, "status": requirement.status,
                 "acceptance_failed": checks_failed(&requirement.acceptance),
             }));
+            for draft in tickets.iter().filter(|ticket| {
+                ticket.stage == TicketStage::Draft && ticket.follow_up_to.is_some()
+            }) {
+                ticket_notices.push(json!({
+                    "id": draft.id, "requirement_id": requirement.id, "requirement_title": requirement.title,
+                    "key": draft.key, "stage": draft.stage, "follow_up_to": draft.follow_up_to,
+                }));
+            }
             let mut here = 0;
             match requirement.status {
                 RequirementStatus::Draft => here += 1,

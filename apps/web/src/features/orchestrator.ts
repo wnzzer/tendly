@@ -50,6 +50,8 @@ export interface VerifierNote {
   verdict: Verdict;
   summary: string;
   issues?: string[];
+  suggestions?: string[];
+  reviewed_head?: string;
   at: string;
 }
 
@@ -69,6 +71,15 @@ export interface Acceptance {
   /** The equivalent command Tendly runs instead, as the verifier proposed it. */
   run_as?: string | null;
   verifier?: VerifierNote | null;
+  review_retry?: {
+    requested?: boolean;
+    post_delivery?: boolean;
+    delivery_head?: string;
+    rounds?: VerifierNote[];
+    repair_attempts?: number;
+    repair_message?: string;
+    repair_stopped?: string;
+  };
   reruns?: number;
 }
 
@@ -128,6 +139,9 @@ export interface QuotaReserve {
 }
 
 export interface Ticket {
+  kind?: string;
+  follow_up_to?: string;
+  review_report_confirmed?: boolean;
   ref?: ObjectRef;
   last_progress_at?: string | null;
   watchdog_warning?: string | null;
@@ -591,6 +605,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.stage === "queued" && ticket.blocked) return { kind: "held", text: ticket.blocked };
   // Handed over, but the brain sent it back to work: nothing to accept until it hands over again.
   if (ticket.stage === "review" && isWorking(ticket)) return undefined;
+  if (ticket.stage === "review" && ticket.review_report_confirmed && reviewInProgress(ticket)) return undefined;
   if (ticket.stage === "review")
     return { kind: "ready", text: ticket.delivery_report?.summary ?? report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
@@ -605,7 +620,11 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
 
 /** The row can deliver in one click only when every condition is already met. */
 export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "details"; force: boolean } | undefined {
-  if (ticketAttention(ticket)?.kind !== "ready") return undefined;
+  if (
+    ticketAttention(ticket)?.kind !== "ready" &&
+    !(ticket.stage === "review" && ticket.review_report_confirmed && reviewInProgress(ticket))
+  )
+    return undefined;
   const force = unmetConditions(ticket.acceptance).length > 0;
   return { row: force ? "details" : "accept", force };
 }
@@ -749,8 +768,33 @@ const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string 
   stuck: { tone: "danger", label: "Stuck" },
   watchdog: { tone: "wait", label: "Worker progress" },
 };
+export function reviewInProgress(ticket: Ticket): Acceptance | undefined {
+  if (ticket.stage !== "review" && ticket.stage !== "delivered") return undefined;
+  return ticket.acceptance.find(
+    condition =>
+      condition.kind === "review" &&
+      condition.status === "running" &&
+      (ticket.stage === "review" || condition.review_retry?.post_delivery),
+  );
+}
+
+export function reviewRepair(ticket: Ticket) {
+  return ticket.acceptance.find(condition => condition.kind === "review")?.review_retry;
+}
+
 export function ticketStatus(ticket: Ticket): TicketStatus {
   const need = ticketAttention(ticket);
+  if ((!need || need.kind === "ready") && reviewInProgress(ticket)) {
+    return { tone: "run", label: "Under review", waiting: need?.kind === "ready", running: true };
+  }
+  if (
+    (!need || need.kind === "ready") &&
+    ticket.stage === "review" &&
+    reviewRepair(ticket)?.repair_stopped &&
+    ticket.acceptance.some(condition => condition.kind === "review" && condition.status === "failed" && !condition.met)
+  ) {
+    return { tone: "danger", label: "Review blocked", waiting: true, running: false };
+  }
   if (workingAfterDelivery(ticket)) {
     return { tone: "run", label: "Working after delivery", waiting: need?.kind === "approval", running: true };
   }
@@ -793,6 +837,18 @@ export function ticketStatusText(
   now = Date.now(),
 ): string {
   const label = ticketStatus(ticket).label;
+  const review = reviewInProgress(ticket);
+  if (label === "Under review" && review) {
+    const since = review.checked_at ? Date.parse(review.checked_at) : now;
+    const minutes = Math.max(0, Math.floor((now - since) / 60000));
+    const round = (review.review_retry?.rounds?.length ?? 0) + 1;
+    const progress = t("Reviewing · Round {round} · {minutes} min", { round: String(round), minutes: String(minutes) });
+    return ticket.review_report_confirmed ? `${t("Accepted · waiting for review")} · ${progress}` : progress;
+  }
+  if (label === "Review blocked") {
+    const round = Math.max(1, ...ticket.acceptance.map(condition => condition.review_retry?.rounds?.length ?? 0));
+    return t("Review still blocked in round {round}", { round: String(round) });
+  }
   if (!ticket.watchdog_warning || label !== ticket.watchdog_warning) return t(label);
   if (!ticket.last_progress_at) return t("Needs attention");
   const minutes = Math.max(0, Math.floor((now - Date.parse(ticket.last_progress_at)) / 60000));
@@ -939,6 +995,7 @@ export function ticketFileReference(
 
 /** Normalize an acceptance condition's evaluation status, including legacy rows. */
 export function acceptanceStatus(condition: Acceptance): AcceptanceStatus {
+  if (condition.kind === "review" && condition.review_retry?.delivery_head && condition.status) return condition.status;
   if (condition.status === "running" || condition.status === "skipped") return condition.status;
   if (condition.met || condition.status === "passed") return "passed";
   if (condition.status === "failed") return "failed";

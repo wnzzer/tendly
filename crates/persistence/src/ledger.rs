@@ -9,7 +9,7 @@ use tendly_domain::{
 
 const REQUIREMENT_COLUMNS: &str =
     "id,brain_session_id,title,goal,priority,status,acceptance,created_at,updated_at";
-const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review";
+const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to";
 
 /// A value stored as its serde name: `"draft"`, not `"\"draft\""`.
 fn name<T: serde::Serialize>(value: &T) -> String {
@@ -65,6 +65,8 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         effort: row.get(23)?,
         review_base: row.get(24)?,
         review: row.get(25)?,
+        kind: row.get(26)?,
+        follow_up_to: row.get::<_, Option<String>>(27)?.map(uuid).transpose()?,
         workspace_id: uuid(row.get(10)?)?,
         isolated: row.get::<_, i64>(11)? != 0,
         scope: from_json(row.get(12)?)?,
@@ -105,7 +107,7 @@ fn conditions_before(connection: &Connection, target: &Ref) -> Result<Vec<Accept
 
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)"),
+        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)"),
         params![
             ticket.id.to_string(),
             ticket.requirement_id.to_string(),
@@ -133,6 +135,8 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             ticket.effort,
             ticket.review_base,
             ticket.review,
+            ticket.kind,
+            ticket.follow_up_to.map(|id| id.to_string()),
             position,
         ],
     )?;
@@ -431,8 +435,7 @@ pub const APPROVAL_DETAIL_PREFIX: &str = "Native request data (for reference onl
 const APPROVAL_REPORT: &str = "(w.superseded_by IS NULL AND r.state='progress' AND substr(r.detail, 1, length(:approval))=:approval)";
 pub const WATCHDOG_NOTICE_PREFIX: &str = "Tendly watchdog: ";
 
-const DECISION_REPORT: &str =
-    "(r.state IN ('ready','blocked','failed') OR (r.state='waiting' AND r.question IS NOT NULL))";
+const DECISION_REPORT: &str = "(r.review_repair=0 AND (r.state IN ('ready','blocked','failed') OR (r.state='waiting' AND r.question IS NOT NULL)))";
 
 impl Store {
     /// Requirements under way, the ones to start tickets for first first.
@@ -451,6 +454,38 @@ impl Store {
             "SELECT {TICKET_COLUMNS} FROM tickets WHERE stage=?1 ORDER BY created_at, position"
         ))?;
         statement.query_map([name(&stage)], ticket_row)?.collect()
+    }
+
+    pub fn review_report_confirmed(&self, ticket: TicketId, ready: Option<i64>) -> Result<bool> {
+        self.connection.lock().expect("sqlite lock").query_row(
+            "SELECT review_report_confirmed AND delivery_report_id IS ?2 FROM tickets WHERE id=?1",
+            params![ticket.to_string(), ready],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn delivered_reviews(&self) -> Result<Vec<Ticket>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {TICKET_COLUMNS} FROM tickets
+             WHERE stage='delivered' AND EXISTS (
+               SELECT 1 FROM json_each(tickets.acceptance) c
+               WHERE json_extract(c.value, '$.review_retry.post_delivery') = 1
+             )"
+        ))?;
+        statement.query_map([], ticket_row)?.collect()
+    }
+
+    pub fn follow_up_ticket(&self, source: TicketId) -> Result<Option<TicketId>> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT id FROM tickets WHERE follow_up_to=?1",
+                [source.to_string()],
+                |row| uuid(row.get(0)?),
+            )
+            .optional()
     }
 
     /// Brains with actionable reports beyond their delivery cursor.
