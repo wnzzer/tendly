@@ -27,6 +27,7 @@ mod codex_chat;
 mod conversations;
 mod daemon;
 mod directories;
+mod disk;
 mod embedded;
 mod endpoint_health;
 mod endpoint_usability;
@@ -391,6 +392,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         model_catalog: model_catalog::catalog_cache(),
         endpoint_health: Default::default(),
         reserve_notices: Default::default(),
+        disk: Default::default(),
         brain_notices: Default::default(),
         state_dir,
         roots,

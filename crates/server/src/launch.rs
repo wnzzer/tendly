@@ -143,6 +143,33 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
         }
         crate::workspace_io::reject_symlink(&target)?;
     }
+    if role == Some(AgentRole::Worker)
+        && let Some(target) = spec.env.get(CARGO_TARGET).map(Path::new)
+        && isolated_checkout.is_some()
+        && target == spec.cwd.join("target")
+        && !session.environment.contains_key(CARGO_TARGET)
+    {
+        crate::disk::register_target(state, session, target);
+    }
+    if matches!(role, Some(AgentRole::Reviewer | AgentRole::Verifier))
+        && let Some(scratch) = crate::disk::scratch(state, session)?
+    {
+        spec.env_remove
+            .retain(|removed| removed != crate::disk::SCRATCH_ENV && removed != "TENDLY_STATE_DIR");
+        spec.env.insert(
+            crate::disk::SCRATCH_ENV.into(),
+            scratch.to_string_lossy().into_owned(),
+        );
+        if !session.environment.contains_key(CARGO_TARGET) {
+            spec.env_remove.retain(|removed| removed != CARGO_TARGET);
+            spec.env.insert(
+                CARGO_TARGET.into(),
+                scratch.join("target").to_string_lossy().into_owned(),
+            );
+        }
+        spec.env.remove("TENDLY_STATE_DIR");
+        spec.env_remove.push("TENDLY_STATE_DIR".into());
+    }
     if role == Some(AgentRole::Worker) {
         // A child Tendly server must choose its own state. The worker's MCP
         // connection uses the URL and session token injected by equip below.

@@ -83,6 +83,7 @@ const slots = computed(() => {
     ),
   };
 });
+const lowDisk = computed(() => schedulerSettings.value.disk_readings?.some(reading => reading.low));
 const native = computed(() => nativeChats(schedulerSettings.value));
 /** Why the native processes are on the line at all; nothing while they are well under their limit. */
 const nativeWarning = computed(() => nativeChatsWarning(native.value));
@@ -137,6 +138,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onOutside));
         ><em v-else-if="slots.full" class="slot-flag">{{ t("Full") }}</em
         ><Icon class="slot-caret" name="chevron" :size="10" />
       </button>
+      <span v-if="lowDisk" class="status-item disk-warning" data-disk-warning>{{ t("Low disk space") }}</span>
       <button
         v-if="native && nativeWarning"
         type="button"
@@ -183,6 +185,9 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onOutside));
   color: var(--muted);
   font-size: var(--text-xs);
   line-height: 1.5;
+}
+.disk-warning {
+  color: var(--warn-ink);
 }
 /* Items part by a middle dot hung in the gap; one that would start a wrapped line falls outside and is clipped. */
 .status-line {

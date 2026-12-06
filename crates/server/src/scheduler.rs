@@ -40,6 +40,10 @@ fn default_check_timeout_secs() -> u64 {
     DEFAULT_CHECK_TIMEOUT_SECS
 }
 
+fn default_disk_min_free_gib() -> u64 {
+    20
+}
+
 fn default_reserve() -> u8 {
     20
 }
@@ -69,6 +73,8 @@ pub struct Settings {
     /// reach the brain; tickets stay queued until dispatch resumes.
     #[serde(default)]
     pub paused: bool,
+    #[serde(default = "default_disk_min_free_gib")]
+    pub disk_min_free_gib: u64,
     /// Timeout in seconds for running a command acceptance check (default 900).
     #[serde(default = "default_check_timeout_secs")]
     pub check_timeout_secs: u64,
@@ -93,6 +99,7 @@ impl Default for Settings {
             endpoint_reserve_percent: HashMap::new(),
             endpoint_reserve_amount: HashMap::new(),
             paused: false,
+            disk_min_free_gib: default_disk_min_free_gib(),
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
             brain_window_ms: default_brain_window_ms(),
             native_chat_limit: default_native_chat_limit(),
@@ -198,6 +205,11 @@ pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), 
         return Err(ApiError::bad(format!(
             "check_timeout_secs must be between 1 and {MAX_CHECK_TIMEOUT_SECS}"
         )));
+    }
+    if settings.disk_min_free_gib > 1_000_000 {
+        return Err(ApiError::bad(
+            "Minimum free disk space must be between 0 and 1000000 GiB",
+        ));
     }
     if settings.brain_window_ms > MAX_BRAIN_WINDOW_MS {
         return Err(ApiError::bad(format!(
@@ -342,6 +354,37 @@ pub fn start_error(ticket: TicketId) -> Option<String> {
     })
 }
 
+/// Last disk check before a prepared worker's first message: below the
+/// minimum the ticket goes back to the queue, held for disk space.
+pub(crate) async fn gate_prepared_worker(
+    state: &AppState,
+    mut ticket: Ticket,
+    cwd: &std::path::Path,
+) -> Result<bool, ApiError> {
+    if crate::disk::admit(state, &ticket, &[cwd.to_owned()]).await {
+        return Ok(true);
+    }
+    let _change = CHANGES.lock().await;
+    let Some(current) = db(state, {
+        let id = ticket.id;
+        move |store| store.ticket(id)
+    })
+    .await?
+    else {
+        return Ok(false);
+    };
+    if current.stage == TicketStage::Running && current.session_id == ticket.session_id {
+        ticket = current;
+        ticket.stage = TicketStage::Queued;
+        ticket.updated_at = Utc::now();
+        if let Some(reason) = crate::disk::hold(state, ticket.id) {
+            blocked_map(|all| all.insert(ticket.id, reason.into()));
+        }
+        db(state, move |store| store.update_ticket(&ticket)).await?;
+    }
+    Ok(false)
+}
+
 /// Try a failed start again at the next pass instead of waiting out the
 /// backoff. What the person sees stays until that attempt: the error and its
 /// attempt count are kept, so a second click before it ran changes nothing, a
@@ -362,6 +405,7 @@ pub fn wake() {
 }
 
 pub fn spawn(state: AppState) {
+    crate::disk::spawn(state.clone());
     tokio::spawn(async move {
         loop {
             let next = pass(&state).await;
@@ -492,6 +536,27 @@ async fn start(
     id: TicketId,
     assessed_endpoint: Option<uuid::Uuid>,
 ) -> Result<bool, ApiError> {
+    let Some(before) = db(state, move |store| store.ticket(id)).await? else {
+        return Ok(false);
+    };
+    if before.stage != TicketStage::Queued || before.endpoint_id != assessed_endpoint {
+        return Ok(false);
+    }
+    let dependencies = before.depends_on.clone();
+    if !db(state, move |store| {
+        store.dependencies_delivered(&dependencies)
+    })
+    .await?
+    {
+        return Ok(false);
+    }
+    let paths = crate::disk::worker_paths(state, &before).await?;
+    if !crate::disk::admit(state, &before, &paths).await {
+        if let Some(reason) = crate::disk::hold(state, id) {
+            blocked_map(|all| all.insert(id, reason.into()));
+        }
+        return Ok(false);
+    }
     // Claimed under the ledger's lock, so a cancel or an edit in between
     // either comes first or sees it running.
     let ticket = {
@@ -968,6 +1033,19 @@ struct BrainNotice {
     queued_at: DateTime<Utc>,
     text: String,
     target: Ref,
+}
+
+#[cfg(test)]
+pub fn queued_notices(state: &AppState, brain: SessionId) -> Vec<String> {
+    state
+        .brain_notices
+        .0
+        .lock()
+        .unwrap()
+        .get(&brain)
+        .map_or_else(Vec::new, |notices| {
+            notices.iter().map(|notice| notice.text.clone()).collect()
+        })
 }
 
 pub fn notify_brain(state: &AppState, brain: SessionId, target: Ref, text: String) {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DiskReclaimSettings from "./DiskReclaimSettings.vue";
 import SlotStepper from "./SlotStepper.vue";
 import {
   DEFAULT_NATIVE_CHATS,
@@ -321,6 +322,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           </option>
         </select>
       </label>
+      <DiskReclaimSettings />
       <details>
         <summary class="preference-row">
           <span

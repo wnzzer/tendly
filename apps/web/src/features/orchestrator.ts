@@ -406,6 +406,8 @@ export interface SchedulerSettings {
   /** The most native chat processes that may run at once on this host
    * (default 32). Absent from a server that cannot change it. */
   native_chat_limit?: number;
+  disk_min_free_gib?: number;
+  disk_readings?: { path: string; available_bytes: number | null; low: boolean }[];
   /** Read-only: native chat processes Tendly supervises, and the most it may
    * run at once. The same count a refused start names. Never sent back. */
   native_chats?: NativeChats;
@@ -424,9 +426,9 @@ export interface NativeChats {
    * was, or when a later start got its place. */
   refused_secs_ago?: number | null;
 }
-/** Everything but the read-only parts: sending `native_chats` or `slots_in_use` back is refused. */
+/** Strip scheduler telemetry before saving settings. */
 function settingsToSave(settings: SchedulerSettings): SchedulerSettings {
-  const { native_chats: _, slots_in_use: __, ...rest } = settings;
+  const { native_chats: _, slots_in_use: __, disk_readings: ___, ...rest } = settings;
   return rest;
 }
 export const MAX_WORKER_SLOTS = 16;
@@ -515,11 +517,27 @@ export async function updateSchedulerSettings(update: (current: SchedulerSetting
       ...current.native_chats,
       limit: saved.native_chat_limit ?? current.native_chats.limit,
     };
-    schedulerSettings.value = { ...saved, native_chats: chats, slots_in_use: current.slots_in_use };
+    schedulerSettings.value = {
+      ...saved,
+      native_chats: chats,
+      slots_in_use: current.slots_in_use,
+      disk_readings: current.disk_readings,
+    };
   } finally {
     schedulerSaving.value = false;
   }
 }
+
+export interface DiskArtifact {
+  id: string;
+  path: string;
+  bytes: number;
+}
+
+export const previewDiskReclaim = () => request<DiskArtifact[]>(`${base}/disk/reclaim`);
+/** Large directories Tendly did not make: listed for the person, never removed. */
+export const unmanagedDisk = () => request<string[]>(`${base}/disk/unmanaged`);
+export const reclaimDisk = (ids: string[]) => request<DiskArtifact[]>(`${base}/disk/reclaim`, json("POST", ids));
 
 export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
 export const saveSettings = (settings: SchedulerSettings) =>
@@ -786,6 +804,9 @@ const ATTENTION_STATUS: Record<AttentionKind, { tone: TicketTone; label: string 
 };
 export function ticketStatus(ticket: Ticket): TicketStatus {
   const need = ticketAttention(ticket);
+  const diskHold = ticket.stage === "queued" && ticket.blocked;
+  if (diskHold === "Disk space low, waiting for space" || diskHold === "Cannot read free disk space, waiting for space")
+    return { tone: "wait", label: diskHold, waiting: true, running: false };
   if (workingAfterDelivery(ticket)) {
     return { tone: "run", label: "Working after delivery", waiting: need?.kind === "approval", running: true };
   }

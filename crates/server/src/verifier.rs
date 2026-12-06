@@ -258,6 +258,9 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         return Ok(verifier);
     }
     let worker = worker_of(state, ticket).await?;
+    check_disk(state, ticket, &worker)
+        .await
+        .map_err(str::to_owned)?;
     let endpoint = choose_triage(state, worker.provider).await?;
     launch(
         state,
@@ -269,6 +272,22 @@ async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionI
         None,
     )
     .await
+}
+
+async fn check_disk(
+    state: &AppState,
+    ticket: &Ticket,
+    worker: &Session,
+) -> std::result::Result<(), &'static str> {
+    let mut paths = vec![crate::disk::scratch_base(state)];
+    if let Some(path) = worker.checkout_path.as_ref() {
+        paths.push(path.into());
+    }
+    if crate::disk::admit(state, ticket, &paths).await {
+        Ok(())
+    } else {
+        Err(crate::disk::hold(state, ticket.id).unwrap_or(crate::disk::HOLD))
+    }
 }
 
 async fn launch(
@@ -347,11 +366,30 @@ async fn send(state: &AppState, verifier: SessionId, job: String) {
 }
 
 async fn deliver_to(state: &AppState, verifier: SessionId) {
-    if !crate::agent::live(state, verifier)
-        && let Err(error) = crate::conversations::open(state, verifier).await
-    {
-        tracing::warn!(session = %verifier, "could not start the verifier: {}", error.message);
-        return;
+    if !crate::agent::live(state, verifier) {
+        let ticket = db(state, move |store| {
+            let Some(worker) = store.agent_parent(verifier)? else {
+                return Ok(None);
+            };
+            store.ticket_of_session(worker)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(ticket) = ticket.filter(|t| t.stage == TicketStage::Review) else {
+            queue(|all| all.remove(&verifier));
+            return;
+        };
+        let Ok(worker) = worker_of(state, &ticket).await else {
+            return;
+        };
+        if check_disk(state, &ticket, &worker).await.is_err() {
+            return;
+        }
+        if let Err(error) = crate::conversations::open(state, verifier).await {
+            tracing::warn!(session = %verifier, "could not start the verifier: {}", error.message);
+            return;
+        }
     }
     if !state.chats.get(verifier).is_some_and(|chat| chat.idle()) {
         return;
@@ -653,12 +691,13 @@ fn review_job(
     let asked: Vec<String> = indices.iter().map(|i| format!("[{i}]")).collect();
     (
         format!(
-            "Review ticket {key}: {title}\n\nRead the worker's diff ({bytes} bytes) with tendly_review_diff. For this review, {budget}. Use read-only tools. Check correctness, missing task requirements, safety and obvious regressions.\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
+            "Review ticket {key}: {title}\n\nRead the worker's diff ({bytes} bytes) with tendly_review_diff. For this review, {budget}. Use read-only tools on the checkout. Check correctness, missing task requirements, safety and obvious regressions. {scratch}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
             key = ticket.key,
             title = ticket.title,
             task = ticket.task.trim(),
             conditions = conditions_list(ticket),
             asked = asked.join(", "),
+            scratch = crate::disk::SCRATCH_INSTRUCTION,
         ),
         effort,
     )
@@ -672,10 +711,11 @@ fn triage_job(ticket: &Ticket, index: usize) -> String {
     let ran = condition.run_as.as_deref().unwrap_or(run);
     let left = MAX_RERUNS.saturating_sub(condition.reruns);
     format!(
-        "Triage a failed command on ticket {key}: {title}\n\nCondition [{index}] {label}: Tendly ran `{ran}` in this directory, in the worker's environment, and it failed.\nWhat it printed last:\n{output}\n\nIs this the environment (a tool not on PATH, dependencies not installed, a missing cache or build output) or a real failure of the work? For the environment: prepare it here without changing the code or committing, then call tendly_verdict with condition {index}, verdict environment (and a wrapped equivalent as command if the original cannot work as written); Tendly runs it again and reads the exit code. Reruns left this round: {left}. For a real failure: tendly_verdict with verdict real_failure and your analysis.",
+        "Triage a failed command on ticket {key}: {title}\n\nCondition [{index}] {label}: Tendly ran `{ran}` in this directory, in the worker's environment, and it failed.\nWhat it printed last:\n{output}\n\nIs this the environment (a tool not on PATH, dependencies not installed, a missing cache or build output) or a real failure of the work? For the environment: prepare it here without changing the code or committing, then call tendly_verdict with condition {index}, verdict environment (and a wrapped equivalent as command if the original cannot work as written); Tendly runs it again and reads the exit code. Reruns left this round: {left}. {scratch} For a real failure: tendly_verdict with verdict real_failure and your analysis.",
         key = ticket.key,
         title = ticket.title,
         label = condition.label,
+        scratch = crate::disk::SCRATCH_INSTRUCTION,
         output = condition.output.as_deref().unwrap_or("(nothing)"),
     )
 }
@@ -814,6 +854,35 @@ fn legacy_skipped(condition: &Acceptance) -> bool {
             || (!condition.met
                 && condition.status == AcceptanceStatus::Failed
                 && condition.output.as_deref() == Some("Skipped: no eligible reviewer endpoint")))
+}
+
+pub(crate) async fn retire_scratch(state: &AppState, ticket: TicketId, session: SessionId) {
+    let Some(_dispatch) = ReviewDispatch::claim(ticket) else {
+        return;
+    };
+    let _operations = state.operations.lock().await;
+    if crate::orchestrator::ticket_check_running(ticket)
+        || queue(|all| all.get(&session).is_some_and(|jobs| !jobs.is_empty()))
+    {
+        return;
+    }
+    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket)).await else {
+        return;
+    };
+    let closed = matches!(
+        ticket.stage,
+        TicketStage::Delivered | TicketStage::Cancelled
+    );
+    if !closed && ticket.acceptance.iter().any(is_running_review) {
+        return;
+    }
+    let can_stop = state
+        .chats
+        .get(session)
+        .is_some_and(|chat| chat.idle() && (closed || chat.last_turn_ended().is_some()));
+    if can_stop && let Err(error) = crate::conversations::stop_if_idle(state, session).await {
+        tracing::debug!(%session, message = %error.message, "verifier is still in use");
+    }
 }
 
 pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
@@ -1101,6 +1170,9 @@ async fn dispatch_review(
         Ok(worker) => worker,
         Err(reason) => return unavailable(state, &ticket, &indices, reason).await,
     };
+    if let Err(reason) = check_disk(state, &ticket, &worker).await {
+        return unavailable(state, &ticket, &indices, reason.into()).await;
+    }
     let mut profiles = match db(state, |store| store.list_endpoint_profiles()).await {
         Ok(profiles) => profiles,
         Err(error) => return unavailable(state, &ticket, &indices, error.message).await,
@@ -1407,7 +1479,9 @@ async fn record_review(
                 ReviewOutcome::Waiting { reason, .. } => {
                     let retry = condition.review_retry.get_or_insert_default();
                     retry.round = None;
-                    let new_unavailable = retry.endpoints.is_empty()
+                    let disk_hold = crate::disk::hold(state, current.id) == Some(reason.as_str());
+                    let new_unavailable = !disk_hold
+                        && retry.endpoints.is_empty()
                         && !std::mem::replace(&mut retry.unavailable_notified, true);
                     retry.paused = paused;
                     condition.status = AcceptanceStatus::Pending;
