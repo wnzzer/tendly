@@ -417,13 +417,13 @@ Tendly sent before memory existed.
 
 ### Worker 进展巡检
 
-服务每 120 秒巡检运行中的工单。完成的客户端回复、成功的工具调用、完成的回合、worker 汇报以及 Git HEAD 或工作区变化都可更新最后进展。工单详情显示距上次进展的分钟数。
+服务每 120 秒巡检运行中的工单，以工单进展记录、会话事件和 Git 变化计时。模型流式回复、工具输出、worker 汇报和工作树变化都会更新进展。工单详情显示距上次进展的分钟数。
 
-会话已停或客户端空闲，而记录中的最后一轮仍在运行时，Tendly 将旧回合标为中断，并把一次续做消息放入 worker 的投递队列，请 worker 检查 `git status` 和 `git log`。续做尝试按 worker 会话持久化。尝试后持续无进展达到阈值时，工单显示受阻。等待批准的会话跳过卡住判定。
+默认 20 分钟无进展时显示提醒，40 分钟时自动恢复。工具或命令静默超时，Tendly 中断回合并请原 worker 分段执行、加 timeout 或降低并发后继续。模型回合静默超时，Tendly 先在同端点重启一次。再次卡住时选用符合可用性、额度和保留线要求的备用端点。重启和换端点沿用工单工作树，新 worker 首条消息会带上已有的 `.tendly/progress.md` 预览。
 
-默认 20 分钟无进展、同一命令连续失败 3 次，或独立工作树中至少 50% 的改动路径超出工单 scope，会在「等你处理」显示提示。scope 项按仓库相对路径匹配文件或目录。共享工作区的 Git 变化可更新活性，跑偏判定只使用独立工作树。这些需要决定的提醒会唤醒空闲的大脑，并通过汇报队列提供证据，包括无进展时长、近期事件摘要及 scope 外文件。巡检不会终止 worker。
+每张工单最多两次自动动作，次数跨 worker 和服务重启保留。次数用完、无法恢复或没有合格端点时，工单进入受阻状态，释放 worker 槽位，并向大脑投递一次受阻汇报。工单行和详情显示恢复动作及原因。会话意外断开、账本仍有未结束的回合时，旧回合标为中断并尝试在原 worker 续做一次，也计入工单上限。等待审批、等待工单答复或自动检测、手动停止、暂停派工期间跳过卡住判定。
 
-可通过服务环境变量配置 `TENDLY_WATCHDOG_INTERVAL_SECS`、`TENDLY_WATCHDOG_PROGRESS_SECS`、`TENDLY_WATCHDOG_FAILURES` 和 `TENDLY_WATCHDOG_OUTSIDE_PERCENT`。
+首选项的「超级 agent」区域可调整提醒和恢复阈值，并可关闭自动恢复。同一命令连续失败 3 次，或独立工作树中至少 50% 的改动超出工单 scope，仍会在「等你处理」提示并通知大脑。scope 项按仓库相对路径匹配文件或目录。环境变量 `TENDLY_WATCHDOG_INTERVAL_SECS`、`TENDLY_WATCHDOG_FAILURES` 和 `TENDLY_WATCHDOG_OUTSIDE_PERCENT` 分别设置巡检频率、失败次数和跑偏比例。未保存提醒阈值时沿用 `TENDLY_WATCHDOG_PROGRESS_SECS`。
 
 ## 对象引用与消息回执
 

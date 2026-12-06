@@ -9,7 +9,7 @@ use tendly_domain::{
 
 const REQUIREMENT_COLUMNS: &str =
     "id,brain_session_id,title,goal,priority,status,acceptance,created_at,updated_at";
-const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,risk,forced";
+const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,risk,forced,stall_recoveries";
 
 /// A value stored as its serde name: `"draft"`, not `"\"draft\""`.
 fn name<T: serde::Serialize>(value: &T) -> String {
@@ -67,6 +67,7 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         review: row.get(25)?,
         kind: row.get(26)?,
         follow_up_to: row.get::<_, Option<String>>(27)?.map(uuid).transpose()?,
+        stall_recoveries: from_json(row.get(30)?)?,
         workspace_id: uuid(row.get(10)?)?,
         isolated: row.get::<_, i64>(11)? != 0,
         scope: from_json(row.get(12)?)?,
@@ -115,7 +116,7 @@ fn conditions_before(connection: &Connection, target: &Ref) -> Result<Vec<Accept
 
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)"),
+        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)"),
         params![
             ticket.id.to_string(),
             ticket.requirement_id.to_string(),
@@ -147,6 +148,7 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             ticket.follow_up_to.map(|id| id.to_string()),
             ticket.risk_record.as_ref().map(json),
             ticket.forced.as_ref().map(json),
+            json(&ticket.stall_recoveries),
             position,
         ],
     )?;
@@ -159,6 +161,58 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
 }
 
 impl Store {
+    /// Claim an attempt before touching the native process. The budget belongs
+    /// to the ticket and survives replacing its worker or restarting Tendly.
+    pub fn claim_stall_recovery(
+        &self,
+        ticket: TicketId,
+        attempt: &tendly_domain::StallRecovery,
+    ) -> Result<bool> {
+        let conn = self.connection.lock().expect("sqlite lock");
+        Ok(conn.execute(
+            "UPDATE tickets SET stall_recoveries=json_insert(stall_recoveries, '$[#]', json(?3))
+             WHERE id=?1 AND session_id=?2 AND stage='running' AND stall IS NULL
+               AND json_array_length(stall_recoveries)<2",
+            params![
+                ticket.to_string(),
+                attempt.session_id.to_string(),
+                json(attempt)
+            ],
+        )? == 1)
+    }
+
+    /// A final watchdog stall and its one decision report must survive together.
+    pub fn block_stalled_worker(
+        &self,
+        ticket: TicketId,
+        stall: &tendly_domain::Stall,
+    ) -> Result<bool> {
+        let mut conn = self.connection.lock().expect("sqlite lock");
+        let tx = conn.transaction()?;
+        let session = stall.session_id.to_string();
+        let at = stall.since.to_rfc3339();
+        if tx.execute(
+            "UPDATE tickets SET stall=?3, updated_at=?4
+             WHERE id=?1 AND session_id=?2 AND stage='running' AND stall IS NULL",
+            params![ticket.to_string(), session, json(stall), at],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO agent_reports (session_id,state,summary,detail,created_at)
+             VALUES (?1,'blocked',?2,?3,?4)",
+            params![
+                session,
+                format!("{WATCHDOG_NOTICE_PREFIX}{}", stall.reason),
+                stall.detail,
+                at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// A requirement and its tickets, together or not at all.
     pub fn create_plan(&self, requirement: &Requirement, tickets: &[Ticket]) -> Result<()> {
         let mut connection = self.connection.lock().expect("sqlite lock");

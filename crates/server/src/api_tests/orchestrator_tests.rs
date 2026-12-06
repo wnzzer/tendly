@@ -4046,9 +4046,15 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
                 json!({"type":"turn", "id": format!("dangling-{attempt}"), "status":"running"}),
             )
             .unwrap();
-        crate::worker_watchdog::sweep(&f.state, chrono::Duration::zero(), 3, 50)
-            .await
-            .unwrap();
+        crate::worker_watchdog::sweep(
+            &f.state,
+            chrono::Duration::zero(),
+            chrono::Duration::zero(),
+            3,
+            50,
+        )
+        .await
+        .unwrap();
         if attempt == 0 {
             crate::conversations::drain_agent_queue(&f.state).await;
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -4060,9 +4066,15 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
             .unwrap();
         }
     }
-    crate::worker_watchdog::sweep(&f.state, chrono::Duration::zero(), 3, 50)
-        .await
-        .unwrap();
+    crate::worker_watchdog::sweep(
+        &f.state,
+        chrono::Duration::zero(),
+        chrono::Duration::zero(),
+        3,
+        50,
+    )
+    .await
+    .unwrap();
     let events = f.state.store.conversation(worker).unwrap().events;
     let resume = events
         .iter()
@@ -4086,10 +4098,339 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
     );
     let view = view_of(&f, &requirement).await;
     assert_eq!(
-        view["tickets"][0]["watchdog_warning"],
+        view["tickets"][0]["stall"]["reason"],
         "Worker blocked after automatic resume"
     );
     wait_told(&f, brain, "Worker blocked after automatic resume").await;
+}
+
+#[tokio::test]
+async fn watchdog_does_not_reopen_a_worker_stopped_after_queuing_a_resume() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, worker) = watchdog_worker(&f, &token).await;
+    stop_idle(&f, worker).await;
+    f.state
+        .store
+        .append_conversation_event(
+            worker,
+            json!({"type":"turn", "id":"dangling", "status":"running"}),
+        )
+        .unwrap();
+    scan_watchdog_at(&f, chrono::Utc::now()).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["stall_recoveries"][0]["action"],
+        "resume_interrupted"
+    );
+    let (status, body) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/stop"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crate::conversations::drain_agent_queue(&f.state).await;
+    crate::conversations::drain_agent_queue(&f.state).await;
+    assert!(!crate::agent::live(&f.state, worker));
+    f.state.chats.shutdown().await;
+}
+
+async fn scan_watchdog_at(f: &Fixture, now: chrono::DateTime<chrono::Utc>) {
+    crate::worker_watchdog::sweep_at(
+        &f.state,
+        chrono::Duration::minutes(20),
+        chrono::Duration::minutes(40),
+        3,
+        50,
+        now,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn watchdog_restarts_a_silent_request_then_switches_and_blocks_only_once() {
+    let (f, brain, token, first, second) = stall_fixture().await;
+    let mut work = ticket(&f, "A", &[], "code");
+    work["task"] = json!("SIMULATE_STALL_BEFORE_TURN");
+    work["endpoint_id"] = first["id"].clone();
+    work["isolated"] = json!(true);
+    let (requirement, _) = approved(&f, &token, json!([work])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let original = &view["tickets"][0];
+    let worker: Uuid = original["session_id"].as_str().unwrap().parse().unwrap();
+    let checkout = PathBuf::from(original["checkout_path"].as_str().unwrap());
+    std::fs::create_dir_all(checkout.join(".tendly")).unwrap();
+    std::fs::write(
+        checkout.join(".tendly/progress.md"),
+        "Verified an unfinished change.",
+    )
+    .unwrap();
+
+    let now = chrono::Utc::now();
+    scan_watchdog_at(&f, now + chrono::Duration::minutes(19)).await;
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["watchdog_warning"].is_null());
+    scan_watchdog_at(&f, now + chrono::Duration::minutes(21)).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["watchdog_warning"],
+        "Possibly stuck (no recent progress)"
+    );
+    assert_eq!(view["tickets"][0]["session_id"], worker.to_string());
+    assert!(
+        !f.state
+            .store
+            .brains_with_pending_decisions()
+            .unwrap()
+            .contains(&brain)
+    );
+
+    for (index, (endpoint, action)) in [(&first, "restart"), (&second, "switch_endpoint")]
+        .into_iter()
+        .enumerate()
+    {
+        scan_watchdog_at(&f, chrono::Utc::now() + chrono::Duration::minutes(41)).await;
+        let view = view_of(&f, &requirement).await;
+        let current = &view["tickets"][0];
+        assert_eq!(current["endpoint_id"], endpoint["id"]);
+        assert_eq!(current["checkout_path"], original["checkout_path"]);
+        assert_eq!(current["checkout_branch"], original["checkout_branch"]);
+        assert_eq!(current["stall_recoveries"][index]["action"], action);
+        assert_eq!(current["restarts"][index]["by"], "watchdog");
+        let current_worker: Uuid = current["session_id"].as_str().unwrap().parse().unwrap();
+        assert_ne!(current_worker, worker);
+        let events = f.state.store.conversation(current_worker).unwrap().events;
+        assert!(events.iter().any(|event| {
+            event["role"] == "user"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Verified an unfinished change."))
+        }));
+    }
+
+    for _ in 0..2 {
+        scan_watchdog_at(&f, chrono::Utc::now() + chrono::Duration::minutes(41)).await;
+    }
+    let view = view_of(&f, &requirement).await;
+    let blocked = &view["tickets"][0];
+    assert_eq!(blocked["stall"]["kind"], "no_progress");
+    assert_eq!(blocked["stall_recoveries"].as_array().unwrap().len(), 2);
+    let current_worker = blocked["session_id"].as_str().unwrap().parse().unwrap();
+    assert!(!crate::agent::live(&f.state, current_worker));
+    assert_eq!(
+        f.state
+            .store
+            .reports(current_worker, 10)
+            .unwrap()
+            .iter()
+            .filter(|report| report.state == ReportState::Blocked)
+            .count(),
+        1
+    );
+    wait_told(
+        &f,
+        brain,
+        "Worker still has no progress after two automatic recovery attempts",
+    )
+    .await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn watchdog_leaves_a_streaming_tool_running_then_interrupts_and_continues_in_place() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, worker) =
+        start_stalled_fixture_worker(&f, &token, "SIMULATE_STALL_TOOL").await;
+    wait_event(&f, worker, "tool", Some("running")).await;
+    let now = chrono::Utc::now();
+    f.state
+        .store
+        .append_conversation_event(
+            worker,
+            json!({
+                "type":"tool", "id":"fixture-stalled-tool", "name":"Command", "status":"running",
+                "text":"more output", "recorded_at": now + chrono::Duration::minutes(40),
+            }),
+        )
+        .unwrap();
+    scan_watchdog_at(&f, now + chrono::Duration::minutes(41)).await;
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["watchdog_warning"].is_null());
+    assert!(view["tickets"][0]["stall_recoveries"].is_null());
+
+    scan_watchdog_at(&f, now + chrono::Duration::minutes(81)).await;
+    wait_event(&f, worker, "turn", Some("interrupted")).await;
+    wait_for_worker_idle(&f, worker).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["session_id"], worker.to_string());
+    assert_eq!(
+        view["tickets"][0]["stall_recoveries"][0]["action"],
+        "interrupt_tool"
+    );
+    let events = f.state.store.conversation(worker).unwrap().events;
+    assert!(events.iter().any(|event| {
+        event["role"] == "user"
+            && event["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("add a timeout, or reduce concurrency"))
+    }));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn watchdog_can_be_disabled_and_blocks_when_no_alternate_endpoint_is_eligible() {
+    let (f, _, token, first, second) = stall_fixture().await;
+    let mut work = ticket(&f, "A", &[], "code");
+    work["task"] = json!("SIMULATE_STALL");
+    work["endpoint_id"] = first["id"].clone();
+    let (requirement, _) = approved(&f, &token, json!([work])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("running")).await;
+
+    let mut settings = crate::scheduler::settings(&f.state);
+    settings.watchdog_auto_recovery = false;
+    crate::scheduler::save_settings(&f.state, &settings)
+        .await
+        .unwrap();
+    let expired = || chrono::Utc::now() + chrono::Duration::minutes(41);
+    scan_watchdog_at(&f, expired()).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["session_id"], worker.to_string());
+    assert_eq!(
+        view["tickets"][0]["watchdog_warning"],
+        "Possibly stuck (no recent progress)"
+    );
+    assert!(view["tickets"][0]["stall_recoveries"].is_null());
+
+    settings.watchdog_auto_recovery = true;
+    crate::scheduler::save_settings(&f.state, &settings)
+        .await
+        .unwrap();
+    scan_watchdog_at(&f, expired()).await;
+    let view = view_of(&f, &requirement).await;
+    let restarted: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(restarted, worker);
+    wait_event(&f, restarted, "turn", Some("running")).await;
+    let spare = second["id"].as_str().unwrap().parse().unwrap();
+    crate::stall::hold(
+        spare,
+        tendly_domain::StallKind::RateLimit,
+        "fixture rate limit".into(),
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    );
+    scan_watchdog_at(&f, expired()).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["stall"]["reason"],
+        "No eligible alternate endpoint for the stalled worker"
+    );
+    assert_eq!(
+        view["tickets"][0]["stall_recoveries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    crate::stall::release(spare);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn watchdog_spares_an_approval_a_report_check_and_a_manually_stopped_worker() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, worker) = start_stalled_fixture_worker(&f, &token, "SIMULATE_APPROVAL").await;
+    wait_event(&f, worker, "approval", None).await;
+    let expired = || chrono::Utc::now() + chrono::Duration::hours(2);
+    scan_watchdog_at(&f, expired()).await;
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["stall_recoveries"].is_null());
+    assert!(view["tickets"][0]["watchdog_warning"].is_null());
+
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/conversation/interrupt"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_event(&f, worker, "turn", Some("interrupted")).await;
+    wait_for_worker_idle(&f, worker).await;
+    let message = json!({
+        "state":"waiting", "summary":"Waiting for a Git ref",
+        "question":"Is the Git ref available?",
+        "check":{"run":"git rev-parse refs/heads/for-watchdog-test","every_seconds":30,"timeout_minutes":10},
+    });
+    let token = token_of(&f, worker);
+    let report = agent_call(&f, &token, "tendly_report", message).await;
+    assert_ne!(report["isError"], true, "{report}");
+    crate::conversations::say(&f.state, worker, "WAIT".into())
+        .await
+        .unwrap();
+    scan_watchdog_at(&f, expired()).await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["last_report"]["ask"]["check"]["status"],
+        "watching"
+    );
+    assert!(view["tickets"][0]["stall_recoveries"].is_null());
+    assert!(view["tickets"][0]["watchdog_warning"].is_null());
+
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/stop"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // A later report must not make the stopped turn look recoverable.
+    f.state
+        .store
+        .add_report(
+            worker,
+            NewReport {
+                state: ReportState::Progress,
+                summary: "Latest report",
+                detail: None,
+                question: None,
+            },
+        )
+        .unwrap();
+    scan_watchdog_at(&f, expired()).await;
+    let view = view_of(&f, &requirement).await;
+    assert!(!crate::agent::live(&f.state, worker));
+    assert!(view["tickets"][0]["stall_recoveries"].is_null());
+    assert!(view["tickets"][0]["watchdog_warning"].is_null());
+    f.state.chats.shutdown().await;
+}
+
+async fn start_stalled_fixture_worker(f: &Fixture, token: &str, task: &str) -> (String, Uuid) {
+    let mut work = ticket(f, "A", &[], "code");
+    work["task"] = json!(task);
+    let (requirement, _) = approved(f, token, json!([work])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(f, &requirement).await;
+    let worker = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (requirement, worker)
 }
 
 /// Pause or resume dispatch, as the drawer's menu does.
@@ -4128,14 +4469,19 @@ async fn paused_dispatch_starts_no_worker_resume_or_implied_brain_start_until_re
         )
         .unwrap();
     set_paused(&f, true).await;
-    crate::worker_watchdog::sweep(&f.state, chrono::Duration::zero(), 3, 50)
-        .await
-        .unwrap();
+    crate::worker_watchdog::sweep(
+        &f.state,
+        chrono::Duration::zero(),
+        chrono::Duration::zero(),
+        3,
+        50,
+    )
+    .await
+    .unwrap();
     for _ in 0..3 {
         crate::scheduler::pass(&f.state).await;
     }
-    // The resume waits in the queue, saying why; the native conversation is
-    // not reopened.
+    // A paused watchdog leaves the worker and its queue alone.
     assert!(!crate::agent::live(&f.state, worker));
     assert_eq!(crate::agent_sessions::activity(&f.state, worker), "stopped");
     let (code, queued) = call(
@@ -4146,14 +4492,7 @@ async fn paused_dispatch_starts_no_worker_resume_or_implied_brain_start_until_re
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{queued}");
-    assert_eq!(queued["held"], crate::scheduler::PAUSED_START, "{queued}");
-    assert!(
-        queued["text"]
-            .as_str()
-            .unwrap()
-            .contains("Your turn was interrupted."),
-        "{queued}"
-    );
+    assert_eq!(queued, Value::Null);
 
     // Opening the stopped super agent's page implies a start: declined while
     // paused. The person's explicit start is not.
@@ -4187,6 +4526,15 @@ async fn paused_dispatch_starts_no_worker_resume_or_implied_brain_start_until_re
 
     // Resumed, the next pass handles the queue as usual.
     set_paused(&f, false).await;
+    crate::worker_watchdog::sweep(
+        &f.state,
+        chrono::Duration::zero(),
+        chrono::Duration::zero(),
+        3,
+        50,
+    )
+    .await
+    .unwrap();
     crate::scheduler::pass(&f.state).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while crate::agent_sessions::activity(&f.state, worker) != "idle" {
@@ -4265,7 +4613,13 @@ async fn watchdog_reports_stale_progress_and_scope_drift_but_accepts_normal_prog
     let (f, brain, token, _, _) = stall_fixture().await;
     let (requirement, worker) = watchdog_worker(&f, &token).await;
     let scan = |seconds| {
-        crate::worker_watchdog::sweep(&f.state, chrono::Duration::seconds(seconds), 3, 50)
+        crate::worker_watchdog::sweep(
+            &f.state,
+            chrono::Duration::seconds(seconds),
+            chrono::Duration::hours(1),
+            3,
+            50,
+        )
     };
     scan(1200).await.unwrap();
     let view = view_of(&f, &requirement).await;
@@ -4273,7 +4627,11 @@ async fn watchdog_reports_stale_progress_and_scope_drift_but_accepts_normal_prog
     assert!(view["tickets"][0]["last_progress_at"].is_string());
 
     scan(0).await.unwrap();
-    wait_told(&f, brain, "Possibly stuck (no recent progress)").await;
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["watchdog_warning"],
+        "Possibly stuck (no recent progress)"
+    );
     let checkout = PathBuf::from(
         f.state
             .store

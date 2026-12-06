@@ -184,7 +184,7 @@ pub(crate) async fn resume_hanging(
         None => crate::root(state, ticket.workspace_id).await.ok(),
     };
     let handoff = crate::progress_notes::load_handoff(state, ticket.id, directory).await;
-    agent_queue::enqueue_locked(state, id, content.to_owned(), &handoff).await?;
+    agent_queue::enqueue_locked(state, id, content.to_owned(), true, Some(&handoff)).await?;
     persist(
         state,
         id,
@@ -192,6 +192,54 @@ pub(crate) async fn resume_hanging(
     )
     .await?;
     Ok(())
+}
+
+/// The explicit Stop route holds operations, so a watchdog cannot recover
+/// the dangling turn left by a client which shut down without ending it.
+pub(crate) async fn record_worker_manual_stop(state: &AppState, id: SessionId) -> Result<()> {
+    let page = db(state, move |store| {
+        if store.ticket_of_session(id)?.is_some() {
+            return store.conversation_page(id, None, 1).map(Some);
+        }
+        Ok(None)
+    })
+    .await?;
+    let Some(page) = page else {
+        return Ok(());
+    };
+    agent_queue::prevent_reopen_locked(state, id)?;
+    if let Some(turn) = page
+        .events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "turn")
+        && turn["status"] == "running"
+    {
+        persist(
+            state,
+            id,
+            json!({"type":"turn","id":turn["id"],"status":"interrupted"}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Called with operations held, after the watchdog rechecks the active turn.
+pub(crate) async fn interrupt_and_continue(
+    state: &AppState,
+    id: SessionId,
+    content: &str,
+) -> Result<()> {
+    let Some(runtime) = state
+        .chats
+        .get(id)
+        .filter(|runtime| runtime.activity() == "working")
+    else {
+        return Ok(());
+    };
+    runtime.send(json!({"type":"interrupt"})).await?;
+    agent_queue::enqueue_locked(state, id, content.to_owned(), false, None).await
 }
 
 async fn send_message(

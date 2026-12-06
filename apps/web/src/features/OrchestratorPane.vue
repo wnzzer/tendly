@@ -80,6 +80,7 @@ import {
   swapDefault,
   swapDestinations,
   requirementCancellable,
+  recoveryText,
   isWorking,
   ticketOrder,
   ticketBranches,
@@ -788,14 +789,15 @@ function rowHint(ticket: Ticket) {
   return (
     cancelledNote(ticket) ||
     ticket.held_endpoint?.reason ||
-    oneLine(ticket.start_error || need?.text) ||
+    oneLine(ticket.start_error || (ticket.stall?.kind === "no_progress" ? t(ticket.stall.reason) : need?.text)) ||
     afterOf(ticket)
   );
 }
 /** The one line under a row: why it is held up, what it asks, what it waits on; not only in a hover. */
 function rowNote(ticket: Ticket) {
   if (ticket.stage === "review" && ticket.approvals?.length) return t("Accept after the pending approval is decided");
-  return rowHint(ticket);
+  const recovery = ticket.stall_recoveries?.at(-1);
+  return [rowHint(ticket), recovery && recoveryText(recovery, t)].filter(Boolean).join(" · ");
 }
 
 /** A row's second line: its state, then client, endpoint, model and depth. */

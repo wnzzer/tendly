@@ -449,6 +449,10 @@ impl Store {
         )?;
         migrate_session_stop_reason(&tx)?;
         migrate_columns(&tx, include_str!("../../../migrations/0042_risk_tiers.sql"))?;
+        migrate_columns(
+            &tx,
+            include_str!("../../../migrations/0043_stall_recovery.sql"),
+        )?;
         tx.execute_batch(PROGRESS_NOTES_SQL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;

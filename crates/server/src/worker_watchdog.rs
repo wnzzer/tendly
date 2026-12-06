@@ -4,46 +4,35 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path, time::Duration};
-use tendly_domain::{ReportState, Session, SessionId, Ticket, TicketStage};
+use tendly_domain::{
+    AgentReport, EndpointProfile, ReportState, Session, SessionId, Stall, StallKind, StallRecovery,
+    StallRecoveryAction, Ticket, TicketStage,
+};
 use tendly_persistence::NewReport;
 
 pub use tendly_persistence::WATCHDOG_NOTICE_PREFIX as NOTICE;
+const TOOL_CONTINUE: &str = "Tendly watchdog: Your previous tool or command timed out and the turn was interrupted. Break the work into smaller steps, add a timeout, or reduce concurrency, then continue.";
+const NO_PROGRESS: &str = "Possibly stuck (no recent progress)";
+const MAX_ATTEMPTS: usize = 2;
+pub const MAX_THRESHOLD_SECS: u64 = 604800;
 const CONTINUE: &str = "Tendly watchdog: Your turn was interrupted. Check git status and git log, then continue from where you left off.";
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Observation {
     pub last_progress: Option<DateTime<Utc>>,
     pub warning: Option<String>,
     fingerprint: Option<u64>,
     resumed: Option<DateTime<Utc>>,
+    suspended: bool,
+    grace_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) async fn latest_worker_report(
     state: &AppState,
     session: SessionId,
 ) -> Result<Option<tendly_domain::AgentReport>> {
-    let latest = db(state, move |store| store.reports(session, 1))
-        .await?
-        .pop();
-    worker_report(state, session, latest).await
-}
-
-async fn worker_report(
-    state: &AppState,
-    session: SessionId,
-    latest: Option<tendly_domain::AgentReport>,
-) -> Result<Option<tendly_domain::AgentReport>> {
-    if !latest
-        .as_ref()
-        .is_some_and(|report| report.summary.starts_with(NOTICE))
-    {
-        return Ok(latest);
-    }
-    Ok(db(state, move |store| store.reports(session, 20))
-        .await?
-        .into_iter()
-        .rev()
-        .find(|report| !report.summary.starts_with(NOTICE)))
+    db(state, move |store| store.latest_worker_report(session)).await
 }
 
 fn path(state: &AppState, session: SessionId) -> std::path::PathBuf {
@@ -75,13 +64,25 @@ async fn save(state: &AppState, session: SessionId, sample: &Observation) -> Res
         .map_err(crate::ApiError::internal)
 }
 
-// Persist the attempt before dispatch. A crash after dispatch cannot replay it.
+// The conversation holds operations while claiming and queueing a dangling resume.
 pub(crate) async fn claim_resume(state: &AppState, session: SessionId) -> Result<bool> {
     let mut sample = observation(state, session).await;
-    if sample.resumed.is_some() {
+    if sample.resumed.is_some() || crate::scheduler::dispatch_paused(state) {
         return Ok(false);
     }
-    sample.resumed = Some(Utc::now());
+    let Some(ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
+        return Ok(false);
+    };
+    let attempt = StallRecovery {
+        action: StallRecoveryAction::ResumeInterrupted,
+        reason: "The worker's previous turn ended unexpectedly".into(),
+        at: Utc::now(),
+        session_id: session,
+    };
+    if !claim(state, &ticket, &attempt).await? {
+        return Ok(false);
+    }
+    sample.resumed = Some(attempt.at);
     save(state, session, &sample).await?;
     Ok(true)
 }
@@ -90,19 +91,32 @@ fn config(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|text| text.parse().ok())
-        .filter(|value| (1..=604800).contains(value))
+        .filter(|value| (1..=MAX_THRESHOLD_SECS).contains(value))
         .unwrap_or(default)
+}
+
+pub fn default_warning_secs() -> u64 {
+    config("TENDLY_WATCHDOG_PROGRESS_SECS", 1200).min(MAX_THRESHOLD_SECS - 1)
+}
+
+pub fn default_recovery_secs() -> u64 {
+    2400.max(default_warning_secs() + 1)
+}
+
+pub fn default_auto_recovery() -> bool {
+    true
 }
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         let interval = Duration::from_secs(config("TENDLY_WATCHDOG_INTERVAL_SECS", 120));
-        let threshold =
-            chrono::Duration::seconds(config("TENDLY_WATCHDOG_PROGRESS_SECS", 1200) as i64);
         let repeats = config("TENDLY_WATCHDOG_FAILURES", 3) as usize;
         let outside_percent = config("TENDLY_WATCHDOG_OUTSIDE_PERCENT", 50).min(100) as usize;
         loop {
-            if let Err(error) = sweep(&state, threshold, repeats, outside_percent).await {
+            let settings = crate::scheduler::settings(&state);
+            let warning = chrono::Duration::seconds(settings.watchdog_warning_secs as i64);
+            let recovery = chrono::Duration::seconds(settings.watchdog_recovery_secs as i64);
+            if let Err(error) = sweep(&state, warning, recovery, repeats, outside_percent).await {
                 tracing::warn!("worker watchdog: {}", error.message);
             }
             tokio::time::sleep(interval).await;
@@ -113,18 +127,52 @@ pub fn spawn(state: AppState) {
 pub(crate) async fn sweep(
     state: &AppState,
     threshold: chrono::Duration,
+    recovery: chrono::Duration,
     repeats: usize,
     outside_percent: usize,
 ) -> Result<()> {
+    sweep_at(
+        state,
+        threshold,
+        recovery,
+        repeats,
+        outside_percent,
+        Utc::now(),
+    )
+    .await
+}
+
+pub(crate) async fn sweep_at(
+    state: &AppState,
+    threshold: chrono::Duration,
+    recovery: chrono::Duration,
+    repeats: usize,
+    outside_percent: usize,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let scan = Scan {
+        threshold,
+        recovery,
+        repeats,
+        outside_percent,
+        now,
+    };
     for ticket in db(state, |store| store.tickets_in_stage(TicketStage::Running)).await? {
         if let Some(session) = ticket.session_id.filter(|_| ticket.stall.is_none())
-            && let Err(error) =
-                inspect(state, &ticket, session, threshold, repeats, outside_percent).await
+            && let Err(error) = inspect(state, &ticket, session, &scan).await
         {
             tracing::warn!(%session, "worker watchdog: {}", error.message);
         }
     }
     Ok(())
+}
+
+struct Scan {
+    threshold: chrono::Duration,
+    recovery: chrono::Duration,
+    repeats: usize,
+    outside_percent: usize,
+    now: DateTime<Utc>,
 }
 
 async fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -271,11 +319,16 @@ fn repeated_failure(events: &[Value], limit: usize) -> bool {
 }
 
 fn progress_event(event: &Value) -> bool {
-    (event["type"] == "message" && event["role"] == "assistant" && event["delta"] != true)
-        || (event["type"] == "tool"
-            && event["status"] == "completed"
-            && event["background"] != true)
-        || (event["type"] == "turn" && event["status"] == "completed")
+    match event["type"].as_str() {
+        Some("message") => true,
+        Some("tool") => event["background"] != true,
+        Some("turn" | "approval" | "approval_resolved") => true,
+        _ => false,
+    }
+}
+
+fn event_time(event: &Value) -> Option<DateTime<Utc>> {
+    event["recorded_at"].as_str()?.parse().ok()
 }
 
 fn warning(wait: i64, threshold: i64, repeated: bool, outside: &[&str]) -> Option<&'static str> {
@@ -284,47 +337,63 @@ fn warning(wait: i64, threshold: i64, repeated: bool, outside: &[&str]) -> Optio
     } else if repeated {
         Some("Possibly stuck (same command keeps failing)")
     } else if wait >= threshold {
-        Some("Possibly stuck (no recent progress)")
+        Some(NO_PROGRESS)
     } else {
         None
     }
 }
 
-async fn inspect(
+async fn recent_events(state: &AppState, session: SessionId) -> Result<Vec<Value>> {
+    Ok(db(state, move |store| {
+        store.conversation_page(session, None, 200)
+    })
+    .await?
+    .events)
+}
+
+async fn waiting(
     state: &AppState,
-    ticket: &Ticket,
-    session: SessionId,
-    threshold: chrono::Duration,
-    repeats: usize,
-    outside_percent: usize,
-) -> Result<()> {
+    report: Option<&AgentReport>,
+) -> Result<(bool, Option<DateTime<Utc>>)> {
+    let Some(report) = report else {
+        return Ok((false, None));
+    };
+    if report.state != ReportState::Waiting {
+        return Ok((
+            matches!(report.state, ReportState::Blocked | ReportState::Failed),
+            None,
+        ));
+    }
+    let id = report.id;
+    let answer = db(state, move |store| store.report_ask(id))
+        .await?
+        .and_then(|ask| ask.answer.map(|answer| answer.at));
+    Ok((answer.is_none(), answer))
+}
+
+fn current_ticket(ticket: &Ticket, session: SessionId) -> bool {
+    ticket.session_id == Some(session)
+        && ticket.stage == TicketStage::Running
+        && ticket.stall.is_none()
+}
+
+async fn inspect(state: &AppState, ticket: &Ticket, session: SessionId, scan: &Scan) -> Result<()> {
     let Some(worker) = db(state, move |store| store.get_session(session)).await? else {
         return Ok(());
     };
     let git = changes(state, &worker, ticket.isolated).await;
-    let events = db(state, move |store| {
-        store.conversation_page(session, None, 200)
-    })
-    .await?
-    .events;
-    let report = db(state, move |store| store.reports(session, 1))
-        .await?
-        .pop();
-    let worker_report = worker_report(state, session, report.clone()).await?;
+    let events = recent_events(state, session).await?;
+    let report = latest_worker_report(state, session).await?;
+    let (waiting, answered_at) = waiting(state, report.as_ref()).await?;
     let mut sample = observation(state, session).await;
-    let now = Utc::now();
+    let now = scan.now;
     let mut progress = sample.last_progress.unwrap_or(worker.created_at);
-    for event in events.iter().filter(|event| progress_event(event)) {
-        if let Some(at) = event["recorded_at"]
-            .as_str()
-            .and_then(|text| text.parse().ok())
-        {
-            progress = progress.max(at);
-        }
-    }
-    if let Some(report) = &worker_report {
-        progress = progress.max(report.created_at);
-    }
+    progress = events
+        .iter()
+        .filter(|event| progress_event(event))
+        .filter_map(event_time)
+        .chain(report.as_ref().map(|report| report.created_at))
+        .fold(progress, DateTime::max);
     let mut outside = Vec::new();
     if let Some((fingerprint, files)) = &git {
         if sample.fingerprint.is_some_and(|old| old != *fingerprint) {
@@ -332,64 +401,71 @@ async fn inspect(
         }
         sample.fingerprint = Some(*fingerprint);
         if ticket.isolated {
-            outside = outside_scope(files, &ticket.scope, outside_percent);
+            outside = outside_scope(files, &ticket.scope, scan.outside_percent);
         }
     }
     sample.last_progress = Some(progress);
 
-    let _change = crate::orchestrator::CHANGES.lock().await;
-    let Some(_) = db(state, move |store| store.ticket_of_session(session))
-        .await?
-        .filter(|current| {
-            current.id == ticket.id
-                && current.stage == TicketStage::Running
-                && current.stall.is_none()
-        })
-    else {
-        return Ok(());
-    };
-    let turn = events.iter().rev().find(|event| event["type"] == "turn");
     let activity = crate::agent_sessions::activity(state, session);
-    let hanging = matches!(activity, "stopped" | "idle")
-        && turn.is_some_and(|turn| turn["status"] == "running");
-    if hanging
+    let turn = events.iter().rev().find(|event| event["type"] == "turn");
+    let running_turn = turn.filter(|turn| turn["status"] == "running");
+    let hanging = matches!(activity, "stopped" | "idle") && running_turn.is_some();
+    let limits = crate::scheduler::settings(state);
+    let suspended = waiting
+        || limits.paused
+        || activity == "waiting_for_approval"
+        || (activity == "stopped" && !hanging);
+    if sample.suspended && !suspended {
+        sample.grace_at = Some(now);
+    }
+    sample.suspended = suspended;
+    if suspended {
+        sample.warning = None;
+        return save(state, session, &sample).await;
+    }
+    let latest_attempt = ticket
+        .stall_recoveries
+        .last()
+        .filter(|attempt| attempt.session_id == session);
+    let wait = now
+        - sample
+            .grace_at
+            .into_iter()
+            .chain(answered_at)
+            .chain(latest_attempt.map(|attempt| attempt.at))
+            .chain(sample.resumed)
+            .fold(progress, DateTime::max);
+    let guard = RecoveryGuard {
+        session,
+        seq: events.last().and_then(|event| event["seq"].as_u64()),
+        report: report.as_ref().map(|report| report.id),
+        activity,
+    };
+
+    if limits.watchdog_auto_recovery
+        && hanging
         && sample.resumed.is_none()
-        && let Some(seq) = turn.and_then(|turn| turn["seq"].as_u64())
+        && ticket.stall_recoveries.is_empty()
+        && let Some(seq) = running_turn.and_then(|turn| turn["seq"].as_u64())
     {
         sample.warning = None;
         save(state, session, &sample).await?;
-        drop(_change);
+        let _pass = crate::scheduler::PASS.lock().await;
         return crate::conversations::resume_hanging(state, session, seq, CONTINUE).await;
     }
 
-    let wait = now.signed_duration_since(progress);
-    let blocked = sample
-        .resumed
-        .is_some_and(|at| now - at >= threshold && (hanging || progress <= at))
-        && activity != "waiting_for_approval";
-    let reason = if blocked {
-        Some("Worker blocked after automatic resume")
-    } else if hanging
-        || activity == "waiting_for_approval"
-        || sample
-            .resumed
-            .is_some_and(|at| progress <= at && now - at < threshold)
-        || worker_report.as_ref().is_some_and(|report| {
-            matches!(
-                report.state,
-                ReportState::Waiting | ReportState::Blocked | ReportState::Failed
-            )
-        })
+    if limits.watchdog_auto_recovery && wait >= scan.recovery && (activity == "working" || hanging)
     {
-        None
-    } else {
-        warning(
-            wait.num_seconds(),
-            threshold.num_seconds(),
-            repeated_failure(&events, repeats),
-            &outside,
-        )
-    };
+        sample.warning = None;
+        save(state, session, &sample).await?;
+        return recover(state, ticket, guard, running_turn).await;
+    }
+    let reason = warning(
+        wait.num_seconds(),
+        scan.threshold.num_seconds(),
+        repeated_failure(&events, scan.repeats),
+        &outside,
+    );
     if let Some(reason) = reason.filter(|reason| sample.warning.as_deref() != Some(*reason)) {
         let summary = format!("{NOTICE}{reason}");
         let recent = events
@@ -397,7 +473,6 @@ async fn inspect(
             .rev()
             .take(5)
             .map(|event| {
-                // Summarize structure without copying command output or prompts.
                 format!(
                     "{} {} {}",
                     event["type"].as_str().unwrap_or_default(),
@@ -424,31 +499,316 @@ async fn inspect(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let already_reported = report
-            .as_ref()
-            .is_some_and(|report| report.summary == summary && report.created_at >= progress);
-        if !already_reported {
+        let _change = crate::orchestrator::CHANGES.lock().await;
+        if db(state, move |store| store.ticket_of_session(session))
+            .await?
+            .is_some_and(|current| current_ticket(&current, session))
+        {
+            let timeout = reason == NO_PROGRESS;
             db(state, move |store| {
-                store.add_report(
-                    session,
-                    NewReport {
-                        state: if blocked {
-                            ReportState::Blocked
-                        } else {
-                            ReportState::Waiting
-                        },
-                        summary: &summary,
-                        detail: Some(&detail),
-                        question: (!blocked).then_some("Should the worker continue with its current approach or change course?"),
-                    },
-                )
-            })
-            .await?;
+                store.add_report(session, NewReport {
+                    state: if timeout { ReportState::Progress } else { ReportState::Waiting },
+                    summary: &summary,
+                    detail: Some(&detail),
+                    question: (!timeout).then_some("Should the worker continue with its current approach or change course?"),
+                })
+            }).await?;
             crate::scheduler::wake();
         }
     }
     sample.warning = reason.map(str::to_owned);
     save(state, session, &sample).await
+}
+
+/// Recheck after locking operations, since a sweep may have observed the
+/// turn just before new output, an approval, a reply, or a manual stop.
+#[derive(Clone, Copy)]
+pub(crate) struct RecoveryGuard {
+    session: SessionId,
+    seq: Option<u64>,
+    report: Option<i64>,
+    activity: &'static str,
+}
+
+impl RecoveryGuard {
+    pub(crate) async fn still_stalled(self, state: &AppState, ticket: &Ticket) -> Result<bool> {
+        let settings = crate::scheduler::settings(state);
+        if settings.paused
+            || !settings.watchdog_auto_recovery
+            || !current_ticket(ticket, self.session)
+            || crate::agent_sessions::activity(state, self.session) != self.activity
+        {
+            return Ok(false);
+        }
+        let session = self.session;
+        let (seq, report) = db(state, move |store| {
+            let seq = store
+                .conversation_page(session, None, 1)?
+                .events
+                .last()
+                .and_then(|event| event["seq"].as_u64());
+            Ok((seq, store.latest_worker_report(session)?))
+        })
+        .await?;
+        Ok(seq == self.seq
+            && report.as_ref().map(|report| report.id) == self.report
+            && !waiting(state, report.as_ref()).await?.0
+            && crate::agent_sessions::activity(state, session) == self.activity)
+    }
+}
+
+async fn claim(state: &AppState, ticket: &Ticket, attempt: &StallRecovery) -> Result<bool> {
+    let id = ticket.id;
+    let attempt = attempt.clone();
+    db(state, move |store| store.claim_stall_recovery(id, &attempt)).await
+}
+
+async fn tool_is_running(state: &AppState, session: SessionId, since: u64) -> Result<bool> {
+    db(state, move |store| {
+        let mut seen = BTreeSet::new();
+        let mut before = None;
+        loop {
+            let page = store.conversation_page(session, before, 200)?;
+            for event in page.events.into_iter().rev() {
+                if event["seq"].as_u64().is_some_and(|seq| seq <= since) {
+                    break;
+                }
+                if event["type"] == "tool"
+                    && event["background"] != true
+                    && let Some(tool) = event["id"].as_str()
+                    && seen.insert(tool.to_owned())
+                    && event["status"] == "running"
+                {
+                    return Ok(true);
+                }
+            }
+            let Some(older) = page.older.filter(|older| *older > since) else {
+                return Ok(false);
+            };
+            before = Some(older);
+        }
+    })
+    .await
+}
+
+async fn recover(
+    state: &AppState,
+    ticket: &Ticket,
+    guard: RecoveryGuard,
+    turn: Option<&Value>,
+) -> Result<()> {
+    use StallRecoveryAction::*;
+    let _pass = crate::scheduler::PASS.lock().await;
+    let session = guard.session;
+    if !guard.still_stalled(state, ticket).await? {
+        return Ok(());
+    }
+    let attempted = |action| {
+        ticket
+            .stall_recoveries
+            .iter()
+            .any(|attempt| attempt.action == action)
+    };
+    let interrupted = guard.activity != "working";
+    if ticket.stall_recoveries.len() >= MAX_ATTEMPTS {
+        return block(
+            state,
+            ticket,
+            guard,
+            "Worker still has no progress after two automatic recovery attempts",
+        )
+        .await;
+    }
+    if interrupted && attempted(ResumeInterrupted) {
+        return block(
+            state,
+            ticket,
+            guard,
+            "Worker blocked after automatic resume",
+        )
+        .await;
+    }
+    let running_tool = match turn.and_then(|turn| turn["seq"].as_u64()) {
+        Some(seq) if !interrupted => tool_is_running(state, session, seq).await?,
+        None => false, // The request can hang before the client starts its turn.
+        Some(_) => false,
+    };
+    let (action, reason) = if running_tool && !attempted(InterruptTool) {
+        (InterruptTool, "A tool or command stopped producing output")
+    } else if running_tool || interrupted || attempted(Restart) {
+        (
+            SwitchEndpoint,
+            "The worker still has no progress after automatic recovery",
+        )
+    } else {
+        (Restart, "The model turn stopped producing events")
+    };
+    let attempt = StallRecovery {
+        action,
+        reason: reason.into(),
+        at: Utc::now(),
+        session_id: session,
+    };
+    if action == InterruptTool {
+        let _operation = state.operations.lock().await;
+        if guard.still_stalled(state, ticket).await?
+            && claim(state, ticket, &attempt).await?
+            && let Err(error) =
+                crate::conversations::interrupt_and_continue(state, session, TOOL_CONTINUE).await
+        {
+            tracing::warn!(%session, "could not interrupt the stalled turn: {}", error.status);
+            block_locked(
+                state,
+                ticket,
+                session,
+                "Could not interrupt the stalled worker's turn",
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    let settings = crate::scheduler::settings(state);
+    let destination = if action == SwitchEndpoint {
+        crate::scheduler::next_worker_endpoint(state, ticket, &settings, ticket.endpoint_id).await?
+    } else {
+        current_endpoint(state, ticket).await?
+    };
+    let Some(profile) = destination else {
+        let reason = if action == SwitchEndpoint {
+            "No eligible alternate endpoint for the stalled worker"
+        } else {
+            "The stalled worker's endpoint is no longer eligible for restart"
+        };
+        return block(state, ticket, guard, reason).await;
+    };
+    match crate::orchestrator::watchdog_restart(state, ticket, profile, guard, &attempt).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%session, "automatic worker restart failed: {}", error.status);
+            // A failed launch can already have adopted the replacement session.
+            // Only hold this attempt's ticket if it still belongs to that restart.
+            let _operation = state.operations.lock().await;
+            let id = ticket.id;
+            if let Some(current) = db(state, move |store| store.ticket(id)).await?
+                && current.stall_recoveries.last() == Some(&attempt)
+                && let Some(current_session) = current.session_id
+            {
+                block_locked(
+                    state,
+                    &current,
+                    current_session,
+                    "Could not start the replacement worker",
+                )
+                .await?;
+            } else if guard.still_stalled(state, ticket).await? {
+                block_locked(
+                    state,
+                    ticket,
+                    session,
+                    "Could not restart the stalled worker",
+                )
+                .await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn current_endpoint(state: &AppState, ticket: &Ticket) -> Result<Option<EndpointProfile>> {
+    let Some(id) = ticket.endpoint_id else {
+        return Ok(None);
+    };
+    db(state, move |store| store.get_endpoint_profile(id)).await
+}
+
+/// The optional worker handoff belongs to the checkout being reused. Bound
+/// the preview and reject a symlink that would read outside that checkout.
+pub(crate) async fn append_handoff(root: &Path, continuation: &mut String) {
+    use tokio::io::AsyncReadExt;
+    const FILE: &str = ".tendly/progress.md";
+    const MAX_BYTES: usize = 4096;
+    let Ok(root) = tokio::fs::canonicalize(root).await else {
+        return;
+    };
+    let Ok(path) = tokio::fs::canonicalize(root.join(FILE)).await else {
+        return;
+    };
+    if !path.starts_with(&root)
+        || !tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+    {
+        return;
+    }
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]).replace('\0', "?");
+    if !preview.trim().is_empty() {
+        continuation.push_str(&format!(
+            "\n\nPrevious worker's progress file ({FILE}), for reference:\n{preview}"
+        ));
+        if bytes.len() > MAX_BYTES {
+            continuation.push_str("\n[Preview truncated. Read the file for the rest.]");
+        }
+    }
+}
+
+pub(crate) async fn claim_restart(
+    state: &AppState,
+    ticket: &Ticket,
+    guard: RecoveryGuard,
+    attempt: &StallRecovery,
+) -> Result<bool> {
+    Ok(guard.still_stalled(state, ticket).await? && claim(state, ticket, attempt).await?)
+}
+
+async fn block(
+    state: &AppState,
+    ticket: &Ticket,
+    guard: RecoveryGuard,
+    reason: &str,
+) -> Result<()> {
+    let _operation = state.operations.lock().await;
+    if guard.still_stalled(state, ticket).await? {
+        block_locked(state, ticket, guard.session, reason).await?;
+    }
+    Ok(())
+}
+
+async fn block_locked(
+    state: &AppState,
+    ticket: &Ticket,
+    session: SessionId,
+    reason: &str,
+) -> Result<()> {
+    let stall = Stall {
+        kind: StallKind::NoProgress,
+        reason: reason.into(),
+        detail: Some("The watchdog stopped automatic recovery. Restart this ticket to continue in the same checkout.".into()),
+        session_id: session,
+        endpoint_id: ticket.endpoint_id,
+        resets_at: None,
+        since: Utc::now(),
+    };
+    let id = ticket.id;
+    if db(state, move |store| store.block_stalled_worker(id, &stall)).await? {
+        if let Err(error) = state.chats.stop(session).await {
+            tracing::warn!(%session, "could not stop the blocked worker: {}", error.status);
+        }
+        crate::scheduler::wake();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

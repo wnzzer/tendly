@@ -387,6 +387,8 @@ pub struct Ticket {
     /// The person accepted it with conditions still unmet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forced: Option<crate::ForcedAcceptance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stall_recoveries: Vec<StallRecovery>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -407,6 +409,24 @@ impl Ticket {
     }
 }
 
+/// An automatic recovery claimed by the watchdog, even if the launch fails.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StallRecovery {
+    pub action: StallRecoveryAction,
+    pub reason: String,
+    pub at: DateTime<Utc>,
+    pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallRecoveryAction {
+    ResumeInterrupted,
+    InterruptTool,
+    Restart,
+    SwitchEndpoint,
+}
+
 /// What stopped a ticket's worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -421,6 +441,8 @@ pub enum StallKind {
     Failed,
     /// The client process ended by itself.
     Exited,
+    /// The watchdog exhausted the options for a worker making no progress.
+    NoProgress,
 }
 
 impl StallKind {

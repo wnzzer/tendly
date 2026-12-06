@@ -9,6 +9,8 @@ struct Pending {
     text: String,
     #[serde(default)]
     reopen: bool,
+    #[serde(default)]
+    live_only: bool,
 }
 
 impl Pending {
@@ -67,6 +69,7 @@ pub(crate) async fn agent_message(
         id: uuid::Uuid::new_v4(),
         text,
         reopen: false,
+        live_only: false,
     };
     validate_message(&pending.input())?;
     crate::worktree_setup::ready_for(state, id).await;
@@ -107,23 +110,39 @@ pub(super) async fn enqueue_locked(
     state: &AppState,
     id: SessionId,
     text: String,
-    handoff: &crate::scheduler::Handoff,
+    reopen: bool,
+    handoff: Option<&crate::scheduler::Handoff>,
 ) -> Result<()> {
     let mut pending = Pending {
         id: uuid::Uuid::new_v4(),
         text,
-        reopen: true,
+        reopen,
+        live_only: !reopen,
     };
     merge_pending(state, id, &mut pending).await?;
-    let budget = super::MAX_MESSAGE_BYTES.saturating_sub(pending.text.len());
-    pending.text.push_str(&crate::progress_notes::handoff_text(
-        handoff.note.as_ref(),
-        handoff.git.as_deref(),
-        budget,
-    ));
+    if let Some(handoff) = handoff {
+        let budget = super::MAX_MESSAGE_BYTES.saturating_sub(pending.text.len());
+        pending.text.push_str(&crate::progress_notes::handoff_text(
+            handoff.note.as_ref(),
+            handoff.git.as_deref(),
+            budget,
+        ));
+    }
     validate_message(&pending.input())?;
     save(state, id, &pending)?;
     crate::scheduler::wake();
+    Ok(())
+}
+
+/// An explicit stop takes precedence over a recovery message already queued.
+/// Leave any merged agent messages parked for the next explicit start.
+pub(super) fn prevent_reopen_locked(state: &AppState, id: SessionId) -> Result<()> {
+    if let Some(mut pending) = load(state, id)?
+        && pending.reopen
+    {
+        pending.reopen = false;
+        save(state, id, &pending)?;
+    }
     Ok(())
 }
 
@@ -139,6 +158,8 @@ async fn merge_pending(state: &AppState, id: SessionId, pending: &mut Pending) -
             remove(state, id)?;
         } else {
             pending.text = format!("{}\n\n{}", previous.text, pending.text);
+            pending.live_only &= previous.live_only;
+            pending.reopen |= previous.reopen;
             // Only one client turn will be sent, so apply its existing size limit.
             validate_message(&pending.input())?;
             return Ok(true);
@@ -194,6 +215,23 @@ async fn deliver(state: &AppState, id: SessionId) -> Result<()> {
     let Some(pending) = load(state, id)? else {
         return Ok(());
     };
+    if pending.live_only {
+        let current = db(state, move |store| store.ticket_of_session(id)).await?;
+        let Some(runtime) = state.chats.get(id).filter(|runtime| runtime.running()) else {
+            return remove(state, id);
+        };
+        if current.is_none_or(|ticket| {
+            ticket.stage != tendly_domain::TicketStage::Running || ticket.stall.is_some()
+        }) {
+            return remove(state, id);
+        }
+        if runtime.idle() && !crate::scheduler::dispatch_paused(state) {
+            let session = session_record(state, id).await?;
+            let _ = send_locked(state, &session, pending.input(), false).await?;
+            return remove(state, id);
+        }
+        return Ok(());
+    }
     let ticket = db(state, move |store| store.historical_ticket_id(id)).await?;
     if let Some(ticket) = ticket {
         if pending.reopen
