@@ -47,6 +47,7 @@ import TabIcon from "./features/TabIcon.vue";
 import BottomSheet from "./features/BottomSheet.vue";
 import AgentActivity, { type ShowTarget } from "./features/AgentActivity.vue";
 import ToastHost from "./features/ToastHost.vue";
+import UpdateHint from "./features/UpdateHint.vue";
 import { notifyDesktopApproval } from "./features/approval-notifications";
 import TicketToastHost from "./features/TicketToastHost.vue";
 import {
@@ -1898,6 +1899,7 @@ onUnmounted(() => {
             t(loading ? "Connecting" : apiOnline ? "Host connected" : "Offline")
           }}</span
         >
+        <UpdateHint :online="apiOnline && !loading" :mobile="mobile" @open-settings="openSettings('updates')" />
         <button
           type="button"
           class="topbar-search"

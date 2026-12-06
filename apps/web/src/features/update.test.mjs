@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { updateStage, waitForVersion } from "./update.ts";
+import { releaseNotesUrl, updateHint, updateStage, waitForVersion } from "./update.ts";
 
 const base = {
   current: "0.1.27",
@@ -29,6 +29,22 @@ test("a failed check is not reported as up to date", () => {
   assert.equal(updateStage({ ...base, latest: null, available: false, check_error: "offline" }), "check-failed");
   assert.equal(updateStage({ ...base, latest: "0.1.27", available: false }), "current");
   assert.equal(updateStage(base), "available");
+});
+
+test("the top bar shows an update until it is finished, and nothing otherwise", () => {
+  assert.equal(updateHint(undefined), undefined);
+  assert.equal(updateHint(base), "available");
+  assert.equal(updateHint({ ...base, writable: false }), "needs-permission");
+  // Installed and waiting: still shown, now as the restart.
+  assert.equal(updateHint({ ...base, installed: "0.1.30", available: false }), "restart");
+  // Done, or nothing to say from here: no icon, no room taken.
+  assert.equal(updateHint({ ...base, latest: "0.1.27", available: false }), undefined);
+  assert.equal(updateHint({ ...base, latest: null, available: false, check_error: "offline" }), undefined);
+  assert.equal(updateHint({ ...base, method: "manual", latest: null, available: false }), undefined);
+});
+
+test("release notes link to the version's release page", () => {
+  assert.equal(releaseNotesUrl("0.1.149"), "https://github.com/wnzzer/tendly/releases/tag/v0.1.149");
 });
 
 function clock() {

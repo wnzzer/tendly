@@ -494,7 +494,7 @@ POST /api/update
 POST /api/update/restart
 ```
 
-Requires `self_update`. `GET` reports `current`, the `latest` release npm sees (cached for ten minutes; `refresh=true` asks again), whether it is `available`, a version already `installed` and waiting for a restart, the install `method` (`npm` or `manual`), whether the server's user can replace it (`writable`), the `command` to run by hand when it cannot, how a restart would happen (`restart`: `daemon` | `supervisor` | `manual`), how many sessions a restart would stop (`running_sessions`), and `check_error` when the lookup failed.
+Requires `self_update`. `GET` reports `current`, the `latest` release npm sees (cached for ten minutes; `refresh=true` asks again), whether it is `available`, a version already `installed` and waiting for a restart, the install `method` (`npm` or `manual`), whether the server's user can replace it (`writable`), the `command` to run by hand when it cannot, how a restart would happen (`restart`: `daemon` | `supervisor` | `manual`), how many sessions a restart would stop (`running_sessions`) and how many of those are ticket workers (`running_workers`), and `check_error` when the lookup failed.
 
 `POST /api/update` installs the latest release over this npm install and verifies the binary now reports it; it answers with the new status. It is refused with 409 for a non-npm or unwritable install, when already current, or when that version is already installed; npm failures answer 502 with npm's last lines. Nothing restarts.
 
