@@ -264,12 +264,15 @@ fn register(
     let registry = registry(state);
     workspace_io::reject_symlink(&registry)?;
     let registry = crate::providers::private_dir(&registry)?;
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     builder.create(path).map_err(ApiError::internal)?;
     let result = (|| -> Result<()> {
         let id = Uuid::new_v4();
@@ -692,7 +695,7 @@ pub fn spawn(state: AppState) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub async fn sweep_for_test(state: &AppState) {
     sweep(state).await;
 }

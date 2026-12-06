@@ -3,6 +3,7 @@
 //! registered itself is ever removed.
 
 use super::agent_roles_tests::{agent_call, running};
+#[cfg(unix)]
 use super::orchestrator_tests::git;
 use super::*;
 use tendly_domain::TicketStage;
