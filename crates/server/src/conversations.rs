@@ -45,7 +45,7 @@ mod supervisor;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use agent_queue::{agent_message, drain_agent_queue};
+pub(crate) use agent_queue::{agent_message, drain_agent_queue, has_pending as has_agent_message};
 pub use commands::*;
 pub(crate) use events::*;
 pub use history::*;
@@ -275,6 +275,20 @@ impl ChatRuntime {
         }
         self.worker.lock().expect("worker turn").started()
     }
+    /// Since when it has had nothing to do: the end of its last turn, or its
+    /// start when it has not had one. None while it is not idle.
+    pub(crate) fn idle_since(
+        &self,
+        turn_ended: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        if !self.running() || !self.idle() {
+            return None;
+        }
+        Some(turn_ended.unwrap_or_else(|| {
+            chrono::Utc::now()
+                - chrono::Duration::from_std(self.registered.elapsed()).unwrap_or_default()
+        }))
+    }
     pub(crate) fn idle(&self) -> bool {
         self.ready.load(Ordering::Acquire)
             && !self.busy.load(Ordering::Acquire)
@@ -385,6 +399,15 @@ impl ChatManager {
             .iter()
             .filter(|(_, runtime)| runtime.running())
             .filter_map(|(id, runtime)| runtime.pid.lock().expect("chat pid").map(|pid| (*id, pid)))
+            .collect()
+    }
+    /// A snapshot of registered runtimes.
+    pub(crate) fn sessions(&self) -> Vec<(SessionId, Arc<ChatRuntime>)> {
+        self.sessions
+            .lock()
+            .expect("chat sessions")
+            .iter()
+            .map(|(id, runtime)| (*id, Arc::clone(runtime)))
             .collect()
     }
     pub fn get(&self, id: SessionId) -> Option<Arc<ChatRuntime>> {
@@ -515,6 +538,32 @@ impl ChatRuntime {
     /// stand in for one.
     pub(crate) fn pid_for_test(&self, pid: Option<u32>) {
         *self.pid.lock().expect("chat pid") = pid;
+    }
+    /// A running client whose stand-in supervisor ends when it is told to
+    /// stop, as a real one does.
+    pub(crate) fn stoppable_for_test() -> Arc<Self> {
+        let runtime = Arc::new(Self::for_test());
+        let watched = runtime.clone();
+        runtime.supervised_by(tokio::spawn(async move {
+            watched.stop.notified().await;
+            watched.retire();
+        }));
+        runtime
+    }
+    /// A turn that ended at `at`, for the tests that need an idle age.
+    pub(crate) fn turn_ended_for_test(&self, at: chrono::DateTime<chrono::Utc>) {
+        *self.last_turn_ended.lock().unwrap() = Some(at);
+    }
+    pub(crate) fn busy_for_test(&self, busy: bool) {
+        self.busy.store(busy, Ordering::Release);
+    }
+    pub(crate) fn approval_for_test(&self, pending: bool) {
+        let mut approvals = self.approvals.lock().unwrap();
+        if pending {
+            approvals.insert("fixture".into(), json!({"id":"fixture"}));
+        } else {
+            approvals.remove("fixture");
+        }
     }
     pub(crate) fn finished_for_test(&self) -> bool {
         self.finished.load(Ordering::Acquire)

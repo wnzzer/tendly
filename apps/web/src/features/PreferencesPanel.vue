@@ -2,7 +2,9 @@
 import DiskReclaimSettings from "./DiskReclaimSettings.vue";
 import SlotStepper from "./SlotStepper.vue";
 import {
+  DEFAULT_IDLE_STOP_MINUTES,
   DEFAULT_NATIVE_CHATS,
+  IDLE_STOP_CHOICES,
   endpointLimits,
   MAX_WORKER_SLOTS,
   NATIVE_CHAT_LIMITS,
@@ -30,6 +32,21 @@ function saveNativeChatLimit(event: Event) {
   void updateSchedulerSettings(() => ({ native_chat_limit: limit })).catch(() =>
     showToast(t("Could not save the native process limit"), { tone: "error" }),
   );
+}
+
+function saveIdleStop(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const minutes = Number(select.value);
+  select.value = String(schedulerSettings.value.idle_stop_minutes ?? "");
+  void updateSchedulerSettings(() => ({ idle_stop_minutes: minutes })).catch(() =>
+    showToast(t("Could not save automatic sleep"), { tone: "error" }),
+  );
+}
+
+function idleStopLabel(minutes: number) {
+  if (minutes === 0) return t("Off");
+  const label = t("{n} min", { n: minutes });
+  return minutes === DEFAULT_IDLE_STOP_MINUTES ? t("{n} (default)", { n: label }) : label;
 }
 
 function saveEndpointReserve(id: string, key: "endpoint_reserve_percent" | "endpoint_reserve_amount", event: Event) {
@@ -335,6 +352,30 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           <option v-for="n in NATIVE_CHAT_LIMITS" :key="n" :value="n">
             {{ n === DEFAULT_NATIVE_CHATS ? t("{n} (default)", { n }) : n }}
           </option>
+        </select>
+      </label>
+      <label v-if="schedulerSettings.idle_stop_minutes !== undefined" class="preference-row">
+        <span>
+          <strong>{{ t("Put idle helpers to sleep") }}</strong>
+          <small>{{
+            t(
+              "Stops the worker of a delivered or cancelled ticket, or a reviewer with nothing left to review, once it has been idle this long. Its history stays and it resumes when you or the super agent write to it. At the native process limit, the ones idle longest make room first.",
+            )
+          }}</small>
+        </span>
+        <select
+          data-idle-stop
+          :value="schedulerSettings.idle_stop_minutes"
+          :disabled="!schedulerReady || schedulerSaving"
+          @change="saveIdleStop"
+        >
+          <option
+            v-if="!IDLE_STOP_CHOICES.some(n => n === schedulerSettings.idle_stop_minutes)"
+            :value="schedulerSettings.idle_stop_minutes"
+          >
+            {{ idleStopLabel(schedulerSettings.idle_stop_minutes) }}
+          </option>
+          <option v-for="n in IDLE_STOP_CHOICES" :key="n" :value="n">{{ idleStopLabel(n) }}</option>
         </select>
       </label>
       <DiskReclaimSettings />

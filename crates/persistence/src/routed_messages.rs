@@ -1,7 +1,7 @@
 use super::*;
 use orchestration_refs::{event_for, optional_ref, record_event, record_object};
 use serde_json::{Value, json};
-use tendly_domain::{Ref, RefEnvelope, RefKind};
+use tendly_domain::{Ref, RefEnvelope, RefKind, TicketId};
 
 #[derive(Debug, Clone)]
 pub struct MessageRoute {
@@ -121,6 +121,23 @@ impl Store {
         }
         tx.commit()?;
         Ok(RouteSubmission::New)
+    }
+
+    /// Whether a queued or parked message still needs this helper or its ticket.
+    pub fn has_pending_helper_message(&self, session: SessionId, ticket: TicketId) -> Result<bool> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .prepare(
+                "SELECT 1 FROM routed_messages m JOIN orchestration_objects o ON o.ref=m.ref
+                 WHERE m.delivery IN ('queued','parked')
+                   AND (m.requested_session_id=?1 OR o.parent_ref IN (?2, ?3))",
+            )?
+            .exists([
+                session.to_string(),
+                Ref::uuid(RefKind::Session, session).to_string(),
+                Ref::uuid(RefKind::Ticket, ticket).to_string(),
+            ])
     }
 
     pub fn pending_messages(

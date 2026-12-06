@@ -476,10 +476,12 @@ pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
         let Some(record) = db(state, move |store| store.get_session(session)).await? else {
             continue;
         };
-        if !matches!(
-            record.status,
-            SessionStatus::Stopped | SessionStatus::Failed
-        ) {
+        if record.stop_reason.is_some()
+            || !matches!(
+                record.status,
+                SessionStatus::Stopped | SessionStatus::Failed
+            )
+        {
             continue;
         }
         if has_dangling_turn(state, session).await? {

@@ -77,6 +77,7 @@ import {
   ticketBranches,
   ticketStatus,
   ticketStatusBrief,
+  workerAsleep,
   reviewInProgress,
   reviewRepair,
   unmetConditions,
@@ -685,6 +686,8 @@ const ticketTip = (ticket: Ticket) =>
     `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`,
     branchOf(ticket),
     ticketBranches(ticket, t),
+    workerAsleep(ticket) && ticket.worker_stop_reason,
+    ticket.verifier_activity === "stopped" && ticket.verifier_stop_reason,
   ]
     .filter(Boolean)
     .join("\n");

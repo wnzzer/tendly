@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 40;
+pub(crate) const SCHEMA_VERSION: i64 = 41;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -442,6 +442,7 @@ impl Store {
         migrate_delivery_report(&tx)?;
         tx.execute_batch(REPORT_ASKS_SQL)?;
         migrate_review_follow_up(&tx)?;
+        migrate_session_stop_reason(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -499,6 +500,19 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// 0041: left alone when the column is already there, as 0040 is.
+fn migrate_session_stop_reason(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let present = tx
+        .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name='stop_reason'")?
+        .exists([])?;
+    if !present {
+        tx.execute_batch(include_str!(
+            "../../../migrations/0041_session_stop_reason.sql"
+        ))?;
+    }
+    Ok(())
 }
 
 /// 0040, one statement at a time: a column already there (from an earlier

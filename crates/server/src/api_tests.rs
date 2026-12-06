@@ -10,6 +10,7 @@ mod disk_tests;
 mod git_ops_tests;
 mod history_tests;
 mod host_tests;
+mod idle_stop_tests;
 mod launch_tests;
 mod memory_tests;
 mod orchestrator_tests;

@@ -54,6 +54,10 @@ const confirmDelete = ref(false);
  * or a permanent one already archived out of its workspace list. */
 const deletable = computed(() => isEphemeralSession(props.session) || isSessionArchived(props.session));
 const badge = computed(() => sessionBadge(props.session.status));
+const asleep = computed(() => props.session.status === "stopped" && !!props.session.stop_reason);
+const statusTip = computed(() =>
+  asleep.value ? `${t("Asleep")}\n${props.session.stop_reason}` : t(props.session.status),
+);
 const renaming = ref(false),
   titleDraft = ref(props.session.title),
   renameInput = ref<HTMLInputElement>();
@@ -348,7 +352,7 @@ function submitRename() {
         :class="{ active: selected }"
         @keydown="rowKeydown"
         :aria-current="selected ? 'true' : undefined"
-        :title="`${session.title}\n${workspaceName ? `${workspaceName} · ` : ''}${providerLabel(session.provider)} · ${t(session.status)}`"
+        :title="`${session.title}\n${workspaceName ? `${workspaceName} · ` : ''}${providerLabel(session.provider)} · ${statusTip}`"
         draggable="true"
         @dragstart="dragSession"
         @click="openRow"
@@ -371,7 +375,9 @@ function submitRename() {
         </span>
         <span class="workspace-session-text"
           ><strong class="workspace-session-title">{{ session.title }}</strong
-          ><small v-if="session.preview" class="workspace-session-preview">{{ session.preview }}</small></span
+          ><small v-if="asleep || session.preview" class="workspace-session-preview">{{
+            asleep ? t("Asleep") : session.preview
+          }}</small></span
         >
         <!-- At rest a row says only what needs saying: the client's icon
              carries the state as a corner badge. When it was last active

@@ -176,6 +176,24 @@ test("native processes reach the line only near their limit or after a refused s
   assert.equal(nativeChatsWarning({ running: 3, limit: 32, refused_secs_ago: 120 }), "refused");
 });
 
+test("the slots' panel says how many idle helpers sleep, and when", async () => {
+  settle({
+    slots: 4,
+    slots_in_use: { total: 1, by_endpoint: {} },
+    native_chats: { running: 5, limit: 32, activity: { idle: 5 }, idle_stop: { minutes: 15, idle: 2, next_secs: 240 } },
+  });
+  const html = await mount(Popover, {});
+  assert.match(html, /data-idle-stop/);
+  assert.match(text(html), /2 idle · asleep in 4 min/);
+  settle({
+    slots: 4,
+    native_chats: { running: 5, limit: 32, activity: { idle: 5 }, idle_stop: { minutes: 0, idle: 0 } },
+  });
+  assert.match(text(await mount(Popover, {})), /Idle helpers are not put to sleep automatically/);
+  settle({ slots: 4, native_chats: { running: 5, limit: 32, activity: { idle: 5 } } });
+  assert.doesNotMatch(await mount(Popover, {}), /data-idle-stop/);
+});
+
 test("slots not yet counted by the server show a dash, and a paused dispatch says so", async () => {
   settle({ slots: 4, paused: true });
   const words = text(await render({ tickets: [ticket("a")], tokens: {} }));

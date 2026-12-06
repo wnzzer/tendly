@@ -39,6 +39,13 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         // begun emitting the next conversation's events.
         state.chats.stop(id).await?;
     }
+    // At the limit, helpers whose work is over give up their places first,
+    // idle longest first (crate::idle_stop); the start is refused only when
+    // that is not enough.
+    let load = super::chat_load(state);
+    if load.running >= load.limit {
+        crate::idle_stop::make_room_locked(state, load.running + 1 - load.limit).await;
+    }
     if let Err(load) = super::admit_chat(state) {
         // The count comes back with what it is made of: a number that does not
         // match what the person sees has to say why.

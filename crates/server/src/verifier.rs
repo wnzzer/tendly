@@ -804,10 +804,10 @@ async fn tell_brain(
 static DISPATCHING_REVIEWS: LazyLock<Mutex<HashSet<TicketId>>> = LazyLock::new(Mutex::default);
 static REVIEW_DISPATCH_FINISHED: Notify = Notify::const_new();
 
-struct ReviewDispatch(TicketId);
+pub(crate) struct ReviewDispatch(TicketId);
 
 impl ReviewDispatch {
-    fn claim(ticket: TicketId) -> Option<Self> {
+    pub(crate) fn claim(ticket: TicketId) -> Option<Self> {
         DISPATCHING_REVIEWS
             .lock()
             .expect("review dispatch")
@@ -940,33 +940,26 @@ fn legacy_skipped(condition: &Acceptance) -> bool {
                 && condition.output.as_deref() == Some("Skipped: no eligible reviewer endpoint")))
 }
 
-pub(crate) async fn retire_scratch(state: &AppState, ticket: TicketId, session: SessionId) {
-    let Some(_dispatch) = ReviewDispatch::claim(ticket) else {
-        return;
-    };
-    let _operations = state.operations.lock().await;
-    if crate::orchestrator::ticket_check_running(ticket)
-        || queue(|all| all.get(&session).is_some_and(|jobs| !jobs.is_empty()))
-    {
-        return;
-    }
-    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket)).await else {
-        return;
-    };
-    let closed = matches!(
-        ticket.stage,
-        TicketStage::Delivered | TicketStage::Cancelled
-    );
-    if !closed && ticket.acceptance.iter().any(is_running_review) {
-        return;
-    }
-    let can_stop = state
-        .chats
-        .get(session)
-        .is_some_and(|chat| chat.idle() && (closed || chat.last_turn_ended().is_some()));
-    if can_stop && let Err(error) = crate::conversations::stop_if_idle(state, session).await {
-        tracing::debug!(%session, message = %error.message, "verifier is still in use");
-    }
+/// Whether jobs wait for this verifier's next idle moment.
+pub(crate) fn has_jobs(verifier: SessionId) -> bool {
+    queue(|all| all.get(&verifier).is_some_and(|jobs| !jobs.is_empty()))
+}
+
+/// Whether a ticket's review has nothing left for its reviewer or verifier:
+/// no review running, asked for or waiting for a reviewer, and no automatic
+/// repair round under way -- that round ends in a recheck the same reviewer
+/// is meant to take.
+pub(crate) fn review_settled(ticket: &Ticket) -> bool {
+    let open = reviewing(ticket)
+        && ticket.acceptance.iter().any(|c| {
+            requested_review(c)
+                || (needs_review(c)
+                    && matches!(
+                        c.status,
+                        AcceptanceStatus::Pending | AcceptanceStatus::Running
+                    ))
+        });
+    !(open || ticket.stage == TicketStage::Review && repair::repairing(ticket))
 }
 
 pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
@@ -1340,7 +1333,22 @@ async fn dispatch_review(
                 Err(_) if reviewer_busy(state, session.id) => return Ok(()),
                 Err(error) => Err(error.message),
             }
+        } else if let Some(session) = existing.as_ref().filter(|session| {
+            session.endpoint_profile_id == Some(profile.id)
+                && session.stop_reason.is_some()
+                && session
+                    .checkout_path
+                    .as_deref()
+                    .is_some_and(|path| std::path::Path::new(path).is_dir())
+        }) {
+            crate::conversations::say(state, session.id, job.clone())
+                .await
+                .map(|()| session.id)
+                .map_err(|error| error.message)
         } else {
+            // Room made by stopping idle helpers whose work is over, as a
+            // start would; refused only when that is not enough.
+            crate::idle_stop::make_room(state).await;
             if let Err(load) = crate::conversations::admit_chat(state) {
                 reasons.push(format!(
                     "native chat slots are full ({}/{} running: {})",

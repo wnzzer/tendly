@@ -9,6 +9,7 @@ import {
   counts,
   hasAutoChecks,
   hasFailedChecks,
+  idleStopLine,
   isAcceptanceRunning,
   requirementSummary,
   segments,
@@ -28,6 +29,7 @@ import {
   ticketStatus,
   ticketStatusBrief,
   ticketStatusText,
+  workerAsleep,
   ticketCheckout,
   ticketFileReference,
   ticketOrder,
@@ -594,6 +596,47 @@ test("the native chat count is shown with what it is made of", () => {
   }
   assert.equal(nativeChatActivity("something_new"), "something new");
   assert.equal(nativeChatDetail({ running: 0, limit: 32 }), "");
+});
+
+// Helpers put to sleep once their work is over: the popover says how many sit
+// idle and when the first goes, and a ticket's row says its worker is asleep.
+test("idle helpers and their sleep are shown in words the UI translates", () => {
+  assert.equal(idleStopLine(null), null);
+  assert.equal(idleStopLine({ running: 3, limit: 32 }), null, "an older server says nothing");
+  assert.deepEqual(idleStopLine({ running: 3, limit: 32, idle_stop: { minutes: 0, idle: 0 } }), {
+    text: "Idle helpers are not put to sleep automatically",
+  });
+  assert.deepEqual(idleStopLine({ running: 3, limit: 32, idle_stop: { minutes: 15, idle: 0, next_secs: null } }), {
+    text: "Finished workers and reviewers go to sleep after {minutes} min idle",
+    values: { minutes: "15" },
+  });
+  assert.deepEqual(idleStopLine({ running: 3, limit: 32, idle_stop: { minutes: 15, idle: 2, next_secs: 61 } }), {
+    text: "{count} idle · asleep in {minutes} min",
+    values: { count: "2", minutes: "2" },
+  });
+  assert.deepEqual(idleStopLine({ running: 3, limit: 32, idle_stop: { minutes: 15, idle: 1, next_secs: 0 } }), {
+    text: "{count} idle · going to sleep now",
+    values: { count: "1" },
+  });
+  for (const key of [
+    "Idle helpers are not put to sleep automatically",
+    "Finished workers and reviewers go to sleep after {minutes} min idle",
+    "{count} idle · asleep in {minutes} min",
+    "{count} idle · going to sleep now",
+    "Asleep",
+  ]) {
+    assert.ok(Object.hasOwn(zhCN, key), key);
+  }
+
+  const done = ticket("A", "delivered", { activity: "stopped", worker_stop_reason: "Stopped automatically" });
+  const t = source => source;
+  assert.equal(workerAsleep(done), true);
+  assert.equal(ticketStatusText(done, t), "Delivered · Asleep");
+  // Resumed: the row no longer says so, even before the server drops the note.
+  assert.equal(workerAsleep({ ...done, activity: "idle" }), false);
+  assert.equal(ticketStatusText({ ...done, activity: "idle" }, t), "Delivered");
+  // Stopped by someone, not put to sleep: nothing to add.
+  assert.equal(workerAsleep({ ...done, worker_stop_reason: null }), false);
 });
 
 const rowFor = (t, session = true) => {

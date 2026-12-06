@@ -41,6 +41,7 @@ mod git_routes;
 mod host_grants;
 mod host_roots;
 mod host_routes;
+mod idle_stop;
 mod installation;
 mod launch;
 mod layout_routes;

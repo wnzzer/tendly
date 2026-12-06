@@ -244,6 +244,7 @@ impl Store {
             checkout_branch: None,
             checkout_base: None,
             preview: None,
+            stop_reason: None,
             ephemeral,
         };
         let snapshot_json = session
@@ -511,13 +512,22 @@ impl Store {
         error: Option<&str>,
     ) -> Result<bool> {
         Ok(self.connection.lock().expect("sqlite lock").execute(
-            "UPDATE sessions SET status=?1,error=?2,updated_at=?3 WHERE id=?4",
+            "UPDATE sessions SET status=?1,error=?2,stop_reason=NULL,updated_at=?3 WHERE id=?4",
             params![
                 status_name(&status),
                 error,
                 Utc::now().to_rfc3339(),
                 id.to_string()
             ],
+        )? == 1)
+    }
+
+    /// Record that Tendly stopped this session on its own, and why. The next
+    /// status change -- a resume, a failure, a stop by someone -- clears it.
+    pub fn set_session_auto_stopped(&self, id: SessionId, reason: &str) -> Result<bool> {
+        Ok(self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE sessions SET status='stopped',error=NULL,stop_reason=?1,updated_at=?2 WHERE id=?3",
+            params![reason, Utc::now().to_rfc3339(), id.to_string()],
         )? == 1)
     }
 }

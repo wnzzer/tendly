@@ -799,6 +799,8 @@ async fn person_view(
                 json!(ticket.effort.is_some() && ticket.effort != profile.effort);
         }
         entry["activity"] = json!(crate::agent_sessions::activity(state, session));
+        // Put to sleep by Tendly once idle (crate::idle_stop): the row says so.
+        entry["worker_stop_reason"] = json!(worker.as_ref().and_then(|s| s.stop_reason.as_deref()));
         entry["run"] = crate::ticket_run::run_view(state, session).await;
         entry["quota_exhausted"] = json!(worker_quota_exhausted(state, session));
         entry["checkout_path"] = json!(worker.as_ref().and_then(|s| s.checkout_path.as_deref()));
@@ -846,6 +848,11 @@ async fn person_view(
         if let Some(verifier) = verifier {
             entry["verifier_session_id"] = json!(verifier);
             entry["verifier_activity"] = json!(crate::agent_sessions::activity(state, verifier));
+            entry["verifier_stop_reason"] = json!(
+                db(state, move |store| store.get_session(verifier))
+                    .await?
+                    .and_then(|s| s.stop_reason)
+            );
         }
     }
     Ok(view)
@@ -3944,6 +3951,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let mut view = serde_json::to_value(crate::scheduler::configured_settings(&state).await?)
         .map_err(ApiError::internal)?;
     view["native_chats"] = json!(crate::conversations::chat_load(&state));
+    view["native_chats"]["idle_stop"] = json!(crate::idle_stop::summary(&state).await);
     view["slots_in_use"] = slots_in_use(&state).await?;
     view["disk_readings"] = json!(crate::disk::readings(&state).await?);
     Ok(Json(view))
