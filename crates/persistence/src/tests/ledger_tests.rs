@@ -1204,5 +1204,5 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
             schema = Some(now);
         }
     }
-    assert_eq!(crate::migrations::SCHEMA_VERSION, 47);
+    assert_eq!(crate::migrations::SCHEMA_VERSION, 46);
 }

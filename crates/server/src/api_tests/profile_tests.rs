@@ -28,52 +28,6 @@ async fn adding_an_endpoint_sets_no_default() {
     assert_eq!(prefs["claude_code"], json!({}));
 }
 
-/// A context cap is a Claude Code endpoint setting: it is stored and read back,
-/// can be changed or cleared, and the other clients refuse it.
-#[tokio::test]
-async fn a_context_cap_is_an_endpoint_setting_of_claude_code_only() {
-    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
-    let (status, profile) = call(
-        f.app(),
-        "POST",
-        "/api/endpoint-profiles",
-        json!({"name":"capped","provider":"claude_code","context_cap":250000}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{profile}");
-    assert_eq!(profile["context_cap"], 250000);
-    let id = profile["id"].as_str().unwrap().to_owned();
-    let url = format!("/api/endpoint-profiles/{id}");
-    let (status, _) = call(f.app(), "PATCH", &url, json!({"context_cap":50000})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "below the 100k minimum");
-    let (status, cleared) = call(f.app(), "PATCH", &url, json!({"context_cap":null})).await;
-    assert_eq!(status, StatusCode::OK, "{cleared}");
-    assert!(
-        cleared["context_cap"].is_null(),
-        "null is the default again"
-    );
-    let (status, none) = call(f.app(), "PATCH", &url, json!({"context_cap":0})).await;
-    assert_eq!(status, StatusCode::OK, "{none}");
-    assert_eq!(none["context_cap"], 0, "0 is no limit, kept as set");
-    let (status, set) = call(f.app(), "PATCH", &url, json!({"context_cap":600000})).await;
-    assert_eq!(status, StatusCode::OK, "{set}");
-    let (_, list) = call(f.app(), "GET", "/api/endpoint-profiles", json!(null)).await;
-    assert!(
-        list.as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == id && p["context_cap"] == 600000)
-    );
-    let (status, _) = call(
-        f.app(),
-        "POST",
-        "/api/endpoint-profiles",
-        json!({"name":"no","provider":"codex","context_cap":400000}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "Codex has no such setting");
-}
-
 /// The list says which endpoints can start a session, and the create calls
 /// refuse one that cannot, or none at all, with a 400 that says why.
 #[tokio::test]
@@ -684,15 +638,8 @@ async fn imported_native_profiles_create_new_sessions_without_copying_or_overrid
                 .env
                 .keys()
                 .filter(|name| !name.starts_with("TENDLY_"))
-                .filter(|name| name.as_str() != "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
                 .collect();
             assert_eq!(own, [key]);
-            // The one thing Tendly adds for Claude Code, its context cap,
-            // reaches an imported configuration as well.
-            assert_eq!(
-                spec.env.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
-                provider == ProviderKind::ClaudeCode
-            );
             assert_eq!(spec.env[key], config.to_str().unwrap());
             assert!(f.state.runtime.get(&session.id.to_string()).is_none());
             assert!(

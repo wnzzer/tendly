@@ -19,32 +19,6 @@ pub fn validate_effort(value: Option<&str>) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The fewest tokens Claude Code takes as an auto-compact window, and the most
-/// worth setting: a window above any model's own is no cap at all.
-pub const CONTEXT_CAP_RANGE: std::ops::RangeInclusive<u64> = 100_000..=10_000_000;
-
-/// A context cap is a setting of the clients that have one.
-pub fn validate_context_cap(p: &EndpointProfile) -> Result<(), ApiError> {
-    let Some(cap) = p.context_cap else {
-        return Ok(());
-    };
-    if crate::adapters::agent(p.provider)?
-        .context_cap_default()
-        .is_none()
-    {
-        return Err(ApiError::bad(format!(
-            "{} has no context cap setting",
-            p.provider.label()
-        )));
-    }
-    if cap != 0 && !CONTEXT_CAP_RANGE.contains(&cap) {
-        return Err(ApiError::bad(
-            "A context cap is 0 (no limit) or between 100,000 and 10,000,000 tokens",
-        ));
-    }
-    Ok(())
-}
-
 /// Where a profile's key goes on each request. Two headers each client
 /// already knows how to send are told apart from any other, which a client
 /// sends next to a placeholder in its own (`KEY_STAND_IN`).
@@ -169,7 +143,6 @@ pub fn validate_profile(p: &EndpointProfile) -> Result<(), ApiError> {
         // A model and a depth are launch choices, not a redirection: the client
         // still resolves and validates them against its own account.
         validate_effort(p.effort.as_deref())?;
-        validate_context_cap(p)?;
         if let Some(model) = p.model.as_deref()
             && (model.trim().is_empty() || model.len() > 200 || model.chars().any(char::is_control))
         {
@@ -209,7 +182,6 @@ pub fn validate_profile(p: &EndpointProfile) -> Result<(), ApiError> {
     // Reasoning effort is a fixed vocabulary both clients share. Anything else
     // would be forwarded to a client that would simply reject it.
     validate_effort(p.effort.as_deref())?;
-    validate_context_cap(p)?;
     // Only an API the client names as one it speaks.
     if let Some(api) = p.api.as_deref()
         && !crate::adapters::agent(p.provider)?.apis().contains(&api)
@@ -333,7 +305,6 @@ mod tests {
             secret_ref: None,
             proxy_url: None,
             effort: None,
-            context_cap: None,
             model_aliases: Default::default(),
             models: Vec::new(),
             api: None,
@@ -399,7 +370,6 @@ mod tests {
             secret_ref: None,
             proxy_url: None,
             effort: None,
-            context_cap: None,
             model_aliases: Default::default(),
             models: Vec::new(),
             api: None,
@@ -459,7 +429,6 @@ mod tests {
             secret_ref: None,
             proxy_url: None,
             effort: None,
-            context_cap: None,
             model_aliases: Default::default(),
             models: Vec::new(),
             api: None,

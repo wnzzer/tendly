@@ -69,8 +69,6 @@ export interface EndpointProfile {
   proxy_url?: string | null;
   /** Reasoning effort default, when the client supports one. */
   effort?: string | null;
-  /** Tokens of context a session grows to before it compacts, for a client that has the setting (Claude Code); absent is its default. */
-  context_cap?: number | null;
   model_aliases?: Record<string, string>;
   /** The endpoint models a session's menu offers; empty or absent offers all it serves. */
   models?: string[];

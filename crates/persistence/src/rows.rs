@@ -96,7 +96,6 @@ pub(crate) fn profile_row(r: &rusqlite::Row<'_>) -> Result<EndpointProfile> {
         created_at: parse_time(r.get(7)?)?,
         proxy_url: r.get(8)?,
         effort: r.get(14)?,
-        context_cap: r.get(18)?,
         model_aliases: serde_json::from_str(&r.get::<_, String>(9)?).map_err(conversion_error)?,
         models: serde_json::from_str(&r.get::<_, String>(15)?).map_err(conversion_error)?,
         api: r.get(16)?,

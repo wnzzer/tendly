@@ -52,51 +52,6 @@ pub fn load(state_dir: &Path) -> ModelLimits {
         .unwrap_or_default()
 }
 
-/// Claude Code's auto-compact window variable: it makes the session compact
-/// at that size instead of at the model's own window (400k of a 1M model).
-/// Unlike `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which only states a window, it
-/// enforces. Claude Code reads it as a size of at least 100k, "400k" or
-/// "400000", and it also raises a smaller window to the number given.
-pub const AUTO_COMPACT_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
-/// The cap Claude Code sessions get unless their environment says otherwise.
-pub const DEFAULT_CLAUDE_CAP: u64 = 400_000;
-
-/// The auto-compact window to give a Claude Code session on `model`: the
-/// endpoint's cap, else the default, unless the model's window (the user's or
-/// the published one) is known and already within it, since the variable
-/// would raise it.
-pub fn claude_cap(state_dir: &Path, model: Option<&str>, cap: Option<u64>) -> Option<u64> {
-    // 0 is the endpoint saying "no limit": Claude Code keeps its own window.
-    let cap = cap.unwrap_or(DEFAULT_CLAUDE_CAP);
-    if cap == 0 {
-        return None;
-    }
-    let window = model.and_then(|model| context(state_dir, model).context_window);
-    match window {
-        Some(window) if window <= cap => None,
-        _ => Some(cap),
-    }
-}
-
-/// Give a Claude Code launch its cap. The session's own environment (its
-/// endpoint's) decides first: a value there sets the window, an unset there
-/// turns the cap off.
-pub fn apply_claude_cap(
-    spec: &mut tendly_runtime::SpawnSpec,
-    state_dir: &Path,
-    model: Option<&str>,
-    cap: Option<u64>,
-) {
-    if spec.env.contains_key(AUTO_COMPACT_ENV)
-        || spec.env_remove.iter().any(|k| k == AUTO_COMPACT_ENV)
-    {
-        return;
-    }
-    if let Some(window) = claude_cap(state_dir, model, cap) {
-        spec.env.insert(AUTO_COMPACT_ENV.into(), window.to_string());
-    }
-}
-
 /// The window the user set for `model`, if any.
 pub fn context_override(state_dir: &Path, model: &str) -> Option<u64> {
     load(state_dir)
@@ -252,55 +207,6 @@ mod tests {
             both.published, published.context_window,
             "the published one stays visible"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_claude_session_is_capped_at_400k_unless_its_model_is_smaller() {
-        let dir = directory();
-        assert_eq!(claude_cap(&dir, None, None), Some(400_000));
-        assert_eq!(
-            claude_cap(&dir, Some("claude-sonnet-5-5"), None),
-            Some(400_000)
-        );
-        assert_eq!(
-            claude_cap(&dir, Some("unlisted-gateway-model"), None),
-            Some(400_000)
-        );
-        save(&dir, &limits(&[("small-model", 200_000)])).unwrap();
-        assert_eq!(claude_cap(&dir, Some("small-model"), None), None);
-        assert_eq!(claude_cap(&dir, None, Some(0)), None, "0 is no limit");
-        assert_eq!(claude_cap(&dir, None, Some(250_000)), Some(250_000));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_cap_yields_to_what_the_endpoint_environment_says() {
-        let dir = directory();
-        let spec = || tendly_runtime::SpawnSpec {
-            program: "claude".into(),
-            args: vec![],
-            cwd: "/fixture".into(),
-            env: Default::default(),
-            env_remove: vec![],
-        };
-        let mut plain = spec();
-        apply_claude_cap(&mut plain, &dir, None, None);
-        assert_eq!(
-            plain.env.get(AUTO_COMPACT_ENV).map(String::as_str),
-            Some("400000")
-        );
-        let mut set = spec();
-        set.env.insert(AUTO_COMPACT_ENV.into(), "250k".into());
-        apply_claude_cap(&mut set, &dir, None, None);
-        assert_eq!(
-            set.env.get(AUTO_COMPACT_ENV).map(String::as_str),
-            Some("250k")
-        );
-        let mut off = spec();
-        off.env_remove.push(AUTO_COMPACT_ENV.into());
-        apply_claude_cap(&mut off, &dir, None, None);
-        assert!(!off.env.contains_key(AUTO_COMPACT_ENV));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

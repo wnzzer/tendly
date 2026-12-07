@@ -398,7 +398,6 @@ mod tests {
             secret_ref: None,
             proxy_url: None,
             effort: None,
-            context_cap: None,
             model_aliases: Default::default(),
             models: Vec::new(),
             api: None,

@@ -1598,11 +1598,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Use a query parameter name of letters, digits, _ . or -": "参数名只能包含字母、数字、_ . 或 -",
   "Authentication headers are managed by the balance configuration": "认证请求头由余额配置管理，脚本不能设置",
   "Thinking depth": "思考深度",
-  "Context cap": "上下文上限",
-  "Tokens of context a session grows to before it compacts. Default {n}.":
-    "会话上下文增长到多少 token 后压缩。默认 {n}。",
-  "No limit": "不限制",
-  Custom: "自定义",
   "Automatic · provider default": "自动 · 使用客户端默认值",
   "Plan · review before edits": "计划 · 修改前先审阅",
   "Load a model list to show the reasoning levels supported by this model.": "加载模型列表后显示该模型支持的思考级别。",
