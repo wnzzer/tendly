@@ -30,7 +30,7 @@ export interface ObjectRef {
 
 export interface RoutingReceipt {
   accepted?: boolean;
-  delivery?: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain";
+  delivery?: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain" | "withdrawn";
   reason?: string;
   replaces_session?: ObjectRef | null;
 }
@@ -430,6 +430,16 @@ export const loadMessageDelivery = (brainId: string, messageId: string) =>
   request<{ message?: { delivery?: RoutingReceipt["delivery"]; reason?: string | null } }>(
     `${base}/brains/${encodeURIComponent(brainId)}/objects/${encodeURIComponent(`message:${messageId}`)}?detail=true`,
   ).then(view => view.message);
+/**
+ * Takes back a message the person sent from this brain's composer while it is
+ * still queued or parked. `withdrawn` is false when it already went (or was
+ * refused), with the delivery it ended in.
+ */
+export const withdrawBrainMessage = (brainId: string, messageId: string) =>
+  request<{ withdrawn: boolean; delivery: NonNullable<RoutingReceipt["delivery"]> }>(
+    `${base}/brains/${encodeURIComponent(brainId)}/messages/${encodeURIComponent(messageId)}/withdraw`,
+    { method: "POST" },
+  );
 /**
  * The brains as last read, shared: the sidebar keeps it fresh, and opening a
  * session asks it whether that session is a brain, which opens in the super

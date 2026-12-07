@@ -5662,6 +5662,103 @@ async fn ticket_messages_acknowledge_busy_steering_and_follow_a_replacement_once
     f.state.chats.shutdown().await;
 }
 
+/// A message the person sent to a ticket by mistake can be taken back while
+/// Tendly still holds it, and then never reaches the worker; one the worker
+/// already has stays delivered (docs/super-agent.md, 投递提示规则).
+#[tokio::test]
+async fn the_person_withdraws_a_parked_ticket_message_before_the_worker_starts() {
+    use super::conversation_tests::wait_event;
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    let target = Ref::uuid(RefKind::Ticket, ticket_id);
+    let send = |id: Uuid, content: &str| {
+        let (app, body) = (
+            f.app(),
+            json!({"id": id, "target_ref": target, "content": content}),
+        );
+        let path = format!("/api/sessions/{brain}/conversation/message");
+        async move { call(app, "POST", &path, body).await }
+    };
+    let wrong = Uuid::new_v4();
+    let (status, parked) = send(wrong, "A new question meant for the brain").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{parked}");
+    assert_eq!(parked["delivery"], "parked");
+    let recent = format!("/api/orchestrator/brains/{brain}/recent-refs");
+    let (_, listed) = call(f.app(), "GET", &recent, Value::Null).await;
+    assert_eq!(listed["refs"][0]["ref"], json!(target), "{listed}");
+
+    let withdraw = |brain: Uuid, id: Uuid| {
+        let (app, path) = (
+            f.app(),
+            format!("/api/orchestrator/brains/{brain}/messages/{id}/withdraw"),
+        );
+        async move { call(app, "POST", &path, Value::Null).await }
+    };
+    // Another brain cannot reach this ledger's messages.
+    let (other, _) = brain_with_token(&f).await;
+    let (status, _) = withdraw(other.id, wrong).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, taken) = withdraw(brain, wrong).await;
+    assert_eq!(status, StatusCode::OK, "{taken}");
+    assert_eq!(taken["withdrawn"], true);
+    assert_eq!(taken["delivery"], "withdrawn");
+    let reference = Ref::uuid(RefKind::Message, wrong);
+    let stored = f.state.store.message_status(&reference).unwrap().unwrap();
+    assert_eq!(stored["delivery"], "closed", "{stored}");
+    assert_eq!(stored["reason"], "Withdrawn by the person");
+    // Asking again says the same.
+    let (_, again) = withdraw(brain, wrong).await;
+    assert_eq!(again["withdrawn"], true);
+    // A withdrawn message no longer makes its ticket "recently addressed".
+    let (_, listed) = call(f.app(), "GET", &recent, Value::Null).await;
+    assert_eq!(listed["refs"], json!([]), "{listed}");
+    let kept = Uuid::new_v4();
+    let (status, _) = send(kept, "Meant for the worker").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // The worker starts and reads only the message that was kept.
+    crate::scheduler::pass(&f.state).await;
+    let worker = f
+        .state
+        .store
+        .ticket(ticket_id)
+        .unwrap()
+        .unwrap()
+        .session_id
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    wait_for_message_delivery(&f, kept).await;
+    let events = f.state.store.conversation(worker).unwrap().events;
+    assert!(events.iter().any(|event| event["id"] == kept.to_string()));
+    assert!(!events.iter().any(|event| event["id"] == wrong.to_string()));
+    let stored = f.state.store.message_status(&reference).unwrap().unwrap();
+    assert_eq!(stored["delivery"], "closed", "{stored}");
+
+    // Delivered is delivered: it is not pretended back.
+    let (status, late) = withdraw(brain, kept).await;
+    assert_eq!(status, StatusCode::OK, "{late}");
+    assert_eq!(late["withdrawn"], false);
+    assert_eq!(late["delivery"], "delivered");
+
+    // A message the brain itself sent is not the person's to withdraw.
+    let from_brain = Uuid::new_v4();
+    tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_session",
+            json!({"action": "message", "target_ref": target, "text": "From the brain", "message_id": from_brain}),
+        )
+        .await,
+    );
+    let (status, _) = withdraw(brain, from_brain).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn recent_refs_list_the_objects_the_person_last_addressed_from_the_brain() {
     use tendly_domain::{Ref, RefKind};

@@ -43,7 +43,11 @@ const session = (id: string, title: string, extra: Partial<Session> = {}) =>
     error: null,
     ...extra,
   }) as Session;
-export const brain = session("brain-1", "超级 agent");
+export const brain = session(
+  "brain-1",
+  "超级 agent",
+  new URLSearchParams(location.search).get("scene") === "composer" ? { status: "running" } : {},
+);
 const WORKTREE = "/home/dev/agentdock.worktrees/tendly-ticket-drawer-acceptance-from-row-and-details";
 export const sessions: Session[] = [
   brain,
@@ -522,7 +526,44 @@ export const requirements: RequirementView[] = [
   view("r-page", "工单独立页面（放弃）", "cancelled", [], []),
 ];
 
+// `?scene=composer`: the brain's conversation connects (offline), so the
+// composer's target strip and a parked message's withdraw buttons can be shown.
+const composerScene = new URLSearchParams(location.search).get("scene") === "composer";
+const brainConversation = {
+  mode: "structured",
+  running: true,
+  events: [
+    { type: "ready", seq: 1 },
+    { type: "message", seq: 2, id: "u-1", role: "user", text: "T-5 的评估结论出来了吗？" },
+    {
+      type: "message",
+      seq: 3,
+      id: "a-1",
+      role: "assistant",
+      text: "出来了：T-5 的重命名与归档已就绪，删除仍差确认弹窗。",
+    },
+  ],
+};
+const composerAnswers: [RegExp, unknown][] = composerScene
+  ? [
+      [/^\/sessions\/brain-1\/conversation$/, brainConversation],
+      [
+        /^\/sessions\/brain-1\/conversation\/(message|steer)$/,
+        (body: { id?: string }) => ({
+          accepted: true,
+          id: body.id,
+          message_id: body.id,
+          delivery: "parked",
+          reason: "Waiting for an active session",
+        }),
+      ],
+      [/^\/orchestrator\/brains\/[^/]+\/recent-refs$/, { refs: [] }],
+      [/^\/orchestrator\/brains\/[^/]+\/objects\//, { message: { delivery: "parked" } }],
+      [/^\/orchestrator\/brains\/[^/]+\/messages\/[^/]+\/withdraw$/, { withdrawn: true, delivery: "withdrawn" }],
+    ]
+  : [];
 const answers: [RegExp, unknown][] = [
+  ...composerAnswers,
   [
     /^\/orchestrator\/requirements/,
     { requirements: new URLSearchParams(location.search).has("empty") ? [] : requirements },
@@ -557,17 +598,39 @@ const answers: [RegExp, unknown][] = [
 ];
 const reply = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-window.fetch = async input => {
+window.fetch = async (input, init) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
   if (!url.pathname.startsWith("/api/")) return reply({ error: "preview" }, 404);
   const path = url.pathname.slice(4);
   const answer = answers.find(([pattern]) => pattern.test(path));
   if (!answer) console.info("preview: unanswered", path);
-  return answer ? reply(answer[1]) : reply({ error: "Not in the preview" }, 404);
+  const sentBody = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+  const body = typeof answer?.[1] === "function" ? (answer[1] as (body: unknown) => unknown)(sentBody) : answer?.[1];
+  return answer ? reply(body) : reply({ error: "Not in the preview" }, 404);
 };
-// The brain's conversation never connects: the drawer beside it is what is shown.
+// The brain's conversation never connects, so the drawer beside it is what is
+// shown -- except in the composer scene, where the socket opens at once and
+// `window.shotSocket.say(text)` adds a reply from the brain.
 window.WebSocket = class extends EventTarget {
   readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onerror = null;
+  onclose = null;
+  binaryType = "arraybuffer";
+  constructor() {
+    super();
+    if (!composerScene) return;
+    (window as unknown as { shotSocket: unknown }).shotSocket = this;
+    setTimeout(() => {
+      this.readyState = 1;
+      this.onopen?.();
+    });
+  }
+  say(text: string) {
+    const seq = Date.now();
+    this.onmessage?.({ data: JSON.stringify({ type: "message", seq, id: `a-${seq}`, role: "assistant", text }) });
+  }
   send() {}
   close() {}
 } as unknown as typeof WebSocket;

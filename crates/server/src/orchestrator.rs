@@ -2431,6 +2431,10 @@ pub fn routes() -> Router<AppState> {
             get(recent_refs),
         )
         .route(
+            "/api/orchestrator/brains/{id}/messages/{message}/withdraw",
+            post(withdraw_message),
+        )
+        .route(
             "/api/orchestrator/settings",
             get(get_settings).put(put_settings),
         )
@@ -2473,6 +2477,32 @@ async fn recent_refs(
     })
     .await?;
     Ok(Json(json!({ "refs": refs })))
+}
+
+/// Takes back a message the person sent from this brain's composer while
+/// Tendly still holds it (queued or parked; docs/super-agent.md, 投递提示规则).
+/// One already handed to a worker stays delivered: `withdrawn` is false and
+/// `delivery` says where it ended.
+async fn withdraw_message(
+    State(state): State<AppState>,
+    Path((brain, message)): Path<(SessionId, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    let reference = Ref::uuid(RefKind::Message, message);
+    // Held messages are delivered under this lock, so none goes out mid-withdrawal.
+    let _guard = state.operations.lock().await;
+    let delivery = db(&state, move |store| {
+        if !store.object_owned_by(&reference, brain)? {
+            return Ok(None);
+        }
+        store.withdraw_message(&reference)
+    })
+    .await?
+    .ok_or_else(|| ApiError::missing("Message"))?;
+    Ok(Json(json!({
+        "message_id": message,
+        "withdrawn": delivery == "withdrawn",
+        "delivery": delivery,
+    })))
 }
 
 async fn object_view(

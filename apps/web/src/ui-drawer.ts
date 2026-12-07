@@ -11,9 +11,12 @@ import "./features/appearance";
 import OrchestratorPane from "./features/OrchestratorPane.vue";
 import OrchestratorPlan from "./features/OrchestratorPlan.vue";
 import { ORCHESTRATOR_CHAT } from "./features/orchestrator-chat";
+import { backendCapabilities } from "./features/backend-capabilities";
 import "./styles.css";
 
 const query = new URLSearchParams(location.search);
+// The composer scene talks to the brain's conversation as a structured chat.
+if (query.get("scene") === "composer") Object.assign(backendCapabilities, { structuredChat: true });
 const Harness = defineComponent(
   () => () =>
     h("div", { class: "shot-pane" }, [

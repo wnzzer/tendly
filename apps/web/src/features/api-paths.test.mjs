@@ -4,7 +4,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, relative } from "node:path";
 import { request } from "./api.ts";
-import { loadMessageDelivery, loadRecentRefs } from "./orchestrator.ts";
+import { loadMessageDelivery, loadRecentRefs, withdrawBrainMessage } from "./orchestrator.ts";
 import { sessionConnections } from "./session-connection.ts";
 
 let calls;
@@ -38,6 +38,11 @@ test("a queued message's delivery is polled under /api, never /api/api", async (
   assert.deepEqual(calls, [
     { url: "/api/orchestrator/brains/brain-1/objects/message%3Am-1?detail=true", method: "GET" },
   ]);
+});
+
+test("withdrawing a held message posts once under /api", async () => {
+  await withdrawBrainMessage("brain-1", "m-1");
+  assert.deepEqual(calls, [{ url: "/api/orchestrator/brains/brain-1/messages/m-1/withdraw", method: "POST" }]);
 });
 
 test("request refuses a path that already carries the /api prefix, without sending it", async () => {

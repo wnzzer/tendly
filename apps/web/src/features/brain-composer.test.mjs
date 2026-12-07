@@ -1,21 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { brainCandidates, brainTargets } from "./brain-targets.ts";
-import { brainReceipts, deliveryToast, withBrainReceipts } from "./brain-delivery.ts";
+import { brainCandidates, brainTargets, choiceStands } from "./brain-targets.ts";
+import { brainReceipts, deliveryToast, withBrainReceipts, withdrawable } from "./brain-delivery.ts";
 
 const at = minutes => new Date(Date.UTC(2026, 11, 1, 0, minutes)).toISOString();
 const views = [
   {
     requirement: { id: "r1", title: "超级 Agent 会话 UI 美化", status: "active", updated_at: at(1) },
     tickets: [
-      { id: "t1", key: "A", title: "投递提示规则", stage: "running", updated_at: at(5) },
-      { id: "t2", key: "B", title: "目标 chip 选择器", stage: "queued", updated_at: at(3) },
-      { id: "t3", key: "C", title: "旧方案", stage: "delivered", updated_at: at(9) },
+      { id: "t1", key: "A", title: "投递提示规则", stage: "running", session_id: "w1", updated_at: at(5) },
+      { id: "t2", key: "B", title: "目标 chip 选择器", stage: "running", session_id: "w2", updated_at: at(3) },
+      { id: "t3", key: "C", title: "旧方案", stage: "delivered", session_id: "w3", updated_at: at(9) },
     ],
   },
   {
     requirement: { id: "r2", title: "Gemini 登录排查", status: "active", updated_at: at(2) },
-    tickets: [{ id: "t4", key: "A", title: "查清未登录原因", stage: "review", updated_at: at(4) }],
+    tickets: [{ id: "t4", key: "A", title: "查清未登录原因", stage: "review", session_id: "w4", updated_at: at(4) }],
   },
 ];
 const targets = brainTargets(views);
@@ -34,6 +34,7 @@ test("targets name tickets by key and title, under their requirement", () => {
   assert.equal(ticket.label, "A · 投递提示规则");
   assert.equal(ticket.requirement, "超级 Agent 会话 UI 美化");
   assert.deepEqual(ticket.ref, { kind: "ticket", id: "t1" });
+  assert.equal(ticket.worker, true);
 });
 
 test("a ticket key or title phrase offers that object; closed objects are never offered", () => {
@@ -67,11 +68,12 @@ test("at most three candidates", () => {
         key,
         title: `接口 ${key}`,
         stage: "running",
+        session_id: `w${key}`,
         updated_at: at(index),
       })),
     },
   ]);
-  assert.equal(brainCandidates("接口那几张票", many, []).length, 3);
+  assert.equal(brainCandidates("这个先停一下", many, [], "r").length, 3);
 });
 
 test("only an out-of-the-ordinary delivery raises a toast", () => {
@@ -115,4 +117,75 @@ test("each sent message carries its status; a worker-directed one is placed wher
     ],
   );
   assert.equal(withBrainReceipts(items, new Map()), items);
+});
+
+// The two misroutes the person met (ROUTE-FIX). The titles here are stand-ins
+// sharing words with the drafts, as the real ones did.
+const misroute = brainTargets([
+  {
+    requirement: { id: "r9", title: "0.1.152 发版", status: "active", updated_at: at(1) },
+    tickets: [
+      // Queued, so no worker session yet: a message to it would only park.
+      {
+        id: "ci",
+        key: "CI-REUSE",
+        title: "复审会话复用 main 的 CI 结果",
+        stage: "queued",
+        session_id: null,
+        updated_at: at(8),
+      },
+      {
+        id: "tz",
+        key: "TOPAZ-404",
+        title: "TOPAZ 提交后查询失败排查",
+        stage: "review",
+        session_id: "wz",
+        updated_at: at(7),
+      },
+      { id: "td", key: "TOPAZ-405", title: "提交接口重试", stage: "delivered", session_id: "wd", updated_at: at(6) },
+    ],
+  },
+]);
+
+test("case 1: a new topic that shares a word with a queued ticket's title offers no ticket", () => {
+  const draft = "有个问题 就是坏掉的会话 好像不会修复";
+  assert.deepEqual(values(brainCandidates(draft, misroute, ["ticket:ci"], "r9")), []);
+  assert.deepEqual(values(brainCandidates(draft, misroute, ["ticket:ci"], "r9", true)), []);
+  // A ticket with no worker session is never offered, even by its key or pronouns.
+  assert.equal(misroute.find(target => target.value === "ticket:ci").worker, false);
+  assert.deepEqual(values(brainCandidates("CI-REUSE 怎么还在排队", misroute, [])), []);
+  assert.ok(!values(brainCandidates("刚才那个呢", misroute, ["ticket:ci"])).includes("ticket:ci"));
+});
+
+test("case 2: right after the brain relays a ticket's conclusion, the follow-up stays with the brain", () => {
+  const draft = "是不是提交成功但查询失败";
+  // Words shared with the ticket's title are not a reference.
+  assert.deepEqual(values(brainCandidates(draft, misroute, ["ticket:tz"], "r9", true)), []);
+  // Nor is a pronoun once the brain has spoken: "this" is what it just said.
+  assert.deepEqual(values(brainCandidates("这个是不是提交成功但查询失败", misroute, ["ticket:tz"], "r9", true)), []);
+  // Naming the ticket still offers it, and only offers it.
+  assert.deepEqual(values(brainCandidates("TOPAZ-404 是不是提交成功", misroute, [], "r9", true)), ["ticket:tz"]);
+  // A delivered ticket is never offered.
+  assert.deepEqual(values(brainCandidates("TOPAZ-405 还要改吗", misroute, [])), []);
+});
+
+test("an explicit choice of a ticket lapses once the brain speaks after it", () => {
+  assert.equal(choiceStands(undefined, "a1"), false);
+  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, "a1"), true);
+  // The brain relayed the ticket's conclusion: the next message is for it.
+  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, "a2"), false);
+  // Choosing the super agent itself never lapses.
+  assert.equal(choiceStands({ value: "", brainTurn: "a1" }, "a2"), true);
+});
+
+test("a ticket-directed message can be withdrawn only while Tendly still holds it", () => {
+  for (const delivery of ["queued", "parked"]) assert.equal(withdrawable(delivery), true, delivery);
+  for (const delivery of ["delivered", "steered", "uncertain", "closed", "withdrawn", "failed"])
+    assert.equal(withdrawable(delivery), false, delivery);
+  assert.equal(deliveryToast("m", { delivery: "withdrawn", text: "x" }), undefined);
+  const records = new Map([
+    ["w1", { delivery: "parked", text: "to ticket", target: "R › CI-REUSE", targetRef: { kind: "ticket", id: "ci" } }],
+  ]);
+  const [row] = withBrainReceipts([], records);
+  assert.deepEqual(row.sent, { delivery: "parked", target: "R › CI-REUSE", ticket: true });
 });
