@@ -1640,7 +1640,7 @@ onBeforeUnmount(() => {
                       schedule();
                     "
                   >
-                    <Icon name="x" :size="12" />
+                    <Icon name="close" :size="12" />
                   </button>
                 </div>
                 <div class="window-row">

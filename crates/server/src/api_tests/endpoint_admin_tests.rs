@@ -500,3 +500,166 @@ async fn compaction_is_for_claude_code_only() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+/// An endpoint that runs on the host's own Claude configuration takes the
+/// same three settings: they are Tendly's, so none of them touches the
+/// host's files, and the window follows the model its catalog runs by default.
+#[tokio::test]
+async fn a_host_configuration_endpoint_is_paused_and_configured_without_touching_the_host() {
+    let mut f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (source_id, config_dir) = f.native_source(ProviderKind::ClaudeCode, Vec::new());
+    let listing = |dir: &std::path::Path| {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name(),
+                    std::fs::read(entry.path()).unwrap_or_default(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let (status, profile) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles/import-native",
+        json!({"source_id": source_id, "name": "claude code max", "confirmed_shared_config": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    let profile: EndpointProfile = serde_json::from_value(profile).unwrap();
+    let id = profile.id.to_string();
+    let host_before = listing(&config_dir);
+    let mut events = f.state.activity.subscribe();
+
+    // Pause and enable.
+    let (_, result) = answered(
+        &f,
+        &mut events,
+        json!({ "action": "disable", "id": id, "reason": "weekly limit" }),
+        true,
+    )
+    .await;
+    assert_eq!(tool_text(&result)["updated"]["enabled"], false, "{result}");
+    assert_eq!(tool_text(&result)["updated"]["host_configuration"], true);
+    let refused = crate::endpoint_usability::require(
+        &f.state,
+        Some(profile.id),
+        ProviderKind::ClaudeCode,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.message.contains("weekly limit"),
+        "{}",
+        refused.message
+    );
+    answered(
+        &f,
+        &mut events,
+        json!({ "action": "enable", "id": id }),
+        true,
+    )
+    .await;
+
+    // Its environment and windows, in one change; its endpoint stays the host's.
+    let text = error_text(
+        &endpoint_tool(
+            &f,
+            json!({ "action": "update", "id": id, "model": "claude-3-7-sonnet" }),
+        )
+        .await,
+    );
+    assert!(text.contains("host configuration"), "{text}");
+    // Checked before asking: TENDLY_ names are reserved.
+    let text = error_text(
+        &endpoint_tool(
+            &f,
+            json!({ "action": "update", "id": id, "environment": { "TENDLY_FIXTURE_FLAG_X": "1" } }),
+        )
+        .await,
+    );
+    assert!(text.contains("reserved"), "{text}");
+    let (_, result) = answered(
+        &f,
+        &mut events,
+        json!({ "action": "update", "id": id,
+            "environment": { "HOST_FIXTURE_FLAG": "1" },
+            "context_windows": { "claude-3-7-sonnet": { "context_window": 180_000, "auto_compact": true } } }),
+        true,
+    )
+    .await;
+    assert_eq!(result["isError"], false, "{result}");
+    let updated = &tool_text(&result)["updated"];
+    assert_eq!(updated["environment"]["HOST_FIXTURE_FLAG"]["value"], "1");
+    assert_eq!(
+        updated["context_windows"]["claude-3-7-sonnet"]["context_window"],
+        180_000
+    );
+
+    // The window reaches a session that names no model once the catalog says
+    // which one the host runs by default.
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let session = f
+        .state
+        .store
+        .create_session_with_profile(
+            workspace.id,
+            ProviderKind::ClaudeCode,
+            "s",
+            Some(profile.id),
+        )
+        .unwrap();
+    let env = crate::launch::prepare(&f.state, &session)
+        .await
+        .unwrap()
+        .env;
+    assert_eq!(env["HOST_FIXTURE_FLAG"], "1");
+    assert!(
+        !env.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+        "no model known yet: nothing is guessed"
+    );
+    let live = f
+        .state
+        .store
+        .get_endpoint_profile(profile.id)
+        .unwrap()
+        .unwrap();
+    crate::model_catalog::remember(
+        &f.state,
+        &live,
+        crate::model_catalog::ModelCatalog {
+            models: vec![crate::model_catalog::ModelEntry {
+                id: "claude-3-7-sonnet".into(),
+                name: "Sonnet".into(),
+                efforts: Vec::new(),
+                reports_efforts: false,
+                is_default: true,
+                context_window: None,
+                published_context: None,
+            }],
+            source_url: "fixture".into(),
+            has_more: false,
+            fetched_at: chrono::Utc::now(),
+        },
+    );
+    let env = crate::launch::prepare(&f.state, &session)
+        .await
+        .unwrap()
+        .env;
+    assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "180000");
+
+    assert_eq!(
+        listing(&config_dir),
+        host_before,
+        "the host's files are untouched"
+    );
+}

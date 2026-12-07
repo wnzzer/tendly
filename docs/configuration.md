@@ -117,6 +117,8 @@ Precedence is command line → environment → file → default. `--lan` outrank
 
 **Settings → Endpoint profiles** manages each endpoint; agents do the same through `tendly_endpoint` ([Agent tools](agent-tools.md#managing-endpoints)), and every change they make waits for you to approve it in the window.
 
+All three settings below belong to Tendly, so an endpoint that runs on the host's own configuration (an imported **Host Claude Code configuration**, or an official account) takes them too: pausing it, its environment variables and its context windows never write to the host's configuration files. Such an endpoint names no model of its own; its window applies to the model its catalog reports as its default (once that list has been read), or to the model a session picks.
+
 ### Enable and disable
 
 Each endpoint in the list has a switch; an open endpoint shows the same switch at the top of its settings, with an optional **Reason** and **Enable again at** time. A disabled endpoint carries a *Disabled* badge and its reason in the list.
@@ -144,7 +146,7 @@ Agents cannot write secrets: a key, a token or a secret reference is refused, an
 
 ### Context windows by endpoint and model
 
-Under **Advanced**, the default model's **Context window** and each chosen model's window are set for that endpoint alone (a host configuration lists its windows by model ID). Such a window:
+Under **Advanced**, the default model's **Context window** and each chosen model's window are set for that endpoint alone; a host configuration lists its windows by model ID, with a row to add one. Such a window:
 
 - counts a session's context on that endpoint in the panel, ahead of a window set for the model on every endpoint and the published one;
 - reaches the client as the window it has (Claude Code: `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; Codex: `model_context_window`; Pi: the model's `contextWindow`);
@@ -152,7 +154,7 @@ Under **Advanced**, the default model's **Context window** and each chosen model
 
 For Claude Code, **Compact at the window** also sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to that window at launch; an explicit environment value for it wins. Nothing is set by default: an endpoint with no window keeps the client's own behavior. REST: `GET`/`PUT /api/endpoint-profiles/{id}/context-windows` with `{"models": {"<model id>": {"context_window": 180000, "auto_compact": true}}}` (an empty `models` removes them all); `GET /api/models/context?model=…&endpoint=…` answers with that endpoint's window. These are kept in `<state>/model-limits.json` beside the per-model windows, which `PUT /api/models/limits` replaces without touching an endpoint's own.
 
-![A disabled endpoint: the list switch and badge, and its reason and end in its settings](assets/endpoint-management.png)
+![A disabled host-configuration endpoint: the list switch and badge, and its reason and end in its settings](assets/endpoint-management.png)
 
 ![An endpoint's own context window, with Claude Code compacting at it](assets/endpoint-context-window.png)
 

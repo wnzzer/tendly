@@ -316,6 +316,14 @@ pub async fn discover_cached(
         .await
 }
 
+/// Keep `catalog` as this profile's list, as a read would.
+#[cfg(test)]
+pub(crate) fn remember(state: &crate::AppState, profile: &EndpointProfile, catalog: ModelCatalog) {
+    state
+        .model_catalog
+        .store(cache_key(state, profile), catalog);
+}
+
 /// The list last read for this profile, if any, without asking again.
 pub fn cached(state: &crate::AppState, profile: &EndpointProfile) -> Option<ModelCatalog> {
     state.model_catalog.peek(&cache_key(state, profile))

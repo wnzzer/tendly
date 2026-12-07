@@ -161,6 +161,27 @@ pub fn own_window(state: &AppState, profile: &EndpointProfile, model: &str) -> O
         })
 }
 
+/// The model a session on this endpoint runs, for its window: the one its
+/// configuration names, else (a host configuration names none) the default
+/// its catalog reported when last read. None when neither is known.
+pub fn launch_model(state: &AppState, session: &tendly_domain::Session) -> Option<String> {
+    session
+        .endpoint_snapshot
+        .as_ref()
+        .and_then(crate::providers::resolve_model)
+        .or_else(|| {
+            let profile = state
+                .store
+                .get_endpoint_profile(session.endpoint_profile_id?)
+                .ok()??;
+            crate::model_catalog::cached(state, &profile)?
+                .models
+                .into_iter()
+                .find(|entry| entry.is_default)
+                .map(|entry| entry.id)
+        })
+}
+
 /// Check one endpoint's windows: real model IDs, sane sizes, none above the
 /// model's own window, and compaction only for a client that does it.
 pub fn validate_endpoint(

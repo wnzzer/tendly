@@ -171,7 +171,7 @@ Dispatch tries `endpoint_id` first, then the ordered alternatives. Inference con
 
 ### Managing endpoints
 
-`tendly_endpoint` changes an endpoint only once you approve its card in the window; with no window open it fails and nothing changes. This holds for `delete` as well.
+`tendly_endpoint` changes an endpoint only once you approve its card in the window; with no window open it fails and nothing changes. This holds for `delete` as well. Everything below also works on an endpoint that uses the host's own configuration (`host_configuration: true`): there, `update` takes only `name`, `environment` and `context_windows`, and none of them writes to the host's files.
 
 - `disable` with `id`, and optionally `reason` and `until` (RFC 3339): no new tickets or reviews go to it, backup routing skips it, and `tendly_ticket plan`/`add` naming it is refused with that reason. Running sessions carry on; its configuration and key are kept. `enable` switches it back on; a pause with `until` ends by itself. The notice offers **Undo**.
 - `update` with `environment` merges into the endpoint's variables for new sessions: a string sets one, `null` removes the entry, `{"kind": "unset"}` removes the variable from the session's environment. For example `{"action": "update", "id": "…", "environment": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"}}`. Secrets are refused: a key or token name with a plain value, a secret reference, or a change to a variable that holds one. You type those in the window.
