@@ -71,11 +71,7 @@ import {
   type BrainTarget,
   type ComposerChoice,
 } from "./brain-targets";
-import {
-  loadMessageDelivery,
-  loadRecentRefs,
-  withdrawBrainMessage,
-} from "./orchestrator";
+import { loadMessageDelivery, loadRecentRefs, withdrawBrainMessage } from "./orchestrator";
 import { loadPreferences } from "./preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
