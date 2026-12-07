@@ -62,6 +62,7 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
     // the unattended launch, or the stricter mode its endpoint chose.
     let policy = crate::preferences::worker_policy(state, session).await?;
     let init = chat_init(&spec, session, role, policy);
+    let window = super::restart::window(state, session);
     #[cfg(test)]
     if let Some(script) = &state.chat_fixture {
         let mut command = crate::bridge::node_command(&[], script);
@@ -70,13 +71,15 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
             command.env_remove(key);
         }
         let child = command.spawn().map_err(ApiError::internal)?;
-        return run_adapter(
+        let runtime = run_adapter(
             state,
             session,
             crate::chat_fixture::FixtureAdapter::new(child)?,
             init,
         )
-        .await;
+        .await?;
+        *runtime.launch_window.lock().expect("launch window") = Some(window);
+        return Ok(runtime);
     }
     let adapter = match session.provider {
         ProviderKind::Pi => crate::pi_chat::adapter(&spec.env, &spec.env_remove),
@@ -84,7 +87,9 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         ProviderKind::ClaudeCode => crate::claude_chat::adapter(&spec.env, &spec.env_remove),
         _ => crate::codex_chat::adapter(&spec.env, &spec.env_remove),
     };
-    run_adapter(state, session, adapter, init).await
+    let runtime = run_adapter(state, session, adapter, init).await?;
+    *runtime.launch_window.lock().expect("launch window") = Some(window);
+    Ok(runtime)
 }
 
 /// The job a client starts with: its launch, and what its role makes of the
@@ -144,6 +149,7 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
         worker: Mutex::default(),
         supervisor: Mutex::default(),
         registered: Instant::now(),
+        launch_window: Mutex::default(),
     });
     db(state, move |s| {
         s.set_session_status(id, SessionStatus::Starting)

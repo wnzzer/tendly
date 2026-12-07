@@ -79,6 +79,15 @@ import ChatApprovalDock from "./ChatApprovalDock.vue";
 import { useApprovalAnswers } from "./approval-answers";
 import TaskReviewDialog from "./TaskReviewDialog.vue";
 import AgentToolsSwitch from "./AgentToolsSwitch.vue";
+import {
+  cancelRestart,
+  loadRestartStatus,
+  requestRestart,
+  restartBanner,
+  restartChangeLabels,
+  restartOffered,
+  type RestartStatus,
+} from "./session-restart";
 import { useMobile } from "./mobile";
 import { describeModel, resolvedDefaultName } from "./model-description";
 import ContextRing from "./ContextRing.vue";
@@ -1484,6 +1493,15 @@ function attach(id: string, own: number) {
       }
       if (message.type === "approval_resolved") approvalAnswers.clear(message.id);
       if (message.type === "configuration" || message.type === "exit") approvalAnswers.clear();
+      // Whether a restart is waiting, or would change anything, moves with
+      // the client's life and its turns.
+      if (
+        message.type === "restarted" ||
+        message.type === "ready" ||
+        message.type === "exit" ||
+        (message.type === "turn" && message.status !== "running")
+      )
+        void refreshRestart();
       // A turn starting is also worth reporting: the session takes its name from
       // the message that opened it, and the sidebar is where that name is read.
       if (message.type === "turn") emit("changed");
@@ -1663,6 +1681,7 @@ onMounted(() => {
 let stopPageReturn = () => {};
 onMounted(() => {
   stopPageReturn = onPageReturn(stale => {
+    if (mounted.value) void refreshRestart();
     if (!mounted.value || isPreview.value || loading.value || actionBusy.value || mode.value !== "structured") return;
     // A view that gave up re-reads the conversation; a live or retrying one is
     // woken, which replaces a stale socket and probes one that looks open.
@@ -2124,6 +2143,58 @@ function requestEnd() {
   closeSessionMenu();
   confirmEnd.value = true;
 }
+/** What a restart on the endpoint's current configuration would change (session-restart.ts). */
+const restartStatus = ref<RestartStatus>();
+let restartGeneration = 0;
+async function refreshRestart() {
+  const id = props.session.id,
+    own = ++restartGeneration;
+  if (isPreview.value || props.session.provider === "terminal") {
+    restartStatus.value = undefined;
+    return;
+  }
+  try {
+    const status = await loadRestartStatus(id);
+    if (own === restartGeneration && props.session.id === id) restartStatus.value = status;
+  } catch {
+    if (own === restartGeneration) restartStatus.value = undefined;
+  }
+}
+watch(
+  [() => props.session.id, () => props.session.status, () => props.session.updated_at, () => props.profiles, running],
+  () => void refreshRestart(),
+);
+// Read once mounted, never while rendering on the server.
+onMounted(() => void refreshRestart());
+const restartBannerKind = computed(() => restartBanner(restartStatus.value));
+const restartChanges = computed(() =>
+  restartChangeLabels(restartStatus.value?.changes ?? [])
+    .map(label => t(label))
+    .join(t(", ")),
+);
+/** Restart now when idle; while a turn runs, after it ends, or now with `immediate`. */
+async function restartSession(immediate = false) {
+  closeSessionMenu();
+  if (isPreview.value || actionBusy.value) return;
+  await runAction(async id => {
+    await requestRestart(id, immediate);
+    if (props.session.id !== id || !mounted.value) return;
+    emit("changed");
+    await refreshRestart();
+  });
+}
+async function cancelPendingRestart() {
+  if (isPreview.value || actionBusy.value) return;
+  await runAction(async id => {
+    const status = await cancelRestart(id);
+    if (props.session.id === id && mounted.value) restartStatus.value = status;
+  });
+}
+function restartedText(item: { by: string }) {
+  if (item.by === "self") return t("The agent restarted its session on the latest endpoint settings");
+  if (item.by === "agent") return t("Restarted by the agent that started it, on the latest endpoint settings");
+  return t("Restarted on the latest endpoint settings");
+}
 function cancelEndpointChange() {
   endpointConfirm.value = false;
   selectedProfile.value = props.session.endpoint_profile_id ?? "";
@@ -2540,7 +2611,31 @@ function keydown(event: KeyboardEvent) {
           >
             <Icon name="terminal" :size="14" />{{ t("Open this session in a terminal") }}</button
           ><AgentToolsSwitch v-if="capabilities.agentTools" :session-id="session.id" />
-          <hr v-if="running" class="chat-menu-divider" />
+          <hr v-if="running || restartOffered(restartStatus)" class="chat-menu-divider" />
+          <button
+            v-if="restartOffered(restartStatus)"
+            class="chat-restart-button"
+            :disabled="actionBusy"
+            :title="
+              t('Ends the client and starts it again on the endpoint\'s current settings; the conversation continues')
+            "
+            @click="restartSession(false)"
+          >
+            <Icon name="refresh" :size="14" />{{
+              t(
+                restartStatus?.busy
+                  ? "Restart after this turn (apply latest endpoint settings)"
+                  : "Restart (apply latest endpoint settings)",
+              )
+            }}</button
+          ><button
+            v-if="restartOffered(restartStatus) && restartStatus?.busy"
+            class="chat-restart-now-button"
+            :disabled="actionBusy"
+            @click="restartSession(true)"
+          >
+            <Icon name="refresh" :size="14" />{{ t("Restart now (interrupts this turn)") }}
+          </button>
           <button v-if="running" class="chat-end-button" :disabled="actionBusy" @click="requestEnd">
             <Icon name="stop" :size="14" />{{ t("End session…") }}
           </button>
@@ -2560,6 +2655,18 @@ function keydown(event: KeyboardEvent) {
       {{ t(streamNotice) }}<button class="chat-link" @click="load()">{{ t("Reconnect view") }}</button>
     </div>
     <div v-if="notice" class="chat-notice">{{ t(notice) }}</div>
+    <div v-if="restartBannerKind === 'changed'" class="chat-notice chat-restart-notice" role="status">
+      {{ t("Endpoint settings changed; they take effect after a restart") }} · {{ restartChanges
+      }}<button class="chat-link" :disabled="actionBusy" @click="restartSession(false)">
+        {{ t(restartStatus?.busy ? "Restart after this turn" : "Restart") }}
+      </button>
+    </div>
+    <div v-else-if="restartBannerKind === 'pending'" class="chat-notice chat-restart-notice" role="status">
+      {{ t("Restarts on the latest endpoint settings when this turn ends")
+      }}<button class="chat-link" :disabled="actionBusy" @click="cancelPendingRestart">
+        {{ t("Cancel restart") }}
+      </button>
+    </div>
     <div v-if="session.native_source_id" class="chat-notice">
       {{ t("Native history resumes in the client; earlier transcript is not yet displayed here.") }}
     </div>
@@ -2919,6 +3026,20 @@ function keydown(event: KeyboardEvent) {
             ></span
           >
           <p>{{ t(item.text) }}</p>
+        </div>
+        <div v-else-if="item.type === 'restarted'" class="chat-boundary chat-restarted">
+          <span>{{ restartedText(item) }}</span>
+          <p>
+            {{
+              item.changes.length
+                ? t("Changed: {changes}", {
+                    changes: restartChangeLabels(item.changes)
+                      .map(label => t(label))
+                      .join(t(", ")),
+                  })
+                : t("The conversation continues.")
+            }}
+          </p>
         </div>
         <p v-else-if="item.type === 'error'" class="chat-alert" role="alert">{{ item.text }}</p>
       </VirtualRows>
