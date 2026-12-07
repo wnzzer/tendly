@@ -17,6 +17,8 @@ Such a caller is *external*: it has no session of its own, so the session tools 
 
 Each launch also gets `TENDLY_URL`, `TENDLY_SESSION_ID` and its own `TENDLY_AGENT_TOKEN`. The token is good only while that session's process runs, and only for `/api/agent/`.
 
+The relay runs in its client's environment, so it sees whatever proxy the session's endpoint sets (every proxy variable, with `NO_PROXY` empty). It never uses a proxy to reach Tendly on this machine (`TENDLY_URL` is always a loopback address): through one it would fail to list the tools, and a client that cannot list them drops the server silently. Antigravity does that, which is how Gemini sessions on an account with a proxy lost every Tendly tool from 0.1.134 to 0.1.152.
+
 Turn it off for every session under **Settings → Preferences → Tendly tools for agents**, or for one session from its **⋯** menu (**Tendly tools: Default / On / Off**; one session's choice wins over the preference). Either applies from the session's next start, when the tools are injected. A session cannot change its own setting: the switch is not reachable with its agent token.
 
 ## Tools

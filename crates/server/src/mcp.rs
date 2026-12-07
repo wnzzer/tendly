@@ -110,9 +110,37 @@ fn locate() -> Upstream {
         .filter(|token| injected.is_some() && !token.is_empty())
         .or_else(crate::security::existing_token);
     Upstream {
-        client: reqwest::Client::new(),
+        client: client_for(&url),
         url,
         token,
+    }
+}
+
+/// The client that reaches `url`. This process inherits its client's
+/// environment, and a session whose endpoint has a proxy runs with every
+/// proxy variable set and `NO_PROXY` empty (launch.rs `route_through`): left
+/// to read them, a request for Tendly on this machine would go to the proxy,
+/// fail, and leave the client without any of these tools. Tendly on this
+/// machine is never reached through a proxy.
+fn client_for(url: &str) -> reqwest::Client {
+    let builder = reqwest::Client::builder();
+    let builder = if loopback(url) {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn loopback(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -275,5 +303,93 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(list["error"]["code"], -32603);
+    }
+
+    #[test]
+    fn only_tendly_on_this_machine_skips_the_proxy() {
+        assert!(loopback("http://127.0.0.1:28789"));
+        assert!(loopback("http://localhost:28789/"));
+        assert!(loopback("http://[::1]:28789"));
+        assert!(!loopback("http://192.168.1.5:28789"));
+        assert!(!loopback("https://tendly.example.ts.net"));
+        assert!(!loopback("not a url"));
+    }
+
+    const PROXIED_CHILD: &str = "TENDLY_TEST_MCP_PROXIED_CHILD";
+
+    /// A client whose endpoint has a proxy launches this relay with every
+    /// proxy variable pointing at it and `NO_PROXY` empty (launch.rs
+    /// `route_through`). The relay must still reach Tendly here: through the
+    /// proxy it got nothing, and agy dropped the tools without a word.
+    /// Environment variables are process-wide, so the proxied half runs in a
+    /// child of this test binary.
+    #[test]
+    fn the_tools_reach_tendly_here_even_when_the_launch_has_a_proxy() {
+        if env::var_os(PROXIED_CHILD).is_some() {
+            return proxied_child();
+        }
+        let dead = "http://127.0.0.1:9";
+        let mut command = std::process::Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "mcp::tests::the_tools_reach_tendly_here_even_when_the_launch_has_a_proxy",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROXIED_CHILD, "1")
+            .env("NO_PROXY", "")
+            .env("no_proxy", "");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command.env(key, dead);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    fn proxied_child() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let body = r#"{"instructions":"here","tools":[{"name":"tendly_report"}]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let upstream = Upstream {
+            client: client_for(&url),
+            url,
+            token: None,
+        };
+        let list = tokio::runtime::Runtime::new().unwrap().block_on(answer(
+            &upstream,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        ));
+        let list = list.unwrap();
+        assert_eq!(
+            list["result"]["tools"][0]["name"], "tendly_report",
+            "{list}"
+        );
     }
 }
