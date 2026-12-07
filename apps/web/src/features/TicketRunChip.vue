@@ -133,7 +133,7 @@ const label = computed(() =>
 }
 .run-chip.working .run-dot {
   background: var(--focus);
-  animation: run-pulse 1.6s ease-in-out infinite;
+  animation: dot-breathe 1.8s ease-out infinite;
 }
 .run-chip.working {
   color: var(--ink-soft);
@@ -174,11 +174,6 @@ const label = computed(() =>
 @media (max-width: 640px) {
   .run-chip.compact .run-what {
     display: none;
-  }
-}
-@keyframes run-pulse {
-  50% {
-    opacity: 0.35;
   }
 }
 @media (prefers-reduced-motion: reduce) {

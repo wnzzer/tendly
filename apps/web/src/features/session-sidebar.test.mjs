@@ -370,17 +370,23 @@ test("a row says what was last asked there, and archives in one step", async () 
 
 test("a row's state is a badge on the client's icon, one of the four the status dot always had", async () => {
   const states = { starting: "starting", running: "running", waiting: "Needs you", failed: "failed" };
+  // Only what is under way moves: an ordinary running session breathes, as a ticket's worker does.
+  const moving = { starting: true, running: true, waiting: false, failed: false };
   for (const [status, label] of Object.entries(states)) {
     const { html } = await render(SessionRow, { session: session(status, { status }) });
-    const badge = html.match(/<span[^>]*class="session-badge ([a-z]+)"[^>]*>/);
+    const badge = html.match(/<span[^>]*class="status-badge ([a-z ]+)"[^>]*>/);
     assert.ok(badge, `${status} has a badge`);
-    assert.equal(badge[1], status);
+    assert.deepEqual(
+      badge[1].split(" ").filter(c => c !== "live"),
+      [status],
+    );
+    assert.equal(badge[1].split(" ").includes("live"), moving[status], `${status} live`);
     assert.ok(badge[0].includes(`aria-label="${label}"`) && badge[0].includes(`title="${label}"`), badge[0]);
     // The badge sits inside the icon's box, and the old trailing dot is gone.
-    assert.match(html, /workspace-session-provider[^>]*>.*<svg.*session-badge/s);
+    assert.match(html, /workspace-session-provider[^>]*>.*<svg.*status-badge/s);
     assert.doesNotMatch(html, /state-dot/);
   }
   // A stopped session is not a fifth state: it draws no badge.
   const { html } = await render(SessionRow, { session: session("stopped", { status: "stopped" }) });
-  assert.doesNotMatch(html, /session-badge|state-dot/);
+  assert.doesNotMatch(html, /status-badge|state-dot/);
 });
