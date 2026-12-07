@@ -45,6 +45,8 @@ POST /api/orchestrator/requirements/:id/cancel
 POST /api/orchestrator/requirements/:id/acceptance/:index [{met}]
 POST /api/orchestrator/requirements/:id/recheck           (re-run non-manual file/command checks in their specified workspace roots; 409 unless active)
 POST /api/orchestrator/tickets/:id/accept                 {report_id,force?} (409 unless the ticket is in review)
+POST /api/orchestrator/tickets/:id/settle                 {reason?,confirmed?} (review: delivered, open review ended; R2/R3 need reason and confirmed: true. delivered with a review open: review ended. 409 otherwise; the ticket's `settle` field says which applies)
+POST /api/orchestrator/tickets/end-review                 {ticket_ids} -> {ended:[{ticket_id,key}],skipped:[{ticket_id,key,reason}]} (delivered tickets whose review goes on after delivery)
 POST /api/orchestrator/tickets/:id/acceptance/:index      {met,report_id}
 POST /api/orchestrator/tickets/:id/recheck                (re-run non-manual file/command checks in checkout; 409 for draft/delivered/cancelled)
 POST /api/orchestrator/tickets/:id/cancel

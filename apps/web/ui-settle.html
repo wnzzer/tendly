@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tendly · Settle preview</title>
+  </head>
+  <style>
+    /* Harness layout only; the pane's own styles come from the app. */
+    html,body,#root{height:100%;margin:0}
+    .shot-pane{height:100%;display:flex;flex-direction:column;min-height:0}
+    .shot-pane>*{flex:1;min-height:0}
+  </style>
+  <body><div id="root"></div><script type="module" src="/src/ui-settle.ts"></script></body>
+</html>
