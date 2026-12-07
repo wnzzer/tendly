@@ -427,9 +427,36 @@ async fn validate_branches(
 }
 
 /// Add or drop the cross-review condition. From R2 up (or on an integration
-/// ticket) a ticket keeps its review whatever the plan or the preference says;
+/// Compute whether a ticket's tier & deliverable require mandatory code cross-review.
+fn code_review_required(
+    deliverable: Deliverable,
+    tier: RiskTier,
+    integration: bool,
+    has_code_changes: bool,
+) -> bool {
+    tier.requires_review() && (deliverable == Deliverable::Code || integration || has_code_changes)
+}
+
+async fn ticket_has_code_changes(state: &AppState, ticket: &Ticket) -> bool {
+    if ticket.deliverable == Deliverable::Code || ticket.integration {
+        return true;
+    }
+    if ticket.deliverable == Deliverable::Release || ticket.session_id.is_none() {
+        return false;
+    }
+    crate::verifier::changed_paths(state, ticket)
+        .await
+        .is_ok_and(|paths| !paths.is_empty())
+}
+
+/// Apply the ticket's review gate, the default cross-review preference and
+/// integration deferral. Above R1 (and on an integration ticket) a code ticket
+/// with changes keeps its review whatever the plan or the preference says;
 /// low-risk constituents of an integration ticket skip standalone cross-review
-/// unless `review: true` was explicitly asked.
+/// unless `review: true` was explicitly asked. Non-code deliverables
+/// (`external`, `conclusion`, `release`, `file`) without committed code changes
+/// do not auto-attach cross-review even at R2/R3.
+#[allow(clippy::too_many_arguments)]
 async fn configure_review(
     state: &AppState,
     acceptance: &mut Vec<Acceptance>,
@@ -438,9 +465,11 @@ async fn configure_review(
     tier: RiskTier,
     integration: bool,
     defer_to_integration: bool,
+    has_code_changes: bool,
 ) -> Result<(), ApiError> {
-    let required = tier.requires_review();
-    if required || !auto_delivery(state).await {
+    let high_risk = tier.requires_review();
+    let review_required = code_review_required(deliverable, tier, integration, has_code_changes);
+    if high_risk || !auto_delivery(state).await {
         ensure_person_condition(acceptance, deliverable);
     }
     if integration && deliverable != Deliverable::Code {
@@ -449,15 +478,15 @@ async fn configure_review(
         ));
     }
     if review == Some(false) {
-        if required || integration {
+        if review_required || integration {
             return Err(ApiError::bad(if integration {
                 "An integration ticket must keep its cross-review"
             } else {
-                "An R2/R3 ticket keeps its cross-review; review: false is only for R0/R1"
+                "An R2/R3 code ticket keeps its cross-review; review: false is only for R0/R1 or non-code tickets without code changes"
             }));
         }
         acceptance.retain(|condition| condition.check != AcceptanceCheck::Review);
-    } else if defer_to_integration && !required && !integration && review != Some(true) {
+    } else if defer_to_integration && !high_risk && !integration && review != Some(true) {
         acceptance.retain(|condition| {
             condition.check != AcceptanceCheck::Review
                 || condition.manual
@@ -465,14 +494,18 @@ async fn configure_review(
                 || condition.status != AcceptanceStatus::Pending
                 || condition.review_retry.is_some()
         });
-    } else if (required || integration || deliverable == Deliverable::Code)
+    } else if (review_required
+        || integration
+        || deliverable == Deliverable::Code
+        || review == Some(true))
         && !acceptance
             .iter()
             .any(|condition| condition.check == AcceptanceCheck::Review)
         && (review == Some(true)
-            || required
+            || review_required
             || integration
-            || (tier != RiskTier::R0
+            || (deliverable == Deliverable::Code
+                && tier != RiskTier::R0
                 && crate::preferences::load(state).await?.cross_review != Some(false)))
     {
         acceptance.push(review_condition());
@@ -564,6 +597,7 @@ async fn restore_constituent_reviews(
             tier,
             false,
             false,
+            dep.deliverable == Deliverable::Code,
         )
         .await?;
         if dep.acceptance.len() != before {
@@ -753,6 +787,7 @@ async fn new_ticket(
         risk.tier,
         integration,
         defer_to_integration,
+        deliverable == Deliverable::Code || integration,
     )
     .await?;
     let ticket = Ticket {
@@ -2301,7 +2336,15 @@ async fn update(
         || integration_changed
     {
         let tier = ticket.tier();
-        if tier.requires_review() && changes.review.is_none() && ticket.review == Some(false) {
+        let has_code_changes = ticket_has_code_changes(state, &ticket).await;
+        if code_review_required(
+            ticket.deliverable,
+            tier,
+            ticket.integration,
+            has_code_changes,
+        ) && changes.review.is_none()
+            && ticket.review == Some(false)
+        {
             ticket.review = None;
         }
         let targets = db(state, move |store| store.integration_review_targets(brain)).await?;
@@ -2314,6 +2357,7 @@ async fn update(
             tier,
             ticket.integration,
             defer,
+            has_code_changes,
         )
         .await?;
     }
@@ -3551,6 +3595,7 @@ async fn accept_ticket(
         ensure_review(&ticket)?;
         let tier = ticket.tier();
         let needs_legacy_review = tier.requires_review()
+            && (ticket.deliverable == Deliverable::Code || ticket.integration)
             && ticket.risk_record.is_none()
             && !ticket
                 .acceptance
@@ -3565,6 +3610,7 @@ async fn accept_ticket(
                 tier,
                 ticket.integration,
                 false,
+                true,
             )
             .await?;
         }
@@ -3750,11 +3796,24 @@ async fn set_risk(
             .set_by_person(input.risk, input.reason, Utc::now())
             .map_err(ApiError::bad)?;
         if changed || ticket.risk_record.is_none() {
-            if input.risk.requires_review() && !ticket.tier().requires_review() {
+            let has_code_changes = ticket_has_code_changes(&state, &ticket).await;
+            let req_now = code_review_required(
+                ticket.deliverable,
+                input.risk,
+                ticket.integration,
+                has_code_changes,
+            );
+            let req_before = code_review_required(
+                ticket.deliverable,
+                ticket.tier(),
+                ticket.integration,
+                has_code_changes,
+            );
+            if req_now && !req_before {
                 reset_review_gate(&mut ticket.acceptance);
             }
             ticket.risk_record = Some(risk);
-            if input.risk.requires_review() && ticket.review == Some(false) {
+            if req_now && ticket.review == Some(false) {
                 ticket.review = None;
             }
             let req_id = ticket.requirement_id;
@@ -3774,6 +3833,7 @@ async fn set_risk(
                 input.risk,
                 ticket.integration,
                 defer,
+                has_code_changes,
             )
             .await?;
             ticket = save_ticket(&state, ticket).await?;
@@ -3861,10 +3921,11 @@ pub(crate) async fn condition_met(state: &AppState, ticket: Ticket) -> Result<()
 
 fn ticket_conditions_met(ticket: &Ticket) -> bool {
     (!ticket.tier().requires_review()
-        || (ticket
-            .acceptance
-            .iter()
-            .any(|c| c.check == AcceptanceCheck::Review)
+        || (((ticket.deliverable != Deliverable::Code && !ticket.integration)
+            || ticket
+                .acceptance
+                .iter()
+                .any(|c| c.check == AcceptanceCheck::Review))
             && ticket
                 .acceptance
                 .iter()
@@ -3882,48 +3943,66 @@ pub(crate) async fn prepare_ready_ticket(
     state: &AppState,
     ticket: &mut Ticket,
 ) -> Result<(), ApiError> {
-    if ticket.tier() < RiskTier::R2 {
+    let non_code_non_release =
+        ticket.deliverable != Deliverable::Code && ticket.deliverable != Deliverable::Release;
+    let changed =
+        if (ticket.tier() < RiskTier::R2 || non_code_non_release) && ticket.session_id.is_some() {
+            match crate::verifier::changed_paths(state, ticket).await {
+                Ok(paths) => Some(paths),
+                Err(error) => {
+                    if ticket.tier() < RiskTier::R2 {
+                        tracing::warn!(
+                            "could not list ticket {}'s changes for its sensitive paths: {}",
+                            ticket.key,
+                            error.message
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    if ticket.tier() < RiskTier::R2
+        && let Some(changed) = &changed
+    {
         let patterns = crate::workspace_memory::sensitive_paths(state, ticket.workspace_id).await?;
         if !patterns.is_empty() {
-            match crate::verifier::changed_paths(state, ticket).await {
-                Ok(changed) => {
-                    let hits: Vec<String> = tendly_domain::sensitive_hits(&patterns, &changed)
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect();
-                    let mut risk = ticket.risk();
-                    let mut acknowledged = None;
-                    let mut lowered = false;
-                    for change in risk.history.iter().rev() {
-                        if change.by == RiskSource::Rule {
-                            acknowledged = lowered.then_some(change);
-                            break;
-                        }
-                        lowered |= change.by == RiskSource::Person
-                            && change.from.is_some_and(|from| from >= RiskTier::R2)
-                            && change.to < RiskTier::R2;
-                    }
-                    if let Some(first) = hits
-                        .iter()
-                        .find(|path| acknowledged.is_none_or(|change| !change.paths.contains(path)))
-                    {
-                        let reason = format!("changed a sensitive path: {first}");
-                        risk.raise(RiskTier::R2, RiskSource::Rule, reason, hits, Utc::now());
-                        reset_review_gate(&mut ticket.acceptance);
-                        ticket.risk_record = Some(risk);
-                    }
+            let hits: Vec<String> = tendly_domain::sensitive_hits(&patterns, changed)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let mut risk = ticket.risk();
+            let mut acknowledged = None;
+            let mut lowered = false;
+            for change in risk.history.iter().rev() {
+                if change.by == RiskSource::Rule {
+                    acknowledged = lowered.then_some(change);
+                    break;
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        "could not list ticket {}'s changes for its sensitive paths: {}",
-                        ticket.key,
-                        error.message
-                    );
-                }
+                lowered |= change.by == RiskSource::Person
+                    && change.from.is_some_and(|from| from >= RiskTier::R2)
+                    && change.to < RiskTier::R2;
+            }
+            if let Some(first) = hits
+                .iter()
+                .find(|path| acknowledged.is_none_or(|change| !change.paths.contains(path)))
+            {
+                let reason = format!("changed a sensitive path: {first}");
+                risk.raise(RiskTier::R2, RiskSource::Rule, reason, hits, Utc::now());
+                reset_review_gate(&mut ticket.acceptance);
+                ticket.risk_record = Some(risk);
             }
         }
     }
     let tier = ticket.tier();
+    let has_code_changes = if ticket.deliverable == Deliverable::Code || ticket.integration {
+        true
+    } else if ticket.deliverable == Deliverable::Release {
+        false
+    } else {
+        changed.as_ref().is_some_and(|paths| !paths.is_empty())
+    };
     let req_id = ticket.requirement_id;
     let targets = db(state, move |store| {
         let Some(req) = store.requirement(req_id)? else {
@@ -3934,7 +4013,13 @@ pub(crate) async fn prepare_ready_ticket(
     .await?;
     let defer = targets.contains_key(&ticket.id);
     if tier.requires_review() || ticket.integration || !auto_delivery(state).await || defer {
-        if tier.requires_review() && ticket.review == Some(false) {
+        if code_review_required(
+            ticket.deliverable,
+            tier,
+            ticket.integration,
+            has_code_changes,
+        ) && ticket.review == Some(false)
+        {
             ticket.review = None;
         }
         configure_review(
@@ -3945,6 +4030,7 @@ pub(crate) async fn prepare_ready_ticket(
             tier,
             ticket.integration,
             defer,
+            has_code_changes,
         )
         .await?;
     }

@@ -2430,3 +2430,183 @@ async fn review_duration_timeout_invokes_unsubmitted_verdict_hook() {
     .await;
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn non_code_deliverables_without_commits_skip_code_cross_review() {
+    let f = chat_fixture();
+    codex_profile(&f).await;
+    claude_profile(&f).await;
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "main"]);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "init"]);
+
+    let brain = new_chat(&f).await;
+    call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    let token = token_of(&f, brain);
+
+    // DEPLOY (external, R2 by rule) and REL (release, R3) without code commits get NO Cross-review;
+    // EXPLICIT_CONC (conclusion with explicit review condition & 0 commits) skips code cross-review on ready.
+    let planned_res = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({
+            "action": "plan",
+            "title": "Deploy and release without code diff",
+            "tickets": [
+                {
+                    "key": "DEPLOY",
+                    "title": "Deploy to test instance and regress",
+                    "task": "Restart test server and verify health",
+                    "provider": "codex",
+                    "endpoint_id": f.endpoint("codex"),
+                    "deliverable": "external",
+                    "acceptance": [{ "label": "Confirm deployment", "kind": "person" }]
+                },
+                {
+                    "key": "REL",
+                    "title": "Publish npm release",
+                    "task": "Publish package and verify registry",
+                    "provider": "codex",
+                    "endpoint_id": f.endpoint("codex"),
+                    "deliverable": "external",
+                    "risk": "R3",
+                    "risk_reason": "npm publish",
+                    "acceptance": [{ "label": "Confirm release", "kind": "person" }]
+                },
+                {
+                    "key": "CONC",
+                    "title": "Read-only investigation",
+                    "task": "Inspect logs only",
+                    "provider": "codex",
+                    "endpoint_id": f.endpoint("codex"),
+                    "deliverable": "conclusion",
+                    "isolated": true,
+                    "acceptance": [{ "label": "Cross-review", "kind": "review" }]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(planned_res["isError"], false, "{planned_res}");
+    let planned = tool_text(&planned_res);
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let initial = view_of(&f, &requirement).await;
+    assert_eq!(initial["tickets"][0]["risk"]["tier"], "R2");
+    assert!(
+        initial["tickets"][0]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] != "review"),
+        "external ticket should not auto-add Cross-review: {}",
+        initial["tickets"][0]
+    );
+    assert_eq!(initial["tickets"][1]["risk"]["tier"], "R3");
+    assert!(
+        initial["tickets"][1]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] != "review"),
+        "release ticket should not auto-add Cross-review: {}",
+        initial["tickets"][1]
+    );
+
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+
+    let view = view_of(&f, &requirement).await;
+    let w_deploy: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let w_rel: Uuid = view["tickets"][1]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let w_conc: Uuid = view["tickets"][2]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for worker in [w_deploy, w_rel, w_conc] {
+        wait_event(&f, worker, "turn", Some("completed")).await;
+        let res = agent_call(
+            &f,
+            &token_of(&f, worker),
+            "tendly_report",
+            json!({ "state": "ready", "summary": "Verified without code commits" }),
+        )
+        .await;
+        assert_eq!(res["isError"], false, "{res}");
+    }
+
+    // CONC had an explicit review condition but 0 code commits -> skipped with reason and auto-delivered!
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][2]["stage"] == "delivered"
+            && v["tickets"][0]["stage"] == "review"
+            && v["tickets"][1]["stage"] == "review"
+    })
+    .await;
+    assert_eq!(view["tickets"][2]["acceptance"][0]["status"], "passed");
+    assert_eq!(view["tickets"][2]["acceptance"][0]["judged_by"], "tendly");
+    assert!(
+        view["tickets"][2]["acceptance"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("no code commits relative to baseline"),
+        "{}",
+        view["tickets"][2]["acceptance"][0]
+    );
+    assert!(
+        f.state.store.list_sessions(None).unwrap().iter().all(|s| f
+            .state
+            .store
+            .session_role(s.id)
+            .unwrap()
+            != Some(tendly_domain::AgentRole::Reviewer)),
+        "no reviewer session should be spawned for non-code tickets without commits"
+    );
+
+    // Person can accept DEPLOY (R2 external) and REL (R3 external) directly without any review condition.
+    for index in [0, 1] {
+        let ticket_id = view["tickets"][index]["id"].as_str().unwrap();
+        let report_id = &view["tickets"][index]["delivery_report"]["id"];
+        let (status, body) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{ticket_id}/accept"),
+            json!({ "force": false, "report_id": report_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let after = view_of(&f, &requirement).await;
+    assert_eq!(after["tickets"][0]["stage"], "delivered");
+    assert_eq!(after["tickets"][1]["stage"], "delivered");
+    f.state.chats.shutdown().await;
+}

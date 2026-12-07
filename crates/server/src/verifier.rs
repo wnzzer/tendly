@@ -1182,6 +1182,9 @@ async fn process_review(state: &AppState, ticket_id: TicketId, request: ReviewRe
     if !reviewing(&ticket) {
         return;
     }
+    if maybe_skip_non_code_review(state, ticket_id).await {
+        return;
+    }
     // A reviewer is a session Tendly would start on its own. While dispatch
     // is paused the request stays recorded, and the first pass after the
     // person resumes it dispatches the review; their own recheck still runs.
@@ -1214,6 +1217,83 @@ fn reviewer_busy(state: &AppState, reviewer: SessionId) -> bool {
         .chats
         .get(reviewer)
         .is_some_and(|chat| chat.running() && !chat.idle())
+}
+
+async fn non_code_skip_reason(state: &AppState, ticket: &Ticket) -> Option<&'static str> {
+    if ticket.integration || ticket.deliverable == Deliverable::Code {
+        return None;
+    }
+    if ticket.deliverable == Deliverable::Release {
+        return Some(
+            "Skipped code cross-review: release ticket is verified by checks and human acceptance.",
+        );
+    }
+    if !matches!(
+        ticket.deliverable,
+        Deliverable::External | Deliverable::Conclusion | Deliverable::File
+    ) {
+        return None;
+    }
+    let has_commits = match changed_paths(state, ticket).await {
+        Ok(paths) => !paths.is_empty(),
+        Err(_) => false,
+    };
+    (!has_commits).then_some(
+        "Skipped code cross-review: non-code deliverable has no code commits relative to baseline.",
+    )
+}
+
+async fn maybe_skip_non_code_review(state: &AppState, ticket_id: TicketId) -> bool {
+    let Ok(ticket) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+        return false;
+    };
+    if !reviewing(&ticket)
+        || !ticket
+            .acceptance
+            .iter()
+            .any(|c| needs_review(c) && !c.manual)
+    {
+        return false;
+    }
+    let Some(reason) = non_code_skip_reason(state, &ticket).await else {
+        return false;
+    };
+    let saved = {
+        let _change = CHANGES.lock().await;
+        let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+            return false;
+        };
+        if !reviewing(&current) {
+            return false;
+        }
+        let now = Utc::now();
+        let mut updated = false;
+        for condition in &mut current.acceptance {
+            if needs_review(condition) && !condition.manual {
+                condition.met = true;
+                condition.met_at = Some(now);
+                condition.status = AcceptanceStatus::Passed;
+                condition.checked_at = Some(now);
+                condition.judged_by = Some(Judge::Tendly);
+                condition.output = Some(reason.to_owned());
+                if let Some(retry) = &mut condition.review_retry {
+                    retry.requested = false;
+                    retry.paused = false;
+                    retry.post_delivery = false;
+                }
+                updated = true;
+            }
+        }
+        if !updated {
+            return false;
+        }
+        match crate::orchestrator::save_ticket(state, current).await {
+            Ok(saved) => saved,
+            Err(_) => return false,
+        }
+    };
+    let _ = crate::orchestrator::condition_met(state, saved).await;
+    true
 }
 
 async fn prepare_review(
