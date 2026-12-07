@@ -572,6 +572,7 @@ pub(crate) fn endpoint_view(
         "endpoint_url": profile.endpoint_url,
         "model": profile.model,
         "effort": profile.effort,
+        "context_cap": profile.context_cap,
         "permission_mode": profile.permission_mode,
         "proxy_url": profile.proxy_url,
         "key": key_state(state_dir, profile.secret_ref.as_deref()),

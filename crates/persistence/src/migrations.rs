@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 46;
+pub(crate) const SCHEMA_VERSION: i64 = 47;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -308,6 +308,11 @@ impl Store {
                 "../../../migrations/0022_profile_key_header.sql"
             ))?;
         }
+        // Read back by every profile query from here on, so it comes first.
+        migrate_columns(
+            &tx,
+            include_str!("../../../migrations/0047_context_cap.sql"),
+        )?;
         if version < 23 {
             tx.execute_batch(include_str!("../../../migrations/0023_isolated_tasks.sql"))?;
         }

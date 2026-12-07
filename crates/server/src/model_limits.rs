@@ -62,13 +62,15 @@ pub const AUTO_COMPACT_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 pub const DEFAULT_CLAUDE_CAP: u64 = 400_000;
 
 /// The auto-compact window to give a Claude Code session on `model`: the
-/// default cap, unless the model's window (the user's or the published one)
-/// is known and already within it, since the variable would raise it.
-pub fn claude_cap(state_dir: &Path, model: Option<&str>) -> Option<u64> {
+/// endpoint's cap, else the default, unless the model's window (the user's or
+/// the published one) is known and already within it, since the variable
+/// would raise it.
+pub fn claude_cap(state_dir: &Path, model: Option<&str>, cap: Option<u64>) -> Option<u64> {
+    let cap = cap.unwrap_or(DEFAULT_CLAUDE_CAP);
     let window = model.and_then(|model| context(state_dir, model).context_window);
     match window {
-        Some(window) if window <= DEFAULT_CLAUDE_CAP => None,
-        _ => Some(DEFAULT_CLAUDE_CAP),
+        Some(window) if window <= cap => None,
+        _ => Some(cap),
     }
 }
 
@@ -79,14 +81,15 @@ pub fn apply_claude_cap(
     spec: &mut tendly_runtime::SpawnSpec,
     state_dir: &Path,
     model: Option<&str>,
+    cap: Option<u64>,
 ) {
     if spec.env.contains_key(AUTO_COMPACT_ENV)
         || spec.env_remove.iter().any(|k| k == AUTO_COMPACT_ENV)
     {
         return;
     }
-    if let Some(cap) = claude_cap(state_dir, model) {
-        spec.env.insert(AUTO_COMPACT_ENV.into(), cap.to_string());
+    if let Some(window) = claude_cap(state_dir, model, cap) {
+        spec.env.insert(AUTO_COMPACT_ENV.into(), window.to_string());
     }
 }
 
@@ -251,14 +254,17 @@ mod tests {
     #[test]
     fn a_claude_session_is_capped_at_400k_unless_its_model_is_smaller() {
         let dir = directory();
-        assert_eq!(claude_cap(&dir, None), Some(400_000));
-        assert_eq!(claude_cap(&dir, Some("claude-sonnet-5-5")), Some(400_000));
+        assert_eq!(claude_cap(&dir, None, None), Some(400_000));
         assert_eq!(
-            claude_cap(&dir, Some("unlisted-gateway-model")),
+            claude_cap(&dir, Some("claude-sonnet-5-5"), None),
+            Some(400_000)
+        );
+        assert_eq!(
+            claude_cap(&dir, Some("unlisted-gateway-model"), None),
             Some(400_000)
         );
         save(&dir, &limits(&[("small-model", 200_000)])).unwrap();
-        assert_eq!(claude_cap(&dir, Some("small-model")), None);
+        assert_eq!(claude_cap(&dir, Some("small-model"), None), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -273,21 +279,21 @@ mod tests {
             env_remove: vec![],
         };
         let mut plain = spec();
-        apply_claude_cap(&mut plain, &dir, None);
+        apply_claude_cap(&mut plain, &dir, None, None);
         assert_eq!(
             plain.env.get(AUTO_COMPACT_ENV).map(String::as_str),
             Some("400000")
         );
         let mut set = spec();
         set.env.insert(AUTO_COMPACT_ENV.into(), "250k".into());
-        apply_claude_cap(&mut set, &dir, None);
+        apply_claude_cap(&mut set, &dir, None, None);
         assert_eq!(
             set.env.get(AUTO_COMPACT_ENV).map(String::as_str),
             Some("250k")
         );
         let mut off = spec();
         off.env_remove.push(AUTO_COMPACT_ENV.into());
-        apply_claude_cap(&mut off, &dir, None);
+        apply_claude_cap(&mut off, &dir, None, None);
         assert!(!off.env.contains_key(AUTO_COMPACT_ENV));
         std::fs::remove_dir_all(&dir).unwrap();
     }

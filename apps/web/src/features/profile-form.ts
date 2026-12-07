@@ -13,6 +13,8 @@ export interface ProfileForm {
   api: string;
   model: string;
   effort: string;
+  /** Tokens, as typed; empty is the client's default. Only a client with the setting sends it. */
+  context_cap?: string;
   permission_mode: EndpointProfile["permission_mode"];
   secret_ref: string;
   proxy_url: string;
@@ -70,7 +72,9 @@ export function profilePayload(
   aliases: Record<string, string>,
   models: readonly string[],
   offersApi: boolean,
+  offersContextCap = false,
 ) {
+  const cap = Number.parseInt((form.context_cap ?? "").trim(), 10);
   return {
     name: form.name.trim(),
     provider: form.provider,
@@ -81,6 +85,9 @@ export function profilePayload(
     ...(form.proxy_url.trim() || previous?.proxy_url !== undefined ? { proxy_url: form.proxy_url.trim() || null } : {}),
     ...(Object.keys(aliases).length || previous?.model_aliases !== undefined ? { model_aliases: aliases } : {}),
     ...(form.effort.trim() || previous?.effort !== undefined ? { effort: form.effort.trim() || null } : {}),
+    ...(offersContextCap && (Number.isFinite(cap) || previous?.context_cap != null)
+      ? { context_cap: Number.isFinite(cap) ? cap : null }
+      : {}),
     ...(models.length || previous?.models !== undefined ? { models: [...models] } : {}),
     ...(offersApi && (form.api || previous?.api) ? { api: form.api || null } : {}),
     ...(form.key_mode || previous?.key_header ? { key_header: keyHeader(form) } : {}),

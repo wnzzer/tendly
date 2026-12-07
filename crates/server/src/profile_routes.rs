@@ -17,6 +17,8 @@ pub(super) struct CreateProfile {
     proxy_url: Option<String>,
     effort: Option<String>,
     #[serde(default)]
+    context_cap: Option<u64>,
+    #[serde(default)]
     model_aliases: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     models: Vec<String>,
@@ -80,6 +82,7 @@ fn draft_profile(input: CreateProfile, fallback_name: &str) -> EndpointProfile {
         secret_ref: optional(input.secret_ref),
         proxy_url: optional(input.proxy_url),
         effort: optional(input.effort),
+        context_cap: input.context_cap,
         model_aliases: input.model_aliases,
         models: input.models,
         api: input.api,
@@ -251,6 +254,7 @@ pub(super) async fn create_profile(
         secret_ref: optional(input.secret_ref),
         proxy_url: optional(input.proxy_url),
         effort: optional(input.effort),
+        context_cap: input.context_cap,
         model_aliases: input.model_aliases,
         models: input.models,
         api: input.api,
@@ -289,6 +293,11 @@ pub(super) async fn update_profile(
         if key == "models" {
             p.models = serde_json::from_value(value.clone())
                 .map_err(|_| ApiError::bad("Models must be a list of model IDs"))?;
+            continue;
+        }
+        if key == "context_cap" {
+            p.context_cap = serde_json::from_value(value.clone())
+                .map_err(|_| ApiError::bad("A context cap is a number of tokens or null"))?;
             continue;
         }
         if key == "key_header" {

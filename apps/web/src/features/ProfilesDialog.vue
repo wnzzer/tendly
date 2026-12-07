@@ -91,6 +91,7 @@ const form = reactive({
   api: "",
   model: "",
   effort: "",
+  context_cap: "",
   permission_mode: "native" as EndpointProfile["permission_mode"],
   secret_ref: "",
   proxy_url: "",
@@ -413,7 +414,14 @@ function payload(includeEnvironment = true) {
     ? profileEnvironmentPayload(environmentDraft.value, backendCapabilities.environment, initialEnvironment.value)
     : {};
   return {
-    ...profilePayload(form, editingProfile.value, aliases.value.value, chosenModels.value, !!client.value.apis?.length),
+    ...profilePayload(
+      form,
+      editingProfile.value,
+      aliases.value.value,
+      chosenModels.value,
+      !!client.value.apis?.length,
+      !!client.value.contextCap,
+    ),
     ...environment,
   };
 }
@@ -468,6 +476,7 @@ function edit(p?: EndpointProfile) {
     api: p?.api ?? "",
     model: p?.model ?? "",
     effort: p?.effort ?? "",
+    context_cap: p?.context_cap ? String(p.context_cap) : "",
     permission_mode: p?.permission_mode ?? "native",
     secret_ref: p?.secret_ref ?? "",
     proxy_url: p?.proxy_url ?? "",
@@ -1325,7 +1334,23 @@ onBeforeUnmount(() => {
                     </option>
                   </select></label
                 >
-                <label class="setting-row"
+                <label v-if="client.contextCap" class="setting-row"
+                  ><span class="setting-label"
+                    ><strong>{{ t("Context cap") }}</strong
+                    ><small>{{
+                      t("Tokens of context a session grows to before it compacts. Empty is {n}.", {
+                        n: client.contextCap.default.toLocaleString("en-US"),
+                      })
+                    }}</small></span
+                  ><input
+                    v-model="form.context_cap"
+                    type="number"
+                    inputmode="numeric"
+                    :min="client.contextCap.min"
+                    :max="client.contextCap.max"
+                    step="50000"
+                    :placeholder="String(client.contextCap.default)" /></label
+                ><label class="setting-row"
                   ><span class="setting-label"
                     ><strong>{{ t("Permission intent") }}</strong
                     ><small>{{ t("What its sessions may do without asking.") }}</small></span

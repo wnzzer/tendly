@@ -140,3 +140,12 @@ test("a key header is sent when set, and cleared as null where the profile had o
   );
   assert.equal("key_header" in profilePayload(form(), {}, {}, [], false), false);
 });
+
+test("a context cap is sent only by a client that has the setting, and clearing it sends null", () => {
+  const capped = form({ context_cap: "250000" });
+  assert.equal(profilePayload(capped, undefined, {}, [], false, true).context_cap, 250000);
+  assert.equal("context_cap" in profilePayload(capped, undefined, {}, [], false, false), false);
+  const empty = form({ context_cap: "" });
+  assert.equal("context_cap" in profilePayload(empty, undefined, {}, [], false, true), false, "never set, never sent");
+  assert.equal(profilePayload(empty, { context_cap: 250000 }, {}, [], false, true).context_cap, null);
+});

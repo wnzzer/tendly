@@ -863,3 +863,56 @@ async fn an_isolated_worker_on_a_host_account_endpoint_runs_unattended() {
         launch.args
     );
 }
+
+/// A Claude Code launch compacts at its endpoint's context cap, 400k when the
+/// endpoint sets none; a client with no such setting gets no variable.
+#[tokio::test]
+async fn a_claude_launch_compacts_at_its_endpoints_context_cap() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    for (provider, body, expected) in [
+        (
+            ProviderKind::ClaudeCode,
+            json!({"name":"default","provider":"claude_code"}),
+            Some("400000"),
+        ),
+        (
+            ProviderKind::ClaudeCode,
+            json!({"name":"capped","provider":"claude_code","context_cap":250000}),
+            Some("250000"),
+        ),
+        (
+            ProviderKind::ClaudeCode,
+            json!({"name":"env wins","provider":"claude_code","context_cap":250000,
+                "environment":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":{"kind":"literal","value":"300k"}}}),
+            Some("300k"),
+        ),
+        (
+            ProviderKind::Codex,
+            json!({"name":"codex","provider":"codex"}),
+            None,
+        ),
+    ] {
+        let (status, profile) = call(f.app(), "POST", "/api/endpoint-profiles", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{profile}");
+        let profile: EndpointProfile = serde_json::from_value(profile).unwrap();
+        let session = f
+            .state
+            .store
+            .create_session_with_profile(workspace.id, provider, "capped", Some(profile.id))
+            .unwrap();
+        let spec = launch::prepare(&f.state, &session).await.unwrap();
+        assert_eq!(
+            spec.env
+                .get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+                .map(String::as_str),
+            expected,
+            "{}",
+            profile.name
+        );
+    }
+}

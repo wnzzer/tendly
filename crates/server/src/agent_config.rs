@@ -36,6 +36,7 @@ pub fn tools() -> Vec<Value> {
                     "model": { "type": ["string", "null"] },
                     "effort": { "type": ["string", "null"], "description": "Default reasoning effort, e.g. low, medium, high." },
                     "proxy_url": { "type": ["string", "null"] },
+                    "context_cap": { "type": ["integer", "null"], "minimum": 100000, "maximum": 10000000, "description": "Claude Code only: tokens of context a session grows to before it compacts (100000 to 10000000). Null or omitted is the default, 400000." },
                     "permission_mode": { "type": "string", "enum": ["native", "interactive", "trusted", "plan", "blocked"] },
                     "key": { "type": "string", "enum": ["ask", "none", "keep", "replace"], "description": "create: ask (default when endpoint_url is set) has the person enter a key; none for an endpoint without one. update: keep (default) or replace." },
                     "source_id": { "type": "string", "description": "For import_host: one of the ids host_configurations returns." }
@@ -100,6 +101,18 @@ fn field(arguments: &Value, key: &str) -> Result<Option<Option<String>>, ApiErro
     }
 }
 
+/// A whole number of tokens, or null to clear.
+fn number(arguments: &Value, key: &str) -> Result<Option<Option<u64>>, ApiError> {
+    match arguments.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => value
+            .as_u64()
+            .map(|n| Some(Some(n)))
+            .ok_or_else(|| ApiError::bad(format!("{key} must be a number of tokens or null"))),
+    }
+}
+
 fn provider_of(arguments: &Value) -> Result<ProviderKind, ApiError> {
     text(arguments, "provider")
         .and_then(ProviderKind::parse_agent)
@@ -125,6 +138,9 @@ fn describe(profile: &EndpointProfile) -> Vec<(&'static str, String)> {
     }
     if let Some(effort) = &profile.effort {
         rows.push(("Effort", effort.clone()));
+    }
+    if let Some(cap) = profile.context_cap {
+        rows.push(("Context cap", format!("{cap} tokens")));
     }
     if let Some(proxy) = &profile.proxy_url {
         rows.push(("Proxy", proxy.clone()));
@@ -213,6 +229,7 @@ pub async fn endpoint(
                 secret_ref: None,
                 proxy_url: flat("proxy_url")?,
                 effort: flat("effort")?,
+                context_cap: number(arguments, "context_cap")?.flatten(),
                 model_aliases: Default::default(),
                 models: Vec::new(),
                 api: None,
@@ -299,11 +316,18 @@ pub async fn endpoint(
                     }
                 }
             }
+            if let Some(value) = number(arguments, "context_cap")? {
+                after.context_cap = value;
+            }
             if let Some(mode) = text(arguments, "permission_mode") {
                 after.permission_mode = mode.to_owned();
             }
             crate::providers::validate_profile(&after)?;
-            let pairs: [(&str, Option<&str>, Option<&str>); 6] = [
+            let (old_cap, new_cap) = (
+                before.context_cap.map(|n| n.to_string()),
+                after.context_cap.map(|n| n.to_string()),
+            );
+            let pairs: [(&str, Option<&str>, Option<&str>); 7] = [
                 (
                     "Name",
                     Some(before.name.as_str()),
@@ -316,6 +340,7 @@ pub async fn endpoint(
                 ),
                 ("Model", before.model.as_deref(), after.model.as_deref()),
                 ("Effort", before.effort.as_deref(), after.effort.as_deref()),
+                ("Context cap", old_cap.as_deref(), new_cap.as_deref()),
                 (
                     "Proxy",
                     before.proxy_url.as_deref(),

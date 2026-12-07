@@ -89,6 +89,11 @@ pub trait ClientAdapter: Sync {
     }
     /// The flags that set a reasoning effort.
     fn effort_args(&self, effort: &str) -> Vec<String>;
+    /// The context size, in tokens, a session of this client compacts at when
+    /// its endpoint sets none; `None` for a client that has no such setting.
+    fn context_cap_default(&self) -> Option<u64> {
+        None
+    }
     /// Whether a profile may launch it in plan mode.
     fn plan_mode(&self) -> bool;
     /// The permission modes a chat session can switch between.

@@ -46,6 +46,8 @@ export interface ClientInfo {
   modelSlots: boolean;
   /** How a profile's context window reaches the client: through `variable`, listed with the environment, or as a launch option. */
   contextWindow: { variable?: string; help: string };
+  /** The context cap its profiles can set (tokens), with the value used when a profile sets none; absent for a client without the setting (server adapters `context_cap_default`). */
+  contextCap?: { default: number; min: number; max: number };
   /** Said under a profile's proxy, for a proxy the client cannot use. */
   proxyNote?: string;
   /** Said on an empty chat, where the headless client behaves unlike its terminal. */
@@ -86,6 +88,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
       variable: "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
       help: "Claude Code is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS, listed with the environment variables below. Empty lets Claude Code decide.",
     },
+    contextCap: { default: 400_000, min: 100_000, max: 10_000_000 },
     proxyNote: "Claude Code does not support SOCKS.",
     chatNote:
       "Claude headless mode skips the interactive workspace-trust prompt. Send messages only for directories you trust; supported tool approvals still come from the native client.",
