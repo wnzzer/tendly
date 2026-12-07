@@ -2,9 +2,18 @@
 import { computed, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import CopyButton from "./CopyButton.vue";
+import UpdateReleaseNotes from "./UpdateReleaseNotes.vue";
 import { errorMessage, request } from "./api";
 import type { BackendHealth } from "./backend-capabilities";
-import { installUpdate, readUpdate, restartForUpdate, updateStage, waitForVersion, type UpdateStatus } from "./update";
+import {
+  installUpdate,
+  readUpdate,
+  restartForUpdate,
+  updateStage,
+  visibleReleaseNotes,
+  waitForVersion,
+  type UpdateStatus,
+} from "./update";
 import { useI18n } from "../i18n";
 
 /**
@@ -21,6 +30,15 @@ const error = ref(""),
   confirming = ref(false),
   restartFailed = ref(false);
 const stage = computed(() => status.value && updateStage(status.value));
+const notes = computed(() => visibleReleaseNotes(status.value));
+const showNotes = computed(
+  () =>
+    notes.value.length > 0 &&
+    (stage.value === "available" ||
+      stage.value === "mirror-behind" ||
+      stage.value === "needs-permission" ||
+      stage.value === "restart"),
+);
 
 async function load(refresh = false) {
   busy.value = "checking";
@@ -214,6 +232,8 @@ async function restart() {
           </div>
         </template>
       </div>
+
+      <UpdateReleaseNotes v-if="showNotes" :notes="notes" class="update-panel-notes" />
     </article>
     <p class="update-hint">
       {{ t("From a terminal: tendly update installs the same way, and tendly update --check only looks.") }}
@@ -312,5 +332,8 @@ async function restart() {
   font-size: var(--text-xs);
   line-height: 1.6;
   color: var(--muted);
+}
+.update-panel-notes {
+  margin: 12px 0 0;
 }
 </style>

@@ -2,6 +2,12 @@ import { ref } from "vue";
 import { json, request } from "./api";
 import type { BackendHealth } from "./backend-capabilities";
 
+/** One version's release notes, newest first. */
+export interface ReleaseNote {
+  version: string;
+  body: string;
+}
+
 /** GET/POST /api/update (crates/server/src/update.rs). */
 export interface UpdateStatus {
   current: string;
@@ -24,6 +30,15 @@ export interface UpdateStatus {
   mirror_behind?: string | null;
   /** Installs `mirror_behind` by hand from the official registry. */
   official_command?: string | null;
+  /** Release notes from `current` (exclusive) up to the target version, newest first. */
+  release_notes?: ReleaseNote[];
+}
+
+/** Non-empty release notes ready to show, preserving newest-first order. */
+export function visibleReleaseNotes(status: Pick<UpdateStatus, "release_notes"> | undefined): ReleaseNote[] {
+  return (status?.release_notes ?? [])
+    .map(entry => ({ version: entry.version.trim(), body: entry.body.trim() }))
+    .filter(entry => entry.version && entry.body);
 }
 
 /**
