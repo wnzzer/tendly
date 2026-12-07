@@ -99,8 +99,7 @@ impl ClientAdapter for Codex {
             crate::providers::resolve_model(profile).and_then(|model| {
                 crate::model_limits::window_for(&state.state_dir, Some(profile.id), &model)
             })
-        })
-        {
+        }) {
             args.extend(["-c".into(), format!("model_context_window={window}")]);
         }
         if profile.is_some_and(|p| p.endpoint_url.is_some() || p.secret_ref.is_some()) {

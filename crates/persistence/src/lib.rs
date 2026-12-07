@@ -46,8 +46,8 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
 use std::{path::Path, sync::Mutex};
 use tendly_domain::{
-    EndpointDisabled, EndpointProfile, EnvironmentOverrides, NativeConfigReference, ProviderKind, Session, SessionId,
-    SessionStatus, Workspace, WorkspaceId,
+    EndpointDisabled, EndpointProfile, EnvironmentOverrides, NativeConfigReference, ProviderKind,
+    Session, SessionId, SessionStatus, Workspace, WorkspaceId,
 };
 use uuid::Uuid;
 pub type DbError = rusqlite::Error;

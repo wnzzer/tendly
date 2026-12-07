@@ -176,6 +176,7 @@ pub(super) async fn list_profiles(State(state): State<AppState>) -> Result<Json<
     let mut views = Vec::with_capacity(profiles.len());
     for profile in profiles {
         let mut view = serde_json::to_value(&profile).map_err(ApiError::internal)?;
+        view["enabled"] = json!(profile.enabled_at(chrono::Utc::now()));
         if let Some(usability) = judged.get(&profile.id)
             && let Value::Object(fields) = usability.fields()
             && let Some(view) = view.as_object_mut()

@@ -424,7 +424,10 @@ mod tests {
         assert_eq!(window_for(&dir, Some(other), "claude-x"), Some(200_000));
         assert_eq!(window_for(&dir, None, "claude-x"), Some(200_000));
         assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), None);
-        assert_eq!(context(&dir, Some(endpoint), "claude-x").source, Some("yours"));
+        assert_eq!(
+            context(&dir, Some(endpoint), "claude-x").source,
+            Some("yours")
+        );
 
         save_endpoint(
             &dir,
@@ -439,7 +442,10 @@ mod tests {
             .into(),
         )
         .unwrap();
-        assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), Some(150_000));
+        assert_eq!(
+            auto_compact_window(&dir, endpoint, "claude-x"),
+            Some(150_000)
+        );
         // Replacing the per-model limits leaves an endpoint's own alone.
         update(&dir, |limits| limits.models.clear()).unwrap();
         assert_eq!(window_for(&dir, Some(endpoint), "claude-x"), Some(150_000));

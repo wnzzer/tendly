@@ -200,7 +200,8 @@ impl ClientAdapter for Pi {
         let entries: Vec<Value> = models
             .iter()
             .map(|id| {
-                let window = crate::model_limits::window_for(&state.state_dir, Some(profile.id), id);
+                let window =
+                    crate::model_limits::window_for(&state.state_dir, Some(profile.id), id);
                 match window {
                     Some(window) => json!({ "id": id, "contextWindow": window }),
                     None => json!({ "id": id }),

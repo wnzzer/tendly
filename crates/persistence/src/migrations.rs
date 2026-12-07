@@ -340,6 +340,12 @@ impl Store {
                 tx.execute_batch(include_str!("../../../migrations/0029_ticket_stalls.sql"))?;
             }
         }
+        // 0047 by column, ahead of its number: the backfill below reads
+        // profiles with every column they have now.
+        migrate_columns(
+            &tx,
+            include_str!("../../../migrations/0047_endpoint_disabled.sql"),
+        )?;
         // Capture the endpoint settings for legacy M0 sessions once, before templates change.
         let legacy = {
             let mut stmt = tx.prepare("SELECT s.id,p.id FROM sessions s JOIN endpoint_profiles p ON p.id=s.endpoint_profile_id WHERE s.endpoint_snapshot IS NULL")?;
@@ -490,10 +496,6 @@ impl Store {
             )?;
             tx.execute_batch(include_str!("../../../migrations/0046_notes_only.sql"))?;
         }
-        migrate_columns(
-            &tx,
-            include_str!("../../../migrations/0047_endpoint_disabled.sql"),
-        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {

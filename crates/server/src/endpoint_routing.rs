@@ -271,13 +271,15 @@ pub(crate) async fn eligibility(
     }
     let reserve = crate::quota_reserve::assess(state, profile, limits, refresh).await?;
     let usable = crate::endpoint_usability::for_model(state, profile, model).await?;
-    Ok(usable.0.map(|reason| {
-        format!(
-            "cannot be used: {}",
-            crate::endpoint_usability::explain(profile, reason)
-        )
-    })
-    .or_else(|| reserve.warning().map(str::to_owned)))
+    Ok(usable
+        .0
+        .map(|reason| {
+            format!(
+                "cannot be used: {}",
+                crate::endpoint_usability::explain(profile, reason)
+            )
+        })
+        .or_else(|| reserve.warning().map(str::to_owned)))
 }
 
 /// Plan order is authoritative. Inferred candidates prefer the planned client

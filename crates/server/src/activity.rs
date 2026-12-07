@@ -354,12 +354,16 @@ async fn undo(
                 .is_some();
             db(&state, move |s| {
                 if exists {
-                    s.update_endpoint_profile(&profile).map(|_| ())
+                    s.update_endpoint_profile(&profile)?;
                 } else {
-                    s.create_endpoint_profile(&profile)
+                    s.create_endpoint_profile(&profile)?;
                 }
+                // Whether it was paused is part of how it was.
+                s.set_endpoint_disabled(profile.id, profile.disabled.as_ref())
+                    .map(|_| ())
             })
             .await?;
+            crate::scheduler::wake();
         }
         Undo::Preferences(value) => {
             db(&state, move |s| s.set_preferences(&value)).await?;

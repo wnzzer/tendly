@@ -344,9 +344,15 @@ mod tests {
         });
         assert_eq!(judge(&p, &Facts::default()).0, Some(Reason::Disabled));
         let text = explain(&p, Reason::Disabled);
-        assert!(text.contains("maintenance") && text.contains("until"), "{text}");
+        assert!(
+            text.contains("maintenance") && text.contains("until"),
+            "{text}"
+        );
         p.disabled.as_mut().unwrap().until = Some(now - chrono::Duration::seconds(1));
-        assert!(judge(&p, &Facts::default()).usable(), "an expired pause is over");
+        assert!(
+            judge(&p, &Facts::default()).usable(),
+            "an expired pause is over"
+        );
         p.disabled.as_mut().unwrap().until = None;
         assert_eq!(judge(&p, &Facts::default()).0, Some(Reason::Disabled));
     }
