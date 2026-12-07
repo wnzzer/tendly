@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import DiskReclaimSettings from "./DiskReclaimSettings.vue";
 import SlotStepper from "./SlotStepper.vue";
 import {
   DEFAULT_IDLE_STOP_MINUTES,
@@ -366,7 +365,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           <option v-for="n in IDLE_STOP_CHOICES" :key="n" :value="n">{{ idleStopLabel(n) }}</option>
         </select>
       </label>
-      <DiskReclaimSettings />
       <details>
         <summary class="preference-row">
           <span

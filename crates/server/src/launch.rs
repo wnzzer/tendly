@@ -143,21 +143,14 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
         }
         crate::workspace_io::reject_symlink(&target)?;
     }
-    if role == Some(AgentRole::Worker)
-        && let Some(target) = spec.env.get(CARGO_TARGET).map(Path::new)
-        && isolated_checkout.is_some()
-        && target == spec.cwd.join("target")
-        && !session.environment.contains_key(CARGO_TARGET)
-    {
-        crate::disk::register_target(state, session, target);
-    }
     if matches!(role, Some(AgentRole::Reviewer | AgentRole::Verifier))
-        && let Some(scratch) = crate::disk::scratch(state, session)?
+        && let Some(scratch) = crate::scratch::for_session(state, session.id)?
     {
-        spec.env_remove
-            .retain(|removed| removed != crate::disk::SCRATCH_ENV && removed != "TENDLY_STATE_DIR");
+        spec.env_remove.retain(|removed| {
+            removed != crate::scratch::SCRATCH_ENV && removed != "TENDLY_STATE_DIR"
+        });
         spec.env.insert(
-            crate::disk::SCRATCH_ENV.into(),
+            crate::scratch::SCRATCH_ENV.into(),
             scratch.to_string_lossy().into_owned(),
         );
         if !session.environment.contains_key(CARGO_TARGET) {

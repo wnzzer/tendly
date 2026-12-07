@@ -213,6 +213,7 @@ async fn stop_locked(state: &AppState, candidate: &Candidate, reason: String) ->
         tracing::warn!(session = %id, "could not stop an idle session: {}", error.message);
         return false;
     }
+    crate::scratch::remove(state, id);
     let recorded = reason.clone();
     if let Err(error) = db(state, move |store| {
         store.set_session_auto_stopped(id, &recorded)

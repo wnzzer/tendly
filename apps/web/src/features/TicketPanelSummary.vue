@@ -88,7 +88,6 @@ const slots = computed(() => {
     ),
   };
 });
-const lowDisk = computed(() => schedulerSettings.value.disk_readings?.some(reading => reading.low));
 const native = computed(() => nativeChats(schedulerSettings.value));
 /** Why the native processes are on the line at all; nothing while they are well under their limit. */
 const nativeWarning = computed(() => nativeChatsWarning(native.value));
@@ -181,7 +180,6 @@ const reads = computed(() =>
     slots.value.limit,
     slots.value.full,
     slots.value.paused,
-    lowDisk.value,
     nativeWarning.value,
     native.value?.running,
     native.value?.limit,
@@ -236,9 +234,6 @@ onBeforeUnmount(() => {
           ><em v-else-if="slots.full" class="slot-flag">{{ t("Full") }}</em></template
         ><Icon class="slot-caret" name="chevron" :size="10" />
       </button>
-      <span v-if="lowDisk" class="status-item disk-warning" :title="t('Low disk space')" data-disk-warning>{{
-        t(gone.longWarnings ? "Low disk" : "Low disk space")
-      }}</span>
       <button
         v-if="native && nativeWarning"
         type="button"
@@ -289,9 +284,6 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: var(--text-xs);
   line-height: 1.5;
-}
-.disk-warning {
-  color: var(--warn-ink);
 }
 /* One row, always: the script takes parts away until it holds, and what is still too long for it is clipped.
    Items part by a middle dot hung in the gap. */

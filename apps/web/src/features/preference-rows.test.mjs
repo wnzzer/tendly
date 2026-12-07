@@ -20,19 +20,6 @@ test("a preference's row is styled by one shared sheet, not by the panel's scope
     const uses = /class="[^"]*\bpreference-row\b/.test(markupOf(here(`./${name}`)));
     const defines = /(^|[,}\n])\.preference-row[ .:>{\[]/.test(styleOf(here(`./${name}`)));
     assert.ok(!defines, `${name} leaves .preference-row to preference-rows.css`);
-    if (uses) assert.ok(["PreferencesPanel.vue", "DiskReclaimSettings.vue"].includes(name), `${name} uses the rows`);
+    if (uses) assert.ok(["PreferencesPanel.vue"].includes(name), `${name} uses the rows`);
   }
-});
-
-test("the disk settings lay their lists out as blocks under the shared rows", () => {
-  const markup = markupOf(here("./DiskReclaimSettings.vue"));
-  const style = styleOf(here("./DiskReclaimSettings.vue"));
-  // Path and figure are separate elements, parted by the layout rather than run together.
-  assert.match(markup, /<span class="disk-path" :title="reading\.path">/);
-  assert.match(markup, /<span :class="\['disk-figure', \{low: reading\.low\}\]">/);
-  assert.match(style, /^\.disk-list>li,\.disk-group summary\{[^}]*display:flex[^}]*gap:var\(--space-3\)/m);
-  assert.match(style, /^\.disk-figure\{[^}]*flex:none[^}]*white-space:nowrap/m);
-  // The directories Tendly does not manage: folded by parent, and only the first few until asked.
-  assert.match(markup, /v-for="entry in shown"/);
-  assert.match(markup, /v-if="entries\.length ?> UNMANAGED_SHOWN"/);
 });

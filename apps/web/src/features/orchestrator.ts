@@ -478,8 +478,6 @@ export interface SchedulerSettings {
   /** Minutes a finished worker or reviewer may sit idle before it is stopped
    * (default 15, 0 off). Absent from a server that does not stop them. */
   idle_stop_minutes?: number;
-  disk_min_free_gib?: number;
-  disk_readings?: { path: string; available_bytes: number | null; low: boolean }[];
   /** Read-only: native chat processes Tendly supervises, and the most it may
    * run at once. The same count a refused start names. Never sent back. */
   native_chats?: NativeChats;
@@ -545,7 +543,7 @@ export function idleStopLine(load: NativeChats | null): { text: string; values?:
 }
 /** Strip scheduler telemetry before saving settings. */
 function settingsToSave(settings: SchedulerSettings): SchedulerSettings {
-  const { native_chats: _, slots_in_use: __, disk_readings: ___, endpoint_load: ____, ...rest } = settings;
+  const { native_chats: _, slots_in_use: __, endpoint_load: ___, ...rest } = settings;
   return rest;
 }
 export const MAX_WORKER_SLOTS = 16;
@@ -638,24 +636,12 @@ export async function updateSchedulerSettings(update: (current: SchedulerSetting
       ...saved,
       native_chats: chats,
       slots_in_use: current.slots_in_use,
-      disk_readings: current.disk_readings,
       endpoint_load: current.endpoint_load,
     };
   } finally {
     schedulerSaving.value = false;
   }
 }
-
-export interface DiskArtifact {
-  id: string;
-  path: string;
-  bytes: number;
-}
-
-export const previewDiskReclaim = () => request<DiskArtifact[]>(`${base}/disk/reclaim`);
-/** Large directories Tendly did not make: listed for the person, never removed. */
-export const unmanagedDisk = () => request<string[]>(`${base}/disk/unmanaged`);
-export const reclaimDisk = (ids: string[]) => request<DiskArtifact[]>(`${base}/disk/reclaim`, json("POST", ids));
 
 export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
 export const saveSettings = (settings: SchedulerSettings) =>

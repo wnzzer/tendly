@@ -507,19 +507,7 @@ where
                     // or deleted with the brain. Check before the first message starts it.
                     let guard = crate::scheduler::PASS.lock().await;
                     let current = db(&state, move |store| store.ticket_of_session(id)).await?;
-                    let Some(ticket) =
-                        current.filter(|t| t.stage == tendly_domain::TicketStage::Running)
-                    else {
-                        return Ok(());
-                    };
-                    if let Some(cwd) = path.as_deref()
-                        && !crate::scheduler::gate_prepared_worker(
-                            &state,
-                            ticket,
-                            std::path::Path::new(cwd),
-                        )
-                        .await?
-                    {
+                    if current.is_none_or(|t| t.stage != tendly_domain::TicketStage::Running) {
                         return Ok(());
                     }
                     Some(guard)

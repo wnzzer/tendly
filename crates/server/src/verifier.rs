@@ -144,22 +144,6 @@ async fn worker_of(state: &AppState, ticket: &Ticket) -> Result<Session, String>
         .ok_or_else(|| "the ticket's worker session is gone".to_owned())
 }
 
-async fn check_disk(
-    state: &AppState,
-    ticket: &Ticket,
-    worker: &Session,
-) -> std::result::Result<(), &'static str> {
-    let mut paths = vec![crate::disk::scratch_base(state)];
-    if let Some(path) = worker.checkout_path.as_ref() {
-        paths.push(path.into());
-    }
-    if crate::disk::admit(state, ticket, &paths).await {
-        Ok(())
-    } else {
-        Err(crate::disk::hold(state, ticket.id).unwrap_or(crate::disk::HOLD))
-    }
-}
-
 async fn launch(
     state: &AppState,
     ticket: &Ticket,
@@ -589,7 +573,7 @@ fn review_job(
             task = ticket.task.trim(),
             conditions = conditions_list(ticket),
             asked = asked.join(", "),
-            scratch = crate::disk::SCRATCH_INSTRUCTION,
+            scratch = crate::scratch::SCRATCH_INSTRUCTION,
             delivery = delivery_head(ticket).map_or_else(String::new, |head| format!(
                 "\nThis is post-delivery evidence for commit {head}. Read files at that commit (git show {head}:path)."
             )),
@@ -1060,9 +1044,6 @@ async fn dispatch_review(
         Ok(worker) => worker,
         Err(reason) => return unavailable(state, &ticket, &indices, reason).await,
     };
-    if let Err(reason) = check_disk(state, &ticket, &worker).await {
-        return unavailable(state, &ticket, &indices, reason.into()).await;
-    }
     let pool = match crate::endpoint_routing::Pool::load(state).await {
         Ok(pool) => pool,
         Err(error) => return unavailable(state, &ticket, &indices, error.message).await,
@@ -1417,9 +1398,7 @@ async fn record_review(
                 ReviewOutcome::Waiting { reason, .. } => {
                     let retry = condition.review_retry.get_or_insert_default();
                     retry.round = None;
-                    let disk_hold = crate::disk::hold(state, current.id) == Some(reason.as_str());
-                    let new_unavailable = !disk_hold
-                        && retry.endpoints.is_empty()
+                    let new_unavailable = retry.endpoints.is_empty()
                         && !std::mem::replace(&mut retry.unavailable_notified, true);
                     retry.paused = paused;
                     condition.status = AcceptanceStatus::Pending;

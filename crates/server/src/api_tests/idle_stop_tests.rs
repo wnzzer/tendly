@@ -17,12 +17,7 @@ use chrono::Utc;
 async fn set(f: &Fixture, changes: Value) {
     let (_, mut settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
     let settings = settings.as_object_mut().unwrap();
-    for read_only in [
-        "native_chats",
-        "slots_in_use",
-        "disk_readings",
-        "endpoint_load",
-    ] {
+    for read_only in ["native_chats", "slots_in_use", "endpoint_load"] {
         settings.remove(read_only);
     }
     for (key, value) in changes.as_object().unwrap() {
@@ -140,14 +135,6 @@ async fn a_delivered_tickets_idle_worker_and_reviewer_sleep_and_resume() {
     idle_for(&f, reviewer, 10).await;
     crate::idle_stop::sweep(&f.state).await;
     assert!(live(&f, worker) && live(&f, reviewer));
-    #[cfg(unix)]
-    {
-        crate::disk::sweep_for_test(&f.state).await;
-        assert!(
-            live(&f, reviewer),
-            "scratch reclaim preserves the idle timeout"
-        );
-    }
     let (_, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
     let idle = &settings["native_chats"]["idle_stop"];
     assert_eq!(idle["minutes"], 15, "{settings}");
@@ -260,12 +247,6 @@ async fn a_repair_round_keeps_its_worker_and_reviewer() {
     // and the reviewer is the one meant to recheck them.
     assert!(live(&f, worker), "the worker under repair is kept");
     assert!(live(&f, reviewer), "the reviewer of a repair round is kept");
-    // Nor does the sweep that reclaims reviewers' scratch directories stop it.
-    #[cfg(unix)]
-    {
-        crate::disk::sweep_for_test(&f.state).await;
-        assert!(live(&f, reviewer), "scratch reclaim waits for the recheck");
-    }
     // Nor do they make room for a start.
     set(
         &f,
@@ -320,12 +301,7 @@ async fn brains_own_sessions_and_awaited_helpers_are_kept() {
     assert_eq!(settings["native_chats"]["idle_stop"]["minutes"], 0);
     // Out of range is refused.
     let (_, mut current) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
-    for read_only in [
-        "native_chats",
-        "slots_in_use",
-        "disk_readings",
-        "endpoint_load",
-    ] {
+    for read_only in ["native_chats", "slots_in_use", "endpoint_load"] {
         current.as_object_mut().unwrap().remove(read_only);
     }
     current["idle_stop_minutes"] = json!(crate::idle_stop::MAX_MINUTES + 1);

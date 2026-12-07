@@ -6,7 +6,6 @@ mod archive_tests;
 mod balance_tests;
 mod canvas_tests;
 mod conversation_tests;
-mod disk_tests;
 mod git_ops_tests;
 mod history_tests;
 mod host_tests;
@@ -102,7 +101,6 @@ impl Fixture {
             model_catalog: model_catalog::catalog_cache(),
             endpoint_health: Default::default(),
             reserve_notices: Default::default(),
-            disk: Default::default(),
             brain_notices: Default::default(),
             security: security::Security::for_test(address, token),
             tailnet: crate::tailscale::Tailnet::disabled(),
@@ -114,20 +112,7 @@ impl Fixture {
             setups: worktree_setup::Setups::default(),
             metrics: None,
         };
-        // Free space on the machine running the tests is not what they are
-        // about: with the default gate (20 GiB) a busy build host that dipped
-        // under it would hold every ticket queued, and a test reading the
-        // worker's session would find none. The disk tests set their own.
         fs::create_dir_all(&state.state_dir).unwrap();
-        let settings = crate::scheduler::Settings {
-            disk_min_free_gib: 0,
-            ..Default::default()
-        };
-        fs::write(
-            state.state_dir.join("orchestrator.json"),
-            serde_json::to_vec(&settings).unwrap(),
-        )
-        .unwrap();
         Self { state, path }
     }
     fn app(&self) -> Router {

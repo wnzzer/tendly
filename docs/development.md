@@ -39,16 +39,9 @@ Tendly worker and verifier clients launched in isolated worktrees receive `CARGO
 
 This repository ignores `/target`, so Tendly's close and merge actions reclaim the directory with the worktree. Each worktree can use more than 1 GB for Rust builds. To free the cache while keeping a worktree, run `cargo clean --target-dir target` from its root. Other Rust repositories should ignore their root `target/` as well so Git can remove a clean worktree along with its build output.
 
-### Disk space
+### Scratch directories
 
-Before it starts a worker or a reviewer, the scheduler reads the free space on the volumes of the workspace, the checkout and the scratch directory. Below **Minimum free space** (Preferences → Disk space, default 20 GiB, 0 turns the gate off) it first reclaims Tendly's own build output on that volume, least recently used first; if that is not enough the ticket stays queued as "Disk space low, waiting for space" and its brain is told once.
-
-Tendly reclaims only directories it registered when it made them (records in `<state>/disk-artifacts`):
-
-- a worker's `<worktree>/target` that Tendly allocated, once the ticket is delivered or cancelled, no session in that checkout is running, Git lists `target/` as ignored and untracked, and no process has a file open in it (`lsof`);
-- a reviewer's or verifier's `TENDLY_SCRATCH_DIR` (`<temp>/tendly-scratch-<session>`, which also holds its `CARGO_TARGET_DIR`), once that session has stopped.
-
-A record whose directory was replaced, is a link, contains a link or crosses a mount point is skipped. Every removal is logged with its path and size. Directories Tendly did not make, such as `~/.cargo/shared-target` or a leftover test instance under the temp directory, are listed in Preferences but never removed. On Windows, where `lsof` is missing, nothing is reclaimed automatically.
+A reviewer gets `TENDLY_SCRATCH_DIR` (`<state>/scratch/<session>`, which also holds its `CARGO_TARGET_DIR`) for temporary exports and build output, so nothing it makes lands in the worker's checkout. Tendly removes a reviewer's scratch directory when it stops the reviewer for being idle, and clears them all when it starts.
 
 Worker clients start without the server's `TENDLY_STATE_DIR`, so integration tests that launch a separate Tendly instance can select their own state. The worker's Tendly MCP uses its injected server URL and session credentials.
 
