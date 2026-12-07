@@ -12,7 +12,10 @@ import { REPORT_STATE_LABEL } from "./orchestrator-chat";
 import {
   acceptanceSummary,
   hasAutoChecks,
+  latestReviewBudget,
   recoveryText,
+  reviewBudgetSummary,
+  reviewDeferredText,
   since,
   ticketAcceptanceActions,
   ticketAttention,
@@ -186,7 +189,17 @@ const properties = computed(() => {
             .join(" · ")
         : "",
     ],
+    [t("Integration ticket"), ticket.integration ? t("Unified cross-review for R0/R1 constituents") : ""],
+    [
+      t("Cross-review"),
+      ticket.review_deferred_to ? `${reviewDeferredText(ticket, t)} (${ticket.review_deferred_to.title})` : "",
+    ],
   ].filter(([, value]) => value);
+});
+const reviewBudget = computed(() => latestReviewBudget(props.ticket));
+const latestReviewNote = computed(() => {
+  const review = props.ticket.acceptance.find(condition => condition.kind === "review");
+  return review?.review_retry?.rounds?.at(-1) ?? review?.verifier ?? null;
 });
 const switches = computed(() => ticketSwitches(props.ticket).reverse());
 const fallbackList = computed(() => ticketFallbacks(props.ticket));
@@ -483,6 +496,27 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           <template v-for="[label, value] in properties" :key="label">
             <dt>{{ label }}</dt>
             <dd>{{ value }}</dd>
+          </template>
+          <template v-if="reviewBudget">
+            <dt>{{ t("Review budget") }}</dt>
+            <dd>
+              <details class="td-budget-details">
+                <summary>{{ reviewBudgetSummary(reviewBudget, t) }}</summary>
+                <div class="td-budget-panel">
+                  <p>
+                    {{ t("Tool calls") }}: {{ reviewBudget.tool_calls }} / {{ reviewBudget.max_tool_calls }} ·
+                    {{ t("Duration") }}: {{ reviewBudget.duration_secs }}s / {{ reviewBudget.max_duration_secs }}s
+                  </p>
+                  <p v-if="reviewBudget.timed_out">{{ t("Timed out without verdict") }}</p>
+                  <p v-else-if="reviewBudget.limit_reached">{{ t("Budget limit reached") }}</p>
+                  <p v-else-if="reviewBudget.warning_sent">{{ t("Approaching limit warning sent") }}</p>
+                  <p v-if="latestReviewNote?.limited">{{ t("Limited conclusion") }}</p>
+                  <ul v-if="latestReviewNote?.uncovered?.length" class="td-budget-uncovered">
+                    <li v-for="(item, idx) in latestReviewNote.uncovered" :key="idx">{{ item }}</li>
+                  </ul>
+                </div>
+              </details>
+            </dd>
           </template>
           <template v-if="checkout">
             <dt>{{ t("Workspace") }}</dt>
@@ -854,6 +888,29 @@ h3 span {
   grid-column: 2;
   margin: 0;
   color: var(--muted);
+}
+.td-budget-details summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+}
+.td-budget-panel {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.td-budget-panel p {
+  margin: 0;
+}
+.td-budget-panel p + p {
+  margin-top: 4px;
+}
+.td-budget-uncovered {
+  margin: 4px 0 0;
+  padding-left: 1.2em;
 }
 form.td-props {
   align-items: center;

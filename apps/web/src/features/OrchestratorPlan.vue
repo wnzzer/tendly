@@ -10,7 +10,7 @@ import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import RiskBadge from "./RiskBadge.vue";
-import { riskEditable, ticketStatus, ticketStatusText, type Ticket } from "./orchestrator";
+import { reviewDeferredText, riskEditable, ticketStatus, ticketStatusText, type Ticket } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
 import { useI18n } from "../i18n";
 
@@ -35,6 +35,7 @@ const executorLine = (ticket: Ticket) =>
 const rowTip = (ticket: Ticket) =>
   [
     executorLine(ticket),
+    reviewDeferredText(ticket, t),
     ticket.depends_on_keys.length ? t("after {keys}", { keys: ticket.depends_on_keys.join(", ") }) : "",
   ]
     .filter(Boolean)
@@ -83,12 +84,14 @@ function open(event: Event, ticketId: string) {
           <span :class="['dt', ticketStatus(ticket).tone]" />
           <span class="nm" :title="ticket.title">
             <RiskBadge :ticket="ticket" :editable="riskEditable(ticket)" show-zero @edit="chat?.editRisk?.(ticket)" />
+            <span v-if="ticket.integration" class="plan-tag">{{ t("Integration") }}</span>
             <span class="plan-key">{{ ticket.key }}</span>
             <InlineFileText :text="ticket.title" :open-file="openFile(ticket.id)" />
           </span>
           <span class="sub"
             ><span :class="['st', ticketStatus(ticket).tone]">{{ ticketStatusText(ticket, t) }}</span> ·
-            {{ executorLine(ticket) }}</span
+            {{ executorLine(ticket)
+            }}<template v-if="reviewDeferredText(ticket, t)"> · {{ reviewDeferredText(ticket, t) }}</template></span
           >
           <span v-if="ticket.depends_on_keys.length" class="sub hint">{{
             t("after {keys}", { keys: ticket.depends_on_keys.join(", ") })
@@ -189,6 +192,15 @@ function open(event: Event, ticketId: string) {
   margin-inline: 6px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+.plan-tag {
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  color: var(--accent-ink);
+  font-size: var(--text-xs);
+  font-weight: 600;
 }
 .sub {
   grid-column: 2;

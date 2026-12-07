@@ -17,6 +17,7 @@ import {
   riskEditable,
   RISK_SOURCE_LABEL,
   requirementCancellable,
+  reviewDeferredText,
   segments,
   since,
   ticketAttention,
@@ -85,6 +86,7 @@ const who = (ticket: Ticket) => {
   return [
     executor.client,
     executor.model,
+    reviewDeferredText(ticket, t),
     props.after(ticket),
     ticket.stall?.pending_failover ? ticketNote(ticket) : "",
     requirement.value.status === "draft" && fallback

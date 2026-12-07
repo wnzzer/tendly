@@ -85,7 +85,8 @@ pub fn tool_definition() -> Value {
             "base": { "type": "string", "description": "Isolated ticket starting Git ref, such as origin/test, a local branch or a tag. Fetches before resolving. Omit to use the workspace's current branch." },
             "push_to": { "type": "array", "items": { "type": "string" }, "description": "Existing branch names on origin this isolated worker may update by fast-forward only. Default empty. Never use force, force-with-lease or delete." },
             "scope": { "type": "array", "items": { "type": "string" }, "description": "Paths it expects to change." },
-            "review": { "type": "boolean", "description": "Code tickets get a cross-review condition by default unless disabled in Preferences. Set false to omit cross-review on this ticket (not allowed from R2 up)." },
+            "review": { "type": "boolean", "description": "Code tickets get a cross-review condition by default unless disabled in Preferences. Set false to omit cross-review on this ticket (not allowed from R2 up or on integration tickets)." },
+            "integration": { "type": "boolean", "description": "Mark a code ticket as an integration ticket: R0/R1 code tickets in its depends_on (with review omitted) skip separate cross-review and are reviewed together in this ticket's baseline-to-HEAD diff. R2/R3 tickets still keep their own cross-review." },
             "risk": { "type": "string", "enum": ["R0", "R1", "R2", "R3"], "description": "Risk tier. R0 read-only conclusion; R1 ordinary code; R2 sensitive code (public interfaces or protocols, database migrations, permissions/approvals/security, persisted formats, several repositories); R3 release or production. Default: R0 for a conclusion with no push_to, else R1. Tendly only raises it: push_to main/master/release* or a release deliverable makes R3, an external deliverable at least R2, and a ready worker whose change touches a sensitive path in the workspace brief makes R2. You cannot lower a tier; only the person can. R0/R1 deliver automatically once every command/file/review condition passes (add a person condition yourself when the person must look, e.g. a UI screenshot); R2/R3 wait for the person and keep a cross-review on another client." },
             "risk_reason": { "type": "string", "description": "One line on why this tier." },
             "acceptance": acceptance
@@ -208,6 +209,8 @@ struct TicketInput {
     scope: Vec<String>,
     acceptance: Option<Vec<Acceptance>>,
     review: Option<bool>,
+    #[serde(default)]
+    integration: Option<bool>,
     risk: Option<RiskTier>,
     risk_reason: Option<String>,
 }
@@ -233,6 +236,7 @@ struct Changes {
     scope: Option<Vec<String>>,
     acceptance: Option<Vec<Acceptance>>,
     review: Option<bool>,
+    integration: Option<bool>,
     risk: Option<RiskTier>,
     risk_reason: Option<String>,
 }
@@ -422,40 +426,155 @@ async fn validate_branches(
     Ok(())
 }
 
-/// Add or drop the cross-review condition. From R2 up a ticket keeps
-/// its review whatever the plan or the preference says; an R0 conclusion
-/// gets none unless asked.
+/// Add or drop the cross-review condition. From R2 up (or on an integration
+/// ticket) a ticket keeps its review whatever the plan or the preference says;
+/// low-risk constituents of an integration ticket skip standalone cross-review
+/// unless `review: true` was explicitly asked.
 async fn configure_review(
     state: &AppState,
     acceptance: &mut Vec<Acceptance>,
     deliverable: Deliverable,
     review: Option<bool>,
     tier: RiskTier,
+    integration: bool,
+    defer_to_integration: bool,
 ) -> Result<(), ApiError> {
     let required = tier.requires_review();
     if required || !auto_delivery(state).await {
         ensure_person_condition(acceptance, deliverable);
     }
+    if integration && deliverable != Deliverable::Code {
+        return Err(ApiError::bad(
+            "Only a code ticket can be an integration ticket",
+        ));
+    }
     if review == Some(false) {
-        if required {
-            return Err(ApiError::bad(format!(
-                "An {} ticket keeps its cross-review; review: false is only for R0/R1",
-                tier.as_str()
-            )));
+        if required || integration {
+            return Err(ApiError::bad(if integration {
+                "An integration ticket must keep its cross-review"
+            } else {
+                "An R2/R3 ticket keeps its cross-review; review: false is only for R0/R1"
+            }));
         }
         acceptance.retain(|condition| condition.check != AcceptanceCheck::Review);
-    } else if (required || deliverable == Deliverable::Code)
+    } else if defer_to_integration && !required && !integration && review != Some(true) {
+        acceptance.retain(|condition| {
+            condition.check != AcceptanceCheck::Review
+                || condition.manual
+                || condition.met
+                || condition.status != AcceptanceStatus::Pending
+                || condition.review_retry.is_some()
+        });
+    } else if (required || integration || deliverable == Deliverable::Code)
         && !acceptance
             .iter()
             .any(|condition| condition.check == AcceptanceCheck::Review)
         && (review == Some(true)
             || required
+            || integration
             || (tier != RiskTier::R0
                 && crate::preferences::load(state).await?.cross_review != Some(false)))
     {
         acceptance.push(review_condition());
     }
     Ok(())
+}
+
+fn can_defer_review(ticket: &Ticket) -> bool {
+    !ticket.integration
+        && ticket.deliverable == Deliverable::Code
+        && !ticket.tier().requires_review()
+        && ticket.review != Some(true)
+}
+
+async fn sync_deferred_constituents(
+    state: &AppState,
+    integration: &Ticket,
+) -> Result<(), ApiError> {
+    if !integration.integration || integration.stage == TicketStage::Cancelled {
+        return Ok(());
+    }
+    for &dep_id in &integration.depends_on {
+        let Some(mut dep) = db(state, move |store| store.ticket(dep_id)).await? else {
+            continue;
+        };
+        if !can_defer_review(&dep)
+            || !matches!(
+                dep.stage,
+                TicketStage::Draft
+                    | TicketStage::Queued
+                    | TicketStage::Running
+                    | TicketStage::Review
+            )
+        {
+            continue;
+        }
+        let before = dep.acceptance.len();
+        dep.acceptance.retain(|condition| {
+            condition.check != AcceptanceCheck::Review
+                || condition.manual
+                || condition.met
+                || condition.status != AcceptanceStatus::Pending
+                || condition.review_retry.is_some()
+        });
+        if dep.acceptance.len() != before {
+            save_ticket(state, dep).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn restore_constituent_reviews(
+    state: &AppState,
+    brain: SessionId,
+    dep_ids: &[TicketId],
+) -> Result<Vec<TicketId>, ApiError> {
+    let targets = db(state, move |store| store.integration_review_targets(brain)).await?;
+    let mut needs_review_dispatch = Vec::new();
+    for &dep_id in dep_ids {
+        if targets.contains_key(&dep_id) {
+            continue;
+        }
+        let Some(mut dep) = db(state, move |store| store.ticket(dep_id)).await? else {
+            continue;
+        };
+        if dep.integration
+            || dep.deliverable != Deliverable::Code
+            || !matches!(
+                dep.stage,
+                TicketStage::Draft
+                    | TicketStage::Queued
+                    | TicketStage::Running
+                    | TicketStage::Review
+            )
+            || dep
+                .acceptance
+                .iter()
+                .any(|c| c.check == AcceptanceCheck::Review)
+        {
+            continue;
+        }
+        let before = dep.acceptance.len();
+        let tier = dep.tier();
+        configure_review(
+            state,
+            &mut dep.acceptance,
+            dep.deliverable,
+            dep.review,
+            tier,
+            false,
+            false,
+        )
+        .await?;
+        if dep.acceptance.len() != before {
+            let stage = dep.stage;
+            save_ticket(state, dep).await?;
+            if stage == TicketStage::Review {
+                needs_review_dispatch.push(dep_id);
+            }
+        }
+    }
+    Ok(needs_review_dispatch)
 }
 
 fn ensure_person_condition(acceptance: &mut Vec<Acceptance>, deliverable: Deliverable) -> bool {
@@ -583,6 +702,7 @@ async fn new_ticket(
     input: TicketInput,
     depends_on: Vec<TicketId>,
     created_by: &str,
+    defer_to_integration: bool,
 ) -> Result<Ticket, ApiError> {
     bounded("key", &input.key, 40)?;
     bounded("title", &input.title, TITLE_LIMIT)?;
@@ -606,6 +726,12 @@ async fn new_ticket(
     let effort = crate::app::optional(input.effort);
     crate::ticket_models::validate(state, &profile, model.as_deref(), effort.as_deref()).await?;
     let deliverable = input.deliverable.unwrap_or(Deliverable::Code);
+    let integration = input.integration.unwrap_or(false);
+    if integration && deliverable != Deliverable::Code {
+        return Err(ApiError::bad(
+            "Only a code ticket can be an integration ticket",
+        ));
+    }
     let isolated = input.isolated.unwrap_or(deliverable == Deliverable::Code);
     let base = ticket_base(input.base)?;
     let push_to = input.push_to.unwrap_or_default();
@@ -619,7 +745,16 @@ async fn new_ticket(
         &push_to,
         now,
     );
-    configure_review(state, &mut acceptance, deliverable, input.review, risk.tier).await?;
+    configure_review(
+        state,
+        &mut acceptance,
+        deliverable,
+        input.review,
+        risk.tier,
+        integration,
+        defer_to_integration,
+    )
+    .await?;
     let ticket = Ticket {
         kind: None,
         follow_up_to: None,
@@ -649,6 +784,7 @@ async fn new_ticket(
         push_to,
         review_base: None,
         review: input.review,
+        integration,
         scope: input.scope,
         depends_on,
         acceptance,
@@ -827,10 +963,21 @@ fn critical_path(tickets: &[Ticket]) -> (Vec<String>, Vec<String>) {
 
 fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
     let running = is_check_running(target);
+    let live_budget = match target {
+        CheckTarget::Ticket(id) => crate::verifier::live_budget(id),
+        CheckTarget::Requirement(_) => None,
+    };
     for condition in conditions {
         // Dispatch bookkeeping stays internal; review rounds and repair
         // progress are what the person and the brain read.
         condition.review_retry = condition.review_retry.take().and_then(|retry| {
+            let budget = if condition.check == AcceptanceCheck::Review
+                && condition.status == AcceptanceStatus::Running
+            {
+                live_budget.clone().or(retry.budget)
+            } else {
+                retry.budget
+            };
             let public = tendly_domain::ReviewRetry {
                 requested: retry.requested,
                 rounds: retry.rounds,
@@ -839,6 +986,7 @@ fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
                 delivery_head: retry.delivery_head,
                 repair_attempts: retry.repair_attempts,
                 repair_stopped: retry.repair_stopped,
+                budget,
                 ..Default::default()
             };
             (public != tendly_domain::ReviewRetry::default()).then_some(public)
@@ -860,10 +1008,35 @@ fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
     }
 }
 
-fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
+fn review_deferred_target<'a>(
+    ticket: &Ticket,
+    targets: &'a HashMap<TicketId, tendly_domain::IntegrationTarget>,
+) -> Option<&'a tendly_domain::IntegrationTarget> {
+    if ticket.integration
+        || ticket.deliverable != Deliverable::Code
+        || ticket.tier().requires_review()
+        || ticket.review == Some(true)
+        || ticket
+            .acceptance
+            .iter()
+            .any(|c| c.check == AcceptanceCheck::Review)
+    {
+        return None;
+    }
+    targets.get(&ticket.id)
+}
+
+fn ticket_view(
+    ticket: &Ticket,
+    keys: &HashMap<TicketId, String>,
+    targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
+) -> Value {
     let mut ticket = ticket.clone();
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
+    if let Some(target) = review_deferred_target(&ticket, targets) {
+        view["review_deferred_to"] = json!(target);
+    }
     // A ticket from before tiers reads with the tier it is treated as.
     view["risk"] = json!(ticket.risk());
     view["force_policy"] = json!(ticket.tier().force());
@@ -923,7 +1096,11 @@ fn requirement_risk(tickets: &[Ticket]) -> Value {
 }
 
 /// A requirement with its tickets and how far it is.
-fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
+fn requirement_view(
+    requirement: &Requirement,
+    tickets: &[Ticket],
+    targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
+) -> Value {
     let mut requirement = requirement.clone();
     normalize_conditions(
         &mut requirement.acceptance,
@@ -955,7 +1132,7 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     }));
     json!({
         "requirement": header,
-        "tickets": tickets.iter().map(|t| ticket_view(t, &keys)).collect::<Vec<_>>(),
+        "tickets": tickets.iter().map(|t| ticket_view(t, &keys, targets)).collect::<Vec<_>>(),
         "progress": progress(&requirement, tickets),
     })
 }
@@ -968,7 +1145,9 @@ async fn person_view(
     requirement: &Requirement,
     tickets: &[Ticket],
 ) -> Result<Value, ApiError> {
-    let mut view = requirement_view(requirement, tickets);
+    let brain = requirement.brain_session_id;
+    let targets = db(state, move |store| store.integration_review_targets(brain)).await?;
+    let mut view = requirement_view(requirement, tickets, &targets);
     let settings = crate::scheduler::settings(state);
     let pool = crate::endpoint_routing::Pool::load(state).await?;
     let preferred = crate::endpoint_routing::preferred(state).await?;
@@ -1266,7 +1445,11 @@ fn acceptance_outcomes(conditions: &[Acceptance]) -> Value {
     )
 }
 
-fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
+fn ticket_summary(
+    ticket: &Ticket,
+    report: Option<&AgentReport>,
+    targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
+) -> Value {
     let mut row = json!({
         "id": ticket.id, "ref": Ref::uuid(RefKind::Ticket, ticket.id), "requirement_id": ticket.requirement_id,
         "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
@@ -1274,6 +1457,12 @@ fn ticket_summary(ticket: &Ticket, report: Option<&AgentReport>) -> Value {
         "model": ticket.model, "session_id": ticket.session_id,
         "review": ticket.review, "risk": ticket.tier(),
     });
+    if ticket.integration {
+        row["integration"] = json!(true);
+    }
+    if let Some(target) = review_deferred_target(ticket, targets) {
+        row["review_deferred_to"] = json!(target);
+    }
     if let Some(endpoints) = &ticket.routing.fallback_endpoints {
         row["fallback_endpoints"] = json!(endpoints);
     }
@@ -1329,6 +1518,7 @@ async fn brain_list(
     offset: usize,
 ) -> Result<Value, ApiError> {
     let requirements = db(state, move |store| store.requirements_of(brain)).await?;
+    let targets = db(state, move |store| store.integration_review_targets(brain)).await?;
     let mut view = json!({
         "requirements": [],
         "done_count": requirements.iter().filter(|r| r.status == RequirementStatus::Done).count(),
@@ -1373,10 +1563,11 @@ async fn brain_list(
         for ticket in tickets.iter().filter(|ticket| live(ticket)) {
             let report = latest_ticket_report(state, ticket).await?;
             let next = json!({ "action": "get", "requirement_id": id, "offset": row["tickets"].as_array().unwrap().len() });
-            row["tickets"]
-                .as_array_mut()
-                .unwrap()
-                .push(ticket_summary(ticket, report.as_ref()));
+            row["tickets"].as_array_mut().unwrap().push(ticket_summary(
+                ticket,
+                report.as_ref(),
+                &targets,
+            ));
             if serialized_size(&row) > 7_500 {
                 row["tickets"].as_array_mut().unwrap().pop();
                 row["truncated"] = json!(true);
@@ -1396,9 +1587,10 @@ async fn brain_ticket_summary(
     state: &AppState,
     ticket: &Ticket,
     keys: &HashMap<TicketId, String>,
+    targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
 ) -> Result<Value, ApiError> {
     let report = latest_ticket_report(state, ticket).await?;
-    let mut row = ticket_view(ticket, keys);
+    let mut row = ticket_view(ticket, keys, targets);
     let risk = ticket.risk();
     row["risk"] = json!({
         "tier": risk.tier,
@@ -1409,7 +1601,7 @@ async fn brain_ticket_summary(
     let mut conditions = ticket.acceptance.clone();
     normalize_conditions(&mut conditions, CheckTarget::Ticket(ticket.id));
     row["acceptance"] = acceptance_preview(&conditions);
-    row["last_report"] = ticket_summary(ticket, report.as_ref())["last_report"].clone();
+    row["last_report"] = ticket_summary(ticket, report.as_ref(), targets)["last_report"].clone();
     if let Some(session) = ticket.session_id
         && let Some(worker) = db(state, move |store| store.get_session(session)).await?
     {
@@ -1427,7 +1619,7 @@ async fn brain_ticket_summary(
     row["last_progress_at"] = json!(observation.last_progress);
     row["watchdog_warning"] = json!(observation.warning.as_deref().map(preview));
     if serialized_size(&row) > 6_000 {
-        row = ticket_summary(ticket, report.as_ref());
+        row = ticket_summary(ticket, report.as_ref(), targets);
         row["task"] = json!(preview(&ticket.task));
         row["task_chars"] = json!(ticket.task.chars().count());
         row["acceptance"] = acceptance_outcomes(&conditions);
@@ -1453,6 +1645,7 @@ async fn brain_get(
         (None, None) => return Err(ApiError::bad("get takes requirement_id or ticket_id")),
     };
     let (mut requirement, tickets) = owned(state, brain, id).await?;
+    let targets = db(state, move |store| store.integration_review_targets(brain)).await?;
     let selected = ticket_id
         .map(|id| {
             tickets
@@ -1513,7 +1706,7 @@ async fn brain_get(
                 }
                 DetailField::Details => {
                     if let Some(ticket) = selected {
-                        view["ticket"] = ticket_view(ticket, &keys);
+                        view["ticket"] = ticket_view(ticket, &keys, &targets);
                     } else {
                         view["requirement"] = json!(requirement);
                     }
@@ -1552,7 +1745,7 @@ async fn brain_get(
         .iter()
         .filter(|ticket| selected.map_or(live(ticket), |one| one.id == ticket.id));
     for (index, ticket) in visible.enumerate().skip(offset) {
-        let row = brain_ticket_summary(state, ticket, &keys).await?;
+        let row = brain_ticket_summary(state, ticket, &keys, &targets).await?;
         let next = json!({ "action": "get", "requirement_id": id, "offset": index });
         if !push_query_row(&mut view, "tickets", row, next) {
             break;
@@ -1788,9 +1981,11 @@ async fn brain_call(
                 Uuid::nil(),
                 &others,
             )?;
-            let created = new_ticket(state, &requirement, ticket, depends_on, "brain").await?;
+            let created =
+                new_ticket(state, &requirement, ticket, depends_on, "brain", false).await?;
             let stored = created.clone();
             db(state, move |store| store.add_ticket(&stored)).await?;
+            sync_deferred_constituents(state, &created).await?;
             let (requirement, tickets) = load(state, requirement_id).await?;
             Ok(
                 json!({ "added": created.id, "key": created.key, "stage": created.stage, "warning": crate::quota_reserve::ticket_warning(state, &created).await, "progress": progress(&requirement, &tickets) }),
@@ -1882,12 +2077,22 @@ async fn plan(
         }
     }
     let others = other_tickets(state, brain, requirement.id).await?;
-    let mut tickets = Vec::new();
+    let existing_targets = db(state, move |store| store.integration_review_targets(brain)).await?;
+    let mut resolved = Vec::with_capacity(inputs.len());
+    let mut covered_in_plan = HashSet::new();
     for input in inputs {
         let key = input.key.trim().to_owned();
         let id = known[&key];
         let depends_on = resolve(&input.depends_on, &known, &key, id, &others)?;
-        let mut ticket = new_ticket(state, &requirement, input, depends_on, "brain").await?;
+        if input.integration == Some(true) {
+            covered_in_plan.extend(depends_on.iter().copied());
+        }
+        resolved.push((id, depends_on, input));
+    }
+    let mut tickets = Vec::new();
+    for (id, depends_on, input) in resolved {
+        let defer = covered_in_plan.contains(&id) || existing_targets.contains_key(&id);
+        let mut ticket = new_ticket(state, &requirement, input, depends_on, "brain", defer).await?;
         ticket.id = id;
         tickets.push(ticket);
     }
@@ -1903,6 +2108,11 @@ async fn plan(
         store.create_plan(&stored, &stored_tickets)
     })
     .await?;
+    for ticket in &tickets {
+        if ticket.integration {
+            sync_deferred_constituents(state, ticket).await?;
+        }
+    }
     let mut warnings = Vec::new();
     for ticket in &tickets {
         if let Some(message) = crate::quota_reserve::ticket_warning(state, ticket).await {
@@ -2042,6 +2252,19 @@ async fn update(
     if changes.review.is_some() {
         ticket.review = changes.review;
     }
+    let integration_changed = changes
+        .integration
+        .is_some_and(|value| value != ticket.integration);
+    let was_integration = ticket.integration;
+    let previous_depends = ticket.depends_on.clone();
+    if let Some(integration) = changes.integration {
+        ticket.integration = integration;
+    }
+    if ticket.integration && ticket.deliverable != Deliverable::Code {
+        return Err(ApiError::bad(
+            "Only a code ticket can be an integration ticket",
+        ));
+    }
     // The brain may raise the tier, never lower it; the rules raise it on a
     // new deliverable or push target.
     let mut risk = ticket.risk();
@@ -2071,20 +2294,30 @@ async fn update(
     }
     let tier_changed = risk.tier != tier_before || ticket.risk_record.is_none();
     ticket.risk_record = Some(risk);
-    if changes.review.is_some() || deliverable_changed || acceptance_changed || tier_changed {
+    if changes.review.is_some()
+        || deliverable_changed
+        || acceptance_changed
+        || tier_changed
+        || integration_changed
+    {
         let tier = ticket.tier();
         if tier.requires_review() && changes.review.is_none() && ticket.review == Some(false) {
             ticket.review = None;
         }
+        let targets = db(state, move |store| store.integration_review_targets(brain)).await?;
+        let defer = targets.contains_key(&ticket.id);
         configure_review(
             state,
             &mut ticket.acceptance,
             ticket.deliverable,
             ticket.review,
             tier,
+            ticket.integration,
+            defer,
         )
         .await?;
     }
+    let deps_changed = changes.depends_on.is_some();
     if let Some(keys) = changes.depends_on {
         let known: HashMap<String, TicketId> =
             tickets.iter().map(|t| (t.key.clone(), t.id)).collect();
@@ -2094,7 +2327,24 @@ async fn update(
         all.push(ticket.clone());
         acyclic(&all)?;
     }
-    save_ticket(state, ticket).await
+    let saved = save_ticket(state, ticket).await?;
+    if saved.integration && (integration_changed || deps_changed) {
+        sync_deferred_constituents(state, &saved).await?;
+    }
+    if was_integration && (integration_changed || deps_changed) {
+        let removed: Vec<TicketId> = if !saved.integration {
+            previous_depends
+        } else {
+            previous_depends
+                .into_iter()
+                .filter(|id| !saved.depends_on.contains(id))
+                .collect()
+        };
+        if !removed.is_empty() {
+            let _ = restore_constituent_reviews(state, brain, &removed).await?;
+        }
+    }
+    Ok(saved)
 }
 
 /// Mark a ticket cancelled in the ledger; the caller holds [`CHANGES`] and,
@@ -2108,9 +2358,21 @@ async fn cancel_ticket(state: &AppState, mut ticket: Ticket) -> Result<Ticket, A
     }
     // Cancelled again: its worker is stopped again, should it still run.
     if ticket.stage != TicketStage::Cancelled {
+        crate::verifier::clear_budget_for_ticket(ticket.id);
+        let was_integration = ticket.integration;
+        let deps = ticket.depends_on.clone();
         ticket.stage = TicketStage::Cancelled;
         ticket.stall = None;
         ticket = save_ticket(state, ticket).await?;
+        if was_integration && !deps.is_empty() {
+            let (req, _) = load(state, ticket.requirement_id).await?;
+            let to_review = restore_constituent_reviews(state, req.brain_session_id, &deps).await?;
+            for dep_id in to_review {
+                // Dispatched after lock release below? Wait: verifier::review waits on CHANGES.
+                // So cancel_one / cancel_requirement handles review dispatch outside CHANGES!
+                let _ = dep_id;
+            }
+        }
     }
     settle(state, ticket.requirement_id).await?;
     Ok(ticket)
@@ -2130,6 +2392,7 @@ async fn cancel_requirement(state: &AppState, id: RequirementId) -> Result<Vec<T
             // Cancelled before: its worker is stopped again, should it still run.
             TicketStage::Cancelled => cancelled.push(ticket),
             _ => {
+                crate::verifier::clear_budget_for_ticket(ticket.id);
                 ticket.stage = TicketStage::Cancelled;
                 ticket.stall = None;
                 cancelled.push(save_ticket(state, ticket).await?);
@@ -2137,7 +2400,13 @@ async fn cancel_requirement(state: &AppState, id: RequirementId) -> Result<Vec<T
         }
     }
     requirement.status = RequirementStatus::Cancelled;
+    let brain = requirement.brain_session_id;
     save_requirement(state, requirement).await?;
+    for ticket in &cancelled {
+        if ticket.integration && !ticket.depends_on.is_empty() {
+            let _ = restore_constituent_reviews(state, brain, &ticket.depends_on).await?;
+        }
+    }
     Ok(cancelled)
 }
 
@@ -2341,10 +2610,25 @@ fn stopped_note(checkout: Option<&str>) -> String {
 
 /// Cancel a ticket and stop its worker.
 async fn cancel_one(state: &AppState, ticket: Ticket) -> Result<Value, ApiError> {
+    let was_integration = ticket.integration;
+    let deps = ticket.depends_on.clone();
     let cancelled = {
         let _change = CHANGES.lock().await;
         cancel_ticket(state, ticket).await?
     };
+    if was_integration {
+        for dep_id in deps {
+            if let Some(dep) = db(state, move |store| store.ticket(dep_id)).await?
+                && dep.stage == TicketStage::Review
+                && dep
+                    .acceptance
+                    .iter()
+                    .any(|c| c.check == AcceptanceCheck::Review && !c.met)
+            {
+                crate::verifier::review(state, dep_id).await;
+            }
+        }
+    }
     let workers = stop_workers(state, std::slice::from_ref(&cancelled)).await?;
     let mut out = json!({ "cancelled": cancelled.id, "key": cancelled.key });
     if let Some(worker) = workers.into_iter().next() {
@@ -2359,6 +2643,21 @@ async fn cancel_all(state: &AppState, id: RequirementId) -> Result<Value, ApiErr
         let _change = CHANGES.lock().await;
         cancel_requirement(state, id).await?
     };
+    for ticket in &cancelled {
+        if ticket.integration {
+            for &dep_id in &ticket.depends_on {
+                if let Some(dep) = db(state, move |store| store.ticket(dep_id)).await?
+                    && dep.stage == TicketStage::Review
+                    && dep
+                        .acceptance
+                        .iter()
+                        .any(|c| c.check == AcceptanceCheck::Review && !c.met)
+                {
+                    crate::verifier::review(state, dep_id).await;
+                }
+            }
+        }
+    }
     let workers = stop_workers(state, &cancelled).await?;
     Ok(json!({ "cancelled": id, "workers": workers }))
 }
@@ -3264,6 +3563,8 @@ async fn accept_ticket(
                 ticket.deliverable,
                 None,
                 tier,
+                ticket.integration,
+                false,
             )
             .await?;
         }
@@ -3456,12 +3757,23 @@ async fn set_risk(
             if input.risk.requires_review() && ticket.review == Some(false) {
                 ticket.review = None;
             }
+            let req_id = ticket.requirement_id;
+            let targets = db(&state, move |store| {
+                let Some(req) = store.requirement(req_id)? else {
+                    return Ok(HashMap::new());
+                };
+                store.integration_review_targets(req.brain_session_id)
+            })
+            .await?;
+            let defer = targets.contains_key(&ticket.id);
             configure_review(
                 &state,
                 &mut ticket.acceptance,
                 ticket.deliverable,
                 ticket.review,
                 input.risk,
+                ticket.integration,
+                defer,
             )
             .await?;
             ticket = save_ticket(&state, ticket).await?;
@@ -3612,7 +3924,16 @@ pub(crate) async fn prepare_ready_ticket(
         }
     }
     let tier = ticket.tier();
-    if tier.requires_review() || !auto_delivery(state).await {
+    let req_id = ticket.requirement_id;
+    let targets = db(state, move |store| {
+        let Some(req) = store.requirement(req_id)? else {
+            return Ok(HashMap::new());
+        };
+        store.integration_review_targets(req.brain_session_id)
+    })
+    .await?;
+    let defer = targets.contains_key(&ticket.id);
+    if tier.requires_review() || ticket.integration || !auto_delivery(state).await || defer {
         if tier.requires_review() && ticket.review == Some(false) {
             ticket.review = None;
         }
@@ -3622,6 +3943,8 @@ pub(crate) async fn prepare_ready_ticket(
             ticket.deliverable,
             ticket.review,
             tier,
+            ticket.integration,
+            defer,
         )
         .await?;
     }

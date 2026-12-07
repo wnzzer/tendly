@@ -11,7 +11,10 @@ import {
   hasFailedChecks,
   idleStopLine,
   isAcceptanceRunning,
+  latestReviewBudget,
   requirementSummary,
+  reviewBudgetSummary,
+  reviewDeferredText,
   segments,
   since,
   superAgentSessionIds,
@@ -773,4 +776,57 @@ test("only a plan to approve or a requirement under way can be cancelled", () =>
     ["draft", "active", "done", "cancelled"].map(status => requirementCancellable({ status })),
     [true, true, false, false],
   );
+});
+
+test("integration deferral and review budget helpers format and translate all keys", () => {
+  const t = (source, values = {}) =>
+    source.replace(/\{(\w+)\}/g, (_, key) => (Object.hasOwn(values, key) ? String(values[key]) : `{${key}}`));
+  const constituent = ticket("A", "delivered", {
+    review_deferred_to: { id: "i-1", key: "I", title: "Integrate", stage: "queued" },
+  });
+  assert.equal(reviewDeferredText(constituent, t), "Will be reviewed in I");
+  assert.equal(reviewDeferredText({ ...constituent, stage: "cancelled" }, t), "");
+
+  const budgeted = ticket("I", "review", {
+    integration: true,
+    acceptance: [
+      {
+        kind: "review",
+        label: "Cross-review",
+        met: false,
+        status: "running",
+        review_retry: {
+          budget: {
+            tool_calls: 12,
+            max_tool_calls: 30,
+            duration_secs: 75,
+            max_duration_secs: 300,
+            warning_sent: false,
+            limit_reached: false,
+            timed_out: false,
+          },
+        },
+      },
+    ],
+  });
+  const budget = latestReviewBudget(budgeted);
+  assert.equal(budget?.tool_calls, 12);
+  assert.equal(reviewBudgetSummary(budget, t), "12/30 tools · 1m/5m");
+
+  for (const key of [
+    "Integration",
+    "Integration ticket",
+    "Unified cross-review for R0/R1 constituents",
+    "Will be reviewed in {key}",
+    "Review budget",
+    "Review budget: {summary}",
+    "Budget used: {summary}",
+    "{tools}/{maxTools} tools · {elapsed}/{maxTime}",
+    "Limited conclusion",
+    "Uncovered areas",
+    "Review tool-call limit",
+    "Review duration limit",
+  ]) {
+    assert.ok(Object.hasOwn(zhCN, key), key);
+  }
 });

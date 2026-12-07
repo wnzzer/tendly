@@ -127,18 +127,18 @@ async fn started_with(
 }
 
 async fn until(f: &Fixture, requirement: &str, done: impl Fn(&Value) -> bool) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let view = view_of(f, requirement).await;
-            if done(&view) {
-                return view;
-            }
-            crate::scheduler::pass(&f.state).await;
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = view_of(f, requirement).await;
+        if done(&view) {
+            return view;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("the ledger did not get there"))
+        if tokio::time::Instant::now() >= deadline {
+            panic!("the ledger did not get there: {view}");
+        }
+        crate::scheduler::pass(&f.state).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 pub(super) fn said_to(f: &Fixture, session: Uuid, needle: &str) -> bool {
@@ -1764,5 +1764,669 @@ async fn a_recently_failed_gemini_reviewer_yields_to_a_healthy_claude_endpoint()
     })
     .await;
     assert_eq!(view["tickets"][0]["reviewer"]["provider"], "claude_code");
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_defers_r1_constituents_reviews_combined_diff_and_attributes_follow_up() {
+    let f = chat_fixture();
+    codex_profile(&f).await;
+    claude_profile(&f).await;
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "main"]);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "init"]);
+
+    let brain = new_chat(&f).await;
+    call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    let token = token_of(&f, brain);
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan",
+                "title": "Unified integration review",
+                "goal": "Review constituents together in I",
+                "tickets": [
+                    {
+                        "key": "A",
+                        "title": "Feature A",
+                        "task": "Create a.txt",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
+                        "deliverable": "code"
+                    },
+                    {
+                        "key": "B",
+                        "title": "Feature B",
+                        "task": "Create b.txt",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
+                        "deliverable": "code"
+                    },
+                    {
+                        "key": "I",
+                        "title": "Integrate A and B",
+                        "task": "Combine A and B and verify",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
+                        "deliverable": "code",
+                        "integration": true,
+                        "depends_on": ["A", "B"]
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let view = view_of(&f, &requirement).await;
+    assert!(
+        view["tickets"][0]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] != "review"),
+        "R1 constituent A should skip standalone review: {view}"
+    );
+    assert!(
+        view["tickets"][1]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] != "review"),
+        "R1 constituent B should skip standalone review: {view}"
+    );
+    assert_eq!(view["tickets"][0]["review_deferred_to"]["key"], "I");
+    assert_eq!(view["tickets"][1]["review_deferred_to"]["key"], "I");
+    assert_eq!(view["tickets"][2]["integration"], true);
+    assert!(
+        view["tickets"][2]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "review"),
+        "integration ticket I keeps cross-review"
+    );
+
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][0]["session_id"].is_string() && v["tickets"][1]["session_id"].is_string()
+    })
+    .await;
+    let worker_a: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let worker_b: Uuid = view["tickets"][1]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker_a, "turn", Some("completed")).await;
+    wait_event(&f, worker_b, "turn", Some("completed")).await;
+
+    let wt_a = PathBuf::from(
+        f.state
+            .store
+            .get_session(worker_a)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .unwrap(),
+    );
+    std::fs::write(wt_a.join("a.txt"), "alpha\n").unwrap();
+    git(&wt_a, &["add", "a.txt"]);
+    git(&wt_a, &["commit", "-qm", "Implement A feature"]);
+
+    let wt_b = PathBuf::from(
+        f.state
+            .store
+            .get_session(worker_b)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .unwrap(),
+    );
+    std::fs::write(wt_b.join("b.txt"), "beta\n").unwrap();
+    git(&wt_b, &["add", "b.txt"]);
+    git(&wt_b, &["commit", "-qm", "Implement B feature"]);
+
+    for worker in [worker_a, worker_b] {
+        let res = agent_call(
+            &f,
+            &token_of(&f, worker),
+            "tendly_report",
+            json!({ "state": "ready", "summary": "Done and checked locally" }),
+        )
+        .await;
+        assert_eq!(res["isError"], false, "{res}");
+    }
+
+    // Both A and B deliver without any reviewer session, and I starts!
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][0]["stage"] == "delivered"
+            && v["tickets"][1]["stage"] == "delivered"
+            && v["tickets"][2]["session_id"].is_string()
+    })
+    .await;
+    assert!(view["tickets"][0]["reviewer"].is_null());
+    assert!(view["tickets"][1]["reviewer"].is_null());
+
+    let worker_i: Uuid = view["tickets"][2]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker_i, "turn", Some("completed")).await;
+    let wt_i = PathBuf::from(
+        f.state
+            .store
+            .get_session(worker_i)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .unwrap(),
+    );
+    std::fs::write(wt_i.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(wt_i.join("b.txt"), "beta\n").unwrap();
+    git(&wt_i, &["add", "a.txt", "b.txt"]);
+    git(&wt_i, &["commit", "-qm", "Integrate A and B"]);
+
+    let ready_i = agent_call(
+        &f,
+        &token_of(&f, worker_i),
+        "tendly_report",
+        json!({ "state": "ready", "summary": "Integrated", "detail": "Ran cargo test -p tendly-domain: 11 passed" }),
+    )
+    .await;
+    assert_eq!(ready_i["isError"], false, "{ready_i}");
+
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][2]["reviewer"].is_object()
+    })
+    .await;
+    let reviewer: Uuid = view["tickets"][2]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    told(
+        &f,
+        reviewer,
+        &[
+            "This is an integration ticket",
+            "Constituent tickets:",
+            "Implement A feature",
+            "Implement B feature",
+            "Ran cargo test -p tendly-domain: 11 passed",
+            "do NOT re-run full test suites",
+        ],
+    )
+    .await;
+
+    let diff =
+        tool_text(&agent_call(&f, &token_of(&f, reviewer), "tendly_review_diff", json!({})).await);
+    let patch = diff["diff"].as_str().unwrap();
+    assert!(
+        patch.contains("+alpha") && patch.contains("+beta"),
+        "{patch}"
+    );
+
+    // Force-accept I and submit a post-delivery blocker referencing a.txt -> follow-up attributes to A!
+    let ticket_i_id = view["tickets"][2]["id"].as_str().unwrap();
+    let report_id = view["tickets"][2]["delivery_report"]["id"].clone();
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_i_id}/accept"),
+        json!({ "force": true, "report_id": report_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let round = review_rounds(&f, reviewer)[0];
+    let verdict = agent_call(
+        &f,
+        &token_of(&f, reviewer),
+        "tendly_verdict",
+        json!({
+            "condition": 1,
+            "review_round": round,
+            "verdict": "blocking",
+            "summary": "Missing validation in a.txt",
+            "issues": ["a.txt:1 missing validation"]
+        }),
+    )
+    .await;
+    assert_eq!(verdict["isError"], false, "{verdict}");
+    let view = until(&f, &requirement, |v| {
+        v["tickets"].as_array().unwrap().len() == 4
+    })
+    .await;
+    let fix = &view["tickets"][3];
+    assert_eq!(fix["kind"], "fix");
+    assert_ne!(fix["integration"], true);
+    assert!(
+        fix["task"]
+            .as_str()
+            .unwrap()
+            .contains("[A · Feature A] a.txt:1 missing validation"),
+        "{fix}"
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_keeps_cross_review_for_r2_r3_constituents_and_sensitive_paths() {
+    let f = chat_fixture();
+    codex_profile(&f).await;
+    claude_profile(&f).await;
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "main"]);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "init"]);
+
+    let brain = new_chat(&f).await;
+    let workspace = f.state.store.list_workspaces().unwrap()[0].id;
+    f.state
+        .store
+        .set_sensitive_paths(workspace, &["migrations/".to_owned()])
+        .unwrap();
+    call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    let token = token_of(&f, brain);
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan",
+                "title": "Mixed risk constituents",
+                "tickets": [
+                    {
+                        "key": "A",
+                        "title": "Sensitive auth change",
+                        "task": "Change auth",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
+                        "risk": "R2",
+                        "risk_reason": "security"
+                    },
+                    {
+                        "key": "B",
+                        "title": "Maybe migration",
+                        "task": "Write code",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
+                        "risk": "R1"
+                    },
+                    {
+                        "key": "I",
+                        "title": "Integrate",
+                        "task": "Integrate",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
+                        "integration": true,
+                        "depends_on": ["A", "B"]
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let view = view_of(&f, &requirement).await;
+    assert!(
+        view["tickets"][0]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "review"),
+        "R2 constituent A must keep its own cross-review"
+    );
+    assert!(view["tickets"][0]["review_deferred_to"].is_null());
+    assert!(
+        view["tickets"][1]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] != "review"),
+        "R1 constituent B starts without standalone cross-review"
+    );
+    assert_eq!(view["tickets"][1]["review_deferred_to"]["key"], "I");
+
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][1]["session_id"].is_string()
+    })
+    .await;
+    let worker_b: Uuid = view["tickets"][1]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker_b, "turn", Some("completed")).await;
+    let wt_b = PathBuf::from(
+        f.state
+            .store
+            .get_session(worker_b)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .unwrap(),
+    );
+    std::fs::create_dir_all(wt_b.join("migrations")).unwrap();
+    std::fs::write(wt_b.join("migrations/0099_test.sql"), "SELECT 1;\n").unwrap();
+    git(&wt_b, &["add", "migrations/0099_test.sql"]);
+    git(&wt_b, &["commit", "-qm", "Add migration"]);
+
+    let res = agent_call(
+        &f,
+        &token_of(&f, worker_b),
+        "tendly_report",
+        json!({ "state": "ready", "summary": "Added migration" }),
+    )
+    .await;
+    assert_eq!(res["isError"], false, "{res}");
+
+    // Sensitive path raises B to R2, restores Cross-review, clears review_deferred_to, and dispatches reviewer!
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][1]["reviewer"].is_object()
+    })
+    .await;
+    assert_eq!(view["tickets"][1]["risk"]["tier"], "R2");
+    assert!(view["tickets"][1]["review_deferred_to"].is_null());
+    assert!(
+        view["tickets"][1]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "review")
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_integration_ticket_restores_constituent_review() {
+    let f = chat_fixture();
+    codex_profile(&f).await;
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "main"]);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "init"]);
+
+    let brain = new_chat(&f).await;
+    call(
+        f.app(),
+        "PUT",
+        &format!("/api/sessions/{brain}/role"),
+        json!({ "role": "brain" }),
+    )
+    .await;
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/start"),
+        json!({}),
+    )
+    .await;
+    let token = token_of(&f, brain);
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan",
+                "title": "Cancel integration",
+                "tickets": [
+                    {
+                        "key": "A",
+                        "title": "Code A",
+                        "task": "Code A",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex")
+                    },
+                    {
+                        "key": "I",
+                        "title": "Integrate",
+                        "task": "Integrate",
+                        "provider": "codex",
+                        "endpoint_id": f.endpoint("codex"),
+                        "integration": true,
+                        "depends_on": ["A"]
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let int_id = planned["tickets"][1]["id"].as_str().unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["review_deferred_to"]["key"], "I");
+    assert!(
+        view["tickets"][0]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] != "review")
+    );
+
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{int_id}/cancel"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view = view_of(&f, &requirement).await;
+    assert!(view["tickets"][0]["review_deferred_to"].is_null());
+    assert!(
+        view["tickets"][0]["acceptance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "review"),
+        "cancelling I restores Cross-review on A"
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_budget_warns_enforces_limit_and_accepts_limited_verdict() {
+    let f = chat_fixture();
+    let (status, saved) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "review_max_tool_calls": 5, "review_max_duration_secs": 60 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["review_max_tool_calls"], 5);
+    assert_eq!(saved["review_max_duration_secs"], 60);
+
+    let (_, requirement, _, _, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][0]["reviewer"].is_object()
+    })
+    .await;
+    let reviewer: Uuid = view["tickets"][0]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, reviewer, "turn", Some("completed")).await;
+    let runtime = f.state.chats.get(reviewer).unwrap();
+
+    // 4 distinct tool calls -> 80% warning threshold reached.
+    for i in 1..=4 {
+        let id = format!("tool-{i}");
+        crate::conversations::handle_event_for_test(
+            &f.state,
+            reviewer,
+            &runtime,
+            json!({ "type": "tool", "id": id, "name": "Read", "status": "running" }),
+        )
+        .await
+        .unwrap();
+        crate::conversations::handle_event_for_test(
+            &f.state,
+            reviewer,
+            &runtime,
+            json!({ "type": "tool", "id": id, "name": "Read", "status": "completed" }),
+        )
+        .await
+        .unwrap();
+    }
+    told(
+        &f,
+        reviewer,
+        &["Tendly review budget notice", "4/5 tool calls"],
+    )
+    .await;
+
+    let view = view_of(&f, &requirement).await;
+    let budget = &view["tickets"][0]["acceptance"][0]["review_retry"]["budget"];
+    assert_eq!(budget["tool_calls"], 4);
+    assert_eq!(budget["max_tool_calls"], 5);
+    assert_eq!(budget["warning_sent"], true);
+    assert_ne!(budget["limit_reached"], true);
+
+    // 5th tool call -> hits limit and refuses further tendly_review_diff.
+    crate::conversations::handle_event_for_test(
+        &f.state,
+        reviewer,
+        &runtime,
+        json!({ "type": "tool", "id": "tool-5", "name": "Grep", "status": "running" }),
+    )
+    .await
+    .unwrap();
+    told(
+        &f,
+        reviewer,
+        &["Tendly review budget reached", "5/5 tool calls"],
+    )
+    .await;
+
+    let review_token = token_of(&f, reviewer);
+    let refused = agent_call(&f, &review_token, "tendly_review_diff", json!({})).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(error_text(&refused).contains("budget reached"));
+
+    // Submitting a limited verdict succeeds and persists limited, uncovered, and budget.
+    let round = review_rounds(&f, reviewer)[0];
+    let verdict = agent_call(
+        &f,
+        &review_token,
+        "tendly_verdict",
+        json!({
+            "condition": 0,
+            "review_round": round,
+            "verdict": "pass",
+            "summary": "Core diff checked; remaining callers skipped due to budget.",
+            "limited": true,
+            "uncovered": ["indirect callers in helper.rs"]
+        }),
+    )
+    .await;
+    assert_eq!(verdict["isError"], false, "{verdict}");
+
+    let view = view_of(&f, &requirement).await;
+    let acceptance = &view["tickets"][0]["acceptance"][0];
+    assert_eq!(acceptance["status"], "passed");
+    assert_eq!(acceptance["verifier"]["limited"], true);
+    assert_eq!(
+        acceptance["verifier"]["uncovered"],
+        json!(["indirect callers in helper.rs"])
+    );
+    assert_eq!(acceptance["verifier"]["budget"]["tool_calls"], 5);
+    assert_eq!(acceptance["verifier"]["budget"]["limit_reached"], true);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_duration_timeout_invokes_unsubmitted_verdict_hook() {
+    let f = chat_fixture();
+    let (status, saved) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "review_max_tool_calls": 30, "review_max_duration_secs": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let (brain, requirement, _, _, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let view = until(&f, &requirement, |v| {
+        v["tickets"][0]["acceptance"][0]["status"] == "failed"
+    })
+    .await;
+    let acceptance = &view["tickets"][0]["acceptance"][0];
+    assert!(
+        acceptance["output"]
+            .as_str()
+            .unwrap()
+            .contains("timed out without a verdict"),
+        "{acceptance}"
+    );
+    assert_eq!(acceptance["review_retry"]["budget"]["timed_out"], true);
+    told(
+        &f,
+        brain,
+        &[
+            "Peer review",
+            "duration budget without submitting a verdict",
+        ],
+    )
+    .await;
     f.state.chats.shutdown().await;
 }

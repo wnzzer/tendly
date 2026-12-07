@@ -10,6 +10,7 @@ import "./features/theme";
 import "./features/appearance";
 import OrchestratorPane from "./features/OrchestratorPane.vue";
 import OrchestratorPlan from "./features/OrchestratorPlan.vue";
+import PreferencesPanel from "./features/PreferencesPanel.vue";
 import { ORCHESTRATOR_CHAT } from "./features/orchestrator-chat";
 import "./styles.css";
 
@@ -44,11 +45,16 @@ const PlanScene = defineComponent(() => {
   });
   return () => h("div", { class: "shot-chat" }, [h(OrchestratorPlan, { requirementId: "r-usage" })]);
 });
+const SettingsScene = defineComponent(
+  () => () => h("div", { class: "shot-pane" }, [h(PreferencesPanel, { profiles })]),
+);
 const router = createRouter({
   history: createMemoryHistory(),
   routes: [{ path: "/:rest(.*)*", component: { render: () => null } }],
 });
-if (import.meta.env.DEV)
-  createApp(query.get("scene") === "plan" ? PlanScene : Harness)
+if (import.meta.env.DEV) {
+  const scene = query.get("scene");
+  createApp(scene === "plan" ? PlanScene : scene === "settings" ? SettingsScene : Harness)
     .use(router)
     .mount("#root");
+}

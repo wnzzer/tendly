@@ -3,13 +3,13 @@
 
 use super::*;
 use tendly_domain::{
-    Acceptance, Deliverable, Ref, RefKind, Requirement, RequirementId, RequirementStatus, Ticket,
-    TicketId, TicketStage,
+    Acceptance, Deliverable, IntegrationTarget, Ref, RefKind, Requirement, RequirementId,
+    RequirementStatus, Ticket, TicketId, TicketStage,
 };
 
 const REQUIREMENT_COLUMNS: &str =
     "id,brain_session_id,title,goal,priority,status,acceptance,created_at,updated_at";
-const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,risk,forced,stall_recoveries,routing";
+const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,risk,forced,stall_recoveries,routing,integration";
 
 /// A value stored as its serde name: `"draft"`, not `"\"draft\""`.
 fn name<T: serde::Serialize>(value: &T) -> String {
@@ -65,6 +65,7 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         effort: row.get(23)?,
         review_base: row.get(24)?,
         review: row.get(25)?,
+        integration: row.get::<_, i64>(32)? != 0,
         kind: row.get(26)?,
         follow_up_to: row.get::<_, Option<String>>(27)?.map(uuid).transpose()?,
         stall_recoveries: from_json(row.get(30)?)?,
@@ -117,7 +118,7 @@ fn conditions_before(connection: &Connection, target: &Ref) -> Result<Vec<Accept
 
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)"),
+        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)"),
         params![
             ticket.id.to_string(),
             ticket.requirement_id.to_string(),
@@ -151,6 +152,7 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             ticket.forced.as_ref().map(json),
             json(&ticket.stall_recoveries),
             json(&ticket.routing),
+            ticket.integration as i64,
             position,
         ],
     )?;
@@ -439,7 +441,7 @@ impl Store {
                     ELSE delivery_report_id END,
                 review_report_confirmed=CASE
                     WHEN stage='review' AND ?5='review' THEN review_report_confirmed OR ?23
-                    ELSE 0 END, routing=?27
+                    ELSE 0 END, routing=?27, integration=?28
              WHERE id=?1",
             params![
                 ticket.id.to_string(),
@@ -469,6 +471,7 @@ impl Store {
                 ticket.risk_record.as_ref().map(json),
                 ticket.forced.as_ref().map(json),
                 json(&ticket.routing),
+                ticket.integration as i64,
             ],
         )?;
         if updated == 0 {
@@ -555,6 +558,48 @@ impl Store {
                 |row| uuid(row.get(0)?),
             )
             .optional()
+    }
+
+    /// Map constituent ticket IDs to the live integration ticket that covers
+    /// their review within the same brain (preferring open integration tickets).
+    pub fn integration_review_targets(
+        &self,
+        brain: SessionId,
+    ) -> Result<std::collections::HashMap<TicketId, IntegrationTarget>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(
+            "SELECT t.id, t.key, t.title, t.stage, t.depends_on
+             FROM tickets t
+             JOIN requirements q ON q.id = t.requirement_id
+             WHERE q.brain_session_id = ?1
+               AND t.integration = 1
+               AND t.stage <> 'cancelled'
+               AND q.status <> 'cancelled'
+             ORDER BY CASE t.stage WHEN 'delivered' THEN 1 ELSE 0 END, t.created_at, t.position",
+        )?;
+        let rows = statement.query_map([brain.to_string()], |row| {
+            Ok((
+                uuid(row.get(0)?)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                from_name::<TicketStage>(row.get(3)?)?,
+                from_json::<Vec<TicketId>>(row.get(4)?)?,
+            ))
+        })?;
+        let mut targets = std::collections::HashMap::new();
+        for row in rows {
+            let (id, key, title, stage, depends_on) = row?;
+            let target = IntegrationTarget {
+                id,
+                key,
+                title,
+                stage,
+            };
+            for dep in depends_on {
+                targets.entry(dep).or_insert_with(|| target.clone());
+            }
+        }
+        Ok(targets)
     }
 
     /// Brains with actionable reports beyond their delivery cursor.

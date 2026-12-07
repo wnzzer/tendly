@@ -4,7 +4,14 @@ import { useI18n } from "../i18n";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
 import Icon from "./Icon.vue";
 import { FileRefButton, InlineFileText } from "./MarkdownContent";
-import { acceptanceDetail, acceptanceStatus, conditionJudge, since, type Acceptance } from "./orchestrator";
+import {
+  acceptanceDetail,
+  acceptanceStatus,
+  conditionJudge,
+  reviewBudgetSummary,
+  since,
+  type Acceptance,
+} from "./orchestrator";
 
 const props = defineProps<{
   condition: Acceptance;
@@ -54,7 +61,24 @@ const conclusion = computed(() => {
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
 });
 const output = computed(() => (props.condition.status !== "skipped" && props.condition.output) || "");
-const more = computed(() => !!(props.condition.verifier || props.condition.run_as || output.value));
+const budget = computed(
+  () =>
+    props.condition.review_retry?.budget ??
+    props.condition.review_retry?.rounds?.at(-1)?.budget ??
+    props.condition.verifier?.budget ??
+    null,
+);
+const budgetText = computed(() => (budget.value ? reviewBudgetSummary(budget.value, t) : ""));
+const more = computed(
+  () =>
+    !!(
+      props.condition.verifier ||
+      props.condition.run_as ||
+      output.value ||
+      budget.value ||
+      props.condition.review_retry?.rounds?.some(round => round.budget || round.limited || round.uncovered?.length)
+    ),
+);
 </script>
 
 <template>
@@ -100,7 +124,11 @@ const more = computed(() => !!(props.condition.verifier || props.condition.run_a
           </button>
         </span>
       </div>
-      <p v-if="conclusion" class="ac-why">{{ conclusion }}</p>
+      <p v-if="conclusion" class="ac-why">
+        <span v-if="condition.verifier?.limited" class="ac-limited">{{ t("Limited conclusion") }}</span>
+        {{ conclusion }}
+      </p>
+      <p v-else-if="budgetText" class="ac-why">{{ t("Review budget: {summary}", { summary: budgetText }) }}</p>
       <details v-if="more" class="ac-more">
         <summary>{{ t("Details") }}<Icon class="ac-chevron" name="chevron" :size="11" /></summary>
         <AcceptanceMeta :condition="condition" :judged="judged" @open-verifier="emit('openVerifier', $event)" />
@@ -243,6 +271,16 @@ const more = computed(() => !!(props.condition.verifier || props.condition.run_a
   margin: 0;
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+.ac-limited {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  border-radius: var(--radius-xs);
+  color: var(--warn-ink);
+  font-size: var(--text-xs);
+  line-height: 1.4;
 }
 .ac-more {
   min-width: 0;

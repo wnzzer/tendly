@@ -3,10 +3,14 @@ import SlotStepper from "./SlotStepper.vue";
 import {
   DEFAULT_IDLE_STOP_MINUTES,
   DEFAULT_NATIVE_CHATS,
+  DEFAULT_REVIEW_MAX_DURATION_SECS,
+  DEFAULT_REVIEW_MAX_TOOL_CALLS,
   IDLE_STOP_CHOICES,
   endpointLimits,
   MAX_WORKER_SLOTS,
   NATIVE_CHAT_LIMITS,
+  REVIEW_DURATION_CHOICES,
+  REVIEW_TOOL_CALL_CHOICES,
   refreshSchedulerSettings,
   schedulerReady,
   schedulerSaving,
@@ -46,6 +50,30 @@ function idleStopLabel(minutes: number) {
   if (minutes === 0) return t("Off");
   const label = t("{n} min", { n: minutes });
   return minutes === DEFAULT_IDLE_STOP_MINUTES ? t("{n} (default)", { n: label }) : label;
+}
+
+function saveReviewToolCalls(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const limit = Number(select.value);
+  select.value = String(schedulerSettings.value.review_max_tool_calls ?? "");
+  void updateSchedulerSettings(() => ({ review_max_tool_calls: limit })).catch(() =>
+    showToast(t("Could not save review budget"), { tone: "error" }),
+  );
+}
+
+function saveReviewDuration(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const seconds = Number(select.value);
+  select.value = String(schedulerSettings.value.review_max_duration_secs ?? "");
+  void updateSchedulerSettings(() => ({ review_max_duration_secs: seconds })).catch(() =>
+    showToast(t("Could not save review budget"), { tone: "error" }),
+  );
+}
+
+function reviewDurationLabel(seconds: number) {
+  const minutes = Math.round(seconds / 60);
+  const label = seconds % 60 === 0 ? t("{n} min", { n: minutes }) : `${seconds}s`;
+  return seconds === DEFAULT_REVIEW_MAX_DURATION_SECS ? t("{n} (default)", { n: label }) : label;
 }
 
 import { computed, onMounted, ref, watch } from "vue";
@@ -351,6 +379,48 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
             {{ idleStopLabel(schedulerSettings.idle_stop_minutes) }}
           </option>
           <option v-for="n in IDLE_STOP_CHOICES" :key="n" :value="n">{{ idleStopLabel(n) }}</option>
+        </select>
+      </label>
+      <label v-if="schedulerSettings.review_max_tool_calls !== undefined" class="preference-row">
+        <span>
+          <strong>{{ t("Review tool-call limit") }}</strong>
+          <small>{{ t("Maximum tool calls a reviewer may make in one round before it must conclude.") }}</small>
+        </span>
+        <select
+          data-review-tool-limit
+          :value="schedulerSettings.review_max_tool_calls"
+          :disabled="!schedulerReady || schedulerSaving"
+          @change="saveReviewToolCalls"
+        >
+          <option
+            v-if="!REVIEW_TOOL_CALL_CHOICES.some(n => n === schedulerSettings.review_max_tool_calls)"
+            :value="schedulerSettings.review_max_tool_calls"
+          >
+            {{ schedulerSettings.review_max_tool_calls }}
+          </option>
+          <option v-for="n in REVIEW_TOOL_CALL_CHOICES" :key="n" :value="n">
+            {{ n === DEFAULT_REVIEW_MAX_TOOL_CALLS ? t("{n} (default)", { n }) : n }}
+          </option>
+        </select>
+      </label>
+      <label v-if="schedulerSettings.review_max_duration_secs !== undefined" class="preference-row">
+        <span>
+          <strong>{{ t("Review duration limit") }}</strong>
+          <small>{{ t("Maximum wall-clock time a review round may run before timing out without a verdict.") }}</small>
+        </span>
+        <select
+          data-review-duration-limit
+          :value="schedulerSettings.review_max_duration_secs"
+          :disabled="!schedulerReady || schedulerSaving"
+          @change="saveReviewDuration"
+        >
+          <option
+            v-if="!REVIEW_DURATION_CHOICES.some(n => n === schedulerSettings.review_max_duration_secs)"
+            :value="schedulerSettings.review_max_duration_secs"
+          >
+            {{ reviewDurationLabel(schedulerSettings.review_max_duration_secs) }}
+          </option>
+          <option v-for="n in REVIEW_DURATION_CHOICES" :key="n" :value="n">{{ reviewDurationLabel(n) }}</option>
         </select>
       </label>
       <details>
