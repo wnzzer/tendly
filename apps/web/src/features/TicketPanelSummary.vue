@@ -329,7 +329,7 @@ b {
 .workers.on .status-dot {
   background: var(--focus);
   box-shadow: none;
-  animation: status-pulse 1.6s ease-in-out infinite;
+  animation: dot-breathe 1.8s ease-out infinite;
 }
 .workers.on b {
   color: var(--ink);
@@ -447,11 +447,6 @@ button.status-item:focus-visible {
   right: 0;
   left: 0;
   z-index: 6;
-}
-@keyframes status-pulse {
-  50% {
-    opacity: 0.35;
-  }
 }
 @media (prefers-reduced-motion: reduce) {
   .workers.on .status-dot {

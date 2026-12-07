@@ -12,6 +12,7 @@ import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { isBrain, ticketMarks } from "./orchestrator";
 import { sessionBadge } from "./session-badge";
+import StatusBadge from "./StatusBadge.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -369,16 +370,7 @@ function submitRename() {
             v-else
             :provider="session.provider"
             :size="14"
-          /><span
-            v-if="badge"
-            :class="['session-badge', badge.kind]"
-            role="img"
-            :title="t(badge.labelKey)"
-            :aria-label="t(badge.labelKey)"
-            ><svg viewBox="0 0 10 10" aria-hidden="true">
-              <path v-if="badge.kind === 'waiting'" d="M5 2.4v3M5 7.4v.2" />
-              <path v-else-if="badge.kind === 'failed'" d="m3.2 3.2 3.6 3.6M6.8 3.2 3.2 6.8" /></svg
-          ></span>
+          /><StatusBadge v-if="badge" :kind="badge.kind" :live="badge.live" :label="t(badge.labelKey)" />
         </span>
         <span class="workspace-session-text"
           ><strong class="workspace-session-title">{{ session.title }}</strong
@@ -556,7 +548,10 @@ function submitRename() {
   text-align: left;
 }
 .workspace-session-provider {
+  /* The state badge is cut out of the icon by the row's own ground (see StatusBadge). */
+  --badge-ground: var(--row-fade);
   position: relative;
+  isolation: isolate;
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -605,47 +600,6 @@ function submitRename() {
 .workspace-session-meta > svg {
   flex: none;
   color: var(--faint);
-}
-/* The session's state, as a badge on the client's icon. The ring is the row's
-   own ground (--row-fade), so the badge reads as cut out of the icon on every
-   row tone, light or dark. Shape differs by state as well as colour. */
-.session-badge {
-  position: absolute;
-  right: -4px;
-  bottom: -3px;
-  display: grid;
-  place-items: center;
-  box-sizing: border-box;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--faint);
-  color: var(--on-accent);
-  box-shadow: 0 0 0 1.5px var(--row-fade);
-}
-.session-badge > svg {
-  width: 10px;
-  height: 10px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.4;
-  stroke-linecap: round;
-}
-.session-badge.running {
-  background: var(--focus);
-}
-/* Starting is a ring with nothing in it yet. */
-.session-badge.starting {
-  background: var(--row-fade);
-  box-shadow:
-    0 0 0 1.5px var(--row-fade),
-    inset 0 0 0 1.5px var(--muted);
-}
-.session-badge.waiting {
-  background: var(--warn);
-}
-.session-badge.failed {
-  background: var(--danger);
 }
 .sidebar-session-actions {
   position: absolute;

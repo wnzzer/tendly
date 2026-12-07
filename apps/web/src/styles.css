@@ -1371,6 +1371,19 @@ svg {
 .state-dot.connected {
   background: var(--focus);
 }
+/* Under way breathes the same way everywhere: StatusBadge's halo, as a dot's ring. */
+.state-dot.running {
+  animation: dot-breathe 1.8s ease-out infinite;
+}
+@keyframes dot-breathe {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--focus) 55%, transparent);
+  }
+  80%,
+  100% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus) 0%, transparent);
+  }
+}
 .state-dot.starting,
 .state-dot.connecting {
   background: var(--muted);
