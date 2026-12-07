@@ -3630,14 +3630,14 @@ fn ticket_conditions_met(ticket: &Ticket) -> bool {
 }
 
 /// When a worker reports ready, a change under one of its workspace's
-/// sensitive paths (the brief) raises the ticket to R2. Rules never lower a
+/// sensitive paths raises the ticket to R2. Rules never lower a
 /// tier. A change Tendly cannot list is left to the tier the ticket had.
 pub(crate) async fn prepare_ready_ticket(
     state: &AppState,
     ticket: &mut Ticket,
 ) -> Result<(), ApiError> {
     if ticket.tier() < RiskTier::R2 {
-        let patterns = crate::brief::sensitive_paths(state, ticket.workspace_id).await?;
+        let patterns = crate::workspace_memory::sensitive_paths(state, ticket.workspace_id).await?;
         if !patterns.is_empty() {
             match crate::verifier::changed_paths(state, ticket).await {
                 Ok(changed) => {

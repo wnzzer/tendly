@@ -130,7 +130,6 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
         listed,
         [
             "tendly_balance",
-            "tendly_brief",
             "tendly_endpoint",
             "tendly_list",
             "tendly_note",

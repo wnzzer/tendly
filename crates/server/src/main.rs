@@ -11,7 +11,6 @@ mod api_tests;
 mod app;
 mod balances;
 mod bridge;
-mod brief;
 mod canvas;
 mod chat_adapter;
 #[cfg(test)]
@@ -90,6 +89,7 @@ mod verifier;
 mod watchdog;
 mod worker_watchdog;
 mod workspace_io;
+mod workspace_memory;
 mod workspace_routes;
 mod worktree_setup;
 
@@ -512,7 +512,7 @@ fn router(state: AppState) -> Router {
         .merge(secrets::routes())
         .merge(agent::routes())
         .merge(agent_roles::routes())
-        .merge(brief::routes())
+        .merge(workspace_memory::routes())
         .merge(orchestrator::routes())
         .merge(ticket_run::routes())
         .merge(activity::routes())

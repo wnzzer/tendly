@@ -6468,11 +6468,9 @@ async fn ready_commit_touching_sensitive_paths_raises_the_tier_before_delivery()
     std::fs::write(repo.join("migrations/new.sql"), "SELECT 1;").unwrap();
     git(&repo, &["add", "migrations/new.sql"]);
     git(&repo, &["commit", "-qm", "Sensitive change"]);
-    let brief = tendly_domain::WorkspaceBrief {
-        sensitive_paths: vec!["migrations/".into()],
-        ..Default::default()
-    };
-    store.save_brief(workspace, &brief, "person").unwrap();
+    store
+        .set_sensitive_paths(workspace, &["migrations/".to_owned()])
+        .unwrap();
     let worker = store
         .create_session(workspace, ProviderKind::Codex, "Worker")
         .unwrap();

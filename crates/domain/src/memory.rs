@@ -1,191 +1,43 @@
-//! What Tendly remembers for a workspace, and for the person: a brief of the
-//! stable ground rules, and notes that record decisions, facts and pitfalls
-//! (docs/super-agent.md, "Remembered preferences and decisions").
+//! What Tendly remembers: notes, one line each, global or for one
+//! workspace, and the paths of a workspace whose change makes a ticket
+//! sensitive (docs/super-agent.md, "Remembered notes").
 //!
-//! Both are kept short on purpose. They are injected into every worker's
-//! first message and into the brain's instructions, so the caps here are the
-//! ones that keep one workspace's memory from crowding out the work.
+//! Notes are kept short on purpose: they are injected into every worker's
+//! first message and into the brain's instructions.
 
-use serde::{Deserialize, Serialize};
+/// The most sensitive-path entries a workspace keeps, and the longest one.
+pub const MAX_SENSITIVE_PATHS: usize = 40;
+pub const MAX_SENSITIVE_PATH_BYTES: usize = 200;
 
-/// What a note records, which says who may have said it and when it is
-/// injected.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteKind {
-    /// A preference the person stated.
-    #[default]
-    Preference,
-    /// A product decision the person confirmed.
-    Decision,
-    /// A fact about the workspace.
-    Fact,
-    /// Something that went wrong here and how to get around it.
-    Pitfall,
-}
-
-impl NoteKind {
-    pub const ALL: [Self; 4] = [Self::Preference, Self::Decision, Self::Fact, Self::Pitfall];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Preference => "preference",
-            Self::Decision => "decision",
-            Self::Fact => "fact",
-            Self::Pitfall => "pitfall",
+/// A workspace's sensitive paths as the person gave them: trimmed, without
+/// duplicates, relative to the repository root and free of secrets. The
+/// error is what the person is told.
+pub fn checked_sensitive_paths(given: Vec<String>) -> Result<Vec<String>, String> {
+    let mut paths: Vec<String> = Vec::new();
+    for path in given {
+        let path = path.trim().trim_start_matches("./").to_owned();
+        if path.is_empty() || paths.contains(&path) {
+            continue;
         }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
-    }
-
-    /// A preference or a decision is the person's, not an inference of ours:
-    /// only `source: person` may record one.
-    pub fn needs_the_person(self) -> bool {
-        matches!(self, Self::Preference | Self::Decision)
-    }
-}
-
-/// The stable ground rules of one workspace, as the person (or the brain)
-/// keeps them. Each part is free text; empty parts are left out.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceBrief {
-    /// Where things are: the checkout, the packages that matter, generated
-    /// directories that are not worth reading.
-    #[serde(default)]
-    pub directories: String,
-    /// The commands that count as verifying a change here.
-    #[serde(default)]
-    pub verify: String,
-    /// How branches, merges and deployment are done, and what never to do.
-    #[serde(default)]
-    pub constraints: String,
-    /// The network, credential and tooling traps that have cost time here.
-    #[serde(default)]
-    pub pitfalls: String,
-    /// Paths whose change makes a ticket sensitive (R2): a directory, a file
-    /// or a glob, relative to the repository root. The person keeps them.
-    #[serde(default)]
-    pub sensitive_paths: Vec<String>,
-}
-
-impl WorkspaceBrief {
-    /// The longest one section may be, in UTF-8 bytes.
-    pub const MAX_SECTION_BYTES: usize = 1_200;
-    /// The longest the whole brief may be, in UTF-8 bytes.
-    pub const MAX_BYTES: usize = 4_000;
-    /// The most sensitive-path entries, and the longest one in bytes.
-    pub const MAX_SENSITIVE_PATHS: usize = 40;
-    pub const MAX_SENSITIVE_PATH_BYTES: usize = 200;
-
-    /// Trimmed, with every cap and the secret check applied. The error is
-    /// what the person or the brain is told.
-    pub fn checked(mut self) -> Result<Self, String> {
-        for section in [
-            &mut self.directories,
-            &mut self.verify,
-            &mut self.constraints,
-            &mut self.pitfalls,
-        ] {
-            *section = section.trim().to_owned();
-        }
-        let mut paths: Vec<String> = Vec::new();
-        for path in std::mem::take(&mut self.sensitive_paths) {
-            let path = path.trim().trim_start_matches("./").to_owned();
-            if path.is_empty() || paths.contains(&path) {
-                continue;
-            }
-            if path.len() > Self::MAX_SENSITIVE_PATH_BYTES {
-                return Err(format!(
-                    "A sensitive path is longer than {} bytes",
-                    Self::MAX_SENSITIVE_PATH_BYTES
-                ));
-            }
-            if path.starts_with('/') || path.split('/').any(|part| part == "..") {
-                return Err(format!(
-                    "Sensitive path {path} must be relative to the repository root"
-                ));
-            }
-            if contains_secret(&path) {
-                return Err("A sensitive path looks like it carries a secret".to_owned());
-            }
-            paths.push(path);
-        }
-        if paths.len() > Self::MAX_SENSITIVE_PATHS {
+        if path.len() > MAX_SENSITIVE_PATH_BYTES {
             return Err(format!(
-                "At most {} sensitive paths",
-                Self::MAX_SENSITIVE_PATHS
+                "A sensitive path is longer than {MAX_SENSITIVE_PATH_BYTES} bytes"
             ));
         }
-        self.sensitive_paths = paths;
-        for (name, section) in self.sections() {
-            if section.len() > Self::MAX_SECTION_BYTES {
-                return Err(format!(
-                    "{name} is longer than {} bytes",
-                    Self::MAX_SECTION_BYTES
-                ));
-            }
-            if contains_secret(section) {
-                return Err(format!(
-                    "{name} looks like it carries a secret; record where the credential lives instead"
-                ));
-            }
-        }
-        if self.len() > Self::MAX_BYTES {
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
             return Err(format!(
-                "The brief is longer than {} bytes",
-                Self::MAX_BYTES
+                "Sensitive path {path} must be relative to the repository root"
             ));
         }
-        Ok(self)
-    }
-
-    pub fn sections(&self) -> [(&'static str, &str); 4] {
-        [
-            ("directories", &self.directories),
-            ("verify", &self.verify),
-            ("constraints", &self.constraints),
-            ("pitfalls", &self.pitfalls),
-        ]
-    }
-
-    pub fn len(&self) -> usize {
-        self.sections().iter().map(|(_, text)| text.len()).sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0 && self.sensitive_paths.is_empty()
-    }
-
-    /// The brief as the lines handed to a worker or the brain, cut to `budget`
-    /// bytes at a character boundary. `None` when there is nothing to say.
-    pub fn render(&self, budget: usize) -> Option<String> {
-        let mut text = String::new();
-        for (name, section) in self.sections() {
-            if section.is_empty() {
-                continue;
-            }
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(name);
-            text.push_str(": ");
-            text.push_str(section);
+        if contains_secret(&path) {
+            return Err("A sensitive path looks like it carries a secret".to_owned());
         }
-        if !self.sensitive_paths.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str("sensitive paths (a change here makes a ticket R2): ");
-            text.push_str(&self.sensitive_paths.join(", "));
-        }
-        if text.is_empty() {
-            return None;
-        }
-        Some(truncate_bytes(&text, budget).to_owned())
+        paths.push(path);
     }
+    if paths.len() > MAX_SENSITIVE_PATHS {
+        return Err(format!("At most {MAX_SENSITIVE_PATHS} sensitive paths"));
+    }
+    Ok(paths)
 }
 
 /// Cut `text` to at most `max` bytes without splitting a character.
@@ -295,45 +147,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_brief_is_trimmed_and_its_sections_are_capped() {
-        let brief = WorkspaceBrief {
-            directories: "  src/, crates/  ".to_owned(),
-            verify: "pnpm check".to_owned(),
-            ..WorkspaceBrief::default()
-        }
-        .checked()
+    fn sensitive_paths_are_trimmed_deduplicated_and_kept_relative() {
+        let paths = checked_sensitive_paths(vec![
+            " ./migrations/ ".into(),
+            "migrations/".into(),
+            "".into(),
+            "crates/**/auth.rs".into(),
+        ])
         .unwrap();
-        assert_eq!(brief.directories, "src/, crates/");
-        assert_eq!(brief.len(), "src/, crates/pnpm check".len());
-
-        let too_long = WorkspaceBrief {
-            verify: "x".repeat(WorkspaceBrief::MAX_SECTION_BYTES + 1),
-            ..WorkspaceBrief::default()
-        };
-        assert!(too_long.checked().is_err());
-    }
-
-    #[test]
-    fn a_brief_drops_empty_sections_and_stays_within_its_budget() {
-        let brief = WorkspaceBrief {
-            directories: "src".to_owned(),
-            pitfalls: "跳板机只在公司网络可登录".to_owned(),
-            ..WorkspaceBrief::default()
-        };
-        let rendered = brief.render(200).unwrap();
-        assert_eq!(
-            rendered,
-            "directories: src\npitfalls: 跳板机只在公司网络可登录"
-        );
-        assert!(!rendered.contains("verify"));
-        assert!(WorkspaceBrief::default().render(200).is_none());
-        assert!(brief.render(10).unwrap().len() <= 10);
-        assert!(
-            brief
-                .render(31)
-                .unwrap()
-                .is_char_boundary(brief.render(31).unwrap().len())
-        );
+        assert_eq!(paths, ["migrations/", "crates/**/auth.rs"]);
+        assert!(checked_sensitive_paths(vec!["/etc".into()]).is_err());
+        assert!(checked_sensitive_paths(vec!["../up".into()]).is_err());
+        assert!(checked_sensitive_paths(vec!["x".repeat(MAX_SENSITIVE_PATH_BYTES + 1)]).is_err());
     }
 
     #[test]

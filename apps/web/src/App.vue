@@ -17,7 +17,7 @@ import WorkspacePane from "./features/WorkspacePane.vue";
 import FileExplorer from "./features/FileExplorer.vue";
 import LoadHistoryDialog from "./features/LoadHistoryDialog.vue";
 import WorkspaceDialog from "./features/WorkspaceDialog.vue";
-import WorkspaceBriefDialog from "./features/WorkspaceBriefDialog.vue";
+import WorkspaceMemoryDialog from "./features/WorkspaceMemoryDialog.vue";
 import CreateSessionDialog from "./features/CreateSessionDialog.vue";
 import SettingsPage from "./features/SettingsPage.vue";
 import SessionsPage from "./features/SessionsPage.vue";
@@ -294,8 +294,8 @@ const renameSessionId = ref<string>();
 const environmentSession = computed(() => sessions.value.find(session => session.id === environmentSessionId.value));
 const renameSessionTarget = computed(() => sessions.value.find(session => session.id === renameSessionId.value));
 const historyWorkspace = computed(() => workspaces.value.find(workspace => workspace.id === historyWorkspaceId.value));
-const briefWorkspaceId = ref<string>();
-const briefWorkspace = computed(() => workspaces.value.find(workspace => workspace.id === briefWorkspaceId.value));
+const memoryWorkspaceId = ref<string>();
+const memoryWorkspace = computed(() => workspaces.value.find(workspace => workspace.id === memoryWorkspaceId.value));
 const {
   gitStatuses,
   fileRefresh,
@@ -2043,7 +2043,7 @@ onUnmounted(() => {
           "
           @open-files="openFiles"
           @open-changes="openChanges"
-          @workspace-brief="briefWorkspaceId = $event"
+          @workspace-memory="memoryWorkspaceId = $event"
           @open-orchestrator="openOrchestrator"
           @new-session="newSession"
           @quick-session="quickSession"
@@ -2581,11 +2581,11 @@ onUnmounted(() => {
     </template>
   </BottomSheet>
   <SessionRunInfo v-if="runInfoSession" :session="runInfoSession" @close="runInfoSessionId = undefined" />
-  <WorkspaceBriefDialog
-    v-if="briefWorkspace"
-    :key="briefWorkspace.id"
-    :workspace="briefWorkspace"
-    @close="briefWorkspaceId = undefined"
+  <WorkspaceMemoryDialog
+    v-if="memoryWorkspace"
+    :key="memoryWorkspace.id"
+    :workspace="memoryWorkspace"
+    @close="memoryWorkspaceId = undefined"
   />
   <SessionEnvironmentDialog
     v-if="environmentSession"

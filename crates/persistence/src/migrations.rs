@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 45;
+pub(crate) const SCHEMA_VERSION: i64 = 46;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -419,21 +419,36 @@ impl Store {
             tx.execute_batch(include_str!(
                 "../../../migrations/0035_brain_client_switches.sql"
             ))?;
-            if !tx
-                .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name='kind'")?
-                .exists([])?
+            // Notes already in their later shape (0046: no source, kind or
+            // requirement) take none of this.
+            let old_notes = tx
+                .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name='source'")?
+                .exists([])?;
+            if old_notes
+                && !tx
+                    .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name='kind'")?
+                    .exists([])?
             {
                 tx.execute_batch(
                     "ALTER TABLE notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'preference';
                      UPDATE notes SET kind = CASE WHEN source='person' THEN 'preference' ELSE 'fact' END;",
                 )?;
             }
-            if !tx
-                .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name='requirement_id'")?
-                .exists([])?
+            if old_notes
+                && !tx
+                    .prepare(
+                        "SELECT 1 FROM pragma_table_info('notes') WHERE name='requirement_id'",
+                    )?
+                    .exists([])?
             {
                 tx.execute(
                     "ALTER TABLE notes ADD COLUMN requirement_id TEXT REFERENCES requirements(id) ON DELETE CASCADE",
+                    [],
+                )?;
+            }
+            if old_notes {
+                tx.execute(
+                    "CREATE INDEX IF NOT EXISTS notes_requirement ON notes(requirement_id)",
                     [],
                 )?;
             }
@@ -463,6 +478,18 @@ impl Store {
             ))?;
         }
         tx.execute_batch(PROGRESS_NOTES_SQL)?;
+        // Notes alone; the brief and its tables go (0046). Checked by the
+        // table it removes, so it runs once whatever version it starts from.
+        if tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_briefs'")?
+            .exists([])?
+        {
+            migrate_columns(
+                &tx,
+                "ALTER TABLE workspaces ADD COLUMN sensitive_paths TEXT NOT NULL DEFAULT '[]';",
+            )?;
+            tx.execute_batch(include_str!("../../../migrations/0046_notes_only.sql"))?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -552,6 +579,13 @@ fn migrate_columns(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<()> {
     {
         let words: Vec<&str> = statement.split_whitespace().collect();
         if let ["ALTER", "TABLE", table, "ADD", "COLUMN", column, ..] = words.as_slice() {
+            // A table a later migration removed takes no columns any more.
+            let table_exists = tx
+                .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
+                .exists([table])?;
+            if !table_exists {
+                continue;
+            }
             let present = tx
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")?
                 .exists([table, column])?;

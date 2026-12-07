@@ -33,8 +33,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "At most {count} sensitive paths.": "最多 {count} 条敏感路径。",
   "{path} is longer than {limit} bytes.": "{path} 超过 {limit} 字节。",
   "{path} must be relative to the repository root.": "{path} 必须是仓库根目录的相对路径。",
-  "One per line: a directory, a file or a glob, relative to the repository root. When a worker's change touches one, its ticket becomes R2 and waits for you. You keep this list; the super agent changes it only when you ask.":
-    "每行填写一个相对于仓库根目录的目录、文件或通配模式。执行者触及其中任一项时，工单至少升为 R2，等待人工验收。此清单由你维护。",
   "Shared account {used}/{limit}": "账号合计 {used}/{limit}",
   "Recent failure: {reason}": "最近失败：{reason}",
   "Automatically switched to {endpoint}: {reason}": "自动换到 {endpoint}：{reason}",
@@ -3362,30 +3360,16 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Keeps this session, its tickets and queued reports; a new native conversation starts in the client.":
     "保留当前会话、工单和排队中的汇报；客户端开一段新的原生对话。",
   "The endpoint's own depth": "端点自身的深度",
-  "Brief…": "工作区须知…",
-  "Brief for {workspace}": "{workspace} 的工作区须知",
-  "Every ticket in this workspace starts with this: Tendly puts it in the worker's first message, so nobody has to repeat the ground rules. Keep it short, and never put a secret in it — say where the credential lives instead.":
-    "这个工作区的每张工单都会从这里开始：Tendly 会把它放进 worker 的首条消息，不必每张票重复背景。请保持简短，不要写入密钥——写清凭证放在哪里即可。",
+  "Memory…": "记忆…",
+  "Memory for {workspace}": "{workspace} 的记忆",
+  "Every ticket in this workspace starts with these notes, and the super agent keeps them too. One line each; never put a secret in one — say where the credential lives instead.":
+    "这个工作区的每张工单开工时都会带上这些备忘，超级 agent 也会维护它们。每条一行；不要写密钥，写明密钥放在哪里即可。",
+  "No notes yet.": "还没有备忘。",
+  "pnpm check verifies a change here": "这里用 pnpm check 验证改动",
+  "Save paths": "保存路径",
+  "One per line: a directory, a file or a glob, relative to the repository root. When a worker's change touches one, its ticket becomes R2 and waits for you.":
+    "每行一个：目录、文件或通配符，相对仓库根目录。worker 的改动碰到其中任何一个时，工单升为 R2，等你验收。",
   Directories: "目录",
-  "Where the parts that matter live, and what to leave alone.": "重要代码在哪里，哪些目录不必看。",
-  "crates/ for the server; apps/web for the interface. Generated: dist/, target/":
-    "服务端在 crates/，前端在 apps/web。生成目录：dist/、target/",
-  "Verification commands": "验证命令",
-  "What counts as having checked a change here.": "在这里，怎样算验证过一次改动。",
-  "cargo fmt --check && cargo test --workspace && pnpm check":
-    "cargo fmt --check && cargo test --workspace && pnpm check",
-  "Branch and deployment rules": "分支与部署约束",
-  "How changes travel, and what never to do.": "改动如何流转，以及绝对不能做什么。",
-  "Never switch branches in the main checkout. Release from release6 only.":
-    "不要在主编检目录切换分支。只从 release6 发布。",
-  "Known pitfalls": "已知坑",
-  "Network, credential and tooling traps that have cost time before.": "以前踩过的网络、凭证和工具链坑。",
-  "pnpm needs corepack enable first. The jump host only answers on the office network.":
-    "pnpm 需要先 corepack enable。跳板机只在公司网络可登录。",
-  "{bytes} of {limit} bytes used.": "已用 {bytes}/{limit} 字节。",
-  "Last changed by {who}{when}.": "最后修改：{who}{when}。",
-  "the person": "你",
-  "the super agent": "超级 agent",
 };
 
 export function normalizeLocale(value: unknown): Locale {

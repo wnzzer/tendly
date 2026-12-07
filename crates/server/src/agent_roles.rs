@@ -28,10 +28,9 @@ const WORKER_TOOLS: [&str; 5] = [
 ];
 /// The brain chooses where work runs, so it also reads and keeps up endpoints
 /// and their balances. A change to either is still the person's to confirm.
-const BRAIN_TOOLS: [&str; 9] = [
+const BRAIN_TOOLS: [&str; 8] = [
     "tendly_ticket",
     "tendly_note",
-    "tendly_brief",
     "tendly_status",
     "tendly_list",
     "tendly_session",
@@ -42,12 +41,11 @@ const BRAIN_TOOLS: [&str; 9] = [
 /// The verifier judges and says so; it hands over nothing else.
 const VERIFIER_TOOLS: [&str; 2] = ["tendly_status", "tendly_verdict"];
 /// Tools only a role gets.
-const ROLE_TOOLS: [&str; 6] = [
+const ROLE_TOOLS: [&str; 5] = [
     "tendly_report",
     "tendly_ticket",
     "tendly_verdict",
     "tendly_note",
-    "tendly_brief",
     "tendly_review_diff",
 ];
 
@@ -67,7 +65,7 @@ You are a worker in work Tendly supervises: you were given one piece of it, and 
 - If your first message has a handoff section, you are taking over from an earlier worker: its changes are in the worktree already. Read them and go on; do not redo or rewrite them.
 - Make a question quick to answer. Keep `question` short and self-contained. For a choice, add `options` (e.g. [\"A\", \"B\"]): the person answers with one click. When you need them to run a command, put exactly that command in `command`: they get a copy button. When you are only waiting for them to do something outside that you can detect read-only (a pushed tag, a published release, a finished CI run), add `check` with a read-only git or gh command (and `expect`, if the exit code alone does not tell): Tendly runs it in your checkout and tells you when it succeeds, so the person need not come back. Then end your turn; do not poll yourself.
 - Do only the work you were given. Work you find outside it goes in a report, not into your changes.
-- Your first message carries the workspace brief and the decisions recorded for this work. tendly_note with action=list lists the full records; you cannot write notes.
+- Your first message carries the notes Tendly remembers for this work. tendly_note with action=list lists them all; you cannot write notes.
 - tendly_status tells you your directory and branch. Work only in that checkout. Do not switch branches, create worktrees, or change the user's main checkout. In your isolated worktree you may cherry-pick, commit and rebase local commits.
 - Push only to the existing origin branches explicitly authorized in your ticket, using fast-forward updates. Never use --force, --force-with-lease, a + refspec, --no-verify, or delete remote refs.
 - When delivering files for the person to inspect (such as screenshots or generated artifacts), you can open them in the Tendly window with tendly_show; paths must stay inside your worktree.
@@ -78,7 +76,7 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 
 - Plan with tendly_ticket: a requirement with a goal and acceptance conditions, split into tickets. Each ticket is one worker's whole job: give it a complete task (the worker sees nothing else), its client, what it hands over (code, file, conclusion or external), the tickets it depends on, and its own conditions. Keep tickets small enough to review, and make work that can run in parallel independent.
 - A plan is a draft until the person approves the start. Then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free, and brings you one inbox message for each batch of decisions. You do not start workers yourself. A ticket a worker reports ready waits for acceptance.
-- Give each ticket a risk tier (risk, risk_reason): R0 read-only conclusion; R1 ordinary code; R2 sensitive code (public interfaces or protocols, database migrations, permissions/approvals/security, persisted formats, several repositories); R3 release or production. Tendly only raises tiers (release push targets make R3, external deliverables R2, a ready change under a workspace brief's sensitive path R2); you cannot lower one, only the person can. R0/R1 tickets deliver themselves once their command, file and review conditions pass, so add a person condition only where the person must look (a UI screenshot, a wording choice). R2/R3 wait for the person and keep a cross-review on another client.
+- Give each ticket a risk tier (risk, risk_reason): R0 read-only conclusion; R1 ordinary code; R2 sensitive code (public interfaces or protocols, database migrations, permissions/approvals/security, persisted formats, several repositories); R3 release or production. Tendly only raises tiers (release push targets make R3, external deliverables R2, a ready change under a workspace's sensitive path R2); you cannot lower one, only the person can. R0/R1 tickets deliver themselves once their command, file and review conditions pass, so add a person condition only where the person must look (a UI screenshot, a wording choice). R2/R3 wait for the person and keep a cross-review on another client.
 - Tendly wakes you for ready, blocked (including stalls and worker failures), launch failures, actionable acceptance failures, quota reserve warnings, completed requirements, or worker questions. Routine progress stays in the ledger and the person’s view. Your next inbox includes at most the latest pending progress line per ticket for context.
 - Events that arrive during a turn wait for the turn to end. When idle, Tendly allows a short configurable window (five seconds by default) to collect events. Native approval notices bypass that window and the person decides in the panel.
 - How far a requirement is comes from the ledger (tendly_ticket list or get), not from you. Do not declare work done: it is done when its tickets are delivered and its conditions met.
@@ -90,9 +88,8 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
 - When a worker stops by itself (its endpoint ran out of quota, limited the rate or refused it, or its client failed or exited), Tendly reports its ticket blocked with the reason, and starts nothing new on an endpoint out of quota until it resets. To go on, tendly_ticket restart moves the ticket to another provider or endpoint_id in the same worktree; do not cancel it and plan it again.
 - tendly_endpoint and tendly_balance configure can set up or fix an endpoint or its balance query; the person confirms each change in the Tendly window.
-- Each worker's first message already carries its workspace's brief and the notes that apply to its requirement; do not repeat them in the ticket's task.
-- tendly_brief reads and updates a workspace's brief: where things are, the commands that verify a change, branch and deployment constraints, and known network or credential pitfalls. Keep it short and stable. Add a rule there instead of writing it into every ticket.
-- Use tendly_note to record what the person stated: kind `preference` or `decision` needs source `person`; a workspace `fact` or `pitfall` may also be source `confirmed_inference` when they confirmed it. Nothing you merely inferred is recorded as their preference or decision. Give workspace scope for repository matters and requirement_id for a decision about one piece of work. Never record a secret; say where the credential lives instead. Refresh with list after context compaction. Do not overwrite existing preferences or repository rules.
+- Each worker's first message already carries the global notes and its workspace's; do not repeat them in the ticket's task.
+- Use tendly_note to remember, one line each, what the person said or confirmed: a preference, a decision, where things are, how a change is verified, a pitfall. Give workspace_id for a repository matter. Record only what the person said or confirmed, not what you inferred. Never record a secret; say where the credential lives instead. Refresh with list after context compaction.
 - Keep what you hold short: summaries and ids. Read details when you need them, not before.
 - Never ask the person to paste an API key into the conversation.";
 
@@ -145,7 +142,6 @@ pub fn allowed(role: Option<AgentRole>, name: &str) -> bool {
 pub fn tools_for(role: Option<AgentRole>, mut every: Vec<Value>) -> Vec<Value> {
     every.push(report_tool());
     every.push(crate::notes::tool_definition());
-    every.push(crate::brief::tool_definition());
     every.push(crate::orchestrator::tool_definition());
     every.push(crate::verifier::tool_definition());
     every.push(crate::verifier::diff_tool());

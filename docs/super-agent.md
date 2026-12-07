@@ -6,7 +6,7 @@
 
 | 角色 | 能用的客户端 | Tendly 工具 | 原生工具 |
 | --- | --- | --- | --- |
-| 大脑 `brain` | 四家都可以 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_note`、`tendly_brief`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | 能用启动参数收窄的就收窄：Claude Code 只留 Read / Grep / Glob，Codex 关掉 shell、保留改代码。Antigravity 和 Pi 收不窄，保留自己的工具，照常询问；大脑说明要求它把活派出去 |
+| 大脑 `brain` | 四家都可以 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_note`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | 能用启动参数收窄的就收窄：Claude Code 只留 Read / Grep / Glob，Codex 关掉 shell、保留改代码。Antigravity 和 Pi 收不窄，保留自己的工具，照常询问；大脑说明要求它把活派出去 |
 | 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage`、`tendly_show`（仅限自己 worktree 内的文件与自身会话/Git 变更） | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
 
 细节见 [Agent tools · Roles](agent-tools.md#roles)。角色只能在会话停止时设置（`PUT /api/sessions/:id/role`）。
@@ -82,7 +82,7 @@
 | R2 | 公共接口、迁移、权限、持久化格式、跨仓库等敏感改动 | 人工验收，至少 high 深度的异客户端复审 | 3 轮 | 必填理由，需求显示「部分验收（人工覆盖）」 |
 | R3 | 对外发布或生产操作 | 同 R2 | 3 轮 | 仅需求页可紧急放行，必填理由并二次确认 |
 
-大脑在计划中填写 `risk` 与 `risk_reason`。无推送目标的结论默认 R0，其余默认 R1。推送目标含 main、master 或 release 分支，或交付类型为 `release` 时升至 R3，对外交付至少 R2。工作区简报的「敏感路径」由人维护，支持仓库相对文件、目录和通配模式。执行者汇报 ready 时，Tendly 检查从工单基线开始的改动路径，命中时至少升至 R2，工单行显示提示。
+大脑在计划中填写 `risk` 与 `risk_reason`。无推送目标的结论默认 R0，其余默认 R1。推送目标含 main、master 或 release 分支，或交付类型为 `release` 时升至 R3，对外交付至少 R2。工作区的「敏感路径」由人在工作区菜单的「记忆…」里维护，支持仓库相对文件、目录和通配模式。执行者汇报 ready 时，Tendly 检查从工单基线开始的改动路径，命中时至少升至 R2，工单行显示提示。
 
 需求采用有效工单中最高的档位。计划审批和需求详情可修改工单档位，人工降档必须填写理由。设置中的「自动交付低风险工单」默认打开，关闭后低风险工单也需人工验收。R2/R3 的复审始终开启。已有工单缺少档位记录时按交付类型和推送目标推断。
 
@@ -329,54 +329,29 @@ The slot count in the desktop ticket drawer and mobile ticket sheet expands the 
 
 `tendly_session result`、`wait`、`message` 可以直接使用本地工单 ID 找到当前 worker。用明确的会话 ID 可查看重启前的 worker，结果会关联需求、工单及相邻的 worker 会话。长回复默认截取尾部，需要全文时使用返回的 `last_reply_full` 参数。
 
-## Remembered preferences and decisions
+## Remembered notes
 
-Global notes are shared by all brains on this Tendly host. Workspace notes
-store conventions for one registered repository, and a note may also name the
-requirement it is a decision about. A note records its kind (`preference`,
-`decision`, `fact` or `pitfall`), one line of content, its reason, its source
-and when it was last edited.
+A note is one line Tendly remembers: a preference the person stated, a
+decision, where things are, how a change is verified, a pitfall. Global notes
+are shared by all brains on this Tendly host; a workspace note belongs to one
+registered repository. A note that looks like it carries a secret is refused;
+record where the credential lives instead.
 
-A `preference` or a `decision` must come from the person (`source: person`).
-A `fact` or a `pitfall` may also be `source: confirmed_inference`: the brain
-noticed it and the person confirmed it. Anything the brain merely inferred is
-never stored as the person's preference or decision. A note that looks like it
-carries a secret is refused; record where the credential lives instead.
-
-Tell the super agent in chat what to remember, change or forget. Specify the
-workspace when the decision applies to one repository, or the requirement when
-it applies to one piece of work. The brain makes the change with `tendly_note`.
+Tell the super agent in chat what to remember, change or forget; it keeps the
+notes with `tendly_note`. The person also sees, adds and removes a
+workspace's notes from the workspace menu (记忆…), where the workspace's
+sensitive paths are set too (see 风险档位).
 
 At launch, the brain receives global notes and notes for workspaces already
-associated with its ledger as part of its system instructions. If the records
-exceed 4 KiB of UTF-8 text, the instructions include short titles within that
-budget and point to `tendly_note list`. The launch snapshot is carried in
-Codex developer instructions or Claude Code's appended system prompt.
-Native compaction controls how the client carries those instructions forward.
-After a compaction, the brain can call `list` to get edits made since launch.
-It also uses `list` when starting work in a new workspace.
+associated with its ledger as part of its system instructions, up to 4 KiB,
+with a pointer to `tendly_note list` for the rest. After a compaction, or when
+it starts work in a new workspace, the brain calls `list`.
 
-Every worker's first message carries the notes that apply to it — global, its
-workspace, and its requirement's — in a compact list (at most 900 bytes and 12
-entries, decisions and pitfalls first) with a `tendly_note action=list`
-reference for the rest. Workers may list notes but never write them.
-
-### Workspace brief
-
-A brief holds what every ticket in a workspace would otherwise repeat: where
-the parts that matter live (`directories`), the commands that verify a change
-(`verify`), branch and deployment rules (`constraints`), and the network,
-credential or tooling traps already paid for (`pitfalls`). The person edits it
-from the workspace menu (工作区须知…) in the Tendly window; the brain reads and
-updates it with `tendly_brief`. The brain never gets a free file write.
-
-The brief is capped at 4,000 bytes, 1,200 per section, and writes that look
-like a secret are refused. Every write keeps its author and time in a bounded
-audit trail (`GET /api/workspaces/{id}/brief/revisions`). Each worker's first
-message carries up to 1,200 bytes of it, and the brain's launch instructions
-carry its workspaces' briefs so it does not repeat them in tickets. A
-workspace with neither brief nor notes produces exactly the worker message
-Tendly sent before memory existed.
+Every worker's first message carries its workspace's notes and the global
+ones, newest first, in at most 900 bytes, with a `tendly_note action=list`
+reference for the rest. Workers may list notes but never write them. A
+workspace with no notes produces exactly the worker message Tendly sent
+before memory existed.
 
 ### Worker 进展巡检
 

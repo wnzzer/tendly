@@ -940,14 +940,8 @@ pub fn task_message(
     if !requirement.goal.trim().is_empty() {
         message.push_str(&format!("Goal of the whole: {}\n", requirement.goal.trim()));
     }
-    // The ground rules and decisions the person already settled, so a ticket
-    // does not carry them again. Both are capped when they are rendered.
-    if let Some(brief) = &context.brief {
-        message
-            .push_str("\nWorkspace brief (kept by the person; it holds for every ticket here):\n");
-        message.push_str(brief);
-        message.push('\n');
-    }
+    // What the person already said, so a ticket does not carry it again.
+    // Capped when it is rendered.
     if let Some(notes) = &context.notes {
         message.push('\n');
         message.push_str(notes);
@@ -1093,9 +1087,7 @@ fn append_dependency_handoffs(message: &mut String, context: &TicketContext) {
 /// earlier decisions, beyond the ticket itself.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TicketContext {
-    /// The workspace brief, already cut to its budget.
-    pub brief: Option<String>,
-    /// The notes that apply to this requirement, already cut to theirs.
+    /// The notes that apply to this work, already cut to their budget.
     pub notes: Option<String>,
     /// What the worker this one replaces left behind; none on a first start.
     pub handoff: Option<Handoff>,
@@ -1117,7 +1109,7 @@ pub async fn task_context(
     requirement: &Requirement,
     ticket: &Ticket,
 ) -> Result<TicketContext, ApiError> {
-    let (requirement_id, workspace) = (requirement.id, ticket.workspace_id);
+    let workspace = ticket.workspace_id;
     let dependency_ids = ticket.depends_on.clone();
     let brain_id = requirement.brain_session_id;
     let dependencies = db(state, move |store| {
@@ -1140,15 +1132,11 @@ pub async fn task_context(
     })
     .await?;
     let read = db(state, move |store| {
-        Ok((
-            crate::brief::worker_text(store, workspace)?,
-            crate::notes::worker_text(store, requirement_id, workspace)?,
-        ))
+        crate::notes::worker_text(store, workspace)
     })
     .await;
     match read {
-        Ok((brief, notes)) => Ok(TicketContext {
-            brief,
+        Ok(notes) => Ok(TicketContext {
             notes,
             dependencies,
             handoff: None,

@@ -3,7 +3,8 @@
 -- column so a database that already has part of this schema still gets the
 -- rest (the same rule as 0029 and 0030).
 
-CREATE INDEX IF NOT EXISTS notes_requirement ON notes(requirement_id);
+-- The index on notes(requirement_id) is made in migrations.rs, where the
+-- column is known to exist.
 
 CREATE TABLE IF NOT EXISTS workspace_briefs (
     workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,

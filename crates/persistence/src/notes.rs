@@ -1,50 +1,13 @@
 use super::*;
-use serde::{Deserialize, Serialize};
-use tendly_domain::{NoteKind, RequirementId};
+use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteSource {
-    Person,
-    ConfirmedInference,
-}
-
-impl NoteSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Person => "person",
-            Self::ConfirmedInference => "confirmed_inference",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "person" => Some(Self::Person),
-            "confirmed_inference" => Some(Self::ConfirmedInference),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct NoteInput {
-    pub content: String,
-    pub reason: String,
-    pub source: NoteSource,
-    #[serde(default)]
-    pub kind: NoteKind,
-    /// The requirement this note belongs to, when it is a decision about one
-    /// piece of work rather than about the workspace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requirement_id: Option<RequirementId>,
-}
-
-#[derive(Serialize)]
+/// One thing Tendly remembers: a line of content, global or for one
+/// workspace.
+#[derive(Debug, Clone, Serialize)]
 pub struct Note {
     pub id: Uuid,
     pub workspace_id: Option<WorkspaceId>,
-    #[serde(flatten)]
-    pub input: NoteInput,
+    pub content: String,
     pub updated_at: String,
 }
 
@@ -52,49 +15,45 @@ impl Store {
     pub fn notes(&self, workspace: Option<WorkspaceId>) -> Result<Vec<Note>> {
         let connection = self.connection.lock().expect("sqlite lock");
         let mut stmt = connection.prepare(
-            "SELECT id, content, reason, source, kind, requirement_id, updated_at FROM notes
+            "SELECT id, content, updated_at FROM notes
              WHERE workspace_id IS ?1 ORDER BY updated_at DESC, id",
         )?;
         stmt.query_map([workspace.map(|id| id.to_string())], |row| {
-            note_row(row, workspace)
+            Ok(Note {
+                id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(conversion_error)?,
+                workspace_id: workspace,
+                content: row.get(1)?,
+                updated_at: row.get(2)?,
+            })
         })?
         .collect()
     }
 
+    /// Add a note, or change the content of one in the same scope.
     pub fn save_note(
         &self,
         workspace: Option<WorkspaceId>,
         id: Option<Uuid>,
-        input: NoteInput,
+        content: String,
     ) -> Result<Option<Note>> {
         let connection = self.connection.lock().expect("sqlite lock");
         let note = Note {
             id: id.unwrap_or_else(Uuid::new_v4),
             workspace_id: workspace,
-            input,
+            content,
             updated_at: Utc::now().to_rfc3339(),
         };
         let sql = if id.is_some() {
-            "UPDATE notes SET content=?3, reason=?4, source=?5, kind=?6,
-                requirement_id=?7, updated_at=?8
-             WHERE id=?1 AND workspace_id IS ?2"
+            "UPDATE notes SET content=?3, updated_at=?4 WHERE id=?1 AND workspace_id IS ?2"
         } else {
-            "INSERT INTO notes
-                (id, workspace_id, content, reason, source, kind, requirement_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+            "INSERT INTO notes (id, workspace_id, content, updated_at) VALUES (?1, ?2, ?3, ?4)"
         };
         let count = connection.execute(
             sql,
             params![
                 note.id.to_string(),
                 workspace.map(|workspace| workspace.to_string()),
-                note.input.content,
-                note.input.reason,
-                note.input.source.as_str(),
-                note.input.kind.as_str(),
-                note.input
-                    .requirement_id
-                    .map(|requirement| requirement.to_string()),
+                note.content,
                 note.updated_at,
             ],
         )?;
@@ -129,24 +88,28 @@ impl Store {
         })?
         .collect()
     }
-}
 
-fn note_row(row: &rusqlite::Row<'_>, workspace: Option<WorkspaceId>) -> rusqlite::Result<Note> {
-    let source = row.get::<_, String>(3)?;
-    let kind = row.get::<_, String>(4)?;
-    Ok(Note {
-        id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(conversion_error)?,
-        workspace_id: workspace,
-        input: NoteInput {
-            content: row.get(1)?,
-            reason: row.get(2)?,
-            source: NoteSource::parse(&source).ok_or(rusqlite::Error::InvalidQuery)?,
-            kind: NoteKind::parse(&kind).ok_or(rusqlite::Error::InvalidQuery)?,
-            requirement_id: row
-                .get::<_, Option<String>>(5)?
-                .map(|id| Uuid::parse_str(&id).map_err(conversion_error))
-                .transpose()?,
-        },
-        updated_at: row.get(6)?,
-    })
+    /// Paths whose change makes a ticket in this workspace sensitive (R2).
+    pub fn sensitive_paths(&self, workspace: WorkspaceId) -> Result<Vec<String>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let text: Option<String> = connection
+            .query_row(
+                "SELECT sensitive_paths FROM workspaces WHERE id=?1",
+                [workspace.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(text
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_sensitive_paths(&self, workspace: WorkspaceId, paths: &[String]) -> Result<bool> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let text = serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_owned());
+        Ok(connection.execute(
+            "UPDATE workspaces SET sensitive_paths=?2 WHERE id=?1",
+            params![workspace.to_string(), text],
+        )? > 0)
+    }
 }

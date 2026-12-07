@@ -65,8 +65,8 @@ const emit = defineEmits<{
   renameSession: [session: Session, title: string];
   openFiles: [id: string];
   openChanges: [id: string];
-  /** The brief every ticket in this workspace starts with. */
-  workspaceBrief: [id: string];
+  /** What Tendly remembers for this workspace. */
+  workspaceMemory: [id: string];
   newSession: [id: string, provider?: ProviderKind];
   quickSession: [id: string, provider: ProviderKind, ephemeral: boolean];
   loadHistory: [id: string];
@@ -514,10 +514,10 @@ defineExpose({ revealSession });
           <button
             @click="
               openMenuId = undefined;
-              emit('workspaceBrief', group.workspace.id);
+              emit('workspaceMemory', group.workspace.id);
             "
           >
-            <Icon name="file" :size="13" />{{ t("Brief…") }}
+            <Icon name="file" :size="13" />{{ t("Memory…") }}
           </button>
           <button @click="togglePin(group)">
             <Icon name="check" :size="13" />{{ t(group.pinned ? "Unpin workspace" : "Pin workspace") }}

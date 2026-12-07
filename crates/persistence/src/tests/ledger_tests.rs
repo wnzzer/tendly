@@ -1116,7 +1116,7 @@ fn the_progress_note_table_is_added_to_a_database_that_has_none_and_survives_reo
 /// 0.1.152 schema in one open, keeps its tickets, and opening it again
 /// changes nothing: 0041 to 0045 are each applied only when missing.
 #[test]
-fn upgrades_from_40_and_41_through_0045_idempotently() {
+fn upgrades_from_40_and_41_through_0046_idempotently() {
     for version in [40, 41] {
         let store = Store::open(":memory:").unwrap();
         let (_, _, ticket, worker) = brain_fixture(&store, "A");
@@ -1126,8 +1126,6 @@ fn upgrades_from_40_and_41_through_0045_idempotently() {
             .execute_batch(&format!(
                 "ALTER TABLE tickets DROP COLUMN risk;
                  ALTER TABLE tickets DROP COLUMN forced;
-                 ALTER TABLE workspace_briefs DROP COLUMN sensitive_paths;
-                 ALTER TABLE workspace_brief_revisions DROP COLUMN sensitive_paths;
                  ALTER TABLE tickets DROP COLUMN stall_recoveries;
                  DROP INDEX endpoint_outcomes_recent;
                  DROP TABLE endpoint_outcomes;
@@ -1159,8 +1157,7 @@ fn upgrades_from_40_and_41_through_0045_idempotently() {
                 ("sessions", "stop_reason"),
                 ("tickets", "risk"),
                 ("tickets", "forced"),
-                ("workspace_briefs", "sensitive_paths"),
-                ("workspace_brief_revisions", "sensitive_paths"),
+                ("workspaces", "sensitive_paths"),
                 ("tickets", "stall_recoveries"),
                 ("tickets", "routing"),
             ] {
@@ -1207,5 +1204,5 @@ fn upgrades_from_40_and_41_through_0045_idempotently() {
             schema = Some(now);
         }
     }
-    assert_eq!(crate::migrations::SCHEMA_VERSION, 45);
+    assert_eq!(crate::migrations::SCHEMA_VERSION, 46);
 }

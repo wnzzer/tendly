@@ -65,7 +65,7 @@ These roles are the ground the [super agent](super-agent.md) is built on. A sess
 | --- | --- | --- |
 | none (ordinary session) | everything above | — |
 | `worker` | `tendly_status`, `tendly_report`, `tendly_usage`, `tendly_show`, `tendly_note` (list only) | do only the work it was given, commit in its own directory and branch, open files inside its own worktree for the person to inspect with `tendly_show`, and report with `tendly_report` whenever how its work stands changes and before every turn ends |
-| `brain` | `tendly_ticket`, `tendly_note`, `tendly_brief`, `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint` | plan requirements and tickets with `tendly_ticket` (drafts until the person approves) and do none of the work; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
+| `brain` | `tendly_ticket`, `tendly_note`, `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint` | plan requirements and tickets with `tendly_ticket` (drafts until the person approves) and do none of the work; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
 | `reviewer` | `tendly_status`, `tendly_review_diff`, `tendly_verdict` | read a code ticket’s baseline diff and report blocking issues. Tendly starts it on a different client. |
 | `verifier` | `tendly_status`, `tendly_verdict` | triage a failed command and optionally prepare its environment. Tendly starts it for a ticket. |
 
@@ -188,48 +188,20 @@ Request the full stored text for one ticket with `{"action":"get","ticket_id":"�
 
 ### `tendly_note`
 
-The brain records what Tendly remembers; a worker may `list` but never
-write. A note is one line, its reason, its source, its kind and optionally
-the requirement it belongs to. Omit `workspace_id` for global scope, or
-supply a registered workspace UUID for repository matters. A
-`requirement_id` needs that workspace and is injected only into that
-requirement's tickets.
+The brain keeps what Tendly remembers: one line each, global (no
+`workspace_id`) or for one workspace. A worker may `list` its own
+workspace's notes and the global ones, but writes none.
 
 | Action | Additional arguments |
 | --- | --- |
-| `list` | None, or `workspace_id`. Returns full records in the selected scope. |
-| `add` | `content` (one line), `reason`, `source`, `kind`, optional `requirement_id`. |
-| `update` | The note `id` and the same fields as `add`. |
-| `remove` | The note `id`. |
+| `list` | None, or `workspace_id`. Returns the notes in that scope. |
+| `add` | `content` (one line), optional `workspace_id`. |
+| `update` | The note `id`, `content`, and the same `workspace_id`. |
+| `remove` | The note `id`, and the same `workspace_id`. |
 
-`kind` is `preference`, `decision`, `fact` or `pitfall`. A `preference` or a
-`decision` is the person's own: it requires `source: person`. A `fact` or a
-`pitfall` may also be `source: confirmed_inference`, meaning the brain
-noticed it and the person confirmed it. An unconfirmed inference is never
-stored as a preference or a decision, and a note or its reason that looks
-like a credential is refused.
-
-When a worker starts, its first message carries the notes that apply to it:
-global notes, its workspace's notes and the notes of its requirement, with
-the decisions and pitfalls first. That list is bounded; the worker follows
-up with `tendly_note action=list`. The person asks the super agent in chat
-to remember, change or forget a note. Use `list` for current values,
-including after context compaction.
-
-### `tendly_brief`
-
-The brain reads and maintains a workspace's brief, the stable ground rules
-every ticket there would otherwise repeat: `directories`, `verify`,
-`constraints`, `pitfalls` and `sensitive_paths`. `action: "get"` returns it with who last
-changed it; `action: "update"` replaces only the sections given and keeps
-the rest. `workspace_id` is required.
-
-`sensitive_paths` is an array of repository-relative files, directories or globs such as `migrations/`, `*.proto`, and `crates/**/auth.rs`. The person maintains it in the workspace brief. Update it through the tool only when the person asks.
-
-The brief is capped at 4,000 bytes (1,200 per section) and refuses anything
-that looks like a secret. Every write is recorded with its author, and the
-person can read or edit the same brief from the workspace menu in the Tendly
-window. Each worker's first message carries up to 1,200 bytes of it; the
-brain's instructions carry the briefs of its workspaces, so it should not
-repeat them in a ticket. A workspace with no brief changes nothing about a
-worker's message.
+A note that looks like a credential is refused. When a worker starts, its
+first message carries its workspace's notes and the global ones, within a
+budget; the worker follows up with `tendly_note action=list`. The person asks
+the super agent in chat to remember, change or forget a note, and can also
+edit a workspace's notes from its menu in the Tendly window. Use `list` for
+current values, including after context compaction.
