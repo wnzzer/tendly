@@ -5,7 +5,8 @@ import { isWorking, ticketAttention, workingAfterDelivery, type Ticket } from ".
  * stage, in the same language as the session list's badge (`session-badge.ts`).
  *
  * Every kind differs in shape as well as colour, so it still reads without
- * telling teal from amber: a hollow ring (queued), a ring with a gap that turns
+ * telling teal from amber: a hollow ring (queued; with clock hands when it only waits for a free slot or
+ * quota), a ring with a gap that turns
  * (starting), a solid dot (running), a hollow dot (idle between turns), a half
  * dot (a verifier is reviewing), "!" (needs you), "–" (blocked), "×" (could
  * not start), "✓" (delivered) and "⊘" (cancelled). Only the two kinds that say
@@ -15,6 +16,7 @@ import { isWorking, ticketAttention, workingAfterDelivery, type Ticket } from ".
 export type TicketBadgeKind =
   | "draft"
   | "queued"
+  | "lined"
   | "starting"
   | "running"
   | "idle"
@@ -36,6 +38,7 @@ export interface TicketBadge {
 const LABEL: Record<TicketBadgeKind, string> = {
   draft: "Draft",
   queued: "Queued",
+  lined: "Queued, waiting for a free slot",
   starting: "Worker starting",
   running: "Running",
   idle: "Worker idle",
@@ -81,7 +84,8 @@ export function ticketBadge(ticket: Ticket): TicketBadge {
     default:
       return badge("waiting");
   }
-  if (ticket.stage === "queued") return badge("queued");
+  // Only waiting for a slot or quota: a ring with clock hands, neutral, nothing to do.
+  if (ticket.stage === "queued") return badge(ticket.waiting_for ? "lined" : "queued");
   if (ticket.activity === "starting") return badge("starting", true);
   if (isWorking(ticket)) return badge("running", true);
   // Running with a worker between turns, or one not started yet.

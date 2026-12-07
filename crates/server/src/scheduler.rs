@@ -7,7 +7,7 @@
 //! may have any number, and the rest wait their turn. Sessions the person
 //! starts are not counted, so handed-out work never stands in their way.
 
-use crate::endpoint_routing::{self, Pool};
+use crate::endpoint_routing::{self, Pool, Waiting};
 use crate::orchestrator::CHANGES;
 use crate::{ApiError, AppState, db};
 use chrono::{DateTime, Utc};
@@ -340,7 +340,47 @@ fn blocked_map<T>(use_it: impl FnOnce(&mut HashMap<TicketId, String>) -> T) -> T
     )
 }
 
-/// Why a queued ticket is held instead of started, if it is.
+/// Queued tickets that only wait for a resource (a slot, an endpoint's quota
+/// to reset), and what for. Not a failure: nobody has to act, and the ticket
+/// starts by itself when the resource frees. Rewritten on every pass.
+static WAITING: Mutex<Option<HashMap<TicketId, Waiting>>> = Mutex::new(None);
+
+fn waiting_map<T>(use_it: impl FnOnce(&mut HashMap<TicketId, Waiting>) -> T) -> T {
+    use_it(
+        WAITING
+            .lock()
+            .expect("waiting tickets")
+            .get_or_insert_with(HashMap::new),
+    )
+}
+
+/// What a queued ticket waits for, if it only waits.
+pub fn waiting_for(ticket: TicketId) -> Option<Waiting> {
+    waiting_map(|all| all.get(&ticket).cloned())
+}
+
+/// Hold a ticket back: as waiting for a resource, or as blocked on something
+/// that needs fixing. A ticket is in at most one of the two.
+fn hold(ticket: TicketId, wait: Option<Waiting>, blocked: String) {
+    match wait {
+        Some(wait) => {
+            blocked_map(|all| all.remove(&ticket));
+            waiting_map(|all| all.insert(ticket, wait));
+        }
+        None => {
+            waiting_map(|all| all.remove(&ticket));
+            blocked_map(|all| all.insert(ticket, blocked));
+        }
+    }
+}
+
+fn release(ticket: TicketId) {
+    blocked_map(|all| all.remove(&ticket));
+    waiting_map(|all| all.remove(&ticket));
+}
+
+/// Why a queued ticket is held instead of started, if it is. Waiting for a
+/// slot is not a hold: see `waiting_for`.
 pub fn blocked(ticket: TicketId) -> Option<String> {
     blocked_map(|all| all.get(&ticket).cloned()).or_else(|| base_error(ticket))
 }
@@ -453,6 +493,7 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
     }
     let requirements = db(state, |store| store.active_requirements()).await?;
     let preferred = endpoint_routing::preferred(state).await?;
+    let mut line = Line::default();
     for requirement in requirements {
         let id = requirement.id;
         let tickets = db(state, move |store| store.tickets_of(id)).await?;
@@ -466,10 +507,31 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             let pool = Pool::load(state).await?;
             let (total, by_requirement) = slots(&pool.running, id);
             if total >= limits.slots {
-                return Ok(());
+                line.wait(
+                    ticket.id,
+                    Waiting::slots(
+                        "global_slots",
+                        format!("all worker slots are busy ({total}/{})", limits.slots),
+                        total,
+                        limits.slots,
+                    ),
+                );
+                continue;
             }
-            if by_requirement >= limits.per_requirement.unwrap_or(limits.slots) {
-                break;
+            let per_requirement = limits.per_requirement.unwrap_or(limits.slots);
+            if by_requirement >= per_requirement {
+                line.wait(
+                    ticket.id,
+                    Waiting::slots(
+                        "requirement_slots",
+                        format!(
+                            "the requirement's worker slots are busy ({by_requirement}/{per_requirement})"
+                        ),
+                        by_requirement,
+                        per_requirement,
+                    ),
+                );
+                continue;
             }
             if failed(|all| {
                 all.get(&ticket.id)
@@ -480,14 +542,28 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             let selected =
                 endpoint_routing::select(state, ticket, &limits, &pool, &preferred, None).await?;
             if let Some(profile) = selected.profile {
-                blocked_map(|all| all.remove(&ticket.id));
+                release(ticket.id);
                 start(state, &requirement, ticket, &profile, selected.reason).await?;
+            } else if let Some(wait) = selected.waiting {
+                line.wait(ticket.id, wait);
             } else {
-                blocked_map(|all| all.insert(ticket.id, selected.reason));
+                hold(ticket.id, None, selected.reason);
             }
         }
     }
     Ok(())
+}
+
+/// The tickets waiting in one pass, in the order the scheduler looked at them.
+#[derive(Default)]
+struct Line(usize);
+
+impl Line {
+    fn wait(&mut self, ticket: TicketId, mut wait: Waiting) {
+        self.0 += 1;
+        wait.position = Some(self.0);
+        hold(ticket, Some(wait), String::new());
+    }
 }
 
 fn slots(running: &[Ticket], requirement: uuid::Uuid) -> (usize, usize) {
@@ -570,12 +646,11 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
             if total >= limits.slots
                 || by_requirement >= limits.per_requirement.unwrap_or(limits.slots)
             {
-                blocked_map(|all| {
-                    all.insert(
-                        ticket.id,
-                        "Waiting for a worker slot to switch endpoints".into(),
-                    )
-                });
+                let wait = Waiting::new(
+                    "switch_slot",
+                    "Waiting for a worker slot to switch endpoints".into(),
+                );
+                hold(ticket.id, Some(wait), String::new());
                 continue;
             }
             let preferred = endpoint_routing::preferred(state).await?;
@@ -592,7 +667,7 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
                     .await?;
             if selected.profile.is_none() {
                 if selected.has_alternatives {
-                    blocked_map(|all| all.insert(ticket.id, selected.reason));
+                    hold(ticket.id, selected.waiting, selected.reason);
                 } else {
                     crate::stall::publish_blocked(state, ticket, &selected.reason).await?;
                 }
@@ -607,15 +682,16 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
         if activity == "stopped"
             && let Err(load) = crate::conversations::admit_chat(state)
         {
-            blocked_map(|all| {
-                all.insert(
-                    ticket.id,
-                    format!(
-                        "Native chat slots are full ({}/{})",
-                        load.running, load.limit
-                    ),
-                )
-            });
+            let wait = Waiting::slots(
+                "native_chat_slots",
+                format!(
+                    "Native chat slots are full ({}/{})",
+                    load.running, load.limit
+                ),
+                load.running,
+                load.limit,
+            );
+            hold(ticket.id, Some(wait), String::new());
             continue;
         }
         if let Err(error) =
@@ -630,11 +706,11 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
                     .expect("failed launch diagnosis");
                 crate::stall::stalled(state, session, diagnosis).await?;
             } else if pending.is_some() {
-                blocked_map(|all| all.insert(ticket.id, error.message));
+                hold(ticket.id, None, error.message);
             }
             continue;
         }
-        blocked_map(|all| all.remove(&ticket.id));
+        release(ticket.id);
     }
     Ok(())
 }

@@ -205,6 +205,43 @@ export function ticketFallbacks(ticket: Ticket) {
   return ticket.fallback_options?.map(option => option.name ?? option.id).join(" → ") ?? "";
 }
 
+export interface Waiting {
+  kind: "endpoint_slots" | "global_slots" | "requirement_slots" | "native_chat_slots" | "switch_slot" | "quota_reserve";
+  endpoint?: string | null;
+  used?: number | null;
+  limit?: number | null;
+  /** The scheduler's own sentence. */
+  reason: string;
+  /** Place in the line of waiting tickets, from 1. */
+  position?: number | null;
+}
+
+type Translate = (source: string, values?: Record<string, string>) => string;
+
+/** What a queued ticket waits for, in a sentence: "Waiting for a free slot on claude code max (3/3)". */
+export function waitingText(waiting: Waiting, t: Translate): string {
+  const count = waiting.used != null && waiting.limit != null ? ` (${waiting.used}/${waiting.limit})` : "";
+  const endpoint = waiting.endpoint ?? "";
+  switch (waiting.kind) {
+    case "endpoint_slots":
+      return t("Waiting for a free slot on {endpoint}", { endpoint }) + count;
+    case "global_slots":
+      return t("Waiting for a free worker slot") + count;
+    case "requirement_slots":
+      return t("Waiting for a free slot in this requirement") + count;
+    case "native_chat_slots":
+      return t("Waiting for a free client process slot") + count;
+    case "switch_slot":
+      return t("Waiting for a worker slot to switch endpoints");
+    case "quota_reserve":
+      return t("Waiting for {endpoint} quota to reset", { endpoint });
+  }
+}
+
+/** The short word beside a queued ticket that only waits: "Queued · No. 2". */
+export const queueWord = (waiting: Waiting, t: Translate) =>
+  waiting.position ? t("Queued · No. {n}", { n: String(waiting.position) }) : t("Queued");
+
 export interface QuotaReserve {
   below_reserve: boolean;
   unknown: boolean;
@@ -316,6 +353,8 @@ export interface Ticket {
   /** Why this ticket is held instead of starting. */
   blocked?: string | null;
   base_error?: string | null;
+  /** Queued only because a resource is busy (a slot, an endpoint's quota): not a failure, it starts by itself. */
+  waiting_for?: Waiting | null;
   last_report?: Report | null;
   /** What its worker wrote for whoever takes over; kept by Tendly, not in the worktree. */
   progress_note?: ProgressNote | null;
@@ -761,14 +800,14 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   }
   const report = ticket.last_report;
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
+  // A queued ticket below its endpoint's reserve only waits (`waiting_for`); a running one is the person's to move.
   if (
     ticket.quota_reserve?.below_reserve &&
-    (ticket.stage === "queued" ||
-      (ticket.stage === "running" &&
-        !ticket.stall &&
-        ticket.activity !== "stopped" &&
-        ticket.work_phase !== "verification" &&
-        ticket.work_phase !== "wrap_up"))
+    ticket.stage === "running" &&
+    !ticket.stall &&
+    ticket.activity !== "stopped" &&
+    ticket.work_phase !== "verification" &&
+    ticket.work_phase !== "wrap_up"
   )
     return { kind: "reserve", text: ticket.blocked ?? ticket.quota_reserve.message ?? "" };
   if (ticket.stage === "queued" && ticket.blocked) return { kind: "held", text: ticket.blocked };
@@ -1121,6 +1160,8 @@ function statusWords(
   t: (source: string, values?: Record<string, string>) => string,
   now: number,
 ): string {
+  if (ticket.stage === "queued" && ticket.waiting_for && !ticketAttention(ticket))
+    return queueWord(ticket.waiting_for, t);
   const label = ticketStatus(ticket).label;
   const review = reviewRound(ticket, label, now);
   if (review?.blocked) return t("Review still blocked in round {round}", { round: String(review.round) });
