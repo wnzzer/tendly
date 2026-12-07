@@ -1833,7 +1833,7 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   background: var(--warn-soft);
   color: var(--warn-ink, var(--warn));
-  font-size: 10px;
+  font-size: var(--text-xs);
   font-weight: 600;
   line-height: 16px;
   vertical-align: 1px;
