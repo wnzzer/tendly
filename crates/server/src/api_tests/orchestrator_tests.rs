@@ -6385,6 +6385,8 @@ async fn risk_tiers_gate_automatic_delivery_and_manual_overrides() {
     std::fs::write(f.path.join("repo/artifact.txt"), "verified").unwrap();
     let mut r2 = ticket(&f, "R2", &[], "external");
     r2["risk"] = json!("R0");
+    r2["acceptance"] =
+        json!([{"kind": "file", "label": "Read-back", "path": "missing-readback.txt"}]);
     let mut r3 = ticket(&f, "R3", &[], "conclusion");
     r3["risk"] = json!("R3");
     let mut hold = ticket(&f, "HOLD", &[], "conclusion");
