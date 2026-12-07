@@ -27,8 +27,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tendly_domain::{
     Acceptance, AcceptanceCheck, AcceptanceStatus, AgentRole, EndpointProfile, Judge, ProviderKind,
-    ReviewEndpointRetry, ReviewFailureKind, ReviewRound, Session, SessionId, StallKind, Ticket,
-    TicketId, TicketStage, Verdict, VerifierNote,
+    ReviewEndpointRetry, ReviewFailure, ReviewFailureKind, ReviewRound, Session, SessionId,
+    StallKind, Ticket, TicketId, TicketStage, Verdict, VerifierNote,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -916,10 +916,41 @@ pub async fn recheck_review(state: &AppState, ticket_id: TicketId) {
     process_review(state, ticket_id, ReviewRequest::Recheck).await;
 }
 
+/// The person asks for the review to go to another endpoint than the one that
+/// failed: it is left out until a recheck, and the others are tried at once.
+pub async fn switch_review_endpoint(state: &AppState, ticket_id: TicketId) -> Result<(), ApiError> {
+    {
+        let ticket = crate::orchestrator::ticket_record(state, ticket_id).await?;
+        if !reviewing(&ticket)
+            || !ticket
+                .acceptance
+                .iter()
+                .any(|c| needs_review(c) && failed_review(c))
+        {
+            return Err(ApiError::conflict(format!(
+                "Ticket {} has no failed review to retry",
+                ticket.key
+            )));
+        }
+    }
+    process_review(state, ticket_id, ReviewRequest::SwitchEndpoint).await;
+    Ok(())
+}
+
+/// A review that could not be carried out and waits for another try.
+fn failed_review(condition: &Acceptance) -> bool {
+    condition.status == AcceptanceStatus::Pending
+        && condition
+            .review_retry
+            .as_ref()
+            .is_some_and(|retry| retry.last_failure.is_some())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewRequest {
     Ready,
     Recheck,
+    SwitchEndpoint,
     Automatic,
 }
 
@@ -1058,6 +1089,14 @@ async fn recover_failed_review(
             ReviewOutcome::Waiting {
                 reason: "the assigned reviewer is gone".into(),
                 failed_turn: true,
+                failure: Some(ReviewFailure {
+                    kind: ReviewFailureKind::Gone,
+                    endpoint: None,
+                    endpoint_name: None,
+                    session: None,
+                    error: "the assigned reviewer is gone".into(),
+                    at: Utc::now(),
+                }),
             },
         )
         .await;
@@ -1095,23 +1134,24 @@ async fn recover_failed_review(
             "the client stopped"
         });
     let session = db(state, move |store| store.get_session(id)).await?;
-    let label = session
+    let name = session
         .as_ref()
         .and_then(|session| session.endpoint_snapshot.as_ref())
-        .map(|profile| profile.name.clone())
-        .unwrap_or_else(|| id.to_string());
+        .map(|profile| profile.name.clone());
+    let label = name.clone().unwrap_or_else(|| id.to_string());
     let reason = format!(
         "{REVIEW_TURN_FAILED} on {label}: {}",
         clip(error, ISSUE_LIMIT)
     );
+    let fallback = if failed {
+        ReviewFailureKind::Turn
+    } else {
+        ReviewFailureKind::Exited
+    };
+    let endpoint = session.and_then(|session| session.endpoint_profile_id);
     let mut failures = Vec::new();
-    if let Some(endpoint) = session.and_then(|session| session.endpoint_profile_id) {
-        let fallback = if failed {
-            ReviewFailureKind::Turn
-        } else {
-            ReviewFailureKind::Exited
-        };
-        failures.push(EndpointFailure::new(endpoint, error, fallback));
+    if let Some(endpoint) = endpoint {
+        failures.push(EndpointFailure::new(endpoint, error, fallback).by(name.clone(), Some(id)));
     }
     record_review(
         state,
@@ -1121,6 +1161,14 @@ async fn recover_failed_review(
         ReviewOutcome::Waiting {
             reason,
             failed_turn: true,
+            failure: Some(ReviewFailure {
+                kind: fallback,
+                endpoint: None,
+                endpoint_name: name,
+                session: Some(id),
+                error: clip(error, ISSUE_LIMIT),
+                at: Utc::now(),
+            }),
         },
     )
     .await?;
@@ -1134,6 +1182,9 @@ struct EndpointFailure {
     endpoint: Uuid,
     kind: ReviewFailureKind,
     error: String,
+    /// The endpoint's name and the reviewer session that failed, for the ticket view.
+    name: Option<String>,
+    session: Option<SessionId>,
 }
 
 impl EndpointFailure {
@@ -1155,6 +1206,25 @@ impl EndpointFailure {
             endpoint,
             kind,
             error: clip(error, ISSUE_LIMIT),
+            name: None,
+            session: None,
+        }
+    }
+
+    fn by(mut self, name: Option<String>, session: Option<SessionId>) -> Self {
+        self.name = name;
+        self.session = session;
+        self
+    }
+
+    fn record(&self, at: DateTime<Utc>) -> ReviewFailure {
+        ReviewFailure {
+            kind: self.kind,
+            endpoint: Some(self.endpoint),
+            endpoint_name: self.name.clone(),
+            session: self.session,
+            error: self.error.clone(),
+            at,
         }
     }
 }
@@ -1195,7 +1265,11 @@ async fn process_review(state: &AppState, ticket_id: TicketId, request: ReviewRe
     // A reviewer is a session Tendly would start on its own. While dispatch
     // is paused the request stays recorded, and the first pass after the
     // person resumes it dispatches the review; their own recheck still runs.
-    if request != ReviewRequest::Recheck && crate::scheduler::dispatch_paused(state) {
+    if !matches!(
+        request,
+        ReviewRequest::Recheck | ReviewRequest::SwitchEndpoint
+    ) && crate::scheduler::dispatch_paused(state)
+    {
         // The automatic retry asks on every pass: only a new request is logged.
         if request == ReviewRequest::Ready {
             tracing::info!(ticket = %ticket_id, "review not dispatched: {}", crate::scheduler::PAUSED_START);
@@ -1253,6 +1327,22 @@ async fn prepare_review(
                 for endpoint in retry.endpoints.values_mut() {
                     endpoint.failures = 0;
                     endpoint.retry_at = None;
+                }
+            }
+            if request == ReviewRequest::SwitchEndpoint {
+                retry.paused = false;
+                let failed = retry
+                    .last_failure
+                    .as_ref()
+                    .and_then(|failure| Some((failure.endpoint?, failure.error.clone())));
+                // The others wait out no backoff; the one that failed is out.
+                for endpoint in retry.endpoints.values_mut() {
+                    endpoint.retry_at = None;
+                }
+                if let Some((id, error)) = failed {
+                    let endpoint = retry.endpoints.entry(id).or_default();
+                    endpoint.failures = REVIEW_ENDPOINT_FAILURE_LIMIT;
+                    endpoint.last_error = error;
                 }
             }
             if !retry.paused {
@@ -1465,11 +1555,10 @@ async fn dispatch_review(
                 .await;
             }
             Err(reason) => {
-                failures.push(EndpointFailure::new(
-                    profile.id,
-                    &reason,
-                    ReviewFailureKind::Launch,
-                ));
+                failures.push(
+                    EndpointFailure::new(profile.id, &reason, ReviewFailureKind::Launch)
+                        .by(Some(profile.name.clone()), None),
+                );
                 reasons.push(format!("{label}: could not dispatch: {reason}"));
             }
         }
@@ -1490,6 +1579,7 @@ async fn dispatch_review(
         ReviewOutcome::Waiting {
             reason: reasons.join("\n"),
             failed_turn: false,
+            failure: None,
         },
     )
     .await
@@ -1510,6 +1600,9 @@ enum ReviewOutcome {
     Waiting {
         reason: String,
         failed_turn: bool,
+        /// Why there is no endpoint failure to record, when a turn failed
+        /// without one (the reviewer was gone, or had no endpoint).
+        failure: Option<ReviewFailure>,
     },
 }
 
@@ -1527,6 +1620,7 @@ async fn unavailable(
         ReviewOutcome::Waiting {
             reason,
             failed_turn: false,
+            failure: None,
         },
     )
     .await
@@ -1588,7 +1682,20 @@ async fn record_review(
         }
         let now = Utc::now();
         let mut notify = HashSet::new();
+        let last_failure = match &outcome {
+            ReviewOutcome::Waiting { failure, .. } => failures
+                .last()
+                .map(|failure| failure.record(now))
+                .or_else(|| failure.clone()),
+            ReviewOutcome::Started { .. } => None,
+        };
         for &index in &indices {
+            if let Some(last) = &last_failure {
+                current.acceptance[index]
+                    .review_retry
+                    .get_or_insert_default()
+                    .last_failure = Some(last.clone());
+            }
             if failures.is_empty() {
                 continue;
             }
@@ -1637,6 +1744,7 @@ async fn record_review(
                 ReviewOutcome::Started { round, at, head } => {
                     let retry = condition.review_retry.get_or_insert_default();
                     retry.round = Some(*round);
+                    retry.last_failure = None;
                     retry.active_head.clone_from(head);
                     condition.status = AcceptanceStatus::Running;
                     condition.checked_at = Some(*at);

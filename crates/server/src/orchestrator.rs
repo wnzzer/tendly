@@ -828,8 +828,9 @@ fn critical_path(tickets: &[Ticket]) -> (Vec<String>, Vec<String>) {
 fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
     let running = is_check_running(target);
     for condition in conditions {
-        // Dispatch bookkeeping stays internal; review rounds and repair
-        // progress are what the person and the brain read.
+        // Dispatch bookkeeping stays internal; review rounds, repair progress,
+        // the round's reviewer and the last failure are what the person and
+        // the brain read.
         condition.review_retry = condition.review_retry.take().and_then(|retry| {
             let public = tendly_domain::ReviewRetry {
                 requested: retry.requested,
@@ -839,6 +840,9 @@ fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
                 delivery_head: retry.delivery_head,
                 repair_attempts: retry.repair_attempts,
                 repair_stopped: retry.repair_stopped,
+                // Which reviewer session to open, and how the last try failed.
+                round: retry.round,
+                last_failure: retry.last_failure,
                 ..Default::default()
             };
             (public != tendly_domain::ReviewRetry::default()).then_some(public)
@@ -1108,6 +1112,35 @@ async fn person_view(
         }
     }
     Ok(view)
+}
+
+/// A ticket's sessions as the sidebar marks them: its worker, and the reviewer
+/// and verifier sessions it has had, each with the ticket key and its role.
+async fn ticket_session_marks(state: &AppState, ticket: &Ticket) -> Result<Vec<Value>, ApiError> {
+    let Some(worker) = ticket.session_id else {
+        return Ok(Vec::new());
+    };
+    let mut marks =
+        vec![json!({ "session_id": worker, "ticket_key": ticket.key, "role": "worker" })];
+    let children = db(state, move |store| {
+        let mut found = Vec::new();
+        for child in store.agent_children(worker)? {
+            if let Some(role) = store.session_role(child)?
+                && matches!(
+                    role,
+                    tendly_domain::AgentRole::Reviewer | tendly_domain::AgentRole::Verifier
+                )
+            {
+                found.push((child, role));
+            }
+        }
+        Ok(found)
+    })
+    .await?;
+    marks.extend(children.into_iter().map(|(session, role)| {
+        json!({ "session_id": session, "ticket_key": ticket.key, "role": role.as_str() })
+    }));
+    Ok(marks)
 }
 
 /// Give the brain the same native request the person sees, through the
@@ -2401,6 +2434,10 @@ pub fn routes() -> Router<AppState> {
             post(recheck_ticket),
         )
         .route(
+            "/api/orchestrator/tickets/{id}/review/switch-endpoint",
+            post(switch_review_endpoint),
+        )
+        .route(
             "/api/orchestrator/tickets/{id}/cancel",
             post(cancel_ticket_route),
         )
@@ -3584,6 +3621,28 @@ async fn recheck_ticket(
     };
     evaluate_ticket(&state, id, true).await?;
     crate::verifier::recheck_review(&state, id).await;
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, requirement_id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// A review failed on one endpoint: leave that one out and send it to another now.
+async fn switch_review_endpoint(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+) -> Result<Json<Value>, ApiError> {
+    let requirement_id = {
+        let _change = CHANGES.lock().await;
+        let ticket = ticket_record(&state, id).await?;
+        let (requirement, _) = load(&state, ticket.requirement_id).await?;
+        if requirement.status != RequirementStatus::Active {
+            return Err(ApiError::conflict(
+                "Only an active requirement can run acceptance checks",
+            ));
+        }
+        ticket.requirement_id
+    };
+    crate::verifier::switch_review_endpoint(&state, id).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement_id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
@@ -4984,6 +5043,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
         let (mut running, mut waiting) = (0, 0);
         let mut open = Vec::new();
         let mut workers = Vec::new();
+        let mut ticket_sessions = Vec::new();
         let mut ticket_notices = Vec::new();
         let mut requirement_notices = Vec::new();
         for requirement in requirements {
@@ -4996,6 +5056,9 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                     .flat_map(|ticket| ticket.restarts.iter())
                     .filter_map(|restart| restart.from_session_id),
             );
+            for ticket in &tickets {
+                ticket_sessions.extend(ticket_session_marks(&state, ticket).await?);
+            }
             requirement_notices.push(json!({
                 "id": requirement.id, "title": requirement.title, "status": requirement.status,
                 "acceptance_failed": checks_failed(&requirement.acceptance),
@@ -5123,6 +5186,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
         brains.push(json!({
             "session": session, "running": running, "waiting": waiting,
             "requirements": open, "worker_session_ids": workers,
+            "ticket_sessions": ticket_sessions,
             "approvals": crate::conversations::pending_permissions(&state, id),
             "ticket_notices": ticket_notices, "requirement_notices": requirement_notices,
             "client_switches": client_switches,

@@ -4,20 +4,50 @@ import { useI18n } from "../i18n";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
 import Icon from "./Icon.vue";
 import { FileRefButton, InlineFileText } from "./MarkdownContent";
-import { acceptanceDetail, acceptanceStatus, conditionJudge, since, type Acceptance } from "./orchestrator";
+import {
+  acceptanceDetail,
+  acceptanceStatus,
+  conditionJudge,
+  reviewFailure,
+  reviewFailureReason,
+  reviewSessionId,
+  since,
+  type Acceptance,
+} from "./orchestrator";
 
 const props = defineProps<{
   condition: Acceptance;
   ticketKey?: string;
   editable: boolean;
   canRecheck?: boolean;
+  /** A review that failed can go to another endpoint: only a ticket's own page offers it. */
+  canSwitchEndpoint?: boolean;
   busy: boolean;
   now: number;
   openFile: (reference: { path: string; line?: number }) => void;
 }>();
-const emit = defineEmits<{ check: [checked: boolean]; recheck: []; openVerifier: [id: string] }>();
+const emit = defineEmits<{
+  check: [checked: boolean];
+  recheck: [];
+  openVerifier: [id: string];
+  switchEndpoint: [];
+}>();
 const { t } = useI18n();
 const state = computed(() => acceptanceStatus(props.condition));
+const failure = computed(() => reviewFailure(props.condition));
+const reviewSession = computed(() => reviewSessionId(props.condition));
+/** One short line under a review that is running or has failed: what happened, and the way into its session. */
+const reviewLine = computed(() => {
+  const failed = failure.value;
+  if (failed) {
+    const reason = reviewFailureReason(failed);
+    const text = t(reason.key, reason.params);
+    return failed.endpoint_name
+      ? t("Review failed on {endpoint}: {reason}", { endpoint: failed.endpoint_name, reason: text })
+      : t("Review failed: {reason}", { reason: text });
+  }
+  return state.value === "running" && props.condition.kind === "review" ? t("The reviewer is working on it") : "";
+});
 /** The word beside it: none when the tick already says it passed. */
 const badge = computed((): { tone: string; label: string } | undefined => {
   const condition = props.condition;
@@ -31,6 +61,7 @@ const badge = computed((): { tone: string; label: string } | undefined => {
     case "passed":
       return condition.manual ? { tone: "idle", label: t("Manual") } : undefined;
   }
+  if (failure.value) return { tone: "danger", label: t("Review failed") };
   if (condition.kind === "review") return { tone: "idle", label: t("Waiting for review") };
   if (condition.kind === "person") return { tone: "idle", label: t("Waiting for confirmation") };
   return { tone: "idle", label: t("Pending") };
@@ -100,6 +131,21 @@ const more = computed(() => !!(props.condition.verifier || props.condition.run_a
           </button>
         </span>
       </div>
+      <p v-if="reviewLine" class="ac-why">
+        {{ reviewLine }}
+        <button v-if="reviewSession" type="button" class="ac-link" @click="emit('openVerifier', reviewSession)">
+          {{ t("Open review session") }}
+        </button>
+        <button
+          v-if="failure && canSwitchEndpoint"
+          type="button"
+          class="ac-link"
+          :disabled="!!busy"
+          @click="emit('switchEndpoint')"
+        >
+          {{ failure.endpoint ? t("Retry on another endpoint") : t("Retry review") }}
+        </button>
+      </p>
       <p v-if="conclusion" class="ac-why">{{ conclusion }}</p>
       <details v-if="more" class="ac-more">
         <summary>{{ t("Details") }}<Icon class="ac-chevron" name="chevron" :size="11" /></summary>
@@ -243,6 +289,22 @@ const more = computed(() => !!(props.condition.verifier || props.condition.run_a
   margin: 0;
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+.ac-link {
+  margin-left: var(--space-2);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font: inherit;
+  cursor: pointer;
+}
+.ac-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.ac-link:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .ac-more {
   min-width: 0;

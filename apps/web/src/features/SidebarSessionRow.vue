@@ -10,7 +10,7 @@ import Icon from "./Icon.vue";
 import SessionCommonActions from "./SessionCommonActions.vue";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
-import { isBrain } from "./orchestrator";
+import { isBrain, ticketMarks } from "./orchestrator";
 import { sessionBadge } from "./session-badge";
 
 const props = withDefaults(
@@ -54,6 +54,13 @@ const confirmDelete = ref(false);
  * or a permanent one already archived out of its workspace list. */
 const deletable = computed(() => isEphemeralSession(props.session) || isSessionArchived(props.session));
 const badge = computed(() => sessionBadge(props.session.status));
+/** The ticket this session works for: the key, and for a reviewer or verifier its part, so it is not taken for the worker. */
+const ticketMark = computed(() => {
+  const mark = ticketMarks.value.get(props.session.id);
+  if (!mark) return undefined;
+  const part = { worker: "", reviewer: t("Review session"), verifier: t("Acceptance session") }[mark.role];
+  return { role: mark.role, text: part ? `${mark.ticket_key} · ${part}` : mark.ticket_key };
+});
 const asleep = computed(() => props.session.status === "stopped" && !!props.session.stop_reason);
 const statusTip = computed(() =>
   asleep.value ? `${t("Asleep")}\n${props.session.stop_reason}` : t(props.session.status),
@@ -384,9 +391,10 @@ function submitRename() {
              shows with the row's actions, on hover. -->
         <small class="workspace-session-meta"
           ><Icon v-if="isSessionArchived(session)" name="archive" :size="11" :aria-label="t('Archived session')" /><span
-            v-if="isEphemeralSession(session)"
-            class="session-temporary-badge"
-            >{{ t("Temporary") }}</span
+            v-if="ticketMark"
+            :class="['session-ticket-mark', ticketMark.role]"
+            >{{ ticketMark.text }}</span
+          ><span v-if="isEphemeralSession(session)" class="session-temporary-badge">{{ t("Temporary") }}</span
           ><span v-if="workspaceName" class="workspace-session-when">{{ workspaceName }}</span></small
         >
       </button>
@@ -733,6 +741,16 @@ function submitRename() {
 .sidebar-session-menu > button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+.session-ticket-mark {
+  flex: none;
+  color: var(--faint);
+  font-size: var(--text-xs);
+}
+/* A reviewer or verifier reads apart from a worker's plain key. */
+.session-ticket-mark.reviewer,
+.session-ticket-mark.verifier {
+  color: var(--violet);
 }
 .session-temporary-badge {
   flex: none;
