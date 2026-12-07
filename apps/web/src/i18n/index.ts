@@ -3165,6 +3165,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{count} tickets": "{count} 张单",
   "Approve start": "批准开工",
   "Retry start": "重试启动",
+  "Adopt as delivery report": "采纳为交付汇报",
   "Change executor": "改执行者",
   "Open session": "打开会话",
   "View conditions": "查看条件",

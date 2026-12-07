@@ -473,6 +473,10 @@ pub enum StallKind {
     Exited,
     /// The watchdog exhausted the options for a worker making no progress.
     NoProgress,
+    /// The worker finished turns, was reminded, and still sent no report (or
+    /// cannot: its client has no Tendly tools). Its last reply is kept as a
+    /// candidate report.
+    Unreported,
 }
 
 impl StallKind {
@@ -505,6 +509,10 @@ pub struct Stall {
     /// The scheduler must attempt recovery before notifying the brain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_failover: bool,
+    /// `unreported`: the worker's last reply in full, which the person or the
+    /// brain can adopt as its delivery report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
 }
 
 /// A started ticket moved to a new worker session in the same checkout.

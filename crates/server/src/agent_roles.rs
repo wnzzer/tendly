@@ -89,6 +89,7 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - Use the target_ref supplied with a message, and the refs in the ledger and inbox. For an exact object, use tendly_ticket with action object. Send to a worker by ticket ref so that a restart preserves the message.
 - Choose where each piece of work runs by what is left: tendly_list with what=endpoints shows every endpoint with its last balance and an official account's quota. Refresh one with tendly_balance query before relying on a stale reading. Prefer endpoints with room; do not send work to one that is empty or failing.
 - When a worker stops by itself (its endpoint ran out of quota, limited the rate or refused it, or its client failed or exited), Tendly reports its ticket blocked with the reason, and starts nothing new on an endpoint out of quota until it resets. To go on, tendly_ticket restart moves the ticket to another provider or endpoint_id in the same worktree; do not cancel it and plan it again.
+- A worker that ends a turn without tendly_report is reminded once, with its last reply. If it still does not report, its ticket is reported blocked as unreported, with that reply in the report: when the reply is the result (a conclusion ticket especially), tendly_ticket adopt_report files it as the worker's ready report; otherwise message the worker to report, or restart the ticket.
 - tendly_endpoint and tendly_balance configure can set up or fix an endpoint or its balance query; the person confirms each change in the Tendly window.
 - Each worker's first message already carries its workspace's brief and the notes that apply to its requirement; do not repeat them in the ticket's task.
 - tendly_brief reads and updates a workspace's brief: where things are, the commands that verify a change, branch and deployment constraints, and known network or credential pitfalls. Keep it short and stable. Add a rule there instead of writing it into every ticket.
@@ -428,6 +429,9 @@ pub async fn report(
 pub struct TurnWatch {
     started: Option<chrono::DateTime<chrono::Utc>>,
     reminded: bool,
+    /// The reply of the first turn that ended without a report: what the
+    /// worker said it had done, kept in case it never reports.
+    candidate: Option<String>,
 }
 
 /// What a worker is told when a turn ends without a report.
@@ -479,23 +483,64 @@ async fn note_turn(
     // A worker whose client failed, ran out of quota or was refused is held
     // up (crate::stall), not reminded: it could not report.
     let stopped = crate::stall::turn_ended(state, id, status).await;
-    let remind = {
+    let silent = !reported && !stopped && status == "completed";
+    let reply = if silent {
+        crate::stall::last_turn(state, id)
+            .await
+            .ok()
+            .and_then(|(_, reply)| reply)
+            .filter(|reply| !reply.trim().is_empty())
+    } else {
+        None
+    };
+    // Most tests keep a silent worker healthy for a while: only a ticket whose
+    // key starts with UNREPORTED is held up in them.
+    #[cfg(test)]
+    let may_escalate = silent
+        && db(state, move |store| store.ticket_of_session(id))
+            .await?
+            .is_some_and(|ticket| ticket.key.starts_with("UNREPORTED"));
+    #[cfg(not(test))]
+    let may_escalate = true;
+    let (remind, escalate) = {
         let mut watch = runtime.worker.lock().expect("worker turn");
-        let remind = !reported && !stopped && status == "completed" && !watch.reminded;
-        // A reported turn starts the count again.
-        watch.reminded = remind || (!reported && watch.reminded);
-        remind
+        let escalate = silent && watch.reminded && may_escalate;
+        let remind = silent && !watch.reminded;
+        if remind {
+            watch.candidate = reply.clone();
+        }
+        // The first reply is the one that says what was done; a later one
+        // usually only answers the reminder.
+        let candidate = if silent {
+            watch.candidate.clone().or_else(|| reply.clone())
+        } else {
+            None
+        };
+        // A reported turn, or a worker given up on, starts the count again.
+        watch.reminded = remind || (!reported && !escalate && watch.reminded);
+        if reported || escalate {
+            watch.candidate = None;
+        }
+        (
+            remind.then_some(reply.clone()),
+            escalate.then_some(candidate),
+        )
     };
     let turn = WorkerTurn {
         started_at,
         ended_at: chrono::Utc::now(),
         status: status.to_owned(),
         reported,
-        reminded: remind,
+        reminded: remind.is_some(),
     };
     db(state, move |store| store.add_worker_turn(id, &turn)).await?;
-    if remind {
-        remind_later(state.clone(), id);
+    if let Some(reply) = remind {
+        remind_later(state.clone(), id, reply);
+    }
+    if let Some(candidate) = escalate {
+        // Reminded and still silent: hold the ticket up and wake the brain.
+        let candidate = candidate.unwrap_or_default();
+        crate::stall::unreported(state, id, &candidate).await?;
     }
     Ok(())
 }
@@ -503,13 +548,31 @@ async fn note_turn(
 /// Ask a worker to report, from a task of its own: not from inside the event
 /// that ended its turn, since the message waits on the conversation still
 /// handling that event. Boxed, because sending it leads back to that handler.
-fn remind_later(state: AppState, id: SessionId) {
+/// The reminder carries the worker's last reply. A reminder that cannot be
+/// delivered (the client is gone) is the end of the road: the ticket is held
+/// up as unreported at once.
+fn remind_later(state: AppState, id: SessionId, reply: Option<String>) {
     let reminder: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
         async move {
-            if let Err(error) =
-                crate::conversations::say_if_running(&state, id, REMINDER.to_owned()).await
-            {
-                tracing::warn!(session = %id, "could not remind a worker to report: {}", error.message);
+            let quoted: String = reply
+                .iter()
+                .flat_map(|reply| reply.trim().chars())
+                .take(2000)
+                .collect();
+            let message = if quoted.is_empty() {
+                REMINDER.to_owned()
+            } else {
+                format!("{REMINDER}\n\nYour last reply was:\n{quoted}")
+            };
+            let delivered = crate::conversations::say_to_running(&state, id, message).await;
+            if !matches!(delivered, Ok(true)) {
+                if let Err(error) = &delivered {
+                    tracing::warn!(session = %id, "could not remind a worker to report: {}", error.message);
+                }
+                let reply = reply.unwrap_or_default();
+                if let Err(error) = crate::stall::unreported(&state, id, &reply).await {
+                    tracing::warn!(session = %id, "could not hold up an unreported worker: {}", error.message);
+                }
             }
         },
     );

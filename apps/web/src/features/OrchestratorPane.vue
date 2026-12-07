@@ -59,6 +59,7 @@ import {
   oneLine,
   recheckRequirement,
   recheckTicket,
+  adoptReport,
   refreshSchedulerSettings,
   loadTicketTokens,
   schedulerSettings as settings,
@@ -544,6 +545,9 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       break;
     case "recheck":
       recheck(ticket.id);
+      break;
+    case "adopt":
+      void act(`adopt:${ticket.id}`, () => adoptReport(ticket.id));
       break;
     case "interrupt":
       if (isWorking(ticket) || inTurn(ticket)) ask({ kind: "interrupt", ticket });

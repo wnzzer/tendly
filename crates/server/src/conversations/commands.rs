@@ -47,6 +47,7 @@ pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Res
     send_message(state, id, input, true).await.map(|_| ())
 }
 /// Send a reminder to an existing client without reopening a stopped worker.
+#[cfg(test)]
 pub(crate) async fn say_if_running(state: &AppState, id: SessionId, content: String) -> Result<()> {
     say_to_running(state, id, content).await.map(|_| ())
 }

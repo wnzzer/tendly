@@ -114,6 +114,13 @@ test("what a ticket needs from the person follows its stage and its last report"
     ),
     { kind: "stuck", text: "Gemini 额度用尽，3h51m 后重置" },
   );
+  // Reminded and still silent: held up, and the row offers to adopt its last reply as the report.
+  const silent = ticket("A", "running", {
+    unreported: true,
+    stall: { kind: "unreported", reason: "X 已空闲但未汇报", session_id: "w", since: "" },
+  });
+  assert.equal(ticketAttention(silent).kind, "stuck");
+  assert.equal(ticketRowActions(silent, { session: true }).primary.id, "adopt");
   // A turn that ended without a report is not the person's to handle: Tendly reminds the worker.
   assert.equal(ticketAttention(ticket("A", "running", { unreported: true })), undefined);
   assert.equal(ticketAttention(ticket("A", "running", { last_report: report("progress", "Going") })), undefined);

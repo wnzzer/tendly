@@ -801,6 +801,7 @@ async fn block_locked(
         resets_at: None,
         since: Utc::now(),
         pending_failover: false,
+        candidate: None,
     };
     let id = ticket.id;
     if db(state, move |store| store.block_stalled_worker(id, &stall)).await? {

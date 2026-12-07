@@ -94,11 +94,11 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review unless disabled in Preferences or with review: false on the ticket. Another client is preferred, with a different endpoint on the same client as a fallback. Unavailable reviews stay pending and Tendly retries them. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. adopt_report: a ticket whose worker finished without ever calling tendly_report (held up as unreported) has its last reply taken as its ready report, so review and delivery go on; read that reply first with get. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review unless disabled in Preferences or with review: false on the ticket. Another client is preferred, with a different endpoint on the same client as a fallback. Unavailable reviews stay pending and Tendly retries them. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get", "object", "accept"] },
+                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "adopt_report", "cancel", "list", "get", "object", "accept"] },
                 "title": { "type": "string", "description": "plan: the requirement's title." },
                 "goal": { "type": "string", "description": "plan: what it is for and what done looks like." },
                 "priority": { "type": "integer", "description": "plan: higher goes first. Default 0." },
@@ -106,7 +106,7 @@ pub fn tool_definition() -> Value {
                 "tickets": { "type": "array", "maxItems": TICKETS_LIMIT, "items": ticket, "description": "plan: the tickets." },
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
-                "ticket_id": { "type": "string", "description": "update, restart, cancel, get, accept." },
+                "ticket_id": { "type": "string", "description": "update, restart, adopt_report, cancel, get, accept." },
                 "report_id": { "type": "integer", "description": "accept: the ready report ID from get with fields: [delivery_report]. All acceptance conditions must already be met." },
                 "ref": { "description": "object: stable reference as kind:id or {kind,id}." },
                 "detail": { "type": "boolean", "description": "object: include the latest associated event." },
@@ -152,6 +152,9 @@ enum Call {
         endpoint_id: Option<Uuid>,
         model: Option<String>,
         effort: Option<String>,
+    },
+    AdoptReport {
+        ticket_id: TicketId,
     },
     Cancel {
         ticket_id: Option<TicketId>,
@@ -1703,6 +1706,11 @@ async fn brain_call(
             "warning": crate::quota_reserve::ticket_warning(state, &restarted).await,
         }));
     }
+    if let Call::AdoptReport { ticket_id } = call {
+        let ticket = ticket_record(state, ticket_id).await?;
+        owned(state, brain, ticket.requirement_id).await?;
+        return crate::stall::adopt_unreported(state, ticket_id, "the brain").await;
+    }
     // Stopping a worker waits on its client, which may take the lock as it ends.
     if let Call::Cancel {
         ticket_id,
@@ -1798,6 +1806,9 @@ async fn brain_call(
             )
         }
         Call::Restart { .. } => Err(ApiError::internal("restart is handled before the lock")),
+        Call::AdoptReport { .. } => Err(ApiError::internal(
+            "adopt_report is handled before the lock",
+        )),
         Call::Update { ticket_id, changes } => {
             let ticket = ticket_record(state, ticket_id).await?;
             let (_, tickets) = owned(state, brain, ticket.requirement_id).await?;
@@ -2405,6 +2416,10 @@ pub fn routes() -> Router<AppState> {
             post(cancel_ticket_route),
         )
         .route("/api/orchestrator/tickets/{id}/retry", post(retry_route))
+        .route(
+            "/api/orchestrator/tickets/{id}/adopt-report",
+            post(adopt_report_route),
+        )
         .route(
             "/api/orchestrator/tickets/{id}/executor",
             axum::routing::put(set_executor),
@@ -3101,6 +3116,18 @@ async fn restart_route(
             .unwrap_or_default()
     };
     let ticket = restart(&state, id, to, "person", RestartMode::Manual).await?;
+    let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// The person adopts the last reply of a worker that never reported as its
+/// delivery report.
+async fn adopt_report_route(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+) -> Result<Json<Value>, ApiError> {
+    crate::stall::adopt_unreported(&state, id, "the person").await?;
+    let ticket = ticket_record(&state, id).await?;
     let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
