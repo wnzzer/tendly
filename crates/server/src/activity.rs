@@ -484,3 +484,42 @@ async fn undo(
     }
     Ok(Json(json!({ "undone": true })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A question nobody answers is never taken as a yes: it runs out and
+    /// the change is refused, and its card goes away.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_question_is_refused_not_approved() {
+        let activity = Activity::default();
+        let mut events = activity.subscribe();
+        let asking = tokio::spawn({
+            let activity = activity.clone();
+            async move {
+                activity
+                    .ask(
+                        json!({"kind": "session"}),
+                        "Delete endpoint profile “{name}”",
+                        json!({}),
+                        vec![],
+                        vec![],
+                        None,
+                    )
+                    .await
+            }
+        });
+        assert_eq!(events.recv().await.unwrap()["type"], "request");
+        tokio::time::advance(ANSWER_WITHIN + Duration::from_secs(1)).await;
+        let answer = asking.await.unwrap();
+        let error = answer.expect_err("no answer is no approval");
+        assert!(
+            error.message.contains("did not answer"),
+            "{}",
+            error.message
+        );
+        assert_eq!(events.recv().await.unwrap()["type"], "resolved");
+        assert!(activity.inner.pending.lock().unwrap().is_empty());
+    }
+}
