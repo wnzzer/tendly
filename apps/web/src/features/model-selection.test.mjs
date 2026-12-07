@@ -97,3 +97,8 @@ test("a server without the plan simply says nothing about protocol", async () =>
   assert.ok(html.includes("Fable 5"), "the catalogue still shows");
   assert.ok(!html.includes("Anthropic Messages"), "and no protocol is invented");
 });
+
+test("where an endpoint's windows are set in one place of their own, the list only shows them", async () => {
+  const html = await render({ selected: ["gpt-5.5"], probe: async () => [], editWindows: false });
+  assert.ok(!html.includes(">高级<"), "no second place to set a window");
+});

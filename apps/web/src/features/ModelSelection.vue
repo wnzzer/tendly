@@ -42,20 +42,25 @@ import Icon from "./Icon.vue";
  * materializes an explicit list: "these ones work" cannot be said with an
  * empty selection.
  */
-const props = defineProps<{
-  catalog: readonly { id: string; name: string }[];
-  selected: readonly string[];
-  windowText: (model: string) => string;
-  placeholder: (model: string) => string;
-  /** The window known for a model the user set none for; absent where nothing is known. */
-  knownWindow?: (model: string) => KnownWindow | undefined;
-  /** Ask the endpoint which of these models run; absent on an older server. */
-  probe?: (models: string[]) => Promise<ModelProbeResult[]>;
-  /** Which protocol a check would speak, already resolved by the form (it
-   * owns the fields that decide it); absent on an older server or before the
-   * first answer, and the panel then simply says nothing about it. */
-  plan?: ModelProbePlan;
-}>();
+const props = withDefaults(
+  defineProps<{
+    catalog: readonly { id: string; name: string }[];
+    selected: readonly string[];
+    windowText: (model: string) => string;
+    placeholder: (model: string) => string;
+    /** The window known for a model the user set none for; absent where nothing is known. */
+    knownWindow?: (model: string) => KnownWindow | undefined;
+    /** Ask the endpoint which of these models run; absent on an older server. */
+    probe?: (models: string[]) => Promise<ModelProbeResult[]>;
+    /** Which protocol a check would speak, already resolved by the form (it
+     * owns the fields that decide it); absent on an older server or before the
+     * first answer, and the panel then simply says nothing about it. */
+    plan?: ModelProbePlan;
+    /** False where an endpoint's windows are set in one place of their own; the rows still show them. */
+    editWindows?: boolean;
+  }>(),
+  { editWindows: true },
+);
 const emit = defineEmits<{
   "update:selected": [models: string[]];
   window: [model: string, text: string];
@@ -468,7 +473,7 @@ watch(filters, entries => {
               <Icon name="refresh" :size="13" />
             </button>
             <button
-              v-if="chosen.has(entry.id)"
+              v-if="chosen.has(entry.id) && editWindows"
               type="button"
               class="text-button model-row-more"
               :aria-expanded="open.has(entry.id)"
@@ -477,7 +482,7 @@ watch(filters, entries => {
               {{ t(open.has(entry.id) ? "Hide" : "Advanced") }}
             </button>
           </div>
-          <div v-if="chosen.has(entry.id) && open.has(entry.id)" class="model-row-advanced">
+          <div v-if="chosen.has(entry.id) && open.has(entry.id) && editWindows" class="model-row-advanced">
             <label
               >{{ t("Context window")
               }}<input

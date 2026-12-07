@@ -11,7 +11,18 @@ import {
   profileEnvironmentDraftChanged,
 } from "./native-profiles";
 import { environmentRows, newEnvironmentRow, type EnvironmentRow } from "./environment-model";
-import { limitKey, nextLimits, validWindow, windowValue, type KnownWindow, type Limits } from "./model-limits";
+import {
+  environmentLimit,
+  limitKey,
+  nextLimits,
+  smallestWindow,
+  validWindow,
+  windowSourceLabel,
+  windowValue,
+  type KnownWindow,
+  type Limits,
+} from "./model-limits";
+import { compactTokens } from "./context-meter";
 import ModelSelection from "./ModelSelection.vue";
 import EndpointCheck from "./EndpointCheck.vue";
 import { offeredModels } from "./model-choices";
@@ -248,12 +259,15 @@ const sharedLimits = ref<Limits>({});
 /** Claude Code compacts at these windows; undefined while unchanged. */
 const savedCompact = ref(false),
   compactDraft = ref<boolean>();
+/** The host settings' CLAUDE_CODE_AUTO_COMPACT_WINDOW, for a host configuration that sets one. */
+const hostLimit = ref<number>();
 const autoCompact = computed(() => compactDraft.value ?? savedCompact.value);
 const publishedWindows = reactive<Record<string, number | null>>({});
 async function loadLimits(id = editing.value) {
   for (const key of Object.keys(contextDrafts)) delete contextDrafts[key];
   compactDraft.value = undefined;
   savedCompact.value = false;
+  hostLimit.value = undefined;
   try {
     const shared = await request<{ models: Record<string, { context_window: number }> }>("/models/limits");
     sharedLimits.value = Object.fromEntries(
@@ -263,10 +277,11 @@ async function loadLimits(id = editing.value) {
       savedLimits.value = {};
       return;
     }
-    const own = await request<{ models: Record<string, EndpointWindow> }>(
+    const own = await request<{ models: Record<string, EndpointWindow>; host_settings?: number | null }>(
       `/endpoint-profiles/${encodeURIComponent(id)}/context-windows`,
     );
     if (editing.value !== id) return;
+    hostLimit.value = own.host_settings ?? undefined;
     savedLimits.value = Object.fromEntries(
       Object.entries(own.models).map(([model, limit]) => [model, limit.context_window]),
     );
@@ -328,6 +343,31 @@ function addWindow() {
   setWindow(windowModel.value, windowTokens.value);
   windowModel.value = windowTokens.value = "";
   schedule();
+}
+/** Models a window can be set for: the default one, the ones chosen, and the catalog's. */
+const windowChoices = computed(() => [
+  ...new Set(
+    [form.model.trim(), ...chosenModels.value, ...(models.value?.models.map(entry => entry.id) ?? [])].filter(Boolean),
+  ),
+]);
+/** CLAUDE_CODE_AUTO_COMPACT_WINDOW (or a plain context limit) in the endpoint's environment draft, or in the host's settings.json. */
+const setupLimit = computed(() =>
+  client.value.autoCompact
+    ? smallestWindow([
+        { tokens: environmentLimit(environmentDraft.value), source: "environment" },
+        { tokens: hostLimit.value, source: "host_settings" },
+      ])
+    : undefined,
+);
+/** The window a session on this endpoint has for `model`, and where it comes from. */
+function effectiveFor(model: string) {
+  const typed = windowValue(windowText(model));
+  const published = knownWindow(model);
+  return smallestWindow([
+    { tokens: typed, source: "endpoint" },
+    { tokens: setupLimit.value?.tokens, source: setupLimit.value?.source ?? "environment" },
+    { tokens: published?.tokens, source: published?.source === "endpoint" ? "catalog" : "published" },
+  ]);
 }
 /**
  * Where the client reads the window from a variable (Claude Code), make sure
@@ -1473,6 +1513,7 @@ onBeforeUnmount(() => {
                     :window-text="windowText"
                     :placeholder="windowPlaceholder"
                     :known-window="knownWindow"
+                    :edit-windows="false"
                     :probe="backendCapabilities.modelProbe ? probeModels : undefined"
                     :plan="probePlan"
                     @window="setWindow"
@@ -1546,23 +1587,6 @@ onBeforeUnmount(() => {
                     autocomplete="off"
                     spellcheck="false"
                 /></label>
-                <label v-if="form.model.trim() && savedLimits" class="setting-row"
-                  ><span class="setting-label"
-                    ><strong>{{ t("Context window") }}</strong
-                    ><small :class="{ error: !validWindow(windowText(form.model)) }">{{
-                      !validWindow(windowText(form.model))
-                        ? t("A context window is between 1,000 and 100,000,000 tokens.")
-                        : t("tokens, for this model on this endpoint") + " · " + t(client.contextWindow.help)
-                    }}</small></span
-                  ><input
-                    :value="windowText(form.model)"
-                    class="field-mono"
-                    inputmode="numeric"
-                    autocomplete="off"
-                    spellcheck="false"
-                    :placeholder="windowPlaceholder(form.model)"
-                    @input="setWindow(form.model, ($event.target as HTMLInputElement).value)"
-                /></label>
                 <label class="setting-row stack"
                   ><span class="setting-label"
                     ><strong>{{ t("Model aliases") }}</strong
@@ -1614,15 +1638,36 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </template>
-              <div v-else-if="savedLimits" class="setting-row stack">
+              <div v-if="savedLimits" class="setting-row stack">
                 <span class="setting-label"
                   ><strong>{{ t("Context windows") }}</strong
                   ><small>{{
                     t("tokens, for a model on this endpoint") + " · " + t(client.contextWindow.help)
                   }}</small></span
                 >
+                <p v-if="setupLimit" class="setting-note window-setup" role="status">
+                  {{
+                    t("Its environment limits the context to {tokens} ({source}).", {
+                      tokens: compactTokens(setupLimit.tokens),
+                      source: t(windowSourceLabel(setupLimit.source)),
+                    })
+                  }}
+                  {{
+                    t(
+                      "A session uses the smallest of this endpoint's or model's window, its environment and the published window.",
+                    )
+                  }}
+                </p>
                 <div v-for="(tokens, model) in pendingLimits" :key="model" class="window-row">
-                  <code>{{ model }}</code>
+                  <span class="window-model"
+                    ><code>{{ model }}</code
+                    ><small v-if="effectiveFor(String(model))">{{
+                      t("In force: {tokens} ({source})", {
+                        tokens: compactTokens(effectiveFor(String(model))!.tokens),
+                        source: t(windowSourceLabel(effectiveFor(String(model))!.source)),
+                      })
+                    }}</small></span
+                  >
                   <input
                     :value="windowText(String(model))"
                     class="field-mono"
@@ -1649,9 +1694,14 @@ onBeforeUnmount(() => {
                     class="field-mono"
                     autocomplete="off"
                     spellcheck="false"
+                    list="window-model-choices"
                     :placeholder="t('Model ID')"
                     :aria-label="t('Model ID')"
+                    @change="lookPublished(windowModel)"
                   />
+                  <datalist id="window-model-choices">
+                    <option v-for="id in windowChoices" :key="id" :value="id" />
+                  </datalist>
                   <input
                     v-model="windowTokens"
                     class="field-mono"
@@ -1799,6 +1849,25 @@ onBeforeUnmount(() => {
 }
 .window-row code {
   overflow-wrap: anywhere;
+}
+.window-model {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.window-model small {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.window-setup {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--info-soft, var(--sunken));
+  color: var(--ink-soft, var(--muted));
+  font-size: var(--text-xs);
+  line-height: 1.5;
 }
 .preference-switch {
   appearance: none;

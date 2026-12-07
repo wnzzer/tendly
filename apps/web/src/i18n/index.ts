@@ -3380,6 +3380,18 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Type its value; it is kept in Tendly": "输入值，由 Tendly 保存",
   "Secret value for {name}": "{name} 的秘密值",
   "Save secret": "保存秘密值",
+  "Its environment limits the context to {tokens} ({source}).": "上下文上限已被设为 {tokens}（来自{source}）。",
+  "A session uses the smallest of this endpoint's or model's window, its environment and the published window.":
+    "会话按端点或模型的窗口、环境变量和公布值中最小的那个生效。",
+  "In force: {tokens} ({source})": "生效：{tokens}（{source}）",
+  "endpoint setting": "端点设置",
+  "model setting": "模型设置",
+  "environment variable": "环境变量",
+  "host settings.json": "宿主机 settings.json",
+  "endpoint reports": "端点上报",
+  published: "公布值",
+  client: "客户端",
+  "({source})": "（{source}）",
 };
 
 export function normalizeLocale(value: unknown): Locale {

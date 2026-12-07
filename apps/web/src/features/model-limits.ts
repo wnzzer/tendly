@@ -40,3 +40,59 @@ export function nextLimits(saved: Limits, drafts: Record<string, string>): Limit
   const keys = new Set([...Object.keys(saved), ...Object.keys(next)]);
   return [...keys].some(key => saved[key] !== next[key]) ? next : undefined;
 }
+
+/** Where a window in force comes from (server model_limits.rs `Sourced`), and the client's own figure. */
+export type WindowSource =
+  "endpoint" | "model" | "environment" | "host_settings" | "published" | "catalog" | "client" | "yours";
+
+export interface SourcedWindow {
+  tokens: number;
+  source: WindowSource;
+}
+
+/** The smallest of the windows known, with where it came from; undefined when none is. */
+export function smallestWindow(
+  candidates: readonly { tokens?: number | null; source: WindowSource }[],
+): SourcedWindow | undefined {
+  let best: SourcedWindow | undefined;
+  for (const { tokens, source } of candidates)
+    if (typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0 && (!best || tokens < best.tokens))
+      best = { tokens, source };
+  return best;
+}
+
+/** The variables Claude Code reads a context limit from (server model_limits.rs `LIMIT_VARIABLES`). */
+export const LIMIT_VARIABLES = ["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"] as const;
+
+/** The smallest limit an environment draft sets by a plain number. */
+export function environmentLimit(rows: readonly { name: string; kind: string; value: string }[]): number | undefined {
+  return smallestWindow(
+    rows
+      .filter(row => row.kind === "literal" && (LIMIT_VARIABLES as readonly string[]).includes(row.name.trim()))
+      .map(row => ({
+        tokens: /^\d+$/.test(row.value.trim()) ? Number(row.value.trim()) : undefined,
+        source: "environment",
+      })),
+  )?.tokens;
+}
+
+/** How a source is named beside a window, untranslated (an i18n key). */
+export function windowSourceLabel(source: WindowSource | string | null | undefined): string {
+  switch (source) {
+    case "endpoint":
+      return "endpoint setting";
+    case "model":
+    case "yours":
+      return "model setting";
+    case "environment":
+      return "environment variable";
+    case "host_settings":
+      return "host settings.json";
+    case "catalog":
+      return "endpoint reports";
+    case "published":
+      return "published";
+    default:
+      return "client";
+  }
+}

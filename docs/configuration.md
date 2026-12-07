@@ -130,6 +130,8 @@ Each endpoint in the list has a switch; an open endpoint shows the same switch a
 
 Deleting an endpoint still asks first in the window, and so does `tendly_endpoint delete`; disable one you may want back instead.
 
+![A disabled host-configuration endpoint: the list switch and badge, and its reason and end in its settings](assets/endpoint-management.png)
+
 ### Environment variables
 
 An endpoint's variables are given to every session started on it afterwards (see [Advanced environment configuration](#advanced-environment-configuration) for the rules): set a value, remove the entry, or **Unset** a variable the session would otherwise inherit. A secret reference shows only whether it is **Set** or **Not set**; its value is typed in that row and goes straight to Tendly's key store, and is never shown again. REST: `PATCH /api/endpoint-profiles/{id}` with `environment`.
@@ -142,23 +144,33 @@ For example, to have Claude Code compact at 400k tokens on one Claude endpoint, 
 
 Agents cannot write secrets: a key, a token or a secret reference is refused, and so is changing or removing a variable that holds one.
 
+![Endpoint environment variables: a value, an Unset, and a secret shown only as set](assets/endpoint-environment.png)
+
 ![An agent's tendly_endpoint change waiting for approval in the window](assets/endpoint-agent-confirm.png)
 
 ### Context windows by endpoint and model
 
-Under **Advanced**, the default model's **Context window** and each chosen model's window are set for that endpoint alone; a host configuration lists its windows by model ID, with a row to add one. Such a window:
+Every endpoint has the same **Context windows** list under **Advanced**, whether it is an endpoint of your own, an imported host configuration or an official account: a row per model with its window, a row to add one (the default model, the chosen ones and the catalog's are offered), and for Claude Code **Compact at the window**. The model list no longer has a second place to set a window. Agents set the same windows through `tendly_endpoint update` with `context_windows`.
 
-- counts a session's context on that endpoint in the panel, ahead of a window set for the model on every endpoint and the published one;
+A window set there:
+
 - reaches the client as the window it has (Claude Code: `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; Codex: `model_context_window`; Pi: the model's `contextWindow`);
-- cannot exceed the model's own window, as the endpoint's catalog last reported it or as published, so a 200k model is never raised beyond 200k.
+- cannot exceed the model's own window, as the endpoint's catalog last reported it or as published, so a 200k model is never raised beyond 200k;
+- for an endpoint that names no model (a host configuration), applies to the model its catalog reports as its default, once that list has been read, or to the model a session picks.
 
-For Claude Code, **Compact at the window** also sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to that window at launch; an explicit environment value for it wins. Nothing is set by default: an endpoint with no window keeps the client's own behavior. REST: `GET`/`PUT /api/endpoint-profiles/{id}/context-windows` with `{"models": {"<model id>": {"context_window": 180000, "auto_compact": true}}}` (an empty `models` removes them all); `GET /api/models/context?model=…&endpoint=…` answers with that endpoint's window. These are kept in `<state>/model-limits.json` beside the per-model windows, which `PUT /api/models/limits` replaces without touching an endpoint's own.
+For Claude Code, **Compact at the window** also sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to that window at launch; an explicit environment value for it wins. Nothing is set by default: an endpoint with no window keeps the client's own behavior.
 
-![A disabled host-configuration endpoint: the list switch and badge, and its reason and end in its settings](assets/endpoint-management.png)
+**The window in force.** A Claude Code session's context limit can also come from its environment: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (or `CLAUDE_CODE_MAX_CONTEXT_TOKENS`) set to a number in the endpoint's or session's variables, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in the `env` of a host configuration's `settings.json` (Tendly reads that one key and nothing else from the file). The session pane measures the context against the smallest of the endpoint or model window, that environment limit and the published window, and names where it came from: `63k/150k (host settings.json)`. With none of these set, the client's own figure stands as before. The endpoint's settings show the same: the environment limit, and per model the window in force with its source.
 
-![An endpoint's own context window, with Claude Code compacting at it](assets/endpoint-context-window.png)
+Before this, the pane used a window you set for the model, else the client's own report, else the published one, and did not see any environment variable or `settings.json`.
 
-![Endpoint environment variables: a value, an Unset, and a secret shown only as set](assets/endpoint-environment.png)
+REST: `GET`/`PUT /api/endpoint-profiles/{id}/context-windows` with `{"models": {"<model id>": {"context_window": 180000, "auto_compact": true}}}` (an empty `models` removes them all; the answer also carries `host_settings`, that one key's value). `GET /api/models/context?model=…&session=…` (or `&endpoint=…`) answers with `context_window` and `source` (`endpoint`, `model`, `environment`, `host_settings` or `published`), beside `configured`, `environment` and `published`. Windows are kept in `<state>/model-limits.json` beside the per-model windows, which `PUT /api/models/limits` replaces without touching an endpoint's own.
+
+![The context windows list on a host-configuration endpoint, with the host's settings.json limit and the window in force](assets/endpoint-context-window.png)
+
+![The same list on an endpoint of your own](assets/endpoint-context-window-regular.png)
+
+![A session on a host-configuration endpoint measured against the 150k its settings.json sets, though Claude Code reports 1M](assets/session-context-in-force.png)
 
 ## Advanced environment configuration
 
