@@ -21,6 +21,7 @@ import {
   ticketSwitches,
   ticketStatus,
   ticketStatusText,
+  waitingText,
   type ProgressNote,
   type Ticket,
   type TicketConfiguration,
@@ -165,6 +166,7 @@ const notes = computed(() => {
     ...new Set(
       [
         ticket.start_error,
+        ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "",
         ticket.stall?.pending_failover ? ticket.stall.reason : "",
         ticket.stall?.pending_failover ? ticket.blocked : "",
         need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)

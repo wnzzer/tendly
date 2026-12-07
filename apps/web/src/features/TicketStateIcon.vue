@@ -29,7 +29,8 @@ const label = computed(() => `${providerLabel(props.ticket.provider)} · ${t(bad
     :style="{ '--ts-size': `${size}px` }"
     ><ProviderIcon :provider="ticket.provider" :size="size" /><span class="ts-badge" aria-hidden="true"
       ><svg viewBox="0 0 10 10">
-        <path v-if="badge.kind === 'waiting'" d="M5 2.4v3M5 7.4v.2" />
+        <path v-if="badge.kind === 'lined'" d="M5 2.9V5l1.4.9" />
+        <path v-else-if="badge.kind === 'waiting'" d="M5 2.4v3M5 7.4v.2" />
         <path v-else-if="badge.kind === 'idle'" d="M4 3.4v3.2m2-3.2v3.2" />
         <path v-else-if="badge.kind === 'failed'" d="m3.3 3.3 3.4 3.4M6.7 3.3 3.3 6.7" />
         <path v-else-if="badge.kind === 'blocked'" d="M2.9 5h4.2" />
@@ -55,6 +56,7 @@ const label = computed(() => `${providerLabel(props.ticket.provider)} · ${t(bad
 .ticket-state.cancelled > :deep(.provider-glyph),
 .ticket-state.delivered > :deep(.provider-glyph),
 .ticket-state.queued > :deep(.provider-glyph),
+.ticket-state.lined > :deep(.provider-glyph),
 .ticket-state.draft > :deep(.provider-glyph) {
   opacity: 0.55;
 }
@@ -83,11 +85,15 @@ const label = computed(() => `${providerLabel(props.ticket.provider)} · ${t(bad
 }
 /* Queued and draft: an empty ring, dashed while it is only a plan. */
 .queued .ts-badge,
+.lined .ts-badge,
 .draft .ts-badge {
   background: var(--badge-ground, var(--surface));
   box-shadow:
     0 0 0 1.5px var(--badge-ground, var(--surface)),
     inset 0 0 0 1.5px var(--faint);
+}
+.lined .ts-badge {
+  color: var(--muted);
 }
 .draft .ts-badge {
   box-shadow: 0 0 0 1.5px var(--badge-ground, var(--surface));

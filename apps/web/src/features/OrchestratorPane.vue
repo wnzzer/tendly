@@ -85,6 +85,7 @@ import {
   ticketOrder,
   ticketBranches,
   ticketNote,
+  waitingText,
   ticketStatus,
   ticketStatusBrief,
   ticketSwitches,
@@ -863,6 +864,7 @@ function rowHint(ticket: Ticket) {
     cancelledNote(ticket) ||
     ticket.held_endpoint?.reason ||
     oneLine(ticket.start_error || (ticket.stall?.kind === "no_progress" ? t(ticket.stall.reason) : need?.text)) ||
+    (ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "") ||
     automaticSwitchNote(ticket) ||
     afterOf(ticket)
   );

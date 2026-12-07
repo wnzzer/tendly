@@ -26,6 +26,7 @@ import {
   swapDestinations,
   requirementCancellable,
   ticketNote,
+  waitingText,
   ticketStatus,
   ticketStatusBrief,
   ticketStatusText,
@@ -679,7 +680,12 @@ test("each state's row offers one main action that follows it, and a short menu 
     ["could not start", ticket("A", "queued", { start_error: "boom" }), "retry", ["swap", "cancel"]],
     ["endpoint unavailable", ticket("A", "queued", { blocked: "no key" }), "swap", ["retry", "cancel"]],
     ["base unavailable", ticket("A", "queued", { blocked: "bad base", base_error: "bad base" }), "retry", ["cancel"]],
-    ["below the reserve, queued", ticket("A", "queued", { quota_reserve: quota }), "swap", ["cancel"]],
+    [
+      "below the reserve, queued: it only waits",
+      ticket("A", "queued", { quota_reserve: quota, waiting_for: { kind: "quota_reserve", reason: "low" } }),
+      undefined,
+      ["executor", "cancel"],
+    ],
     [
       "below the reserve, running",
       ticket("A", "running", { quota_reserve: quota }),
@@ -792,4 +798,32 @@ test("only a plan to approve or a requirement under way can be cancelled", () =>
     ["draft", "active", "done", "cancelled"].map(status => requirementCancellable({ status })),
     [true, true, false, false],
   );
+});
+
+test("a full endpoint or slot is a place in the queue, not a failure", () => {
+  const t = (source, values = {}) => source.replace(/\{(\w+)\}/g, (_, key) => values[key] ?? "");
+  const waiting_for = {
+    kind: "endpoint_slots",
+    endpoint: "claude code max",
+    used: 3,
+    limit: 3,
+    reason: "claude code max: account concurrency is full (3/3)",
+    position: 2,
+  };
+  const queued = ticket("A", "queued", { waiting_for, quota_reserve: { below_reserve: true, message: "low" } });
+  // Nothing for the person to do, even below the reserve: it starts by itself.
+  assert.equal(ticketAttention(queued), undefined);
+  assert.deepEqual(ticketStatus(queued), { tone: "idle", label: "Queued", waiting: false, running: false });
+  assert.equal(ticketStatusText(queued, t), "Queued · No. 2");
+  assert.equal(waitingText(waiting_for, t), "Waiting for a free slot on claude code max (3/3)");
+  assert.equal(
+    waitingText({ kind: "global_slots", used: 4, limit: 4, reason: "" }, t),
+    "Waiting for a free worker slot (4/4)",
+  );
+  assert.equal(
+    waitingText({ kind: "quota_reserve", endpoint: "codex", reason: "" }, t),
+    "Waiting for codex quota to reset",
+  );
+  // What needs fixing is still a failure, and shown as one.
+  assert.equal(ticketAttention(ticket("B", "queued", { blocked: "Endpoint disabled" })).kind, "held");
 });

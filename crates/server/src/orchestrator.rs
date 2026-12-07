@@ -910,6 +910,14 @@ fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
         .then(|| crate::scheduler::blocked(ticket.id))
         .flatten()
     );
+    // Queued only for a resource (a free slot, quota to come back): a queue
+    // state, not a failure. Never part of `blocked`, `start_error` or the
+    // person's list.
+    view["waiting_for"] = json!(
+        (ticket.stage == TicketStage::Queued || ticket.stall.is_some())
+            .then(|| crate::scheduler::waiting_for(ticket.id))
+            .flatten()
+    );
     view["base_error"] = json!(
         (ticket.stage == TicketStage::Queued)
             .then(|| crate::scheduler::base_error(ticket.id))
@@ -5108,19 +5116,18 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                         let quota_reserve = reserve
                             .as_ref()
                             .is_some_and(|reserve| reserve.below_reserve)
-                            && (ticket.stage == TicketStage::Queued
-                                || (ticket.stage == TicketStage::Running
-                                    && ticket.stall.is_none()
-                                    && !matches!(
-                                        ticket.routing.work_phase,
-                                        Some(
-                                            tendly_domain::WorkPhase::Verification
-                                                | tendly_domain::WorkPhase::WrapUp
-                                        )
+                            && (ticket.stage == TicketStage::Running
+                                && ticket.stall.is_none()
+                                && !matches!(
+                                    ticket.routing.work_phase,
+                                    Some(
+                                        tendly_domain::WorkPhase::Verification
+                                            | tendly_domain::WorkPhase::WrapUp
                                     )
-                                    && ticket
-                                        .session_id
-                                        .is_some_and(|id| crate::agent::live(&state, id))));
+                                )
+                                && ticket
+                                    .session_id
+                                    .is_some_and(|id| crate::agent::live(&state, id)));
                         let start_error = crate::scheduler::start_error(ticket.id).or_else(|| {
                             (ticket.stage == TicketStage::Queued)
                                 .then(|| crate::scheduler::blocked(ticket.id))

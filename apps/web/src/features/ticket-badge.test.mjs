@@ -20,6 +20,11 @@ const kind = changes => {
 test("each stage has its own mark, and only what is under way moves", () => {
   assert.equal(kind({ stage: "draft", session_id: null }), "draft");
   assert.equal(kind({ stage: "queued", session_id: null }), "queued");
+  // Only waiting for a slot: neutral, with clock hands, never the failure mark.
+  assert.equal(
+    kind({ stage: "queued", session_id: null, waiting_for: { kind: "endpoint_slots", reason: "full" } }),
+    "lined",
+  );
   assert.equal(kind({ activity: "starting" }), "starting*");
   assert.equal(kind({ activity: "working" }), "running*");
   assert.equal(kind({ activity: "idle" }), "idle");

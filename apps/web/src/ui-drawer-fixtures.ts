@@ -377,7 +377,38 @@ const usability: Ticket[] = [
       unknown: false,
       message: "哈基米 Pro 剩余 12%，低于 20% 保留线；可改派到其他端点或等额度恢复。",
     },
+    waiting_for: {
+      kind: "quota_reserve",
+      endpoint: "哈基米 Pro",
+      reason: "哈基米 Pro: below its quota reserve",
+      position: 3,
+    },
     acceptance: [cond("全套检查", { kind: "command", run: CHECK })],
+  }),
+  ticket("T-13", "并发满员：等 claude code max 空位", "queued", {
+    endpoint_id: "ep-pro",
+    waiting_for: {
+      kind: "endpoint_slots",
+      endpoint: "claude code max",
+      used: 3,
+      limit: 3,
+      reason: "claude code max: account concurrency is full (3/3)",
+      position: 1,
+    },
+  }),
+  ticket("T-14", "全局槽位满：等空闲 worker 槽位", "queued", {
+    endpoint_id: "ep-pro",
+    waiting_for: {
+      kind: "global_slots",
+      used: 4,
+      limit: 4,
+      reason: "all worker slots are busy (4/4)",
+      position: 2,
+    },
+  }),
+  ticket("T-15", "端点已停用（真正受阻，对照）", "queued", {
+    endpoint_id: "ep-pro",
+    blocked: "claude code max: cannot be used: the endpoint is disabled",
   }),
   ticket("T-7", "合并前回归：抽屉、详情、等你处理三处验收行为一致", "queued", {
     provider: "codex",

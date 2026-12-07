@@ -170,17 +170,25 @@ impl Pool {
         profile: &EndpointProfile,
         limits: &Settings,
         exclude: Option<Uuid>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Waiting> {
         let (used, account_used) = self.count(profile, exclude);
         if let Some(limit) = limits.per_endpoint.get(&profile.id)
             && used >= *limit
         {
-            return Err(format!("endpoint concurrency is full ({used}/{limit})"));
+            return Err(Waiting::slots(
+                "endpoint_slots",
+                format!("endpoint concurrency is full ({used}/{limit})"),
+                used,
+                *limit,
+            ));
         }
         let limit = account_limit(profile, limits);
         if profile.native_config.is_some() && account_used >= limit {
-            return Err(format!(
-                "account concurrency is full ({account_used}/{limit})"
+            return Err(Waiting::slots(
+                "endpoint_slots",
+                format!("account concurrency is full ({account_used}/{limit})"),
+                account_used,
+                limit,
             ));
         }
         Ok(())
@@ -252,6 +260,57 @@ pub(crate) fn worker_client_available(state: &AppState, provider: ProviderKind) 
     crate::clients::resolve(&state.state_dir, &provider).1 != crate::clients::ProgramSource::Missing
 }
 
+/// Why a ticket cannot start on an endpoint now. Only the endpoint's quota
+/// dropping below its reserve is a wait (it ends by itself when the quota
+/// resets); everything else needs someone to act.
+pub(crate) enum Unmet {
+    Blocked(String),
+    Waiting(Waiting),
+}
+
+impl Unmet {
+    fn text(&self) -> &str {
+        match self {
+            Unmet::Blocked(text) => text,
+            Unmet::Waiting(waiting) => &waiting.reason,
+        }
+    }
+}
+
+pub(crate) async fn unmet(
+    state: &AppState,
+    pool: &Pool,
+    profile: &EndpointProfile,
+    limits: &Settings,
+    model: Option<&str>,
+    refresh: bool,
+) -> Result<Option<Unmet>, ApiError> {
+    if let Some(reason) = pool.blocked_by_health(profile) {
+        return Ok(Some(Unmet::Blocked(reason)));
+    }
+    if !worker_client_available(state, profile.provider) {
+        return Ok(Some(Unmet::Blocked(format!(
+            "{} is not installed",
+            profile.provider.label()
+        ))));
+    }
+    let reserve = crate::quota_reserve::assess(state, profile, limits, refresh).await?;
+    let usable = crate::endpoint_usability::for_model(state, profile, model).await?;
+    Ok(usable
+        .0
+        .map(|reason| {
+            Unmet::Blocked(format!(
+                "cannot be used: {}",
+                crate::endpoint_usability::explain(profile, reason)
+            ))
+        })
+        .or_else(|| {
+            reserve
+                .warning()
+                .map(|warning| Unmet::Waiting(Waiting::new("quota_reserve", warning.to_owned())))
+        }))
+}
+
 pub(crate) async fn eligibility(
     state: &AppState,
     pool: &Pool,
@@ -260,26 +319,54 @@ pub(crate) async fn eligibility(
     model: Option<&str>,
     refresh: bool,
 ) -> Result<Option<String>, ApiError> {
-    if let Some(reason) = pool.blocked_by_health(profile) {
-        return Ok(Some(reason));
+    Ok(unmet(state, pool, profile, limits, model, refresh)
+        .await?
+        .map(|unmet| unmet.text().to_owned()))
+}
+
+/// A queued ticket that only waits for a resource: a free slot, or an
+/// endpoint's quota to come back above its reserve. It is queued, not failed;
+/// nobody needs to act and it starts by itself when the resource frees.
+#[derive(Clone, Serialize, Debug, PartialEq)]
+pub struct Waiting {
+    /// `endpoint_slots`, `global_slots`, `requirement_slots`, `native_chat_slots`,
+    /// `switch_slot` or `quota_reserve`.
+    pub kind: &'static str,
+    /// The endpoint it waits on, when it waits on one.
+    pub endpoint: Option<String>,
+    pub used: Option<usize>,
+    pub limit: Option<usize>,
+    /// The same thing in a sentence, as the scheduler words it.
+    pub reason: String,
+    /// Place in the line of waiting tickets, from 1; set by the scheduler pass.
+    pub position: Option<usize>,
+}
+
+impl Waiting {
+    pub(crate) fn new(kind: &'static str, reason: String) -> Self {
+        Self {
+            kind,
+            endpoint: None,
+            used: None,
+            limit: None,
+            reason,
+            position: None,
+        }
     }
-    if !worker_client_available(state, profile.provider) {
-        return Ok(Some(format!(
-            "{} is not installed",
-            profile.provider.label()
-        )));
+
+    pub(crate) fn slots(kind: &'static str, reason: String, used: usize, limit: usize) -> Self {
+        Self {
+            used: Some(used),
+            limit: Some(limit),
+            ..Self::new(kind, reason)
+        }
     }
-    let reserve = crate::quota_reserve::assess(state, profile, limits, refresh).await?;
-    let usable = crate::endpoint_usability::for_model(state, profile, model).await?;
-    Ok(usable
-        .0
-        .map(|reason| {
-            format!(
-                "cannot be used: {}",
-                crate::endpoint_usability::explain(profile, reason)
-            )
-        })
-        .or_else(|| reserve.warning().map(str::to_owned)))
+
+    fn on(mut self, endpoint: &str) -> Self {
+        self.endpoint = Some(endpoint.to_owned());
+        self.reason = format!("{endpoint}: {}", self.reason);
+        self
+    }
 }
 
 /// Plan order is authoritative. Inferred candidates prefer the planned client
@@ -374,6 +461,9 @@ pub(crate) struct Selection {
     pub(crate) profile: Option<EndpointProfile>,
     pub(crate) reason: String,
     pub(crate) has_alternatives: bool,
+    /// Set when no endpoint was chosen only because one has to free up: the
+    /// ticket waits in the queue. Unset when something needs fixing.
+    pub(crate) waiting: Option<Waiting>,
 }
 
 pub(crate) async fn select(
@@ -386,6 +476,7 @@ pub(crate) async fn select(
 ) -> Result<Selection, ApiError> {
     let candidates = candidates(ticket, pool, preferred);
     let mut reasons = Vec::new();
+    let mut waiting: Option<Waiting> = None;
     let mut has_alternatives = false;
     for id in candidates {
         if Some(id) == exclude {
@@ -399,17 +490,26 @@ pub(crate) async fn select(
         let model = (Some(id) == ticket.endpoint_id)
             .then_some(ticket.model.as_deref())
             .flatten();
-        let reason = match pool.capacity(profile, limits, Some(ticket.id)) {
-            Err(reason) => Some(reason),
-            Ok(()) => eligibility(state, pool, profile, limits, model, true).await?,
+        let unmet = match pool.capacity(profile, limits, Some(ticket.id)) {
+            Err(wait) => Some(Unmet::Waiting(wait)),
+            Ok(()) => unmet(state, pool, profile, limits, model, true).await?,
         };
-        if let Some(reason) = reason {
-            reasons.push(format!("{}: {reason}", profile.name));
+        if let Some(unmet) = unmet {
+            match unmet {
+                Unmet::Waiting(wait) => {
+                    let wait = wait.on(&profile.name);
+                    reasons.push(wait.reason.clone());
+                    // The first endpoint it waits on is the one it queues for.
+                    waiting.get_or_insert(wait);
+                }
+                Unmet::Blocked(reason) => reasons.push(format!("{}: {reason}", profile.name)),
+            }
         } else {
             return Ok(Selection {
                 profile: Some(profile.clone()),
                 reason: reasons.into_iter().next().unwrap_or_default(),
                 has_alternatives,
+                waiting: None,
             });
         }
     }
@@ -425,5 +525,6 @@ pub(crate) async fn select(
             reasons.join("\n")
         },
         has_alternatives,
+        waiting,
     })
 }

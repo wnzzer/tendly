@@ -6693,12 +6693,23 @@ async fn dispatch_uses_ordered_fallbacks_when_the_primary_reaches_its_worker_lim
     assert_eq!(tickets[1]["dispatch_switch"]["endpoint_id"], spare["id"]);
     assert_eq!(tickets[1]["fallback_options"][0]["id"], last["id"]);
     assert_eq!(tickets[2]["stage"], "queued");
+    // A full endpoint is a place in the queue, not a failure: no `blocked`,
+    // no start error, and the reason names what it waits for.
+    assert_eq!(tickets[2]["blocked"], Value::Null, "{view}");
+    assert_eq!(tickets[2]["start_error"], Value::Null, "{view}");
+    let waiting_for = &tickets[2]["waiting_for"];
+    assert_eq!(waiting_for["kind"], "endpoint_slots", "{view}");
+    assert_eq!(waiting_for["position"], 1, "{view}");
     assert!(
-        tickets[2]["blocked"]
+        waiting_for["reason"]
             .as_str()
             .unwrap()
-            .contains("concurrency")
+            .contains("concurrency is full"),
+        "{view}"
     );
+    assert_eq!(waiting_for["limit"].as_u64(), waiting_for["used"].as_u64());
+    // The ticket that runs, or one that is not queued, waits for nothing.
+    assert_eq!(tickets[0]["waiting_for"], Value::Null, "{view}");
     let (_, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
     let load = settings["endpoint_load"]
         .as_array()
