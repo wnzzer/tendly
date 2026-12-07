@@ -28,12 +28,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}/configuration", patch(configuration))
 }
 
-/// For the agent tools (agent_sessions.rs): start a session's conversation.
-pub(crate) async fn open(state: &AppState, id: SessionId) -> Result<()> {
-    open_conversation(State(state.clone()), Path(id))
-        .await
-        .map(|_| ())
-}
 /// For the agent tools: send a message, exactly as the composer does.
 pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Result<()> {
     let input = MessageInput {

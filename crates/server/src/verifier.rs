@@ -1,21 +1,14 @@
-//! The verifier: a session that judges a ticket's acceptance where judgment
-//! is needed, and nowhere else (docs/super-agent.md).
+//! The reviewer: a session that judges a ticket's `review` condition
+//! (docs/super-agent.md). Once the worker reports ready, the read-only
+//! reviewer reads the branch's diff against its base, the task and its
+//! conditions, and says `pass` or `blocking` with the problems. Unavailable
+//! reviews remain pending.
 //!
-//! - A `review` condition: once the worker reports ready, the read-only reviewer reads
-//!   the branch's diff against its base, the task and its conditions, and
-//!   says `pass` or `blocking` with the problems. Unavailable reviews remain pending.
-//! - A failed `command`: the verifier triages it. An environment problem it
-//!   may fix in the worktree without touching the code, then ask Tendly to
-//!   run the command again, at most [`MAX_RERUNS`] times a round, optionally
-//!   as an equivalent wrapped command recorded on the condition. A real
-//!   failure goes to the brain with its analysis.
-//!
-//! Whether a command passed is never the verifier's to say: Tendly runs it
-//! and reads its exit code, the first time and every rerun.
+//! A failed `command` is not judged here: Tendly reads its exit code, and a
+//! failure goes to the brain with what it printed.
 //!
 //! The reviewer works in the worker's checkout as its child session. It prefers
 //! another client and can fall back to another endpoint on the same client.
-//! Failed command triage uses a separate session that can prepare the environment.
 
 use crate::agent::{Caller, text, tool};
 use crate::orchestrator::CHANGES;
@@ -33,30 +26,16 @@ use tendly_domain::{
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-/// Reruns the verifier may ask for on one condition in one round.
-pub const MAX_RERUNS: u8 = 2;
 const SUMMARY_LIMIT: usize = 1_000;
 const ISSUES_LIMIT: usize = 50;
 const ISSUE_LIMIT: usize = 2_000;
-const COMMAND_LIMIT: usize = 2_000;
 
-/// Messages for verifiers that were busy when the job came, sent when idle.
-static QUEUE: Mutex<Option<HashMap<SessionId, Vec<String>>>> = Mutex::new(None);
 /// What the checkout looked like when a job was handed out, by ticket and
 /// condition: a verdict on code that changed meanwhile is refused.
 mod repair;
 pub(crate) use repair::{preserve_after_delivery, worker_reported};
 
 static SNAPSHOTS: Mutex<Option<HashMap<(TicketId, usize), u64>>> = Mutex::new(None);
-
-fn queue<T>(use_it: impl FnOnce(&mut HashMap<SessionId, Vec<String>>) -> T) -> T {
-    use_it(
-        QUEUE
-            .lock()
-            .expect("verifier queue")
-            .get_or_insert_with(HashMap::new),
-    )
-}
 
 fn snapshots<T>(use_it: impl FnOnce(&mut HashMap<(TicketId, usize), u64>) -> T) -> T {
     use_it(
@@ -70,114 +49,21 @@ fn snapshots<T>(use_it: impl FnOnce(&mut HashMap<(TicketId, usize), u64>) -> T) 
 pub fn tool_definition() -> Value {
     tool(
         "tendly_verdict",
-        "Give your conclusion on one acceptance condition of the ticket you verify: a review's pass or blocking, or a failed command's triage (environment, with a rerun Tendly performs, or real_failure). You cannot pass a command.",
+        "Give your review's conclusion on one acceptance condition of the ticket you verify: pass, or blocking with the problems.",
         json!({
             "type": "object",
             "properties": {
                 "condition": { "type": "integer", "minimum": 0, "description": "The condition's number, as the job message gives it." },
-                "review_round": { "type": "string", "description": "For a code review, copy the review_round UUID from the current job message. Omit for command triage." },
-                "verdict": { "type": "string", "enum": ["pass", "blocking", "environment", "real_failure"], "description": "pass or blocking for a review; environment or real_failure for a failed command." },
+                "review_round": { "type": "string", "description": "Copy the review_round UUID from the current job message." },
+                "verdict": { "type": "string", "enum": ["pass", "blocking"] },
                 "summary": { "type": "string", "description": "A sentence or two: what you found." },
                 "suggestions": { "type": "array", "items": { "type": "string" }, "description": "Non-blocking review findings." },
-                "issues": { "type": "array", "items": { "type": "string" }, "description": "With blocking: each problem, with file and line where you can." },
-                "rerun": { "type": "boolean", "description": "With environment: have Tendly run the command again (default true)." },
-                "command": { "type": "string", "description": "With environment: an equivalent command to run instead, the original with a wrapper before it (corepack, npx, env NAME=value, uv run, poetry run, bundle exec, mise exec --)." }
+                "issues": { "type": "array", "items": { "type": "string" }, "description": "With blocking: each problem, with file and line where you can." }
             },
             "required": ["condition", "verdict", "summary"],
             "additionalProperties": false
         }),
     )
-}
-
-// ---------------------------------------------------------------------------
-// Choosing where the verifier runs.
-
-/// What is left on an endpoint, as far as Tendly knows: `None` when it is
-/// known to be empty; otherwise whether that is known, and how much.
-async fn room(
-    state: &AppState,
-    profile: &tendly_domain::EndpointProfile,
-    accounts: &[crate::accounts::AccountView],
-) -> Option<(bool, f64)> {
-    if let Some(account) = accounts
-        .iter()
-        .find(|account| account.profile_id == profile.id)
-        .filter(|account| crate::accounts::quota_figures_fresh(account))
-    {
-        let left = crate::accounts::quota_windows(account)
-            .into_iter()
-            .map(|window| window.remaining_percent)
-            .reduce(f64::min);
-        if let Some(left) = left {
-            return (left > 0.0).then_some((true, left));
-        }
-    }
-    if let Ok(Some(value)) = crate::balances::last_value(state, profile.id).await {
-        return (value > 0.0).then_some((true, value));
-    }
-    Some((false, 0.0))
-}
-
-/// The client and endpoint for command triage: another client than
-/// the worker's, the first in the interface's order with an endpoint that has
-/// room, the endpoint with the most left (the last-used endpoint among equals).
-async fn choose_triage(
-    state: &AppState,
-    worker: ProviderKind,
-) -> Result<(ProviderKind, uuid::Uuid), String> {
-    let profiles = db(state, |store| store.list_endpoint_profiles())
-        .await
-        .map_err(|error| error.message)?;
-    let accounts = crate::accounts::list(axum::extract::State(state.clone()))
-        .await
-        .map(|axum::Json(accounts)| accounts)
-        .unwrap_or_default();
-    let preferences = crate::preferences::load(state).await.ok();
-    let mut empty = Vec::new();
-    for provider in ProviderKind::AGENTS.into_iter().filter(|p| *p != worker) {
-        let preferred = preferences
-            .as_ref()
-            .and_then(|preferences| preferences.for_provider(&provider))
-            .and_then(|preference| preference.last_endpoint_profile_id);
-        let mut best: Option<((bool, i64, bool), uuid::Uuid)> = None;
-        for profile in profiles.iter().filter(|p| p.provider == provider) {
-            if crate::stall::held(profile.id).is_some() {
-                empty.push(format!("{} ({})", profile.name, provider.label()));
-                continue;
-            }
-            if !crate::endpoint_usability::of(state, profile)
-                .await
-                .is_ok_and(crate::endpoint_usability::Usability::usable)
-            {
-                empty.push(format!("{} ({})", profile.name, provider.label()));
-                continue;
-            }
-            let Some((known, left)) = room(state, profile, &accounts).await else {
-                empty.push(format!("{} ({})", profile.name, provider.label()));
-                continue;
-            };
-            // Known room first, then the most left, then the last-used endpoint.
-            let score = (known, (left * 1000.0) as i64, preferred == Some(profile.id));
-            if best.as_ref().is_none_or(|(top, _)| score > *top) {
-                best = Some((score, profile.id));
-            }
-        }
-        if let Some((_, id)) = best {
-            return Ok((provider, id));
-        }
-    }
-    Err(if empty.is_empty() {
-        format!(
-            "no client other than {} has an endpoint profile; add one in Settings → Endpoint profiles",
-            worker.label()
-        )
-    } else {
-        format!(
-            "every endpoint of a client other than {} is paused or out of balance or quota: {}",
-            worker.label(),
-            empty.join(", ")
-        )
-    })
 }
 
 const REVIEW_RETRY_DELAY: TimeDelta = TimeDelta::seconds(30);
@@ -256,29 +142,6 @@ async fn worker_of(state: &AppState, ticket: &Ticket) -> Result<Session, String>
         .await
         .map_err(|error| error.message)?
         .ok_or_else(|| "the ticket's worker session is gone".to_owned())
-}
-
-/// Hand a job to the ticket's verifier, starting one when it has none.
-async fn hand(state: &AppState, ticket: &Ticket, job: String) -> Result<SessionId, String> {
-    if let Some(verifier) = session_of(state, ticket, AgentRole::Verifier).await {
-        send(state, verifier, job).await;
-        return Ok(verifier);
-    }
-    let worker = worker_of(state, ticket).await?;
-    check_disk(state, ticket, &worker)
-        .await
-        .map_err(str::to_owned)?;
-    let endpoint = choose_triage(state, worker.provider).await?;
-    launch(
-        state,
-        ticket,
-        &worker,
-        endpoint,
-        AgentRole::Verifier,
-        job,
-        None,
-    )
-    .await
 }
 
 async fn check_disk(
@@ -364,78 +227,6 @@ async fn launch(
         .as_str()
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| "a started verifier without an id".to_owned())
-}
-
-/// Send now when the verifier is idle; otherwise when it next is.
-async fn send(state: &AppState, verifier: SessionId, job: String) {
-    queue(|all| all.entry(verifier).or_default().push(job));
-    deliver_to(state, verifier).await;
-}
-
-async fn deliver_to(state: &AppState, verifier: SessionId) {
-    if !crate::agent::live(state, verifier) {
-        let ticket = db(state, move |store| {
-            let Some(worker) = store.agent_parent(verifier)? else {
-                return Ok(None);
-            };
-            store.ticket_of_session(worker)
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(ticket) = ticket.filter(|t| t.stage == TicketStage::Review) else {
-            queue(|all| all.remove(&verifier));
-            return;
-        };
-        let Ok(worker) = worker_of(state, &ticket).await else {
-            return;
-        };
-        if check_disk(state, &ticket, &worker).await.is_err() {
-            return;
-        }
-        if let Err(error) = crate::conversations::open(state, verifier).await {
-            tracing::warn!(session = %verifier, "could not start the verifier: {}", error.message);
-            return;
-        }
-    }
-    if !state.chats.get(verifier).is_some_and(|chat| chat.idle()) {
-        return;
-    }
-    let Some(jobs) = queue(|all| all.remove(&verifier)) else {
-        return;
-    };
-    if jobs.is_empty() {
-        return;
-    }
-    let message = jobs.join("\n\n---\n\n");
-    if let Err(error) = crate::conversations::say(state, verifier, message).await {
-        if error.status != axum::http::StatusCode::CONFLICT {
-            tracing::warn!(session = %verifier, "could not hand the verifier its job: {}", error.message);
-        }
-        queue(|all| {
-            let pending = all.entry(verifier).or_default();
-            let mut jobs = jobs;
-            jobs.append(pending);
-            *pending = jobs;
-        });
-    }
-}
-
-/// From the scheduler's pass: jobs that waited for their verifier.
-pub async fn deliver(state: &AppState) {
-    let waiting: Vec<SessionId> = queue(|all| {
-        all.retain(|_, jobs| !jobs.is_empty());
-        all.keys().copied().collect()
-    });
-    let paused = crate::scheduler::dispatch_paused(state);
-    for verifier in waiting {
-        // A stopped verifier is not reopened on Tendly's own while paused.
-        if paused && !crate::agent::live(state, verifier) {
-            crate::scheduler::held_start(verifier, "verifier");
-            continue;
-        }
-        deliver_to(state, verifier).await;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -807,23 +598,6 @@ fn review_job(
     )
 }
 
-fn triage_job(ticket: &Ticket, index: usize) -> String {
-    let condition = &ticket.acceptance[index];
-    let AcceptanceCheck::Command { run } = &condition.check else {
-        return String::new();
-    };
-    let ran = condition.run_as.as_deref().unwrap_or(run);
-    let left = MAX_RERUNS.saturating_sub(condition.reruns);
-    format!(
-        "Triage a failed command on ticket {key}: {title}\n\nCondition [{index}] {label}: Tendly ran `{ran}` in this directory, in the worker's environment, and it failed.\nWhat it printed last:\n{output}\n\nIs this the environment (a tool not on PATH, dependencies not installed, a missing cache or build output) or a real failure of the work? For the environment: prepare it here without changing the code or committing, then call tendly_verdict with condition {index}, verdict environment (and a wrapped equivalent as command if the original cannot work as written); Tendly runs it again and reads the exit code. Reruns left this round: {left}. {scratch} For a real failure: tendly_verdict with verdict real_failure and your analysis.",
-        key = ticket.key,
-        title = ticket.title,
-        label = condition.label,
-        scratch = crate::disk::SCRATCH_INSTRUCTION,
-        output = condition.output.as_deref().unwrap_or("(nothing)"),
-    )
-}
-
 async fn tell_brain(
     state: &AppState,
     ticket: &Ticket,
@@ -981,11 +755,6 @@ fn legacy_skipped(condition: &Acceptance) -> bool {
             || (!condition.met
                 && condition.status == AcceptanceStatus::Failed
                 && condition.output.as_deref() == Some("Skipped: no eligible reviewer endpoint")))
-}
-
-/// Whether jobs wait for this verifier's next idle moment.
-pub(crate) fn has_jobs(verifier: SessionId) -> bool {
-    queue(|all| all.get(&verifier).is_some_and(|jobs| !jobs.is_empty()))
 }
 
 /// Whether a ticket's review has nothing left for its reviewer or verifier:
@@ -1714,131 +1483,8 @@ async fn record_review(
     Ok(())
 }
 
-/// Commands of a ticket failed: hand them to its verifier to triage. Returns
-/// what it could not take, for the caller to report as it stands.
-pub async fn triage(
-    state: &AppState,
-    ticket_id: TicketId,
-    indices: &[usize],
-) -> Vec<crate::scheduler::FailedCheckItem> {
-    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
-        return Vec::new();
-    };
-    let indices: Vec<usize> = indices
-        .iter()
-        .copied()
-        .filter(|index| {
-            ticket.acceptance.get(*index).is_some_and(|c| {
-                matches!(c.check, AcceptanceCheck::Command { .. })
-                    && !c.met
-                    && !c.manual
-                    && c.status == AcceptanceStatus::Failed
-            })
-        })
-        .collect();
-    if indices.is_empty() {
-        return Vec::new();
-    }
-    let job = indices
-        .iter()
-        .map(|index| triage_job(&ticket, *index))
-        .collect::<Vec<_>>()
-        .join("\n\n---\n\n");
-    remember(state, &ticket, &indices).await;
-    match hand(state, &ticket, job).await {
-        Ok(_) => Vec::new(),
-        Err(reason) => indices
-            .iter()
-            .map(|index| {
-                let mut item = crate::orchestrator::failed_item(&ticket.acceptance[*index]);
-                item.analysis = Some(format!("No verifier could triage this: {reason}."));
-                item
-            })
-            .collect(),
-    }
-}
-
-/// A rerun the verifier asked for failed again: back to it while reruns are
-/// left. An exhausted environment failure stays visible on the condition.
-pub async fn rerun_failed(state: &AppState, ticket_id: TicketId, index: usize) {
-    let Ok(Some(ticket)) = db(state, move |store| store.ticket(ticket_id)).await else {
-        return;
-    };
-    let Some(condition) = ticket.acceptance.get(index) else {
-        return;
-    };
-    if condition.reruns < MAX_RERUNS {
-        remember(state, &ticket, &[index]).await;
-        let job = format!(
-            "The rerun you asked for failed again.\n\n{}",
-            triage_job(&ticket, index)
-        );
-        let _ = hand(state, &ticket, job).await;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The tool.
-
-/// An equivalent command is the original with a wrapper before it, and
-/// nothing else: a wrapper that only changes how the command is found or
-/// with what variables, never whether its exit code counts.
-fn equivalent(original: &str, proposed: &str) -> Result<String, ApiError> {
-    let (original, proposed) = (original.trim(), proposed.trim());
-    let refuse = |why: &str| {
-        Err(ApiError::bad(format!(
-            "command must be `{original}` with a wrapper before it (corepack, npx, env NAME=value, uv run, poetry run, pipenv run, bundle exec, mise exec --): {why}"
-        )))
-    };
-    if proposed.len() > COMMAND_LIMIT {
-        return refuse("it is too long");
-    }
-    let Some(prefix) = proposed.strip_suffix(original) else {
-        return refuse("it does not end with the original command");
-    };
-    if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
-        return refuse("the wrapper must be separated from the command by a space");
-    }
-    let mut words: Vec<&str> = prefix.split_whitespace().collect();
-    if words.is_empty() {
-        return refuse("there is no wrapper");
-    }
-    let safe = |word: &str| {
-        !word.is_empty()
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_-./:@=+,%".contains(c))
-    };
-    if !words.iter().all(|word| safe(word)) {
-        return refuse("the wrapper may hold no quotes, expansions or shell operators");
-    }
-    if words.first() == Some(&"env") {
-        words.remove(0);
-    }
-    while words.first().is_some_and(|word| {
-        word.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    }) {
-        words.remove(0);
-    }
-    let rest = words.join(" ");
-    let wrappers = [
-        "",
-        "corepack",
-        "npx",
-        "npx --yes",
-        "uv run",
-        "poetry run",
-        "pipenv run",
-        "bundle exec",
-        "mise exec --",
-    ];
-    if !wrappers.contains(&rest.as_str()) {
-        return refuse(&format!("`{rest}` is not a wrapper Tendly accepts"));
-    }
-    Ok(proposed.to_owned())
-}
 
 fn issue_list(arguments: &Value, field: &str) -> Result<Vec<String>, ApiError> {
     let Some(list) = arguments.get(field) else {
@@ -1916,7 +1562,7 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         return Err(ApiError::bad("Only a verifier session can give a verdict"));
     };
     let role = db(state, move |store| store.session_role(me)).await?;
-    if !matches!(role, Some(AgentRole::Verifier | AgentRole::Reviewer)) {
+    if role != Some(AgentRole::Reviewer) {
         return Err(ApiError::bad("Only a verifier session can give a verdict"));
     }
     let worker = db(state, move |store| store.agent_parent(me))
@@ -1932,9 +1578,7 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         as usize;
     let verdict = text(arguments, "verdict")
         .and_then(Verdict::parse)
-        .ok_or_else(|| {
-            ApiError::bad("verdict must be pass, blocking, environment or real_failure")
-        })?;
+        .ok_or_else(|| ApiError::bad("verdict must be pass or blocking"))?;
     let summary = text(arguments, "summary")
         .map(str::trim)
         .filter(|summary| !summary.is_empty())
@@ -1946,49 +1590,21 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     }
     let issues = issue_list(arguments, "issues")?;
     let suggestions = issue_list(arguments, "suggestions")?;
-    let rerun = arguments
-        .get("rerun")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let command = text(arguments, "command");
 
     let condition = ticket
         .acceptance
         .get(index)
         .ok_or_else(|| ApiError::missing("Condition"))?;
-    if role == Some(AgentRole::Reviewer) && condition.check != AcceptanceCheck::Review {
+    if condition.check != AcceptanceCheck::Review {
         return Err(ApiError::bad(
             "A reviewer can only judge a review condition",
         ));
     }
-    let review = condition.check == AcceptanceCheck::Review;
-    if review && role != Some(AgentRole::Reviewer) {
-        return Err(ApiError::conflict(
-            "This review is assigned to another session",
-        ));
-    }
-    match (&condition.check, verdict) {
-        (AcceptanceCheck::Review, Verdict::Pass | Verdict::Blocking) => {}
-        (AcceptanceCheck::Review, _) => {
-            return Err(ApiError::bad("A review's verdict is pass or blocking"));
-        }
-        (AcceptanceCheck::Command { .. }, Verdict::Pass | Verdict::Blocking) => {
-            return Err(ApiError::bad(
-                "Only Tendly decides whether a command passes: it runs the command and reads its exit code. Give environment (Tendly runs it again) or real_failure.",
-            ));
-        }
-        (AcceptanceCheck::Command { .. }, _) => {}
-        _ => {
-            return Err(ApiError::bad(
-                "Only review and failed command conditions are yours to judge",
-            ));
-        }
+    if !matches!(verdict, Verdict::Pass | Verdict::Blocking) {
+        return Err(ApiError::bad("A review's verdict is pass or blocking"));
     }
     if verdict == Verdict::Blocking && issues.is_empty() {
         return Err(ApiError::bad("A blocking verdict lists its issues"));
-    }
-    if command.is_some() && verdict != Verdict::Environment {
-        return Err(ApiError::bad("command goes with verdict environment"));
     }
     let round = arguments
         .get("review_round")
@@ -2000,25 +1616,14 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         })
         .transpose()?;
     let ticket_id = ticket.id;
-    if review {
-        // A fast reviewer can call back before dispatch saves Started.
-        ReviewDispatch::wait_until_idle(ticket_id).await;
-        let current = crate::orchestrator::ticket_record(state, ticket_id).await?;
-        validate_verdict_condition(&current, index)?;
-        validate_review_verdict(state, &current, index, me, round).await?;
-    }
-    if matches!(
-        verdict,
-        Verdict::Pass | Verdict::Blocking | Verdict::Environment
-    ) {
-        unchanged(state, &ticket, index).await?;
-    }
+    // A fast reviewer can call back before dispatch saves Started.
+    ReviewDispatch::wait_until_idle(ticket_id).await;
+    let current = crate::orchestrator::ticket_record(state, ticket_id).await?;
+    validate_verdict_condition(&current, index)?;
+    validate_review_verdict(state, &current, index, me, round).await?;
+    unchanged(state, &ticket, index).await?;
     // Dispatch may have changed the assignment while the snapshot ran.
-    let review_dispatch = if review {
-        Some(ReviewDispatch::wait(ticket_id).await)
-    } else {
-        None
-    };
+    let review_dispatch = ReviewDispatch::wait(ticket_id).await;
 
     let mut note = VerifierNote {
         session_id: me,
@@ -2029,17 +1634,14 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         reviewed_head: None,
         at: Utc::now(),
     };
-    let (saved, rerun_now) = {
+    let saved = {
         let _change = CHANGES.lock().await;
         let mut current = crate::orchestrator::ticket_record(state, ticket_id).await?;
         validate_verdict_condition(&current, index)?;
-        if review {
-            validate_review_verdict(state, &current, index, me, round).await?;
-        }
+        validate_review_verdict(state, &current, index, me, round).await?;
         let evidence_only = current.stage == TicketStage::Delivered;
         let condition = &mut current.acceptance[index];
         let now = Utc::now();
-        let mut rerun_now = false;
         match verdict {
             Verdict::Pass => {
                 // Keep the verdict below, but leave acceptance to the requested round.
@@ -2072,41 +1674,16 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
                 }
                 condition.output = Some(output);
             }
-            Verdict::Environment | Verdict::RealFailure => {
-                if condition.met || condition.status != AcceptanceStatus::Failed {
-                    return Err(ApiError::conflict(
-                        "Tendly has not seen this command fail; there is nothing to triage",
-                    ));
-                }
-                if verdict == Verdict::Environment && rerun {
-                    if condition.reruns >= MAX_RERUNS {
-                        return Err(ApiError::conflict(format!(
-                            "No reruns left this round ({MAX_RERUNS}); give real_failure, or rerun false to leave it to the person"
-                        )));
-                    }
-                    if let (Some(proposed), AcceptanceCheck::Command { run }) =
-                        (command, &condition.check)
-                    {
-                        condition.run_as = Some(equivalent(run, proposed)?);
-                    }
-                    condition.reruns += 1;
-                    rerun_now = true;
-                } else if let (Some(proposed), AcceptanceCheck::Command { run }) =
-                    (command, &condition.check)
-                {
-                    condition.run_as = Some(equivalent(run, proposed)?);
-                }
-            }
+            // Refused above: a review is pass or blocking.
+            Verdict::Environment | Verdict::RealFailure => {}
         }
         condition.checked_at = Some(now);
-        if review {
-            let retry = condition.review_retry.get_or_insert_default();
-            note.reviewed_head = retry.active_head.take();
-            retry.reviewed_head.clone_from(&note.reviewed_head);
-            retry.rounds.push(note.clone());
-        }
+        let retry = condition.review_retry.get_or_insert_default();
+        note.reviewed_head = retry.active_head.take();
+        retry.reviewed_head.clone_from(&note.reviewed_head);
+        retry.rounds.push(note.clone());
         condition.verifier = Some(note);
-        if review && let Some(retry) = &mut condition.review_retry {
+        if let Some(retry) = &mut condition.review_retry {
             if evidence_only && !retry.requested {
                 retry.post_delivery = false;
             }
@@ -2117,21 +1694,18 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
                 endpoint.retry_at = None;
             }
         }
-        if evidence_only && review {
+        if evidence_only {
             repair::follow_up(state, &current).await?;
         }
-        let saved = crate::orchestrator::save_ticket(state, current).await?;
-        (saved, rerun_now)
+        crate::orchestrator::save_ticket(state, current).await?
     };
-    if review {
-        if let Some(endpoint) = db(state, move |store| store.get_session(me))
-            .await?
-            .and_then(|session| session.endpoint_profile_id)
-        {
-            crate::endpoint_routing::record(state, endpoint, None, None).await;
-        }
-        snapshots(|all| all.remove(&(ticket_id, index)));
+    if let Some(endpoint) = db(state, move |store| store.get_session(me))
+        .await?
+        .and_then(|session| session.endpoint_profile_id)
+    {
+        crate::endpoint_routing::record(state, endpoint, None, None).await;
     }
+    snapshots(|all| all.remove(&(ticket_id, index)));
     drop(review_dispatch);
     let condition = &saved.acceptance[index];
     let answer = match verdict {
@@ -2149,69 +1723,8 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
             repair::reconcile(state, ticket_id).await?;
             json!({ "recorded": "blocking", "next": "Recorded. Tendly handles the next step." })
         }
-        Verdict::Environment if rerun_now => {
-            if let Err(error) = crate::orchestrator::rerun_command(state, ticket_id, index).await {
-                let _change = CHANGES.lock().await;
-                if let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await
-                    && let Some(condition) = current.acceptance.get_mut(index)
-                {
-                    condition.reruns = condition.reruns.saturating_sub(1);
-                    let _ = crate::orchestrator::save_ticket(state, current).await;
-                }
-                return Err(error);
-            }
-            json!({
-                "recorded": "environment",
-                "rerun": true,
-                "run": condition.run_as.clone().or_else(|| match &condition.check {
-                    AcceptanceCheck::Command { run } => Some(run.clone()),
-                    _ => None,
-                }),
-                "reruns_left": MAX_RERUNS - condition.reruns,
-                "next": "Tendly runs it again and reads its exit code. You hear back only if it fails again; end your turn.",
-            })
-        }
-        Verdict::Environment => {
-            snapshots(|all| all.remove(&(ticket_id, index)));
-            json!({ "recorded": "environment", "next": "Recorded on the acceptance condition for the person." })
-        }
-        Verdict::RealFailure => {
-            snapshots(|all| all.remove(&(ticket_id, index)));
-            tell_brain(
-                state,
-                &saved,
-                vec![crate::orchestrator::failed_item(condition)],
-            )
-            .await;
-            json!({ "recorded": verdict.as_str(), "next": "Recorded; the coordinating session is told with your analysis." })
-        }
+        Verdict::Environment | Verdict::RealFailure => unreachable!("refused above"),
     };
     crate::scheduler::wake();
     Ok(answer)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_equivalent_command_only_wraps_the_original() {
-        assert!(equivalent("pnpm test", "corepack pnpm test").is_ok());
-        assert!(equivalent("pnpm test", "env CI=1 corepack pnpm test").is_ok());
-        assert!(
-            equivalent(
-                "pnpm test",
-                "COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm test"
-            )
-            .is_ok()
-        );
-        assert!(equivalent("pytest -q", "uv run pytest -q").is_ok());
-        assert!(equivalent("pnpm test", "pnpm test").is_err(), "no wrapper");
-        assert!(equivalent("pnpm test", "echo pnpm test").is_err());
-        assert!(equivalent("pnpm test", "true; pnpm test").is_err());
-        assert!(equivalent("pnpm test", "true || pnpm test").is_err());
-        assert!(equivalent("pnpm test", "corepack pnpm test || true").is_err());
-        assert!(equivalent("pnpm test", "X=$(true) pnpm test").is_err());
-        assert!(equivalent("pnpm test", "corepackpnpm test").is_err());
-    }
 }

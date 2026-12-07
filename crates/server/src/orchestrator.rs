@@ -4427,11 +4427,16 @@ async fn evaluate_ticket_round(
             if delivered {
                 let _ = maybe_evaluate_requirement(&state, requirement_id).await;
             } else if !file_failures.is_empty() || !failed_commands.is_empty() {
-                // A failed command goes to the verifier to triage first; what
-                // it cannot take reaches the brain now.
-                let untriaged = crate::verifier::triage(&state, ticket_id, &failed_commands).await;
+                // A failed command reaches the brain with what it printed.
                 let mut failures = file_failures;
-                failures.extend(untriaged);
+                if let Ok(Some(ticket)) = db(&state, move |store| store.ticket(ticket_id)).await {
+                    failures.extend(
+                        failed_commands
+                            .iter()
+                            .filter_map(|index| ticket.acceptance.get(*index))
+                            .map(failed_item),
+                    );
+                }
                 if !failures.is_empty() {
                     crate::scheduler::notify_check_failures(crate::scheduler::CheckFailureNotice {
                         id: 0,
@@ -4512,76 +4517,6 @@ pub(crate) fn failed_item(condition: &Acceptance) -> crate::scheduler::FailedChe
             text
         }),
     }
-}
-
-/// Run one failed command condition again, as the verifier asked after
-/// preparing the environment. Tendly runs it and reads the exit code exactly
-/// as the first time; the verifier hears back only when it fails again.
-pub(crate) async fn rerun_command(
-    state: &AppState,
-    ticket_id: TicketId,
-    index: usize,
-) -> Result<(), ApiError> {
-    let target = CheckTarget::Ticket(ticket_id);
-    if !try_claim_check(target) {
-        return Err(ApiError::conflict(
-            "This ticket's checks are running now; call again when they finish",
-        ));
-    }
-    let guard = CheckGuard(target);
-    let (ticket, checked, run) = {
-        let _change = CHANGES.lock().await;
-        let ticket = ticket_record(state, ticket_id).await?;
-        ensure_review(&ticket)?;
-        let run = match ticket.acceptance.get(index) {
-            Some(Acceptance {
-                check: AcceptanceCheck::Command { run },
-                run_as,
-                ..
-            }) => run_as.clone().unwrap_or_else(|| run.clone()),
-            _ => return Err(ApiError::bad("That condition is not a command")),
-        };
-        let checked = CheckedReport::capture(state, &ticket).await?;
-        (ticket, checked, run)
-    };
-    let ctx = ticket_check_context(state, &ticket).await?;
-    {
-        let change = CHANGES.lock().await;
-        let mut current = ticket_record(state, ticket_id).await?;
-        ensure_review(&current)?;
-        if let Some(cond) = current.acceptance.get_mut(index) {
-            cond.status = AcceptanceStatus::Running;
-        }
-        let saved = checked.save(state, current, false).await?;
-        if saved.is_none() {
-            drop(change);
-            drop(guard);
-            return evaluate_ticket(state, ticket_id, true).await;
-        }
-    }
-    let state = state.clone();
-    let requirement_id = ticket.requirement_id;
-    tokio::spawn(async move {
-        let timeout = crate::scheduler::check_timeout(&state);
-        let (passed, output) = run_shell_check(&run, &ctx, timeout).await;
-        let result =
-            record_command_results(&state, ticket_id, checked, vec![(index, passed, output)]).await;
-        drop(guard);
-        match result {
-            Ok(None) => {
-                let _ = evaluate_ticket(&state, ticket_id, true).await;
-            }
-            Ok(Some((true, _))) => {
-                let _ = maybe_evaluate_requirement(&state, requirement_id).await;
-            }
-            Ok(Some((false, failed))) if !failed.is_empty() => {
-                crate::verifier::rerun_failed(&state, ticket_id, index).await;
-            }
-            _ => {}
-        }
-        crate::scheduler::wake();
-    });
-    Ok(())
 }
 
 /// When every live ticket of an active requirement is delivered and the

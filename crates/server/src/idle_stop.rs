@@ -127,7 +127,6 @@ async fn classify(state: &AppState, session: SessionId) -> Option<(Kind, Ticket)
             (stage_allows
                 && answered
                 && crate::verifier::review_settled(&ticket)
-                && !crate::verifier::has_jobs(session)
                 && !crate::orchestrator::ticket_check_running(ticket.id))
             .then_some((kind, ticket))
         }

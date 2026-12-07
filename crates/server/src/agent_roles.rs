@@ -38,7 +38,7 @@ const BRAIN_TOOLS: [&str; 8] = [
     "tendly_balance",
     "tendly_endpoint",
 ];
-/// The verifier judges and says so; it hands over nothing else.
+/// The reviewer judges and says so; it hands over nothing else.
 const VERIFIER_TOOLS: [&str; 2] = ["tendly_status", "tendly_verdict"];
 /// Tools only a role gets.
 const ROLE_TOOLS: [&str; 5] = [
@@ -93,15 +93,6 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - Keep what you hold short: summaries and ids. Read details when you need them, not before.
 - Never ask the person to paste an API key into the conversation.";
 
-pub const VERIFIER_INSTRUCTIONS: &str = "\
-You are the verifier of work Tendly supervises: another session (the worker) did one piece of work in this directory, and you judge its acceptance where judgment is needed. Tendly sends you each job as a message.
-
-- A failed command: decide whether the environment made it fail (a tool not on PATH, dependencies not installed, a missing cache or build output) or the work itself fails. For the environment, you may prepare it here without touching the code: install dependencies, enable corepack, build what the command expects. Then call tendly_verdict with verdict `environment` and Tendly runs the command again and reads its exit code. If the command only works wrapped (for example `corepack pnpm test` for `pnpm test`), give that as `command`; it is recorded on the condition and shown to the person. For a real failure, call tendly_verdict with verdict `real_failure` and your analysis; the coordinating session decides what follows.
-- You never decide that a command passes: only its exit code, as Tendly runs it, does.
-- Do not edit tracked files, commit, switch branches or rewrite history. Tendly refuses a verdict when the code changed while you worked.
-- Keep `summary` to a sentence or two. Call tendly_verdict once per condition you were asked about, then end your turn.
-- Never ask the person to paste an API key into the conversation.";
-
 /// What a launch adds to the client's own system prompt, where it has a
 /// flag for that. Short: the MCP instructions carry the rest.
 pub fn preamble(role: AgentRole) -> &'static str {
@@ -113,9 +104,9 @@ pub fn preamble(role: AgentRole) -> &'static str {
             "You are the coordinating session of work Tendly supervises: you plan the work and hand it to worker sessions rather than doing it yourself. Follow the instructions of Tendly's MCP server (tendly)."
         }
         AgentRole::Reviewer => REVIEWER_INSTRUCTIONS,
-        AgentRole::Verifier => {
-            "You are the verifier of work Tendly supervises: you triage another session's failed commands and keep its code intact. Follow the instructions of Tendly's MCP server (tendly), and give every conclusion with tendly_verdict."
-        }
+        // Tendly no longer starts verifiers; one left from an earlier version
+        // is an ordinary session that can read its ticket.
+        AgentRole::Verifier => "Follow the instructions of Tendly's MCP server (tendly).",
     }
 }
 
@@ -133,7 +124,7 @@ pub fn allowed(role: Option<AgentRole>, name: &str) -> bool {
         None => !ROLE_TOOLS.contains(&name),
         Some(AgentRole::Worker) => WORKER_TOOLS.contains(&name),
         Some(AgentRole::Brain) => BRAIN_TOOLS.contains(&name),
-        Some(AgentRole::Verifier) => VERIFIER_TOOLS.contains(&name),
+        Some(AgentRole::Verifier) => name == "tendly_status",
         Some(AgentRole::Reviewer) => VERIFIER_TOOLS.contains(&name) || name == "tendly_review_diff",
     }
 }
@@ -158,7 +149,7 @@ pub fn instructions_for(role: Option<AgentRole>) -> &'static str {
         None => crate::agent::INSTRUCTIONS,
         Some(AgentRole::Worker) => WORKER_INSTRUCTIONS,
         Some(AgentRole::Brain) => BRAIN_INSTRUCTIONS,
-        Some(AgentRole::Verifier) => VERIFIER_INSTRUCTIONS,
+        Some(AgentRole::Verifier) => crate::agent::INSTRUCTIONS,
         Some(AgentRole::Reviewer) => REVIEWER_INSTRUCTIONS,
     }
 }

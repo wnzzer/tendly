@@ -482,7 +482,6 @@ pub async fn pass(state: &AppState) -> Duration {
             PERIOD
         }
     };
-    crate::verifier::deliver(state).await;
     if let Err(error) = crate::verifier::retry_reviews(state).await {
         tracing::warn!("scheduler could not retry reviews: {}", error.message);
     }

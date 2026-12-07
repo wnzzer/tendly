@@ -69,7 +69,7 @@ Git 只向 hook 提供推送涉及的 ref 和提交，命令行上的 force 标�
 
 ## 验收 agent 的边界
 
-超级 agent 的验收 agent（`verifier` 角色，见 [超级 agent](super-agent.md#验收-agent)）只做判断，不做判定：`command` 条件是否通过只看 Tendly 自己执行得到的退出码，验收 agent 的工具不接受对 `command` 的 `pass`；它能做的是请求 Tendly 重跑（每轮最多 2 次）或提议只在原命令前加包装的等价命令（记录在条件上、界面可见）。它在 worker 的 worktree 里运行，Claude Code 下没有编辑工具；Tendly 在它给 `pass` 或请求重跑时比对 worktree 快照，代码变了就拒绝。人的勾选和「仍然验收」始终优先。
+超级 agent 的复审会话（`reviewer` 角色，见 [超级 agent](super-agent.md#验收-agent)）只读，只对 `review` 条件下结论：`command` 条件是否通过只看 Tendly 自己执行得到的退出码，失败直接交给大脑。复审会话在 worker 的 worktree 里运行，Claude Code 下没有编辑工具；Tendly 在它给结论时比对 worktree 快照，代码变了就拒绝。人的勾选和「仍然验收」始终优先。
 
 ## 工单 worker 和验收 agent
 
