@@ -308,11 +308,37 @@ pub(super) async fn send_locked(
     input: MessageInput,
     start_if_stopped: bool,
 ) -> Result<CommandAck> {
-    if restart::flush_locked(state, session.id).await {
-        let restarted = session_record(state, session.id).await?;
-        return send_now_locked(state, &restarted, input, start_if_stopped).await;
+    let carries = !input.content.trim_start().starts_with('/');
+    let Some(flushed) = restart::flush_locked(state, session.id, carries).await else {
+        return send_now_locked(state, session, input, start_if_stopped, None).await;
+    };
+    let restarted = session_record(state, session.id).await?;
+    let result = send_now_locked(
+        state,
+        &restarted,
+        input,
+        start_if_stopped,
+        flushed.notice.clone(),
+    )
+    .await;
+    // The notice rode with the message; one that did not go out (refused,
+    // or already delivered earlier) leaves the session unaware of its restart.
+    if let Some(notice) = flushed.notice
+        && !result
+            .as_ref()
+            .is_ok_and(|(_, ack)| ack["id"].is_string() && ack["duplicate"] == false)
+    {
+        let alone = MessageInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: notice,
+            configuration_revision: None,
+            target_ref: None,
+            routed_ref: None,
+            automated: true,
+        };
+        let _ = send_now_locked(state, &restarted, alone, false, None).await;
     }
-    send_now_locked(state, session, input, start_if_stopped).await
+    result
 }
 
 /// `send_locked` without the restart check: for the restart's own notice,
@@ -322,6 +348,7 @@ pub(super) async fn send_now_locked(
     session: &Session,
     input: MessageInput,
     start_if_stopped: bool,
+    preamble: Option<String>,
 ) -> Result<CommandAck> {
     let id = session.id;
     let mid = input.id.clone();
@@ -381,7 +408,10 @@ pub(super) async fn send_now_locked(
         MessageSubmission::New(event) => state.chats.publish(id, event),
     }
     runtime.busy.store(true, Ordering::Release);
-    let content = carried.unwrap_or_default() + &native_content(&input);
+    // What the client is told ahead of the message, which is stored as sent.
+    let content = carried.unwrap_or_default()
+        + &preamble.map(|text| text + "\n\n").unwrap_or_default()
+        + &native_content(&input);
     if let Err(error) = runtime
         .send(json!({"type":"message","id":input.id,"content":content}))
         .await

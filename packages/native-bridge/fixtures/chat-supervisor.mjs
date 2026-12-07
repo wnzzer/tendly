@@ -18,6 +18,7 @@ for await (const line of createInterface({input:process.stdin})) {
     else if(said.includes('SIMULATE_AUTO_APPROVAL')) {emit({type:'approval',id:'fixture-auto-approval',title:'Fixture granted request',text:'A synthetic operation only',choices:['accept','decline'],automatic:true});emit({type:'turn',id:turn,status:'completed'});}
     else if(said.includes('SIMULATE_STALL_TOOL')) emit({type:'tool',id:'fixture-stalled-tool',name:'Command',status:'running',text:'synthetic command'});
     else if(job.content!=='WAIT' && !said.includes('SIMULATE_STALL')) {
+      if(said.includes('ECHO_CONTENT')) emit({type:'message',id:'answer-'+turn,role:'assistant',text:'echo: '+said,delta:false});
       emit({type:'message',id:'answer-'+turn,role:'assistant',text:'fixture ',delta:true});
       emit({type:'message',id:'answer-'+turn,role:'assistant',text:'reply',delta:true});
       emit({type:'usage',input_tokens:3,output_tokens:2});

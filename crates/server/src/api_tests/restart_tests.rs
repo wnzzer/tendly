@@ -644,3 +644,186 @@ async fn a_nudge_to_an_idle_session_restarts_it_first() {
     assert_eq!(restarted(&fixture, id).len(), 1);
     assert_eq!(restart_status(&fixture, id).await["pending"], false);
 }
+
+/// A session whose turn has ended while a restart by `by` waited on it: the
+/// scheduler has not looked since.
+async fn idle_with_restart(fixture: &Fixture, by: crate::conversations::RestartRequester) -> Uuid {
+    let id = new_chat(fixture).await;
+    start(fixture, id).await;
+    say(fixture, id, "WAIT").await;
+    wait_event(fixture, id, "turn", Some("running")).await;
+    assert!(
+        fixture
+            .state
+            .store
+            .set_native_conversation_id(id, NATIVE)
+            .unwrap()
+    );
+    let queued = crate::conversations::request_restart(&fixture.state, id, by, false)
+        .await
+        .unwrap();
+    assert_eq!(queued["restart"], "queued", "{queued}");
+    call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    wait_event(fixture, id, "turn", Some("interrupted")).await;
+    wait_idle(fixture, id).await;
+    id
+}
+
+/// The conversation shows the restart, then `text` as a user
+/// message, and the new client was told about the restart in the same turn.
+async fn assert_restarted_then_delivered(fixture: &Fixture, id: Uuid, text: &str, owes: bool) {
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = fixture.state.store.conversation(id).unwrap().events;
+            let echoed = events.iter().any(|event| {
+                event["role"] == "assistant"
+                    && event["text"]
+                        .as_str()
+                        .is_some_and(|reply| reply.starts_with("echo: ") && reply.contains(text))
+            });
+            if echoed {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the message reached the new client");
+    let restarted_at = events
+        .iter()
+        .position(|event| event["type"] == "restarted")
+        .expect("restarted");
+    let message_at = events
+        .iter()
+        .position(|event| event["role"] == "user" && event["text"] == text)
+        .expect("the message is stored as sent");
+    assert!(restarted_at < message_at, "{events:?}");
+    assert_eq!(restarted(fixture, id).len(), 1);
+    let echo = events
+        .iter()
+        .find(|event| {
+            event["role"] == "assistant"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|reply| reply.starts_with("echo: "))
+        })
+        .unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        echo.contains("[Tendly] This session was restarted"),
+        owes,
+        "{echo}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event["role"] == "user"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("[Tendly] This session was restarted"))
+        }),
+        "no notice of its own competes with the message for the turn"
+    );
+}
+
+#[tokio::test]
+async fn an_agents_restart_reaches_the_session_through_the_message_that_triggered_it() {
+    use crate::conversations::RestartRequester::{Agent, Itself, Person};
+    for (by, owes) in [(Agent, true), (Itself, true), (Person, false)] {
+        // The agent queue, drained before the scheduler restarts.
+        let fixture = chat_fixture();
+        let id = idle_with_restart(&fixture, by).await;
+        let queued = crate::conversations::agent_message(
+            &fixture.state,
+            id,
+            "ECHO_CONTENT queued".into(),
+            "queue",
+        )
+        .await
+        .unwrap();
+        assert_eq!(queued["delivery"], "queued", "{queued}");
+        crate::conversations::drain_agent_queue(&fixture.state).await;
+        assert_restarted_then_delivered(&fixture, id, "ECHO_CONTENT queued", owes).await;
+        crate::conversations::run_due_restarts(&fixture.state).await;
+        assert_eq!(restarted(&fixture, id).len(), 1);
+
+        // A routed message (`routing::dispatch`).
+        let fixture = chat_fixture();
+        let id = idle_with_restart(&fixture, by).await;
+        let sent = crate::conversations::routing::system_message(
+            &fixture.state,
+            id,
+            tendly_domain::Ref::uuid(tendly_domain::RefKind::Session, id),
+            "ECHO_CONTENT routed".into(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["delivery"], "delivered", "{sent}");
+        assert_restarted_then_delivered(&fixture, id, "ECHO_CONTENT routed", owes).await;
+
+        // A nudge.
+        let fixture = chat_fixture();
+        let id = idle_with_restart(&fixture, by).await;
+        let sent =
+            crate::conversations::nudge_running(&fixture.state, id, "ECHO_CONTENT nudge".into())
+                .await
+                .unwrap();
+        assert!(sent);
+        assert_restarted_then_delivered(&fixture, id, "ECHO_CONTENT nudge", owes).await;
+    }
+}
+
+#[tokio::test]
+async fn a_slash_command_after_an_agents_restart_reaches_the_client_alone() {
+    let fixture = chat_fixture();
+    let id = idle_with_restart(&fixture, crate::conversations::RestartRequester::Agent).await;
+    let (status, ack) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/message"),
+        json!({"id":Uuid::new_v4(),"content":"/compact ECHO_CONTENT"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    assert_eq!(restarted(&fixture, id).len(), 1);
+    // Nothing went ahead of the command, and no turn of its own for a notice.
+    assert!(!events.iter().any(|event| {
+        event["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("[Tendly] This session was restarted"))
+    }));
+}
+
+#[tokio::test]
+async fn a_pending_restart_of_a_client_that_has_gone_is_dropped_not_run_on_the_next_start() {
+    let fixture = chat_fixture();
+    let id = idle_with_restart(&fixture, crate::conversations::RestartRequester::Agent).await;
+    let (status, _) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(fixture.state.chats.get(id).is_none_or(|r| !r.running()));
+    // A message that starts the stopped session finds the restart still queued.
+    let sent =
+        crate::conversations::agent_message(&fixture.state, id, "ECHO_CONTENT up".into(), "queue")
+            .await
+            .unwrap();
+    let _ = sent;
+    crate::conversations::drain_agent_queue(&fixture.state).await;
+    wait_event(&fixture, id, "turn", Some("completed")).await;
+    assert!(restarted(&fixture, id).is_empty());
+    assert_eq!(restart_status(&fixture, id).await["pending"], false);
+}

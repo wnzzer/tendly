@@ -85,20 +85,42 @@ pub(crate) fn is_pending(state: &AppState, id: SessionId) -> bool {
         .contains_key(&id)
 }
 
+/// What [`flush_locked`] did: the session was restarted before a message.
+pub(crate) struct Flushed {
+    /// What an agent's restart owes its session (see [`notice`]), to go ahead
+    /// of the message that triggered the restart in the same turn. None for a
+    /// person's restart, or when the message cannot carry it.
+    pub notice: Option<String>,
+}
+
 /// A restart waiting on `id` whose turn has already ended, done now, so a
 /// message reaches the restarted client rather than the one about to be
-/// replaced. True when the session was restarted (its record has changed).
-/// The caller holds operations; every delivery goes through `send_locked`,
-/// which calls this, so no route or queue can reach the old client first.
-pub(crate) async fn flush_locked(state: &AppState, id: SessionId) -> bool {
+/// replaced. The caller holds operations; every delivery goes through
+/// `send_locked`, which calls this, so no route or queue can reach the old
+/// client first.
+///
+/// An agent's restart ends with a notice that starts the session's next turn;
+/// here that turn is the message's, so the notice rides ahead of it
+/// (`carries`) instead of being sent alone, which would leave the client busy
+/// and the message refused. A message that cannot carry it (a slash command
+/// has to reach the client as the command alone) is sent without: the restart
+/// is recorded in the conversation either way.
+pub(crate) async fn flush_locked(
+    state: &AppState,
+    id: SessionId,
+    carries: bool,
+) -> Option<Flushed> {
     if !is_pending(state, id) {
-        return false;
+        return None;
     }
     let Some(runtime) = state.chats.get(id).filter(|r| r.running()) else {
-        return false;
+        // The client ended before its turn did; the next start uses whatever
+        // its session pins, and a restart now would start it.
+        state.chats.restarts.lock().expect("restarts").remove(&id);
+        return None;
     };
     if !runtime.idle() {
-        return false;
+        return None;
     }
     let by = state
         .chats
@@ -108,13 +130,27 @@ pub(crate) async fn flush_locked(state: &AppState, id: SessionId) -> bool {
         .get(&id)
         .map_or(Requester::Person, |pending| pending.by);
     let outcome = match session_record(state, id).await {
-        Ok(session) => perform_locked(state, &session, by).await.map(|_| ()),
+        Ok(session) => perform_locked(state, &session, by, Tell::WithMessage).await,
         Err(error) => Err(error),
     };
-    if let Err(error) = outcome {
-        tracing::warn!(session = %id, error = %error.message, "queued restart failed");
+    match outcome {
+        Ok(changes) => Some(Flushed {
+            notice: (carries && by != Requester::Person).then(|| notice(&changes)),
+        }),
+        Err(error) => {
+            tracing::warn!(session = %id, error = %error.message, "queued restart failed");
+            Some(Flushed { notice: None })
+        }
     }
-    true
+}
+
+/// Whether a restart tells the session itself, as a message of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tell {
+    /// Send the notice: nothing else is waiting to start the session's turn.
+    Alone,
+    /// A message is about to be delivered and carries the notice.
+    WithMessage,
 }
 
 /// The windows a launch of `session` would use now.
@@ -391,7 +427,7 @@ pub(crate) async fn request(
             "status": view(state, &session).await,
         }));
     }
-    let changes = perform_locked(state, &session, by).await?;
+    let changes = perform_locked(state, &session, by, Tell::Alone).await?;
     Ok(json!({
         "restart": "done",
         "changes": changes,
@@ -426,7 +462,7 @@ pub(crate) async fn run_due(state: &AppState) {
             continue;
         };
         let outcome = match session_record(state, id).await {
-            Ok(session) => perform_locked(state, &session, pending.by)
+            Ok(session) => perform_locked(state, &session, pending.by, Tell::Alone)
                 .await
                 .map(|_| ()),
             Err(error) => Err(error),
@@ -443,6 +479,7 @@ async fn perform_locked(
     state: &AppState,
     session: &Session,
     by: Requester,
+    tell: Tell,
 ) -> Result<Vec<&'static str>> {
     let id = session.id;
     // Whatever waited for the turn's end is done by this restart: left behind
@@ -501,7 +538,7 @@ async fn perform_locked(
         json!({"type":"restarted","by":by.as_str(),"changes":changes}),
     )
     .await?;
-    if by != Requester::Person {
+    if by != Requester::Person && tell == Tell::Alone {
         let input = MessageInput {
             id: uuid::Uuid::new_v4().to_string(),
             content: notice(&changes),
@@ -510,7 +547,7 @@ async fn perform_locked(
             routed_ref: None,
             automated: true,
         };
-        let _ = send_now_locked(state, &session, input, false).await?;
+        let _ = send_now_locked(state, &session, input, false, None).await?;
     }
     Ok(changes)
 }
