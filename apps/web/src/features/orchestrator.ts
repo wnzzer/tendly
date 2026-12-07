@@ -1228,10 +1228,21 @@ function statusWords(
 /** Whitespace folded to one line: a summary is shown as one, the full text is a click away. */
 export const oneLine = (text: string | null | undefined) => (text ?? "").replace(/\s+/g, " ").trim();
 
+/** A ticket's push_to: branch names, and `refs/tags/<name>` entries that authorize creating one new tag. */
+export function pushTargets(ticket: Ticket) {
+  const targets = ticket.push_to ?? [];
+  return {
+    branches: targets.filter(target => !target.startsWith("refs/tags/")),
+    tags: targets.filter(target => target.startsWith("refs/tags/")).map(target => target.slice("refs/tags/".length)),
+  };
+}
+
 export function ticketBranches(ticket: Ticket, t: (source: string, values?: Record<string, string>) => string): string {
+  const { branches, tags } = pushTargets(ticket);
   return [
     ticket.base && t("Based on {ref}", { ref: ticket.base }),
-    ticket.push_to?.length && t("Can push to {branches}", { branches: ticket.push_to.join(", ") }),
+    branches.length && t("Can push to {branches}", { branches: branches.join(", ") }),
+    tags.length && t("Can create tag {tags}", { tags: tags.join(", ") }),
   ]
     .filter(Boolean)
     .join(" · ");

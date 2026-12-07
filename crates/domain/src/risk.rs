@@ -151,6 +151,12 @@ pub fn release_branch(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
+/// The tag name when a `push_to` entry authorizes creating one new tag:
+/// `refs/tags/<name>`. Branch entries are short names without `refs/`.
+pub fn push_tag(target: &str) -> Option<&str> {
+    target.strip_prefix("refs/tags/")
+}
+
 /// The least tier Tendly's rules allow for what a ticket hands over and
 /// where it may push, with why. `None` when no rule applies.
 pub fn rule_floor(deliverable: Deliverable, push_to: &[String]) -> Option<(RiskTier, String)> {
@@ -160,10 +166,19 @@ pub fn rule_floor(deliverable: Deliverable, push_to: &[String]) -> Option<(RiskT
             "a release or production deliverable".to_owned(),
         ));
     }
-    if let Some(branch) = push_to.iter().find(|branch| release_branch(branch)) {
+    if let Some(branch) = push_to
+        .iter()
+        .find(|branch| push_tag(branch).is_none() && release_branch(branch))
+    {
         return Some((
             RiskTier::R3,
             format!("push_to includes the release branch {branch}"),
+        ));
+    }
+    if let Some(tag) = push_to.iter().find(|target| push_tag(target).is_some()) {
+        return Some((
+            RiskTier::R3,
+            format!("push_to includes the new tag {tag}, which publishes"),
         ));
     }
     (deliverable == Deliverable::External).then(|| {
@@ -421,6 +436,24 @@ mod tests {
             RiskTier::R1
         );
         assert_eq!(serde_json::to_string(&RiskTier::R2).unwrap(), "\"R2\"");
+    }
+
+    #[test]
+    fn a_new_tag_target_publishes_and_raises_the_tier() {
+        assert_eq!(push_tag("refs/tags/v1"), Some("v1"));
+        assert_eq!(push_tag("v1"), None);
+        assert_eq!(
+            default_tier(Deliverable::Code, &["refs/tags/v1".into()]),
+            RiskTier::R3
+        );
+        assert_eq!(
+            default_tier(Deliverable::Code, &["test".into(), "refs/tags/v1".into()]),
+            RiskTier::R3
+        );
+        assert_eq!(
+            default_tier(Deliverable::Code, &["test".into()]),
+            RiskTier::R1
+        );
     }
 
     #[test]

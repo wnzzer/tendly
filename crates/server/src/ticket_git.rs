@@ -32,15 +32,50 @@ pub fn worker_policy(ticket: &tendly_domain::Ticket) -> String {
         .base
         .as_ref()
         .map_or_else(String::new, |base| format!("Worktree base: {base}. "));
+    let (tags, branches) = split_targets(&ticket.push_to);
     if ticket.push_to.is_empty() {
         policy.push_str("This ticket has no authorized push targets.");
-    } else {
+    }
+    if !branches.is_empty() {
         policy.push_str(&format!(
             "Authorized push targets on origin: {}. Push only fast-forward updates to these existing branches. Never force-push or delete a remote branch.",
-            ticket.push_to.join(", ")
+            branches.join(", ")
+        ));
+    }
+    if !tags.is_empty() {
+        if !branches.is_empty() {
+            policy.push(' ');
+        }
+        policy.push_str(&format!(
+            "Authorized new tags on origin: {}. Create each one once; it must not already exist on origin. Never move, overwrite or delete a tag, and push no other tag.",
+            tags.join(", ")
         ));
     }
     policy
+}
+
+/// Split a ticket's `push_to` into new tags (`refs/tags/<name>`) and branch
+/// names, keeping the order.
+fn split_targets(push_to: &[String]) -> (Vec<&str>, Vec<&str>) {
+    push_to
+        .iter()
+        .map(String::as_str)
+        .partition(|target| tendly_domain::push_tag(target).is_some())
+}
+
+/// A shell `case` that lets `remote_ref` through when it is one of `refs`,
+/// and otherwise denies it with `deny_message`.
+fn allow_only(refs: &[String], deny_message: &str) -> String {
+    let allowed = refs
+        .iter()
+        .map(|name| shell_quote(name))
+        .collect::<Vec<_>>()
+        .join("|");
+    if allowed.is_empty() {
+        format!(r#"deny "{deny_message}""#)
+    } else {
+        format!(r#"case "$remote_ref" in {allowed}) ;; *) deny "{deny_message}";; esac"#)
+    }
 }
 
 async fn fetch_base(repo: &Path, base: &str) -> Result<String> {
@@ -135,35 +170,54 @@ pub async fn install_push_policy(worktree: &Path, push_to: &[String]) -> Result<
         Err(error) => return Err(ApiError::internal(error)),
     }
 
-    let allowed = push_to
-        .iter()
-        .map(|branch| shell_quote(&format!("refs/heads/{branch}")))
-        .collect::<Vec<_>>()
-        .join("|");
-    let allow = if allowed.is_empty() {
-        r#"reject "this ticket has no push targets""#.to_owned()
-    } else {
-        format!(
-            r#"case "$remote_ref" in {allowed}) ;; *) reject "unauthorized branch $remote_ref";; esac"#
-        )
-    };
+    let (tags, branches) = split_targets(push_to);
+    let allow_branch = allow_only(
+        &branches
+            .iter()
+            .map(|branch| format!("refs/heads/{branch}"))
+            .collect::<Vec<_>>(),
+        if push_to.is_empty() {
+            "this ticket has no push targets ($remote_ref)"
+        } else {
+            "unauthorized branch $remote_ref"
+        },
+    );
+    let allow_tag = allow_only(
+        &tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>(),
+        if push_to.is_empty() {
+            "this ticket has no push targets ($remote_ref)"
+        } else {
+            "unauthorized tag $remote_ref"
+        },
+    );
     let previous = shell_quote(&original.join("pre-push").to_string_lossy());
     write_hook(
         &hooks,
         "pre-push",
         &format!(
             r#"#!/bin/sh
-reject() {{ echo "Tendly: $*" >&2; exit 1; }}
+reject() {{ echo "Tendly: push blocked by this ticket worktree's push protection: $*" >&2; exit 1; }}
+deny() {{ reject "$1. To publish it, push from the main repository, or have the ticket authorize it in push_to (a branch name, or refs/tags/<name> to create one new tag)."; }}
 [ "$1" = origin ] || reject "ticket pushes must use origin"
 # Save the input for the repository's pre-push hook after checking every ref.
 updates=$(cat) || reject "could not read push updates"
 while IFS=' ' read -r local_ref local_oid remote_ref remote_oid; do
     [ -n "$local_ref" ] || continue
-    {allow}
-    case "$local_oid" in *[!0]*) ;; *) reject "remote branch deletion is forbidden";; esac
-    case "$remote_oid" in *[!0]*) ;; *) reject "remote branch creation is forbidden";; esac
-    GIT_NO_REPLACE_OBJECTS=1 git merge-base --is-ancestor "$remote_oid" "$local_oid" ||
-        reject "only fast-forward updates are allowed ($remote_ref)"
+    case "$remote_ref" in
+    refs/tags/*)
+        {allow_tag}
+        case "$local_oid" in *[!0]*) ;; *) reject "remote tag deletion is forbidden ($remote_ref)";; esac
+        # Only a tag the remote does not have yet: never move or replace one.
+        case "$remote_oid" in *[!0]*) reject "remote tag $remote_ref already exists; tags may only be created, never moved or deleted";; esac
+        ;;
+    *)
+        {allow_branch}
+        case "$local_oid" in *[!0]*) ;; *) reject "remote branch deletion is forbidden";; esac
+        case "$remote_oid" in *[!0]*) ;; *) reject "remote branch creation is forbidden";; esac
+        GIT_NO_REPLACE_OBJECTS=1 git merge-base --is-ancestor "$remote_oid" "$local_oid" ||
+            reject "only fast-forward updates are allowed ($remote_ref)"
+        ;;
+    esac
 done <<TENDLY_UPDATES
 $updates
 TENDLY_UPDATES

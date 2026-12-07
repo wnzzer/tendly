@@ -360,33 +360,49 @@ jobs:
       # Read back from the official registry itself, never the runner's default
       # or a mirror: publishing exits 0 on "already published", and a mirror or
       # dist-tag can say a version exists when it does not (or the reverse).
-      # The registry can take a moment to show what was just uploaded, so each
-      # package gets a few tries. A dry run publishes nothing to look for.
+      # The registry can take minutes to show what was just uploaded (on 0.1.151
+      # the last platform package appeared after about 8), so every package
+      # still missing is looked up each round until a shared 15 minute window
+      # ends. Only then does the step fail, naming each package not yet visible.
+      # A dry run publishes nothing to look for.
       - name: Verify on the official registry
         if: steps.version.outputs.dry_run == ''
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          WINDOW_SECONDS: '900'
+          POLL_SECONDS: '15'
         run: |
           set -euo pipefail
           mapfile -t packages < dist-npm/publish-order.txt
-          missing=0
-          for pkg in "${packages[@]}"; do
-            name="@wnzzer/${pkg}"
-            found=""
-            for attempt in 1 2 3 4 5 6; do
+          pending=("${packages[@]}")
+          deadline=$((SECONDS + WINDOW_SECONDS))
+          round=0
+          while :; do
+            round=$((round + 1))
+            still=()
+            for pkg in "${pending[@]}"; do
+              name="@wnzzer/${pkg}"
               found=$(npm view "${name}@${VERSION}" version --registry https://registry.npmjs.org/ </dev/null 2>/dev/null || true)
-              [[ "$found" == "$VERSION" ]] && break
-              echo "  ${name}@${VERSION} not visible yet (attempt ${attempt}/6)"
-              sleep 10
+              if [[ "$found" == "$VERSION" ]]; then
+                echo "= ${name}@${VERSION} is on registry.npmjs.org (round ${round})"
+              else
+                still+=("$pkg")
+              fi
             done
-            if [[ "$found" == "$VERSION" ]]; then
-              echo "= ${name}@${VERSION} is on registry.npmjs.org"
-            else
-              echo "::error::${name}@${VERSION} is not on registry.npmjs.org" >&2
-              missing=1
+            pending=("${still[@]}")
+            (( ${#pending[@]} > 0 )) || break
+            if (( SECONDS >= deadline )); then
+              break
             fi
+            echo "  not visible yet (round ${round}, $((deadline - SECONDS))s left): ${pending[*]/#/@wnzzer/}"
+            sleep "$POLL_SECONDS"
           done
-          exit "$missing"
+          if (( ${#pending[@]} > 0 )); then
+            for pkg in "${pending[@]}"; do
+              echo "::error::@wnzzer/${pkg}@${VERSION} is still not on registry.npmjs.org after ${WINDOW_SECONDS}s" >&2
+            done
+            exit 1
+          fi
 
   publish:
     needs: [gate, check, build]

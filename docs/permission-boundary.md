@@ -61,9 +61,9 @@ UI 只需要支持 `approve_once`、`approve_session`、`deny`、`cancel` 四类
 
 ## 工单 worker 的 Git 边界
 
-worker 的角色说明要求它留在分配的 checkout，禁止切换分支、新建 worktree 或改动用户主工作区。在自己的隔离 worktree 可以 cherry-pick、提交和本地 rebase。远程推送只可快进更新工单 `push_to` 指定的 `origin` 现有分支。角色说明禁止 `--force`、`--force-with-lease`、带 `+` 的 refspec、`--no-verify` 和删除远程分支。
+worker 的角色说明要求它留在分配的 checkout，禁止切换分支、新建 worktree 或改动用户主工作区。在自己的隔离 worktree 可以 cherry-pick、提交和本地 rebase。远程推送只可快进更新工单 `push_to` 指定的 `origin` 现有分支，或新建 `push_to` 中以 `refs/tags/<名称>` 明确授权的 tag（远端已有同名 tag 时拒绝，不可移动或删除）。角色说明禁止 `--force`、`--force-with-lease`、带 `+` 的 refspec、`--no-verify` 和删除远程分支。
 
-Tendly 为新建工单 worktree 配置单独的 `pre-push` hook。它按远端报告的旧提交检查祖先关系，拒绝其他 remote、未列出的 ref、删除、新建远端分支和非快进更新。配置作用于工单 worktree，主工作区沿用原 hooks 路径。Windows 上由 Git for Windows 自带的 sh 执行无扩展名的 hook。共享 checkout 只使用角色说明，不改该 checkout 的 Git 设置。
+Tendly 为新建工单 worktree 配置单独的 `pre-push` hook。它按远端报告的旧提交检查祖先关系，拒绝其他 remote、未列出的分支或 tag、删除、新建远端分支和非快进更新；已授权的 tag 只能新建，远端已存在同名 tag 一律拒绝。拦截信息会说明这是工单 worktree 的推送保护，并给出处理办法：到主仓库推送，或在工单 `push_to` 里授权。配置作用于工单 worktree，主工作区沿用原 hooks 路径。Windows 上由 Git for Windows 自带的 sh 执行无扩展名的 hook。共享 checkout 只使用角色说明，不改该 checkout 的 Git 设置。
 
 Git 只向 hook 提供推送涉及的 ref 和提交，命令行上的 force 标志由角色说明约束。hook 依赖 Git 调用它，拥有宿主机权限的进程能绕过 hook 或直接使用远端 API。需要对这类调用强制保护时，在远端分支保护中限制推送者、强推和删除。
 

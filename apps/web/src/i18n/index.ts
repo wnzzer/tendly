@@ -332,6 +332,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Based on {ref}": "基于 {ref}",
   "Base unavailable": "基线不可用",
   "Can push to {branches}": "可推送 {branches}",
+  "Can create tag {tags}": "可新建 tag {tags}",
+  "New tags allowed": "可新建 tag",
   "No endpoint chosen": "未选择端点",
   "Endpoint unavailable": "端点不可用",
   "Endpoint unavailable: {reason}": "端点不可用：{reason}",
