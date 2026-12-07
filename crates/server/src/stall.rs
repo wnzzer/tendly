@@ -220,8 +220,16 @@ pub fn release(endpoint_id: Uuid) -> bool {
 }
 
 /// A worker's turn ended. Says whether it stopped the worker, so the caller
-/// does not also remind it to report: a worker out of quota cannot.
-pub async fn turn_ended(state: &AppState, session: SessionId, status: &str) -> bool {
+/// does not also remind it to report: a worker out of quota cannot. When the
+/// worker already filed a terminal or blocking report in this turn and the turn
+/// completed without structured client errors, `classify_reply_text` is false
+/// so the worker's own concluding prose is not misread as an endpoint outage.
+pub async fn turn_ended(
+    state: &AppState,
+    session: SessionId,
+    status: &str,
+    classify_reply_text: bool,
+) -> bool {
     if status == "interrupted" {
         return false;
     }
@@ -232,7 +240,12 @@ pub async fn turn_ended(state: &AppState, session: SessionId, status: &str) -> b
             return false;
         }
     };
-    let diagnosis = diagnose(status, &errors, reply.as_deref());
+    let reply_for_diagnosis = if status == "completed" && !classify_reply_text {
+        None
+    } else {
+        reply.as_deref()
+    };
+    let diagnosis = diagnose(status, &errors, reply_for_diagnosis);
     let stopped = diagnosis.is_some();
     // Recorded from a task of its own: the ledger's lock is not taken inside
     // the event that ended the turn.
@@ -265,7 +278,10 @@ async fn has_dangling_turn(state: &AppState, session: SessionId) -> Result<bool,
         .is_some_and(|turn| turn["status"] == "running"))
 }
 
-async fn waiting_on_report(state: &AppState, session: SessionId) -> Result<bool, ApiError> {
+pub(crate) async fn waiting_on_report(
+    state: &AppState,
+    session: SessionId,
+) -> Result<bool, ApiError> {
     let Some(report) = db(state, move |store| store.latest_worker_report(session)).await? else {
         return Ok(false);
     };
@@ -805,5 +821,16 @@ mod tests {
         // An error with limit words says more than the failure itself.
         let found = diagnose("failed", &["Error: Too Many Requests".into()], None).unwrap();
         assert_eq!(found.kind, StallKind::RateLimit);
+        // Structured client auth error triggers Auth, whereas completed reply prose does not.
+        assert!(
+            diagnose(
+                "completed",
+                &[],
+                Some("Authentication failed pushing to origin")
+            )
+            .is_none()
+        );
+        let found = diagnose("failed", &["Authentication failed".into()], None).unwrap();
+        assert_eq!(found.kind, StallKind::Auth);
     }
 }

@@ -7660,3 +7660,239 @@ async fn the_brain_settles_low_tiers_alone_and_asks_the_person_from_r2() {
     assert_eq!(view["tickets"][0]["forced"], Value::Null);
     f.state.chats.shutdown().await;
 }
+
+async fn wait_worker_settled(f: &Fixture, worker: Uuid) {
+    // The fixture worker's initial turn completes without calling tendly_report,
+    // which triggers one REPORT-LOOP reminder turn. Waiting for two completed
+    // turns and idle prevents that background reminder from racing with tests.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let completed = f
+                .state
+                .store
+                .conversation_page(worker, None, 50)
+                .unwrap()
+                .events
+                .iter()
+                .filter(|event| event["type"] == "turn" && event["status"] == "completed")
+                .count();
+            if completed >= 2 && crate::agent_sessions::activity(&f.state, worker) == "idle" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("worker {worker} settles after reminder"));
+}
+
+#[tokio::test]
+async fn blocked_report_without_endpoint_failure_does_not_hold_or_switch_endpoint() {
+    let (f, brain, token, primary, spare) = stall_fixture().await;
+    set_brain_window(&f, 0).await;
+    let primary_id: Uuid = primary["id"].as_str().unwrap().parse().unwrap();
+    let mut planned = ticket(&f, "GIT", &[], "code");
+    planned["endpoint_id"] = primary["id"].clone();
+    planned["fallback_endpoints"] = json!([spare["id"]]);
+    let (requirement, _) = approved(&f, &token, json!([planned])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_worker_settled(&f, worker).await;
+
+    // Report blocked with generic auth/rate-limit prose, without endpoint_failure.
+    let worker_token = token_of(&f, worker);
+    let report = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({
+            "state": "blocked",
+            "summary": "Authentication failed pushing to git remote; third-party API rate limit exceeded"
+        }),
+    )
+    .await;
+    assert_eq!(report["isError"], false, "{report}");
+    assert_eq!(tool_text(&report)["state"], "blocked");
+
+    // Simulate a completed turn whose reply repeats the same prose: still not an endpoint outage.
+    crate::conversations::say(
+        &f.state,
+        worker,
+        "Authentication failed pushing to git remote.".into(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let completed = f
+                .state
+                .store
+                .conversation_page(worker, None, 50)
+                .unwrap()
+                .events
+                .iter()
+                .filter(|event| event["type"] == "turn" && event["status"] == "completed")
+                .count();
+            if completed >= 3 && crate::agent_sessions::activity(&f.state, worker) == "idle" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    crate::scheduler::pass(&f.state).await;
+    let after = view_of(&f, &requirement).await;
+    assert_eq!(after["tickets"][0]["endpoint_id"], primary["id"]);
+    assert_eq!(after["tickets"][0]["session_id"], json!(worker.to_string()));
+    assert_eq!(after["tickets"][0]["stall"], Value::Null);
+    assert_eq!(after["tickets"][0]["last_report"]["state"], "blocked");
+    assert!(
+        crate::stall::held(primary_id).is_none(),
+        "healthy endpoint must not be held by worker blocked prose"
+    );
+    wait_told(&f, brain, "Authentication failed pushing to git remote").await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn proactive_rebalance_skips_unanswered_waiting_and_blocked_workers_and_moves_progress_workers()
+ {
+    let (f, _brain, token, primary, spare) = stall_fixture().await;
+    let primary_id: Uuid = primary["id"].as_str().unwrap().parse().unwrap();
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 6, "quota_reserve_percent": 20 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let make_ticket = |key: &str| {
+        let mut plan = ticket(&f, key, &[], "code");
+        plan["endpoint_id"] = primary["id"].clone();
+        plan["fallback_endpoints"] = json!([spare["id"]]);
+        plan
+    };
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([make_ticket("WAIT"), make_ticket("BLK"), make_ticket("PROG")]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let wait_worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let blk_worker: Uuid = view["tickets"][1]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let prog_worker: Uuid = view["tickets"][2]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for worker in [wait_worker, blk_worker, prog_worker] {
+        wait_worker_settled(&f, worker).await;
+    }
+
+    assert_eq!(
+        agent_call(
+            &f,
+            &token_of(&f, wait_worker),
+            "tendly_report",
+            json!({ "state": "waiting", "summary": "Need answer", "question": "Proceed?" }),
+        )
+        .await["isError"],
+        false
+    );
+    assert_eq!(
+        agent_call(
+            &f,
+            &token_of(&f, blk_worker),
+            "tendly_report",
+            json!({ "state": "blocked", "summary": "Missing external credential" }),
+        )
+        .await["isError"],
+        false
+    );
+    assert_eq!(
+        agent_call(
+            &f,
+            &token_of(&f, prog_worker),
+            "tendly_report",
+            json!({ "state": "progress", "summary": "Halfway done" }),
+        )
+        .await["isError"],
+        false
+    );
+
+    // Primary drops below quota reserve while all three workers are idle.
+    reserve_balance(&f, primary_id, 10.0, 0);
+    crate::scheduler::pass(&f.state).await;
+
+    let after = view_of(&f, &requirement).await;
+    assert_eq!(after["tickets"][0]["endpoint_id"], primary["id"]);
+    assert_eq!(
+        after["tickets"][0]["session_id"],
+        json!(wait_worker.to_string()),
+        "unanswered waiting worker must not be migrated"
+    );
+    assert_eq!(after["tickets"][1]["endpoint_id"], primary["id"]);
+    assert_eq!(
+        after["tickets"][1]["session_id"],
+        json!(blk_worker.to_string()),
+        "blocked worker awaiting decision must not be migrated"
+    );
+    assert_eq!(
+        after["tickets"][2]["endpoint_id"], spare["id"],
+        "idle progress worker below reserve must migrate"
+    );
+    assert_ne!(
+        after["tickets"][2]["session_id"],
+        json!(prog_worker.to_string())
+    );
+    assert_eq!(after["tickets"][2]["restarts"][0]["by"], "automatic");
+
+    // Once the person answers the waiting question and the turn settles idle, it can migrate.
+    let wait_ticket_id: Uuid = ids["WAIT"].parse().unwrap();
+    let target = tendly_domain::Ref::uuid(tendly_domain::RefKind::Ticket, wait_ticket_id);
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{wait_worker}/conversation/message"),
+        json!({ "id": Uuid::new_v4(), "target_ref": target, "content": "Yes, proceed" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_event(&f, wait_worker, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, wait_worker).await;
+
+    crate::scheduler::pass(&f.state).await;
+    let final_view = view_of(&f, &requirement).await;
+    assert_eq!(
+        final_view["tickets"][0]["endpoint_id"], spare["id"],
+        "answered waiting worker can migrate once idle below reserve"
+    );
+    assert_ne!(
+        final_view["tickets"][0]["session_id"],
+        json!(wait_worker.to_string())
+    );
+    assert_eq!(
+        final_view["tickets"][1]["session_id"],
+        json!(blk_worker.to_string()),
+        "blocked worker still stays put"
+    );
+    f.state.chats.shutdown().await;
+}

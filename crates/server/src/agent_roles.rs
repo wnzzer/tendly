@@ -312,18 +312,15 @@ pub async fn report(
         }
     }
     let endpoint_blocked = if report_state == ReportState::Blocked {
-        let classified = crate::failure::classify_reply(&summary);
-        let diagnosis = endpoint_failure
-            .map(|kind| {
-                (
-                    kind,
-                    crate::failure::resets_in(
-                        &format!("{} {}", summary, detail.as_deref().unwrap_or_default())
-                            .to_lowercase(),
-                    ),
-                )
-            })
-            .or(classified);
+        let diagnosis = endpoint_failure.map(|kind| {
+            (
+                kind,
+                crate::failure::resets_in(
+                    &format!("{} {}", summary, detail.as_deref().unwrap_or_default())
+                        .to_lowercase(),
+                ),
+            )
+        });
         if let Some((kind, resets_in)) = diagnosis {
             crate::stall::stalled(
                 state,
@@ -465,12 +462,20 @@ async fn note_turn(
     if db(state, move |store| store.session_role(id)).await? != Some(AgentRole::Worker) {
         return Ok(());
     }
-    let reported = crate::worker_watchdog::latest_worker_report(state, id)
-        .await?
+    let latest = crate::worker_watchdog::latest_worker_report(state, id).await?;
+    let reported = latest
+        .as_ref()
         .is_some_and(|report| report.created_at >= started_at);
+    let finalized_in_turn = latest.as_ref().is_some_and(|report| {
+        report.created_at >= started_at
+            && matches!(
+                report.state,
+                ReportState::Ready | ReportState::Waiting | ReportState::Blocked
+            )
+    });
     // A worker whose client failed, ran out of quota or was refused is held
     // up (crate::stall), not reminded: it could not report.
-    let stopped = crate::stall::turn_ended(state, id, status).await;
+    let stopped = crate::stall::turn_ended(state, id, status, !finalized_in_turn).await;
     let silent = !reported && !stopped && status == "completed";
     let reply = if silent {
         crate::stall::last_turn(state, id)

@@ -663,6 +663,12 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
             {
                 continue;
             }
+            // Do not move an idle worker away while it waits for an answer to
+            // a question or a decision on a blocked report; moving sessions
+            // would orphan the question and misroute the person's reply.
+            if crate::stall::waiting_on_report(state, session).await? {
+                continue;
+            }
             let Some(warning) = crate::quota_reserve::for_ticket(state, ticket, &limits, true)
                 .await?
                 .and_then(|reserve| reserve.warning().map(str::to_owned))

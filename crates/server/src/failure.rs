@@ -66,14 +66,14 @@ const RULES: &[Rule] = &[
     rule("余额不足", StallKind::Quota, false),
     rule("quota", StallKind::Quota, false),
     rule("rate_limit_error", StallKind::RateLimit, true),
-    rule("rate limit exceeded", StallKind::RateLimit, true),
-    rule("rate_limit_exceeded", StallKind::RateLimit, true),
+    rule("rate limit exceeded", StallKind::RateLimit, false),
+    rule("rate_limit_exceeded", StallKind::RateLimit, false),
     rule("too many requests", StallKind::RateLimit, false),
     rule("rate limit", StallKind::RateLimit, false),
     rule("429", StallKind::RateLimit, false),
     rule("authentication_error", StallKind::Auth, true),
-    rule("authentication failed", StallKind::Auth, true),
-    rule("expired credentials", StallKind::Auth, true),
+    rule("authentication failed", StallKind::Auth, false),
+    rule("expired credentials", StallKind::Auth, false),
     rule("invalid api key", StallKind::Auth, true),
     rule("invalid x-api-key", StallKind::Auth, true),
     rule("api key not valid", StallKind::Auth, true),
@@ -272,6 +272,17 @@ mod tests {
         assert!(classify_reply("I added a check for HTTP 429 and quota errors.").is_none());
         let long = format!("{} individual quota reached", "Done. ".repeat(30));
         assert!(classify_reply(&long).is_none());
+        // Generic auth/rate-limit phrases can come from git or third-party APIs;
+        // only structured client errors classify them, not free-form replies.
+        for text in [
+            "Authentication failed pushing to git remote",
+            "Expired credentials for external package registry",
+            "GitHub API rate limit exceeded",
+            "rate_limit_exceeded from upstream webhook",
+        ] {
+            assert!(classify_reply(text).is_none(), "{text}");
+            assert!(classify(text).is_some(), "{text}");
+        }
     }
 
     #[test]
