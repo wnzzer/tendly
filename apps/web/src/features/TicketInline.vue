@@ -16,11 +16,20 @@ const props = defineProps<{
   initial: string;
   /** Said to a worker mid-turn it steers that turn instead of waiting for the next. */
   steer: boolean;
+  /** True when the ticket's current worker session is not running. */
+  workerStopped?: boolean;
+  /** True after a reply was parked because no live worker session existed. */
+  parked?: boolean;
   prefill?: string;
   busy: boolean;
   error: string;
 }>();
-const emit = defineEmits<{ close: []; send: [text: string]; swap: [configuration: TicketConfiguration] }>();
+const emit = defineEmits<{
+  close: [];
+  send: [text: string];
+  swap: [configuration: TicketConfiguration];
+  restartAndDeliver: [text?: string];
+}>();
 const { t } = useI18n();
 const text = ref(props.prefill ?? "");
 const endpoint = ref(props.initial);
@@ -37,6 +46,15 @@ onMounted(() => void nextTick(() => field.value?.focus()));
 function send() {
   if (props.busy || !text.value.trim()) return;
   emit("send", text.value.trim());
+}
+function restartAndDeliver() {
+  if (props.busy) return;
+  if (props.parked) {
+    emit("restartAndDeliver");
+    return;
+  }
+  if (!text.value.trim()) return;
+  emit("restartAndDeliver", text.value.trim());
 }
 function swap() {
   const target = profile.value;
@@ -56,7 +74,7 @@ function swap() {
   <form
     class="inline"
     :aria-label="label"
-    @submit.prevent="kind === 'swap' ? swap() : send()"
+    @submit.prevent="kind === 'swap' ? swap() : parked || workerStopped ? restartAndDeliver() : send()"
     @keydown.esc.stop="emit('close')"
   >
     <template v-if="kind === 'swap'">
@@ -68,6 +86,11 @@ function swap() {
       <span v-else class="inline-none">{{ t("No other endpoint is available") }}</span>
       <button type="submit" class="small-button primary" :disabled="busy || !profile">{{ t("Confirm") }}</button>
     </template>
+    <template v-else-if="parked">
+      <button type="button" class="small-button primary" :disabled="busy" @click="restartAndDeliver">
+        {{ t("Restart and deliver") }}
+      </button>
+    </template>
     <template v-else>
       <input
         ref="field"
@@ -77,11 +100,23 @@ function swap() {
         :placeholder="kind === 'answer' ? t('Answer the worker…') : t('To the worker…')"
         :disabled="busy"
       />
-      <button type="submit" class="small-button primary" :disabled="busy || !text.trim()">
+      <button
+        v-if="workerStopped"
+        type="button"
+        class="small-button primary"
+        :disabled="busy || !text.trim()"
+        @click="restartAndDeliver"
+      >
+        {{ t("Restart and deliver") }}
+      </button>
+      <button v-else type="submit" class="small-button primary" :disabled="busy || !text.trim()">
         {{ t(kind === "answer" ? "Send answer" : steer ? "Steer" : "Send to worker") }}
       </button>
     </template>
     <button type="button" class="small-button" :disabled="busy" @click="emit('close')">{{ t("Cancel") }}</button>
+    <p v-if="!error && workerStopped && kind !== 'swap' && !parked" class="inline-warn">
+      {{ t("The worker session is no longer running; restarting will deliver your reply to the new worker.") }}
+    </p>
     <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
   </form>
 </template>
@@ -112,11 +147,17 @@ function swap() {
   color: var(--muted);
   font-size: var(--text-xs);
 }
-.inline-error {
+.inline-error,
+.inline-warn {
   flex: 1 0 100%;
   margin: 0;
-  color: var(--danger-ink);
   font-size: var(--text-xs);
+}
+.inline-error {
+  color: var(--danger-ink);
+}
+.inline-warn {
+  color: var(--warn-ink);
 }
 @media (pointer: coarse) {
   .inline input,

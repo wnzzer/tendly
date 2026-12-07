@@ -34,7 +34,7 @@ const root = ref<HTMLElement>();
 const toggle = ref<HTMLButtonElement>();
 const menu = ref<HTMLElement>();
 const opened = ref(false);
-const PILL: Partial<Record<RowActionId, string>> = { answer: "edit", accept: "check" };
+const PILL: Partial<Record<RowActionId, string>> = { answer: "edit", accept: "check", restart: "refresh" };
 const APPROVAL: RowAction = { id: "open", label: "Approve…" };
 const pill = computed(() => {
   if (!props.quiet) return undefined;

@@ -22,7 +22,7 @@ pub struct Observation {
     pub last_progress: Option<DateTime<Utc>>,
     pub warning: Option<String>,
     fingerprint: Option<u64>,
-    resumed: Option<DateTime<Utc>>,
+    pub(crate) resumed: Option<DateTime<Utc>>,
     suspended: bool,
     grace_at: Option<DateTime<Utc>>,
 }

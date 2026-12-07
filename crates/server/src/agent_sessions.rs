@@ -16,8 +16,39 @@ use crate::{
     db,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashSet, sync::Mutex, time::Duration};
 use tendly_domain::{ProviderKind, Ref, RefKind, Session, SessionId};
+
+static STARTING: Mutex<Option<HashSet<SessionId>>> = Mutex::new(None);
+
+struct StartingGuard(SessionId);
+
+impl StartingGuard {
+    fn acquire(id: SessionId) -> Self {
+        STARTING
+            .lock()
+            .expect("starting sessions")
+            .get_or_insert_with(HashSet::new)
+            .insert(id);
+        Self(id)
+    }
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        if let Some(all) = STARTING.lock().expect("starting sessions").as_mut() {
+            all.remove(&self.0);
+        }
+    }
+}
+
+pub(crate) fn starting(id: SessionId) -> bool {
+    STARTING
+        .lock()
+        .expect("starting sessions")
+        .as_ref()
+        .is_some_and(|all| all.contains(&id))
+}
 
 /// Sessions one session may have running at once.
 const RUNNING_CHILDREN: usize = 4;
@@ -471,6 +502,7 @@ where
         }
         checkout = (Some(reused.path), reused.branch, reused.base);
     }
+    let starting_guard = StartingGuard::acquire(id);
     adopt(id).await?;
     if checkout.0.is_none() && isolated {
         let moved = match crate::checkouts::isolate_child(state, id, branch, base, ticket_git).await
@@ -498,6 +530,7 @@ where
         // done rather than holding this call open that long.
         let (state, path) = (state.clone(), checkout.0.clone());
         tokio::spawn(async move {
+            let _starting_guard = starting_guard;
             crate::worktree_setup::ready(&state, path.as_deref()).await;
             let started = async {
                 let worker = db(&state, move |store| store.session_role(id)).await?

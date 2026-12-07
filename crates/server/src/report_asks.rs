@@ -390,7 +390,7 @@ async fn run_due(state: &AppState, ask: ReportAsk) -> Result<(), ApiError> {
     // Still the question the worker is waiting on, from the ticket's worker.
     let (latest, ticket) = db(state, move |store| {
         Ok((
-            store.reports(session, 1)?.pop().map(|report| report.id),
+            store.latest_worker_authored_report_id(session)?,
             store.ticket_of_session(session)?,
         ))
     })
@@ -461,6 +461,23 @@ async fn run_due(state: &AppState, ask: ReportAsk) -> Result<(), ApiError> {
         None,
     )
     .await?;
+    if !crate::agent::live(state, session)
+        && !crate::agent_sessions::starting(session)
+        && let Err(error) = crate::orchestrator::check_restart(state, &ticket, &check.run).await
+    {
+        let req_id = ticket.requirement_id;
+        if let Ok(Some(requirement)) = db(state, move |store| store.requirement(req_id)).await {
+            crate::scheduler::notify_brain(
+                state,
+                requirement.brain_session_id,
+                Ref::uuid(RefKind::Ticket, ticket.id),
+                format!(
+                    "\n- {} {} (ticket {}): automatic check `{}` succeeded while the worker was gone, but automatic restart did not run ({}). Restart the ticket to continue.",
+                    ticket.key, ticket.title, ticket.id, check.run, error.message
+                ),
+            );
+        }
+    }
     Ok(())
 }
 

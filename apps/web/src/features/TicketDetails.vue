@@ -42,7 +42,13 @@ const props = defineProps<{
   checkout?: string;
   branch?: string;
 }>();
-const emit = defineEmits<{ close: []; save: [configuration: TicketConfiguration]; restart: []; openWorker: [] }>();
+const emit = defineEmits<{
+  close: [];
+  save: [configuration: TicketConfiguration];
+  restart: [];
+  restartNow: [];
+  openWorker: [];
+}>();
 const { t } = useI18n();
 const dialog = ref<HTMLDialogElement>();
 const modelChip = ref<InstanceType<typeof ChatModelChip>>();
@@ -129,16 +135,25 @@ const minutesSince = (time: string) => String(Math.max(0, Math.floor((props.now 
 const executor = computed(() => ticketExecutor(props.ticket, props.profiles, t));
 const conditions = computed(() => acceptanceSummary(props.ticket.acceptance));
 const acceptance = computed(() => ticketAcceptanceActions(props.ticket));
+/** Worker exited or disappeared: one-click restart on its current configuration leads. */
+const restartNowFirst = computed(() => props.ticket.stage === "running" && props.ticket.stall?.kind === "exited");
 /** Running on a worker that stopped or ran short: moving it is what to do, so it is the one loud button. */
 const restartFirst = computed(
-  () => ["stuck", "reserve"].includes(ticketAttention(props.ticket)?.kind ?? "") && props.ticket.stage === "running",
+  () =>
+    !restartNowFirst.value &&
+    ["stuck", "reserve"].includes(ticketAttention(props.ticket)?.kind ?? "") &&
+    props.ticket.stage === "running",
 );
 const restartInMenu = computed(() => props.ticket.stage === "running" && !restartFirst.value);
+const restartNowInMenu = computed(
+  () => props.ticket.stage === "running" && !restartNowFirst.value && ticketAttention(props.ticket)?.kind === "stuck",
+);
 const hasMenu = computed(
   () =>
     !configuring.value &&
     (!!acceptance.value?.force ||
       (!!acceptance.value && hasAutoChecks(props.ticket.acceptance)) ||
+      restartNowInMenu.value ||
       restartInMenu.value),
 );
 /** Why it is held up or what it asks, once each: the report it handed over is shown further down. */
@@ -322,6 +337,9 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             </button>
             <div v-show="menuOpen" class="td-menu-list" role="menu" @click="menuOpen = false">
               <slot name="menu" />
+              <button v-if="restartNowInMenu" type="button" role="menuitem" @click="emit('restartNow')">
+                {{ t("Restart") }}
+              </button>
               <button v-if="restartInMenu" type="button" role="menuitem" @click="emit('restart')">
                 {{ t("Continue on another endpoint") }}
               </button>
@@ -351,6 +369,15 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             :disabled="!profile || loading || staleModel || busy"
           >
             {{ t(restarting ? "Continue on another endpoint" : "Save") }}
+          </button>
+          <button
+            v-else-if="restartNowFirst"
+            type="button"
+            class="small-button primary"
+            :disabled="busy"
+            @click="emit('restartNow')"
+          >
+            {{ t("Restart") }}
           </button>
           <button
             v-else-if="restartFirst"

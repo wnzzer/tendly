@@ -16,10 +16,12 @@ use crate::{ApiError, AppState, db};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
-use tendly_domain::{ReportState, SessionId, SessionStatus, Stall, StallKind, TicketStage};
-use tendly_persistence::NewReport;
+use tendly_domain::{
+    Ref, RefKind, ReportState, SessionId, SessionStatus, Stall, StallKind, Ticket, TicketStage,
+};
+use tendly_persistence::{NewReport, STALL_DETAIL_PREFIX};
 use uuid::Uuid;
 
 /// How long an endpoint is held when it did not say when it recovers.
@@ -263,6 +265,40 @@ async fn has_dangling_turn(state: &AppState, session: SessionId) -> Result<bool,
         .is_some_and(|turn| turn["status"] == "running"))
 }
 
+async fn waiting_on_report(state: &AppState, session: SessionId) -> Result<bool, ApiError> {
+    let Some(report) = db(state, move |store| store.latest_worker_report(session)).await? else {
+        return Ok(false);
+    };
+    if report.state != ReportState::Waiting {
+        return Ok(matches!(
+            report.state,
+            ReportState::Blocked | ReportState::Failed
+        ));
+    }
+    let id = report.id;
+    let answer = db(state, move |store| store.report_ask(id))
+        .await?
+        .and_then(|ask| ask.answer);
+    Ok(answer.is_none())
+}
+
+async fn watchdog_can_resume(
+    state: &AppState,
+    ticket: &Ticket,
+    session: SessionId,
+) -> Result<bool, ApiError> {
+    if !ticket.stall_recoveries.is_empty()
+        || !has_dangling_turn(state, session).await?
+        || waiting_on_report(state, session).await?
+    {
+        return Ok(false);
+    }
+    Ok(crate::worker_watchdog::observation(state, session)
+        .await
+        .resumed
+        .is_none())
+}
+
 /// A worker's client process ended by itself, or failed: unless something
 /// already explained it, its ticket is held up.
 pub async fn exited(state: &AppState, session: SessionId, failure: Option<String>) {
@@ -283,8 +319,10 @@ pub async fn exited(state: &AppState, session: SessionId, failure: Option<String
                 resets_in: None,
             });
         // The watchdog can recover an interrupted turn once. Keep explicit
-        // quota/auth diagnoses on the ordinary stall path.
-        if diagnosis.kind == StallKind::Exited && has_dangling_turn(state, session).await? {
+        // quota/auth diagnoses and unrecoverable exits on the stall path.
+        if diagnosis.kind == StallKind::Exited
+            && watchdog_can_resume(state, &ticket, session).await?
+        {
             return Ok(false);
         }
         stalled(state, session, diagnosis).await
@@ -295,12 +333,14 @@ pub async fn exited(state: &AppState, session: SessionId, failure: Option<String
     }
 }
 
-/// Sessions the sweep has looked at and found nothing to say about.
-static SWEPT: Mutex<Option<HashSet<SessionId>>> = Mutex::new(None);
+/// Reconcile running tickets whose workers are gone after a server restart.
+pub async fn reconcile_after_restart(state: &AppState) -> Result<(), ApiError> {
+    sweep(state).await
+}
 
-/// Running tickets whose worker is not running and whose last turn failed --
-/// it stopped before Tendly could see why, or while Tendly was down -- are
-/// held up too. Each such session is looked at once.
+/// Running tickets whose worker is no longer live (and was not intentionally
+/// put to sleep by `idle_stop` or waiting on a watchdog dangling-turn resume)
+/// are held up so the person can restart them and the brain is woken.
 pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
     let running = db(state, |store| store.tickets_in_stage(TicketStage::Running)).await?;
     for ticket in running {
@@ -309,54 +349,110 @@ pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
         };
         if ticket.stall.is_some()
             || crate::agent::live(state, session)
-            || SWEPT
-                .lock()
-                .expect("swept")
-                .get_or_insert_with(HashSet::new)
-                .contains(&session)
+            || crate::agent_sessions::starting(session)
+            || crate::orchestrator::restarting(ticket.id)
         {
             continue;
         }
-        let Some(record) = db(state, move |store| store.get_session(session)).await? else {
+        let record = db(state, move |store| store.get_session(session)).await?;
+        if let Some(record) = &record
+            && (record.stop_reason.is_some()
+                || !matches!(
+                    record.status,
+                    SessionStatus::Stopped | SessionStatus::Failed
+                )
+                || record
+                    .checkout_path
+                    .as_deref()
+                    .is_some_and(|path| crate::worktree_setup::preparing(state, path)))
+        {
+            continue;
+        }
+        if watchdog_can_resume(state, &ticket, session).await? {
+            continue;
+        }
+        let Some(record) = record else {
+            stalled_missing_session(state, &ticket, session).await?;
             continue;
         };
-        if record.stop_reason.is_some()
-            || !matches!(
-                record.status,
-                SessionStatus::Stopped | SessionStatus::Failed
-            )
-        {
-            continue;
-        }
-        if has_dangling_turn(state, session).await? {
-            continue;
-        }
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
-        let diagnosis = match (&turn, record.status) {
-            (Some(turn), _) if turn.status == "failed" || turn.status == "completed" => {
+        let diagnosis = match &turn {
+            Some(turn) if turn.status == "failed" || turn.status == "completed" => {
                 let (errors, reply) = last_turn(state, session).await?;
                 diagnose(&turn.status, &errors, reply.as_deref())
             }
-            (_, SessionStatus::Failed) => Some(Diagnosis {
-                kind: StallKind::Exited,
-                said: clip(
-                    record
-                        .error
-                        .as_deref()
-                        .unwrap_or("The client failed to start."),
-                ),
-                resets_in: None,
-            }),
             _ => None,
-        };
-        SWEPT
-            .lock()
-            .expect("swept")
-            .get_or_insert_with(HashSet::new)
-            .insert(session);
-        if let Some(diagnosis) = diagnosis {
-            stalled(state, session, diagnosis).await?;
         }
+        .unwrap_or_else(|| Diagnosis {
+            kind: StallKind::Exited,
+            said: clip(
+                record
+                    .error
+                    .as_deref()
+                    .unwrap_or("The worker session is no longer running."),
+            ),
+            resets_in: None,
+        });
+        stalled(state, session, diagnosis).await?;
+    }
+    Ok(())
+}
+
+async fn stalled_missing_session(
+    state: &AppState,
+    expected: &Ticket,
+    session: SessionId,
+) -> Result<(), ApiError> {
+    let now = Utc::now();
+    let stall = Stall {
+        kind: StallKind::Exited,
+        reason: reason(
+            StallKind::Exited,
+            expected.provider.label(),
+            None,
+            "The worker session is no longer available.",
+        ),
+        detail: Some("The worker session is no longer available.".into()),
+        session_id: session,
+        endpoint_id: expected.endpoint_id,
+        resets_at: None,
+        since: now,
+        pending_failover: false,
+    };
+    let (saved, requirement) = {
+        let _change = CHANGES.lock().await;
+        let Some(mut ticket) = db(state, {
+            let id = expected.id;
+            move |store| store.ticket(id)
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        if ticket.stage != TicketStage::Running
+            || ticket.session_id != Some(session)
+            || ticket.stall.is_some()
+        {
+            return Ok(());
+        }
+        ticket.stall = Some(stall.clone());
+        ticket.updated_at = now;
+        let requirement_id = ticket.requirement_id;
+        db(state, move |store| store.save_worker_stall(&ticket, None)).await?;
+        let requirement = db(state, move |store| store.requirement(requirement_id)).await?;
+        (true, requirement)
+    };
+    if saved && let Some(requirement) = requirement {
+        crate::scheduler::notify_brain(
+            state,
+            requirement.brain_session_id,
+            Ref::uuid(RefKind::Ticket, expected.id),
+            format!(
+                "\n- {} {} (ticket {}): {}",
+                expected.key, expected.title, expected.id, stall.reason
+            ),
+        );
+        crate::scheduler::wake();
     }
     Ok(())
 }
@@ -513,7 +609,7 @@ async fn save_stall(
     db(state, move |store| {
         let report = ticket.stall.as_ref().filter(|stall| !stall.pending_failover);
         let detail = report.map(|stall| format!(
-            "Noted by Tendly. The client said: {}\n{explanation}\nRestart the ticket on another client or endpoint (tendly_ticket restart), keeping its worktree; or wait and message the worker.",
+            "{STALL_DETAIL_PREFIX}The client said: {}\n{explanation}\nRestart the ticket on another client or endpoint (tendly_ticket restart), keeping its worktree; or wait and message the worker.",
             stall.detail.as_deref().unwrap_or(&stall.reason)
         ));
         store.save_worker_stall(&ticket, report.map(|stall| NewReport {
