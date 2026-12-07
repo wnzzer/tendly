@@ -113,6 +113,51 @@ Structured Codex, Claude Code and Pi conversations run directly in Rust. There i
 
 Precedence is command line → environment → file → default. `--lan` outranks the file only about the host: a port written down is still the port that was meant. `TENDLY_HOME` and `TENDLY_STATE_DIR` cannot come from the file, which lives inside the directory they choose.
 
+## Managing an endpoint
+
+**Settings → Endpoint profiles** manages each endpoint; agents do the same through `tendly_endpoint` ([Agent tools](agent-tools.md#managing-endpoints)), and every change they make waits for you to approve it in the window.
+
+### Enable and disable
+
+Each endpoint in the list has a switch; an open endpoint shows the same switch at the top of its settings, with an optional **Reason** and **Enable again at** time. A disabled endpoint carries a *Disabled* badge and its reason in the list.
+
+- It takes no new tickets and is never chosen as a cross-reviewer. Backup routing and automatic endpoint switches skip it, and `tendly_ticket plan`/`add` naming it is refused with its reason, so the brain picks another endpoint. A queued ticket that names it waits (or moves to a backup endpoint) as it would for any endpoint that cannot be used now.
+- Sessions already running on it are not stopped.
+- Its configuration and key stay as they are: switched back on, it can be used at once. A pause with an end enables itself when that time passes.
+- REST: `PUT /api/endpoint-profiles/{id}/enabled` with `{"enabled": false, "reason": "…", "until": "2026-12-08T09:00:00Z"}` or `{"enabled": true}`. The list (`GET /api/endpoint-profiles`) shows `enabled`, `disabled` (`at`, `reason`, `until`), and `reason: "disabled"` while it lasts. Stored in the `disabled` column (SQLite migration 0047).
+
+Deleting an endpoint still asks first in the window, and so does `tendly_endpoint delete`; disable one you may want back instead.
+
+### Environment variables
+
+An endpoint's variables are given to every session started on it afterwards (see [Advanced environment configuration](#advanced-environment-configuration) for the rules): set a value, remove the entry, or **Unset** a variable the session would otherwise inherit. A secret reference shows only whether it is **Set** or **Not set**; its value is typed in that row and goes straight to Tendly's key store, and is never shown again. REST: `PATCH /api/endpoint-profiles/{id}` with `environment`.
+
+For example, to have Claude Code compact at 400k tokens on one Claude endpoint, add `CLAUDE_CODE_AUTO_COMPACT_WINDOW` = `400000` as a plain value there, or ask an agent to:
+
+```json
+{"action": "update", "id": "<profile id>", "environment": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"}}
+```
+
+Agents cannot write secrets: a key, a token or a secret reference is refused, and so is changing or removing a variable that holds one.
+
+![An agent's tendly_endpoint change waiting for approval in the window](assets/endpoint-agent-confirm.png)
+
+### Context windows by endpoint and model
+
+Under **Advanced**, the default model's **Context window** and each chosen model's window are set for that endpoint alone (a host configuration lists its windows by model ID). Such a window:
+
+- counts a session's context on that endpoint in the panel, ahead of a window set for the model on every endpoint and the published one;
+- reaches the client as the window it has (Claude Code: `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; Codex: `model_context_window`; Pi: the model's `contextWindow`);
+- cannot exceed the model's own window, as the endpoint's catalog last reported it or as published, so a 200k model is never raised beyond 200k.
+
+For Claude Code, **Compact at the window** also sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to that window at launch; an explicit environment value for it wins. Nothing is set by default: an endpoint with no window keeps the client's own behavior. REST: `GET`/`PUT /api/endpoint-profiles/{id}/context-windows` with `{"models": {"<model id>": {"context_window": 180000, "auto_compact": true}}}` (an empty `models` removes them all); `GET /api/models/context?model=…&endpoint=…` answers with that endpoint's window. These are kept in `<state>/model-limits.json` beside the per-model windows, which `PUT /api/models/limits` replaces without touching an endpoint's own.
+
+![A disabled endpoint: the list switch and badge, and its reason and end in its settings](assets/endpoint-management.png)
+
+![An endpoint's own context window, with Claude Code compacting at it](assets/endpoint-context-window.png)
+
+![Endpoint environment variables: a value, an Unset, and a secret shown only as set](assets/endpoint-environment.png)
+
 ## Advanced environment configuration
 
 Expand **Advanced environment** in an endpoint profile, new-session form or native-history loader. To inspect an existing session without launching it, use its sidebar settings gear or the pane's session-actions menu. A running session is read-only here; only `stopped` / `failed` sessions can save changes. Saving never starts, stops or restarts a process. Changes apply at its next explicit launch.
@@ -120,7 +165,7 @@ Expand **Advanced environment** in an endpoint profile, new-session form or nati
 - Profile environment defaults are merged with new-session overrides and snapshotted into that session's effective explicit map. Later profile edits do not change existing sessions. Editing an existing session **replaces the entire effective map**, not a partial merge.
 - History loading with no overrides omits the environment field and preserves an already-imported session's map. Repeating an import with different explicit overrides returns a conflict (409); it never silently changes a running session.
 - The inherited backend environment is not copied into SQLite or exposed by the editor. Another terminal's exports, shell startup configuration and an old session's temporary environment cannot be reconstructed from history. Native configuration files retain the CLI's own precedence; an environment overlay does not rewrite those files or promise to override every native setting.
-- **Literal** assigns the exact value: `$PATH`, `${NAME}`, `~` and command-looking text are not shell-expanded. Literal values are plaintext local metadata, so never enter credentials there. **Secret reference** accepts only `env:TENDLY_SECRET_NAME`; configure that variable for the backend and it is resolved only at launch, never returned as an editor value. **Unset** explicitly removes a child-process variable.
+- **Literal** assigns the exact value: `$PATH`, `${NAME}`, `~` and command-looking text are not shell-expanded. Literal values are plaintext local metadata, so never enter credentials there. **Secret reference** accepts only `env:TENDLY_SECRET_NAME`; type its value in the endpoint editor (Tendly's key store) or set that variable for the backend, and it is resolved only at launch, never returned as an editor value. **Unset** explicitly removes a child-process variable.
 - Deleting an override is not the same as **Unset**. In a new-session draft it reveals any profile default; in an existing session's replacement map it drops that explicit value and leaves the base launch environment to apply. Native config-file settings still follow native-client behavior.
 - Names use `[A-Za-z_][A-Za-z0-9_]{0,127}`. `HOME`, `USERPROFILE`, `PWD`, `OLDPWD`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `CLAUDECODE` and all `TENDLY_*` names are reserved, case-insensitively. Names containing `TOKEN`, `SECRET`, `PASSWORD`, `PRIVATE_KEY`, `API_KEY` or `AUTHORIZATION`, and proxy/base URLs containing user information, require a secret reference instead of a literal value (or may be unset).
 - Limits: 64 explicit entries and 64 KiB of serialized JSON; literal and resolved secret values are at most 8192 UTF-8 bytes and cannot contain NUL. Profile defaults and per-session overrides must also fit the limits after merging.

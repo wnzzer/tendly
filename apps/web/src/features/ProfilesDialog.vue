@@ -1010,9 +1010,8 @@ onBeforeUnmount(() => {
               >
                 <span :class="['provider-mark', p.provider]"><ProviderIcon :provider="p.provider" /></span>
                 <span
-                  ><strong
-                    >{{ p.name
-                    }}<span v-if="isPaused(p)" class="paused-badge">{{ t("Endpoint disabled") }}</span></strong
+                  ><strong>{{ p.name }}</strong
+                  ><span v-if="isPaused(p)" class="paused-badge">{{ t("Endpoint disabled") }}</span
                   ><small :class="{ 'shared-profile-label': !!p.native_config }">{{
                     isPaused(p) ? pauseSummary(p) : profileSummary(p)
                   }}</small></span
@@ -1779,7 +1778,7 @@ onBeforeUnmount(() => {
 }
 .paused-badge {
   display: inline-block;
-  margin-left: 6px;
+  margin-top: 3px;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--warn-soft);
@@ -1804,6 +1803,7 @@ onBeforeUnmount(() => {
 .preference-switch {
   appearance: none;
   flex: none;
+  align-self: center;
   position: relative;
   width: 38px;
   height: 22px;
@@ -1830,6 +1830,18 @@ onBeforeUnmount(() => {
 }
 .preference-switch:checked::after {
   transform: translateX(16px);
+}
+.setting-row > .preference-switch {
+  justify-self: end;
+  width: 38px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+}
+.setting-row > .preference-switch:not(:checked) {
+  background: var(--line-strong);
 }
 .preference-switch:disabled {
   cursor: default;

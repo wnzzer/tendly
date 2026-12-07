@@ -311,13 +311,15 @@ async function undo(notice: Notice) {
 }
 .agent-request dl {
   display: grid;
-  grid-template-columns: auto 1fr;
+  /* A long label (a variable's name) wraps rather than squeeze its value. */
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
   gap: 4px 12px;
   margin: 0;
   font-size: var(--text-sm);
 }
 .agent-request dt {
   color: var(--ink-soft);
+  overflow-wrap: anywhere;
 }
 .agent-request dd {
   margin: 0;
