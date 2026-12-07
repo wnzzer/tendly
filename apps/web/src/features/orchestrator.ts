@@ -56,6 +56,19 @@ export interface VerifierNote {
   at: string;
 }
 
+export type ReviewFailureKind = "launch" | "turn" | "exited" | "model" | "quota" | "rate_limit" | "auth" | "gone";
+
+/** How the last review attempt failed: which endpoint and reviewer session, and why. */
+export interface ReviewFailure {
+  kind: ReviewFailureKind;
+  /** Absent when the reviewer session was gone and its endpoint is not known. */
+  endpoint?: string | null;
+  endpoint_name?: string | null;
+  session?: string | null;
+  error: string;
+  at: string;
+}
+
 export interface Acceptance {
   workspace?: string;
   label: string;
@@ -80,6 +93,10 @@ export interface Acceptance {
     repair_attempts?: number;
     repair_message?: string;
     repair_stopped?: string;
+    paused?: boolean;
+    /** The review round under way: its reviewer session. */
+    round?: { id: string; reviewer: string } | null;
+    last_failure?: ReviewFailure | null;
   };
   reruns?: number;
 }
@@ -390,6 +407,13 @@ export interface RequirementView {
   progress: Progress;
 }
 
+/** A session of a ticket as the sidebar marks it: its key and what the session is for. */
+export interface TicketSessionMark {
+  session_id: string;
+  ticket_key: string;
+  role: "worker" | "reviewer" | "verifier";
+}
+
 export interface BrainSummary {
   approvals?: PermissionRequest[];
   session: Session;
@@ -399,13 +423,24 @@ export interface BrainSummary {
   requirements: { id: string; title: string; status: RequirementStatus; progress: Progress; waiting: number }[];
   /** Sessions it started for tickets: listed under it, not in their workspace. */
   worker_session_ids: string[];
+  /** Its tickets' workers, reviewers and verifiers, each with the ticket key. */
+  ticket_sessions?: TicketSessionMark[];
   ticket_notices?: TicketNoticeState[];
   requirement_notices?: RequirementNoticeState[];
 }
 
 /** The sessions the super agent owns, which workspace lists leave out unless asked. */
 export function superAgentSessionIds(brains: readonly BrainSummary[]): string[] {
-  return brains.flatMap(brain => [brain.session.id, ...brain.worker_session_ids]);
+  return brains.flatMap(brain => [
+    brain.session.id,
+    ...brain.worker_session_ids,
+    ...(brain.ticket_sessions ?? []).map(mark => mark.session_id),
+  ]);
+}
+
+/** Each ticket session by id, for the sidebar's mark; a worker's, a reviewer's and a verifier's differ. */
+export function ticketSessionMarks(brains: readonly BrainSummary[]): ReadonlyMap<string, TicketSessionMark> {
+  return new Map(brains.flatMap(brain => (brain.ticket_sessions ?? []).map(mark => [mark.session_id, mark] as const)));
 }
 
 const base = "/orchestrator";
@@ -446,6 +481,8 @@ export const withdrawBrainMessage = (brainId: string, messageId: string) =>
  * agent's pane rather than as a plain conversation.
  */
 export const knownBrains = ref<BrainSummary[]>([]);
+/** The ticket a session belongs to and its part in it, for the sidebar row's mark. */
+export const ticketMarks = computed(() => ticketSessionMarks(knownBrains.value));
 export const archivedBrainIds = ref<string[]>([]);
 export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
 let refreshingBrains: Promise<BrainSummary[]> | undefined;
@@ -681,6 +718,8 @@ export const emergencyRelease = (requirementId: string, reason: string, ticketId
     confirmed: true,
     ...(ticketIds ? { ticket_ids: ticketIds } : {}),
   });
+/** A review failed on one endpoint: leave it out and send the review to another now. */
+export const switchReviewEndpoint = (id: string) => post(`/tickets/${encodeURIComponent(id)}/review/switch-endpoint`);
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
@@ -1018,6 +1057,45 @@ export function reviewInProgress(ticket: Ticket): Acceptance | undefined {
       condition.status === "running" &&
       (ticket.stage === "review" || condition.review_retry?.post_delivery),
   );
+}
+
+/** The failure of a review that could not be carried out and waits for another try. */
+export function reviewFailure(condition: Acceptance): ReviewFailure | undefined {
+  if (condition.kind !== "review" || condition.met || condition.status !== "pending") return undefined;
+  return condition.review_retry?.last_failure ?? undefined;
+}
+
+/** The reviewer's session to open: the one reviewing now, else the one that failed. Never read from text. */
+export function reviewSessionId(condition: Acceptance): string | undefined {
+  if (condition.kind !== "review" || condition.met) return undefined;
+  if (condition.status === "running") return condition.review_retry?.round?.reviewer ?? undefined;
+  return reviewFailure(condition)?.session ?? undefined;
+}
+
+/**
+ * Why a review failed, in a few English words for `t()`: the kind says it, and
+ * for a turn or launch that failed the HTTP status the client reported.
+ */
+export function reviewFailureReason(failure: ReviewFailure): { key: string; params?: Record<string, string> } {
+  switch (failure.kind) {
+    case "gone":
+      return { key: "the reviewer is gone" };
+    case "exited":
+      return { key: "the client stopped" };
+    case "quota":
+      return { key: "quota used up" };
+    case "rate_limit":
+      return { key: "rate limited" };
+    case "auth":
+      return { key: "sign-in failed" };
+    case "model":
+      return { key: "model unavailable" };
+    default: {
+      const status = /\b(?:HTTP|status(?: code)?)[\s:=]*([45]\d\d)\b/i.exec(failure.error)?.[1];
+      if (status) return { key: "HTTP {status}", params: { status } };
+      return { key: failure.kind === "launch" ? "launch failed" : "the turn failed" };
+    }
+  }
 }
 
 export function reviewRepair(ticket: Ticket) {

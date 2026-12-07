@@ -1766,3 +1766,135 @@ async fn a_recently_failed_gemini_reviewer_yields_to_a_healthy_claude_endpoint()
     assert_eq!(view["tickets"][0]["reviewer"]["provider"], "claude_code");
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_failed_review_names_its_session_and_endpoint_and_can_move_to_another_endpoint() {
+    use tendly_domain::{AcceptanceStatus, ReviewFailureKind};
+    let f = chat_fixture();
+    let (brain, requirement, ticket, worker, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let id = ticket.parse().unwrap();
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "brain_window_ms": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, other) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({ "name": "Claude B", "provider": "claude_code", "model": "fixture-review-model", "environment": {"FIXTURE_AUTH": {"kind": "literal", "value": "test"}} }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+
+    // Nothing has failed yet: there is nothing to move.
+    let view = view_of(&f, &requirement).await;
+    let acceptance = &view["tickets"][0]["acceptance"][0];
+    assert_eq!(acceptance["status"], "running");
+    let reviewer: Uuid = view["tickets"][0]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        acceptance["review_retry"]["round"]["reviewer"],
+        reviewer.to_string(),
+        "a review under way carries its reviewer session as a field"
+    );
+    let switch = format!("/api/orchestrator/tickets/{ticket}/review/switch-endpoint");
+    let (status, _) = call(f.app(), "POST", &switch, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let failed_on = f
+        .state
+        .store
+        .get_session(reviewer)
+        .unwrap()
+        .unwrap()
+        .endpoint_profile_id
+        .unwrap();
+    fail_review_turn(&f, reviewer, "request failed: HTTP 400 Bad Request").await;
+    crate::scheduler::pass(&f.state).await;
+    let row = f.state.store.ticket(id).unwrap().unwrap();
+    let condition = &row.acceptance[0];
+    assert_eq!(condition.status, AcceptanceStatus::Pending);
+    let failure = condition
+        .review_retry
+        .as_ref()
+        .and_then(|retry| retry.last_failure.as_ref())
+        .expect("the failure is recorded as a field");
+    assert_eq!(failure.session, Some(reviewer));
+    assert_eq!(failure.endpoint, Some(failed_on));
+    assert!(
+        failure
+            .endpoint_name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("Claude"))
+    );
+    assert_eq!(failure.kind, ReviewFailureKind::Turn);
+    assert!(failure.error.contains("HTTP 400"), "{}", failure.error);
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["acceptance"][0]["review_retry"]["last_failure"]["session"],
+        reviewer.to_string()
+    );
+
+    // Retry on another endpoint: the failed one is out, the review starts at once.
+    let (status, view) = call(f.app(), "POST", &switch, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let view = until(&f, &requirement, |view| {
+        view["tickets"][0]["acceptance"][0]["status"] == "running"
+    })
+    .await;
+    let next: Uuid = view["tickets"][0]["reviewer"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(next, reviewer);
+    let next_endpoint = f
+        .state
+        .store
+        .get_session(next)
+        .unwrap()
+        .unwrap()
+        .endpoint_profile_id
+        .unwrap();
+    assert_ne!(
+        next_endpoint, failed_on,
+        "the endpoint that failed is left out"
+    );
+    let row = f.state.store.ticket(id).unwrap().unwrap();
+    let retry = row.acceptance[0].review_retry.as_ref().unwrap();
+    assert!(
+        retry.last_failure.is_none(),
+        "a new round clears the failure"
+    );
+    assert!(retry.endpoints[&failed_on].failures >= 4);
+
+    // The sidebar's toggle covers the reviewers too, each marked with its ticket and part.
+    let (_, brains) = call(f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+    let marks = brains["brains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["session"]["id"] == brain.to_string())
+        .unwrap()["ticket_sessions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let role_of = |session: Uuid| {
+        marks
+            .iter()
+            .find(|mark| mark["session_id"] == session.to_string())
+            .map(|mark| (mark["role"].clone(), mark["ticket_key"].clone()))
+    };
+    assert_eq!(role_of(worker), Some((json!("worker"), json!("A"))));
+    assert_eq!(role_of(reviewer), Some((json!("reviewer"), json!("A"))));
+    assert_eq!(role_of(next), Some((json!("reviewer"), json!("A"))));
+    f.state.chats.shutdown().await;
+}

@@ -57,6 +57,7 @@ import {
   oneLine,
   recheckRequirement,
   recheckTicket,
+  switchReviewEndpoint,
   refreshSchedulerSettings,
   loadTicketTokens,
   schedulerSettings as settings,
@@ -1804,6 +1805,8 @@ async function setUp() {
           :busy="!!busy"
           :now="now"
           :open-file="refFor(ticketDetail, condition.workspace)"
+          :can-switch-endpoint="ticketDetail.stage === 'review' || ticketDetail.stage === 'delivered'"
+          @switch-endpoint="act(`switch-review:${ticketDetail.id}`, () => switchReviewEndpoint(ticketDetail!.id))"
           @check="toggleCondition({ ticket: ticketDetail, index }, $event)"
           @open-verifier="
             openVerifier($event);

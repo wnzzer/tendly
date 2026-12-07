@@ -68,6 +68,9 @@ export const sessions: Session[] = [
     checkout_branch: "tendly/critical-path",
   }),
   session("s-12", "T-12 worker", { endpoint_profile_id: "ep-pro" }),
+  session("s-13", "T-13 worker"),
+  session("s-r13", "T-13 · reviewer", { provider: "codex", endpoint_profile_id: "ep-codex" }),
+  session("s-r14", "T-14 · reviewer", { provider: "codex", endpoint_profile_id: "ep-codex" }),
 ];
 
 const cond = (label: string, extra: Partial<Acceptance> = {}): Acceptance => ({
@@ -310,6 +313,50 @@ const usability: Ticket[] = [
       detail: "pnpm test 全过（214 项）；截图在 docs/assets/ui-refresh/critical-*.png。",
       created_at: ago(19),
     },
+  }),
+  ticket("T-13", "复审进行中也能打开复审会话", "review", {
+    session_id: "s-13",
+    activity: "idle",
+    endpoint_id: "ep-max",
+    effective_model: "claude-opus-4-6",
+    reviewer: { session_id: "s-r13", provider: "codex", endpoint: "Codex 团队", model: "gpt-5.2-codex" },
+    acceptance: [
+      passed("全套检查", 6),
+      cond("Cross-review", {
+        kind: "review",
+        status: "running",
+        checked_at: ago(7),
+        output: "Under review by the verifier (s-r13).",
+        review_retry: { round: { id: "round-13", reviewer: "s-r13" } },
+      }),
+    ],
+  }),
+  ticket("T-14", "复审失败时说清端点和原因，并能换端点重试", "review", {
+    session_id: "s-14",
+    activity: "idle",
+    endpoint_id: "ep-max",
+    effective_model: "claude-opus-4-6",
+    reviewer: { session_id: "s-r14", provider: "codex", endpoint: "Codex 团队", model: "gpt-5.2-codex" },
+    acceptance: [
+      passed("全套检查", 12),
+      cond("Cross-review", {
+        kind: "review",
+        status: "pending",
+        checked_at: ago(2),
+        output:
+          "No verifier could review this: Reviewer turn failed on Codex 团队: request failed: HTTP 400 Bad Request",
+        review_retry: {
+          last_failure: {
+            kind: "turn",
+            endpoint: "ep-codex",
+            endpoint_name: "Codex 团队",
+            session: "s-r14",
+            error: "request failed: HTTP 400 Bad Request",
+            at: ago(2),
+          },
+        },
+      }),
+    ],
   }),
   ticket("T-12", "会话列表按最近活动排序", "running", {
     session_id: "s-12",
@@ -579,7 +626,22 @@ const answers: [RegExp, unknown][] = [
   ],
   [
     /^\/orchestrator\/brains/,
-    { brains: [{ session: brain, running: 3, waiting: 5, requirements: [], worker_session_ids: [] }] },
+    {
+      brains: [
+        {
+          session: brain,
+          running: 3,
+          waiting: 5,
+          requirements: [],
+          worker_session_ids: [],
+          ticket_sessions: [
+            { session_id: "s-13", ticket_key: "T-13", role: "worker" },
+            { session_id: "s-r13", ticket_key: "T-13", role: "reviewer" },
+            { session_id: "s-r14", ticket_key: "T-14", role: "reviewer" },
+          ],
+        },
+      ],
+    },
   ],
   [
     /^\/endpoint-profiles\/[^/]+\/ticket-options/,

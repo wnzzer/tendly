@@ -182,6 +182,29 @@ pub struct ReviewRetry {
     pub repair_message: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_stopped: Option<String>,
+    /// How the last review attempt failed, until a new round starts: which
+    /// endpoint, which reviewer session and why. The person's "retry on another
+    /// endpoint" excludes `endpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<ReviewFailure>,
+}
+
+/// One failed review attempt, structured for the ticket view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFailure {
+    pub kind: ReviewFailureKind,
+    /// The reviewer's endpoint profile; absent when it is not known (the
+    /// reviewer session was gone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_name: Option<String>,
+    /// The reviewer session that failed, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    /// What the client or Tendly said, clipped.
+    pub error: String,
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +231,8 @@ pub enum ReviewFailureKind {
     Quota,
     RateLimit,
     Auth,
+    /// The assigned reviewer session no longer exists.
+    Gone,
 }
 
 fn is_zero(value: &u8) -> bool {
