@@ -341,7 +341,29 @@ pub struct ForcedAcceptance {
     /// The conditions that were still unmet, by label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmet: Vec<String>,
+    /// Settled as done (the "Settle" action) rather than accepted anyway:
+    /// who did it. Absent on overrides from the acceptance view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_by: Option<Settler>,
     pub at: DateTime<Utc>,
+}
+
+/// Who settled a ticket or ended its review by hand: the person, or the
+/// brain at R0/R1 (R2/R3 need the person's confirmation in the window,
+/// and then count as the person's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Settler {
+    Person,
+    Brain,
+}
+
+impl RiskTier {
+    /// Settling at this tier asks the person to confirm, with a reason; the
+    /// brain may not do it alone.
+    pub fn settle_needs_confirmation(self) -> bool {
+        self >= RiskTier::R2
+    }
 }
 
 /// Whether a changed path falls under one sensitive-path entry. An entry

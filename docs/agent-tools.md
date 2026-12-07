@@ -164,6 +164,8 @@ Set optional `risk` (`R0`, `R1`, `R2`, or `R3`) and `risk_reason` on tickets in 
 
 Only the person can lower a tier, and the ledger records their reason. R0/R1 are delivered automatically after their automated checks pass by default. Add a `person` condition when a person must check the result, such as confirming a screenshot. R2/R3 require human acceptance and cross-review even when the cross-review preference is off.
 
+`settle` (`ticket_id`, `reason`) marks a finished ticket done when its conditions cannot all be met, such as a reviewer that never concludes: a ticket waiting for acceptance is delivered with its unmet conditions overridden on record, and any open review is ended. On a delivered ticket it ends the review still running or retrying after delivery. `end_review` (`ticket_id` or `ticket_ids`) ends those reviews for one or more delivered tickets: the reviewer is stopped and nothing is retried or notified. At R0/R1 the brain does both at once. At R2/R3 `settle` needs a `reason`, and the person confirms in the Tendly window (the call waits up to 5 minutes; a decline or no open window is an error).
+
 ### Routing tickets to backup endpoints
 
 `tendly_ticket plan`, `add`, and `update.changes` accept the following optional fields.

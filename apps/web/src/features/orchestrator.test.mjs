@@ -22,6 +22,7 @@ import {
   ticketAttention,
   ticketAcceptanceActions,
   ticketRowActions,
+  settleNotes,
   swapDefault,
   swapDestinations,
   requirementCancellable,
@@ -768,6 +769,45 @@ test("cancelling is always the last of a live ticket's menu, and a danger", () =
     const { menu } = ticketRowActions(ticket("A", stage), { session: true });
     assert.deepEqual(menu.at(-1), { id: "cancel", label: "Cancel ticket", danger: true }, stage);
   }
+});
+
+test("a finished ticket offers settling in its ordinary menu, at every tier, and a delivered one ending its review", () => {
+  const settle = (confirm, extra = {}) => ticket("A", "review", { settle: { action: "settle", confirm }, ...extra });
+  const unmet = { acceptance: [{ kind: "review", status: "pending", met: false }] };
+  // R1: right after the conditions, before accept anyway.
+  assert.deepEqual(rowFor(settle(false, unmet)), {
+    primary: "conditions",
+    menu: ["settle", "force", "message", "cancel"],
+  });
+  // R3: never forced from its row, but settled from it like any other (with a reason, in the dialog).
+  assert.deepEqual(rowFor(settle(true, { ...unmet, force_policy: "emergency_only" })), {
+    primary: "conditions",
+    menu: ["settle", "message", "cancel"],
+  });
+  // All met: accepting is the way, nothing extra.
+  assert.deepEqual(rowFor(settle(false)), { primary: "accept", menu: ["open", "cancel"] });
+  // Delivered, its review still retrying: ending it is the one thing left.
+  const done = ticket("A", "delivered", { settle: { action: "end_review", confirm: false } });
+  assert.deepEqual(rowFor(done), { primary: "end_review", menu: ["open"] });
+  assert.deepEqual(rowFor(done, false), { primary: "end_review", menu: [] });
+});
+
+test("the details say who settled a ticket and who ended its review", () => {
+  const ended = {
+    kind: "review",
+    met: true,
+    review_retry: { ended: { by: "person", at: "2026-12-07T00:00:00Z" } },
+  };
+  const settled = ticket("A", "delivered", {
+    forced: { tier: "R3", reason: "v0.1.152 published", settled_by: "person", at: "" },
+    acceptance: [ended],
+  });
+  assert.deepEqual(settleNotes(settled), [
+    { text: "Settled by you", reason: "v0.1.152 published" },
+    { text: "Review ended by you" },
+  ]);
+  assert.deepEqual(settleNotes(ticket("A", "delivered", { forced: { tier: "R1", at: "" } })), []);
+  for (const { text } of settleNotes(settled)) assert.ok(zhCN[text], text);
 });
 
 test("a move lists the endpoints that can take it and opens on the one it was on", () => {

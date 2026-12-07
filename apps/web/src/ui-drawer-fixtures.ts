@@ -102,7 +102,7 @@ test result: FAILED. 411 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 error: test failed, to rerun pass \`-p tendly-server --bin tendly-server\``;
 
 let n = 0;
-function ticket(key: string, title: string, stage: Ticket["stage"], extra: Partial<Ticket> = {}): Ticket {
+export function ticket(key: string, title: string, stage: Ticket["stage"], extra: Partial<Ticket> = {}): Ticket {
   n++;
   return {
     id: `t-${key}`,
@@ -521,7 +521,7 @@ const shipped: Ticket[] = [
   ticket("S-2", "模型检查的并发与超时", "delivered", { acceptance: [passed("全套检查", 2900)] }),
 ];
 
-function view(
+export function view(
   id: string,
   title: string,
   status: RequirementView["requirement"]["status"],

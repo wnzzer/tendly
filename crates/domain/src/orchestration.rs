@@ -187,6 +187,10 @@ pub struct ReviewRetry {
     /// endpoint" excludes `endpoint`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<ReviewFailure>,
+    /// Ended by hand before it concluded: no more rounds, retries or
+    /// failure notices for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<ReviewEnded>,
 }
 
 /// One failed review attempt, structured for the ticket view.
@@ -204,6 +208,13 @@ pub struct ReviewFailure {
     pub session: Option<SessionId>,
     /// What the client or Tendly said, clipped.
     pub error: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Who ended a review by hand, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewEnded {
+    pub by: crate::Settler,
     pub at: DateTime<Utc>,
 }
 

@@ -97,8 +97,22 @@ export interface Acceptance {
     /** The review round under way: its reviewer session. */
     round?: { id: string; reviewer: string } | null;
     last_failure?: ReviewFailure | null;
+    /** Ended by hand before it concluded: no more rounds, retries or failure notices. */
+    ended?: { by: Settler; at: string } | null;
   };
   reruns?: number;
+}
+
+/** Who settled a ticket or ended its review by hand. */
+export type Settler = "person" | "brain";
+/**
+ * What settling a ticket would do now, as the server says: deliver one
+ * waiting for acceptance (`confirm` at R2/R3: a reason and a confirmation),
+ * or end the review a delivered one still has open.
+ */
+export interface SettleOffer {
+  action: "settle" | "end_review";
+  confirm: boolean;
 }
 
 /** A ticket's progress note (see docs/agent-tools.md, tendly_report `notes`). */
@@ -299,6 +313,8 @@ export interface ForcedAcceptance {
   reason?: string | null;
   /** Released from the requirement page in an emergency (R3). */
   emergency?: boolean;
+  /** Settled as done rather than accepted anyway, and by whom. */
+  settled_by?: Settler | null;
   unmet?: string[];
   at: string;
 }
@@ -407,6 +423,8 @@ export interface Ticket {
   risk?: Risk | null;
   force_policy?: ForcePolicy;
   forced?: ForcedAcceptance | null;
+  /** What "Settle as done" or "End review" would do; absent when neither applies. */
+  settle?: SettleOffer | null;
 }
 
 export interface Requirement {
@@ -761,6 +779,39 @@ export const emergencyRelease = (requirementId: string, reason: string, ticketId
 export const switchReviewEndpoint = (id: string) => post(`/tickets/${encodeURIComponent(id)}/review/switch-endpoint`);
 /** Take the last reply of a worker that never reported as its delivery report. */
 export const adoptReport = (id: string) => post(`/tickets/${encodeURIComponent(id)}/adopt-report`);
+/** Settle a finished ticket: deliver it (ending any open review), or end a delivered one's review. */
+export const settleTicket = (id: string, reason?: string) =>
+  post(`/tickets/${encodeURIComponent(id)}/settle`, {
+    ...(reason?.trim() ? { reason: reason.trim(), confirmed: true } : {}),
+  });
+export interface EndReviewResult {
+  ended: { ticket_id: string; key: string }[];
+  skipped: { ticket_id: string; key: string; reason: string }[];
+}
+/** End the reviews still going on after delivery, for one or many tickets at once. */
+export const endReviews = (ticketIds: readonly string[]) =>
+  request<EndReviewResult>(`${base}/tickets/end-review`, json("POST", { ticket_ids: ticketIds }));
+/**
+ * The lines a ticket's details show about settling by hand: who settled it
+ * and why, and a review someone ended. English, to translate; empty when
+ * neither happened.
+ */
+export function settleNotes(ticket: Ticket): { text: string; reason?: string }[] {
+  const notes: { text: string; reason?: string }[] = [];
+  const by = ticket.forced?.settled_by;
+  if (by && ticket.stage === "delivered")
+    notes.push({
+      text: by === "brain" ? "Settled by the brain" : "Settled by you",
+      reason: ticket.forced?.reason ?? undefined,
+    });
+  const ended = ticket.acceptance.find(condition => condition.review_retry?.ended)?.review_retry?.ended;
+  if (ended) notes.push({ text: ended.by === "brain" ? "Review ended by the brain" : "Review ended by you" });
+  return notes;
+}
+/** A ticket the person can settle now: waiting for acceptance. */
+export const settleable = (ticket: Ticket) => ticket.settle?.action === "settle";
+/** A delivered ticket whose review is still running or retrying. */
+export const reviewEndable = (ticket: Ticket) => ticket.settle?.action === "end_review";
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
@@ -962,6 +1013,8 @@ export type RowActionId =
   | "force"
   | "recheck"
   | "adopt"
+  | "settle"
+  | "end_review"
   | "interrupt"
   | "cancel";
 /** One thing a row can do: an English label to translate. */
@@ -990,6 +1043,8 @@ const ROW = {
   force: { id: "force", label: "Accept anyway" },
   recheck: { id: "recheck", label: "Recheck" },
   adopt: { id: "adopt", label: "Adopt as delivery report" },
+  settle: { id: "settle", label: "Settle as done" },
+  endReview: { id: "end_review", label: "End review" },
   interrupt: { id: "interrupt", label: "Interrupt", danger: true },
   cancel: { id: "cancel", label: "Cancel ticket", danger: true },
 } as const satisfies Record<string, RowAction>;
@@ -1001,10 +1056,14 @@ const ROW = {
  */
 export function ticketRowActions(ticket: Ticket, context: { session: boolean }): RowActions {
   const open: RowAction[] = context.session ? [ROW.open] : [];
+  const endReview = reviewEndable(ticket) ? [ROW.endReview] : [];
   if (workingAfterDelivery(ticket) && context.session && ticket.activity !== "starting") {
-    return { primary: ROW.open, menu: [ROW.interrupt] };
+    return { primary: ROW.open, menu: [...endReview, ROW.interrupt] };
   }
+  // A review going on after delivery is the one thing left to do: end it.
+  if (ticket.stage === "delivered" && endReview.length) return { primary: ROW.endReview, menu: open };
   if (ticket.stage === "delivered" || ticket.stage === "cancelled") return { menu: open };
+  const settle = settleable(ticket) ? ROW.settle : undefined;
   const need = ticketAttention(ticket);
   const swap = ticket.stage === "running" ? ROW.swapRunning : ROW.swapQueued;
   const rows = (primary: RowAction | undefined, ...menu: (RowAction | undefined)[]): RowActions => ({
@@ -1036,17 +1095,21 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
       return rows(ROW.message, ...open, ROW.interrupt);
     case "ready": {
       const acceptance = ticketAcceptanceActions(ticket);
-      if (!acceptance) return rows(undefined, ...open);
+      if (!acceptance) return rows(undefined, settle, ...open);
       if (!acceptance.force) return rows(ROW.accept, ...open);
-      // An R3 ticket is never forced from its row: only its requirement page releases it.
+      // Settling is the ordinary way to call it done: at every tier, right after the conditions.
+      // "Accept anyway" stays for R0-R2; an R3 ticket is not forced from its row.
       return rows(
         ROW.conditions,
+        settle,
         hasAutoChecks(ticket.acceptance) ? ROW.recheck : undefined,
         forcePolicy(ticket) === "emergency_only" ? undefined : ROW.force,
         ROW.message,
       );
     }
   }
+  // Waiting for acceptance while something else holds it up (a question, an approval): still settleable.
+  if (settle && ticket.stage === "review") return rows(open[0], settle, ROW.message);
   // Between turns with nothing reported: a nudge is what helps; while it works, its session.
   if (ticket.stage === "running" && ticket.unreported && !isWorking(ticket))
     return rows(ROW.message, ...open, ROW.interrupt);

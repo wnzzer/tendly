@@ -92,6 +92,11 @@ import {
   workerAsleep,
   reviewInProgress,
   reviewRepair,
+  reviewEndable,
+  settleable,
+  settleNotes,
+  settleTicket,
+  endReviews,
   unmetConditions,
   waitingOn,
   workingAfterDelivery,
@@ -172,6 +177,7 @@ const open = computed(() =>
       (view.requirement.status === "draft" ||
         view.requirement.status === "active" ||
         view.tickets.some(workingAfterDelivery) ||
+        view.tickets.some(reviewEndable) ||
         view.tickets.some(ticket => reviewInProgress(ticket) || (ticket.kind === "fix" && ticket.stage === "draft"))) &&
       !settled(view),
   ),
@@ -375,7 +381,8 @@ function recheck(id: string) {
   void act(`recheck:${id}`, () => recheckTicket(id));
 }
 type RiskAction =
-  { kind: "edit" | "force"; ticket: Ticket } | { kind: "emergency"; view: RequirementView; tickets: Ticket[] };
+  | { kind: "edit" | "force" | "settle"; ticket: Ticket }
+  | { kind: "emergency"; view: RequirementView; tickets: Ticket[] };
 const riskAction = ref<RiskAction>();
 const riskError = ref("");
 function openRiskAction(action: RiskAction) {
@@ -396,6 +403,8 @@ async function submitRiskAction(reason: string, tier?: RiskTier) {
       );
     } else if (action.kind === "force") {
       view = await acceptTicket(action.ticket, true, reason);
+    } else if (action.kind === "settle") {
+      view = await settleTicket(action.ticket.id, reason);
     } else {
       if (!tier) return;
       view = await setTicketRisk(action.ticket.id, tier, reason);
@@ -410,6 +419,52 @@ async function submitRiskAction(reason: string, tier?: RiskTier) {
     busy.value = "";
   }
 }
+/**
+ * Settle a finished ticket: R0/R1 at once; R2/R3 ask for a reason first, in
+ * the same dialog as an override. A delivered ticket has its review ended.
+ */
+function handleSettle(ticket: Ticket) {
+  if (busy.value) return;
+  if (reviewEndable(ticket)) {
+    void endTicketReviews([ticket]);
+    return;
+  }
+  if (!settleable(ticket)) return;
+  if (ticket.settle?.confirm) {
+    openRiskAction({ kind: "settle", ticket });
+    return;
+  }
+  void act(`settle:${ticket.id}`, () => settleTicket(ticket.id));
+}
+/** End the reviews going on after delivery; what was left out shows in the drawer's line. */
+async function endTicketReviews(tickets: readonly Ticket[]) {
+  if (busy.value || !tickets.length) return;
+  busy.value = "end-review";
+  try {
+    const result = await endReviews(tickets.map(ticket => ticket.id));
+    endedLine.value = [
+      result.ended.length
+        ? t("Review ended for {keys}", { keys: result.ended.map(entry => entry.key).join(", ") })
+        : "",
+      ...result.skipped.map(entry => `${entry.key}: ${t(entry.reason)}`),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    clearTimeout(endedTimer);
+    endedTimer = setTimeout(() => (endedLine.value = ""), 8000);
+    const ended = new Set(result.ended.map(entry => entry.ticket_id));
+    picked.value = new Set([...picked.value].filter(id => !ended.has(id)));
+    refreshRevision++;
+    await refresh();
+  } catch (error) {
+    loadError.value = errorMessage(error);
+  } finally {
+    busy.value = "";
+  }
+}
+const endedLine = ref("");
+let endedTimer: ReturnType<typeof setTimeout> | undefined;
+onBeforeUnmount(() => clearTimeout(endedTimer));
 function openEmergency(view: RequirementView) {
   const tickets = emergencyCandidates(view);
   if (tickets.length) openRiskAction({ kind: "emergency", view, tickets });
@@ -570,6 +625,10 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
     case "adopt":
       void act(`adopt:${ticket.id}`, () => adoptReport(ticket.id));
       break;
+    case "settle":
+    case "end_review":
+      handleSettle(ticket);
+      break;
     case "interrupt":
       if (isWorking(ticket) || inTurn(ticket)) ask({ kind: "interrupt", ticket });
       else void interrupt(ticket);
@@ -695,9 +754,13 @@ async function confirmed() {
 
 // The drawer's batch bar: pick tickets, then send, steer or interrupt their workers at once.
 const picked = ref(new Set<string>());
+/** Pickable: a ticket with a worker to talk to, or a delivered one whose review can be ended. */
+const pickable = (ticket: Ticket) => reachable(ticket) || reviewEndable(ticket);
 const pickedTickets = computed(() =>
-  views.value.flatMap(view => view.tickets).filter(ticket => picked.value.has(ticket.id) && reachable(ticket)),
+  views.value.flatMap(view => view.tickets).filter(ticket => picked.value.has(ticket.id) && pickable(ticket)),
 );
+const pickedWorkers = computed(() => pickedTickets.value.filter(reachable));
+const pickedReviews = computed(() => pickedTickets.value.filter(reviewEndable));
 function pick(ticket: Ticket, on: boolean) {
   const next = new Set(picked.value);
   if (on) next.add(ticket.id);
@@ -718,7 +781,7 @@ async function batch(action: BatchAction) {
   if (action !== "interrupt" && !content) return;
   busy.value = `batch:${action}`;
   try {
-    const outcome = await runBatch(batchPlan(action, pickedTickets.value), content);
+    const outcome = await runBatch(batchPlan(action, pickedWorkers.value), content);
     showBatchOutcome(outcome);
     if (action !== "interrupt" && outcome.some(step => step.call && !step.error)) batchText.value = "";
     // Done with them: the bar goes, and what happened shows for a moment in the drawer's head.
@@ -1550,6 +1613,9 @@ async function setUp() {
           :profiles="profiles"
         />
         <div ref="drawerScroll" class="drawer-scroll">
+          <p v-if="endedLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
+            {{ endedLine }}<button type="button" :aria-label="t('Dismiss')" @click="endedLine = ''">×</button>
+          </p>
           <p v-if="batchLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
             {{ batchLine }}<button type="button" :aria-label="t('Dismiss')" @click="batchOutcome = []">×</button>
           </p>
@@ -1670,7 +1736,7 @@ async function setUp() {
                     </span>
                   </div>
                   <input
-                    v-if="reachable(ticket)"
+                    v-if="pickable(ticket)"
                     type="checkbox"
                     class="tr-pick"
                     :checked="picked.has(ticket.id)"
@@ -1774,7 +1840,15 @@ async function setUp() {
                 ><ProviderIcon :provider="ticket.provider" :size="12" />{{ ticket.key }} {{ ticket.title }}</span
               ><button type="button" class="orch-bar-clear" @click="picked = new Set()">{{ t("Clear") }}</button>
             </div>
-            <div class="orch-bar-act">
+            <div v-if="pickedReviews.length" class="orch-bar-act">
+              <span class="orch-bar-note">{{
+                t("{count} delivered with a review still open", { count: pickedReviews.length })
+              }}</span>
+              <button type="button" :disabled="!!busy" @click="endTicketReviews(pickedReviews)">
+                {{ t("End review") }}
+              </button>
+            </div>
+            <div v-if="pickedWorkers.length" class="orch-bar-act">
               <input
                 v-model="batchText"
                 :placeholder="t('To the selected workers…')"
@@ -1873,6 +1947,9 @@ async function setUp() {
           }}
         </p>
         <p v-if="reviewRepair(ticketDetail)?.repair_stopped">{{ reviewRepair(ticketDetail)?.repair_stopped }}</p>
+        <p v-for="note in settleNotes(ticketDetail)" :key="note.text">
+          {{ t(note.text) }}<template v-if="note.reason"> · {{ note.reason }}</template>
+        </p>
         <AcceptanceCondition
           v-for="(condition, index) in ticketDetail.acceptance"
           :key="index"
@@ -1892,8 +1969,27 @@ async function setUp() {
       </template>
       <template #actions>
         <TicketAcceptanceButton :ticket="ticketDetail" :disabled="!!busy" @accept="handleAccept(ticketDetail)" />
+        <button
+          v-if="reviewEndable(ticketDetail)"
+          type="button"
+          class="small-button primary"
+          :disabled="!!busy"
+          :title="t('Stop the review still going on after delivery: no more retries or failure notices')"
+          @click="handleSettle(ticketDetail)"
+        >
+          {{ t("End review") }}
+        </button>
       </template>
       <template #menu>
+        <button
+          v-if="settleable(ticketDetail)"
+          type="button"
+          role="menuitem"
+          :disabled="!!busy"
+          @click="handleSettle(ticketDetail)"
+        >
+          {{ t(ticketDetail.settle?.confirm ? "Settle as done…" : "Settle as done") }}
+        </button>
         <TicketAcceptanceButton
           :ticket="ticketDetail"
           :disabled="!!busy"
@@ -1921,7 +2017,9 @@ async function setUp() {
           ? 'Change risk tier'
           : riskAction.kind === 'force'
             ? 'Accept anyway'
-            : 'Emergency release',
+            : riskAction.kind === 'settle'
+              ? 'Settle as done'
+              : 'Emergency release',
       )
     "
     :subject="
@@ -1931,6 +2029,15 @@ async function setUp() {
     "
     :current="riskAction.kind === 'edit' ? riskAction.ticket.risk?.tier : undefined"
     :emergency="riskAction.kind === 'emergency'"
+    :submit-label="riskAction.kind === 'settle' ? 'Settle as done' : undefined"
+    :note="
+      riskAction.kind === 'settle'
+        ? t(
+            'A {tier} ticket: its unmet conditions are overridden and kept on record, and any review still open is ended.',
+            { tier: riskAction.ticket.risk?.tier ?? '' },
+          )
+        : undefined
+    "
     :error="riskError"
     :busy="!!busy"
     @close="riskAction = undefined"
@@ -2723,6 +2830,15 @@ async function setUp() {
 .orch-bar-act {
   display: flex;
   gap: 6px;
+}
+.orch-bar-note {
+  flex: 1;
+  min-width: 0;
+  align-self: center;
+  color: var(--ink-soft);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .orch-bar-act input {
   flex: 1;
