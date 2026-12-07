@@ -20,6 +20,9 @@ impl MessageRoute {
     }
 }
 
+/// Why a message the person took back is closed.
+const WITHDRAWN: &str = "Withdrawn by the person";
+
 pub enum RouteSubmission {
     New,
     Duplicate(Value),
@@ -210,9 +213,51 @@ impl Store {
         tx.commit()
     }
 
+    /// Takes back a message the person sent while Tendly still holds it
+    /// (`queued` or `parked`): it is closed with [`WITHDRAWN`] as the reason
+    /// and never delivered. Returns the delivery it ends in (`withdrawn` for
+    /// one taken back, now or before), or `None` for an unknown message or one
+    /// someone other than the person sent. The caller holds the routing lock,
+    /// so a drain cannot hand it to a worker in between.
+    pub fn withdraw_message(&self, reference: &Ref) -> Result<Option<String>> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let key = reference.to_string();
+        let Some((delivery, reason)) = tx
+            .query_row(
+                "SELECT delivery,status_reason FROM routed_messages WHERE ref=?1",
+                [&key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if event_for(&tx, reference)?.is_none_or(|event| event.refs.source_ref != Ref::person()) {
+            return Ok(None);
+        }
+        if delivery == "closed" && reason.as_deref() == Some(WITHDRAWN) {
+            return Ok(Some("withdrawn".to_owned()));
+        }
+        if !matches!(delivery.as_str(), "queued" | "parked") {
+            return Ok(Some(delivery));
+        }
+        // The table's CHECK knows no `withdrawn`; the reason tells it from a refusal.
+        tx.execute(
+            "UPDATE routed_messages SET delivery='closed',status_reason=?2,text='' WHERE ref=?1",
+            params![key, WITHDRAWN],
+        )?;
+        tx.execute(
+            "UPDATE orchestration_objects SET state='withdrawn' WHERE ref=?1",
+            [&key],
+        )?;
+        tx.commit()?;
+        Ok(Some("withdrawn".to_owned()))
+    }
+
     /// The requirements and tickets the person most recently addressed from
     /// this brain’s ledger, newest first, each named once. Brain-global messages
-    /// and closed deliveries do not count.
+    /// and closed deliveries (withdrawn ones included) do not count.
     pub fn recent_person_targets(
         &self,
         brain: SessionId,

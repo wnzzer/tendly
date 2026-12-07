@@ -34,6 +34,7 @@ export const DELIVERY_LABEL = {
   parked: "Waiting for resume",
   closed: "Message closed",
   uncertain: "Delivery uncertain",
+  withdrawn: "Withdrawn",
   failed: "Message not sent",
 } satisfies Record<DeliveryState, string>;
 
@@ -53,6 +54,7 @@ export function deliveryToast(messageId: string, receipt: BrainReceipt): Deliver
   switch (receipt.delivery) {
     case "delivered":
     case "steered":
+    case "withdrawn":
       return undefined;
     case "queued":
       return {
@@ -87,6 +89,9 @@ export function deliveryToast(messageId: string, receipt: BrainReceipt): Deliver
   }
 }
 
+/** Still held by the server, so the person can take it back. */
+export const withdrawable = (delivery: DeliveryState) => delivery === "queued" || delivery === "parked";
+
 /** Still on its way: worth asking the server again. */
 export function waitingForDelivery(delivery: DeliveryState) {
   return delivery === "queued" || delivery === "parked" || delivery === "uncertain";
@@ -115,6 +120,7 @@ export function withBrainReceipts(items: ChatItem[], records: ReadonlyMap<string
   const status = (receipt: BrainReceipt) => ({
     delivery: receipt.delivery,
     ...(receipt.target ? { target: receipt.target } : {}),
+    ...(receipt.targetRef?.kind === "ticket" ? { ticket: true } : {}),
   });
   const native = new Set(items.filter(item => item.type === "message").map(item => item.id));
   const after = new Map<string | undefined, ChatItem[]>();

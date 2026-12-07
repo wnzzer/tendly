@@ -59,12 +59,28 @@ import {
   deliveryToast,
   waitingForDelivery,
   withBrainReceipts,
+  withdrawable,
   type BrainReceipt,
   type DeliveryToast,
 } from "./brain-delivery";
-import { brainCandidates, brainTargets, closedTarget, targetState, type BrainTarget } from "./brain-targets";
+import {
+  brainCandidates,
+  brainTargets,
+  choiceStands,
+  closedTarget,
+  targetState,
+  type BrainTarget,
+  type ComposerChoice,
+} from "./brain-targets";
 import { brainSwitchChoices } from "./brain-client-switch";
-import { coordinators, loadMessageDelivery, loadRecentRefs, refreshBrains, switchBrainClient } from "./orchestrator";
+import {
+  coordinators,
+  loadMessageDelivery,
+  loadRecentRefs,
+  refreshBrains,
+  switchBrainClient,
+  withdrawBrainMessage,
+} from "./orchestrator";
 import { loadPreferences } from "./preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
@@ -239,13 +255,54 @@ const view = computed(() => conversationView(events.value, running.value));
 // Inside the super agent's pane, the brain's conversation can leave out reports and tool calls.
 const orchestrator = inject(ORCHESTRATOR_CHAT, undefined);
 const serverRouted = computed(() => !!orchestrator || managedTicketSessions.value.has(props.session.id));
-const composerChoice = ref<string>();
+// The person's explicit choice of target. Without one the composer sends to
+// the super agent (a focused requirement is the super agent's too).
+const composerChoice = ref<ComposerChoice>();
 const composerTargets = computed(() => brainTargets(orchestrator?.views.value ?? []));
-const composerTargetValue = computed(
-  () =>
-    composerChoice.value ??
-    (orchestrator?.focusedRequirement?.value ? `requirement:${orchestrator.focusedRequirement?.value}` : ""),
+/** The brain's last message: a choice of a ticket lapses once the brain speaks after it. */
+const brainTurn = computed(() => {
+  if (!orchestrator) return undefined;
+  const items = view.value.items;
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index];
+    if (item.type === "message" && item.role === "assistant") return item.id;
+  }
+  return undefined;
+});
+/** Whether the brain said the last word, so what is typed next answers it. */
+const brainSpokeLast = computed(() => {
+  if (!orchestrator) return false;
+  const items = withBrainReceipts(view.value.items, sentReceipts.value);
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index];
+    if (item.type !== "message" || reportBatch(item)) continue;
+    return item.role === "assistant";
+  }
+  return false;
+});
+const composerTargetValue = computed(() =>
+  choiceStands(composerChoice.value, brainTurn.value)
+    ? composerChoice.value!.value
+    : orchestrator?.focusedRequirement?.value
+      ? `requirement:${orchestrator.focusedRequirement?.value}`
+      : "",
 );
+/** A ticket the composer went back from when the brain replied, offered back for one click. */
+const lapsedTarget = ref<string>();
+watch(brainTurn, turn => {
+  const choice = composerChoice.value;
+  if (!choice || choice.value === "" || choice.brainTurn === turn) return;
+  composerChoice.value = undefined;
+  lapsedTarget.value = choice.value;
+});
+const lapsedTicket = computed(() => {
+  const target = composerTargets.value.find(item => item.value === lapsedTarget.value);
+  return target && !closedTarget(target.state) && target.value !== composerTargetValue.value ? target : undefined;
+});
+function pickTarget(value: string) {
+  composerChoice.value = { value, brainTurn: brainTurn.value };
+  lapsedTarget.value = undefined;
+}
 const composerTarget = computed(() => composerTargets.value.find(target => target.value === composerTargetValue.value));
 const composerTargetClosed = computed(
   () => composerTargetValue.value !== "" && (!composerTarget.value || closedTarget(composerTarget.value.state)),
@@ -257,6 +314,7 @@ watch(
   () => props.session.id,
   () => {
     composerChoice.value = undefined;
+    lapsedTarget.value = undefined;
     candidatesDismissed.value = "";
     deliveryNote.value = undefined;
     void loadRecentTargets();
@@ -291,6 +349,7 @@ const composerCandidates = computed(() => {
     composerTargets.value,
     recentTargets.value,
     orchestrator.focusedRequirement?.value,
+    brainSpokeLast.value,
   ).filter(target => target.value !== composerTargetValue.value);
 });
 const candidateKey = computed(() => composerCandidates.value.map(target => target.value).join(","));
@@ -307,7 +366,7 @@ watch(
   },
 );
 function bindCandidate(target: BrainTarget) {
-  composerChoice.value = target.value;
+  pickTarget(target.value);
   candidatesDismissed.value = "";
   void nextTick(() => composerInput.value?.focus());
 }
@@ -377,6 +436,48 @@ onBeforeUnmount(() => {
   clearInterval(deliveryPoll);
   clearTimeout(deliveryNoteTimer);
 });
+
+// A message sent to a ticket by mistake: taken back while the server still
+// holds it (queued or parked), or sent to the super agent instead. One the
+// worker already has cannot be taken back; it can only be sent on as well.
+const withdrawing = ref("");
+async function withdrawSent(id: string, restore = true): Promise<boolean> {
+  const receipt = sentReceipts.value.get(id);
+  if (!receipt || !withdrawable(receipt.delivery) || withdrawing.value) return false;
+  withdrawing.value = id;
+  error.value = "";
+  try {
+    const result = await withdrawBrainMessage(props.session.id, id);
+    receipt.delivery = result.delivery;
+    if (!result.withdrawn) {
+      error.value = t("The worker already has this message, so it cannot be withdrawn.");
+      return false;
+    }
+    if (restore && !draft.value.text.trim() && !draft.value.pending) draft.value.text = receipt.text;
+    return true;
+  } catch (cause) {
+    error.value = t(errorMessage(cause));
+    return false;
+  } finally {
+    withdrawing.value = "";
+  }
+}
+async function sendToBrainInstead(id: string) {
+  const receipt = sentReceipts.value.get(id);
+  if (!receipt) return;
+  if (draft.value.pending || draft.value.text.trim()) {
+    error.value = t("Send or clear the draft in the box first.");
+    return;
+  }
+  if (withdrawable(receipt.delivery) && !(await withdrawSent(id, false))) return;
+  pickTarget("");
+  draft.value.text = receipt.text;
+  await send();
+}
+function restoreLapsed() {
+  if (lapsedTicket.value) pickTarget(lapsedTicket.value.value);
+  void nextTick(() => composerInput.value?.focus());
+}
 
 async function copyComposerReference() {
   if (!composerTarget.value) return;
@@ -1819,6 +1920,7 @@ async function send(queue = false) {
   target.attachments = [];
   target.pending = pendingMessage(messageId, content, typed, props.session);
   target.pending.targetRef = composerTarget.value?.ref;
+  lapsedTarget.value = undefined;
   if (!queue && (composerTarget.value?.ref.kind === "ticket" || canQueue.value)) {
     target.pending.steer = true;
   }
@@ -2674,6 +2776,34 @@ function keydown(event: KeyboardEvent) {
               ><span v-if="item.sent.target" class="chat-sent-target" :title="item.sent.target"
                 ><Icon name="arrow" :size="10" />{{ item.sent.target }}</span
               ><i aria-hidden="true" />{{ t(DELIVERY_LABEL[item.sent.delivery]) }}</span
+            ><span v-if="item.sent?.ticket && orchestrator && !isPreview" class="chat-sent-actions"
+              ><button
+                v-if="withdrawable(item.sent.delivery)"
+                type="button"
+                :disabled="!!withdrawing"
+                :title="t('The worker has not read it yet: take it back into the box')"
+                @click="withdrawSent(item.id)"
+              >
+                {{ t("Withdraw") }}</button
+              ><button
+                v-if="item.sent.delivery !== 'withdrawn' && item.sent.delivery !== 'uncertain'"
+                type="button"
+                :disabled="!!withdrawing || !!draft.pending"
+                :title="
+                  withdrawable(item.sent.delivery)
+                    ? t('Take it back from the ticket and send it to the super agent')
+                    : t(
+                        'The worker already read it and it cannot be taken back; send the same words to the super agent',
+                      )
+                "
+                @click="sendToBrainInstead(item.id)"
+              >
+                {{
+                  withdrawable(item.sent.delivery)
+                    ? t("Send to the super agent instead")
+                    : t("Also send to the super agent")
+                }}
+              </button></span
             >
             <span
               v-if="item.role === 'assistant' && item.usage"
@@ -3230,6 +3360,37 @@ function keydown(event: KeyboardEvent) {
           </div>
           <small>{{ t("Sent in order when the agent finishes.") }}</small>
         </div>
+        <div
+          v-if="orchestrator && !isPreview && composerTarget?.ref.kind === 'ticket'"
+          :class="['chat-target-strip', { 'is-parked': !composerTarget.worker }]"
+          role="status"
+        >
+          <Icon name="ticket" :size="13" /><span class="chat-target-strip-name"
+            >{{ t("Sending to ticket") }} <strong>{{ targetName(composerTarget) }}</strong></span
+          ><small>{{
+            composerTarget.worker
+              ? t(targetState(composerTarget.state))
+              : t("No worker yet: the message waits until one starts")
+          }}</small
+          ><button type="button" @click="pickTarget('')">
+            <Icon name="superAgent" :size="12" />{{ t("Send to the super agent instead") }}
+          </button>
+        </div>
+        <div v-else-if="orchestrator && !isPreview && lapsedTicket" class="chat-target-strip is-lapsed" role="status">
+          <Icon name="superAgent" :size="13" /><span class="chat-target-strip-name">{{
+            t("The super agent replied, so this now goes to the super agent.")
+          }}</span
+          ><button type="button" @click="restoreLapsed">
+            <Icon name="ticket" :size="12" />{{ t("Keep sending to {target}", { target: lapsedTicket.label }) }}</button
+          ><button
+            type="button"
+            class="chat-target-strip-close"
+            :aria-label="t('Dismiss')"
+            @click="lapsedTarget = undefined"
+          >
+            <Icon name="close" :size="11" />
+          </button>
+        </div>
         <textarea
           ref="composerInput"
           data-pane-input
@@ -3351,7 +3512,7 @@ function keydown(event: KeyboardEvent) {
               :targets="composerTargets"
               :value="composerTargetValue"
               :recent="recentTargets"
-              @pick="composerChoice = $event"
+              @pick="pickTarget"
               @copy="copyComposerReference"
             /><ChatBranchChip
               v-if="!orchestrator && repoState"
@@ -4196,6 +4357,89 @@ function keydown(event: KeyboardEvent) {
   text-align: right;
 }
 /* Rule-based candidates at the tail of the box: offered, never bound on their own. */
+/* Where a message to a ticket goes, said above the box before it is sent. */
+.chat-target-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 6px;
+  padding: 5px 6px 5px 9px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: var(--text-xs);
+}
+.chat-target-strip.is-parked,
+.chat-target-strip.is-lapsed {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.chat-target-strip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-target-strip > small {
+  color: var(--muted);
+}
+.chat-target-strip > button:not(.chat-target-strip-close) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  margin-left: auto;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.chat-target-strip > button:not(.chat-target-strip-close):hover {
+  border-color: var(--accent);
+}
+.chat-target-strip-close {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-sent-actions {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+.chat-sent-actions button {
+  padding: 0 7px;
+  min-height: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.chat-sent-actions button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.chat-sent-state.is-withdrawn {
+  color: var(--muted);
+}
+.chat-sent-state.is-withdrawn i {
+  background: var(--muted);
+}
 .chat-candidates {
   display: flex;
   flex-wrap: wrap;

@@ -123,8 +123,10 @@ export type ChatItem =
       provider?: string;
       /** In the super agent's pane: how a message the person sent there fared, and to whom. */
       sent?: {
-        delivery: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain" | "failed";
+        delivery: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain" | "withdrawn" | "failed";
         target?: string;
+        /** Sent to a ticket: it can be withdrawn while waiting, or sent to the super agent instead. */
+        ticket?: boolean;
       };
     }
   | ToolItem

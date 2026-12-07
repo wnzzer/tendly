@@ -1,9 +1,10 @@
 /**
  * The objects the super agent's composer can address, and the rule-based
  * candidates it offers while the person types (docs/super-agent.md,
- * 「聊天框候选」). No model is asked: every candidate comes from a ticket key,
- * a title word, a recently addressed object or a pronoun's fixed meaning.
- * A candidate is only ever offered; binding it is the person's click or key.
+ * 「聊天框目标与候选」). No model is asked: every candidate comes from a
+ * reference, a ticket key, a full title, a recently addressed object or a
+ * pronoun's fixed meaning. A candidate is only ever offered; binding it is the
+ * person's click or key, and the composer sends to the super agent otherwise.
  */
 import type { ObjectRef, RequirementView } from "./orchestrator";
 
@@ -17,6 +18,8 @@ export interface BrainTarget {
   key?: string;
   state: string;
   updatedAt: string;
+  /** Whether a message can reach someone now: a requirement (its brain) or a ticket with a worker session. */
+  worker: boolean;
 }
 
 /** A requirement's status or a ticket's stage, as the composer names it (English source copy). */
@@ -46,6 +49,7 @@ export function brainTargets(views: readonly RequirementView[]): BrainTarget[] {
       requirementId: requirement.id,
       state: requirement.status,
       updatedAt: requirement.updated_at,
+      worker: true,
     },
     ...tickets.map(ticket => ({
       value: `ticket:${ticket.id}`,
@@ -57,6 +61,8 @@ export function brainTargets(views: readonly RequirementView[]): BrainTarget[] {
       key: ticket.key,
       state: ticket.stage,
       updatedAt: ticket.updated_at,
+      // A queued ticket's message is parked: the server holds it until a worker starts.
+      worker: !!ticket.session_id && ticket.stage !== "queued" && ticket.stage !== "draft",
     })),
   ]);
 }
@@ -65,31 +71,33 @@ export function closedTarget(state: string) {
   return ["done", "cancelled", "delivered", "archived", "superseded"].includes(state);
 }
 
-const words = new Intl.Segmenter(undefined, { granularity: "word" });
+/**
+ * Whether the composer may offer `target` on its own. Finished objects and
+ * tickets with no worker session yet never are: a message to one would be
+ * refused or parked, and the person meant the super agent far more often.
+ */
+export const inferable = (target: BrainTarget) => !closedTarget(target.state) && target.worker;
+
+/**
+ * The person's explicit choice of target, and the brain's last message when
+ * it was made (or last used). "" as the value is the super agent itself.
+ */
+export interface ComposerChoice {
+  value: string;
+  brainTurn?: string;
+}
+
+/**
+ * Whether an explicit choice of a requirement or ticket still stands. Once the
+ * brain has said something after it, what the person types next is most
+ * likely a reply to the brain, so the composer goes back to the super agent
+ * (and says so) instead of sending a follow-up to a ticket unseen.
+ */
+export function choiceStands(choice: ComposerChoice | undefined, brainTurn: string | undefined) {
+  return !!choice && (choice.value === "" || choice.brainTurn === brainTurn);
+}
+
 const normalize = (text: string) => text.normalize("NFKC").toLowerCase().trim();
-const COMMON = new Set([
-  "the",
-  "and",
-  "for",
-  "with",
-  "from",
-  "into",
-  "this",
-  "that",
-  "一个",
-  "这个",
-  "那个",
-  "我们",
-  "进行",
-  "处理",
-  "问题",
-]);
-/** A title's words worth matching on their own: CJK words of two or more, Latin words of three or more. */
-const tokens = (text: string) =>
-  Array.from(words.segment(text), word => word.segment)
-    .filter((word, index, all) => all.indexOf(word) === index)
-    .filter(word => /^[\p{L}\p{N}_-]+$/u.test(word) && (/[a-z0-9]/i.test(word) ? word.length > 2 : word.length > 1))
-    .filter(word => !COMMON.has(word));
 
 function contains(text: string, term: string) {
   const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -99,27 +107,35 @@ function contains(text: string, term: string) {
   return new RegExp(before + escaped + after, "u").test(text);
 }
 
+/**
+ * At most three candidates for the draft, none bound by themselves. Only an
+ * explicit reference counts as a match: a canonical reference, a qualified
+ * key, a ticket key or a whole title. A word shared with a title does not, as
+ * "会话" or "查询" in a new question names no ticket. When nothing is named,
+ * a pronoun points at the focus or a recent object -- unless the brain spoke
+ * last (`brainSpokeLast`), when "this" means what the brain just said.
+ */
 export function brainCandidates(
   draft: string,
   targets: readonly BrainTarget[],
   recent: readonly string[],
   focus?: string,
+  brainSpokeLast = false,
 ): BrainTarget[] {
   const text = normalize(draft);
   if (!text) return [];
-  const active = targets.filter(target => !closedTarget(target.state));
+  const active = targets.filter(inferable);
   const matched = active
     .map(target => {
       const title = normalize(target.title);
       const key = target.key && normalize(target.key);
       const qualified = key && `${normalize(target.requirement)}/${key}`;
-      if (contains(text, target.value) || (qualified && contains(text, qualified))) return { target, rank: 3 };
+      if (contains(text, target.value) || (qualified && contains(text, qualified))) return { target, rank: 2 };
       const keyMatch =
         target.key &&
         key &&
         (key.length === 1 ? contains(draft.normalize("NFKC"), target.key.normalize("NFKC")) : contains(text, key));
-      if (keyMatch || (title.length > 1 && contains(text, title))) return { target, rank: 2 };
-      return { target, rank: tokens(title).some(word => contains(text, word)) ? 1 : 0 };
+      return { target, rank: keyMatch || (title.length > 1 && contains(text, title)) ? 1 : 0 };
     })
     .filter(match => match.rank > 0);
   if (matched.length) {
@@ -129,6 +145,7 @@ export function brainCandidates(
       .slice(0, 3)
       .map(match => match.target);
   }
+  if (brainSpokeLast) return [];
 
   const isRecent = /刚才那个|上一个|\b(?:the previous one|that one|last one)\b/i.test(text);
   const requirementOnly = /这个需求|整个需求|\bthis requirement\b/i.test(text);
@@ -141,7 +158,7 @@ export function brainCandidates(
     target => (!requirementOnly || target.ref.kind === "requirement") && (!taskOnly || target.ref.kind === "ticket"),
   );
   const focused = eligible.filter(target => target.requirementId === focus);
-  const activeTickets = focused.filter(target => ["queued", "running", "review"].includes(target.state));
+  const activeTickets = focused.filter(target => ["running", "review"].includes(target.state));
   const atFocus = continuation && activeTickets.length ? activeTickets : focused;
   if (!isRecent && atFocus.length) return atFocus.slice(0, 3);
 
