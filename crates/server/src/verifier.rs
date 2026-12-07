@@ -1046,12 +1046,9 @@ pub(crate) fn end_reviews(
     {
         let open = needs_review(condition)
             || post_delivery(condition)
-            || condition
-                .review_retry
-                .as_ref()
-                .is_some_and(|retry| {
-                    retry.round.is_some() || retry.requested || retry.last_failure.is_some()
-                });
+            || condition.review_retry.as_ref().is_some_and(|retry| {
+                retry.round.is_some() || retry.requested || retry.last_failure.is_some()
+            });
         if !open {
             continue;
         }
