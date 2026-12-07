@@ -45,9 +45,9 @@ fn default_disk_min_free_gib() -> u64 {
     20
 }
 
-fn default_account_soft_limit() -> usize {
-    3
-}
+/// The most workers one signed-in official account runs at once: more and
+/// the account's own rate limits start refusing turns.
+pub const ACCOUNT_SOFT_LIMIT: usize = 3;
 
 fn default_reserve() -> u8 {
     20
@@ -72,14 +72,8 @@ pub struct Settings {
     /// Endpoint profiles that allow fewer at once than `slots`.
     #[serde(default)]
     pub per_endpoint: HashMap<uuid::Uuid, usize>,
-    #[serde(default = "default_account_soft_limit")]
-    pub account_soft_limit: usize,
     #[serde(default = "default_reserve")]
     pub quota_reserve_percent: u8,
-    #[serde(default)]
-    pub endpoint_reserve_percent: HashMap<uuid::Uuid, u8>,
-    #[serde(default)]
-    pub endpoint_reserve_amount: HashMap<uuid::Uuid, f64>,
     /// Start nothing new. Running workers go on, and their reports still
     /// reach the brain; tickets stay queued until dispatch resumes.
     #[serde(default)]
@@ -104,13 +98,19 @@ pub struct Settings {
     /// native-chat limit). See crate::idle_stop.
     #[serde(default = "default_idle_stop_minutes")]
     pub idle_stop_minutes: u64,
-    #[serde(default = "crate::worker_watchdog::default_auto_recovery")]
-    pub watchdog_auto_recovery: bool,
-    #[serde(default = "crate::worker_watchdog::default_warning_secs")]
-    pub watchdog_warning_secs: u64,
-    #[serde(default = "crate::worker_watchdog::default_recovery_secs")]
-    pub watchdog_recovery_secs: u64,
 }
+
+/// Fields earlier versions kept in `orchestrator.json` and no longer do. A
+/// file that still carries them loads with them left out, rather than failing
+/// and falling back to every default.
+const RETIRED_FIELDS: [&str; 6] = [
+    "account_soft_limit",
+    "endpoint_reserve_percent",
+    "endpoint_reserve_amount",
+    "watchdog_auto_recovery",
+    "watchdog_warning_secs",
+    "watchdog_recovery_secs",
+];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -118,19 +118,13 @@ impl Default for Settings {
             slots: 4,
             per_requirement: None,
             per_endpoint: HashMap::new(),
-            account_soft_limit: default_account_soft_limit(),
             quota_reserve_percent: default_reserve(),
-            endpoint_reserve_percent: HashMap::new(),
-            endpoint_reserve_amount: HashMap::new(),
             paused: false,
             disk_min_free_gib: default_disk_min_free_gib(),
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
             brain_window_ms: default_brain_window_ms(),
             native_chat_limit: default_native_chat_limit(),
             idle_stop_minutes: default_idle_stop_minutes(),
-            watchdog_auto_recovery: crate::worker_watchdog::default_auto_recovery(),
-            watchdog_warning_secs: crate::worker_watchdog::default_warning_secs(),
-            watchdog_recovery_secs: crate::worker_watchdog::default_recovery_secs(),
         }
     }
 }
@@ -141,10 +135,49 @@ fn settings_path(state: &AppState) -> std::path::PathBuf {
     state.state_dir.join("orchestrator.json")
 }
 
+/// The settings as last read, per file, with the file's modification time:
+/// the scheduler asks for them in every pass and for every ticket, and a
+/// `stat` is all that takes while the file is unchanged.
+type Cached = ((std::time::SystemTime, u64), Settings);
+static CACHE: Mutex<Option<HashMap<std::path::PathBuf, Cached>>> = Mutex::new(None);
+
 pub fn settings(state: &AppState) -> Settings {
-    let mut settings: Settings = std::fs::read(settings_path(state))
+    let path = settings_path(state);
+    let stamp = std::fs::metadata(&path)
+        .and_then(|meta| Ok((meta.modified()?, meta.len())))
+        .ok();
+    let mut cache = CACHE.lock().expect("settings cache");
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(stamp) = stamp
+        && let Some((at, settings)) = cache.get(&path)
+        && *at == stamp
+    {
+        return settings.clone();
+    }
+    let settings = read_settings(&path);
+    match stamp {
+        Some(stamp) => {
+            cache.insert(path, (stamp, settings.clone()));
+        }
+        None => {
+            cache.remove(&path);
+        }
+    }
+    settings
+}
+
+fn read_settings(path: &std::path::Path) -> Settings {
+    let mut settings: Settings = std::fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|mut value| {
+            if let Some(object) = value.as_object_mut() {
+                for field in RETIRED_FIELDS {
+                    object.remove(field);
+                }
+            }
+            serde_json::from_value(value).ok()
+        })
         .unwrap_or_default();
     // A file edited by hand cannot take the protection away, or past what a
     // host carries: the limit that is applied is always within its range.
@@ -152,14 +185,6 @@ pub fn settings(state: &AppState) -> Settings {
         crate::conversations::MIN_CHAT_LIMIT,
         crate::conversations::MAX_CHAT_LIMIT,
     );
-    settings.watchdog_warning_secs = settings
-        .watchdog_warning_secs
-        .clamp(1, crate::worker_watchdog::MAX_THRESHOLD_SECS - 1);
-    settings.watchdog_recovery_secs = settings.watchdog_recovery_secs.clamp(
-        settings.watchdog_warning_secs + 1,
-        crate::worker_watchdog::MAX_THRESHOLD_SECS,
-    );
-    settings.account_soft_limit = settings.account_soft_limit.clamp(1, SLOTS_LIMIT);
     settings
 }
 
@@ -212,36 +237,20 @@ pub fn check_timeout(state: &AppState) -> Duration {
 
 pub async fn configured_settings(state: &AppState) -> Result<Settings, ApiError> {
     let mut current = settings(state);
-    if !current.per_endpoint.is_empty()
-        || !current.endpoint_reserve_percent.is_empty()
-        || !current.endpoint_reserve_amount.is_empty()
-    {
+    if !current.per_endpoint.is_empty() {
         let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
-        let exists = |id: &uuid::Uuid| profiles.iter().any(|profile| profile.id == *id);
-        current.per_endpoint.retain(|id, _| exists(id));
-        current.endpoint_reserve_percent.retain(|id, _| exists(id));
-        current.endpoint_reserve_amount.retain(|id, _| exists(id));
+        current
+            .per_endpoint
+            .retain(|id, _| profiles.iter().any(|profile| profile.id == *id));
     }
     Ok(current)
 }
 
 pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiError> {
-    if settings.watchdog_warning_secs == 0
-        || settings.watchdog_warning_secs >= settings.watchdog_recovery_secs
-        || settings.watchdog_recovery_secs > crate::worker_watchdog::MAX_THRESHOLD_SECS
-    {
-        return Err(ApiError::bad(
-            "Worker stall thresholds must satisfy 1 <= warning < recovery <= 604800 seconds",
-        ));
-    }
-    let limits = [
-        Some(settings.slots),
-        settings.per_requirement,
-        Some(settings.account_soft_limit),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(settings.per_endpoint.values().copied());
+    let limits = [Some(settings.slots), settings.per_requirement]
+        .into_iter()
+        .flatten()
+        .chain(settings.per_endpoint.values().copied());
     for limit in limits {
         if !(1..=SLOTS_LIMIT).contains(&limit) {
             return Err(ApiError::bad(format!(
@@ -278,28 +287,12 @@ pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), 
             crate::idle_stop::MAX_MINUTES
         )));
     }
-    if settings.quota_reserve_percent > 50
-        || settings.endpoint_reserve_percent.values().any(|n| *n > 50)
-    {
+    if settings.quota_reserve_percent > 50 {
         return Err(ApiError::bad("Quota reserve is between 0 and 50 percent"));
     }
-    if settings
-        .endpoint_reserve_amount
-        .values()
-        .any(|n| !n.is_finite() || *n < 0.0)
-    {
-        return Err(ApiError::bad("Money reserve must be a nonnegative amount"));
-    }
-    let endpoints: Vec<_> = settings
-        .per_endpoint
-        .keys()
-        .chain(settings.endpoint_reserve_percent.keys())
-        .chain(settings.endpoint_reserve_amount.keys())
-        .copied()
-        .collect();
-    if !endpoints.is_empty() {
+    if !settings.per_endpoint.is_empty() {
         let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
-        for id in endpoints {
+        for &id in settings.per_endpoint.keys() {
             if !profiles.iter().any(|profile| profile.id == id) {
                 return Err(ApiError::bad(format!("Unknown endpoint profile {id}")));
             }
@@ -313,6 +306,9 @@ pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), 
         .and_then(|()| std::fs::rename(&temporary, &target));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
+    }
+    if let Some(cache) = CACHE.lock().expect("settings cache").as_mut() {
+        cache.remove(&target);
     }
     written.map_err(ApiError::internal)?;
     wake();

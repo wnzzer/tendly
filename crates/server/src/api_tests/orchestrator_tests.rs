@@ -3729,11 +3729,11 @@ async fn quota_reserve_holds_dispatch_and_recovers_with_an_endpoint_override() {
         f.app(),
         "PUT",
         "/api/orchestrator/settings",
-        json!({"slots":4,"endpoint_reserve_percent":{(endpoint.to_string()):15}}),
+        json!({"slots":4,"quota_reserve_percent":15}),
     )
     .await;
     assert!(code.is_success(), "{settings}");
-    assert_eq!(settings["quota_reserve_percent"], 20);
+    assert_eq!(settings["quota_reserve_percent"], 15);
     crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][0]["stage"], "running");
@@ -4174,13 +4174,17 @@ async fn watchdog_restarts_a_silent_request_then_switches_and_blocks_only_once()
     let view = view_of(&f, &requirement).await;
     let original = &view["tickets"][0];
     let worker: Uuid = original["session_id"].as_str().unwrap().parse().unwrap();
-    let checkout = PathBuf::from(original["checkout_path"].as_str().unwrap());
-    std::fs::create_dir_all(checkout.join(".tendly")).unwrap();
-    std::fs::write(
-        checkout.join(".tendly/progress.md"),
-        "Verified an unfinished change.",
-    )
-    .unwrap();
+    f.state
+        .store
+        .update_progress_note(
+            worker,
+            &tendly_persistence::ProgressUpdate {
+                current: Some("Verified an unfinished change.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("the worker has a ticket");
 
     let now = chrono::Utc::now();
     scan_watchdog_at(&f, now + chrono::Duration::minutes(19)).await;
@@ -4295,7 +4299,7 @@ async fn watchdog_leaves_a_streaming_tool_running_then_interrupts_and_continues_
 }
 
 #[tokio::test]
-async fn watchdog_can_be_disabled_and_blocks_when_no_alternate_endpoint_is_eligible() {
+async fn watchdog_blocks_when_no_alternate_endpoint_is_eligible() {
     let (f, _, token, first, second) = stall_fixture().await;
     let mut work = ticket(&f, "A", &[], "code");
     work["task"] = json!("SIMULATE_STALL");
@@ -4310,25 +4314,7 @@ async fn watchdog_can_be_disabled_and_blocks_when_no_alternate_endpoint_is_eligi
         .unwrap();
     wait_event(&f, worker, "turn", Some("running")).await;
 
-    let mut settings = crate::scheduler::settings(&f.state);
-    settings.watchdog_auto_recovery = false;
-    crate::scheduler::save_settings(&f.state, &settings)
-        .await
-        .unwrap();
     let expired = || chrono::Utc::now() + chrono::Duration::minutes(41);
-    scan_watchdog_at(&f, expired()).await;
-    let view = view_of(&f, &requirement).await;
-    assert_eq!(view["tickets"][0]["session_id"], worker.to_string());
-    assert_eq!(
-        view["tickets"][0]["watchdog_warning"],
-        "Possibly stuck (no recent progress)"
-    );
-    assert!(view["tickets"][0]["stall_recoveries"].is_null());
-
-    settings.watchdog_auto_recovery = true;
-    crate::scheduler::save_settings(&f.state, &settings)
-        .await
-        .unwrap();
     scan_watchdog_at(&f, expired()).await;
     let view = view_of(&f, &requirement).await;
     let restarted: Uuid = view["tickets"][0]["session_id"]
@@ -7398,4 +7384,28 @@ async fn a_reported_rate_limit_replaces_the_worker_in_its_worktree_without_wakin
         spare["id"]
     );
     f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn settings_written_by_an_earlier_version_keep_what_still_applies() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    std::fs::write(
+        f.state.state_dir.join("orchestrator.json"),
+        json!({
+            "slots": 7,
+            "account_soft_limit": 2,
+            "endpoint_reserve_percent": {},
+            "endpoint_reserve_amount": {},
+            "watchdog_auto_recovery": false,
+            "watchdog_warning_secs": 60,
+            "watchdog_recovery_secs": 120,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(crate::scheduler::settings(&f.state).slots, 7);
+    let (status, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["slots"], 7);
+    assert!(settings.get("watchdog_auto_recovery").is_none());
 }

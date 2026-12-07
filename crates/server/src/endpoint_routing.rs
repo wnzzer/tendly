@@ -238,7 +238,7 @@ fn endpoint_limit(profile: &EndpointProfile, limits: &Settings) -> usize {
 
 fn account_limit(profile: &EndpointProfile, limits: &Settings) -> usize {
     if profile.native_config.is_some() {
-        limits.account_soft_limit.min(limits.slots)
+        crate::scheduler::ACCOUNT_SOFT_LIMIT.min(limits.slots)
     } else {
         limits.slots
     }

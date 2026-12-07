@@ -14,7 +14,6 @@ pub use tendly_persistence::WATCHDOG_NOTICE_PREFIX as NOTICE;
 const TOOL_CONTINUE: &str = "Tendly watchdog: Your previous tool or command timed out and the turn was interrupted. Break the work into smaller steps, add a timeout, or reduce concurrency, then continue.";
 const NO_PROGRESS: &str = "Possibly stuck (no recent progress)";
 const MAX_ATTEMPTS: usize = 2;
-pub const MAX_THRESHOLD_SECS: u64 = 604800;
 const CONTINUE: &str = "Tendly watchdog: Your turn was interrupted. Check git status and git log, then continue from where you left off.";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -87,39 +86,27 @@ pub(crate) async fn claim_resume(state: &AppState, session: SessionId) -> Result
     Ok(true)
 }
 
-fn config(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .filter(|value| (1..=MAX_THRESHOLD_SECS).contains(value))
-        .unwrap_or(default)
-}
-
-pub fn default_warning_secs() -> u64 {
-    config("TENDLY_WATCHDOG_PROGRESS_SECS", 1200).min(MAX_THRESHOLD_SECS - 1)
-}
-
-pub fn default_recovery_secs() -> u64 {
-    2400.max(default_warning_secs() + 1)
-}
-
-pub fn default_auto_recovery() -> bool {
-    true
-}
+/// How long a worker may go without progress before the ticket shows a
+/// warning, and before Tendly recovers it.
+const WARNING: Duration = Duration::from_secs(20 * 60);
+const RECOVERY: Duration = Duration::from_secs(40 * 60);
+/// How often the watchdog looks.
+const INTERVAL: Duration = Duration::from_secs(120);
+/// The same failure this many times in a row counts as stuck.
+const REPEATS: usize = 3;
+/// Changes outside the ticket's scope above this share of its files count as
+/// drift.
+const OUTSIDE_PERCENT: usize = 50;
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
-        let interval = Duration::from_secs(config("TENDLY_WATCHDOG_INTERVAL_SECS", 120));
-        let repeats = config("TENDLY_WATCHDOG_FAILURES", 3) as usize;
-        let outside_percent = config("TENDLY_WATCHDOG_OUTSIDE_PERCENT", 50).min(100) as usize;
+        let warning = chrono::Duration::from_std(WARNING).expect("a short duration");
+        let recovery = chrono::Duration::from_std(RECOVERY).expect("a short duration");
         loop {
-            let settings = crate::scheduler::settings(&state);
-            let warning = chrono::Duration::seconds(settings.watchdog_warning_secs as i64);
-            let recovery = chrono::Duration::seconds(settings.watchdog_recovery_secs as i64);
-            if let Err(error) = sweep(&state, warning, recovery, repeats, outside_percent).await {
+            if let Err(error) = sweep(&state, warning, recovery, REPEATS, OUTSIDE_PERCENT).await {
                 tracing::warn!("worker watchdog: {}", error.message);
             }
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(INTERVAL).await;
         }
     });
 }
@@ -442,8 +429,7 @@ async fn inspect(state: &AppState, ticket: &Ticket, session: SessionId, scan: &S
         activity,
     };
 
-    if limits.watchdog_auto_recovery
-        && hanging
+    if hanging
         && sample.resumed.is_none()
         && ticket.stall_recoveries.is_empty()
         && let Some(seq) = running_turn.and_then(|turn| turn["seq"].as_u64())
@@ -454,8 +440,7 @@ async fn inspect(state: &AppState, ticket: &Ticket, session: SessionId, scan: &S
         return crate::conversations::resume_hanging(state, session, seq, CONTINUE).await;
     }
 
-    if limits.watchdog_auto_recovery && wait >= scan.recovery && (activity == "working" || hanging)
-    {
+    if wait >= scan.recovery && (activity == "working" || hanging) {
         sample.warning = None;
         save(state, session, &sample).await?;
         return recover(state, ticket, guard, running_turn).await;
@@ -534,7 +519,6 @@ impl RecoveryGuard {
     pub(crate) async fn still_stalled(self, state: &AppState, ticket: &Ticket) -> Result<bool> {
         let settings = crate::scheduler::settings(state);
         if settings.paused
-            || !settings.watchdog_auto_recovery
             || !current_ticket(ticket, self.session)
             || crate::agent_sessions::activity(state, self.session) != self.activity
         {
@@ -720,48 +704,6 @@ async fn current_endpoint(state: &AppState, ticket: &Ticket) -> Result<Option<En
         return Ok(None);
     };
     db(state, move |store| store.get_endpoint_profile(id)).await
-}
-
-/// The optional worker handoff belongs to the checkout being reused. Bound
-/// the preview and reject a symlink that would read outside that checkout.
-pub(crate) async fn append_handoff(root: &Path, continuation: &mut String) {
-    use tokio::io::AsyncReadExt;
-    const FILE: &str = ".tendly/progress.md";
-    const MAX_BYTES: usize = 4096;
-    let Ok(root) = tokio::fs::canonicalize(root).await else {
-        return;
-    };
-    let Ok(path) = tokio::fs::canonicalize(root.join(FILE)).await else {
-        return;
-    };
-    if !path.starts_with(&root)
-        || !tokio::fs::metadata(&path)
-            .await
-            .is_ok_and(|meta| meta.is_file())
-    {
-        return;
-    }
-    let Ok(file) = tokio::fs::File::open(path).await else {
-        return;
-    };
-    let mut bytes = Vec::new();
-    if file
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]).replace('\0', "?");
-    if !preview.trim().is_empty() {
-        continuation.push_str(&format!(
-            "\n\nPrevious worker's progress file ({FILE}), for reference:\n{preview}"
-        ));
-        if bytes.len() > MAX_BYTES {
-            continuation.push_str("\n[Preview truncated. Read the file for the rest.]");
-        }
-    }
 }
 
 pub(crate) async fn claim_restart(

@@ -21,15 +21,7 @@ pub struct Reserve {
     unknown: bool,
     threshold_percent: u8,
     windows: Vec<Window>,
-    money: Option<MoneyReserve>,
     message: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct MoneyReserve {
-    remaining: f64,
-    threshold: f64,
-    currency: String,
 }
 
 impl Reserve {
@@ -44,23 +36,17 @@ pub async fn assess(
     settings: &Settings,
     refresh: bool,
 ) -> Result<Reserve, ApiError> {
-    let threshold_percent = settings
-        .endpoint_reserve_percent
-        .get(&profile.id)
-        .copied()
-        .unwrap_or(settings.quota_reserve_percent);
+    let threshold_percent = settings.quota_reserve_percent;
     let mut windows: Vec<Window> = crate::accounts::reserve_quota(state, profile.id, refresh)
         .await
         .unwrap_or_default();
-    let amount_threshold = settings.endpoint_reserve_amount.get(&profile.id).copied();
     let (mut balance, _) = balances::load(state, profile.id).await?;
+    // A percentage balance counts against the reserve; a money balance has
+    // no percentage to hold back, so it is not read here.
     let tracked = balance
         .config
         .as_ref()
-        .is_some_and(|config| match config.unit {
-            balances::Unit::Percentage {} => true,
-            balances::Unit::Money { .. } => amount_threshold.is_some(),
-        });
+        .is_some_and(|config| matches!(config.unit, balances::Unit::Percentage {}));
     let fresh = |doc: &balances::Document| {
         doc.error.is_none()
             && doc.reading.as_ref().is_some_and(|reading| {
@@ -78,43 +64,25 @@ pub async fn assess(
     {
         balance = view.document;
     }
-    let mut money = None;
     if tracked
         && fresh(&balance)
         && let Some(reading) = balance.reading
         && let Ok(value) = reading.value.trim().parse::<f64>()
         && value.is_finite()
+        && matches!(reading.unit, balances::Unit::Percentage {})
     {
-        match reading.unit {
-            balances::Unit::Percentage {} => windows.push(Window {
-                window: "balance",
-                remaining_percent: value,
-                resets_at: None,
-            }),
-            balances::Unit::Money { currency } => {
-                money = amount_threshold.map(|threshold| MoneyReserve {
-                    remaining: value,
-                    threshold,
-                    currency,
-                });
-            }
-        }
+        windows.push(Window {
+            window: "balance",
+            remaining_percent: value,
+            resets_at: None,
+        });
     }
-    let message = warning(&profile.name, threshold_percent, &windows, Utc::now()).or_else(|| {
-        let balance = money
-            .as_ref()
-            .filter(|balance| balance.remaining < balance.threshold)?;
-        Some(format!(
-            "{} 低于保留线（剩 {} {}）",
-            profile.name, balance.remaining, balance.currency
-        ))
-    });
+    let message = warning(&profile.name, threshold_percent, &windows, Utc::now());
     Ok(Reserve {
         below_reserve: message.is_some(),
-        unknown: windows.is_empty() && money.is_none(),
+        unknown: windows.is_empty(),
         threshold_percent,
         windows,
-        money,
         message,
     })
 }

@@ -2995,21 +2995,8 @@ async fn restart(
         None if ticket.isolated => None,
         None => crate::root(state, ticket.workspace_id).await.ok(),
     };
-    context.handoff = Some(crate::progress_notes::load_handoff(state, id, directory.clone()).await);
-    let mut prompt = crate::scheduler::task_message(&requirement, &next, &context, &continuation);
-    // A progress file the earlier worker left in the checkout, when it still fits.
-    if let Some(root) = directory {
-        let mut with_handoff = continuation;
-        let original = with_handoff.len();
-        crate::worker_watchdog::append_handoff(&root, &mut with_handoff).await;
-        if with_handoff.len() > original {
-            let handoff_prompt =
-                crate::scheduler::task_message(&requirement, &next, &context, &with_handoff);
-            if handoff_prompt.len() <= crate::conversations::MAX_MESSAGE_BYTES {
-                prompt = handoff_prompt;
-            }
-        }
-    }
+    context.handoff = Some(crate::progress_notes::load_handoff(state, id, directory).await);
+    let prompt = crate::scheduler::task_message(&requirement, &next, &context, &continuation);
     let start = crate::agent_sessions::Start {
         provider,
         prompt,

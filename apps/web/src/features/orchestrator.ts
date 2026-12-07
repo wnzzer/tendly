@@ -565,10 +565,7 @@ export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;
   per_endpoint?: Record<string, number>;
-  account_soft_limit?: number;
   quota_reserve_percent?: number;
-  endpoint_reserve_percent?: Record<string, number>;
-  endpoint_reserve_amount?: Record<string, number>;
   /** Start nothing new; running workers go on. */
   paused?: boolean;
   /** Maximum seconds an acceptance command check may run (default 900). */
@@ -580,9 +577,6 @@ export interface SchedulerSettings {
    * (default 15, 0 off). Absent from a server that does not stop them. */
   idle_stop_minutes?: number;
   disk_min_free_gib?: number;
-  watchdog_auto_recovery?: boolean;
-  watchdog_warning_secs?: number;
-  watchdog_recovery_secs?: number;
   disk_readings?: { path: string; available_bytes: number | null; low: boolean }[];
   /** Read-only: native chat processes Tendly supervises, and the most it may
    * run at once. The same count a refused start names. Never sent back. */

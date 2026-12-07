@@ -1465,7 +1465,7 @@ async fn refreshed_zero_reserve_prevents_launch_and_reuse_of_a_reviewer() {
         f.app(),
         "PUT",
         "/api/orchestrator/settings",
-        json!({ "slots": 4, "quota_reserve_percent": 0, "endpoint_reserve_amount": { (endpoint.to_string()): 0 } }),
+        json!({ "slots": 4, "quota_reserve_percent": 0 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1491,10 +1491,10 @@ async fn refreshed_zero_reserve_prevents_launch_and_reuse_of_a_reviewer() {
     assert_eq!(prompts(), 2);
     wait_reviewer_idle(&f, reviewer).await;
 
-    for unit in [
-        json!({"kind":"percentage"}),
-        json!({"kind":"money","currency":"USD"}),
-    ] {
+    // First a live reviewer that would be reused, then a stopped one that
+    // would be launched again. A money balance has no reserve to read.
+    let unit = json!({"kind":"percentage"});
+    for reuse in [true, false] {
         let stale = chrono::Utc::now() - chrono::TimeDelta::seconds(601);
         f.state
             .store
@@ -1528,7 +1528,7 @@ async fn refreshed_zero_reserve_prevents_launch_and_reuse_of_a_reviewer() {
         assert_eq!(f.state.store.agent_children(worker).unwrap(), [reviewer]);
 
         // Apply the same check to the launch path on the next iteration.
-        if unit["kind"] == "percentage" {
+        if reuse {
             f.state.chats.stop(reviewer).await.unwrap();
         }
     }

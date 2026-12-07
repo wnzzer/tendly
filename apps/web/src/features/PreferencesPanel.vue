@@ -24,15 +24,6 @@ function saveEndpointLimit(id: string, event: Event) {
   );
 }
 
-function saveAccountSoftLimit(event: Event) {
-  const select = event.target as HTMLSelectElement;
-  const limit = Number(select.value);
-  select.value = String(schedulerSettings.value.account_soft_limit ?? 3);
-  void updateSchedulerSettings(() => ({ account_soft_limit: limit })).catch(() =>
-    showToast(t("Could not save worker slots"), { tone: "error" }),
-  );
-}
-
 function saveNativeChatLimit(event: Event) {
   const select = event.target as HTMLSelectElement;
   const limit = Number(select.value);
@@ -56,46 +47,6 @@ function idleStopLabel(minutes: number) {
   if (minutes === 0) return t("Off");
   const label = t("{n} min", { n: minutes });
   return minutes === DEFAULT_IDLE_STOP_MINUTES ? t("{n} (default)", { n: label }) : label;
-}
-
-function saveWatchdogEnabled(event: Event) {
-  const field = event.target as HTMLInputElement;
-  const enabled = field.checked;
-  field.checked = !!schedulerSettings.value.watchdog_auto_recovery;
-  void updateSchedulerSettings(() => ({ watchdog_auto_recovery: enabled })).catch(() =>
-    showToast(t("Could not save worker recovery settings"), { tone: "error" }),
-  );
-}
-
-const watchdogThresholds = [
-  { key: "watchdog_warning_secs", label: "Warn after (minutes)" },
-  { key: "watchdog_recovery_secs", label: "Recover after (minutes)" },
-] as const;
-
-function saveWatchdogThreshold(key: (typeof watchdogThresholds)[number]["key"], event: Event) {
-  const field = event.target as HTMLInputElement;
-  const seconds = Math.round(field.valueAsNumber * 60);
-  field.value = String((schedulerSettings.value[key] ?? 0) / 60);
-  void updateSchedulerSettings(current => {
-    const warning = key === "watchdog_warning_secs" ? seconds : (current.watchdog_warning_secs ?? 1200);
-    const recovery = key === "watchdog_recovery_secs" ? seconds : (current.watchdog_recovery_secs ?? 2400);
-    if (!(warning >= 1 && warning < recovery && recovery <= 604800)) {
-      throw new Error(t("The recovery threshold must be later than the warning threshold."));
-    }
-    return { [key]: seconds };
-  }).catch(error => showToast(error.message || t("Could not save worker recovery settings"), { tone: "error" }));
-}
-
-function saveEndpointReserve(id: string, key: "endpoint_reserve_percent" | "endpoint_reserve_amount", event: Event) {
-  const field = event.target as HTMLInputElement | HTMLSelectElement;
-  const next = field.value;
-  field.value = String(schedulerSettings.value[key]?.[id] ?? "");
-  void updateSchedulerSettings(current => {
-    const overrides = { ...current[key] };
-    if (next === "") delete overrides[id];
-    else overrides[id] = Number(next);
-    return { [key]: overrides };
-  }).catch(() => showToast(t("Could not save quota reserve"), { tone: "error" }));
 }
 
 import { computed, onMounted, ref, watch } from "vue";
@@ -416,32 +367,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         </select>
       </label>
       <DiskReclaimSettings />
-      <template v-if="schedulerSettings.watchdog_auto_recovery !== undefined">
-        <label class="preference-row">
-          <span>
-            <strong>{{ t("Automatic worker recovery") }}</strong>
-            <small>{{ t("Interrupt, restart or switch endpoints when a worker stops making progress.") }}</small>
-          </span>
-          <input
-            type="checkbox"
-            :checked="schedulerSettings.watchdog_auto_recovery"
-            :disabled="!schedulerReady || schedulerSaving"
-            @change="saveWatchdogEnabled"
-          />
-        </label>
-        <label v-for="threshold in watchdogThresholds" :key="threshold.key" class="preference-row">
-          <span>{{ t(threshold.label) }}</span>
-          <input
-            type="number"
-            min="0"
-            max="10080"
-            step="any"
-            :value="(schedulerSettings[threshold.key] ?? 0) / 60"
-            :disabled="!schedulerReady || schedulerSaving"
-            @change="saveWatchdogThreshold(threshold.key, $event)"
-          />
-        </label>
-      </template>
       <details>
         <summary class="preference-row">
           <span
@@ -452,19 +377,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           >
           <Icon name="chevron" :size="14" />
         </summary>
-        <label v-if="schedulerSettings.account_soft_limit !== undefined" class="preference-row">
-          <span>
-            <strong>{{ t("Workers per subscription account") }}</strong>
-            <small>{{ t("Profiles using the same account share this limit.") }}</small>
-          </span>
-          <select
-            :value="schedulerSettings.account_soft_limit"
-            :disabled="!schedulerReady || schedulerSaving"
-            @change="saveAccountSoftLimit"
-          >
-            <option v-for="n in 32" :key="n" :value="n">{{ n }}</option>
-          </select>
-        </label>
         <div v-for="profile in profiles" :key="profile.id">
           <label class="preference-row">
             <span
@@ -484,31 +396,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
               </option>
               <option v-for="n in MAX_WORKER_SLOTS" :key="n" :value="n">{{ n }}</option>
             </select>
-          </label>
-          <label class="preference-row">
-            <span>{{ t("Quota reserve") }}</span>
-            <select
-              :value="schedulerSettings.endpoint_reserve_percent?.[profile.id] ?? ''"
-              :disabled="!schedulerReady || schedulerSaving"
-              @change="saveEndpointReserve(profile.id, 'endpoint_reserve_percent', $event)"
-            >
-              <option value="">
-                {{ t("Use global reserve") }} ({{ schedulerSettings.quota_reserve_percent ?? 20 }}%)
-              </option>
-              <option v-for="n in 51" :key="n" :value="n - 1">{{ n - 1 }}%</option>
-            </select>
-          </label>
-          <label class="preference-row">
-            <span>{{ t("Money reserve") }}</span>
-            <input
-              type="number"
-              min="0"
-              step="any"
-              :placeholder="t('Off')"
-              :value="schedulerSettings.endpoint_reserve_amount?.[profile.id] ?? ''"
-              :disabled="!schedulerReady || schedulerSaving"
-              @change="saveEndpointReserve(profile.id, 'endpoint_reserve_amount', $event)"
-            />
           </label>
         </div>
         <p v-if="!profiles.length" class="preference-row">{{ t("No endpoint profiles") }}</p>

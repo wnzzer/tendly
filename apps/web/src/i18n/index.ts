@@ -35,8 +35,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{path} must be relative to the repository root.": "{path} 必须是仓库根目录的相对路径。",
   "One per line: a directory, a file or a glob, relative to the repository root. When a worker's change touches one, its ticket becomes R2 and waits for you. You keep this list; the super agent changes it only when you ask.":
     "每行填写一个相对于仓库根目录的目录、文件或通配模式。执行者触及其中任一项时，工单至少升为 R2，等待人工验收。此清单由你维护。",
-  "Workers per subscription account": "每个订阅账号的 Worker 并发",
-  "Profiles using the same account share this limit.": "同一账号的端点共用此上限。",
   "Shared account {used}/{limit}": "账号合计 {used}/{limit}",
   "Recent failure: {reason}": "最近失败：{reason}",
   "Automatically switched to {endpoint}: {reason}": "自动换到 {endpoint}：{reason}",
@@ -85,8 +83,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Decrease quota reserve": "降低额度保留",
   "Increase quota reserve": "提高额度保留",
   "New workers wait when quota falls below this reserve.": "剩余额度低于保留线时，新工单继续排队。",
-  "Use global reserve": "跟随全局保留线",
-  "Money reserve": "金额保留线",
   "Could not save quota reserve": "无法保存额度保留",
   "Quota unknown": "额度未知",
   "Concurrent workers": "同时运行的 worker",
@@ -983,14 +979,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Could not interrupt the stalled worker's turn": "无法中断卡住的回合",
   "Could not start the replacement worker": "无法启动接手的 worker",
   "Could not restart the stalled worker": "无法重启卡住的 worker",
-  "Automatic worker recovery": "自动恢复 worker",
-  "Interrupt, restart or switch endpoints when a worker stops making progress.":
-    "worker 长时间无进展时自动中断、重启或换端点。",
-  "Warn after (minutes)": "无进展提醒（分钟）",
-  "Recover after (minutes)": "无进展自动恢复（分钟）",
-  "Could not save worker recovery settings": "无法保存 worker 自动恢复设置",
-  "The recovery threshold must be later than the warning threshold.":
-    "自动恢复阈值必须晚于提醒阈值，两者都需在一周以内。",
   "{n} min ago": "{n} 分钟前",
   "{n} h ago": "{n} 小时前",
   "{n} d ago": "{n} 天前",
