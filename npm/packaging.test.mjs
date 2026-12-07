@@ -161,8 +161,13 @@ test('a tag publish is read back from the official registry, package by package'
     verify,
     /npm view "\$\{name\}@\$\{VERSION\}" version --registry https:\/\/registry\.npmjs\.org\/ <\/dev\/null/,
   );
-  assert.match(verify, /for attempt in/, 'a just-published package can take a moment to show');
-  assert.match(verify, /exit "\$missing"/, 'a missing package fails the job');
+  // The window covers a slow registry sync (0.1.151 showed a platform package after about 8 minutes).
+  const window = Number(verify.match(/WINDOW_SECONDS: '(\d+)'/)?.[1]);
+  assert.ok(window >= 15 * 60, 'the window outlasts the usual registry sync delay');
+  assert.match(verify, /SECONDS >= deadline/, 'the wait ends at a deadline');
+  assert.match(verify, /::error::@wnzzer\/\$\{pkg\}@\$\{VERSION\} is still not on registry\.npmjs\.org/, 'the log names the missing package');
+  assert.match(verify, /\n {10}fi\n$/, 'the step ends by failing when a package never appeared');
+  assert.match(verify, /exit 1/, 'a missing package fails the job');
   assert.doesNotMatch(verify, /dist-tag/);
 });
 
