@@ -95,9 +95,11 @@ impl ClientAdapter for Codex {
         }
         // Only a window the user set (model_limits.rs): a published one may
         // exceed what the account has.
-        if let Some(window) = profile
-            .and_then(crate::providers::resolve_model)
-            .and_then(|model| crate::model_limits::context_override(&state.state_dir, &model))
+        if let Some(window) = profile.and_then(|profile| {
+            crate::providers::resolve_model(profile).and_then(|model| {
+                crate::model_limits::window_for(&state.state_dir, Some(profile.id), &model)
+            })
+        })
         {
             args.extend(["-c".into(), format!("model_context_window={window}")]);
         }

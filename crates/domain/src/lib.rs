@@ -484,7 +484,36 @@ pub struct EndpointProfile {
     pub key_header: Option<KeyHeader>,
     #[serde(default)]
     pub native_config: Option<NativeConfigReference>,
+    /// Paused by the person: no new work goes to it until it is enabled again
+    /// or `until` passes. Its configuration and key are kept as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<EndpointDisabled>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Why and until when an endpoint is paused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointDisabled {
+    pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// It enables itself again at this time; absent keeps it paused until
+    /// the person enables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl EndpointProfile {
+    /// The pause in force at `now`: one whose `until` has passed no longer counts.
+    pub fn disabled_at(&self, now: DateTime<Utc>) -> Option<&EndpointDisabled> {
+        self.disabled
+            .as_ref()
+            .filter(|pause| pause.until.is_none_or(|until| now < until))
+    }
+
+    pub fn enabled_at(&self, now: DateTime<Utc>) -> bool {
+        self.disabled_at(now).is_none()
+    }
 }
 
 /// One request header carrying an endpoint's key: `value` holds `{key}`

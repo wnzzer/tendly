@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 46;
+pub(crate) const SCHEMA_VERSION: i64 = 47;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -490,6 +490,10 @@ impl Store {
             )?;
             tx.execute_batch(include_str!("../../../migrations/0046_notes_only.sql"))?;
         }
+        migrate_columns(
+            &tx,
+            include_str!("../../../migrations/0047_endpoint_disabled.sql"),
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {

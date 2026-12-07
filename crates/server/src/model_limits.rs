@@ -7,6 +7,12 @@
 //! through `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, set as an environment value that
 //! follows the main model (environment.rs), Codex through
 //! `model_context_window` (providers.rs).
+//!
+//! A window can also be set for one endpoint's model: it wins over the
+//! model's own setting for sessions on that endpoint, and never exceeds the
+//! window the model itself has. For Claude Code such a window can also be
+//! where it compacts (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), only when asked.
+//! Nothing is set by default: an endpoint with no window keeps what it had.
 use crate::{ApiError, AppState, Result};
 use axum::{
     Json, Router,
@@ -19,6 +25,11 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+use tendly_domain::{EndpointProfile, ProviderKind};
+use uuid::Uuid;
+
+/// The variable Claude Code reads the window it compacts at from.
+pub const AUTO_COMPACT_VARIABLE: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
 /// Smaller than any model worth running; larger than any that exists.
 const FEWEST: u64 = 1_000;
@@ -30,6 +41,21 @@ pub struct ModelLimits {
     /// By model ID, as the client sends it, lowercased.
     #[serde(default)]
     pub models: BTreeMap<String, Limit>,
+    /// By endpoint profile, then model ID lowercased: windows for that
+    /// endpoint alone. Kept apart from `models`: `PUT /api/models/limits`
+    /// replaces those and leaves these as they are.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endpoints: BTreeMap<Uuid, BTreeMap<String, EndpointLimit>>,
+}
+
+/// One endpoint's window for one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointLimit {
+    pub context_window: u64,
+    /// Claude Code compacts at this window (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`).
+    #[serde(default)]
+    pub auto_compact: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,12 +78,52 @@ pub fn load(state_dir: &Path) -> ModelLimits {
         .unwrap_or_default()
 }
 
-/// The window the user set for `model`, if any.
-pub fn context_override(state_dir: &Path, model: &str) -> Option<u64> {
-    load(state_dir)
-        .models
-        .get(&key(model))
+/// The window for `model` on the endpoint `endpoint`: that endpoint's own,
+/// else the one set for the model. This is what a session there uses.
+pub fn window_for(state_dir: &Path, endpoint: Option<Uuid>, model: &str) -> Option<u64> {
+    let limits = load(state_dir);
+    let model = key(model);
+    endpoint
+        .and_then(|id| limits.endpoints.get(&id))
+        .and_then(|models| models.get(&model))
         .map(|limit| limit.context_window)
+        .or_else(|| limits.models.get(&model).map(|limit| limit.context_window))
+}
+
+/// The window Claude Code should compact at on this endpoint's `model`,
+/// when the person asked for that; otherwise nothing is injected.
+pub fn auto_compact_window(state_dir: &Path, endpoint: Uuid, model: &str) -> Option<u64> {
+    load(state_dir)
+        .endpoints
+        .get(&endpoint)
+        .and_then(|models| models.get(&key(model)))
+        .filter(|limit| limit.auto_compact)
+        .map(|limit| limit.context_window)
+}
+
+/// The windows set for one endpoint, by model.
+pub fn endpoint_windows(state_dir: &Path, endpoint: Uuid) -> BTreeMap<String, EndpointLimit> {
+    load(state_dir)
+        .endpoints
+        .remove(&endpoint)
+        .unwrap_or_default()
+}
+
+fn valid_model(model: &str) -> Result<String> {
+    let model = key(model);
+    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+        return Err(ApiError::bad("Invalid model ID"));
+    }
+    Ok(model)
+}
+
+fn valid_window(window: u64) -> Result<()> {
+    if !(FEWEST..=MOST).contains(&window) {
+        return Err(ApiError::bad(
+            "A context window is between 1,000 and 100,000,000 tokens",
+        ));
+    }
+    Ok(())
 }
 
 fn validate(limits: ModelLimits) -> Result<ModelLimits> {
@@ -66,23 +132,99 @@ fn validate(limits: ModelLimits) -> Result<ModelLimits> {
     }
     let mut clean = ModelLimits::default();
     for (model, limit) in limits.models {
-        let model = key(&model);
-        if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
-            return Err(ApiError::bad("Invalid model ID"));
-        }
-        if !(FEWEST..=MOST).contains(&limit.context_window) {
-            return Err(ApiError::bad(
-                "A context window is between 1,000 and 100,000,000 tokens",
-            ));
-        }
+        let model = valid_model(&model)?;
+        valid_window(limit.context_window)?;
         clean.models.insert(model, limit);
     }
     Ok(clean)
 }
 
-fn save(state_dir: &Path, limits: &ModelLimits) -> Result<()> {
-    static WRITE: Mutex<()> = Mutex::new(());
+/// The window `model` itself has on this endpoint: what its catalog reported
+/// when last read, else the published one. None when neither is known.
+pub fn own_window(state: &AppState, profile: &EndpointProfile, model: &str) -> Option<u64> {
+    let resolved = profile
+        .model_aliases
+        .get(model)
+        .map_or(model, String::as_str);
+    crate::model_catalog::cached(state, profile)
+        .and_then(|catalog| {
+            catalog
+                .models
+                .into_iter()
+                .find(|entry| entry.id.eq_ignore_ascii_case(resolved))
+        })
+        .and_then(|entry| entry.context_window.or(entry.published_context))
+        .or_else(|| {
+            crate::price_list::list()
+                .lookup(resolved)
+                .and_then(|price| price.context_window)
+        })
+}
+
+/// Check one endpoint's windows: real model IDs, sane sizes, none above the
+/// model's own window, and compaction only for a client that does it.
+pub fn validate_endpoint(
+    state: &AppState,
+    profile: &EndpointProfile,
+    windows: BTreeMap<String, EndpointLimit>,
+) -> Result<BTreeMap<String, EndpointLimit>> {
+    if windows.len() > MOST_MODELS {
+        return Err(ApiError::bad("Too many model limits"));
+    }
+    let mut clean = BTreeMap::new();
+    for (model, limit) in windows {
+        let id = valid_model(&model)?;
+        valid_window(limit.context_window)?;
+        if let Some(own) = own_window(state, profile, model.trim())
+            && limit.context_window > own
+        {
+            return Err(ApiError::bad(format!(
+                "{} has a context window of {own} tokens; a window for it cannot be larger",
+                model.trim()
+            )));
+        }
+        if limit.auto_compact && profile.provider != ProviderKind::ClaudeCode {
+            return Err(ApiError::bad(
+                "Compacting at the window is for Claude Code endpoints only",
+            ));
+        }
+        clean.insert(id, limit);
+    }
+    Ok(clean)
+}
+
+/// Replace one endpoint's windows with `windows`, already validated.
+pub fn save_endpoint(
+    state_dir: &Path,
+    endpoint: Uuid,
+    windows: BTreeMap<String, EndpointLimit>,
+) -> Result<()> {
+    update(state_dir, |limits| {
+        if windows.is_empty() {
+            limits.endpoints.remove(&endpoint);
+        } else {
+            limits.endpoints.insert(endpoint, windows);
+        }
+    })
+}
+
+/// Read, change and write the file under one lock.
+fn update(state_dir: &Path, change: impl FnOnce(&mut ModelLimits)) -> Result<()> {
     let _guard = WRITE.lock().expect("model limits lock");
+    let mut limits = load(state_dir);
+    change(&mut limits);
+    write(state_dir, &limits)
+}
+
+static WRITE: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn save(state_dir: &Path, limits: &ModelLimits) -> Result<()> {
+    let _guard = WRITE.lock().expect("model limits lock");
+    write(state_dir, limits)
+}
+
+fn write(state_dir: &Path, limits: &ModelLimits) -> Result<()> {
     let target = path(state_dir);
     let temporary = target.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(limits).map_err(ApiError::internal)?;
@@ -103,10 +245,10 @@ pub struct Context {
     pub max_output: Option<u64>,
 }
 
-pub fn context(state_dir: &Path, model: &str) -> Context {
+pub fn context(state_dir: &Path, endpoint: Option<Uuid>, model: &str) -> Context {
     let listed = crate::price_list::list().lookup(model);
     let published = listed.and_then(|price| price.context_window);
-    let yours = context_override(state_dir, model);
+    let yours = window_for(state_dir, endpoint, model);
     Context {
         model: model.to_owned(),
         context_window: yours.or(published),
@@ -120,15 +262,19 @@ async fn get_limits(State(state): State<AppState>) -> Json<ModelLimits> {
     Json(load(&state.state_dir))
 }
 
-/// Replace every limit the user set.
+/// Replace every limit the user set by model. One endpoint's windows are
+/// its own (`/api/endpoint-profiles/{id}/context-windows`) and stay.
 async fn put_limits(
     State(state): State<AppState>,
     Json(input): Json<ModelLimits>,
 ) -> Result<Json<ModelLimits>> {
-    let clean = validate(input)?;
+    let clean = validate(ModelLimits {
+        models: input.models,
+        endpoints: BTreeMap::new(),
+    })?;
     let state_dir = state.state_dir.clone();
-    let saved = clean.clone();
-    tokio::task::spawn_blocking(move || save(&state_dir, &saved))
+    let models = clean.models.clone();
+    tokio::task::spawn_blocking(move || update(&state_dir, |limits| limits.models = models))
         .await
         .map_err(ApiError::internal)??;
     Ok(Json(clean))
@@ -137,6 +283,9 @@ async fn put_limits(
 #[derive(Deserialize)]
 struct ContextQuery {
     model: String,
+    /// The endpoint the session runs on, whose own window wins.
+    #[serde(default)]
+    endpoint: Option<Uuid>,
 }
 
 async fn get_context(
@@ -147,13 +296,55 @@ async fn get_context(
     if model.is_empty() || model.len() > 200 {
         return Err(ApiError::bad("Name a model"));
     }
-    Ok(Json(context(&state.state_dir, model)))
+    Ok(Json(context(&state.state_dir, query.endpoint, model)))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointWindows {
+    pub models: BTreeMap<String, EndpointLimit>,
+}
+
+async fn profile(state: &AppState, id: Uuid) -> Result<EndpointProfile> {
+    crate::db(state, move |s| s.get_endpoint_profile(id))
+        .await?
+        .ok_or_else(|| ApiError::missing("Profile"))
+}
+
+async fn get_endpoint_windows(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<Json<EndpointWindows>> {
+    profile(&state, id).await?;
+    Ok(Json(EndpointWindows {
+        models: endpoint_windows(&state.state_dir, id),
+    }))
+}
+
+/// Replace one endpoint's windows; an empty set removes them all.
+async fn put_endpoint_windows(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(input): Json<EndpointWindows>,
+) -> Result<Json<EndpointWindows>> {
+    let profile = profile(&state, id).await?;
+    let clean = validate_endpoint(&state, &profile, input.models)?;
+    let state_dir = state.state_dir.clone();
+    let saved = clean.clone();
+    tokio::task::spawn_blocking(move || save_endpoint(&state_dir, id, saved))
+        .await
+        .map_err(ApiError::internal)??;
+    Ok(Json(EndpointWindows { models: clean }))
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/models/limits", get(get_limits).put(put_limits))
         .route("/api/models/context", get(get_context))
+        .route(
+            "/api/endpoint-profiles/{id}/context-windows",
+            get(get_endpoint_windows).put(put_endpoint_windows),
+        )
 }
 
 #[cfg(test)]
@@ -168,6 +359,7 @@ mod tests {
 
     fn limits(entries: &[(&str, u64)]) -> ModelLimits {
         ModelLimits {
+            endpoints: BTreeMap::new(),
             models: entries
                 .iter()
                 .map(|(model, window)| {
@@ -186,8 +378,8 @@ mod tests {
     fn a_window_the_user_set_wins_and_the_published_one_is_the_fallback() {
         let dir = directory();
         let gateway = "claude-fable-5-dd-lacol-b9-5.3newq";
-        assert_eq!(context(&dir, gateway).context_window, None, "unknown");
-        let published = context(&dir, "gpt-5.5");
+        assert_eq!(context(&dir, None, gateway).context_window, None, "unknown");
+        let published = context(&dir, None, "gpt-5.5");
         assert_eq!(published.source, Some("published"));
         assert!(published.context_window.is_some());
 
@@ -196,17 +388,65 @@ mod tests {
             &validate(limits(&[(gateway, 32_768), ("GPT-5.5", 272_000)])).unwrap(),
         )
         .unwrap();
-        let yours = context(&dir, gateway);
+        let yours = context(&dir, None, gateway);
         assert_eq!(
             (yours.context_window, yours.source),
             (Some(32_768), Some("yours"))
         );
-        let both = context(&dir, "gpt-5.5");
+        let both = context(&dir, None, "gpt-5.5");
         assert_eq!(both.context_window, Some(272_000), "case does not matter");
         assert_eq!(
             both.published, published.context_window,
             "the published one stays visible"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_endpoints_window_wins_for_that_endpoint_alone_and_compaction_is_opt_in() {
+        let dir = directory();
+        let (endpoint, other) = (Uuid::new_v4(), Uuid::new_v4());
+        save(&dir, &validate(limits(&[("claude-x", 200_000)])).unwrap()).unwrap();
+        save_endpoint(
+            &dir,
+            endpoint,
+            [(
+                "claude-x".to_owned(),
+                EndpointLimit {
+                    context_window: 150_000,
+                    auto_compact: false,
+                },
+            )]
+            .into(),
+        )
+        .unwrap();
+        assert_eq!(window_for(&dir, Some(endpoint), "Claude-X"), Some(150_000));
+        assert_eq!(window_for(&dir, Some(other), "claude-x"), Some(200_000));
+        assert_eq!(window_for(&dir, None, "claude-x"), Some(200_000));
+        assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), None);
+        assert_eq!(context(&dir, Some(endpoint), "claude-x").source, Some("yours"));
+
+        save_endpoint(
+            &dir,
+            endpoint,
+            [(
+                "claude-x".to_owned(),
+                EndpointLimit {
+                    context_window: 150_000,
+                    auto_compact: true,
+                },
+            )]
+            .into(),
+        )
+        .unwrap();
+        assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), Some(150_000));
+        // Replacing the per-model limits leaves an endpoint's own alone.
+        update(&dir, |limits| limits.models.clear()).unwrap();
+        assert_eq!(window_for(&dir, Some(endpoint), "claude-x"), Some(150_000));
+        assert_eq!(window_for(&dir, Some(other), "claude-x"), None);
+        save_endpoint(&dir, endpoint, BTreeMap::new()).unwrap();
+        assert!(endpoint_windows(&dir, endpoint).is_empty());
+        assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

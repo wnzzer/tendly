@@ -131,6 +131,7 @@ pub(super) async fn create(
             api: None,
             key_header: None,
             native_config: Some(reference),
+            disabled: None,
             environment: Default::default(),
             created_at: chrono::Utc::now(),
         };
@@ -237,6 +238,7 @@ pub(super) async fn import_native(
             api: None,
             key_header: None,
             native_config: Some(reference),
+            disabled: None,
             environment: Default::default(),
             created_at: chrono::Utc::now(),
         };

@@ -3816,9 +3816,9 @@ fn build_check_env(
             .endpoint_snapshot
             .as_ref()
             .and_then(crate::providers::resolve_model);
-        let main_context = main_model
-            .as_deref()
-            .and_then(|model| crate::model_limits::context_override(&state.state_dir, model));
+        let main_context = main_model.as_deref().and_then(|model| {
+            crate::model_limits::window_for(&state.state_dir, session.endpoint_profile_id, model)
+        });
         let mut spec = tendly_runtime::SpawnSpec {
             program: String::new(),
             args: Vec::new(),

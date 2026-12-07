@@ -22,6 +22,9 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
+    /// The person paused it (`disabled`): no new work goes to it until it is
+    /// enabled again or its pause runs out.
+    Disabled,
     /// It names a key that is neither saved in Tendly nor set on the server,
     /// or an endpoint URL with no key at all.
     NoKey,
@@ -42,6 +45,7 @@ pub enum Reason {
 impl Reason {
     pub fn text(self) -> &'static str {
         match self {
+            Reason::Disabled => "It is disabled",
             Reason::NoKey => "Its key is not saved or set",
             Reason::Incomplete => {
                 "It is not configured: no host configuration, key or account, so it would need a separate sign-in"
@@ -93,6 +97,9 @@ pub struct AccountFacts {
 
 /// The judgement itself, without I/O, so it can be tested on its own.
 pub fn judge(profile: &EndpointProfile, facts: &Facts) -> Usability {
+    if !profile.enabled_at(chrono::Utc::now()) {
+        return Usability(Some(Reason::Disabled));
+    }
     if profile.provider == ProviderKind::Terminal {
         return Usability(None);
     }
@@ -261,6 +268,24 @@ pub async fn require(
     Ok(profile)
 }
 
+/// Why, in words, with what a pause says about itself: its reason and until
+/// when it lasts.
+pub fn explain(profile: &EndpointProfile, reason: Reason) -> String {
+    let mut text = reason.text().to_owned();
+    if reason == Reason::Disabled
+        && let Some(pause) = profile.disabled_at(chrono::Utc::now())
+    {
+        if let Some(why) = &pause.reason {
+            text.push_str(&format!(" ({why})"));
+        }
+        match pause.until {
+            Some(until) => text.push_str(&format!(" until {}", until.to_rfc3339())),
+            None => text.push_str(" until someone enables it"),
+        }
+    }
+    text
+}
+
 /// A 400 naming why, when the profile cannot start a session now.
 pub async fn refuse_unusable(
     state: &AppState,
@@ -271,7 +296,7 @@ pub async fn refuse_unusable(
         return Err(ApiError::bad(format!(
             "Endpoint {} cannot be used: {}. Choose another endpoint, or fix it in Settings → Endpoint profiles.",
             profile.name,
-            reason.text()
+            explain(profile, reason)
         )));
     }
     Ok(())
@@ -298,8 +323,32 @@ mod tests {
             api: None,
             key_header: None,
             native_config: None,
+            disabled: None,
             created_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn a_disabled_profile_is_unusable_until_its_pause_runs_out() {
+        let mut p = profile();
+        p.native_config = Some(tendly_domain::NativeConfigReference {
+            source_id: "codex-default".into(),
+            config_dir: "/home/x/.codex".into(),
+            config_env: None,
+        });
+        let now = chrono::Utc::now();
+        p.disabled = Some(tendly_domain::EndpointDisabled {
+            at: now,
+            reason: Some("maintenance".into()),
+            until: Some(now + chrono::Duration::hours(1)),
+        });
+        assert_eq!(judge(&p, &Facts::default()).0, Some(Reason::Disabled));
+        let text = explain(&p, Reason::Disabled);
+        assert!(text.contains("maintenance") && text.contains("until"), "{text}");
+        p.disabled.as_mut().unwrap().until = Some(now - chrono::Duration::seconds(1));
+        assert!(judge(&p, &Facts::default()).usable(), "an expired pause is over");
+        p.disabled.as_mut().unwrap().until = None;
+        assert_eq!(judge(&p, &Facts::default()).0, Some(Reason::Disabled));
     }
 
     #[test]

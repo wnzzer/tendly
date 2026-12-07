@@ -103,6 +103,10 @@ pub(crate) fn profile_row(r: &rusqlite::Row<'_>) -> Result<EndpointProfile> {
             .get::<_, Option<String>>(17)?
             .map(|text| serde_json::from_str(&text).map_err(conversion_error))
             .transpose()?,
+        disabled: r
+            .get::<_, Option<String>>(18)?
+            .map(|text| serde_json::from_str(&text).map_err(conversion_error))
+            .transpose()?,
         native_config,
     })
 }

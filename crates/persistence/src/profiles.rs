@@ -85,6 +85,7 @@ impl Store {
             api: None,
             key_header: None,
             native_config: Some(reference),
+            disabled: None,
             environment: Default::default(),
             created_at: Utc::now(),
         };
@@ -108,6 +109,22 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(profile)
+    }
+
+    /// Pause an endpoint, or enable it again with `None`. Nothing else about
+    /// it changes. False when there is no such profile.
+    pub fn set_endpoint_disabled(
+        &self,
+        id: Uuid,
+        disabled: Option<&EndpointDisabled>,
+    ) -> Result<bool> {
+        let value = disabled
+            .map(|pause| serde_json::to_string(pause).map_err(conversion_error))
+            .transpose()?;
+        Ok(self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE endpoint_profiles SET disabled=?1 WHERE id=?2",
+            params![value, id.to_string()],
+        )? == 1)
     }
 
     pub fn delete_endpoint_profile(&self, id: Uuid) -> Result<bool> {
