@@ -70,20 +70,91 @@ fn repair_job(ticket: &Ticket, issues: &[&str]) -> String {
     )
 }
 
+fn attribute_issue<'a>(
+    issue: &str,
+    constituents: &'a [ConstituentInfo],
+) -> Option<&'a ConstituentInfo> {
+    let trimmed = issue.trim();
+    for item in constituents {
+        let bracket = format!("[{}]", item.key);
+        let colon = format!("{}:", item.key);
+        if trimmed.starts_with(&bracket)
+            || trimmed.starts_with(&colon)
+            || trimmed.contains(&format!("ticket {}", item.key))
+        {
+            return Some(item);
+        }
+    }
+    constituents
+        .iter()
+        .filter_map(|item| {
+            item.files
+                .iter()
+                .filter(|path| !path.is_empty() && trimmed.contains(path.as_str()))
+                .map(|path| path.len())
+                .max()
+                .map(|score| (score, item))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, item)| item)
+}
+
+fn attributed_issues(issues: &[&str], constituents: &[ConstituentInfo]) -> Vec<String> {
+    if constituents.is_empty() {
+        return issues.iter().map(|s| (*s).to_owned()).collect();
+    }
+    issues
+        .iter()
+        .map(|issue| match attribute_issue(issue, constituents) {
+            Some(item) => {
+                let bracket = format!("[{}]", item.key);
+                if issue.trim_start().starts_with(&bracket) {
+                    format!("{issue} (constituent: {} · {})", item.key, item.title)
+                } else {
+                    format!("[{} · {}] {issue}", item.key, item.title)
+                }
+            }
+            None => (*issue).to_owned(),
+        })
+        .collect()
+}
+
 async fn escalate(state: &AppState, mut ticket: Ticket, reason: String) -> Result<(), ApiError> {
     let retry = control_mut(&mut ticket);
     retry.repair_message = None;
     retry.repair_stopped = Some(reason.clone());
     let ticket = crate::orchestrator::save_ticket(state, ticket).await?;
     let mut failures = Vec::new();
+    let constituents = if ticket.integration {
+        integration_constituents(state, &ticket).await
+    } else {
+        Vec::new()
+    };
     if let Some(condition) = ticket
         .acceptance
         .iter()
         .find(|c| c.check == AcceptanceCheck::Review && c.status == AcceptanceStatus::Failed)
     {
         let mut item = crate::orchestrator::failed_item(condition);
+        let extra = if !constituents.is_empty() {
+            let attributed = condition
+                .verifier
+                .as_ref()
+                .map(|v| {
+                    let refs: Vec<&str> = v.issues.iter().map(String::as_str).collect();
+                    attributed_issues(&refs, &constituents)
+                })
+                .unwrap_or_default();
+            if attributed.is_empty() {
+                String::new()
+            } else {
+                format!("\nAttributed blockers:\n- {}", attributed.join("\n- "))
+            }
+        } else {
+            String::new()
+        };
         item.analysis = Some(format!(
-            "{}\nAutomatic repair stopped: {reason}\n\nReview rounds:\n{}",
+            "{}\nAutomatic repair stopped: {reason}{extra}\n\nReview rounds:\n{}",
             item.analysis.unwrap_or_default(),
             summaries(&ticket)
         ));
@@ -293,12 +364,36 @@ pub(super) async fn follow_up(state: &AppState, ticket: &Ticket) -> Result<(), A
         .iter()
         .flat_map(|(_, issues)| issues.iter().map(String::as_str))
         .collect::<Vec<_>>();
+    let constituents = if ticket.integration {
+        integration_constituents(state, ticket).await
+    } else {
+        Vec::new()
+    };
+    let formatted_issues = attributed_issues(&issues, &constituents);
+    let constituent_list = if constituents.is_empty() {
+        String::new()
+    } else {
+        let lines = constituents
+            .iter()
+            .map(|c| {
+                let commits = if c.commits.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", c.commits.join("; "))
+                };
+                format!("- {}: {}{commits}", c.key, c.title)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n\nConstituent tickets in this integration:\n{lines}")
+    };
     draft.task = format!(
-        "Fix the post-delivery review blockers of {} [{}]. Start from the delivered commit {head}.\n\n- {}",
+        "Fix the post-delivery review blockers of {} [{}]. Start from the delivered commit {head}.{constituent_list}\n\n- {}",
         ticket.key,
         Ref::uuid(RefKind::Ticket, id),
-        issues.join("\n- ")
+        formatted_issues.join("\n- ")
     );
+    draft.integration = false;
     draft.kind = Some("fix".into());
     draft.follow_up_to = Some(id);
     // Tickets are created by a brain or a person; the brain owns this draft.
@@ -334,7 +429,7 @@ pub(super) async fn follow_up(state: &AppState, ticket: &Ticket) -> Result<(), A
             "\n- Post-delivery review of {} found blockers. Follow-up fix draft [{}].\n  - {}",
             ticket.key,
             Ref::uuid(RefKind::Ticket, new_id),
-            issues.join("\n  - ")
+            formatted_issues.join("\n  - "),
         ),
     );
     Ok(())

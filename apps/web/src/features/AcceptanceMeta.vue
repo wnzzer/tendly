@@ -6,7 +6,7 @@
  */
 import { computed } from "vue";
 import { useI18n } from "../i18n";
-import type { Acceptance, Verdict } from "./orchestrator";
+import { reviewBudgetSummary, type Acceptance, type Verdict } from "./orchestrator";
 
 const props = defineProps<{ condition: Acceptance; judged?: string }>();
 const emit = defineEmits<{ openVerifier: [sessionId: string] }>();
@@ -21,6 +21,7 @@ const VERDICT: Record<Verdict, string> = {
 const note = computed(() => props.condition.verifier ?? null);
 const rounds = computed(() => props.condition.review_retry?.rounds ?? []);
 const notes = computed(() => (rounds.value.length ? rounds.value : note.value ? [note.value] : []));
+const activeBudget = computed(() => props.condition.review_retry?.budget ?? null);
 </script>
 
 <template>
@@ -33,10 +34,26 @@ const notes = computed(() => (rounds.value.length ? rounds.value : note.value ? 
         {{ t("Open verifier") }}
       </button>
     </p>
+    <p v-if="activeBudget" class="acm-line">
+      {{ t("Review budget: {summary}", { summary: reviewBudgetSummary(activeBudget, t) }) }}
+      <span v-if="activeBudget.timed_out"> · {{ t("Timed out without verdict") }}</span>
+      <span v-else-if="activeBudget.limit_reached"> · {{ t("Limit reached") }}</span>
+      <span v-else-if="activeBudget.warning_sent"> · {{ t("Warning sent") }}</span>
+    </p>
     <div v-for="(entry, round) in notes" :key="round">
       <p v-if="rounds.length" class="acm-line">
-        {{ t("Review round {round}", { round: String(round + 1) }) }} · {{ entry.summary }}
+        {{ t("Review round {round}", { round: String(round + 1) }) }} ·
+        <span v-if="entry.limited">[{{ t("Limited conclusion") }}] </span>{{ entry.summary }}
       </p>
+      <p v-if="entry.budget" class="acm-line">
+        {{ t("Budget used: {summary}", { summary: reviewBudgetSummary(entry.budget, t) }) }}
+      </p>
+      <template v-if="entry.uncovered?.length">
+        <p class="acm-line">{{ t("Uncovered areas") }}</p>
+        <ul class="acm-issues">
+          <li v-for="(area, index) in entry.uncovered" :key="index">{{ area }}</li>
+        </ul>
+      </template>
       <ul v-if="entry.issues?.length" class="acm-issues">
         <li v-for="(issue, index) in entry.issues" :key="index">{{ issue }}</li>
       </ul>

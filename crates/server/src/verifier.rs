@@ -19,9 +19,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tendly_domain::{
-    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentRole, EndpointProfile, Judge, ProviderKind,
-    ReviewEndpointRetry, ReviewFailure, ReviewFailureKind, ReviewRound, Session, SessionId,
-    StallKind, Ticket, TicketId, TicketStage, Verdict, VerifierNote,
+    Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable,
+    EndpointProfile, Judge, ProviderKind, ReportState, ReviewBudgetUsage, ReviewEndpointRetry,
+    ReviewFailure, ReviewFailureKind, ReviewRound, RiskTier, Session, SessionId, StallKind, Ticket,
+    TicketId, TicketStage, Verdict, VerifierNote,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -58,7 +59,9 @@ pub fn tool_definition() -> Value {
                 "verdict": { "type": "string", "enum": ["pass", "blocking"] },
                 "summary": { "type": "string", "description": "A sentence or two: what you found." },
                 "suggestions": { "type": "array", "items": { "type": "string" }, "description": "Non-blocking review findings." },
-                "issues": { "type": "array", "items": { "type": "string" }, "description": "With blocking: each problem, with file and line where you can." }
+                "issues": { "type": "array", "items": { "type": "string" }, "description": "With blocking: each problem, with file and line where you can." },
+                "limited": { "type": "boolean", "description": "Set true if the review stopped at the tool-call or time budget limit and is a limited conclusion." },
+                "uncovered": { "type": "array", "items": { "type": "string" }, "description": "With limited: areas, files, or checks that were not covered within budget." }
             },
             "required": ["condition", "verdict", "summary"],
             "additionalProperties": false
@@ -325,12 +328,7 @@ pub async fn pin_baseline(state: &AppState, id: SessionId) -> Result<(), ApiErro
     let Some(ticket) = db(state, move |store| store.ticket_of_session(id)).await? else {
         return Ok(());
     };
-    if ticket.review_base.is_some()
-        || !ticket
-            .acceptance
-            .iter()
-            .any(|c| c.check == AcceptanceCheck::Review)
-    {
+    if ticket.review_base.is_some() || ticket.deliverable != Deliverable::Code {
         return Ok(());
     }
     let worker = crate::session_record(state, id).await?;
@@ -493,6 +491,11 @@ pub async fn read_diff(
     let ticket = db(state, move |store| store.ticket_of_session(worker.id))
         .await?
         .ok_or_else(|| ApiError::missing("Ticket"))?;
+    if is_budget_limit_reached(me) {
+        return Err(ApiError::conflict(
+            "Review tool-call budget reached. Stop reading diffs and call tendly_verdict immediately (you may set limited: true and list uncovered areas in uncovered).",
+        ));
+    }
     let base = if let Some(index) = arguments.get("condition") {
         let condition = index
             .as_u64()
@@ -523,18 +526,205 @@ pub async fn read_diff(
     Ok(json!({"diff": &patch[offset..end], "next_offset": (end < patch.len()).then_some(end)}))
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ConstituentInfo {
+    pub(super) key: String,
+    pub(super) title: String,
+    pub(super) tier: RiskTier,
+    pub(super) review_note: &'static str,
+    pub(super) branch: Option<String>,
+    pub(super) commits: Vec<String>,
+    pub(super) files: Vec<String>,
+}
+
+/// Gather commit and path information for each code constituent in an
+/// integration ticket's `depends_on`.
+pub(super) async fn integration_constituents(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Vec<ConstituentInfo> {
+    use crate::workspace_io::{COMMIT_TIMEOUT, run_git, valid_rev};
+    if !ticket.integration || ticket.depends_on.is_empty() {
+        return Vec::new();
+    }
+    let deps = ticket.depends_on.clone();
+    let tickets = db(state, move |store| {
+        let mut out = Vec::new();
+        for id in deps {
+            if let Some(dep) = store.ticket(id)? {
+                out.push(dep);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut items = Vec::new();
+    for dep in tickets {
+        if dep.deliverable != Deliverable::Code {
+            continue;
+        }
+        let session = match dep.session_id {
+            Some(id) => db(state, move |store| store.get_session(id))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let branch = session.as_ref().and_then(|s| s.checkout_branch.clone());
+        let delivery = dep.acceptance.iter().find_map(|c| {
+            c.review_retry
+                .as_ref()?
+                .delivery_head
+                .clone()
+                .or_else(|| c.review_retry.as_ref()?.reviewed_head.clone())
+        });
+        let dir = session
+            .as_ref()
+            .and_then(|s| s.checkout_path.as_deref())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir());
+        let repo_root = crate::root(state, dep.workspace_id).await.ok();
+        let git_dir = dir.or(repo_root);
+
+        let mut commits = Vec::new();
+        let mut files: Vec<String> = dep.scope.clone();
+        if let Some(dir) = git_dir.as_deref() {
+            let head_ref = if let Some(head) = delivery {
+                Some(head)
+            } else if session
+                .as_ref()
+                .and_then(|s| s.checkout_path.as_deref())
+                .is_some_and(|p| std::path::Path::new(p).is_dir())
+            {
+                valid_rev(dir, "HEAD").await.ok()
+            } else if let Some(branch) = branch.as_deref() {
+                valid_rev(dir, branch).await.ok()
+            } else {
+                None
+            };
+            if let Some(head) = head_ref {
+                let base = match dep.review_base.as_deref() {
+                    Some(base) => valid_rev(dir, base).await.ok(),
+                    None => match session.as_ref().and_then(|s| s.checkout_base.as_deref()) {
+                        Some(base) => valid_rev(dir, base).await.ok(),
+                        None => None,
+                    },
+                };
+                if let Some(base) = base.as_deref() {
+                    let range = format!("{base}..{head}");
+                    if let Ok((out, _, true)) = run_git(
+                        dir,
+                        vec![
+                            "log".into(),
+                            "--oneline".into(),
+                            "--no-decorate".into(),
+                            "-n".into(),
+                            "20".into(),
+                            range,
+                        ],
+                        COMMIT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        commits = String::from_utf8_lossy(&out)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                    if let Ok((out, _, true)) = run_git(
+                        dir,
+                        vec![
+                            "diff".into(),
+                            "--name-only".into(),
+                            "--no-renames".into(),
+                            base.into(),
+                            head.clone(),
+                            "--".into(),
+                        ],
+                        COMMIT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        for path in String::from_utf8_lossy(&out)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                        {
+                            if !files.iter().any(|existing| existing == path) {
+                                files.push(path.to_owned());
+                            }
+                        }
+                    }
+                } else if let Ok((out, _, true)) = run_git(
+                    dir,
+                    vec![
+                        "log".into(),
+                        "--oneline".into(),
+                        "--no-decorate".into(),
+                        "-n".into(),
+                        "5".into(),
+                        head,
+                    ],
+                    COMMIT_TIMEOUT,
+                )
+                .await
+                {
+                    commits = String::from_utf8_lossy(&out)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+        }
+        let review_note = if dep
+            .acceptance
+            .iter()
+            .any(|c| c.check == AcceptanceCheck::Review && c.met)
+        {
+            "already cross-reviewed"
+        } else if !dep.integration && !dep.tier().requires_review() {
+            "review deferred to integration"
+        } else {
+            "not separately reviewed"
+        };
+        let tier = dep.tier();
+        items.push(ConstituentInfo {
+            key: dep.key,
+            title: dep.title,
+            tier,
+            review_note,
+            branch,
+            commits,
+            files,
+        });
+    }
+    items
+}
+
 fn review_job(
     ticket: &Ticket,
     indices: &[usize],
     bytes: usize,
     round: Uuid,
+    ready_report: Option<&AgentReport>,
+    constituents: &[ConstituentInfo],
+    budget: (usize, u64),
 ) -> (String, &'static str) {
-    let (effort, budget) = match bytes {
-        0..=4_000 => ("low", "make one focused pass over the diff"),
-        4_001..=32_000 => ("medium", "read the whole diff and inspect relevant callers"),
+    let (effort, scope_hint) = match bytes {
+        0..=4_000 => ("low", "make one focused pass over this ticket's diff"),
+        4_001..=64_000 => (
+            "medium",
+            "read this ticket's diff and inspect only directly affected callers",
+        ),
         _ => (
             "high",
-            "read the diff in pages and trace requirements and affected code paths",
+            "read this ticket's diff in pages and trace only requirements and affected paths touched by the diff",
         ),
     };
     let asked: Vec<String> = indices.iter().map(|i| format!("[{i}]")).collect();
@@ -558,16 +748,63 @@ fn review_job(
         ));
         if let Some(head) = &retry.reviewed_head {
             instructions.push_str(&format!(
-                "Read the incremental diff ({head}..HEAD) via tendly_review_diff with condition {index}. The full diff (omit condition) is for reference only. ",
+                "Read ONLY the incremental diff ({head}..HEAD) via tendly_review_diff with condition {index}. Do not re-audit earlier unchanged code; the full diff (omit condition) is for reference only. ",
             ));
         } else {
-            instructions.push_str("The previous HEAD was unavailable. Use the full diff and identify changes using your previous review context. ");
+            instructions.push_str("The previous HEAD was unavailable. Use the full diff and focus only on what changed since your previous review. ");
         }
         instructions.push_str("For this condition, only an unresolved previous blocker or a correctness, safety, or data-loss issue introduced by this increment may block. Put every other finding in suggestions (non-blocking).\n");
     }
+    let author_verification = match ready_report {
+        Some(report) => {
+            let mut text = format!(
+                "\n\nAuthor's reported verification (trust already-run checks; do NOT re-run full test suites, linters, or builds):\nSummary: {}",
+                report.summary.trim()
+            );
+            if let Some(detail) = report.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                text.push_str(&format!("\nDetail: {}", clip(detail, 1_500)));
+            }
+            text
+        }
+        None => "\n\nDo not re-run full test suites or builds; only run a small, targeted read-only check if you suspect a specific concrete bug in the diff.".to_owned(),
+    };
+    let integration_section = if ticket.integration {
+        let mut text = String::from(
+            "\n\nThis is an integration ticket. The diff covers its baseline to integration HEAD (combining its constituent tickets). When reporting blocking issues, prefix each issue with the constituent ticket key in brackets when identifiable (e.g. `[A] path:line - problem`), or `[integration]` if it comes from combining them.",
+        );
+        if !constituents.is_empty() {
+            text.push_str("\nConstituent tickets:");
+            for item in constituents {
+                text.push_str(&format!(
+                    "\n- {} ({}, {}): {}",
+                    item.key,
+                    item.tier.as_str(),
+                    item.review_note,
+                    item.title
+                ));
+                if let Some(branch) = &item.branch {
+                    text.push_str(&format!(" [branch: {branch}]"));
+                }
+                if item.commits.is_empty() {
+                    text.push_str("\n  Commits: (none recorded)");
+                } else {
+                    for commit in &item.commits {
+                        text.push_str(&format!("\n  - {commit}"));
+                    }
+                }
+            }
+        }
+        text
+    } else {
+        String::new()
+    };
+    let (max_tool_calls, max_duration_secs) = budget;
+    let budget_note = format!(
+        "\n\nReview budget: at most {max_tool_calls} tool calls and {max_duration_secs}s. Stay focused ONLY on this ticket's diff; do not audit unrelated code or run full suites. If warned or at the limit, stop exploring and call tendly_verdict immediately (you may set limited: true and list uncovered parts in uncovered)."
+    );
     (
         format!(
-            "Review ticket {key}: {title}\n\nUse read-only tools. For first-round conditions, read the full diff ({bytes} bytes) with tendly_review_diff, {budget}, and check correctness, missing task requirements, safety and obvious regressions. {scratch}{instructions}{delivery}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
+            "Review ticket {key}: {title}\n\nUse read-only tools. Scope: review ONLY the changes introduced by this ticket. For first-round conditions, read the diff ({bytes} bytes) with tendly_review_diff, {scope_hint}, and check correctness, missing task requirements, safety and obvious regressions. Only run a small targeted read-only check if you suspect a specific bug. {scratch}{instructions}{delivery}{author_verification}{integration_section}{budget_note}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
             key = ticket.key,
             title = ticket.title,
             task = ticket.task.trim(),
@@ -812,7 +1049,9 @@ pub(crate) fn end_reviews(
             || condition
                 .review_retry
                 .as_ref()
-                .is_some_and(|retry| retry.round.is_some() || retry.requested);
+                .is_some_and(|retry| {
+                    retry.round.is_some() || retry.requested || retry.last_failure.is_some()
+                });
         if !open {
             continue;
         }
@@ -822,6 +1061,7 @@ pub(crate) fn end_reviews(
         retry.requested = false;
         retry.round = None;
         retry.active_head = None;
+        retry.last_failure = None;
         retry.paused = false;
         retry.unavailable_notified = true;
         for endpoint in retry.endpoints.values_mut() {
@@ -1146,6 +1386,9 @@ async fn process_review(state: &AppState, ticket_id: TicketId, request: ReviewRe
     if !reviewing(&ticket) {
         return;
     }
+    if maybe_skip_non_code_review(state, ticket_id).await {
+        return;
+    }
     // A reviewer is a session Tendly would start on its own. While dispatch
     // is paused the request stays recorded, and the first pass after the
     // person resumes it dispatches the review; their own recheck still runs.
@@ -1182,6 +1425,83 @@ fn reviewer_busy(state: &AppState, reviewer: SessionId) -> bool {
         .chats
         .get(reviewer)
         .is_some_and(|chat| chat.running() && !chat.idle())
+}
+
+async fn non_code_skip_reason(state: &AppState, ticket: &Ticket) -> Option<&'static str> {
+    if ticket.integration || ticket.deliverable == Deliverable::Code {
+        return None;
+    }
+    if ticket.deliverable == Deliverable::Release {
+        return Some(
+            "Skipped code cross-review: release ticket is verified by checks and human acceptance.",
+        );
+    }
+    if !matches!(
+        ticket.deliverable,
+        Deliverable::External | Deliverable::Conclusion | Deliverable::File
+    ) {
+        return None;
+    }
+    let has_commits = match changed_paths(state, ticket).await {
+        Ok(paths) => !paths.is_empty(),
+        Err(_) => false,
+    };
+    (!has_commits).then_some(
+        "Skipped code cross-review: non-code deliverable has no code commits relative to baseline.",
+    )
+}
+
+async fn maybe_skip_non_code_review(state: &AppState, ticket_id: TicketId) -> bool {
+    let Ok(ticket) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+        return false;
+    };
+    if !reviewing(&ticket)
+        || !ticket
+            .acceptance
+            .iter()
+            .any(|c| needs_review(c) && !c.manual)
+    {
+        return false;
+    }
+    let Some(reason) = non_code_skip_reason(state, &ticket).await else {
+        return false;
+    };
+    let saved = {
+        let _change = CHANGES.lock().await;
+        let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+            return false;
+        };
+        if !reviewing(&current) {
+            return false;
+        }
+        let now = Utc::now();
+        let mut updated = false;
+        for condition in &mut current.acceptance {
+            if needs_review(condition) && !condition.manual {
+                condition.met = true;
+                condition.met_at = Some(now);
+                condition.status = AcceptanceStatus::Passed;
+                condition.checked_at = Some(now);
+                condition.judged_by = Some(Judge::Tendly);
+                condition.output = Some(reason.to_owned());
+                if let Some(retry) = &mut condition.review_retry {
+                    retry.requested = false;
+                    retry.paused = false;
+                    retry.post_delivery = false;
+                }
+                updated = true;
+            }
+        }
+        if !updated {
+            return false;
+        }
+        match crate::orchestrator::save_ticket(state, current).await {
+            Ok(saved) => saved,
+            Err(_) => return false,
+        }
+    };
+    let _ = crate::orchestrator::condition_met(state, saved).await;
+    true
 }
 
 async fn prepare_review(
@@ -1299,6 +1619,10 @@ async fn dispatch_review(
     let round = Uuid::new_v4();
     let mut prepared_job = None;
     let mut active_head = None;
+    let budget_limits = (
+        settings.review_max_tool_calls.max(1),
+        settings.review_max_duration_secs.max(1),
+    );
     for profile in profiles {
         let label = review_label(profile);
         if uses_worker_endpoint(&worker, profile) {
@@ -1345,7 +1669,23 @@ async fn dispatch_review(
                     None => checkout_head(state, &worker).await,
                 };
                 remember(state, &ticket, &indices).await;
-                prepared_job.insert(review_job(&ticket, &indices, patch.len(), round))
+                let worker_id = worker.id;
+                let ready_report = db(state, move |store| {
+                    store.last_report_in_state(worker_id, ReportState::Ready)
+                })
+                .await
+                .ok()
+                .flatten();
+                let constituents = integration_constituents(state, &ticket).await;
+                prepared_job.insert(review_job(
+                    &ticket,
+                    &indices,
+                    patch.len(),
+                    round,
+                    ready_report.as_ref(),
+                    &constituents,
+                    budget_limits,
+                ))
             }
         };
         let reuse = existing.as_ref().filter(|session| {
@@ -1419,7 +1759,16 @@ async fn dispatch_review(
                 }) {
                     resume.notified().await;
                 }
-                return record_review(
+                let initial_budget = ReviewBudgetUsage {
+                    tool_calls: 0,
+                    max_tool_calls: budget_limits.0,
+                    duration_secs: 0,
+                    max_duration_secs: budget_limits.1,
+                    warning_sent: false,
+                    limit_reached: false,
+                    timed_out: false,
+                };
+                let recorded = record_review(
                     state,
                     &ticket,
                     &indices,
@@ -1431,9 +1780,22 @@ async fn dispatch_review(
                         },
                         at,
                         head: active_head,
+                        budget: Some(initial_budget),
                     },
                 )
                 .await;
+                if recorded.is_ok() {
+                    start_budget_tracking(
+                        state,
+                        ticket_id,
+                        reviewer,
+                        round,
+                        at,
+                        budget_limits.0,
+                        budget_limits.1,
+                    );
+                }
+                return recorded;
             }
             Err(reason) => {
                 failures.push(
@@ -1477,6 +1839,7 @@ enum ReviewOutcome {
         round: ReviewRound,
         at: DateTime<Utc>,
         head: Option<String>,
+        budget: Option<ReviewBudgetUsage>,
     },
     Waiting {
         reason: String,
@@ -1622,11 +1985,17 @@ async fn record_review(
                 retry.requested = false;
             }
             match &outcome {
-                ReviewOutcome::Started { round, at, head } => {
+                ReviewOutcome::Started {
+                    round,
+                    at,
+                    head,
+                    budget,
+                } => {
                     let retry = condition.review_retry.get_or_insert_default();
                     retry.round = Some(*round);
                     retry.last_failure = None;
                     retry.active_head.clone_from(head);
+                    retry.budget.clone_from(budget);
                     condition.status = AcceptanceStatus::Running;
                     condition.checked_at = Some(*at);
                     condition.output = Some(format!(
@@ -1635,6 +2004,7 @@ async fn record_review(
                     ));
                 }
                 ReviewOutcome::Waiting { reason, .. } => {
+                    clear_budget_for_ticket(ticket_id);
                     let retry = condition.review_retry.get_or_insert_default();
                     retry.round = None;
                     let new_unavailable = retry.endpoints.is_empty()
@@ -1808,6 +2178,11 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     }
     let issues = issue_list(arguments, "issues")?;
     let suggestions = issue_list(arguments, "suggestions")?;
+    let limited = arguments
+        .get("limited")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let uncovered = issue_list(arguments, "uncovered")?;
 
     let condition = ticket
         .acceptance
@@ -1843,6 +2218,7 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     // Dispatch may have changed the assignment while the snapshot ran.
     let review_dispatch = ReviewDispatch::wait(ticket_id).await;
 
+    let budget_usage = clear_budget_for_round(me, round);
     let mut note = VerifierNote {
         session_id: me,
         verdict,
@@ -1850,6 +2226,9 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         issues,
         suggestions,
         reviewed_head: None,
+        limited,
+        uncovered,
+        budget: budget_usage.clone(),
         at: Utc::now(),
     };
     let saved = {
@@ -1898,6 +2277,15 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
         condition.checked_at = Some(now);
         let retry = condition.review_retry.get_or_insert_default();
         note.reviewed_head = retry.active_head.take();
+        if note.budget.is_none() {
+            note.budget = retry.budget.clone().map(|mut b| {
+                b.duration_secs = condition
+                    .checked_at
+                    .map_or(b.duration_secs, |at| (now - at).num_seconds().max(0) as u64);
+                b
+            });
+        }
+        retry.budget = note.budget.clone();
         retry.reviewed_head.clone_from(&note.reviewed_head);
         retry.rounds.push(note.clone());
         condition.verifier = Some(note);
@@ -1945,4 +2333,400 @@ pub async fn call(state: &AppState, caller: Caller, arguments: &Value) -> Result
     };
     crate::scheduler::wake();
     Ok(answer)
+}
+
+// ---------------------------------------------------------------------------
+// Review budget tracking and timeout hook (REPORT-LOOP integration point).
+
+struct ActiveReviewBudget {
+    ticket_id: TicketId,
+    round_id: Uuid,
+    started_at: DateTime<Utc>,
+    max_tool_calls: usize,
+    max_duration_secs: u64,
+    seen_tool_ids: HashSet<String>,
+    warning_sent: bool,
+    limit_reached: bool,
+    timed_out: bool,
+    watcher: Option<tokio::task::AbortHandle>,
+}
+
+impl ActiveReviewBudget {
+    fn snapshot(&self, now: DateTime<Utc>) -> ReviewBudgetUsage {
+        ReviewBudgetUsage {
+            tool_calls: self.seen_tool_ids.len(),
+            max_tool_calls: self.max_tool_calls,
+            duration_secs: (now - self.started_at).num_seconds().max(0) as u64,
+            max_duration_secs: self.max_duration_secs,
+            warning_sent: self.warning_sent,
+            limit_reached: self.limit_reached,
+            timed_out: self.timed_out,
+        }
+    }
+}
+
+static BUDGET_TRACKERS: LazyLock<Mutex<HashMap<SessionId, ActiveReviewBudget>>> =
+    LazyLock::new(Mutex::default);
+
+fn budgets<T>(use_it: impl FnOnce(&mut HashMap<SessionId, ActiveReviewBudget>) -> T) -> T {
+    use_it(&mut BUDGET_TRACKERS.lock().expect("review budgets"))
+}
+
+fn warning_tool_threshold(max_tool_calls: usize) -> usize {
+    if max_tool_calls <= 1 {
+        1
+    } else {
+        (max_tool_calls * 4 / 5).max(1).min(max_tool_calls - 1)
+    }
+}
+
+fn is_budget_limit_reached(reviewer: SessionId) -> bool {
+    budgets(|all| all.get(&reviewer).is_some_and(|b| b.limit_reached))
+}
+
+pub(crate) fn live_budget(ticket_id: TicketId) -> Option<ReviewBudgetUsage> {
+    let now = Utc::now();
+    budgets(|all| {
+        all.values()
+            .find(|b| b.ticket_id == ticket_id)
+            .map(|b| b.snapshot(now))
+    })
+}
+
+pub(crate) fn clear_budget_for_ticket(ticket_id: TicketId) {
+    let removed = budgets(|all| {
+        let keys: Vec<SessionId> = all
+            .iter()
+            .filter(|(_, b)| b.ticket_id == ticket_id)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| all.remove(&k))
+            .collect::<Vec<_>>()
+    });
+    for entry in removed {
+        if let Some(watcher) = entry.watcher {
+            watcher.abort();
+        }
+    }
+}
+
+fn clear_budget_for_round(reviewer: SessionId, round: Option<Uuid>) -> Option<ReviewBudgetUsage> {
+    let now = Utc::now();
+    let removed = budgets(|all| {
+        let matches = all
+            .get(&reviewer)
+            .is_some_and(|b| round.is_none_or(|id| id == b.round_id));
+        matches.then(|| all.remove(&reviewer)).flatten()
+    })?;
+    if let Some(watcher) = &removed.watcher {
+        watcher.abort();
+    }
+    Some(removed.snapshot(now))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_budget_tracking(
+    state: &AppState,
+    ticket_id: TicketId,
+    reviewer: SessionId,
+    round_id: Uuid,
+    started_at: DateTime<Utc>,
+    max_tool_calls: usize,
+    max_duration_secs: u64,
+) {
+    clear_budget_for_ticket(ticket_id);
+    let handle = tokio::spawn(watch_review_duration(
+        state.clone(),
+        ticket_id,
+        reviewer,
+        round_id,
+        started_at,
+        max_duration_secs,
+    ))
+    .abort_handle();
+    let replaced = budgets(|all| {
+        all.insert(
+            reviewer,
+            ActiveReviewBudget {
+                ticket_id,
+                round_id,
+                started_at,
+                max_tool_calls,
+                max_duration_secs,
+                seen_tool_ids: HashSet::new(),
+                warning_sent: false,
+                limit_reached: false,
+                timed_out: false,
+                watcher: Some(handle),
+            },
+        )
+    });
+    if let Some(old) = replaced
+        && let Some(watcher) = old.watcher
+    {
+        watcher.abort();
+    }
+}
+
+async fn persist_budget(
+    state: &AppState,
+    ticket_id: TicketId,
+    round_id: Uuid,
+    budget: ReviewBudgetUsage,
+) {
+    let _change = CHANGES.lock().await;
+    let Ok(mut current) = crate::orchestrator::ticket_record(state, ticket_id).await else {
+        return;
+    };
+    if !reviewing(&current) {
+        return;
+    }
+    let mut changed = false;
+    for condition in &mut current.acceptance {
+        if condition.check == AcceptanceCheck::Review
+            && let Some(retry) = &mut condition.review_retry
+            && retry.round.is_some_and(|r| r.id == round_id)
+        {
+            retry.budget = Some(budget.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = crate::orchestrator::save_ticket(state, current).await;
+    }
+}
+
+pub(crate) async fn note_reviewer_tool_call(state: &AppState, reviewer: SessionId, event: &Value) {
+    let tool_id = event["id"].as_str().unwrap_or_default();
+    if tool_id.is_empty() {
+        return;
+    }
+    let now = Utc::now();
+    let action = budgets(|all| {
+        let tracker = all.get_mut(&reviewer)?;
+        if !tracker.seen_tool_ids.insert(tool_id.to_owned()) {
+            return None;
+        }
+        let count = tracker.seen_tool_ids.len();
+        let warn_at = warning_tool_threshold(tracker.max_tool_calls);
+        let notice = if !tracker.limit_reached && count >= tracker.max_tool_calls {
+            tracker.limit_reached = true;
+            tracker.warning_sent = true;
+            Some((
+                true,
+                format!(
+                    "Tendly review budget reached: {count}/{} tool calls used ({}s/{}s). Stop exploring and call tendly_verdict immediately. You may set limited: true and list uncovered areas in uncovered.",
+                    tracker.max_tool_calls,
+                    (now - tracker.started_at).num_seconds().max(0),
+                    tracker.max_duration_secs,
+                ),
+            ))
+        } else if !tracker.warning_sent && count >= warn_at {
+            tracker.warning_sent = true;
+            Some((
+                false,
+                format!(
+                    "Tendly review budget notice: {count}/{} tool calls used ({}s/{}s). Wrap up soon and call tendly_verdict.",
+                    tracker.max_tool_calls,
+                    (now - tracker.started_at).num_seconds().max(0),
+                    tracker.max_duration_secs,
+                ),
+            ))
+        } else {
+            None
+        };
+        notice.map(|(persist_it, msg)| {
+            (
+                tracker.ticket_id,
+                tracker.round_id,
+                tracker.snapshot(now),
+                persist_it,
+                msg,
+            )
+        })
+    });
+    if let Some((ticket_id, round_id, budget, _persist, message)) = action {
+        persist_budget(state, ticket_id, round_id, budget).await;
+        nudge_later(state.clone(), reviewer, message);
+    }
+}
+
+fn nudge_later(state: AppState, reviewer: SessionId, message: String) {
+    let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
+        async move {
+            if let Err(error) = crate::conversations::nudge_running(&state, reviewer, message).await
+            {
+                tracing::debug!(session = %reviewer, "could not nudge reviewer budget: {}", error.message);
+            }
+        },
+    );
+    tokio::spawn(task);
+}
+
+async fn watch_review_duration(
+    state: AppState,
+    ticket_id: TicketId,
+    reviewer: SessionId,
+    round_id: Uuid,
+    started_at: DateTime<Utc>,
+    max_duration_secs: u64,
+) {
+    let total_ms = max_duration_secs.saturating_mul(1_000).max(1);
+    let warn_ms = (total_ms * 70 / 100).max(1);
+    let limit_ms = (total_ms * 90 / 100).max(warn_ms);
+
+    let elapsed_ms = (Utc::now() - started_at).num_milliseconds().max(0) as u64;
+    if elapsed_ms < warn_ms {
+        tokio::time::sleep(Duration::from_millis(warn_ms - elapsed_ms)).await;
+    }
+    let warn_action = budgets(|all| {
+        let tracker = all.get_mut(&reviewer)?;
+        if tracker.round_id != round_id || tracker.warning_sent {
+            return None;
+        }
+        tracker.warning_sent = true;
+        let now = Utc::now();
+        let snap = tracker.snapshot(now);
+        let msg = format!(
+            "Tendly review budget notice: {}s/{}s elapsed ({}/{} tool calls). Wrap up soon and call tendly_verdict.",
+            snap.duration_secs, snap.max_duration_secs, snap.tool_calls, snap.max_tool_calls
+        );
+        Some((snap, msg))
+    });
+    if let Some((snap, msg)) = warn_action {
+        persist_budget(&state, ticket_id, round_id, snap).await;
+        let _ = crate::conversations::nudge_running(&state, reviewer, msg).await;
+    }
+
+    let elapsed_ms = (Utc::now() - started_at).num_milliseconds().max(0) as u64;
+    if elapsed_ms < limit_ms {
+        tokio::time::sleep(Duration::from_millis(limit_ms - elapsed_ms)).await;
+    }
+    let limit_action = budgets(|all| {
+        let tracker = all.get_mut(&reviewer)?;
+        if tracker.round_id != round_id || tracker.limit_reached {
+            return None;
+        }
+        tracker.limit_reached = true;
+        tracker.warning_sent = true;
+        let now = Utc::now();
+        let snap = tracker.snapshot(now);
+        let msg = format!(
+            "Tendly review budget nearly exhausted: {}s/{}s elapsed ({}/{} tool calls). Stop exploring and call tendly_verdict immediately (you may set limited: true and list uncovered areas in uncovered).",
+            snap.duration_secs, snap.max_duration_secs, snap.tool_calls, snap.max_tool_calls
+        );
+        Some((snap, msg))
+    });
+    if let Some((snap, msg)) = limit_action {
+        persist_budget(&state, ticket_id, round_id, snap).await;
+        let _ = crate::conversations::nudge_running(&state, reviewer, msg).await;
+    }
+
+    let elapsed_ms = (Utc::now() - started_at).num_milliseconds().max(0) as u64;
+    if elapsed_ms < total_ms {
+        tokio::time::sleep(Duration::from_millis(total_ms - elapsed_ms)).await;
+    }
+    let timed_out = budgets(|all| {
+        let matches = all
+            .get(&reviewer)
+            .is_some_and(|b| b.round_id == round_id && !b.timed_out);
+        if !matches {
+            return None;
+        }
+        let mut tracker = all.remove(&reviewer)?;
+        tracker.timed_out = true;
+        tracker.limit_reached = true;
+        tracker.warning_sent = true;
+        Some(tracker.snapshot(Utc::now()))
+    });
+    if let Some(budget) = timed_out
+        && let Err(error) = handle_unsubmitted_verdict(
+            &state,
+            ticket_id,
+            reviewer,
+            round_id,
+            UnsubmittedVerdictReason::BudgetTimeout(budget),
+        )
+        .await
+    {
+        tracing::warn!(
+            ticket = %ticket_id,
+            reviewer = %reviewer,
+            "could not handle timed-out review without verdict: {}",
+            error.message
+        );
+    }
+}
+
+/// Reason a reviewer exited or timed out without submitting `tendly_verdict`.
+pub(crate) enum UnsubmittedVerdictReason {
+    BudgetTimeout(ReviewBudgetUsage),
+}
+
+/// Hook for handling a reviewer that failed to submit a verdict before timing
+/// out. When REPORT-LOOP's unsubmitted-verdict handler lands, connect it here.
+pub(crate) async fn handle_unsubmitted_verdict(
+    state: &AppState,
+    ticket_id: TicketId,
+    reviewer: SessionId,
+    round_id: Uuid,
+    reason: UnsubmittedVerdictReason,
+) -> Result<(), ApiError> {
+    let UnsubmittedVerdictReason::BudgetTimeout(budget) = reason;
+    let (ticket, failures) = {
+        let _change = CHANGES.lock().await;
+        let mut current = crate::orchestrator::ticket_record(state, ticket_id).await?;
+        if !reviewing(&current) {
+            return Ok(());
+        }
+        let mut matched = false;
+        let mut failures = Vec::new();
+        let now = Utc::now();
+        for condition in &mut current.acceptance {
+            if !is_running_review(condition) {
+                continue;
+            }
+            let same_round = condition
+                .review_retry
+                .as_ref()
+                .and_then(|r| r.round)
+                .is_some_and(|r| r.id == round_id && r.reviewer == reviewer);
+            if !same_round {
+                continue;
+            }
+            matched = true;
+            let retry = condition.review_retry.get_or_insert_default();
+            retry.round = None;
+            retry.requested = false;
+            retry.paused = true;
+            retry.budget = Some(budget.clone());
+            condition.status = AcceptanceStatus::Failed;
+            condition.checked_at = Some(now);
+            condition.output = Some(format!(
+                "Review timed out without a verdict ({}/{} tools, {}s/{}s). Recheck to try again.",
+                budget.tool_calls,
+                budget.max_tool_calls,
+                budget.duration_secs,
+                budget.max_duration_secs
+            ));
+            let mut item = crate::orchestrator::failed_item(condition);
+            item.analysis = Some(
+                "The reviewer hit the duration budget without submitting a verdict. Automatic retries are paused; recheck or accept manually."
+                    .into(),
+            );
+            failures.push(item);
+        }
+        if !matched {
+            return Ok(());
+        }
+        let saved = crate::orchestrator::save_ticket(state, current).await?;
+        (saved, failures)
+    };
+    if crate::agent::live(state, reviewer) {
+        let _ = state.chats.stop(reviewer).await;
+    }
+    tell_brain(state, &ticket, failures).await;
+    crate::scheduler::wake();
+    Ok(())
 }

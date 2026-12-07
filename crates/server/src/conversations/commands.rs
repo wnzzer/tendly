@@ -68,6 +68,41 @@ pub(crate) async fn say_to_running(
     .await
     .map(|response| response.1["id"].is_string())
 }
+
+/// Send an urgent system notice (such as a review budget reminder) to a running
+/// session: steer if a turn is active, otherwise send if idle. Never starts a
+/// stopped session.
+pub(crate) async fn nudge_running(
+    state: &AppState,
+    id: SessionId,
+    content: String,
+) -> Result<bool> {
+    let input = MessageInput {
+        id: uuid::Uuid::new_v4().to_string(),
+        content,
+        configuration_revision: None,
+        target_ref: None,
+        routed_ref: None,
+        automated: true,
+    };
+    validate_message(&input)?;
+    let _guard = state.operations.lock().await;
+    let Some(runtime) = state.chats.get(id).filter(|r| r.running()) else {
+        return Ok(false);
+    };
+    if runtime.busy.load(Ordering::Acquire) {
+        return steer_locked(state, id, &runtime, input)
+            .await
+            .map(|response| response.1["id"].is_string());
+    }
+    if runtime.idle() {
+        let session = session_record(state, id).await?;
+        return send_locked(state, &session, input, false)
+            .await
+            .map(|response| response.1["id"].is_string());
+    }
+    Ok(false)
+}
 async fn open_conversation(
     State(state): State<AppState>,
     Path(id): Path<SessionId>,

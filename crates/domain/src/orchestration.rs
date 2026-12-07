@@ -191,6 +191,9 @@ pub struct ReviewRetry {
     /// failure notices for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<ReviewEnded>,
+    /// Live or latest review budget usage for the active/last review round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<ReviewBudgetUsage>,
 }
 
 /// One failed review attempt, structured for the ticket view.
@@ -216,6 +219,30 @@ pub struct ReviewFailure {
 pub struct ReviewEnded {
     pub by: crate::Settler,
     pub at: DateTime<Utc>,
+}
+
+/// Tool-call and duration budget usage for a review round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBudgetUsage {
+    pub tool_calls: usize,
+    pub max_tool_calls: usize,
+    pub duration_secs: u64,
+    pub max_duration_secs: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub warning_sent: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub limit_reached: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+}
+
+/// Summary of the integration ticket that covers a constituent ticket's review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationTarget {
+    pub id: TicketId,
+    pub key: String,
+    pub title: String,
+    pub stage: TicketStage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +334,12 @@ pub struct VerifierNote {
     pub suggestions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_head: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub limited: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<ReviewBudgetUsage>,
     pub at: DateTime<Utc>,
 }
 
@@ -402,6 +435,9 @@ pub struct Ticket {
     pub review_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<bool>,
+    /// Integration ticket: defers R0/R1 constituent code reviews until integration.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub integration: bool,
     /// Paths it expects to change, to warn when two running tickets overlap.
     pub scope: Vec<String>,
     pub depends_on: Vec<TicketId>,

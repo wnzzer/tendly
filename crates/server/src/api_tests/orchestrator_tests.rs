@@ -89,6 +89,9 @@ async fn brain_queries_page_large_plans_and_fetch_selected_full_text() {
         record.acceptance[0].verifier = Some(tendly_domain::VerifierNote {
             suggestions: vec![],
             reviewed_head: None,
+            limited: false,
+            uncovered: vec![],
+            budget: None,
             session_id: brain.id,
             verdict: tendly_domain::Verdict::RealFailure,
             summary: "A check failed".into(),

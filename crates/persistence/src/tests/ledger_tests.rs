@@ -24,6 +24,7 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         base: None,
         review_base: None,
         review: None,
+        integration: false,
         push_to: Vec::new(),
         scope: vec!["src/".to_owned()],
         depends_on: Vec::new(),
@@ -1130,6 +1131,7 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
                  DROP INDEX endpoint_outcomes_recent;
                  DROP TABLE endpoint_outcomes;
                  ALTER TABLE tickets DROP COLUMN routing;
+                 ALTER TABLE tickets DROP COLUMN integration;
                  DROP TABLE ticket_progress_notes;
                  {}
                  PRAGMA user_version={version};",
@@ -1160,6 +1162,7 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
                 ("workspaces", "sensitive_paths"),
                 ("tickets", "stall_recoveries"),
                 ("tickets", "routing"),
+                ("tickets", "integration"),
             ] {
                 assert!(
                     connection
@@ -1204,5 +1207,5 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
             schema = Some(now);
         }
     }
-    assert_eq!(crate::migrations::SCHEMA_VERSION, 47);
+    assert_eq!(crate::migrations::SCHEMA_VERSION, 48);
 }

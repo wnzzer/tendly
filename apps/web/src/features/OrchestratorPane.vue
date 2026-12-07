@@ -91,6 +91,9 @@ import {
   ticketSwitches,
   workerAsleep,
   reviewInProgress,
+  reviewDeferredText,
+  latestReviewBudget,
+  reviewBudgetSummary,
   reviewRepair,
   reviewEndable,
   settleable,
@@ -884,7 +887,13 @@ function rowState(ticket: Ticket) {
   const state = ticketStatusBrief(ticket, t, now.value);
   const attempts = reviewRepair(ticket)?.repair_attempts;
   const repair = attempts ? t("Repair {round}", { round: String(attempts) }) : "";
-  return { ...state, repair, tip: state.review ? [state.full, repair].filter(Boolean).join(" · ") : undefined };
+  const budget = state.review ? latestReviewBudget(ticket) : undefined;
+  const budgetNote = budget ? t("Review budget: {summary}", { summary: reviewBudgetSummary(budget, t) }) : "";
+  return {
+    ...state,
+    repair,
+    tip: state.review ? [state.full, repair, budgetNote].filter(Boolean).join(" · ") : undefined,
+  };
 }
 function automaticSwitchNote(ticket: Ticket) {
   const move = ticketSwitches(ticket).at(-1);
@@ -936,7 +945,8 @@ function rowHint(ticket: Ticket) {
 function rowNote(ticket: Ticket) {
   if (ticket.stage === "review" && ticket.approvals?.length) return t("Accept after the pending approval is decided");
   const recovery = ticket.stall_recoveries?.at(-1);
-  return [rowHint(ticket), recovery && recoveryText(recovery, t)].filter(Boolean).join(" · ");
+  const deferred = reviewDeferredText(ticket, t);
+  return [rowHint(ticket), deferred, recovery && recoveryText(recovery, t)].filter(Boolean).join(" · ");
 }
 
 /** A row's second line: its state, then client, endpoint, model and depth. */

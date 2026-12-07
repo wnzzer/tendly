@@ -405,6 +405,9 @@ pub(super) async fn handle_event(
             }
         }
         Some("message") if event["role"] == "user" => return Ok(()), // The durable submission already contains this exact user message.
+        Some("tool") if event.get("parent").is_none_or(Value::is_null) => {
+            crate::verifier::note_reviewer_tool_call(state, id, &event).await;
+        }
         _ => {}
     }
     let is_ready = event["type"] == "ready";

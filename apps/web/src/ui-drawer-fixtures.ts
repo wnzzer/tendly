@@ -467,6 +467,7 @@ const plan: Ticket[] = [
   }),
   ticket("P-3", "看板页面骨架与路由", "draft", { endpoint_id: "ep-pro", model: "claude-sonnet-4-6" }),
   ticket("P-4", "用量图表：按天柱状图、按端点堆叠，暗色与手机同样可读", "draft", {
+    integration: true,
     depends_on: ["t-P-2", "t-P-3"],
     depends_on_keys: ["P-2", "P-3"],
     effort: "high",
@@ -520,6 +521,100 @@ const shipped: Ticket[] = [
   ticket("S-1", "模型检查面板", "delivered", { acceptance: [passed("全套检查", 3000)] }),
   ticket("S-2", "模型检查的并发与超时", "delivered", { acceptance: [passed("全套检查", 2900)] }),
 ];
+const reviewLight: Ticket[] = [
+  ticket("RL-1", "提取复审预算设置与数据结构", "delivered", {
+    session_id: "s-rl1",
+    provider: "codex",
+    endpoint_id: "ep-codex",
+    model: "gpt-5.2-codex",
+    effective_model: "gpt-5.2-codex",
+    risk: { tier: "R1", source: "default", history: [] },
+    review_deferred_to: { id: "t-RL-3", key: "RL-3", title: "集成与端到端回归：统一交叉复审", stage: "review" },
+    acceptance: [passed("cargo test -p tendly-domain", 45)],
+    last_report: {
+      id: 41,
+      state: "ready",
+      summary: "已新增 ReviewBudgetUsage 与设置校验，domain/persistence 单测通过。",
+      created_at: ago(50),
+    },
+  }),
+  ticket("RL-2", "实现复审工具调用次数与耗时上限", "delivered", {
+    session_id: "s-rl2",
+    provider: "codex",
+    endpoint_id: "ep-codex",
+    model: "gpt-5.2-codex",
+    effective_model: "gpt-5.2-codex",
+    risk: { tier: "R1", source: "default", history: [] },
+    review_deferred_to: { id: "t-RL-3", key: "RL-3", title: "集成与端到端回归：统一交叉复审", stage: "review" },
+    acceptance: [passed("cargo test -p tendly-server verifier_tests", 25)],
+    last_report: {
+      id: 42,
+      state: "ready",
+      summary: "已接入事件计数、超时钩子与限额提示，verifier_tests 通过。",
+      created_at: ago(30),
+    },
+  }),
+  ticket("RL-3", "集成与端到端回归：统一交叉复审", "review", {
+    session_id: "s-rl3",
+    activity: "idle",
+    integration: true,
+    provider: "codex",
+    endpoint_id: "ep-codex",
+    model: "gpt-5.2-codex",
+    effective_model: "gpt-5.2-codex",
+    depends_on: ["t-RL-1", "t-RL-2"],
+    depends_on_keys: ["RL-1", "RL-2"],
+    verifier_session_id: "s-v-rl3",
+    acceptance: [
+      cond("Cross-review", {
+        kind: "review",
+        met: true,
+        status: "passed",
+        checked_at: ago(5),
+        met_at: ago(5),
+        judged_by: "verifier",
+        verifier: {
+          session_id: "s-v-rl3",
+          verdict: "pass",
+          summary: "已合并检查 RL-1 与 RL-2 全部改动，集成逻辑与预算计数正确，在接近上限时提前提交了有限结论。",
+          limited: true,
+          uncovered: ["PreferencesPanel.vue 移动端窄屏折叠样式", "历史迁移 0046->0048 回滚演练"],
+          budget: {
+            tool_calls: 27,
+            max_tool_calls: 30,
+            duration_secs: 185,
+            max_duration_secs: 300,
+            warning_sent: true,
+            limit_reached: false,
+            timed_out: false,
+          },
+          at: ago(5),
+        },
+        review_retry: {
+          requested: false,
+          post_delivery: false,
+          repair_attempts: 0,
+          budget: {
+            tool_calls: 27,
+            max_tool_calls: 30,
+            duration_secs: 185,
+            max_duration_secs: 300,
+            warning_sent: true,
+            limit_reached: false,
+            timed_out: false,
+          },
+        },
+      }),
+      cond("确认复审结果与交付范围"),
+    ],
+    last_report: {
+      id: 43,
+      state: "ready",
+      summary: "已合入 RL-1 与 RL-2 并完成集成验证，进入统一交叉复审。",
+      created_at: ago(18),
+    },
+  }),
+];
 
 export function view(
   id: string,
@@ -564,6 +659,15 @@ export function view(
   };
 }
 export const requirements: RequirementView[] = [
+  view(
+    "r-review-light",
+    "复审减重：集成统一复审与预算控制",
+    "active",
+    reviewLight,
+    ["RL-3"],
+    [cond("R0/R1 组成单跳过独立复审并由集成单统一复审")],
+    "集成单统一复审 R0/R1 组成单，并为复审员限定改动范围、工具调用次数上限（30 次）与时长上限（300 秒）。",
+  ),
   view(
     "r-usability",
     "超级 agent 易用性：工单处直接验收、超级 agent 可重命名/归档/删除",
@@ -651,8 +755,24 @@ const answers: [RegExp, unknown][] = [
     /^\/orchestrator\/settings/,
     {
       slots: 4,
+      check_timeout_secs: 900,
+      brain_window_ms: 800,
+      native_chat_limit: 32,
+      idle_stop_minutes: 15,
+      review_max_tool_calls: 30,
+      review_max_duration_secs: 300,
+      quota_reserve_percent: 20,
       // The read-only native-chat count the drawer shows beside the slots.
       native_chats: { running: 5, limit: 32, activity: { working: 3, idle: 2 }, released: 0 },
+    },
+  ],
+  [
+    /^\/preferences/,
+    {
+      auto_deliver_low_risk: true,
+      cross_review: true,
+      auto_repair: true,
+      review_effort: "medium",
     },
   ],
   [

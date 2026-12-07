@@ -46,6 +46,23 @@ export type AcceptanceStatus = "pending" | "running" | "passed" | "failed" | "sk
 export type Judge = "tendly" | "verifier" | "person";
 export type Verdict = "pass" | "blocking" | "environment" | "real_failure";
 
+export interface ReviewBudgetUsage {
+  tool_calls: number;
+  max_tool_calls: number;
+  duration_secs: number;
+  max_duration_secs: number;
+  warning_sent?: boolean;
+  limit_reached?: boolean;
+  timed_out?: boolean;
+}
+
+export interface IntegrationTarget {
+  id: string;
+  key: string;
+  title: string;
+  stage: TicketStage;
+}
+
 export interface VerifierNote {
   session_id: string;
   verdict: Verdict;
@@ -53,6 +70,9 @@ export interface VerifierNote {
   issues?: string[];
   suggestions?: string[];
   reviewed_head?: string;
+  limited?: boolean;
+  uncovered?: string[];
+  budget?: ReviewBudgetUsage | null;
   at: string;
 }
 
@@ -99,6 +119,7 @@ export interface Acceptance {
     last_failure?: ReviewFailure | null;
     /** Ended by hand before it concluded: no more rounds, retries or failure notices. */
     ended?: { by: Settler; at: string } | null;
+    budget?: ReviewBudgetUsage | null;
   };
   reruns?: number;
 }
@@ -374,6 +395,9 @@ export interface Ticket {
   isolated: boolean;
   base?: string | null;
   push_to?: string[];
+  review?: boolean | null;
+  integration?: boolean;
+  review_deferred_to?: IntegrationTarget | null;
   scope: string[];
   depends_on: string[];
   depends_on_keys: string[];
@@ -582,6 +606,10 @@ export interface SchedulerSettings {
   /** Minutes a finished worker or reviewer may sit idle before it is stopped
    * (default 15, 0 off). Absent from a server that does not stop them. */
   idle_stop_minutes?: number;
+  /** Maximum tool calls a reviewer may make per round (default 30). */
+  review_max_tool_calls?: number;
+  /** Maximum seconds a review round may run before timing out (default 300). */
+  review_max_duration_secs?: number;
   /** Read-only: native chat processes Tendly supervises, and the most it may
    * run at once. The same count a refused start names. Never sent back. */
   native_chats?: NativeChats;
@@ -658,6 +686,10 @@ export function nativeChats(settings: SchedulerSettings): NativeChats | null {
 /** The server takes 8 to 128 for `native_chat_limit`; these are the steps offered. */
 export const DEFAULT_NATIVE_CHATS = 32;
 export const NATIVE_CHAT_LIMITS = [8, 16, 24, 32, 48, 64, 96, 128] as const;
+export const DEFAULT_REVIEW_MAX_TOOL_CALLS = 30;
+export const REVIEW_TOOL_CALL_CHOICES = [15, 20, 30, 50, 80, 120] as const;
+export const DEFAULT_REVIEW_MAX_DURATION_SECS = 300;
+export const REVIEW_DURATION_CHOICES = [180, 300, 600, 900, 1800] as const;
 /** From this share of the limit on, the panel says so. */
 const NATIVE_CHATS_NEAR = 0.8;
 /** A refusal is news for this long: the scheduler retries a refused start within a minute. */
@@ -1218,6 +1250,36 @@ export function reviewFailureReason(failure: ReviewFailure): { key: string; para
 
 export function reviewRepair(ticket: Ticket) {
   return ticket.acceptance.find(condition => condition.kind === "review")?.review_retry;
+}
+
+export function reviewDeferredText(
+  ticket: Pick<Ticket, "review_deferred_to" | "stage">,
+  t: (source: string, values?: Record<string, string>) => string,
+): string {
+  if (ticket.stage === "cancelled" || !ticket.review_deferred_to) return "";
+  return t("Will be reviewed in {key}", { key: ticket.review_deferred_to.key });
+}
+
+export function latestReviewBudget(ticket: Pick<Ticket, "acceptance">): ReviewBudgetUsage | undefined {
+  for (const condition of ticket.acceptance) {
+    if (condition.kind !== "review") continue;
+    if (condition.review_retry?.budget) return condition.review_retry.budget;
+    const roundBudget = condition.review_retry?.rounds?.at(-1)?.budget ?? condition.verifier?.budget;
+    if (roundBudget) return roundBudget;
+  }
+  return undefined;
+}
+
+export function reviewBudgetSummary(
+  budget: ReviewBudgetUsage,
+  t: (source: string, values?: Record<string, string>) => string,
+): string {
+  return t("{tools}/{maxTools} tools · {elapsed}/{maxTime}", {
+    tools: String(budget.tool_calls),
+    maxTools: String(budget.max_tool_calls),
+    elapsed: formatDuration(budget.duration_secs),
+    maxTime: formatDuration(budget.max_duration_secs),
+  });
 }
 
 export function ticketStatus(ticket: Ticket): TicketStatus {

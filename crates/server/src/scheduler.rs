@@ -57,6 +57,19 @@ fn default_native_chat_limit() -> usize {
     crate::conversations::CHAT_LIMIT
 }
 
+pub const DEFAULT_REVIEW_MAX_TOOL_CALLS: usize = 30;
+pub const MAX_REVIEW_MAX_TOOL_CALLS: usize = 500;
+pub const DEFAULT_REVIEW_MAX_DURATION_SECS: u64 = 300;
+pub const MAX_REVIEW_MAX_DURATION_SECS: u64 = 3_600;
+
+fn default_review_max_tool_calls() -> usize {
+    DEFAULT_REVIEW_MAX_TOOL_CALLS
+}
+
+fn default_review_max_duration_secs() -> u64 {
+    DEFAULT_REVIEW_MAX_DURATION_SECS
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -92,6 +105,12 @@ pub struct Settings {
     /// native-chat limit). See crate::idle_stop.
     #[serde(default = "default_idle_stop_minutes")]
     pub idle_stop_minutes: u64,
+    /// Maximum tool calls a reviewer may make per review round (default 30).
+    #[serde(default = "default_review_max_tool_calls")]
+    pub review_max_tool_calls: usize,
+    /// Maximum wall-clock seconds a review round may take before timing out (default 300).
+    #[serde(default = "default_review_max_duration_secs")]
+    pub review_max_duration_secs: u64,
 }
 
 /// Fields earlier versions kept in `orchestrator.json` and no longer do. A
@@ -119,6 +138,8 @@ impl Default for Settings {
             brain_window_ms: default_brain_window_ms(),
             native_chat_limit: default_native_chat_limit(),
             idle_stop_minutes: default_idle_stop_minutes(),
+            review_max_tool_calls: default_review_max_tool_calls(),
+            review_max_duration_secs: default_review_max_duration_secs(),
         }
     }
 }
@@ -278,6 +299,16 @@ pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), 
     }
     if settings.quota_reserve_percent > 50 {
         return Err(ApiError::bad("Quota reserve is between 0 and 50 percent"));
+    }
+    if !(1..=MAX_REVIEW_MAX_TOOL_CALLS).contains(&settings.review_max_tool_calls) {
+        return Err(ApiError::bad(format!(
+            "review_max_tool_calls must be between 1 and {MAX_REVIEW_MAX_TOOL_CALLS}"
+        )));
+    }
+    if !(1..=MAX_REVIEW_MAX_DURATION_SECS).contains(&settings.review_max_duration_secs) {
+        return Err(ApiError::bad(format!(
+            "review_max_duration_secs must be between 1 and {MAX_REVIEW_MAX_DURATION_SECS}"
+        )));
     }
     if !settings.per_endpoint.is_empty() {
         let profiles = db(state, |store| store.list_endpoint_profiles()).await?;
