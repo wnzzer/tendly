@@ -11,8 +11,10 @@ import RiskDialog from "./RiskDialog.vue";
 import TicketDetails from "./TicketDetails.vue";
 import TicketRunChip from "./TicketRunChip.vue";
 import TicketPanelSummary from "./TicketPanelSummary.vue";
+import TicketReviewBadge from "./TicketReviewBadge.vue";
 import type { TicketTokens } from "./ticket-run";
 import TicketStateIcon from "./TicketStateIcon.vue";
+import { reviewSummaryCounts, ticketReviewState } from "./ticket-review";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
@@ -526,7 +528,11 @@ const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { se
 function rowPill(ticket: Ticket) {
   const actions = rowActions(ticket);
   const primary = actions.primary;
-  if (primary && (primary.id === "answer" || primary.id === "accept" || primary.id === "restart")) return primary;
+  if (
+    primary &&
+    (primary.id === "answer" || primary.id === "accept" || primary.id === "restart" || primary.id === "end_review")
+  )
+    return primary;
   const opens = primary?.id === "open" || actions.menu.some(action => action.id === "open");
   return approvalPill(ticket) && opens ? { id: "open" as const, label: "Approve…" } : undefined;
 }
@@ -536,6 +542,8 @@ const approvalPill = (ticket: Ticket) => ticketAttention(ticket)?.kind === "appr
 function pillHint(ticket: Ticket) {
   const pill = rowPill(ticket);
   if (pill?.id === "restart") return t("Restart a worker in the same worktree");
+  if (pill?.id === "end_review")
+    return t("Stop the review still going on after delivery: no more retries or failure notices");
   if (pill?.id === "answer")
     return ticket.activity === "stopped"
       ? t("Its worker session is no longer running; answering will prompt to restart and deliver")
@@ -927,6 +935,10 @@ function cancelledNote(ticket: Ticket) {
 function rowHint(ticket: Ticket) {
   if (ticket.approvals?.length) return "";
   if (ticket.stall?.pending_failover) return ticketNote(ticket);
+  if (ticket.stage === "delivered" && reviewEndable(ticket)) {
+    const review = ticketReviewState(ticket, t, now.value);
+    if (review && (review.kind === "failed" || review.kind === "waiting")) return review.tip;
+  }
   const need = ticketAttention(ticket);
   if (need?.kind === "ready") {
     const labels = unmetLabels(ticket);
@@ -963,14 +975,37 @@ const branchOf = (ticket: Ticket) => sessionOf(ticket)?.checkout_branch ?? ticke
 const summary = computed(() => requirementSummary(open.value, t));
 
 // The drawer's filter, and the drawer itself: open on a wide pane, a toggle on a narrow one.
-type Filter = "all" | "waiting" | "running";
+type ReviewFilter = "review_running" | "review_attention" | "review_waiting";
+type Filter = "all" | "waiting" | "running" | ReviewFilter;
 const filter = ref<Filter>("all");
+const reviewMatch = (ticket: Ticket, kind: "running" | "failed" | "waiting") => {
+  const state = ticketReviewState(ticket, t, now.value);
+  if (!state || state.kind !== kind) return false;
+  return ticket.stage === "review" || !!state.postDelivery || reviewEndable(ticket);
+};
 function visible(ticket: Ticket) {
   if (!matchesWorkspace(ticket)) return false;
   if (filter.value === "waiting") return ticketStatus(ticket).waiting;
   if (filter.value === "running") return ticketStatus(ticket).running;
+  if (filter.value === "review_running") return reviewMatch(ticket, "running");
+  if (filter.value === "review_attention") return reviewMatch(ticket, "failed");
+  if (filter.value === "review_waiting") return reviewMatch(ticket, "waiting");
   return true;
 }
+function toggleReviewFilter(next: ReviewFilter) {
+  filter.value = filter.value === next ? "all" : next;
+  if (filter.value !== "all") {
+    for (const view of open.value) {
+      if (view.tickets.some(visible)) collapsed.value.delete(view.requirement.id);
+    }
+  }
+}
+const showRowState = (ticket: Ticket) => {
+  const review = ticketReviewState(ticket, t, now.value);
+  if (review?.kind === "running") return false;
+  if (rowState(ticket).review && review?.kind === "failed") return false;
+  return !runChipSaysRunning(ticket) && !rowPill(ticket);
+};
 /** Under a filter, a group shows only when something in it matches: a plan waits for the person. */
 function groupVisible(view: RequirementView) {
   if (workspaceFilter.value && !view.tickets.some(matchesWorkspace)) return false;
@@ -1012,11 +1047,20 @@ function closeDrawerMenu(event: PointerEvent) {
 }
 onMounted(() => document.addEventListener("pointerdown", closeDrawerMenu, true));
 onBeforeUnmount(() => document.removeEventListener("pointerdown", closeDrawerMenu, true));
-const filters = computed((): { value: Filter; label: string; count: number }[] => [
-  { value: "all", label: t("All"), count: ticketCount.value },
-  { value: "waiting", label: t("For you"), count: waiting.value.length },
-  { value: "running", label: t("Running"), count: runningCount.value },
-]);
+const reviewCounts = computed(() => reviewSummaryCounts(allTickets.value, now.value));
+const filters = computed((): { value: Filter; label: string; count: number }[] => {
+  const base: { value: Filter; label: string; count: number }[] = [
+    { value: "all", label: t("All"), count: ticketCount.value },
+    { value: "waiting", label: t("For you"), count: waiting.value.length },
+    { value: "running", label: t("Running"), count: runningCount.value },
+  ];
+  const reviewFilters: { value: ReviewFilter; label: string; count: number }[] = [
+    { value: "review_running", label: t("Under review"), count: reviewCounts.value.running },
+    { value: "review_attention", label: t("Review needs attention"), count: reviewCounts.value.attention },
+    { value: "review_waiting", label: t("Waiting for review endpoint"), count: reviewCounts.value.waiting },
+  ];
+  return [...base, ...reviewFilters.filter(choice => choice.count > 0 || filter.value === choice.value)];
+});
 /** What the list is narrowed to, beside the title: nothing when it shows everything. */
 const drawerScope = computed(() =>
   [
@@ -1621,6 +1665,8 @@ async function setUp() {
           :tokens="ticketTokens"
           :now="now"
           :profiles="profiles"
+          :active-filter="filter"
+          @filter="toggleReviewFilter"
         />
         <div ref="drawerScroll" class="drawer-scroll">
           <p v-if="endedLine && !pickedTickets.length" class="orch-bar-line loose" role="status">
@@ -1707,7 +1753,11 @@ async function setUp() {
                     'tr-line',
                     {
                       faded:
-                        (ticket.stage === 'delivered' && !workingAfterDelivery(ticket)) || ticket.stage === 'cancelled',
+                        (ticket.stage === 'delivered' &&
+                          !workingAfterDelivery(ticket) &&
+                          !reviewEndable(ticket) &&
+                          !reviewInProgress(ticket)) ||
+                        ticket.stage === 'cancelled',
                       picking: pickedTickets.length > 0,
                     },
                   ]"
@@ -1730,19 +1780,21 @@ async function setUp() {
                     <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
                          reports the turn itself, so when it is saying the worker is on one the word
                          would repeat it and stands down (ACT-DES §7.4). -->
-                    <!-- A review is its round and its minutes here, a check standing for a report already
-                         accepted; the sentence, and the repairs so far, are in the word's hover and the details. -->
-                    <span
-                      v-if="reviewInProgress(ticket) || (!runChipSaysRunning(ticket) && !rowPill(ticket))"
-                      :class="['tr-st', { review: rowState(ticket).review }]"
-                      :title="rowState(ticket).tip"
-                      :aria-label="rowState(ticket).tip"
-                      ><Icon v-if="rowState(ticket).accepted" class="tr-st-mark" name="check" :size="11" />{{
-                        rowState(ticket).text
-                      }}</span
-                    >
-                    <span v-if="rowState(ticket).repair && !rowState(ticket).review" class="tr-st">
-                      {{ rowState(ticket).repair }}
+                    <!-- Review state is carried by TicketReviewBadge with StatusBadge + tooltip. -->
+                    <span class="tr-tail">
+                      <TicketReviewBadge :ticket="ticket" :now="now" />
+                      <span
+                        v-if="showRowState(ticket)"
+                        :class="['tr-st', { review: rowState(ticket).review }]"
+                        :title="rowState(ticket).tip"
+                        :aria-label="rowState(ticket).tip"
+                        ><Icon v-if="rowState(ticket).accepted" class="tr-st-mark" name="check" :size="11" />{{
+                          rowState(ticket).text
+                        }}</span
+                      >
+                      <span v-if="rowState(ticket).repair && !rowState(ticket).review" class="tr-st">
+                        {{ rowState(ticket).repair }}
+                      </span>
                     </span>
                   </div>
                   <input
@@ -1814,7 +1866,13 @@ async function setUp() {
             </template>
           </section>
           <p v-if="filter !== 'all' && views.length && !open.some(groupVisible)" class="drawer-empty">
-            {{ filter === "waiting" ? t("Nothing waits for you") : t("Nothing is running") }}
+            {{
+              filter === "waiting"
+                ? t("Nothing waits for you")
+                : filter === "running"
+                  ? t("Nothing is running")
+                  : t("No matching tickets")
+            }}
           </p>
           <details v-if="closed.length && filter === 'all'" class="grp closed">
             <summary class="gh">
@@ -1901,7 +1959,20 @@ async function setUp() {
       @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
     >
       <template #summary>
-        <TicketPanelSummary :tickets="allTickets" :tokens="ticketTokens" :now="now" :profiles="profiles" />
+        <TicketPanelSummary
+          :tickets="allTickets"
+          :tokens="ticketTokens"
+          :now="now"
+          :profiles="profiles"
+          :active-filter="filter"
+          @filter="
+            value => {
+              detailId = undefined;
+              drawerOpen = true;
+              toggleReviewFilter(value);
+            }
+          "
+        />
       </template>
       <template #acceptance>
         <AcceptanceCondition
@@ -3273,6 +3344,13 @@ async function setUp() {
   .tr-line:not(:hover):not(:focus-within) :deep(.tr-end.quiet .tr-more-btn:not([aria-expanded="true"])) {
     opacity: 0;
   }
+}
+.tr-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  justify-self: end;
 }
 .tr-st {
   max-width: 10em;

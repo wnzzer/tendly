@@ -69,3 +69,15 @@ test("an approval the row cannot decide inline is a pill that opens the session,
   const plain = await render({ quiet: true, actions: { menu: [open, cancel] } });
   assert.doesNotMatch(plain, /tr-pill/);
 });
+
+test("a delivered ticket with an open review shows an inline End review pill on quiet rows", async () => {
+  const endReview = { id: "end_review", label: "End review" };
+  const html = await render({
+    quiet: true,
+    hint: "Stop the review still going on after delivery",
+    actions: { primary: endReview, menu: [open] },
+  });
+  assert.match(html, /class="tr-pill end_review"[^>]*data-action="end_review"/);
+  assert.match(html, />End review</);
+  assert.doesNotMatch(html, /tr-main/);
+});

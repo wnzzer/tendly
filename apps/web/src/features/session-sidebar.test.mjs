@@ -390,3 +390,45 @@ test("a row's state is a badge on the client's icon, one of the four the status 
   const { html } = await render(SessionRow, { session: session("stopped", { status: "stopped" }) });
   assert.doesNotMatch(html, /status-badge|state-dot/);
 });
+
+test("reviewer sessions in the sidebar are distinguished from ordinary sessions and show their status", async () => {
+  const orchestrator = await server.ssrLoadModule("/src/features/orchestrator.ts");
+  const previous = orchestrator.knownBrains.value;
+  orchestrator.knownBrains.value = [
+    {
+      session: session("brain-1"),
+      running: 0,
+      waiting: 0,
+      requirements: [],
+      worker_session_ids: [],
+      ticket_sessions: [
+        { session_id: "rv-run", ticket_key: "T-13", role: "reviewer" },
+        { session_id: "rv-fail", ticket_key: "T-14", role: "reviewer" },
+        { session_id: "rv-stop", ticket_key: "T-15", role: "reviewer" },
+      ],
+    },
+  ];
+  try {
+    const running = await render(SessionRow, {
+      session: session("rv-run", { title: "T-13 · reviewer", status: "running" }),
+    });
+    assert.match(running.html, /sidebar-session-row[^>]*reviewer/);
+    assert.match(running.html, /status-badge review live/);
+    assert.match(running.html, /session-ticket-mark reviewer[^>]*>T-13 · Review session</);
+    assert.match(running.html, /session-reviewer-status review[^>]*>Reviewing</);
+
+    const failed = await render(SessionRow, {
+      session: session("rv-fail", { title: "T-14 · reviewer", status: "failed", error: "HTTP 400" }),
+    });
+    assert.match(failed.html, /status-badge failed/);
+    assert.match(failed.html, /session-reviewer-status danger[^>]*title="HTTP 400"[^>]*>failed</);
+
+    const stopped = await render(SessionRow, {
+      session: session("rv-stop", { title: "T-15 · reviewer", status: "stopped", stop_reason: "Idle for 15 min" }),
+    });
+    assert.match(stopped.html, /status-badge stopped/);
+    assert.match(stopped.html, /session-reviewer-status idle[^>]*>Asleep</);
+  } finally {
+    orchestrator.knownBrains.value = previous;
+  }
+});

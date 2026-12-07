@@ -1,4 +1,5 @@
 import type { Session } from "@tendly/protocol";
+import type { StatusKind } from "./status-indicator";
 
 /**
  * The corner mark a sidebar row puts on its client icon.
@@ -13,10 +14,10 @@ import type { Session } from "@tendly/protocol";
 export type SessionBadgeKind = "starting" | "running" | "waiting" | "failed";
 
 /** The label text key: the status itself, except that "waiting" says whose move it is. */
-export interface SessionBadge {
-  kind: SessionBadgeKind;
+export interface SessionBadge<K extends StatusKind = SessionBadgeKind> {
+  kind: K;
   labelKey: string;
-  /** Something is under way right now: running breathes, starting turns. */
+  /** Something is under way right now: running/review breathe, starting turns. */
   live: boolean;
 }
 
@@ -32,4 +33,31 @@ export function sessionBadge(status: Session["status"]): SessionBadge | undefine
     default:
       return undefined;
   }
+}
+
+/**
+ * Badge for a sidebar session row: reviewer sessions speak the shared review
+ * vocabulary (`review` half-violet dot when running, `stopped` ring when
+ * stopped) while ordinary and worker sessions keep `sessionBadge`.
+ */
+export function sessionRowBadge(
+  status: Session["status"],
+  role?: "worker" | "reviewer" | "verifier",
+  asleep = false,
+): SessionBadge<StatusKind> | undefined {
+  if (role === "reviewer") {
+    switch (status) {
+      case "running":
+        return { kind: "review", labelKey: "Under review", live: true };
+      case "starting":
+        return { kind: "starting", labelKey: "starting", live: true };
+      case "waiting":
+        return { kind: "waiting", labelKey: "Needs you", live: false };
+      case "failed":
+        return { kind: "failed", labelKey: "failed", live: false };
+      case "stopped":
+        return { kind: "stopped", labelKey: asleep ? "Asleep" : "stopped", live: false };
+    }
+  }
+  return sessionBadge(status);
 }

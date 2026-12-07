@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
+import StatusBadge from "./StatusBadge.vue";
 import TicketSlotsPopover from "./TicketSlotsPopover.vue";
 import {
   nativeChats,
@@ -12,6 +13,7 @@ import {
   schedulerSettings,
   type Ticket,
 } from "./orchestrator";
+import { reviewSummaryCounts } from "./ticket-review";
 import { formatTokens, type TicketTokens } from "./ticket-run";
 
 /**
@@ -34,8 +36,13 @@ const props = defineProps<{
   tokens: Record<string, TicketTokens>;
   now: number;
   profiles?: readonly EndpointProfile[];
+  activeFilter?: string;
+}>();
+const emit = defineEmits<{
+  filter: [value: "review_running" | "review_attention" | "review_waiting"];
 }>();
 const { t } = useI18n();
+const reviews = computed(() => reviewSummaryCounts(props.tickets, props.now));
 
 const active = computed(() =>
   props.tickets.filter(ticket => ticket.session_id && ticket.activity === "working" && ticket.stage !== "cancelled"),
@@ -256,6 +263,49 @@ onBeforeUnmount(() => {
         >{{ t("Today") }} <b>{{ sums.today }}</b></span
       >
     </div>
+    <div
+      v-if="reviews.running || reviews.attention || reviews.waiting"
+      class="review-line"
+      role="group"
+      :aria-label="t('Cross-review')"
+    >
+      <button
+        v-if="reviews.running"
+        type="button"
+        :class="['review-filter', 'running', { active: activeFilter === 'review_running' }]"
+        data-review-filter="review_running"
+        :aria-pressed="activeFilter === 'review_running'"
+        :title="t('Filter tickets under cross-review')"
+        @click="emit('filter', 'review_running')"
+      >
+        <StatusBadge inline kind="review" live />
+        <span>{{ t("{count} reviews in progress", { count: String(reviews.running) }) }}</span>
+      </button>
+      <button
+        v-if="reviews.attention"
+        type="button"
+        :class="['review-filter', 'attention', { active: activeFilter === 'review_attention' }]"
+        data-review-filter="review_attention"
+        :aria-pressed="activeFilter === 'review_attention'"
+        :title="t('Filter tickets needing review attention')"
+        @click="emit('filter', 'review_attention')"
+      >
+        <StatusBadge inline kind="failed" />
+        <span>{{ t("{count} reviews need attention", { count: String(reviews.attention) }) }}</span>
+      </button>
+      <button
+        v-if="reviews.waiting"
+        type="button"
+        :class="['review-filter', 'waiting', { active: activeFilter === 'review_waiting' }]"
+        data-review-filter="review_waiting"
+        :aria-pressed="activeFilter === 'review_waiting'"
+        :title="t('Filter tickets waiting for a review endpoint')"
+        @click="emit('filter', 'review_waiting')"
+      >
+        <StatusBadge inline kind="waiting" />
+        <span>{{ t("{count} waiting for review endpoint", { count: String(reviews.waiting) }) }}</span>
+      </button>
+    </div>
     <ul v-if="active.length" class="tools" :aria-label="t('Current tools')">
       <li v-for="ticket in active" :key="ticket.id" :title="ticket.title">
         <span class="worker-key">{{ ticket.key }}</span>
@@ -412,6 +462,61 @@ button.status-item:focus-visible {
 .tokens b {
   color: var(--muted);
   font-weight: 400;
+}
+.review-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0 4px;
+}
+.review-filter {
+  --badge-ground: var(--surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--fill);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.review-filter.running {
+  --badge-ground: var(--violet-soft);
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+.review-filter.attention {
+  --badge-ground: var(--danger-soft);
+  box-shadow: inset 0 0 0 1px var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+  font-weight: 500;
+}
+.review-filter.waiting {
+  --badge-ground: var(--warn-soft);
+  box-shadow: inset 0 0 0 1px var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.review-filter:hover {
+  filter: brightness(0.96);
+}
+.review-filter.active {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+  font-weight: 600;
+}
+.review-filter:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 /* Who is in a turn and the tool each is in: names only, under the line and in step with its text. */
 .tools {
