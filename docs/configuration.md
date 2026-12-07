@@ -113,6 +113,15 @@ Structured Codex, Claude Code and Pi conversations run directly in Rust. There i
 
 Precedence is command line → environment → file → default. `--lan` outranks the file only about the host: a port written down is still the port that was meant. `TENDLY_HOME` and `TENDLY_STATE_DIR` cannot come from the file, which lives inside the directory they choose.
 
+### Claude Code context cap
+
+Every Claude Code session Tendly launches (worker, reviewer, brain, chat) gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000`, so it compacts at 400k tokens instead of running to the model's own window (1M for the default models). A longer context means more cache-read tokens on every turn, which is where the cost and quota go.
+
+- The variable is Claude Code's auto-compact window (also `claude --autocompact`, minimum 100k, `400k` and `400000` both read). It is an enforced compaction point, not a hard model limit: a turn that grows past it is compacted at the next check. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` only states a window and enforces nothing, so it is not used for this.
+- Verified on Claude Code 2.1.337 with one-shot sessions: `/context` reports `400k` for `sonnet` and `sonnet[1m]`, and `1m` without the variable. The variable also **raises** a smaller window to its value (haiku showed `400k`), so Tendly leaves it out when the model's window, set under model limits or published, is already 400k or less.
+- To change it for an endpoint, add `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to the endpoint's **Advanced environment** (a literal such as `250k`), or choose **Unset** to remove the cap. The endpoint's environment always wins over the default.
+- A Claude model served through another client (a Gemini endpoint, say) is not covered: the cap is a Claude Code variable. That client's own setting would be needed.
+
 ## Advanced environment configuration
 
 Expand **Advanced environment** in an endpoint profile, new-session form or native-history loader. To inspect an existing session without launching it, use its sidebar settings gear or the pane's session-actions menu. A running session is read-only here; only `stopped` / `failed` sessions can save changes. Saving never starts, stops or restarts a process. Changes apply at its next explicit launch.
