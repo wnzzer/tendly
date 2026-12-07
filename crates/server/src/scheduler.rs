@@ -774,7 +774,7 @@ async fn start(
         }
         Err(error) => {
             let endpoint_failure = if !blocked
-                && let Some((kind, resets)) = crate::stall::classify(&error.message)
+                && let Some((kind, resets)) = crate::failure::classify(&error.message)
             {
                 crate::stall::hold_failure(state, profile.id, kind, resets, &profile.name).await;
                 true

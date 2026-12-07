@@ -397,76 +397,16 @@ fn account_ids(state: &AppState) -> Vec<Uuid> {
 /// Returns whether it means the allowance is used up (rather than a brief
 /// rate limit).
 pub(super) fn quota_refusal(message: &str) -> Option<bool> {
-    let lower = message.to_lowercase();
-    const USED_UP: &[&str] = &[
-        "quota reached",
-        "quota exceeded",
-        "exceeded your current quota",
-        "resource_exhausted",
-        "resourceexhausted",
-        "usage limit",
-        "hit your limit",
-        "limit reached",
-        "out of credits",
-        "insufficient_quota",
-    ];
-    const RATE: &[&str] = &["rate limit", "rate_limit", "too many requests", "http 429"];
-    if USED_UP.iter().any(|phrase| lower.contains(phrase)) {
-        Some(true)
-    } else if RATE.iter().any(|phrase| lower.contains(phrase)) {
-        Some(false)
-    } else {
-        None
+    match crate::failure::classify(message)? {
+        (tendly_domain::StallKind::Quota, _) => Some(true),
+        (tendly_domain::StallKind::RateLimit, _) => Some(false),
+        _ => None,
     }
 }
 
-/// When a refusal says the allowance comes back: "Resets in 3h51m",
-/// "try again in 2 hours 3 minutes", or Claude's `limit reached|<epoch>`.
+/// When a refusal says the allowance comes back.
 pub(super) fn reset_hint(message: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let lower = message.to_lowercase();
-    if let Some((_, rest)) = lower.split_once("limit reached|") {
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        if let Some(at) = digits
-            .parse::<i64>()
-            .ok()
-            .and_then(|at| DateTime::from_timestamp(at, 0))
-        {
-            return (at > now).then_some(at);
-        }
-    }
-    let start = ["resets in ", "reset in ", "try again in ", "retry in "]
-        .iter()
-        .filter_map(|marker| lower.find(marker).map(|at| at + marker.len()))
-        .min()?;
-    let mut seconds = 0u64;
-    let mut found = false;
-    let mut rest = &lower[start..];
-    loop {
-        rest = rest.trim_start_matches([' ', ',']);
-        let rest_after_and = rest.strip_prefix("and ").unwrap_or(rest);
-        rest = rest_after_and;
-        let digits = rest.chars().take_while(char::is_ascii_digit).count();
-        if digits == 0 {
-            break;
-        }
-        let Ok(number) = rest[..digits].parse::<u64>() else {
-            break;
-        };
-        rest = rest[digits..].trim_start();
-        let unit: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
-        let scale = match unit.as_str() {
-            "d" | "day" | "days" => 86_400,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
-            "m" | "min" | "mins" | "minute" | "minutes" => 60,
-            "s" | "sec" | "secs" | "second" | "seconds" => 1,
-            _ => break,
-        };
-        seconds = seconds.saturating_add(number.saturating_mul(scale));
-        found = true;
-        rest = &rest[unit.len()..];
-    }
-    (found && seconds > 0 && seconds <= 30 * 86_400)
-        .then(|| now + chrono::Duration::seconds(seconds as i64))
+    crate::failure::resets_at(message, now)
 }
 
 /// A session reported an error: when it is a quota refusal, mark its account

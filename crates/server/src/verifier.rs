@@ -1139,7 +1139,7 @@ struct EndpointFailure {
 impl EndpointFailure {
     fn new(endpoint: Uuid, error: &str, fallback: ReviewFailureKind) -> Self {
         let lower = error.to_ascii_lowercase();
-        let kind = match crate::stall::classify(error) {
+        let kind = match crate::failure::classify(error) {
             _ if ["model_not_found", "model not found", "unsupported model"]
                 .iter()
                 .any(|message| lower.contains(message)) =>
@@ -1688,7 +1688,7 @@ async fn record_review(
                     .iter()
                     .find(|profile| profile.id == failure.endpoint)
                     .map_or("Reviewer endpoint", |profile| profile.name.as_str());
-                let reset = crate::stall::classify(&failure.error).and_then(|(_, reset)| reset);
+                let reset = crate::failure::classify(&failure.error).and_then(|(_, reset)| reset);
                 crate::stall::hold_failure(state, failure.endpoint, kind, reset, name).await;
             } else {
                 let message = match failure.kind {

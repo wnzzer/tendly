@@ -393,7 +393,7 @@ pub(super) async fn handle_event(
         // and has it checked again at once (accounts/refresh.rs).
         Some("error") => {
             if let Some(message) = event["message"].as_str() {
-                if crate::orchestrator::quota_error(message) {
+                if crate::failure::is_quota(message) {
                     runtime.quota_exhausted.store(true, Ordering::Release);
                 }
                 if let Some(failure) = crate::endpoint_health::turn_failure(message)

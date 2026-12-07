@@ -4878,28 +4878,6 @@ fn needs_person(
 }
 
 /// Coarse reasons for notifications. The original error or report stays in the ledger.
-pub(crate) fn quota_error(message: &str) -> bool {
-    let message = message.to_lowercase();
-    [
-        "quota exhausted",
-        "exceeded your current quota",
-        "insufficient_quota",
-        "out of quota",
-        "no quota",
-        "quota exceeded",
-        "quota limit",
-        "usage limit",
-        "out of balance",
-        "insufficient balance",
-        "额度用尽",
-        "额度不足",
-        "额度耗尽",
-        "余额不足",
-    ]
-    .iter()
-    .any(|reason| message.contains(reason))
-}
-
 fn worker_quota_exhausted(state: &AppState, session: SessionId) -> bool {
     state
         .chats
@@ -5068,8 +5046,8 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                                 "start_failed": start_error.is_some(), "approvals": approvals,
                                 "worker_quota": worker_quota, "quota_reserve": quota_reserve,
                                 "stall": ticket.stall.as_ref().filter(|_| !switching).map(|stall| stall.kind),
-                                "quota": start_error.as_deref().is_some_and(quota_error)
-                                    || blocked_report.is_some_and(|report| quota_error(&report.summary) || report.detail.as_deref().is_some_and(quota_error)),
+                                "quota": start_error.as_deref().is_some_and(crate::failure::is_quota)
+                                    || blocked_report.is_some_and(|report| crate::failure::is_quota(&report.summary) || report.detail.as_deref().is_some_and(crate::failure::is_quota)),
                                 "acceptance_failed": checks_failed(&ticket.acceptance) || ticket.acceptance.iter().any(|condition|
                                     condition.check == AcceptanceCheck::Review && !condition.met
                                         && condition.output.as_deref().is_some_and(|output| output.starts_with(crate::verifier::REVIEW_UNAVAILABLE))),

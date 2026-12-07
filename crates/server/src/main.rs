@@ -33,6 +33,7 @@ mod endpoint_health;
 mod endpoint_routing;
 mod endpoint_usability;
 mod environment;
+mod failure;
 mod file_routes;
 mod file_search;
 mod file_watch;

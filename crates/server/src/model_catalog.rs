@@ -606,7 +606,7 @@ async fn catalog_auth_error(response: &mut reqwest::Response) -> bool {
     }
     // Provider diagnostics are used only for classification, never displayed
     // or stored as evidence. A generic 400 leaves availability alone.
-    std::str::from_utf8(&body).is_ok_and(crate::endpoint_health::auth_error)
+    std::str::from_utf8(&body).is_ok_and(crate::failure::is_auth)
 }
 
 /// Models an official account can actually run, asked of that client itself.

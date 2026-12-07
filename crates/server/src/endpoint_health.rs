@@ -55,36 +55,6 @@ pub(crate) enum TurnFailure {
     Model,
 }
 
-pub(crate) fn auth_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    [
-        "authentication_error",
-        "permission_error",
-        "invalid_api_key",
-        "invalid api key",
-        "invalid x-api-key",
-        "missing api key",
-        "api key is invalid",
-        "invalid access token",
-        "invalid bearer token",
-        "expired token",
-        "token has expired",
-        "invalid credentials",
-        "authentication failed",
-        "failed to authenticate",
-        "authentication required",
-        "not authenticated",
-        "unauthorized",
-        "disabled organization",
-        "organization has been disabled",
-        "organization is disabled",
-        "account has been disabled",
-        "account is disabled",
-    ]
-    .iter()
-    .any(|phrase| message.contains(phrase))
-}
-
 pub(crate) fn turn_failure(message: &str) -> Option<TurnFailure> {
     let lower = message.to_ascii_lowercase();
     // Reserve authentication status for a provider diagnostic, not an
@@ -106,7 +76,7 @@ pub(crate) fn turn_failure(message: &str) -> Option<TurnFailure> {
         || (http_status("400") && lower.contains("select channel:") && lower.contains("model"))
     {
         Some(TurnFailure::Model)
-    } else if http_status("401") || http_status("403") || auth_error(message) {
+    } else if http_status("401") || http_status("403") || crate::failure::is_auth(message) {
         Some(TurnFailure::Account)
     } else {
         None

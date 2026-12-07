@@ -323,12 +323,12 @@ pub async fn report(
         }
     }
     let endpoint_blocked = if report_state == ReportState::Blocked {
-        let classified = crate::stall::classify_reply(&summary);
+        let classified = crate::failure::classify_reply(&summary);
         let diagnosis = endpoint_failure
             .map(|kind| {
                 (
                     kind,
-                    crate::stall::resets_in(
+                    crate::failure::resets_in(
                         &format!("{} {}", summary, detail.as_deref().unwrap_or_default())
                             .to_lowercase(),
                     ),
