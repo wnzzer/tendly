@@ -15,6 +15,8 @@ export interface ContextUsage {
    * that default is not a window the endpoint ever stated.
    */
   context_window_estimated?: boolean;
+  /** Where the window came from (model-limits.ts `WindowSource`), when it is not the client's own. */
+  context_window_source?: string;
 }
 export interface ContextMeter {
   /** 0–1, clamped. A model may exceed its own reported window. */
@@ -66,13 +68,21 @@ export function unreportedContext(usage?: ContextUsage): boolean {
   return usage?.context_tokens === undefined && usage?.context_window !== undefined;
 }
 
-/** The server's answer for a model's window: one the user set, or the published one. */
+/**
+ * The server's answer for a model's window in force: the smallest of the one
+ * set for the endpoint or model, the one its environment (or the host's
+ * settings.json) sets, and the published one, with where it came from. An
+ * older server says `yours` for a window set for the model.
+ */
 export interface KnownWindow {
   context_window: number | null;
-  source: "yours" | "published" | null;
+  source: "endpoint" | "model" | "environment" | "host_settings" | "yours" | "published" | null;
   /** The window the model is published with, for weighing a client's own figure. */
   published?: number | null;
 }
+
+/** Sources that are a setting (the person's or the environment's), not a published figure. */
+const SET = new Set(["endpoint", "model", "environment", "host_settings", "yours"]);
 
 /**
  * The usage to measure, against the window the user set for this model, else
@@ -84,10 +94,18 @@ export function measuredUsage<T extends ContextUsage>(
   known: KnownWindow | undefined,
 ): T | undefined {
   if (!usage) return usage;
-  const yours = known?.source === "yours";
+  // A setting is in force: the server already took the smallest of it and
+  // the published window, so that is the denominator, whatever the client
+  // assumed.
+  const yours = !!known?.source && SET.has(known.source);
   const window = yours
-    ? (known.context_window ?? undefined)
+    ? (known!.context_window ?? undefined)
     : (usage.context_window ?? known?.context_window ?? undefined);
+  const source = yours
+    ? known!.source!
+    : usage.context_window === undefined && known?.context_window
+      ? "published"
+      : undefined;
   // A client's own figure stays the denominator -- it is what the client is
   // really running against -- but where the published window is known and says
   // otherwise, the figure is the client's estimate and is marked as one.
@@ -96,5 +114,10 @@ export function measuredUsage<T extends ContextUsage>(
     !yours && usage.context_window !== undefined && published !== undefined && published !== usage.context_window
       ? true
       : undefined;
-  return { ...usage, context_window: window, ...(estimated ? { context_window_estimated: true } : {}) };
+  return {
+    ...usage,
+    context_window: window,
+    ...(estimated ? { context_window_estimated: true } : {}),
+    ...(source && window !== undefined ? { context_window_source: source } : {}),
+  };
 }

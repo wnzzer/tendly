@@ -26,8 +26,8 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 | Tool | What it does | Asks you first |
 | --- | --- | --- |
 | `tendly_status` | Which session, workspace, directory, branch and endpoint is calling, and how many other sessions share that directory (the three most recent are named; `include_sessions: true` names them all) | — |
-| `tendly_list` | Workspaces, sessions (metadata only, one page of 20 at a time with filters and a cursor), endpoint profiles (whether a key is set, never the key; each with its last balance reading and an official account's last quota), installed clients | — |
-| `tendly_endpoint` | Create, change, delete, test, or import a host configuration as an endpoint profile | Yes, except `test` |
+| `tendly_list` | Workspaces, sessions (metadata only, one page of 20 at a time with filters and a cursor), endpoint profiles (whether a key is set, never the key; whether each is enabled, its environment with secrets only as set or not, its context windows; each with its last balance reading and an official account's last quota), installed clients | — |
+| `tendly_endpoint` | Create, change (including environment variables and context windows), enable, disable, delete, test, or import a host configuration as an endpoint profile | Yes, except `test` |
 | `tendly_preferences` | New-session defaults per client: endpoint, effort, permission; the interface and terminal theme | Only a switch to running tools without asking |
 | `tendly_workspace` | Add a directory as a workspace | — |
 | `tendly_spawn` | Start a Claude Code, Codex, Pi or Gemini session with a first message, optionally as an isolated task | The first time per session |
@@ -41,7 +41,7 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 
 ## What you see
 
-A change that asks you first appears in the Tendly window as a card: who is asking, what would change, and **Approve** / **Decline**. The call waits up to five minutes for your answer; with no Tendly window open it fails at once instead.
+A change that asks you first appears in the Tendly window as a card: who is asking, what would change, and **Approve** / **Decline**. The call waits up to five minutes for your answer; with no Tendly window open it fails at once instead. Only an open Tendly window can answer a card: each window gets a key of its own over its activity connection, and an answer without one is refused (403) and logged. So no agent -- the super agent included, with its token or through loopback, where the API needs none -- can approve what it asked for, and every answer is written to the server log with the card it answered. On a machine where other local programs should not reach Tendly at all, set an access token (see [Configuration](configuration.md#settings-file)).
 
 When an endpoint needs an API key, the card has a key field. The key goes from that field to Tendly's key store (see [Configuration](configuration.md#state-and-credentials)) and never through the agent or its conversation. Agents are told never to ask for a key in chat.
 
@@ -172,6 +172,17 @@ Only the person can lower a tier, and the ledger records their reason. R0/R1 are
 - `providers` lists allowed clients using `claude_code`, `codex`, `pi`, or `gemini`, including the primary client. It also restricts an explicit fallback list. Update it to `[]` to remove this restriction.
 
 Dispatch tries `endpoint_id` first, then the ordered alternatives. Inference considers the selected client by default. A scope under `apps/web`, `frontend`, or `ui` also admits Claude Code and Gemini. Within the allowed clients, Tendly considers the last-used profiles and recent endpoint health. A backup uses the model and thinking depth configured on that profile. Use `get` with `ticket_id` and `fields: ["details"]` to inspect the stored policy and switch history.
+
+### Managing endpoints
+
+`tendly_endpoint` changes an endpoint only once you approve its card in the window; with no window open it fails and nothing changes. This holds for `delete` as well. Everything below also works on an endpoint that uses the host's own configuration (`host_configuration: true`): there, `update` takes only `name`, `environment` and `context_windows`, and none of them writes to the host's files.
+
+- `disable` with `id`, and optionally `reason` and `until` (RFC 3339): no new tickets or reviews go to it, backup routing skips it, and `tendly_ticket plan`/`add` naming it is refused with that reason. Running sessions carry on; its configuration and key are kept. `enable` switches it back on; a pause with `until` ends by itself. The notice offers **Undo**.
+- `update` with `environment` merges into the endpoint's variables for new sessions: a string sets one, `null` removes the entry, `{"kind": "unset"}` removes the variable from the session's environment. For example `{"action": "update", "id": "…", "environment": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"}}`. Secrets are refused: a key or token name with a plain value, a secret reference, or a change to a variable that holds one. You type those in the window.
+- `update` with `context_windows` merges windows for that endpoint's models: `{"<model id>": {"context_window": 180000, "auto_compact": true}}`, or `null` to remove one. A window larger than the model's own is refused. `auto_compact` (Claude Code only) has it compact there through `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. Nothing is set unless asked.
+- `tendly_list endpoints` shows `enabled`, `disabled` (`reason`, `until`), `environment` (a secret only as `{"kind": "secret", "set": true}`), `context_windows`, and `context_limit`: a limit its own setup puts on Claude Code, from its environment or its host configuration's `settings.json` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` only), as `{"tokens": 150000, "source": "host_settings"}`. A session runs with the smallest of that, its window and the published one. A disabled one has `usable: false` and `reason: "disabled"`.
+
+See [Configuration](configuration.md#managing-an-endpoint) for the window's side.
 
 ### 额度保留
 

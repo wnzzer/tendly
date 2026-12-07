@@ -7,6 +7,7 @@
 //! key is typed there, never passed through the agent. Defaults and a new
 //! workspace are made at once and reported, with an undo where there is one.
 //! Every change goes through the same checks the web app's own routes use.
+use crate::model_limits::EndpointLimit;
 use crate::{
     ApiError, AppState,
     activity::{Answer, KeyField, Undo},
@@ -14,7 +15,8 @@ use crate::{
     db,
 };
 use serde_json::{Map, Value, json};
-use tendly_domain::{EndpointProfile, ProviderKind};
+use std::collections::BTreeMap;
+use tendly_domain::{EndpointProfile, EnvironmentOverrides, EnvironmentValue, ProviderKind};
 use uuid::Uuid;
 
 fn object(properties: Value, required: &[&str]) -> Value {
@@ -25,11 +27,15 @@ pub fn tools() -> Vec<Value> {
     vec![
         crate::agent::tool(
             "tendly_endpoint",
-            "Create, change, delete, test or import Tendly endpoint profiles (where a Claude Code or Codex session sends requests, with which key and model). Create, update, delete and import are confirmed by the person in the Tendly window, which is also where they type any API key: never ask for a key in the conversation. test lists the models an existing profile can reach.",
+            "Create, change, enable, disable, delete, test or import Tendly endpoint profiles (where a Claude Code or Codex session sends requests, with which key and model, environment variables and context windows). Every change (create, update, enable, disable, delete, import) is confirmed by the person in the Tendly window, which is also where they type any API key or other secret: never ask for one in the conversation. A disabled endpoint takes no new tickets and reviews until enabled or until its `until` passes; sessions already running on it carry on. test lists the models an existing profile can reach.",
             object(
                 json!({
-                    "action": { "type": "string", "enum": ["create", "update", "delete", "test", "host_configurations", "import_host"] },
-                    "id": { "type": "string", "description": "Profile id, for update, delete and test." },
+                    "action": { "type": "string", "enum": ["create", "update", "enable", "disable", "delete", "test", "host_configurations", "import_host"] },
+                    "id": { "type": "string", "description": "Profile id, for update, enable, disable, delete and test." },
+                    "reason": { "type": "string", "description": "disable: why, shown with the endpoint." },
+                    "until": { "type": "string", "description": "disable: an RFC 3339 time when it enables itself again; omit to keep it disabled until enabled." },
+                    "environment": { "type": "object", "description": "update: variables to set for this endpoint's new sessions, merged into what it has. Each value is a string (set it), null (remove the entry), or {\"kind\": \"unset\"} (remove the variable from the session's environment). Secrets (keys, tokens, secret references) cannot be written here: the person sets them in the window.", "additionalProperties": { "type": ["string", "object", "null"] } },
+                    "context_windows": { "type": "object", "description": "update: context windows for this endpoint's models, by model ID, merged into what it has: {\"context_window\": tokens, \"auto_compact\": true} or null to remove. A window cannot exceed the model's own. auto_compact (Claude Code only) makes it compact at that window (CLAUDE_CODE_AUTO_COMPACT_WINDOW). Nothing is set unless given here.", "additionalProperties": { "type": ["object", "null"] } },
                     "name": { "type": "string" },
                     "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "For create." },
                     "endpoint_url": { "type": ["string", "null"], "description": "API base URL; empty or null for the official endpoint." },
@@ -187,6 +193,132 @@ fn managed(state: &AppState, profile: &EndpointProfile) -> bool {
         || crate::accounts::owns_profile(state, profile.id)
 }
 
+const SECRET_HERE: &str = "Secrets (keys, tokens, secret references) are entered by the person in Settings → Endpoint profiles; tendly_endpoint cannot write them";
+
+/// How an environment value is shown: a secret only as whether it is set.
+pub(crate) fn environment_text(value: &EnvironmentValue) -> String {
+    match value {
+        EnvironmentValue::Literal { value } => value.clone(),
+        EnvironmentValue::SecretRef { .. } => "set (secret)".into(),
+        EnvironmentValue::Unset => "unset".into(),
+        EnvironmentValue::MainModel => "the session's model".into(),
+        EnvironmentValue::MainModelContext => "the session's model's context window".into(),
+    }
+}
+
+/// An `environment` patch applied to what the profile has. Secrets stay the
+/// person's: none can be written, changed or removed this way.
+fn environment_patch(
+    before: &EnvironmentOverrides,
+    patch: &Value,
+) -> Result<EnvironmentOverrides, ApiError> {
+    let patch = patch
+        .as_object()
+        .ok_or_else(|| ApiError::bad("environment must be an object of variable names"))?;
+    let mut after = before.clone();
+    for (key, value) in patch {
+        if matches!(before.get(key), Some(EnvironmentValue::SecretRef { .. })) {
+            return Err(ApiError::bad(format!(
+                "{key} holds a secret. {SECRET_HERE}"
+            )));
+        }
+        match value {
+            Value::Null => {
+                after.remove(key);
+            }
+            Value::String(text) => {
+                after.insert(
+                    key.clone(),
+                    EnvironmentValue::Literal {
+                        value: text.clone(),
+                    },
+                );
+            }
+            Value::Object(object) => {
+                let kind = object.get("kind").and_then(Value::as_str);
+                let parsed = match kind {
+                    Some("unset") => EnvironmentValue::Unset,
+                    Some("main_model") => EnvironmentValue::MainModel,
+                    Some("main_model_context") => EnvironmentValue::MainModelContext,
+                    Some("literal") => serde_json::from_value(value.clone()).map_err(|_| {
+                        ApiError::bad(format!(
+                            "{key}: a literal is {{\"kind\": \"literal\", \"value\": text}}"
+                        ))
+                    })?,
+                    Some("secret_ref") => {
+                        return Err(ApiError::bad(format!("{key}: {SECRET_HERE}")));
+                    }
+                    _ => {
+                        return Err(ApiError::bad(format!(
+                            "{key}: a value is text, null, or {{\"kind\": \"unset\"}}"
+                        )));
+                    }
+                };
+                if !matches!(kind, Some("literal")) && object.len() > 1 {
+                    return Err(ApiError::bad(format!("{key}: unexpected fields")));
+                }
+                after.insert(key.clone(), parsed);
+            }
+            _ => {
+                return Err(ApiError::bad(format!(
+                    "{key}: a value is text, null, or {{\"kind\": \"unset\"}}"
+                )));
+            }
+        }
+    }
+    tendly_domain::validate_environment(&after).map_err(|error| {
+        if error.starts_with("Sensitive environment key") {
+            ApiError::bad(format!("{error}. {SECRET_HERE}"))
+        } else {
+            ApiError::bad(error)
+        }
+    })?;
+    Ok(after)
+}
+
+/// A `context_windows` patch applied to the endpoint's windows.
+fn windows_patch(
+    before: &BTreeMap<String, EndpointLimit>,
+    patch: &Value,
+) -> Result<BTreeMap<String, EndpointLimit>, ApiError> {
+    let patch = patch
+        .as_object()
+        .ok_or_else(|| ApiError::bad("context_windows must be an object of model IDs"))?;
+    let mut after = before.clone();
+    for (model, value) in patch {
+        let id = model.trim().to_ascii_lowercase();
+        if value.is_null() {
+            after.remove(&id);
+            continue;
+        }
+        let limit: EndpointLimit = serde_json::from_value(value.clone()).map_err(|_| {
+            ApiError::bad(format!(
+                "{model}: a window is {{\"context_window\": tokens, \"auto_compact\": true|false}} or null"
+            ))
+        })?;
+        after.remove(&id);
+        after.insert(model.trim().to_owned(), limit);
+    }
+    Ok(after)
+}
+
+fn window_text(limit: Option<&EndpointLimit>) -> String {
+    limit.map_or_else(
+        || "—".into(),
+        |limit| {
+            format!(
+                "{} tokens{}",
+                limit.context_window,
+                if limit.auto_compact {
+                    ", compacts there"
+                } else {
+                    ""
+                }
+            )
+        },
+    )
+}
+
 /// The `endpoint` tool: create, update, test and delete endpoint profiles, and
 /// list or import the host's own configurations. A create, update, delete or
 /// import is confirmed by the person in the browser first, and any key is
@@ -218,6 +350,7 @@ pub async fn endpoint(
                 api: None,
                 key_header: None,
                 native_config: None,
+                disabled: None,
                 environment: Default::default(),
                 created_at: chrono::Utc::now(),
             };
@@ -279,13 +412,34 @@ pub async fn endpoint(
         }
         Some("update") => {
             let before = profile(state, arguments).await?;
-            if before.native_config.is_some() {
+            if before.native_config.is_some()
+                && arguments.as_object().is_some_and(|fields| {
+                    fields.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "action" | "id" | "name" | "environment" | "context_windows"
+                        )
+                    })
+                })
+            {
                 return Err(ApiError::bad(
-                    "This profile points at a host configuration; its endpoint, key and model belong to the native client and cannot be edited here",
+                    "This profile points at a host configuration; its endpoint, key and model belong to the native client and cannot be edited here. Its name, environment and context windows can be.",
                 ));
             }
             let mut after = before.clone();
             let mut changes = Vec::new();
+            if let Some(patch) = arguments.get("environment") {
+                after.environment = environment_patch(&before.environment, patch)?;
+            }
+            let windows_before = crate::model_limits::endpoint_windows(&state.state_dir, before.id);
+            let windows_after = match arguments.get("context_windows") {
+                Some(patch) => Some(crate::model_limits::validate_endpoint(
+                    state,
+                    &before,
+                    windows_patch(&windows_before, patch)?,
+                )?),
+                None => None,
+            };
             if let Some(name) = text(arguments, "name") {
                 after.name = crate::bounded_name(name)?;
             }
@@ -335,6 +489,38 @@ pub async fn endpoint(
                     ));
                 }
             }
+            let mut detail = Vec::new();
+            let keys: std::collections::BTreeSet<_> = before
+                .environment
+                .keys()
+                .chain(after.environment.keys())
+                .collect();
+            for key in keys {
+                let (old, new) = (before.environment.get(key), after.environment.get(key));
+                if old != new {
+                    detail.push((
+                        format!("Environment {key}"),
+                        format!(
+                            "{} → {}",
+                            old.map_or_else(|| "—".into(), environment_text),
+                            new.map_or_else(|| "—".into(), environment_text)
+                        ),
+                    ));
+                }
+            }
+            if let Some(windows_after) = &windows_after {
+                let models: std::collections::BTreeSet<_> =
+                    windows_before.keys().chain(windows_after.keys()).collect();
+                for model in models {
+                    let (old, new) = (windows_before.get(model), windows_after.get(model));
+                    if old != new {
+                        detail.push((
+                            format!("Context window {model}"),
+                            format!("{} → {}", window_text(old), window_text(new)),
+                        ));
+                    }
+                }
+            }
             let replace_key = match text(arguments, "key") {
                 None | Some("keep") => false,
                 Some("replace") => true,
@@ -343,7 +529,7 @@ pub async fn endpoint(
             if replace_key {
                 changes.push(("API key", "↻".into()));
             }
-            if changes.is_empty() {
+            if changes.is_empty() && detail.is_empty() {
                 return Ok(json!({ "unchanged": endpoint_view(&state.state_dir, &before) }));
             }
             let notes = if after.permission_mode == "trusted" && before.permission_mode != "trusted"
@@ -358,7 +544,14 @@ pub async fn endpoint(
                     who.clone(),
                     "Change endpoint profile “{name}”",
                     json!({ "name": before.name }),
-                    changes,
+                    changes
+                        .into_iter()
+                        .chain(
+                            detail
+                                .iter()
+                                .map(|(label, value)| (label.as_str(), value.clone())),
+                        )
+                        .collect(),
                     notes,
                     replace_key.then(|| KeyField {
                         label: "New API key".into(),
@@ -380,9 +573,87 @@ pub async fn endpoint(
             }
             let save = after.clone();
             db(state, move |s| s.update_endpoint_profile(&save)).await?;
+            if let Some(windows) = windows_after {
+                crate::model_limits::save_endpoint(&state.state_dir, after.id, windows)?;
+            }
             state.activity.notify(
                 who,
                 "Changed endpoint profile “{name}”",
+                json!({ "name": after.name }),
+                Some(Undo::RestoreProfile(Box::new(before))),
+            );
+            Ok(json!({ "updated": endpoint_view(&state.state_dir, &after) }))
+        }
+        Some(action @ ("enable" | "disable")) => {
+            let before = profile(state, arguments).await?;
+            let disabled = if action == "disable" {
+                let until = text(arguments, "until")
+                    .map(|until| {
+                        chrono::DateTime::parse_from_rfc3339(until)
+                            .map(|until| until.with_timezone(&chrono::Utc))
+                            .map_err(|_| ApiError::bad("until must be an RFC 3339 time"))
+                    })
+                    .transpose()?;
+                Some(crate::profile_routes::pause(
+                    text(arguments, "reason").map(str::to_owned),
+                    until,
+                )?)
+            } else {
+                if before.disabled.is_none() {
+                    return Ok(json!({ "unchanged": endpoint_view(&state.state_dir, &before) }));
+                }
+                None
+            };
+            let mut rows = vec![("Client", provider_label(&before.provider).to_owned())];
+            if let Some(pause) = &disabled {
+                rows.push((
+                    "Until",
+                    pause.until.map_or_else(
+                        || "enabled again by hand".into(),
+                        |until| until.to_rfc3339(),
+                    ),
+                ));
+                if let Some(reason) = &pause.reason {
+                    rows.push(("Reason", reason.clone()));
+                }
+            }
+            let answer = state
+                .activity
+                .ask(
+                    who.clone(),
+                    if disabled.is_some() {
+                        "Disable endpoint profile “{name}”"
+                    } else {
+                        "Enable endpoint profile “{name}”"
+                    },
+                    json!({ "name": before.name }),
+                    rows,
+                    if disabled.is_some() {
+                        vec!["No new tickets or reviews go to it. Sessions already running on it carry on; its settings and key are kept."]
+                    } else {
+                        vec![]
+                    },
+                    None,
+                )
+                .await?;
+            if !matches!(answer, Answer::Approved { .. }) {
+                return Err(ApiError::conflict(
+                    "The person declined. Nothing was changed.",
+                ));
+            }
+            let id = before.id;
+            let set = disabled.clone();
+            db(state, move |s| s.set_endpoint_disabled(id, set.as_ref())).await?;
+            crate::scheduler::wake();
+            let mut after = before.clone();
+            after.disabled = disabled;
+            state.activity.notify(
+                who,
+                if after.disabled.is_some() {
+                    "Disabled endpoint profile “{name}”"
+                } else {
+                    "Enabled endpoint profile “{name}”"
+                },
                 json!({ "name": after.name }),
                 Some(Undo::RestoreProfile(Box::new(before))),
             );
@@ -485,7 +756,7 @@ pub async fn endpoint(
             Ok(json!({ "created": endpoint_view(&state.state_dir, &created) }))
         }
         _ => Err(ApiError::bad(
-            "action must be create, update, delete, test, host_configurations or import_host",
+            "action must be create, update, enable, disable, delete, test, host_configurations or import_host",
         )),
     }
 }

@@ -65,6 +65,8 @@ const keys = reactive<Record<string, string>>({}),
   errors = reactive<Record<string, string>>({});
 const busy = ref<string>();
 const NOTICE_MS = 12000;
+/** This window's key, from its activity socket: what answering a question takes (server activity.rs). */
+let windowKey: string | undefined;
 let socket: WebSocket | undefined,
   retry: ReturnType<typeof setTimeout> | undefined,
   backoff = 1000,
@@ -82,14 +84,18 @@ function dismiss(id: string) {
   timers.delete(id);
 }
 function received(event: MessageEvent) {
-  let message: { type: string; id?: string; requests?: AgentRequest[] } & Partial<AgentRequest & Notice>;
+  let message: { type: string; id?: string; requests?: AgentRequest[]; window?: string } & Partial<
+    AgentRequest & Notice
+  >;
   try {
     message = JSON.parse(String(event.data));
   } catch {
     return;
   }
-  if (message.type === "snapshot") requests.value = message.requests ?? [];
-  else if (message.type === "request") {
+  if (message.type === "snapshot") {
+    requests.value = message.requests ?? [];
+    if (message.window) windowKey = message.window;
+  } else if (message.type === "request") {
     const next = message as unknown as AgentRequest;
     requests.value = [...requests.value.filter(item => item.id !== next.id), next];
   } else if (message.type === "resolved" && message.id) {
@@ -118,7 +124,10 @@ function connect() {
   };
   current.onmessage = received;
   current.onclose = () => {
-    if (socket === current) socket = undefined;
+    if (socket === current) {
+      socket = undefined;
+      windowKey = undefined;
+    }
     if (stopped || !props.enabled) return;
     retry = setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 15000);
@@ -150,10 +159,10 @@ async function answer(item: AgentRequest, approve: boolean) {
   errors[item.id] = "";
   const secret = approve && item.key ? keys[item.id]?.trim() || undefined : undefined;
   try {
-    await request(
-      `/agent-activity/requests/${encodeURIComponent(item.id)}`,
-      json("POST", { approve, ...(secret ? { secret } : {}) }),
-    );
+    await request(`/agent-activity/requests/${encodeURIComponent(item.id)}`, {
+      ...json("POST", { approve, ...(secret ? { secret } : {}) }),
+      headers: windowKey ? { "X-Tendly-Window": windowKey } : {},
+    });
     requests.value = requests.value.filter(entry => entry.id !== item.id);
     delete keys[item.id];
   } catch (cause) {
@@ -311,13 +320,15 @@ async function undo(notice: Notice) {
 }
 .agent-request dl {
   display: grid;
-  grid-template-columns: auto 1fr;
+  /* A long label (a variable's name) wraps rather than squeeze its value. */
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
   gap: 4px 12px;
   margin: 0;
   font-size: var(--text-sm);
 }
 .agent-request dt {
   color: var(--ink-soft);
+  overflow-wrap: anywhere;
 }
 .agent-request dd {
   margin: 0;

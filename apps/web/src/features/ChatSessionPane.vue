@@ -937,7 +937,13 @@ watch(
     modelContext.value = undefined;
     if (!model) return;
     try {
-      const info = await request<KnownWindow>(`/models/context?model=${encodeURIComponent(model)}`);
+      // The session's own endpoint as it started, and its environment.
+      const info = await request<KnownWindow>(
+        onMachineOf(
+          props.session.id,
+          `/models/context?model=${encodeURIComponent(model)}&session=${encodeURIComponent(props.session.id)}`,
+        ),
+      );
       if (currentModel.value === model) modelContext.value = info;
     } catch {
       /* An older backend: the client's own figure stands. */

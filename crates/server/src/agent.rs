@@ -576,7 +576,41 @@ pub(crate) fn endpoint_view(
         "proxy_url": profile.proxy_url,
         "key": key_state(state_dir, profile.secret_ref.as_deref()),
         "host_configuration": profile.native_config.is_some(),
+        "enabled": profile.enabled_at(chrono::Utc::now()),
+        "disabled": profile.disabled_at(chrono::Utc::now()),
+        "environment": environment_view(state_dir, &profile.environment),
+        "context_windows": crate::model_limits::endpoint_windows(state_dir, profile.id),
+        // A limit its own setup puts on Claude Code: its environment, or its
+        // host configuration's settings.json (that one key). A session uses
+        // the smallest of this, its window and the model's published one.
+        "context_limit": crate::model_limits::setup_window(Some(profile), None),
     })
+}
+
+/// A profile's environment as agents see it: a secret only as whether it is
+/// set, never its value or where it is kept.
+pub(crate) fn environment_view(
+    state_dir: &std::path::Path,
+    environment: &tendly_domain::EnvironmentOverrides,
+) -> Value {
+    use tendly_domain::EnvironmentValue;
+    environment
+        .iter()
+        .map(|(key, value)| {
+            let view = match value {
+                EnvironmentValue::Literal { value } => json!({ "kind": "literal", "value": value }),
+                EnvironmentValue::SecretRef { reference } => json!({
+                    "kind": "secret",
+                    "set": matches!(key_state(state_dir, Some(reference)), "environment" | "saved"),
+                }),
+                EnvironmentValue::Unset => json!({ "kind": "unset" }),
+                EnvironmentValue::MainModel => json!({ "kind": "main_model" }),
+                EnvironmentValue::MainModelContext => json!({ "kind": "main_model_context" }),
+            };
+            (key.clone(), view)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 pub(crate) fn session_view(session: &Session) -> Value {
@@ -766,7 +800,9 @@ pub(crate) async fn list(
                     let fields = usability.fields();
                     view["usable"] = fields["usable"].clone();
                     view["reason"] = fields["reason"].clone();
-                    view["reason_text"] = fields["reason_text"].clone();
+                    view["reason_text"] = usability.0.map_or(Value::Null, |reason| {
+                        json!(crate::endpoint_usability::explain(profile, reason))
+                    });
                 }
                 view["efforts"] = json!(
                     choices

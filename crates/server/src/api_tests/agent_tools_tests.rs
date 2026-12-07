@@ -581,7 +581,7 @@ async fn a_session_token_can_neither_see_nor_answer_the_persons_questions() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // The person can.
+    // Even the deployment's own token answers only from a window.
     let (status, _) = agent_request(
         f.app(),
         "POST",
@@ -591,7 +591,22 @@ async fn a_session_token_can_neither_see_nor_answer_the_persons_questions() {
         json!({"approve":true}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The person can, in their window.
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/agent-activity/requests/{id}"))
+        .header("host", "127.0.0.1:8787")
+        .header("authorization", format!("Bearer {DEPLOYMENT}"))
+        .header("x-tendly-client", "web")
+        .header("x-tendly-window", crate::activity::TEST_WINDOW)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"approve":true}).to_string()))
+        .unwrap();
+    assert_eq!(
+        f.app().oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
     assert_eq!(asking.await.unwrap().1["isError"], false);
     f.state.runtime.stop(&session.id.to_string()).await.unwrap();
 }

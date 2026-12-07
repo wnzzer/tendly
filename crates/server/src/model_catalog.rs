@@ -266,6 +266,14 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
         self.store(key, value.clone());
         Ok(value)
     }
+    /// What is kept for `key`, fresh or not, without reading anything.
+    pub fn peek(&self, key: &str) -> Option<T> {
+        self.entries
+            .lock()
+            .expect("revalidating cache")
+            .get(key)
+            .map(|(_, value)| value.clone())
+    }
     fn store(&self, key: String, value: T) {
         let mut entries = self.entries.lock().expect("revalidating cache");
         entries.retain(|_, (at, _)| at.elapsed() < self.keep);
@@ -306,6 +314,19 @@ pub async fn discover_cached(
             discover_inner(&state, &profile, true).await
         })
         .await
+}
+
+/// Keep `catalog` as this profile's list, as a read would.
+#[cfg(test)]
+pub(crate) fn remember(state: &crate::AppState, profile: &EndpointProfile, catalog: ModelCatalog) {
+    state
+        .model_catalog
+        .store(cache_key(state, profile), catalog);
+}
+
+/// The list last read for this profile, if any, without asking again.
+pub fn cached(state: &crate::AppState, profile: &EndpointProfile) -> Option<ModelCatalog> {
+    state.model_catalog.peek(&cache_key(state, profile))
 }
 
 pub async fn refresh(
@@ -875,6 +896,7 @@ mod tests {
             api: None,
             key_header: None,
             native_config: None,
+            disabled: None,
             environment: Default::default(),
             created_at: chrono::Utc::now(),
         }

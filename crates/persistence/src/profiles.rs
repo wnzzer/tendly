@@ -28,7 +28,7 @@ impl Store {
         let aliases = serde_json::to_string(&p.model_aliases).map_err(conversion_error)?;
         let mut conn = self.connection.lock().expect("sqlite lock");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO endpoint_profiles (id,name,provider,endpoint_url,model,permission_mode,secret_ref,created_at,proxy_url,model_aliases,native_source_id,native_config_dir,native_config_env,environment,effort,models,api,key_header) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",params![p.id.to_string(),p.name,provider_name(&p.provider),p.endpoint_url,p.model,p.permission_mode,p.secret_ref,p.created_at.to_rfc3339(),p.proxy_url,aliases,p.native_config.as_ref().map(|native| &native.source_id),p.native_config.as_ref().map(|native| &native.config_dir),p.native_config.as_ref().and_then(|native| native.config_env.as_deref()),serde_json::to_string(&p.environment).map_err(conversion_error)?,p.effort,serde_json::to_string(&p.models).map_err(conversion_error)?,p.api,key_header(p)?])?;
+        tx.execute("INSERT INTO endpoint_profiles (id,name,provider,endpoint_url,model,permission_mode,secret_ref,created_at,proxy_url,model_aliases,native_source_id,native_config_dir,native_config_env,environment,effort,models,api,key_header,disabled) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",params![p.id.to_string(),p.name,provider_name(&p.provider),p.endpoint_url,p.model,p.permission_mode,p.secret_ref,p.created_at.to_rfc3339(),p.proxy_url,aliases,p.native_config.as_ref().map(|native| &native.source_id),p.native_config.as_ref().map(|native| &native.config_dir),p.native_config.as_ref().and_then(|native| native.config_env.as_deref()),serde_json::to_string(&p.environment).map_err(conversion_error)?,p.effort,serde_json::to_string(&p.models).map_err(conversion_error)?,p.api,key_header(p)?,p.disabled.as_ref().map(serde_json::to_string).transpose().map_err(conversion_error)?])?;
         tx.commit()?;
         Ok(())
     }
@@ -85,6 +85,7 @@ impl Store {
             api: None,
             key_header: None,
             native_config: Some(reference),
+            disabled: None,
             environment: Default::default(),
             created_at: Utc::now(),
         };
@@ -108,6 +109,22 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(profile)
+    }
+
+    /// Pause an endpoint, or enable it again with `None`. Nothing else about
+    /// it changes. False when there is no such profile.
+    pub fn set_endpoint_disabled(
+        &self,
+        id: Uuid,
+        disabled: Option<&EndpointDisabled>,
+    ) -> Result<bool> {
+        let value = disabled
+            .map(|pause| serde_json::to_string(pause).map_err(conversion_error))
+            .transpose()?;
+        Ok(self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE endpoint_profiles SET disabled=?1 WHERE id=?2",
+            params![value, id.to_string()],
+        )? == 1)
     }
 
     pub fn delete_endpoint_profile(&self, id: Uuid) -> Result<bool> {

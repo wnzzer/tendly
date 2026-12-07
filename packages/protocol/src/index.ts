@@ -85,10 +85,19 @@ export interface EndpointProfile {
   reason?: EndpointUnusableReason | null;
   reason_text?: string | null;
   availability_retry?: boolean;
+  /** Paused by the person: no new tickets or reviews go to it until it is enabled or `until` passes. */
+  disabled?: EndpointDisabled | null;
+  /** From the endpoint list: false while a pause is in force (an expired one no longer counts). */
+  enabled?: boolean;
 }
 
+export interface EndpointDisabled { at: string; reason?: string | null; until?: string | null }
+
+/** A context window set for one endpoint's model; `auto_compact` (Claude Code) compacts there. */
+export interface EndpointWindow { context_window: number; auto_compact?: boolean }
+
 /** Why an endpoint cannot start a session (endpoint_usability.rs). */
-export type EndpointUnusableReason = "no_key" | "incomplete" | "signed_out" | "quota_exhausted" | "balance_exhausted" | "catalog_auth_rejected" | "turn_auth_rejected" | "model_unavailable";
+export type EndpointUnusableReason = "disabled" | "no_key" | "incomplete" | "signed_out" | "quota_exhausted" | "balance_exhausted" | "catalog_auth_rejected" | "turn_auth_rejected" | "model_unavailable";
 
 /** One request header carrying an endpoint's key: `x-api-key: {key}`, `Authorization: Bearer {key}`, `X-Token: {key}`. */
 export interface KeyHeader { name: string; value: string }

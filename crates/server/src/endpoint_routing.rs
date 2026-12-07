@@ -273,7 +273,12 @@ pub(crate) async fn eligibility(
     let usable = crate::endpoint_usability::for_model(state, profile, model).await?;
     Ok(usable
         .0
-        .map(|reason| format!("cannot be used: {}", reason.text()))
+        .map(|reason| {
+            format!(
+                "cannot be used: {}",
+                crate::endpoint_usability::explain(profile, reason)
+            )
+        })
         .or_else(|| reserve.warning().map(str::to_owned)))
 }
 

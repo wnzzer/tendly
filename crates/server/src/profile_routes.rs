@@ -85,6 +85,7 @@ fn draft_profile(input: CreateProfile, fallback_name: &str) -> EndpointProfile {
         api: input.api,
         key_header: input.key_header,
         native_config: None,
+        disabled: None,
         environment: input.environment,
         created_at: chrono::Utc::now(),
     }
@@ -175,6 +176,7 @@ pub(super) async fn list_profiles(State(state): State<AppState>) -> Result<Json<
     let mut views = Vec::with_capacity(profiles.len());
     for profile in profiles {
         let mut view = serde_json::to_value(&profile).map_err(ApiError::internal)?;
+        view["enabled"] = json!(profile.enabled_at(chrono::Utc::now()));
         if let Some(usability) = judged.get(&profile.id)
             && let Value::Object(fields) = usability.fields()
             && let Some(view) = view.as_object_mut()
@@ -256,6 +258,7 @@ pub(super) async fn create_profile(
         api: input.api,
         key_header: input.key_header,
         native_config: None,
+        disabled: None,
         environment: input.environment,
         created_at: chrono::Utc::now(),
     };
@@ -358,6 +361,70 @@ pub(super) async fn delete_profile(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetEnabled {
+    enabled: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The pause a disable asks for, checked: a short reason, and an end, if
+/// any, still ahead.
+pub(crate) fn pause(
+    reason: Option<String>,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<tendly_domain::EndpointDisabled> {
+    let now = chrono::Utc::now();
+    let reason = optional(reason);
+    if reason
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > 500 || text.chars().any(char::is_control))
+    {
+        return Err(ApiError::bad(
+            "A reason is at most 500 characters on one line",
+        ));
+    }
+    if until.is_some_and(|until| until <= now) {
+        return Err(ApiError::bad("until must be in the future"));
+    }
+    Ok(tendly_domain::EndpointDisabled {
+        at: now,
+        reason,
+        until,
+    })
+}
+
+/// Enable or pause an endpoint. A paused one takes no new work and is no
+/// reviewer's; sessions already running on it carry on. Its configuration
+/// and key are kept, so enabling it makes it usable at once.
+pub(super) async fn set_enabled(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<SetEnabled>,
+) -> Result<Json<EndpointProfile>> {
+    let disabled = if input.enabled {
+        if input.reason.is_some() || input.until.is_some() {
+            return Err(ApiError::bad("reason and until are for disabling"));
+        }
+        None
+    } else {
+        Some(pause(input.reason, input.until)?)
+    };
+    let set = disabled.clone();
+    if !db(&state, move |s| s.set_endpoint_disabled(id, set.as_ref())).await? {
+        return Err(ApiError::missing("Profile"));
+    }
+    crate::scheduler::wake();
+    Ok(Json(
+        db(&state, move |s| s.get_endpoint_profile(id))
+            .await?
+            .ok_or_else(|| ApiError::missing("Profile"))?,
+    ))
+}
+
 /// The routes this module serves.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -382,6 +449,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/api/endpoint-profiles/{id}/availability/retry",
             post(retry_availability),
+        )
+        .route(
+            "/api/endpoint-profiles/{id}/enabled",
+            axum::routing::put(set_enabled),
         )
         .route(
             "/api/endpoint-profiles/import-native",

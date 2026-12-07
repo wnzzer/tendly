@@ -366,6 +366,7 @@ fn ordinary_profile() -> EndpointProfile {
         api: None,
         key_header: None,
         native_config: None,
+        disabled: None,
         environment: Default::default(),
         created_at: Utc::now(),
     }
@@ -399,6 +400,7 @@ fn resources_roundtrip_foreign_keys_snapshot() {
         api: None,
         key_header: None,
         native_config: None,
+        disabled: None,
         environment: Default::default(),
         created_at: Utc::now(),
     };

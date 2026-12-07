@@ -135,3 +135,27 @@ test("a window with no reading of what fills it is said to be unreported, never 
   assert.equal(unreportedContext({}), false);
   assert.equal(unreportedContext(undefined), false);
 });
+
+test("a window set by the environment or the host's settings is the one measured against, and says so", () => {
+  // Claude Code reports 1M; the host's settings.json compacts at 400k.
+  const usage = { context_tokens: 100_000, context_window: 1_000_000 };
+  const host = measuredUsage(usage, { context_window: 400_000, source: "host_settings", published: 1_000_000 });
+  assert.equal(host.context_window, 400_000);
+  assert.equal(host.context_window_source, "host_settings");
+  assert.equal(host.context_window_estimated, undefined);
+  const env = measuredUsage(usage, { context_window: 150_000, source: "environment", published: 200_000 });
+  assert.equal(env.context_window, 150_000);
+  assert.equal(env.context_window_source, "environment");
+  assert.equal(measuredUsage(usage, { context_window: 180_000, source: "endpoint" }).context_window_source, "endpoint");
+  // Nothing set: the client's own figure stands, with no source claimed for it.
+  const own = measuredUsage(
+    { context_tokens: 10, context_window: 200_000 },
+    { context_window: 200_000, source: "published" },
+  );
+  assert.equal(own.context_window_source, undefined);
+  // The published one filling in for a client that said nothing is marked as such.
+  assert.equal(
+    measuredUsage({ context_tokens: 10 }, { context_window: 200_000, source: "published" }).context_window_source,
+    "published",
+  );
+});

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { compactTokens, contextMeter, type ContextUsage } from "./context-meter";
+import { windowSourceLabel } from "./model-limits";
 import { useI18n } from "../i18n";
 
 /** A ring showing how much of the model's context window is in use. */
@@ -9,6 +10,10 @@ const { t } = useI18n();
 const meter = computed(() => contextMeter(props.usage));
 /** A window the client filled in itself, not one the model publishes. */
 const estimated = computed(() => props.usage?.context_window_estimated === true);
+/** Where the window came from, when it is a setting or a published figure: "400k (environment variable)". */
+const source = computed(() =>
+  props.usage?.context_window_source ? t(windowSourceLabel(props.usage.context_window_source)) : "",
+);
 const geometry = computed(() => {
   // Sized to the text beside it, and thick enough at that size to read as a
   // meter: at 22px with a 2px line it looked like a loading spinner.
@@ -23,7 +28,11 @@ const label = computed(() =>
         percent: meter.value.percent,
         used: compactTokens(meter.value.used),
         window: (estimated.value ? "~" : "") + compactTokens(meter.value.window),
-        estimate: estimated.value ? t(" (the client's own estimate)") : "",
+        estimate: estimated.value
+          ? t(" (the client's own estimate)")
+          : source.value
+            ? " " + t("({source})", { source: source.value })
+            : "",
       })
     : "",
 );
@@ -59,7 +68,8 @@ const label = computed(() =>
          A window the client assumed rather than read is marked, so it is not
          mistaken for one the endpoint declared. -->
     <span class="context-ring-scale"
-      >{{ compactTokens(meter.used) }}/{{ estimated ? "~" : "" }}{{ compactTokens(meter.window) }}</span
+      >{{ compactTokens(meter.used) }}/{{ estimated ? "~" : "" }}{{ compactTokens(meter.window)
+      }}<template v-if="source">{{ t("({source})", { source }) }}</template></span
     >
   </span>
 </template>

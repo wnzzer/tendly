@@ -403,6 +403,7 @@ mod tests {
             api: None,
             key_header: None,
             native_config: None,
+            disabled: None,
             environment: Default::default(),
             created_at: chrono::Utc::now(),
         }

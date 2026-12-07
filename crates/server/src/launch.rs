@@ -118,9 +118,25 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
         spec.args.extend(client.title_args(&session.title));
     }
     let main_model = session.endpoint_snapshot.as_ref().and_then(resolve_model);
-    let main_context = main_model
-        .as_deref()
-        .and_then(|model| crate::model_limits::context_override(&state.state_dir, model));
+    // A host configuration names no model; its window is the one set for
+    // the model its catalog says it runs by default.
+    let window_model = crate::model_limits::launch_model(state, session);
+    let main_context = window_model.as_deref().and_then(|model| {
+        crate::model_limits::window_for(&state.state_dir, session.endpoint_profile_id, model)
+    });
+    // Claude Code compacts at the endpoint's window only when the person
+    // asked for it there (model_limits.rs). An explicit session value for the
+    // same variable, applied below, still wins.
+    if session.provider == ProviderKind::ClaudeCode
+        && let (Some(endpoint), Some(model)) =
+            (session.endpoint_profile_id, window_model.as_deref())
+        && let Some(window) =
+            crate::model_limits::auto_compact_window(&state.state_dir, endpoint, model)
+    {
+        let key = crate::model_limits::AUTO_COMPACT_VARIABLE;
+        spec.env_remove.retain(|removed| removed != key);
+        spec.env.insert(key.into(), window.to_string());
+    }
     crate::environment::apply(
         &mut spec,
         &session.environment,

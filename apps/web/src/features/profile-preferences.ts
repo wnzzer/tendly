@@ -20,6 +20,7 @@ export function profileUsable(profile: Pick<EndpointProfile, "usable">): boolean
 }
 
 const REASONS: Record<EndpointUnusableReason, string> = {
+  disabled: "Endpoint disabled",
   no_key: "No key saved",
   incomplete: "Not configured · needs a separate sign-in",
   signed_out: "Signed out",
@@ -29,6 +30,16 @@ const REASONS: Record<EndpointUnusableReason, string> = {
   turn_auth_rejected: "Recent turns were rejected for credentials or account access",
   model_unavailable: "Recent turns could not route to the selected model",
 };
+
+/**
+ * Whether the person paused this endpoint: the list says so as `enabled`;
+ * otherwise a pause counts until its `until` passes.
+ */
+export function endpointPaused(profile: Pick<EndpointProfile, "enabled" | "disabled">, now = Date.now()): boolean {
+  if (profile.enabled !== undefined) return !profile.enabled;
+  const pause = profile.disabled;
+  return !!pause && (!pause.until || Date.parse(pause.until) > now);
+}
 
 /** Why an endpoint cannot be chosen, untranslated (an i18n key), or "" when it can. */
 export function unusableReason(profile: Pick<EndpointProfile, "usable" | "reason">): string {
