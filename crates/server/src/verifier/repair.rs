@@ -1,8 +1,6 @@
 use super::*;
 use tendly_domain::{Deliverable, Ref, RefKind, ReportState, ReviewRetry};
 
-const DEFAULT_REPAIR_LIMIT: u8 = 2;
-
 fn control(ticket: &Ticket) -> Option<&ReviewRetry> {
     ticket
         .acceptance
@@ -146,26 +144,16 @@ pub(super) async fn reconcile(state: &AppState, id: TicketId) -> Result<(), ApiE
             }
         }
     }
-    let preferences = crate::preferences::load(state).await?;
-    if preferences.automatic_review_repair == Some(false) || ticket.deliverable != Deliverable::Code
-    {
+    if ticket.deliverable != Deliverable::Code {
         return escalate(
             state,
             ticket,
-            "Automatic review repair is disabled for this ticket.".into(),
+            "Automatic review repair applies to code tickets only.".into(),
         )
         .await;
     }
     let attempts = control(&ticket).map_or(0, |retry| retry.repair_attempts);
-    let limit = ticket
-        .tier()
-        .repair_limit(preferences.review_repair_limit.unwrap_or(
-            if ticket.tier().requires_review() {
-                3
-            } else {
-                DEFAULT_REPAIR_LIMIT
-            },
-        ));
+    let limit = ticket.tier().repair_limit();
     if attempts >= limit {
         return escalate(
             state,

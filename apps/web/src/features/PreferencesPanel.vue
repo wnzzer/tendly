@@ -166,7 +166,7 @@ async function update(provider: PreferenceProvider, field: "effort" | "permissio
 }
 /** Off is stored as `false`; on is the default, so it is stored as nothing. */
 async function setSwitch(
-  key: "agent_tools" | "resource_monitoring" | "cross_review" | "automatic_review_repair" | "auto_deliver_low_risk",
+  key: "agent_tools" | "resource_monitoring" | "cross_review" | "auto_deliver_low_risk",
   on: boolean,
 ) {
   const next: Preferences = JSON.parse(JSON.stringify(preferences.value));
@@ -175,18 +175,6 @@ async function setSwitch(
   saving.value = true;
   try {
     await savePreferences(next);
-    showToast(t("Saved"), { duration: 2000 });
-  } catch (cause) {
-    error.value = errorMessage(cause);
-  } finally {
-    saving.value = false;
-  }
-}
-async function setRepairLimit(value: number) {
-  if (!Number.isInteger(value) || value < 0 || value > 255) return;
-  saving.value = true;
-  try {
-    await savePreferences({ ...preferences.value, review_repair_limit: value });
     showToast(t("Saved"), { duration: 2000 });
   } catch (cause) {
     error.value = errorMessage(cause);
@@ -734,34 +722,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
             :disabled="saving"
             :aria-label="t('Deliver low-risk tickets automatically')"
             @change="setSwitch('auto_deliver_low_risk', ($event.target as HTMLInputElement).checked)"
-          />
-        </label>
-        <label class="preference-row">
-          <span>
-            <strong>{{ t("Automatically fix review blockers") }}</strong>
-            <small>{{ t("Send blocking issues to the original worker for repair and another review.") }}</small>
-          </span>
-          <input
-            type="checkbox"
-            class="preference-switch"
-            role="switch"
-            :checked="preferences.automatic_review_repair !== false"
-            :disabled="saving"
-            @change="setSwitch('automatic_review_repair', ($event.target as HTMLInputElement).checked)"
-          />
-        </label>
-        <label v-if="preferences.automatic_review_repair !== false" class="preference-row">
-          <span
-            ><strong>{{ t("Automatic repair limit") }}</strong></span
-          >
-          <input
-            type="number"
-            min="0"
-            max="255"
-            step="1"
-            :value="preferences.review_repair_limit ?? 2"
-            :disabled="saving"
-            @change="setRepairLimit(($event.target as HTMLInputElement).valueAsNumber)"
           />
         </label>
         <template v-if="backendCapabilities.resourceMonitoring">

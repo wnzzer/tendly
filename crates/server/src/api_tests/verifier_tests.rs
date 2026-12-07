@@ -362,12 +362,8 @@ async fn a_review_runs_on_another_client_and_a_failed_command_goes_to_the_brain(
     assert_eq!(view["tickets"][0]["acceptance"][1]["met"], false);
     assert_eq!(view["tickets"][0]["acceptance"][1]["status"], "failed");
 
-    // With automatic repair disabled, a blocking verdict goes to the brain.
-    let mut preferences = crate::preferences::load(&f.state).await.unwrap();
-    preferences.automatic_review_repair = Some(false);
-    crate::preferences::save(&f.state, &preferences)
-        .await
-        .unwrap();
+    // With no worker left to repair it, a blocking verdict goes to the brain.
+    f.state.chats.stop(worker).await.unwrap();
     // Blocking: the condition fails with the issues, and the brain and the
     // person hear of it.
     let blocking = agent_call(

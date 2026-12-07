@@ -32,8 +32,6 @@ export type Preferences = Record<AgentProviderKind, ProviderPreference> & {
   hidden_account_quotas?: string[];
   agent_tools?: boolean;
   cross_review?: boolean;
-  automatic_review_repair?: boolean;
-  review_repair_limit?: number;
   /** R0/R1 tickets deliver themselves once every automated condition passes. Absent means on. */
   auto_deliver_low_risk?: boolean;
   resource_monitoring?: boolean;

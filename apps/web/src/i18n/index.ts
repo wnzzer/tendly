@@ -3268,10 +3268,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Review round {round}": "复审第 {round} 轮",
   "Repair {round}": "修复第 {round} 轮",
   "Non-blocking suggestions": "非阻塞建议",
-  "Automatically fix review blockers": "自动修复复审阻塞",
-  "Send blocking issues to the original worker for repair and another review.":
-    "将阻塞项发回原执行者，修复后再次复审。",
-  "Automatic repair limit": "自动修复轮次上限",
   "Follow-up to {ticket}": "原工单 {ticket}",
   "{key} follow-up fix drafted": "{key} 跟进修复单已起草",
   "Acceptance not passed: {labels}": "验收未通过：{labels}",

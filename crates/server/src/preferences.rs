@@ -47,9 +47,11 @@ pub struct Preferences {
     /// Automatically add cross-review when planning a code ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_review: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Retired: automatic review repair is always on, with a limit set by
+    /// the ticket's tier. Still read, so a document written before parses.
+    #[serde(default, skip_serializing)]
     pub automatic_review_repair: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub review_repair_limit: Option<u8>,
     /// R0/R1 tickets deliver themselves once every command, file and review
     /// condition passes. On unless turned off.

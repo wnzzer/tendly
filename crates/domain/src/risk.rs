@@ -71,8 +71,8 @@ impl RiskTier {
     }
 
     /// Respect the person's limit within the tier's maximum.
-    pub fn repair_limit(self, preference: u8) -> u8 {
-        preference.min(if self.requires_review() { 3 } else { 2 })
+    pub fn repair_limit(self) -> u8 {
+        if self.requires_review() { 3 } else { 2 }
     }
 
     /// What "accept anyway" needs at this tier.
@@ -523,9 +523,9 @@ mod tests {
     fn gates_follow_the_tier() {
         assert!(RiskTier::R1.delivers_itself() && !RiskTier::R2.delivers_itself());
         assert!(RiskTier::R2.requires_review() && !RiskTier::R1.requires_review());
-        assert_eq!(RiskTier::R1.repair_limit(2), 2);
-        assert_eq!(RiskTier::R2.repair_limit(2), 2);
-        assert_eq!(RiskTier::R3.repair_limit(5), 3);
+        assert_eq!(RiskTier::R1.repair_limit(), 2);
+        assert_eq!(RiskTier::R2.repair_limit(), 3);
+        assert_eq!(RiskTier::R3.repair_limit(), 3);
         assert_eq!(RiskTier::R1.force(), ForcePolicy::Allowed);
         assert_eq!(RiskTier::R2.force(), ForcePolicy::NeedsReason);
         assert_eq!(RiskTier::R3.force(), ForcePolicy::EmergencyOnly);
