@@ -65,6 +65,12 @@ async function canvasPage(providers = ['claude_code']) {
   await page.locator('[data-pane-id="p0"]').waitFor();
   return { page, workspace, sessions };
 }
+/** The page with no conversation open: settings need none. */
+async function bare() {
+  const page = await browser.newPage();
+  await page.goto(gateway.base);
+  return page;
+}
 async function prefix(page, key) {
   await page.keyboard.press('Control+b');
   await page.locator('.prefix-hint').waitFor();
@@ -271,6 +277,41 @@ test('a profile is created from the form: its key is stored, its models are read
   assert.ok(!JSON.stringify(saved).includes('sk-e2e-key'), 'the key itself never comes back');
   assert.equal(await form.locator('.profile-save-state').innerText(), '修改会自动保存', 'it opens for editing');
   assert.deepEqual(browser.errors, []);
+});
+
+test('a Claude Code profile sets its context cap in the form: default, a number, or no limit', async () => {
+  const name = unique('Capped');
+  const profile = await browser.api('/endpoint-profiles', profileInput({ name }));
+  const page = await bare();
+  await openSettings(page, '端点配置');
+  await page.locator('.profile-card', { hasText: name }).click();
+  const form = page.locator('form.profile-form');
+  const mode = form.getByTestId('context-cap-mode');
+  const stored = async () => (await browser.api('/endpoint-profiles')).find(item => item.id === profile.id).context_cap ?? null;
+  assert.equal(await mode.inputValue(), 'default');
+  await mode.selectOption('custom');
+  const value = form.getByTestId('context-cap-value');
+  assert.equal(await value.inputValue(), '400000', 'custom starts from the default');
+  await value.fill('250000'); await value.press('Tab');
+  await until(async () => (await stored()) === 250000, 5000, 'number saved').catch(async error => { throw Error(error.message + ' / ' + await form.locator('.profile-save-state').innerText() + ' / stored ' + await stored()); });
+  await mode.selectOption('none');
+  await until(async () => (await stored()) === 0, 5000, 'no limit saved');
+  await mode.scrollIntoViewIfNeeded();
+  if (process.env.TENDLY_E2E_SHOT) await page.screenshot({ path: process.env.TENDLY_E2E_SHOT });
+  await mode.selectOption('default');
+  await until(async () => (await stored()) === null, 5000, 'default restored');
+  assert.deepEqual(pageErrors(), []);
+});
+
+// Other clients have no such setting: the row is not there.
+test('a client without a context cap does not show the field', async () => {
+  const name = unique('Codex plain');
+  await browser.api('/endpoint-profiles', { name, provider: 'codex', permission_mode: 'native' });
+  const page = await bare();
+  await openSettings(page, '端点配置');
+  await page.locator('.profile-card', { hasText: name }).click();
+  await page.locator('form.profile-form').locator('.setting-row', { hasText: '权限' }).first().waitFor();
+  assert.equal(await page.getByTestId('context-cap-mode').count(), 0);
 });
 
 test('an existing profile saves as it is edited, refuses an empty name, checks its model and can be deleted', async () => {

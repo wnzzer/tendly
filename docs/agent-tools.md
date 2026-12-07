@@ -27,7 +27,7 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 | --- | --- | --- |
 | `tendly_status` | Which session, workspace, directory, branch and endpoint is calling, and how many other sessions share that directory (the three most recent are named; `include_sessions: true` names them all) | — |
 | `tendly_list` | Workspaces, sessions (metadata only, one page of 20 at a time with filters and a cursor), endpoint profiles (whether a key is set, never the key; each with its last balance reading and an official account's last quota), installed clients | — |
-| `tendly_endpoint` | Create, change, delete, test, or import a host configuration as an endpoint profile | Yes, except `test` |
+| `tendly_endpoint` | Create, change, delete, test, or import a host configuration as an endpoint profile (model, effort, `context_cap` for Claude Code, proxy, permission mode) | Yes, except `test` |
 | `tendly_preferences` | New-session defaults per client: endpoint, effort, permission; the interface and terminal theme | Only a switch to running tools without asking |
 | `tendly_workspace` | Add a directory as a workspace | — |
 | `tendly_spawn` | Start a Claude Code, Codex, Pi or Gemini session with a first message, optionally as an isolated task | The first time per session |

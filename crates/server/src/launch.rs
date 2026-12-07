@@ -130,6 +130,18 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
             main_context,
         },
     )?;
+    if session.provider == ProviderKind::ClaudeCode {
+        let cap = session
+            .endpoint_snapshot
+            .as_ref()
+            .and_then(|profile| profile.context_cap);
+        crate::model_limits::apply_claude_cap(
+            &mut spec,
+            &state.state_dir,
+            main_model.as_deref(),
+            cap,
+        );
+    }
     if let Some(target) = default_target
         && spec
             .env

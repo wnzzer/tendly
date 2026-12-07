@@ -74,6 +74,9 @@ impl ClientAdapter for ClaudeCode {
     fn effort_args(&self, effort: &str) -> Vec<String> {
         vec!["--effort".into(), effort.to_owned()]
     }
+    fn context_cap_default(&self) -> Option<u64> {
+        Some(crate::model_limits::DEFAULT_CLAUDE_CAP)
+    }
     fn plan_mode(&self) -> bool {
         true
     }

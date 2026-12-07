@@ -468,6 +468,10 @@ pub struct EndpointProfile {
     /// reports the selected model supports that level.
     #[serde(default)]
     pub effort: Option<String>,
+    /// How many tokens of context a Claude Code session on this endpoint
+    /// grows to before it compacts. Absent is the client's default (400k).
+    #[serde(default)]
+    pub context_cap: Option<u64>,
     #[serde(default)]
     pub model_aliases: std::collections::BTreeMap<String, String>,
     /// The endpoint models a session's menu offers, chosen from what the
