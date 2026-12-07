@@ -3489,6 +3489,26 @@ export const zhCN: Readonly<Record<string, string>> = {
   published: "公布值",
   client: "客户端",
   "({source})": "（{source}）",
+  // Restarting a session on its endpoint's current settings (session-restart.ts).
+  "Restart (apply latest endpoint settings)": "重启（套用最新端点配置）",
+  "Restart after this turn (apply latest endpoint settings)": "本轮结束后重启（套用最新端点配置）",
+  "Restart now (interrupts this turn)": "立即重启（打断当前轮）",
+  "Ends the client and starts it again on the endpoint's current settings; the conversation continues":
+    "结束客户端进程，再按端点当前配置重新拉起；对话历史接续",
+  "Endpoint settings changed; they take effect after a restart": "端点配置已变更，重启后生效",
+  "Restart after this turn": "本轮结束后重启",
+  "Restarts on the latest endpoint settings when this turn ends": "本轮结束后将按最新端点配置重启",
+  "Cancel restart": "取消重启",
+  "Restarted on the latest endpoint settings": "已按最新端点配置重启",
+  "The agent restarted its session on the latest endpoint settings": "agent 已按最新端点配置重启自己的会话",
+  "Restarted by the agent that started it, on the latest endpoint settings": "启动它的 agent 已按最新端点配置将其重启",
+  "Changed: {changes}": "变更：{changes}",
+  "The conversation continues.": "对话继续。",
+  "environment variables": "环境变量",
+  "context window": "上下文窗口",
+  proxy: "代理",
+  "endpoint address or key": "端点地址或密钥",
+  ", ": "、",
 };
 
 export function normalizeLocale(value: unknown): Locale {

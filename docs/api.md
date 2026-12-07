@@ -26,6 +26,9 @@ POST /api/sessions/:id/keep
 PATCH /api/sessions/:id/environment {environment}
 POST /api/sessions/:id/start
 POST /api/sessions/:id/stop
+GET  /api/sessions/:id/restart             -> {running,busy,pending,supported,reason,changes}
+POST /api/sessions/:id/restart {immediate?} -> {restart:"done"|"queued",changes?,message}
+DELETE /api/sessions/:id/restart           (drop a restart waiting for its turn)
 POST /api/sessions/:id/launch-plan?force=true   (tendly resume; this machine only)
 POST /api/sessions/:id/message {content}
 WS   /api/sessions/:id/pty/ws?cols=120&rows=40
@@ -154,6 +157,8 @@ A native client does not exit when its turn ends, so helpers whose work is over 
 `message` requires a UUID `id` and 1–32768 bytes of nonblank text without NUL. It returns **202 Accepted**, not a guarantee that a model completed or even received the request. The UUID/content-hash receipt and user event are committed atomically before dispatch. An identical retry returns 202 without re-dispatch, including after restart or configuration switch; the same ID with different text returns 409. Dispatch failures remain visible and never cause automatic input replay. A caller must inspect the outcome before explicitly submitting different work with a new UUID. Only one active turn is allowed.
 
 Message, interruption and approval acknowledgements have a JSON body: `{accepted:true,id:string|null,duplicate:boolean}`. A message receipt uses its submitted UUID, so a manual retry can confirm an already-accepted message even after its display event was trimmed. It does not claim model success. The Web client also pins `configuration_revision` on each send/retry; a stale revision returns 409 before a new dispatch, preventing another window's configuration change from redirecting an old draft. Already-accepted identical receipts remain acknowledgeable without dispatch regardless of the current revision. API clients should send the revision from the session record as well.
+
+`restart` ends a chat session's client and starts it again on its endpoint's current configuration, continuing the same native conversation (the client's resume ID). It pins the endpoint as it is now -- environment, proxy, address, key, permission mode, and the context window set for it -- while the session keeps its own model, reasoning depth and the environment values it set over the endpoint's. While a turn runs it waits for the turn to end (`queued`); `immediate` cuts the turn instead. It is refused (409), never replaced by a fresh conversation, when the conversation cannot be continued: a terminal session, a conversation whose client never named its native session, or an endpoint that now points at another client home. `GET` lists what a restart would change for a running client (`environment`, `proxy`, `endpoint`, `context_window`); the session header shows it as "endpoint settings changed, restart to apply". The conversation records a `restarted` event.
 
 `interrupt` returns 202 and forwards a native turn interruption; it is not session shutdown or a pause/resume implementation. To terminate the supervised process, use the separately confirmed session end action (`POST /sessions/:id/stop`).
 

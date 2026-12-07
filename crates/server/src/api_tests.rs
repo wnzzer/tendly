@@ -17,6 +17,7 @@ mod orchestrator_tests;
 mod peer_tests;
 mod profile_tests;
 mod pty_tests;
+mod restart_tests;
 mod session_tests;
 mod task_tests;
 mod verifier_tests;

@@ -31,7 +31,7 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 | `tendly_preferences` | New-session defaults per client: endpoint, effort, permission; the interface and terminal theme | Only a switch to running tools without asking |
 | `tendly_workspace` | Add a directory as a workspace | — |
 | `tendly_spawn` | Start a Claude Code, Codex, Pi or Gemini session with a first message, optionally as an isolated task | The first time per session |
-| `tendly_session` | Follow sessions it started (`list`, `result`, `wait`, `message`); rename or keep its own | — |
+| `tendly_session` | Follow sessions it started (`list`, `result`, `wait`, `message`); rename or keep its own; `restart` one it started (or its ticket's worker) or itself on the endpoint's current configuration | — |
 | `tendly_show` | Open a file at a line, the Git changes, or a session in your window | — |
 | `tendly_usage` | The quota its official account last reported | — |
 | `tendly_canvas` | List the tabs on the canvas; close some or all | Only when it would discard a temporary session still working |
@@ -205,6 +205,8 @@ See [Configuration](configuration.md#managing-an-endpoint) for the window's side
 `tendly_ticket` with `action: "get"` and a `requirement_id` or `ticket_id` returns summaries. Task text and acceptance output show up to 200 characters and their original character counts. Acceptance includes status and the reviewer's conclusion when available. Default list and get responses fit within 12,000 bytes of JSON. Use `next` for omitted rows.
 
 Request the full stored text for one ticket with `{"action":"get","ticket_id":"…","fields":["task","acceptance_output","report"]}`. Select only the fields needed. `report` returns the ticket's latest report, `acceptance` returns the full conditions and triage records, and `details` returns the ticket record. For requirement-level acceptance, output or details, pass `requirement_id` without `ticket_id`. Explicit full-field responses can exceed the default budget.
+
+`tendly_session` with `action: "restart"` ends a session's client and starts it again on its endpoint's current configuration (environment, proxy, context window; the session's model and depth stay), continuing the same conversation. With `id` it restarts a session the caller started, or the current worker of a ticket it owns: after the running turn by default, or at once with `immediate: true`, which cuts that turn. Without `id` (or with its own) it restarts the caller itself, always after the caller's current turn ends, since ending its client mid-call would cut off the answer; it returns `restart: "queued"` saying so, and `immediate` is refused. A restarted session asked for by an agent gets a short `[Tendly] This session was restarted…` message that starts its next turn. A conversation that cannot be continued is refused, never restarted fresh.
 
 `tendly_session` with `action: "result"`, `"wait"` or `"message"` accepts a session ID or a locally owned ticket ID. A ticket ID follows its current worker. An explicit session ID can follow a previous worker. The response links the session, ticket and requirement, including the previous or next session when applicable. `result` and `wait` return a bounded `last_reply`. When clipped, pass the returned `last_reply_full` arguments to `tendly_session` to read the full reply.
 

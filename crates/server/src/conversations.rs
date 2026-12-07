@@ -39,6 +39,7 @@ mod agent_queue;
 mod commands;
 mod events;
 mod history;
+mod restart;
 pub(crate) mod routing;
 mod socket;
 mod supervisor;
@@ -49,6 +50,9 @@ pub(crate) use agent_queue::{agent_message, drain_agent_queue, has_pending as ha
 pub use commands::*;
 pub(crate) use events::*;
 pub use history::*;
+pub(crate) use restart::{
+    Requester as RestartRequester, request as request_restart, run_due as run_due_restarts,
+};
 pub use supervisor::*;
 
 #[derive(Clone, Default)]
@@ -64,6 +68,8 @@ pub struct ChatManager {
     /// When a start was last refused because the limit was reached; cleared
     /// by the next start the limit lets through. What the panel warns about.
     refused: Arc<Mutex<Option<Instant>>>,
+    /// Restarts waiting for their session's turn to end (restart.rs).
+    restarts: Arc<Mutex<HashMap<SessionId, restart::Pending>>>,
 }
 /// How long stopping a conversation waits for it to end. Its supervisor may
 /// still be starting the client (an in-process adapter allows 5 s for that)
@@ -187,6 +193,9 @@ pub struct ChatRuntime {
     /// When it was registered. The evidence for the one case liveness cannot
     /// answer: nothing was ever recorded for it.
     registered: Instant,
+    /// The context window (and Claude Code's compaction window) it was
+    /// launched with, to tell when the endpoint's setting has moved since.
+    launch_window: Mutex<Option<restart::Window>>,
 }
 impl ChatRuntime {
     /// Whether this conversation holds one of the limit's places: it is meant
@@ -473,6 +482,7 @@ pub fn routes() -> Router<AppState> {
         .merge(history::routes())
         .merge(commands::routes())
         .merge(socket::routes())
+        .merge(restart::routes())
 }
 
 #[cfg(test)]
@@ -520,6 +530,7 @@ impl ChatRuntime {
             worker: Mutex::default(),
             supervisor: Mutex::default(),
             registered: Instant::now(),
+            launch_window: Mutex::default(),
         }
     }
     pub(crate) fn for_endpoint_test(

@@ -502,6 +502,32 @@ impl Store {
         )? == 1)
     }
 
+    /// Pin the endpoint's current configuration for a session's next launch,
+    /// keeping its native conversation, home and configuration revision so
+    /// that launch resumes the same conversation. Only for a stopped or failed
+    /// session: a running client keeps the configuration it was started with.
+    pub fn refresh_session_endpoint(
+        &self,
+        id: SessionId,
+        snapshot: &tendly_domain::EndpointProfile,
+        environment: &EnvironmentOverrides,
+    ) -> Result<bool> {
+        tendly_domain::validate_environment(environment)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let encoded_snapshot = serde_json::to_string(snapshot).map_err(conversion_error)?;
+        let encoded_environment = serde_json::to_string(environment).map_err(conversion_error)?;
+        Ok(self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE sessions SET endpoint_snapshot=?1,environment=?2,updated_at=?3 WHERE id=?4 AND endpoint_profile_id=?5 AND status IN ('stopped','failed')",
+            params![
+                encoded_snapshot,
+                encoded_environment,
+                Utc::now().to_rfc3339(),
+                id.to_string(),
+                snapshot.id.to_string()
+            ],
+        )? == 1)
+    }
+
     pub fn set_session_status(&self, id: SessionId, status: SessionStatus) -> Result<bool> {
         self.set_session_result(id, status, None)
     }

@@ -101,7 +101,10 @@ export type ChatEvent = { seq?: number } & (
   | { type: "error"; message: string }
   | { type: "exit" }
   | { type: "cleared" }
+  /** Tendly restarted the client on its endpoint's current configuration; the conversation goes on. */
+  | { type: "restarted"; by?: RestartedBy; changes?: string[] }
 );
+export type RestartedBy = "person" | "agent" | "self";
 /** `after` marks a resumed greeting: `events` holds only what follows that sequence and adds to the view. */
 export interface ConversationSnapshot {
   mode?: "structured" | "pty";
@@ -144,6 +147,7 @@ export type ChatItem =
     }
   | { type: "configuration"; id: string; profile_name?: string; text: string }
   | SetupEvent
+  | { type: "restarted"; id: string; by: RestartedBy; changes: string[] }
   | { type: "error"; id: string; text: string };
 
 /** A new worktree being prepared (`worktree_setup.rs`): reported running, then again under the same id when it is done, with the end of what it printed. */
@@ -433,6 +437,13 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
       usage = {};
     } else if (event.type === "error")
       items.push({ type: "error", id: "error:" + (event.seq ?? items.length), text: event.message });
+    else if (event.type === "restarted")
+      items.push({
+        type: "restarted",
+        id: "restarted:" + (event.seq ?? items.length),
+        by: event.by ?? "person",
+        changes: event.changes ?? [],
+      });
     // Running, then done: the same card, in the place it first took.
     else if (event.type === "setup") {
       const key = "setup:" + event.id,
@@ -695,6 +706,12 @@ export function isChatEvent(value: unknown): value is ChatEvent {
       );
     case "error":
       return text("message");
+    case "restarted":
+      return (
+        (v.by === undefined || ["person", "agent", "self"].includes(String(v.by))) &&
+        (v.changes === undefined ||
+          (Array.isArray(v.changes) && v.changes.length <= 16 && v.changes.every(change => typeof change === "string")))
+      );
     // Earlier cross-client handoffs stored their boundary without a name; those are still read.
     case "configuration":
       return text("id") && (v.profile_name === undefined || text("profile_name")) && text("text");

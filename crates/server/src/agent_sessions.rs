@@ -80,11 +80,12 @@ pub fn tools() -> Vec<Value> {
         ),
         crate::agent::tool(
             "tendly_session",
-            "Follow the sessions you started (list, result, wait until its turn ends, message it), or manage your own session (rename, keep). Result and wait return a bounded last_reply by default. Set full_reply: true to read it in full. For a local ticket, pass its ticket id to result, wait or message to target its current worker. You cannot read sessions you did not start.",
+            "Follow the sessions you started (list, result, wait until its turn ends, message it), or manage your own session (rename, keep). Result and wait return a bounded last_reply by default. Set full_reply: true to read it in full. For a local ticket, pass its ticket id to result, wait or message to target its current worker. You cannot read sessions you did not start. restart ends a session's client and starts it again on its endpoint's current configuration (environment, proxy, context window; its model and depth stay), continuing the same conversation: a session you started or a ticket's worker (id), or your own session (no id). By default it waits for the session's turn to end; immediate cuts that turn. Your own session always restarts after your current turn ends, and then gets a short notice to carry on.",
             object(
                 json!({
-                    "action": { "type": "string", "enum": ["list", "result", "wait", "message", "rename", "keep"] },
-                    "id": { "type": "string", "description": "A session you started or a local ticket you own, for result, wait and message." },
+                    "action": { "type": "string", "enum": ["list", "result", "wait", "message", "rename", "keep", "restart"] },
+                    "id": { "type": "string", "description": "A session you started or a local ticket you own, for result, wait, message and restart. Leave it out of restart to restart your own session." },
+                    "immediate": { "type": "boolean", "description": "For restart of a session you started: restart now, cutting its current turn. Default false: after the turn ends. Not for your own session." },
                     "full_reply": { "type": "boolean", "description": "For result or wait: return the entire last_reply." },
                     "seconds": { "type": "integer", "minimum": 1, "maximum": LONGEST_WAIT, "description": "For wait. Default 60." },
                     "text": { "type": "string", "description": "For message." },
@@ -773,10 +774,41 @@ pub async fn session(
             db(state, move |s| s.keep_session(id)).await?;
             Ok(json!({ "kept": true }))
         }
+        Some("restart") => restart(state, &me, arguments).await,
         _ => Err(ApiError::bad(
-            "action must be list, result, wait, message, rename or keep",
+            "action must be list, result, wait, message, rename, keep or restart",
         )),
     }
+}
+
+/// `restart`: the caller's own session (no id, or its own id), after its
+/// turn; or a session it started, or its ticket's worker.
+async fn restart(state: &AppState, me: &Session, arguments: &Value) -> Result<Value, ApiError> {
+    let immediate = match arguments.get("immediate") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(immediate)) => *immediate,
+        Some(_) => return Err(ApiError::bad("immediate must be true or false")),
+    };
+    let id = match arguments.get("id").or_else(|| arguments.get("session_id")) {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(session_id(arguments)?),
+    };
+    let (target, by) = match id {
+        None => (me.id, crate::conversations::RestartRequester::Itself),
+        Some(id) if id == me.id => (me.id, crate::conversations::RestartRequester::Itself),
+        Some(id) => {
+            let (target, _) = follow_target(state, me.id, id).await?;
+            (target.id, crate::conversations::RestartRequester::Agent)
+        }
+    };
+    if immediate && by == crate::conversations::RestartRequester::Itself {
+        return Err(ApiError::bad(
+            "Your own session restarts only after your current turn ends; leave out immediate",
+        ));
+    }
+    let mut result = crate::conversations::request_restart(state, target, by, immediate).await?;
+    result["id"] = json!(target);
+    Ok(result)
 }
 
 fn message_target(value: &Value) -> Result<Ref, ApiError> {

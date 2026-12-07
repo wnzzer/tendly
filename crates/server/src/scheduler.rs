@@ -484,6 +484,9 @@ pub async fn pass(state: &AppState) -> Duration {
     if !dispatch_paused(state) {
         forget_held_starts();
     }
+    // Before queued messages: one waiting for the same turn to end reaches
+    // the restarted client.
+    crate::conversations::run_due_restarts(state).await;
     crate::conversations::drain_agent_queue(state).await;
     crate::idle_stop::sweep_due(state).await;
     if let Err(error) = crate::stall::sweep(state).await {
