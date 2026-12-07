@@ -41,6 +41,7 @@ impl Fixture {
             activity: crate::activity::Activity::default(),
             setups: crate::worktree_setup::Setups::default(),
             metrics: None,
+            unreported_escalation: Arc::new(false.into()),
         };
         Self { state, root }
     }

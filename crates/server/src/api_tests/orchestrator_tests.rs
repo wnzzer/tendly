@@ -2628,6 +2628,70 @@ async fn ready_reports_inside_the_idle_window_send_together() {
     f.state.chats.shutdown().await;
 }
 
+/// A worker that ends its turns without ever calling tendly_report: reminded
+/// once (with its last reply), then held up as unreported, the brain woken
+/// with that reply, and the person adopts it as the delivery report.
+#[tokio::test]
+async fn a_worker_that_never_reports_is_reminded_then_held_up_and_its_reply_can_be_adopted() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    f.state
+        .unreported_escalation
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut plan = ticket(&f, "A", &[], "conclusion");
+    plan["fallback_endpoints"] = json!([]);
+    let (requirement, _) = approved(&f, &token, json!([plan])).await;
+
+    let view = wait_stalled(&f, &requirement, 0).await;
+    let a = &view["tickets"][0];
+    assert_eq!(a["stage"], "running", "{a}");
+    assert_eq!(a["stall"]["kind"], "unreported", "{a}");
+    assert!(
+        a["stall"]["reason"].as_str().unwrap().contains("未汇报"),
+        "{a}"
+    );
+    assert_eq!(a["last_report"]["state"], "blocked");
+    let worker: Uuid = a["session_id"].as_str().unwrap().parse().unwrap();
+    // It was reminded once, then its next turn ended silent again.
+    let events = f.state.store.conversation(worker).unwrap().events;
+    let reminders = events
+        .iter()
+        .filter(|e| {
+            e["role"] == "user"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with(crate::agent_roles::REMINDER))
+        })
+        .count();
+    assert_eq!(reminders, 1, "{events:?}");
+    wait_told(&f, brain, "tendly_report").await;
+    assert!(brain_told(&f, brain, "adopt_report"));
+
+    // The person adopts its last reply: a ready report, the stall is gone.
+    let id = a["id"].as_str().unwrap().to_owned();
+    let (status, view) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{id}/adopt-report"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let a = &view["tickets"][0];
+    assert!(a["stall"].is_null(), "{a}");
+    assert_eq!(a["last_report"]["state"], "ready", "{a}");
+    assert_ne!(a["stage"], "running", "{a}");
+    // Nothing left to adopt.
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{id}/adopt-report"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_worker_out_of_quota_holds_up_its_ticket_and_endpoint_and_a_restart_goes_on_in_its_worktree()
  {

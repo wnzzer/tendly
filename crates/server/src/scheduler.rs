@@ -1535,7 +1535,11 @@ pub fn reports_message_with_failures(
                 ReportState::Blocked | ReportState::Failed
             )
         {
-            line.push_str("\n  To go on elsewhere: tendly_ticket restart with another provider or endpoint_id keeps its worktree.");
+            if item.report.summary.contains(crate::stall::UNREPORTED_MARK) {
+                line.push_str("\n  Its worker ended its turns without calling tendly_report; the report's detail has its last reply. If that is the result: tendly_ticket adopt_report with this ticket_id files it as the ready report. Otherwise message the worker to report, or tendly_ticket restart.");
+            } else {
+                line.push_str("\n  To go on elsewhere: tendly_ticket restart with another provider or endpoint_id keeps its worktree.");
+            }
         }
         if !item.superseded && item.report.state == ReportState::Ready {
             for notice in notices {

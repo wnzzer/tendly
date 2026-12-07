@@ -1521,7 +1521,9 @@ async fn a_worker_whose_turn_ends_without_a_report_is_asked_once() {
             .filter(|e| {
                 e["type"] == "message"
                     && e["role"] == "user"
-                    && e["text"] == crate::agent_roles::REMINDER
+                    && e["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with(crate::agent_roles::REMINDER))
             })
             .count()
     };

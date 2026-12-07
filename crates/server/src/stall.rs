@@ -111,7 +111,7 @@ pub fn diagnose(status: &str, errors: &[String], reply: Option<&str>) -> Option<
 
 /// The errors and the last reply of a session's latest turn, from its
 /// stored conversation.
-async fn last_turn(
+pub(crate) async fn last_turn(
     state: &AppState,
     session: SessionId,
 ) -> Result<(Vec<String>, Option<String>), ApiError> {
@@ -418,6 +418,7 @@ async fn stalled_missing_session(
         resets_at: None,
         since: now,
         pending_failover: false,
+        candidate: None,
     };
     let (saved, requirement) = {
         let _change = CHANGES.lock().await;
@@ -485,6 +486,9 @@ fn reason(kind: StallKind, name: &str, resets_in: Option<chrono::Duration>, said
         (StallKind::Failed, _) => format!("{name} 回合失败：{}", first_line(said)),
         (StallKind::Exited, _) => format!("{name} 进程已退出：{}", first_line(said)),
         (StallKind::NoProgress, _) => said.to_owned(),
+        (StallKind::Unreported, _) => {
+            format!("{name} {UNREPORTED_MARK}：提醒后仍没有调用 tendly_report")
+        }
     }
 }
 
@@ -523,6 +527,83 @@ pub async fn stalled(
     session: SessionId,
     diagnosis: Diagnosis,
 ) -> Result<bool, ApiError> {
+    stalled_with(state, session, diagnosis, None).await
+}
+
+/// A worker that ended its turns without a report, even after a reminder:
+/// the ticket is held up as `unreported`, and the brain is woken with the
+/// worker's reply as a candidate report. Whether it was held up now.
+pub async fn unreported(
+    state: &AppState,
+    session: SessionId,
+    reply: &str,
+) -> Result<bool, ApiError> {
+    let said = if reply.trim().is_empty() {
+        "The worker's last turn had no reply.".to_owned()
+    } else {
+        clip(reply)
+    };
+    let candidate = Some(
+        reply
+            .trim()
+            .chars()
+            .take(CANDIDATE_LIMIT)
+            .collect::<String>(),
+    )
+    .filter(|text| !text.is_empty());
+    let diagnosis = Diagnosis {
+        kind: StallKind::Unreported,
+        said,
+        resets_in: None,
+    };
+    stalled_with(state, session, diagnosis, candidate).await
+}
+
+/// Adopt the last reply of an `unreported` worker as its delivery report: the
+/// report is filed as the worker's own `ready`, so review and delivery go on
+/// as if it had reported. `by` is `brain` or `person`.
+pub async fn adopt_unreported(
+    state: &AppState,
+    ticket_id: tendly_domain::TicketId,
+    by: &str,
+) -> Result<Value, ApiError> {
+    let ticket = crate::orchestrator::ticket_record(state, ticket_id).await?;
+    let stall = ticket
+        .stall
+        .as_ref()
+        .filter(|stall| ticket.stage == TicketStage::Running && stall.kind == StallKind::Unreported)
+        .ok_or_else(|| ApiError::conflict("That ticket has no unreported worker to adopt"))?;
+    let reply = stall
+        .candidate
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| ApiError::conflict("The worker left no reply to adopt"))?;
+    let session = stall.session_id;
+    let summary = format!("采纳 worker 最后回复为交付汇报：{}", first_line(reply));
+    let detail = format!(
+        "Adopted by {by} from the worker's last reply; the worker did not call tendly_report.\n---\n{reply}"
+    );
+    let arguments = serde_json::json!({
+        "state": "ready",
+        "summary": summary,
+        "detail": detail.chars().take(19_900).collect::<String>(),
+    });
+    crate::agent_roles::report(state, crate::agent::Caller::Session(session), &arguments).await?;
+    Ok(serde_json::json!({ "adopted": ticket_id, "stage": "review" }))
+}
+
+/// What the reason of an `unreported` stall says, to recognise it in a report.
+pub const UNREPORTED_MARK: &str = "已空闲但未汇报";
+
+/// How much of a worker's reply is kept as a candidate report.
+const CANDIDATE_LIMIT: usize = 15_000;
+
+async fn stalled_with(
+    state: &AppState,
+    session: SessionId,
+    diagnosis: Diagnosis,
+    candidate: Option<String>,
+) -> Result<bool, ApiError> {
     let Some(record) = db(state, move |store| store.get_session(session)).await? else {
         return Ok(false);
     };
@@ -552,6 +633,7 @@ pub async fn stalled(
         resets_at: diagnosis.resets_in.map(|left| now + left),
         since: now,
         pending_failover,
+        candidate,
     };
     if diagnosis.kind.holds_endpoint()
         && let Some(endpoint) = endpoint
@@ -594,6 +676,7 @@ pub(crate) async fn no_progress(
         resets_at: None,
         since: Utc::now(),
         pending_failover: true,
+        candidate: None,
     });
     current.updated_at = Utc::now();
     save_stall(state, current, "").await?;
@@ -608,10 +691,15 @@ async fn save_stall(
     let explanation = explanation.to_owned();
     db(state, move |store| {
         let report = ticket.stall.as_ref().filter(|stall| !stall.pending_failover);
-        let detail = report.map(|stall| format!(
+        let detail = report.map(|stall| if stall.kind == StallKind::Unreported {
+            format!(
+                "{STALL_DETAIL_PREFIX}The worker finished its turn and did not call tendly_report, even after a reminder (or it has no Tendly tools). Its last reply:\n---\n{}\n---\nIf that reply is the result, adopt it as the delivery report (tendly_ticket action adopt_report, or \"Adopt as report\" on the ticket); or message the worker so it reports; or restart the ticket.",
+                stall.candidate.as_deref().unwrap_or("(no reply)").chars().take(8000).collect::<String>()
+            )
+        } else { format!(
             "{STALL_DETAIL_PREFIX}The client said: {}\n{explanation}\nRestart the ticket on another client or endpoint (tendly_ticket restart), keeping its worktree; or wait and message the worker.",
             stall.detail.as_deref().unwrap_or(&stall.reason)
-        ));
+        )});
         store.save_worker_stall(&ticket, report.map(|stall| NewReport {
             state: ReportState::Blocked,
             summary: &stall.reason,

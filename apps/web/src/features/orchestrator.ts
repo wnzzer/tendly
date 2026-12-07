@@ -152,7 +152,7 @@ export const questionAnswered = (report: Report | null | undefined) =>
   report?.state === "waiting" && !!report.ask?.answer;
 
 /** What stopped a ticket's worker (see docs/super-agent.md, "Worker 中断"). */
-export type StallKind = "quota" | "rate_limit" | "auth" | "failed" | "exited" | "no_progress";
+export type StallKind = "quota" | "rate_limit" | "auth" | "failed" | "exited" | "no_progress" | "unreported";
 
 export interface StallRecovery {
   action: "resume_interrupted" | "interrupt_tool" | "restart" | "switch_endpoint";
@@ -720,6 +720,8 @@ export const emergencyRelease = (requirementId: string, reason: string, ticketId
   });
 /** A review failed on one endpoint: leave it out and send the review to another now. */
 export const switchReviewEndpoint = (id: string) => post(`/tickets/${encodeURIComponent(id)}/review/switch-endpoint`);
+/** Take the last reply of a worker that never reported as its delivery report. */
+export const adoptReport = (id: string) => post(`/tickets/${encodeURIComponent(id)}/adopt-report`);
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
 export const recheckRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/recheck`);
 export const cancelTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/cancel`);
@@ -920,6 +922,7 @@ export type RowActionId =
   | "conditions"
   | "force"
   | "recheck"
+  | "adopt"
   | "interrupt"
   | "cancel";
 /** One thing a row can do: an English label to translate. */
@@ -947,6 +950,7 @@ const ROW = {
   conditions: { id: "conditions", label: "View conditions" },
   force: { id: "force", label: "Accept anyway" },
   recheck: { id: "recheck", label: "Recheck" },
+  adopt: { id: "adopt", label: "Adopt as delivery report" },
   interrupt: { id: "interrupt", label: "Interrupt", danger: true },
   cancel: { id: "cancel", label: "Cancel ticket", danger: true },
 } as const satisfies Record<string, RowAction>;
@@ -982,6 +986,8 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
     case "reserve":
       return rows(swap, ...open, ROW.message);
     case "stuck":
+      // Idle after a reminder, never reported: its last reply may be the result.
+      if (ticket.stall?.kind === "unreported") return rows(ROW.adopt, ROW.message, ...open, swap);
       return ticket.stall?.kind === "exited"
         ? rows(ROW.restart, swap, ...open, ROW.message)
         : rows(swap, ...open, ROW.message);

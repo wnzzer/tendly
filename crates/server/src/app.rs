@@ -36,6 +36,10 @@ pub(super) struct AppState {
     pub(super) setups: worktree_setup::Setups,
     /// Resource history; absent when its database could not be opened.
     pub(super) metrics: Option<Arc<tendly_persistence::metrics::MetricsStore>>,
+    /// Whether a worker that still does not report after a reminder holds up
+    /// its ticket (crate::agent_roles). On in the product; the route-test
+    /// fixture turns it off for tests that keep a silent worker running.
+    pub(super) unreported_escalation: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug)]

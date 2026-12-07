@@ -111,6 +111,9 @@ impl Fixture {
             activity: activity::Activity::default(),
             setups: worktree_setup::Setups::default(),
             metrics: None,
+            // Most tests keep a silent worker running; the ones about
+            // unreported workers turn this on.
+            unreported_escalation: Arc::new(false.into()),
         };
         fs::create_dir_all(&state.state_dir).unwrap();
         Self { state, path }

@@ -414,6 +414,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         activity: activity::Activity::default(),
         setups: worktree_setup::Setups::default(),
         metrics: open_metrics(&database),
+        unreported_escalation: Arc::new(true.into()),
     };
     usage::warm(state.clone());
     model_catalog::warm(state.clone());
