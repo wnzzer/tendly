@@ -1441,6 +1441,104 @@ async fn failed_reviewer_backs_off_then_stays_pending_and_notifies_once_per_erro
     f.state.chats.shutdown().await;
 }
 
+/// A reviewer that ends its turns without ever giving a verdict is reminded
+/// once; if it still gives none, the round counts as failed (with why) and the
+/// review is run again on another endpoint, not left "under review" for good.
+#[tokio::test]
+async fn a_reviewer_that_never_gives_a_verdict_is_reminded_once_then_replaced() {
+    use tendly_domain::AcceptanceStatus;
+    let f = chat_fixture();
+    let (_, _, ticket, worker, _) =
+        started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
+    let id = ticket.parse().unwrap();
+    let (status, _) = call(
+        f.app(),
+        "PUT",
+        "/api/orchestrator/settings",
+        json!({ "slots": 4, "brain_window_ms": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reviewer = f.state.store.agent_children(worker).unwrap()[0];
+    let endpoint = f
+        .state
+        .store
+        .get_session(reviewer)
+        .unwrap()
+        .unwrap()
+        .endpoint_profile_id
+        .unwrap();
+    // The fixture's turn ends with no verdict: the first look asks for one.
+    wait_event(&f, reviewer, "turn", Some("completed")).await;
+    wait_reviewer_idle(&f, reviewer).await;
+    crate::verifier::retry_reviews(&f.state).await.unwrap();
+    let reminders = |f: &Fixture| {
+        f.state
+            .store
+            .conversation(reviewer)
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| {
+                e["role"] == "user"
+                    && e["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with(crate::verifier::VERDICT_REMINDER))
+            })
+            .count()
+    };
+    assert_eq!(reminders(&f), 1);
+    assert_eq!(
+        f.state.store.ticket(id).unwrap().unwrap().acceptance[0].status,
+        AcceptanceStatus::Running
+    );
+    // The reminder's turn ends without a verdict too.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let completed = f
+                .state
+                .store
+                .conversation(reviewer)
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e["type"] == "turn" && e["status"] == "completed")
+                .count();
+            if completed >= 2 && f.state.chats.get(reviewer).is_some_and(|c| c.idle()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the reminder's turn ends");
+    crate::verifier::retry_reviews(&f.state).await.unwrap();
+    assert_eq!(reminders(&f), 1, "asked once");
+    let current = f.state.store.ticket(id).unwrap().unwrap();
+    let retry = current.acceptance[0].review_retry.as_ref().unwrap();
+    let failed = &retry.endpoints[&endpoint];
+    assert_eq!(failed.failures, 1);
+    assert!(failed.last_error.contains("复审员未提交结论"), "{failed:?}");
+    assert_eq!(current.acceptance[0].status, AcceptanceStatus::Pending);
+    // After the usual retry delay it is reviewed again, by a new reviewer.
+    let mut row = current.clone();
+    row.acceptance[0].checked_at = Some(chrono::Utc::now() - chrono::TimeDelta::seconds(31));
+    row.acceptance[0]
+        .review_retry
+        .as_mut()
+        .unwrap()
+        .endpoints
+        .get_mut(&endpoint)
+        .unwrap()
+        .retry_at = Some(chrono::Utc::now() - chrono::TimeDelta::seconds(1));
+    f.state.store.update_ticket(&row).unwrap();
+    f.state.store.clear_endpoint_outcomes(endpoint).unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let children = f.state.store.agent_children(worker).unwrap();
+    assert_eq!(children.len(), 2);
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn refreshed_zero_reserve_prevents_launch_and_reuse_of_a_reviewer() {
     let f = chat_fixture();
@@ -1485,7 +1583,12 @@ async fn refreshed_zero_reserve_prevents_launch_and_reuse_of_a_reviewer() {
             .unwrap()
             .events
             .into_iter()
-            .filter(|event| event["role"] == "user")
+            .filter(|event| {
+                event["role"] == "user"
+                    && !event["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with(crate::verifier::VERDICT_REMINDER))
+            })
             .count()
     };
     assert_eq!(prompts(), 2);

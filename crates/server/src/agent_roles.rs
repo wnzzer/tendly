@@ -545,6 +545,20 @@ async fn note_turn(
     Ok(())
 }
 
+/// A reminder with the session's last reply quoted, for workers and reviewers.
+pub(crate) fn reminder_text(reminder: &str, reply: Option<&str>) -> String {
+    let quoted: String = reply
+        .iter()
+        .flat_map(|reply| reply.trim().chars())
+        .take(2000)
+        .collect();
+    if quoted.is_empty() {
+        reminder.to_owned()
+    } else {
+        format!("{reminder}\n\nYour last reply was:\n{quoted}")
+    }
+}
+
 /// Ask a worker to report, from a task of its own: not from inside the event
 /// that ended its turn, since the message waits on the conversation still
 /// handling that event. Boxed, because sending it leads back to that handler.
@@ -554,16 +568,7 @@ async fn note_turn(
 fn remind_later(state: AppState, id: SessionId, reply: Option<String>) {
     let reminder: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
         async move {
-            let quoted: String = reply
-                .iter()
-                .flat_map(|reply| reply.trim().chars())
-                .take(2000)
-                .collect();
-            let message = if quoted.is_empty() {
-                REMINDER.to_owned()
-            } else {
-                format!("{REMINDER}\n\nYour last reply was:\n{quoted}")
-            };
+            let message = reminder_text(REMINDER, reply.as_deref());
             let delivered = crate::conversations::say_to_running(&state, id, message).await;
             if !matches!(delivered, Ok(true)) {
                 if let Err(error) = &delivered {

@@ -1030,6 +1030,19 @@ pub async fn retry_reviews(state: &AppState) -> Result<(), ApiError> {
 
 const REVIEW_TURN_FAILED: &str = "Reviewer turn failed";
 
+/// What a reviewer is told when a turn ends without a verdict.
+pub const VERDICT_REMINDER: &str = "Your turn ended without a tendly_verdict. Give your verdict on the review now with tendly_verdict (pass, or blocking with its concrete issues, and the review_round from the job), and start no new work in this turn.";
+
+/// Why a review whose reviewer would not give a verdict failed.
+const NO_VERDICT: &str = "复审员未提交结论（提醒后仍没有调用 tendly_verdict）";
+
+/// Reviewers reminded for the round that began at the time: asked once per round.
+static VERDICT_REMINDED: Mutex<Option<HashMap<SessionId, DateTime<Utc>>>> = Mutex::new(None);
+
+fn verdict_reminded<T>(use_it: impl FnOnce(&mut HashMap<SessionId, DateTime<Utc>>) -> T) -> T {
+    use_it(VERDICT_REMINDED.lock().unwrap().get_or_insert_default())
+}
+
 fn is_running_review(condition: &Acceptance) -> bool {
     needs_review(condition) && condition.status == AcceptanceStatus::Running
 }
@@ -1079,17 +1092,59 @@ async fn recover_failed_review(
                         .is_none_or(|start| at.is_some_and(|at| at >= start))
                 })
         });
-    if live && !failed {
+    // A turn that ended well, after the round began, with no verdict and
+    // nothing more queued for the reviewer: ask once, then count the round as
+    // failed so it is reviewed again on another endpoint.
+    let round_start = indices
+        .iter()
+        .filter_map(|&index| ticket.acceptance[index].checked_at)
+        .min();
+    let silent = !failed
+        && live
+        && !has_jobs(id)
+        && round_start.is_some_and(|start| {
+            events
+                .clone()
+                .find(|event| event["type"] == "turn")
+                .is_some_and(|event| {
+                    event["status"] == "completed"
+                        && event["recorded_at"]
+                            .as_str()
+                            .and_then(|at| at.parse::<chrono::DateTime<Utc>>().ok())
+                            .is_some_and(|at| at >= start)
+                })
+        });
+    let mut no_verdict = false;
+    if silent && let Some(start) = round_start {
+        if verdict_reminded(|all| all.get(&id) == Some(&start)) {
+            no_verdict = true;
+        } else {
+            verdict_reminded(|all| all.insert(id, start));
+            let reply = crate::stall::last_turn(state, id)
+                .await
+                .ok()
+                .and_then(|(_, reply)| reply);
+            let message = crate::agent_roles::reminder_text(VERDICT_REMINDER, reply.as_deref());
+            if crate::conversations::say_to_running(state, id, message).await? {
+                return Ok(());
+            }
+            // Not delivered: the reviewer is gone; fail the round at once.
+            no_verdict = true;
+        }
+    }
+    if live && !failed && !no_verdict {
         return Ok(());
     }
     let error = events
         .take_while(|event| !(event["type"] == "turn" && event["status"] == "running"))
         .find_map(|event| {
-            (event["type"] == "error")
+            (event["type"] == "error" && !no_verdict)
                 .then(|| event["message"].as_str())
                 .flatten()
         })
-        .unwrap_or(if failed {
+        .unwrap_or(if no_verdict {
+            NO_VERDICT
+        } else if failed {
             "the client reported a failed turn"
         } else {
             "the client stopped"
@@ -1106,7 +1161,7 @@ async fn recover_failed_review(
     );
     let mut failures = Vec::new();
     if let Some(endpoint) = session.and_then(|session| session.endpoint_profile_id) {
-        let fallback = if failed {
+        let fallback = if failed || no_verdict {
             ReviewFailureKind::Turn
         } else {
             ReviewFailureKind::Exited
