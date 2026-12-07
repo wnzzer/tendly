@@ -580,6 +580,10 @@ pub(crate) fn endpoint_view(
         "disabled": profile.disabled_at(chrono::Utc::now()),
         "environment": environment_view(state_dir, &profile.environment),
         "context_windows": crate::model_limits::endpoint_windows(state_dir, profile.id),
+        // A limit its own setup puts on Claude Code: its environment, or its
+        // host configuration's settings.json (that one key). A session uses
+        // the smallest of this, its window and the model's published one.
+        "context_limit": crate::model_limits::setup_window(Some(profile), None),
     })
 }
 

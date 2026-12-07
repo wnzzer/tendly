@@ -254,26 +254,151 @@ fn write(state_dir: &Path, limits: &ModelLimits) -> Result<()> {
         .map_err(ApiError::internal)
 }
 
+/// A context window and where it came from.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct Sourced {
+    pub tokens: u64,
+    /// `endpoint` (set for this endpoint's model), `model` (set for the model
+    /// on every endpoint), `environment` (an endpoint or session variable),
+    /// `host_settings` (the host configuration's `settings.json`), or
+    /// `published`.
+    pub source: &'static str,
+}
+
+/// The variables Claude Code reads a context limit from, when set to a plain
+/// number in an endpoint's or a session's environment.
+const LIMIT_VARIABLES: [&str; 2] = [AUTO_COMPACT_VARIABLE, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"];
+
+/// The smallest limit a Claude Code environment sets by a plain number.
+pub fn environment_window(environment: &tendly_domain::EnvironmentOverrides) -> Option<u64> {
+    LIMIT_VARIABLES
+        .iter()
+        .filter_map(|key| match environment.get(*key) {
+            Some(tendly_domain::EnvironmentValue::Literal { value }) => value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|tokens| *tokens > 0),
+            _ => None,
+        })
+        .min()
+}
+
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the `env` of a host Claude
+/// configuration's `settings.json`. Only that one key is read; nothing else
+/// in the file is kept or returned.
+pub fn host_settings_window(config_dir: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(config_dir.join("settings.json"))
+        .ok()?
+        .take(1024 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    match value.get("env")?.get(AUTO_COMPACT_VARIABLE)? {
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        serde_json::Value::Number(number) => number.as_u64(),
+        _ => None,
+    }
+    .filter(|tokens| *tokens > 0)
+}
+
+/// The limit an endpoint's own setup puts on Claude Code's context: its (or
+/// the session's) environment, else its host configuration's settings.
+pub fn setup_window(
+    profile: Option<&EndpointProfile>,
+    environment: Option<&tendly_domain::EnvironmentOverrides>,
+) -> Option<Sourced> {
+    let profile = profile.filter(|profile| profile.provider == ProviderKind::ClaudeCode)?;
+    let variables = environment
+        .and_then(environment_window)
+        .or_else(|| environment_window(&profile.environment))
+        .map(|tokens| Sourced {
+            tokens,
+            source: "environment",
+        });
+    let host = profile
+        .native_config
+        .as_ref()
+        .and_then(|native| host_settings_window(Path::new(&native.config_dir)))
+        .map(|tokens| Sourced {
+            tokens,
+            source: "host_settings",
+        });
+    [variables, host]
+        .into_iter()
+        .flatten()
+        .min_by_key(|window| window.tokens)
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Context {
     pub model: String,
-    /// The window to show: the user's, else the published one.
+    /// The window in force: the smallest of the one set for the endpoint or
+    /// model, the one its environment sets, and the published one.
     pub context_window: Option<u64>,
-    /// `yours` or `published`; absent when neither is known.
+    /// Where `context_window` came from (see `Sourced`); absent when nothing
+    /// is known.
     pub source: Option<&'static str>,
-    /// The published window, shown beside the user's as a reference.
+    /// The window set for the endpoint's model or for the model.
+    pub configured: Option<Sourced>,
+    /// The limit its environment or host settings set.
+    pub environment: Option<Sourced>,
+    /// The published window, shown beside the others as a reference.
     pub published: Option<u64>,
     pub max_output: Option<u64>,
 }
 
-pub fn context(state_dir: &Path, endpoint: Option<Uuid>, model: &str) -> Context {
+/// The window set for `model`: this endpoint's own, else the model's.
+pub fn configured_window(state_dir: &Path, endpoint: Option<Uuid>, model: &str) -> Option<Sourced> {
+    let limits = load(state_dir);
+    let id = key(model);
+    endpoint
+        .and_then(|endpoint| limits.endpoints.get(&endpoint))
+        .and_then(|models| models.get(&id))
+        .map(|limit| Sourced {
+            tokens: limit.context_window,
+            source: "endpoint",
+        })
+        .or_else(|| {
+            limits.models.get(&id).map(|limit| Sourced {
+                tokens: limit.context_window,
+                source: "model",
+            })
+        })
+}
+
+/// What a session on `profile` (with `environment`, when it is one) has for
+/// `model`, and why.
+pub fn context(
+    state_dir: &Path,
+    endpoint: Option<Uuid>,
+    profile: Option<&EndpointProfile>,
+    environment: Option<&tendly_domain::EnvironmentOverrides>,
+    model: &str,
+) -> Context {
     let listed = crate::price_list::list().lookup(model);
     let published = listed.and_then(|price| price.context_window);
-    let yours = window_for(state_dir, endpoint, model);
+    let configured = configured_window(state_dir, endpoint, model);
+    let setup = setup_window(profile, environment);
+    let effective = [
+        configured,
+        setup,
+        published.map(|tokens| Sourced {
+            tokens,
+            source: "published",
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|window| window.tokens);
     Context {
         model: model.to_owned(),
-        context_window: yours.or(published),
-        source: yours.map(|_| "yours").or(published.map(|_| "published")),
+        context_window: effective.map(|window| window.tokens),
+        source: effective.map(|window| window.source),
+        configured,
+        environment: setup,
         published,
         max_output: listed.and_then(|price| price.max_output),
     }
@@ -307,6 +432,9 @@ struct ContextQuery {
     /// The endpoint the session runs on, whose own window wins.
     #[serde(default)]
     endpoint: Option<Uuid>,
+    /// The session itself: its endpoint as it started, and its environment.
+    #[serde(default)]
+    session: Option<Uuid>,
 }
 
 async fn get_context(
@@ -317,13 +445,53 @@ async fn get_context(
     if model.is_empty() || model.len() > 200 {
         return Err(ApiError::bad("Name a model"));
     }
-    Ok(Json(context(&state.state_dir, query.endpoint, model)))
+    let session = match query.session {
+        Some(id) => crate::db(&state, move |s| s.get_session(id)).await?,
+        None => None,
+    };
+    let endpoint = session
+        .as_ref()
+        .map_or(query.endpoint, |session| session.endpoint_profile_id);
+    let profile = match (&session, endpoint) {
+        (Some(session), _) if session.endpoint_snapshot.is_some() => {
+            session.endpoint_snapshot.clone()
+        }
+        (_, Some(id)) => crate::db(&state, move |s| s.get_endpoint_profile(id)).await?,
+        _ => None,
+    };
+    let state_dir = state.state_dir.clone();
+    let model = model.to_owned();
+    let answer = tokio::task::spawn_blocking(move || {
+        context(
+            &state_dir,
+            endpoint,
+            profile.as_ref(),
+            session.as_ref().map(|session| &session.environment),
+            &model,
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(Json(answer))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointWindows {
     pub models: BTreeMap<String, EndpointLimit>,
+    /// Read only: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in a host Claude
+    /// configuration's `settings.json`, the one key read from that file.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub host_settings: Option<u64>,
+}
+
+/// The host-settings limit of a Claude host configuration, if it sets one.
+pub fn host_window(profile: &EndpointProfile) -> Option<u64> {
+    profile
+        .native_config
+        .as_ref()
+        .filter(|_| profile.provider == ProviderKind::ClaudeCode)
+        .and_then(|native| host_settings_window(Path::new(&native.config_dir)))
 }
 
 async fn profile(state: &AppState, id: Uuid) -> Result<EndpointProfile> {
@@ -336,9 +504,10 @@ async fn get_endpoint_windows(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<Json<EndpointWindows>> {
-    profile(&state, id).await?;
+    let profile = profile(&state, id).await?;
     Ok(Json(EndpointWindows {
         models: endpoint_windows(&state.state_dir, id),
+        host_settings: host_window(&profile),
     }))
 }
 
@@ -355,7 +524,10 @@ async fn put_endpoint_windows(
     tokio::task::spawn_blocking(move || save_endpoint(&state_dir, id, saved))
         .await
         .map_err(ApiError::internal)??;
-    Ok(Json(EndpointWindows { models: clean }))
+    Ok(Json(EndpointWindows {
+        models: clean,
+        host_settings: host_window(&profile),
+    }))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -399,8 +571,12 @@ mod tests {
     fn a_window_the_user_set_wins_and_the_published_one_is_the_fallback() {
         let dir = directory();
         let gateway = "claude-fable-5-dd-lacol-b9-5.3newq";
-        assert_eq!(context(&dir, None, gateway).context_window, None, "unknown");
-        let published = context(&dir, None, "gpt-5.5");
+        assert_eq!(
+            context(&dir, None, None, None, gateway).context_window,
+            None,
+            "unknown"
+        );
+        let published = context(&dir, None, None, None, "gpt-5.5");
         assert_eq!(published.source, Some("published"));
         assert!(published.context_window.is_some());
 
@@ -409,12 +585,12 @@ mod tests {
             &validate(limits(&[(gateway, 32_768), ("GPT-5.5", 272_000)])).unwrap(),
         )
         .unwrap();
-        let yours = context(&dir, None, gateway);
+        let yours = context(&dir, None, None, None, gateway);
         assert_eq!(
             (yours.context_window, yours.source),
-            (Some(32_768), Some("yours"))
+            (Some(32_768), Some("model"))
         );
-        let both = context(&dir, None, "gpt-5.5");
+        let both = context(&dir, None, None, None, "gpt-5.5");
         assert_eq!(both.context_window, Some(272_000), "case does not matter");
         assert_eq!(
             both.published, published.context_window,
@@ -446,8 +622,8 @@ mod tests {
         assert_eq!(window_for(&dir, None, "claude-x"), Some(200_000));
         assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), None);
         assert_eq!(
-            context(&dir, Some(endpoint), "claude-x").source,
-            Some("yours")
+            context(&dir, Some(endpoint), None, None, "claude-x").source,
+            Some("endpoint")
         );
 
         save_endpoint(
@@ -474,6 +650,127 @@ mod tests {
         save_endpoint(&dir, endpoint, BTreeMap::new()).unwrap();
         assert!(endpoint_windows(&dir, endpoint).is_empty());
         assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn claude(
+        environment: tendly_domain::EnvironmentOverrides,
+        host: Option<&Path>,
+    ) -> EndpointProfile {
+        EndpointProfile {
+            environment,
+            id: Uuid::new_v4(),
+            name: "claude code max".into(),
+            provider: ProviderKind::ClaudeCode,
+            endpoint_url: None,
+            model: None,
+            permission_mode: "native".into(),
+            secret_ref: None,
+            proxy_url: None,
+            effort: None,
+            model_aliases: Default::default(),
+            models: Vec::new(),
+            api: None,
+            key_header: None,
+            native_config: host.map(|dir| tendly_domain::NativeConfigReference {
+                source_id: "claude-default".into(),
+                config_dir: dir.to_string_lossy().into_owned(),
+                config_env: None,
+            }),
+            disabled: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn literal(key: &str, value: &str) -> tendly_domain::EnvironmentOverrides {
+        [(
+            key.to_owned(),
+            tendly_domain::EnvironmentValue::Literal {
+                value: value.into(),
+            },
+        )]
+        .into()
+    }
+
+    #[test]
+    fn the_window_in_force_is_the_smallest_of_the_setting_the_environment_and_the_published_one() {
+        let dir = directory();
+        let model = "claude-3-7-sonnet"; // published at 200k
+        // Nothing set: the published window.
+        let plain = claude(Default::default(), None);
+        let answer = context(&dir, Some(plain.id), Some(&plain), None, model);
+        assert_eq!(
+            (answer.context_window, answer.source),
+            (Some(200_000), Some("published"))
+        );
+
+        // An endpoint variable below it wins, and says so.
+        let set = claude(literal(AUTO_COMPACT_VARIABLE, "150000"), None);
+        let answer = context(&dir, Some(set.id), Some(&set), None, model);
+        assert_eq!(
+            (answer.context_window, answer.source),
+            (Some(150_000), Some("environment"))
+        );
+        // A session's own environment is what it runs with.
+        let session = literal(AUTO_COMPACT_VARIABLE, "120000");
+        let answer = context(&dir, Some(set.id), Some(&set), Some(&session), model);
+        assert_eq!(answer.context_window, Some(120_000));
+        // One above the published window does not raise it.
+        let high = claude(literal(AUTO_COMPACT_VARIABLE, "400000"), None);
+        let answer = context(&dir, Some(high.id), Some(&high), None, model);
+        assert_eq!(
+            (answer.context_window, answer.source),
+            (Some(200_000), Some("published"))
+        );
+        assert_eq!(answer.environment.unwrap().tokens, 400_000);
+
+        // A host configuration's settings.json: only its one key is read.
+        let host = dir.join("host-claude");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(
+            host.join("settings.json"),
+            r#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"100000","ANTHROPIC_API_KEY":"synthetic"},"model":"x"}"#,
+        )
+        .unwrap();
+        let native = claude(Default::default(), Some(&host));
+        let answer = context(&dir, Some(native.id), Some(&native), None, model);
+        assert_eq!(
+            (answer.context_window, answer.source),
+            (Some(100_000), Some("host_settings"))
+        );
+        assert!(
+            !serde_json::to_string(&answer)
+                .unwrap()
+                .contains("synthetic")
+        );
+        assert_eq!(host_window(&native), Some(100_000));
+
+        // An endpoint window smaller still wins over both.
+        save_endpoint(
+            &dir,
+            native.id,
+            [(
+                model.to_owned(),
+                EndpointLimit {
+                    context_window: 90_000,
+                    auto_compact: false,
+                },
+            )]
+            .into(),
+        )
+        .unwrap();
+        let answer = context(&dir, Some(native.id), Some(&native), None, model);
+        assert_eq!(
+            (answer.context_window, answer.source),
+            (Some(90_000), Some("endpoint"))
+        );
+
+        // Another client's variables mean nothing here, and a broken file nothing at all.
+        let mut codex = claude(literal(AUTO_COMPACT_VARIABLE, "1000"), None);
+        codex.provider = ProviderKind::Codex;
+        assert_eq!(setup_window(Some(&codex), None), None);
+        std::fs::write(host.join("settings.json"), "{not json").unwrap();
+        assert_eq!(host_settings_window(&host), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -417,7 +417,7 @@ async fn an_endpoints_own_window_is_capped_by_the_model_and_compaction_is_inject
     )
     .await;
     assert_eq!(context["context_window"], 150_000);
-    assert_eq!(context["source"], "yours");
+    assert_eq!(context["source"], "endpoint");
     let (_, context) = call(
         f.app(),
         "GET",
@@ -532,6 +532,12 @@ async fn a_host_configuration_endpoint_is_paused_and_configured_without_touching
     assert_eq!(status, StatusCode::OK, "{profile}");
     let profile: EndpointProfile = serde_json::from_value(profile).unwrap();
     let id = profile.id.to_string();
+    // The host's own settings set a limit, beside things never to be shown.
+    std::fs::write(
+        config_dir.join("settings.json"),
+        r#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"150000","ANTHROPIC_AUTH_TOKEN":"synthetic-host-secret"},"permissions":{"allow":["Bash"]}}"#,
+    )
+    .unwrap();
     let host_before = listing(&config_dir);
     let mut events = f.state.activity.subscribe();
 
@@ -656,6 +662,68 @@ async fn a_host_configuration_endpoint_is_paused_and_configured_without_touching
         .unwrap()
         .env;
     assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "180000");
+
+    // The window in force is the smallest: the host's 150k under the
+    // endpoint's 180k and the published 200k, and it says where it is from.
+    let (_, context) = call(
+        f.app(),
+        "GET",
+        &format!(
+            "/api/models/context?model=claude-3-7-sonnet&session={}",
+            session.id
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(context["context_window"], 150_000, "{context}");
+    assert_eq!(context["source"], "host_settings");
+    assert_eq!(context["configured"]["tokens"], 180_000);
+    assert_eq!(context["published"], 200_000);
+    let (_, windows) = call(
+        f.app(),
+        "GET",
+        &format!("/api/endpoint-profiles/{id}/context-windows"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(windows["host_settings"], 150_000);
+    let (_, listed) = agent_request(
+        f.app(),
+        "POST",
+        "/api/agent/call",
+        None,
+        Some("agent"),
+        json!({ "name": "tendly_list", "arguments": { "what": "endpoints" } }),
+    )
+    .await;
+    let listed = tool_text(&listed);
+    assert_eq!(
+        listed[0]["context_limit"],
+        json!({ "tokens": 150_000, "source": "host_settings" })
+    );
+    for text in [context.to_string(), windows.to_string(), listed.to_string()] {
+        assert!(!text.contains("synthetic-host-secret") && !text.contains("Bash"));
+    }
+    // An endpoint variable below that is the one in force for new sessions.
+    let (_, result) = answered(
+        &f,
+        &mut events,
+        json!({ "action": "update", "id": id, "environment": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "120000" } }),
+        true,
+    )
+    .await;
+    assert_eq!(result["isError"], false, "{result}");
+    let (_, context) = call(
+        f.app(),
+        "GET",
+        &format!("/api/models/context?model=claude-3-7-sonnet&endpoint={id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        (context["context_window"].clone(), context["source"].clone()),
+        (json!(120_000), json!("environment"))
+    );
 
     assert_eq!(
         listing(&config_dir),
