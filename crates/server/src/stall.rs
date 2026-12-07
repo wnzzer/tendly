@@ -469,6 +469,41 @@ pub async fn stalled(
     Ok(true)
 }
 
+/// The watchdog found a worker that makes no progress and could not get it
+/// going in place: hold the ticket up with the failover pending, so the
+/// scheduler restarts it, on its own endpoint or the next one, exactly as it
+/// does after an endpoint failure. False when the ticket moved on meanwhile.
+pub(crate) async fn no_progress(
+    state: &AppState,
+    ticket: &tendly_domain::Ticket,
+    session: SessionId,
+    reason: &str,
+) -> Result<bool, ApiError> {
+    let _change = CHANGES.lock().await;
+    let mut current = crate::orchestrator::ticket_record(state, ticket.id).await?;
+    if current.stage != TicketStage::Running
+        || current.session_id != Some(session)
+        || current.stall.is_some()
+    {
+        return Ok(false);
+    }
+    current.stall = Some(Stall {
+        kind: StallKind::NoProgress,
+        reason: reason.to_owned(),
+        detail: Some(
+            "The watchdog saw no progress; Tendly restarts the ticket in the same checkout.".into(),
+        ),
+        session_id: session,
+        endpoint_id: current.endpoint_id,
+        resets_at: None,
+        since: Utc::now(),
+        pending_failover: true,
+    });
+    current.updated_at = Utc::now();
+    save_stall(state, current, "").await?;
+    Ok(true)
+}
+
 async fn save_stall(
     state: &AppState,
     ticket: tendly_domain::Ticket,

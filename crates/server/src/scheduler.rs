@@ -621,15 +621,17 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
                 continue;
             }
             let preferred = endpoint_routing::preferred(state).await?;
-            let selected = endpoint_routing::select(
-                state,
-                ticket,
-                &limits,
-                &pool,
-                &preferred,
-                ticket.endpoint_id,
-            )
-            .await?;
+            // A worker that only stopped making progress may start again on
+            // its own endpoint the first time; after that, and after an
+            // endpoint failure, it moves elsewhere.
+            let first_no_progress = pending.is_some_and(|stall| {
+                stall.kind == tendly_domain::StallKind::NoProgress
+                    && ticket.stall_recoveries.len() < 2
+            });
+            let exclude = ticket.endpoint_id.filter(|_| !first_no_progress);
+            let selected =
+                endpoint_routing::select(state, ticket, &limits, &pool, &preferred, exclude)
+                    .await?;
             if selected.profile.is_none() {
                 if selected.has_alternatives {
                     blocked_map(|all| all.insert(ticket.id, selected.reason));

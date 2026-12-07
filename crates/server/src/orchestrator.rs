@@ -1683,7 +1683,6 @@ async fn brain_call(
             endpoint_id,
             model,
             effort,
-            watchdog: None,
         };
         let ticket = ticket_record(state, ticket_id).await?;
         owned(state, brain, ticket.requirement_id).await?;
@@ -2687,11 +2686,6 @@ pub(crate) struct RestartInput {
     #[serde(default)]
     model: Option<String>,
     effort: Option<String>,
-    #[serde(skip)]
-    watchdog: Option<(
-        crate::worker_watchdog::RecoveryGuard,
-        tendly_domain::StallRecovery,
-    )>,
 }
 
 /// Tickets being restarted now: one restart of a ticket at a time.
@@ -2724,7 +2718,6 @@ pub(crate) async fn resume_restart(
             endpoint_id: ticket.endpoint_id,
             model: ticket.model.clone(),
             effort: ticket.effort.clone(),
-            watchdog: None,
         },
         "scheduler",
         RestartMode::Queued,
@@ -2733,31 +2726,6 @@ pub(crate) async fn resume_restart(
     restarted
         .session_id
         .ok_or_else(|| ApiError::internal("Restart has no worker"))
-}
-
-/// The watchdog holds PASS while it chooses a destination and restarts.
-pub(crate) async fn watchdog_restart(
-    state: &AppState,
-    ticket: &Ticket,
-    profile: tendly_domain::EndpointProfile,
-    guard: crate::worker_watchdog::RecoveryGuard,
-    attempt: &tendly_domain::StallRecovery,
-) -> Result<Ticket, ApiError> {
-    let same = ticket.endpoint_id == Some(profile.id);
-    restart(
-        state,
-        ticket.id,
-        RestartInput {
-            provider: Some(profile.provider.as_str().to_owned()),
-            endpoint_id: Some(profile.id),
-            model: same.then(|| ticket.model.clone()).flatten(),
-            effort: same.then(|| ticket.effort.clone()).flatten(),
-            watchdog: Some((guard, attempt.clone())),
-        },
-        "watchdog",
-        RestartMode::Manual,
-    )
-    .await
 }
 
 enum RestartMode<'a> {
@@ -2783,7 +2751,6 @@ pub(crate) async fn automatic_restart(
             endpoint_id: Some(profile.id),
             model: None,
             effort: None,
-            watchdog: None,
         },
         "automatic",
         RestartMode::Automatic {
@@ -2803,7 +2770,7 @@ async fn restart(
 ) -> Result<Ticket, ApiError> {
     let dispatching = !matches!(mode, RestartMode::Manual);
     // The scheduler already holds PASS while resuming a queued worker.
-    let _pass = if dispatching || to.watchdog.is_some() {
+    let _pass = if dispatching {
         None
     } else {
         Some(crate::scheduler::PASS.lock().await)
@@ -2870,11 +2837,6 @@ async fn restart(
     let queue = reserve
         .as_ref()
         .is_some_and(|reserve| reserve.below_reserve);
-    if queue && to.watchdog.is_some() {
-        return Err(ApiError::conflict(
-            "The restart endpoint is below its quota reserve",
-        ));
-    }
     if let Some(hold) = hold
         && !queue
     {
@@ -2912,13 +2874,7 @@ async fn restart(
         ));
     }
     // One worker in a checkout at a time: the last one stops, if it runs.
-    if let Some((guard, attempt)) = &to.watchdog {
-        let _operation = state.operations.lock().await;
-        if !crate::worker_watchdog::claim_restart(state, &ticket, *guard, attempt).await? {
-            return Ok(ticket);
-        }
-        state.chats.stop(attempt.session_id).await?;
-    } else if let Some(old) = &previous
+    if let Some(old) = &previous
         && crate::agent::live(state, old.id)
     {
         state.chats.stop(old.id).await?;
@@ -2954,13 +2910,7 @@ async fn restart(
     next.endpoint_id = Some(endpoint);
     next.model = model.clone();
     next.effort = effort.clone();
-    let reason = automatic
-        .or_else(|| {
-            to.watchdog
-                .as_ref()
-                .map(|(_, attempt)| attempt.reason.clone())
-        })
-        .or_else(|| ticket.stall.as_ref().map(|stall| stall.reason.clone()));
+    let reason = automatic.or_else(|| ticket.stall.as_ref().map(|stall| stall.reason.clone()));
     // A started isolated ticket whose last worker has no checkout to hand on
     // (its session was removed, or its worktree was): the new worker starts in
     // a fresh worktree, so the earlier uncommitted changes are not there.

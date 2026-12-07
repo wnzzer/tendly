@@ -4129,18 +4129,18 @@ async fn watchdog_restarts_a_silent_request_then_switches_and_blocks_only_once()
             .contains(&brain)
     );
 
-    for (index, (endpoint, action)) in [(&first, "restart"), (&second, "switch_endpoint")]
-        .into_iter()
-        .enumerate()
-    {
+    // The watchdog holds the ticket up; the scheduler restarts it, first on
+    // its own endpoint, then on the next one.
+    for (index, endpoint) in [&first, &second].into_iter().enumerate() {
         scan_watchdog_at(&f, chrono::Utc::now() + chrono::Duration::minutes(41)).await;
+        crate::scheduler::pass(&f.state).await;
         let view = view_of(&f, &requirement).await;
         let current = &view["tickets"][0];
-        assert_eq!(current["endpoint_id"], endpoint["id"]);
+        assert_eq!(current["endpoint_id"], endpoint["id"], "{current}");
         assert_eq!(current["checkout_path"], original["checkout_path"]);
         assert_eq!(current["checkout_branch"], original["checkout_branch"]);
-        assert_eq!(current["stall_recoveries"][index]["action"], action);
-        assert_eq!(current["restarts"][index]["by"], "watchdog");
+        assert_eq!(current["stall_recoveries"][index]["action"], "restart");
+        assert_eq!(current["restarts"][index]["by"], "automatic");
         let current_worker: Uuid = current["session_id"].as_str().unwrap().parse().unwrap();
         assert_ne!(current_worker, worker);
         let events = f.state.store.conversation(current_worker).unwrap().events;
@@ -4154,6 +4154,7 @@ async fn watchdog_restarts_a_silent_request_then_switches_and_blocks_only_once()
 
     for _ in 0..2 {
         scan_watchdog_at(&f, chrono::Utc::now() + chrono::Duration::minutes(41)).await;
+        crate::scheduler::pass(&f.state).await;
     }
     let view = view_of(&f, &requirement).await;
     let blocked = &view["tickets"][0];
@@ -4223,7 +4224,7 @@ async fn watchdog_leaves_a_streaming_tool_running_then_interrupts_and_continues_
 }
 
 #[tokio::test]
-async fn watchdog_blocks_when_no_alternate_endpoint_is_eligible() {
+async fn watchdog_waits_when_no_alternate_endpoint_is_eligible() {
     let (f, _, token, first, second) = stall_fixture().await;
     let mut work = ticket(&f, "A", &[], "code");
     work["task"] = json!("SIMULATE_STALL");
@@ -4240,6 +4241,7 @@ async fn watchdog_blocks_when_no_alternate_endpoint_is_eligible() {
 
     let expired = || chrono::Utc::now() + chrono::Duration::minutes(41);
     scan_watchdog_at(&f, expired()).await;
+    crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
     let restarted: Uuid = view["tickets"][0]["session_id"]
         .as_str()
@@ -4255,19 +4257,15 @@ async fn watchdog_blocks_when_no_alternate_endpoint_is_eligible() {
         "fixture rate limit".into(),
         chrono::Utc::now() + chrono::Duration::hours(1),
     );
+    // The second time it must move, and the only other endpoint is held: the
+    // ticket stays held up, waiting for an eligible one.
     scan_watchdog_at(&f, expired()).await;
+    crate::scheduler::pass(&f.state).await;
     let view = view_of(&f, &requirement).await;
-    assert_eq!(
-        view["tickets"][0]["stall"]["reason"],
-        "No eligible alternate endpoint for the stalled worker"
-    );
-    assert_eq!(
-        view["tickets"][0]["stall_recoveries"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let ticket = &view["tickets"][0];
+    assert_eq!(ticket["stall"]["kind"], "no_progress", "{ticket}");
+    assert_eq!(ticket["session_id"], json!(restarted));
+    assert_eq!(ticket["stall_recoveries"].as_array().unwrap().len(), 2);
     crate::stall::release(spare);
     f.state.chats.shutdown().await;
 }

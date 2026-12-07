@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use tendly_domain::{
-    AgentReport, EndpointProfile, ReportState, Session, SessionId, Stall, StallKind, StallRecovery,
+    AgentReport, ReportState, Session, SessionId, Stall, StallKind, StallRecovery,
     StallRecoveryAction, Ticket, TicketStage,
 };
 use tendly_persistence::NewReport;
@@ -508,7 +508,7 @@ async fn inspect(state: &AppState, ticket: &Ticket, session: SessionId, scan: &S
 /// Recheck after locking operations, since a sweep may have observed the
 /// turn just before new output, an approval, a reply, or a manual stop.
 #[derive(Clone, Copy)]
-pub(crate) struct RecoveryGuard {
+struct RecoveryGuard {
     session: SessionId,
     seq: Option<u64>,
     report: Option<i64>,
@@ -516,7 +516,7 @@ pub(crate) struct RecoveryGuard {
 }
 
 impl RecoveryGuard {
-    pub(crate) async fn still_stalled(self, state: &AppState, ticket: &Ticket) -> Result<bool> {
+    async fn still_stalled(self, state: &AppState, ticket: &Ticket) -> Result<bool> {
         let settings = crate::scheduler::settings(state);
         if settings.paused
             || !current_ticket(ticket, self.session)
@@ -619,9 +619,9 @@ async fn recover(
     };
     let (action, reason) = if running_tool && !attempted(InterruptTool) {
         (InterruptTool, "A tool or command stopped producing output")
-    } else if running_tool || interrupted || attempted(Restart) {
+    } else if running_tool || interrupted {
         (
-            SwitchEndpoint,
+            Restart,
             "The worker still has no progress after automatic recovery",
         )
     } else {
@@ -652,67 +652,19 @@ async fn recover(
         return Ok(());
     }
 
-    let settings = crate::scheduler::settings(state);
-    let destination = if action == SwitchEndpoint {
-        crate::scheduler::next_worker_endpoint(state, ticket, &settings, ticket.endpoint_id).await?
-    } else {
-        current_endpoint(state, ticket).await?
-    };
-    let Some(profile) = destination else {
-        let reason = if action == SwitchEndpoint {
-            "No eligible alternate endpoint for the stalled worker"
-        } else {
-            "The stalled worker's endpoint is no longer eligible for restart"
-        };
-        return block(state, ticket, guard, reason).await;
-    };
-    match crate::orchestrator::watchdog_restart(state, ticket, profile, guard, &attempt).await {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            tracing::warn!(%session, "automatic worker restart failed: {}", error.status);
-            // A failed launch can already have adopted the replacement session.
-            // Only hold this attempt's ticket if it still belongs to that restart.
-            let _operation = state.operations.lock().await;
-            let id = ticket.id;
-            if let Some(current) = db(state, move |store| store.ticket(id)).await?
-                && current.stall_recoveries.last() == Some(&attempt)
-                && let Some(current_session) = current.session_id
-            {
-                block_locked(
-                    state,
-                    &current,
-                    current_session,
-                    "Could not start the replacement worker",
-                )
-                .await?;
-            } else if guard.still_stalled(state, ticket).await? {
-                block_locked(
-                    state,
-                    ticket,
-                    session,
-                    "Could not restart the stalled worker",
-                )
-                .await?;
-            }
-            Ok(())
+    // Anything more is a restart, which the scheduler makes: the ticket is
+    // held up with its failover pending, and the worker stopped.
+    let _operation = state.operations.lock().await;
+    if guard.still_stalled(state, ticket).await?
+        && claim(state, ticket, &attempt).await?
+        && crate::stall::no_progress(state, ticket, session, reason).await?
+    {
+        if let Err(error) = state.chats.stop(session).await {
+            tracing::warn!(%session, "could not stop the stalled worker: {}", error.status);
         }
+        crate::scheduler::wake();
     }
-}
-
-async fn current_endpoint(state: &AppState, ticket: &Ticket) -> Result<Option<EndpointProfile>> {
-    let Some(id) = ticket.endpoint_id else {
-        return Ok(None);
-    };
-    db(state, move |store| store.get_endpoint_profile(id)).await
-}
-
-pub(crate) async fn claim_restart(
-    state: &AppState,
-    ticket: &Ticket,
-    guard: RecoveryGuard,
-    attempt: &StallRecovery,
-) -> Result<bool> {
-    Ok(guard.still_stalled(state, ticket).await? && claim(state, ticket, attempt).await?)
+    Ok(())
 }
 
 async fn block(
