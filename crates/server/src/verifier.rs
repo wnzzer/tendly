@@ -632,7 +632,7 @@ impl ReviewDispatch {
         }
     }
 
-    async fn wait(ticket: TicketId) -> Self {
+    pub(crate) async fn wait(ticket: TicketId) -> Self {
         loop {
             if let Some(dispatch) = Self::claim(ticket) {
                 return dispatch;
@@ -739,6 +739,80 @@ fn legacy_skipped(condition: &Acceptance) -> bool {
             || (!condition.met
                 && condition.status == AcceptanceStatus::Failed
                 && condition.output.as_deref() == Some("Skipped: no eligible reviewer endpoint")))
+}
+
+/// Whether a ticket has a review someone may end by hand: one still under
+/// way before acceptance, or one going on after delivery (running, waiting
+/// for a reviewer, or retrying).
+pub(crate) fn review_endable(ticket: &Ticket) -> bool {
+    ticket.acceptance.iter().any(|c| {
+        c.check == AcceptanceCheck::Review
+            && match ticket.stage {
+                TicketStage::Review => {
+                    needs_review(c)
+                        || c.review_retry
+                            .as_ref()
+                            .is_some_and(|retry| retry.round.is_some())
+                }
+                TicketStage::Delivered => post_delivery(c),
+                _ => false,
+            }
+    })
+}
+
+/// End every open review of a ticket by hand: no round may record a verdict
+/// any more, nothing is dispatched or retried, and no failure is notified.
+/// Rounds already concluded stay as they are. Whether any review was open.
+/// The caller holds [`CHANGES`] and the ticket's [`ReviewDispatch`], and
+/// stops the reviewer session afterwards.
+pub(crate) fn end_reviews(
+    ticket: &mut Ticket,
+    by: tendly_domain::Settler,
+    now: DateTime<Utc>,
+) -> bool {
+    let mut ended = false;
+    for condition in ticket
+        .acceptance
+        .iter_mut()
+        .filter(|c| c.check == AcceptanceCheck::Review)
+    {
+        let open = needs_review(condition)
+            || post_delivery(condition)
+            || condition
+                .review_retry
+                .as_ref()
+                .is_some_and(|retry| retry.round.is_some() || retry.requested);
+        if !open {
+            continue;
+        }
+        ended = true;
+        let retry = condition.review_retry.get_or_insert_default();
+        retry.post_delivery = false;
+        retry.requested = false;
+        retry.round = None;
+        retry.active_head = None;
+        retry.paused = false;
+        retry.unavailable_notified = true;
+        for endpoint in retry.endpoints.values_mut() {
+            endpoint.retry_at = None;
+        }
+        retry.ended = Some(tendly_domain::ReviewEnded { by, at: now });
+        if condition.status == AcceptanceStatus::Running {
+            condition.status = if condition.met {
+                AcceptanceStatus::Passed
+            } else {
+                AcceptanceStatus::Pending
+            };
+        }
+        if condition
+            .output
+            .as_deref()
+            .is_some_and(|output| output.starts_with(REVIEW_UNAVAILABLE))
+        {
+            condition.output = None;
+        }
+    }
+    ended
 }
 
 /// Whether a ticket's review has nothing left for its reviewer or verifier:

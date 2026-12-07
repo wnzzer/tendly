@@ -6673,3 +6673,228 @@ async fn settings_written_by_an_earlier_version_keep_what_still_applies() {
     assert_eq!(settings["slots"], 7);
     assert!(settings.get("watchdog_auto_recovery").is_none());
 }
+
+/// Put an open review on a delivered ticket, as one going on after delivery.
+fn review_after_delivery(f: &Fixture, id: &str) {
+    use tendly_domain::{Acceptance, AcceptanceCheck, AcceptanceStatus, ReviewRetry};
+    let id: uuid::Uuid = id.parse().unwrap();
+    let mut ticket = f.state.store.ticket(id).unwrap().unwrap();
+    ticket.stage = TicketStage::Delivered;
+    ticket.acceptance.push(Acceptance {
+        check: AcceptanceCheck::Review,
+        met: true,
+        status: AcceptanceStatus::Running,
+        review_retry: Some(ReviewRetry {
+            post_delivery: true,
+            requested: true,
+            ..Default::default()
+        }),
+        ..Acceptance::person("Cross-review")
+    });
+    f.state.store.update_ticket(&ticket).unwrap();
+}
+
+#[tokio::test]
+async fn the_person_settles_finished_tickets_and_ends_reviews_after_delivery() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let held = |key: &str, risk: &str| {
+        let mut plan = ticket(&f, key, &[], "conclusion");
+        plan["risk"] = json!(risk);
+        plan["acceptance"] = json!([
+            {"kind": "person", "label": "Look at it"},
+            {"kind": "file", "label": "Artifact", "path": "missing.txt"}
+        ]);
+        plan
+    };
+    let (req, ids) = approved(
+        &f,
+        &token,
+        json!([
+            held("LOW", "R1"),
+            held("REL", "R3"),
+            ticket(&f, "OLD", &[], "conclusion")
+        ]),
+    )
+    .await;
+    for key in ["LOW", "REL"] {
+        set_stage(&f, &json!(ids[key]), TicketStage::Review);
+    }
+    review_after_delivery(&f, &ids["OLD"]);
+    let view = view_of(&f, &req).await;
+    assert_eq!(view["tickets"][0]["settle"]["action"], "settle");
+    assert_eq!(view["tickets"][0]["settle"]["confirm"], false);
+    assert_eq!(view["tickets"][1]["settle"]["confirm"], true);
+    assert_eq!(view["tickets"][2]["settle"]["action"], "end_review");
+
+    // R1: one click, unmet file check overridden and kept on record.
+    let settle = |key: &str| format!("/api/orchestrator/tickets/{}/settle", ids[key]);
+    let (status, low) = call(f.app(), "POST", &settle("LOW"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{low}");
+    assert_eq!(low["tickets"][0]["stage"], "delivered");
+    assert_eq!(low["tickets"][0]["forced"]["settled_by"], "person");
+    assert_eq!(low["tickets"][0]["forced"]["unmet"], json!(["Artifact"]));
+    assert_eq!(low["tickets"][0]["settle"], Value::Null);
+
+    // R3: a reason and a confirmation, from the row; not an emergency.
+    assert_eq!(
+        call(f.app(), "POST", &settle("REL"), json!({"confirmed": true}))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            f.app(),
+            "POST",
+            &settle("REL"),
+            json!({"reason": "Published"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, rel) = call(
+        f.app(),
+        "POST",
+        &settle("REL"),
+        json!({"reason": "v0.1.152 published", "confirmed": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rel}");
+    assert_eq!(rel["tickets"][1]["stage"], "delivered");
+    assert_eq!(rel["tickets"][1]["forced"]["emergency"], false);
+    assert_eq!(rel["tickets"][1]["forced"]["reason"], "v0.1.152 published");
+    assert_eq!(rel["requirement"]["partially_accepted"], true);
+
+    // A delivered ticket's review going on after delivery: ended, in a batch.
+    let (status, ended) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/tickets/end-review",
+        json!({"ticket_ids": [ids["OLD"], ids["LOW"]]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ended}");
+    assert_eq!(ended["ended"][0]["key"], "OLD");
+    assert_eq!(ended["skipped"][0]["key"], "LOW");
+    let view = view_of(&f, &req).await;
+    let review = &view["tickets"][2]["acceptance"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["review_retry"];
+    assert_eq!(review["ended"]["by"], "person");
+    assert_eq!(review["post_delivery"], false);
+    assert_eq!(view["tickets"][2]["settle"], Value::Null);
+    let id: uuid::Uuid = ids["OLD"].parse().unwrap();
+    let stored = f.state.store.ticket(id).unwrap().unwrap();
+    assert!(!crate::verifier::review_endable(&stored));
+    // Every ticket settled: the requirement is done.
+    assert_eq!(view["requirement"]["status"], "done");
+    assert_eq!(
+        call(f.app(), "POST", &settle("OLD"), Value::Null).await.0,
+        StatusCode::CONFLICT
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_brain_settles_low_tiers_alone_and_asks_the_person_from_r2() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let held = |key: &str, risk: &str| {
+        let mut plan = ticket(&f, key, &[], "conclusion");
+        plan["risk"] = json!(risk);
+        plan["acceptance"] = json!([{"kind": "person", "label": "Look at it"}]);
+        plan
+    };
+    let (req, ids) = approved(
+        &f,
+        &token,
+        json!([
+            held("LOW", "R0"),
+            held("HIGH", "R2"),
+            held("DONE", "R1"),
+            held("RUN", "R1")
+        ]),
+    )
+    .await;
+    for key in ["LOW", "HIGH"] {
+        set_stage(&f, &json!(ids[key]), TicketStage::Review);
+    }
+    review_after_delivery(&f, &ids["DONE"]);
+
+    let low = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({"action": "settle", "ticket_id": ids["LOW"]}),
+    )
+    .await;
+    assert_eq!(low["isError"], false, "{low}");
+    assert_eq!(tool_text(&low)["outcome"], "delivered");
+    assert_eq!(tool_text(&low)["confirmed_by_person"], false);
+
+    let running = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({"action": "settle", "ticket_id": ids["RUN"]}),
+    )
+    .await;
+    assert_eq!(running["isError"], true, "{running}");
+
+    let ended = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({"action": "end_review", "ticket_ids": [ids["DONE"]]}),
+    )
+    .await;
+    assert_eq!(ended["isError"], false, "{ended}");
+    assert_eq!(tool_text(&ended)["ended"][0]["key"], "DONE");
+
+    // R2 needs a reason, then the person's yes in the window.
+    let bare = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({"action": "settle", "ticket_id": ids["HIGH"]}),
+    )
+    .await;
+    assert_eq!(bare["isError"], true, "{bare}");
+    let mut events = f.state.activity.subscribe();
+    let app = f.app();
+    let (high_id, brain_token) = (ids["HIGH"].clone(), token.clone());
+    let asked = tokio::spawn(async move {
+        let (_, result) = agent_request(
+            app,
+            "POST",
+            "/api/agent/call",
+            Some(&brain_token),
+            Some("agent"),
+            json!({"name": "tendly_ticket", "arguments": {"action": "settle", "ticket_id": high_id, "reason": "Checked by hand"}}),
+        )
+        .await;
+        result
+    });
+    let request = next_event(&mut events, "request").await;
+    assert_eq!(request["values"]["tier"], "R2");
+    call(
+        f.app(),
+        "POST",
+        &format!(
+            "/api/agent-activity/requests/{}",
+            request["id"].as_str().unwrap()
+        ),
+        json!({"approve": true}),
+    )
+    .await;
+    let high = asked.await.unwrap();
+    assert_eq!(high["isError"], false, "{high}");
+    assert_eq!(tool_text(&high)["confirmed_by_person"], true);
+    let view = view_of(&f, &req).await;
+    assert_eq!(view["tickets"][1]["stage"], "delivered");
+    assert_eq!(view["tickets"][1]["forced"]["settled_by"], "person");
+    assert_eq!(view["tickets"][0]["forced"], Value::Null);
+    f.state.chats.shutdown().await;
+}

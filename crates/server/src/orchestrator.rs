@@ -23,11 +23,13 @@ use std::time::Duration;
 use tendly_domain::{
     Acceptance, AcceptanceCheck, AcceptanceStatus, AgentReport, AgentRole, Deliverable,
     ForcePolicy, ForcedAcceptance, Judge, ProviderKind, Ref, RefKind, ReportState, Requirement,
-    RequirementId, RequirementStatus, Risk, RiskSource, RiskTier, Session, SessionId, Ticket,
-    TicketId, TicketStage,
+    RequirementId, RequirementStatus, Risk, RiskSource, RiskTier, Session, SessionId, Settler,
+    Ticket, TicketId, TicketStage,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
+
+mod settling;
 
 /// The most tickets one requirement holds: more is a plan to split.
 const TICKETS_LIMIT: usize = 30;
@@ -94,11 +96,11 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review unless disabled in Preferences or with review: false on the ticket. Another client is preferred, with a different endpoint on the same client as a fallback. Unavailable reviews stay pending and Tendly retries them. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review unless disabled in Preferences or with review: false on the ticket. Another client is preferred, with a different endpoint on the same client as a fallback. Unavailable reviews stay pending and Tendly retries them. settle: mark a finished ticket done when its conditions cannot all be met (a stuck or failing review): a ticket waiting for acceptance is delivered, and any review still open is ended. end_review: stop a delivered ticket's review that is still running or retrying after delivery; no more rounds or failure notices. Both act at once at R0/R1; at R2/R3 the person must confirm in the Tendly window, so give a reason. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get", "object", "accept"] },
+                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "cancel", "list", "get", "object", "accept", "settle", "end_review"] },
                 "title": { "type": "string", "description": "plan: the requirement's title." },
                 "goal": { "type": "string", "description": "plan: what it is for and what done looks like." },
                 "priority": { "type": "integer", "description": "plan: higher goes first. Default 0." },
@@ -106,7 +108,9 @@ pub fn tool_definition() -> Value {
                 "tickets": { "type": "array", "maxItems": TICKETS_LIMIT, "items": ticket, "description": "plan: the tickets." },
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
-                "ticket_id": { "type": "string", "description": "update, restart, cancel, get, accept." },
+                "ticket_id": { "type": "string", "description": "update, restart, cancel, get, accept, settle, end_review." },
+                "ticket_ids": { "type": "array", "maxItems": TICKETS_LIMIT, "uniqueItems": true, "items": { "type": "string" }, "description": "end_review: several delivered tickets at once." },
+                "reason": { "type": "string", "description": "settle: one line on why it counts as done; shown to the person, who must confirm an R2/R3 ticket." },
                 "report_id": { "type": "integer", "description": "accept: the ready report ID from get with fields: [delivery_report]. All acceptance conditions must already be met." },
                 "ref": { "description": "object: stable reference as kind:id or {kind,id}." },
                 "detail": { "type": "boolean", "description": "object: include the latest associated event." },
@@ -182,6 +186,14 @@ enum Call {
     Accept {
         ticket_id: TicketId,
         report_id: i64,
+    },
+    Settle {
+        ticket_id: TicketId,
+        reason: Option<String>,
+    },
+    EndReview {
+        ticket_id: Option<TicketId>,
+        ticket_ids: Option<Vec<TicketId>>,
     },
 }
 
@@ -839,6 +851,7 @@ fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
                 delivery_head: retry.delivery_head,
                 repair_attempts: retry.repair_attempts,
                 repair_stopped: retry.repair_stopped,
+                ended: retry.ended,
                 ..Default::default()
             };
             (public != tendly_domain::ReviewRetry::default()).then_some(public)
@@ -861,9 +874,12 @@ fn normalize_conditions(conditions: &mut [Acceptance], target: CheckTarget) {
 }
 
 fn ticket_view(ticket: &Ticket, keys: &HashMap<TicketId, String>) -> Value {
+    let settle = settling::settle_view(ticket);
     let mut ticket = ticket.clone();
     normalize_conditions(&mut ticket.acceptance, CheckTarget::Ticket(ticket.id));
     let mut view = serde_json::to_value(&ticket).unwrap_or_default();
+    // What "Settle" would do now: deliver it, or end its open review.
+    view["settle"] = settle;
     // A ticket from before tiers reads with the tier it is treated as.
     view["risk"] = json!(ticket.risk());
     view["force_policy"] = json!(ticket.tier().force());
@@ -941,6 +957,7 @@ fn requirement_view(requirement: &Requirement, tickets: &[Ticket]) -> Value {
             .map(|(t, forced)| json!({
                 "ticket_id": t.id, "key": t.key, "tier": forced.tier,
                 "reason": forced.reason, "emergency": forced.emergency,
+                "settled_by": forced.settled_by,
                 "unmet": forced.unmet, "at": forced.at,
             }))
             .collect::<Vec<_>>()
@@ -1744,6 +1761,22 @@ async fn brain_call(
         maybe_evaluate_requirement(state, requirement).await?;
         return Ok(json!({ "accepted": ticket_id, "report_id": report_id, "stage": "delivered" }));
     }
+    match call {
+        Call::Settle { ticket_id, reason } => {
+            return settling::brain_settle(state, brain, ticket_id, reason).await;
+        }
+        Call::EndReview {
+            ticket_id,
+            ticket_ids,
+        } => {
+            let ids: Vec<TicketId> = ticket_id
+                .into_iter()
+                .chain(ticket_ids.unwrap_or_default())
+                .collect();
+            return settling::brain_end_review(state, brain, ids).await;
+        }
+        _ => {}
+    }
     let _change = CHANGES.lock().await;
     match call {
         Call::Plan {
@@ -1807,6 +1840,9 @@ async fn brain_call(
         }
         Call::Cancel { .. } => Err(ApiError::internal("cancel is handled before the lock")),
         Call::Accept { .. } => Err(ApiError::internal("accept is handled before the lock")),
+        Call::Settle { .. } | Call::EndReview { .. } => {
+            Err(ApiError::internal("settle is handled before the lock"))
+        }
         Call::List {
             include_done,
             offset,
@@ -2383,6 +2419,14 @@ pub fn routes() -> Router<AppState> {
             post(recheck_requirement),
         )
         .route("/api/orchestrator/tickets/{id}/accept", post(accept))
+        .route(
+            "/api/orchestrator/tickets/{id}/settle",
+            post(settling::settle_route),
+        )
+        .route(
+            "/api/orchestrator/tickets/end-review",
+            post(settling::end_review_route),
+        )
         .route(
             "/api/orchestrator/tickets/{id}/risk",
             axum::routing::put(set_risk),
@@ -3165,6 +3209,7 @@ async fn check_ticket(
                     reason,
                     emergency: false,
                     unmet,
+                    settled_by: None,
                     at: Utc::now(),
                 });
             }
@@ -3200,7 +3245,7 @@ async fn accept(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let input = accept_from(&body)?;
-    let requirement = accept_ticket(&state, id, input, false).await?;
+    let requirement = accept_ticket(&state, id, input, Override::Accept).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
@@ -3238,14 +3283,36 @@ fn unmet_automated(ticket: &Ticket) -> Vec<String> {
         .collect()
 }
 
+/// How "accept" may go past unmet conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Override {
+    /// "Accept anyway", as the tier allows.
+    Accept,
+    /// The requirement page's emergency release of an R3 ticket.
+    Emergency,
+    /// Settled as done (settle.rs): delivered, and any open review ended.
+    /// The caller has checked the reason and confirmation the tier needs.
+    Settle(Settler),
+}
+
 /// Accept one ticket for the person; the requirement it belongs to.
 async fn accept_ticket(
     state: &AppState,
     id: TicketId,
     input: AcceptInput,
-    emergency: bool,
+    mode: Override,
 ) -> Result<RequirementId, ApiError> {
     let reason = risk_reason(input.reason)?;
+    let emergency = mode == Override::Emergency;
+    let settled_by = match mode {
+        Override::Settle(by) => Some(by),
+        _ => None,
+    };
+    // A dispatch saving a new round must not cross the settle that ends it.
+    let dispatch = match settled_by {
+        Some(_) => Some(crate::verifier::ReviewDispatch::wait(id).await),
+        None => None,
+    };
     let (requirement, needs_eval, delivered, needs_legacy_review) = {
         let _change = CHANGES.lock().await;
         let mut ticket = ticket_record(state, id).await?;
@@ -3268,7 +3335,22 @@ async fn accept_ticket(
             .await?;
         }
         let now = Utc::now();
-        if input.force {
+        if let Some(by) = settled_by {
+            settling::gate(tier, reason.as_deref())?;
+            let unmet = unmet_automated(&ticket);
+            if !unmet.is_empty() || tier.settle_needs_confirmation() || reason.is_some() {
+                ticket.forced = Some(ForcedAcceptance {
+                    tier,
+                    reason: reason.clone(),
+                    emergency: false,
+                    unmet,
+                    settled_by: Some(by),
+                    at: now,
+                });
+            }
+            settling::complete_gate(&mut ticket);
+            crate::verifier::end_reviews(&mut ticket, by, now);
+        } else if input.force {
             force_gate(tier, reason.as_deref(), emergency)?;
             let unmet = unmet_automated(&ticket);
             if !unmet.is_empty() || emergency {
@@ -3277,6 +3359,7 @@ async fn accept_ticket(
                     reason: reason.clone(),
                     emergency,
                     unmet,
+                    settled_by: None,
                     at: now,
                 });
             }
@@ -3313,10 +3396,17 @@ async fn accept_ticket(
             });
         let delivered = confirm_ticket_report(state, ticket, input.report_id).await?;
         if delivered {
+            if let Some(by) = settled_by {
+                settling::requirement_conditions(state, requirement, by).await?;
+            }
             settle(state, requirement).await?;
         }
         (requirement, needs_eval, delivered, needs_legacy_review)
     };
+    drop(dispatch);
+    if settled_by.is_some() {
+        settling::stop_reviewer(state, id).await;
+    }
     if needs_eval {
         evaluate_ticket(state, id, false).await?;
     }
@@ -3397,7 +3487,7 @@ async fn emergency_release(
                 report_id: report,
                 reason: Some(reason.clone()),
             },
-            true,
+            Override::Emergency,
         )
         .await?;
         released.push(ticket.key.clone());
