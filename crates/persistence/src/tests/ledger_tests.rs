@@ -1209,3 +1209,109 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
     }
     assert_eq!(crate::migrations::SCHEMA_VERSION, 48);
 }
+
+/// A 0.1.152 (version 45) database upgrades cleanly through 0046, 0047
+/// (endpoint_disabled), and 0048 (review_light), and reopening it is
+/// idempotent. A test database that previously ran the withdrawn
+/// 0047_context_cap (version 47 with `endpoint_profiles.context_cap`) also
+/// upgrades to 48 without failing and receives both `disabled` and
+/// `integration`.
+#[test]
+fn upgrades_from_45_to_48_and_handles_old_47_context_cap_idempotently() {
+    for old_47_context_cap in [false, true] {
+        let store = Store::open(":memory:").unwrap();
+        let profile = ordinary_profile();
+        store.create_endpoint_profile(&profile).unwrap();
+        let (_, _, ticket, _) = brain_fixture(&store, "A");
+        let connection = store.connection.into_inner().unwrap();
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE endpoint_profiles DROP COLUMN disabled;
+                 ALTER TABLE tickets DROP COLUMN integration;
+                 {}
+                 PRAGMA user_version={};",
+                if old_47_context_cap {
+                    "ALTER TABLE endpoint_profiles ADD COLUMN context_cap INTEGER;
+                     UPDATE endpoint_profiles SET context_cap = 400000;"
+                } else {
+                    "DROP TABLE notes;
+                     CREATE TABLE notes (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+                        content TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        source TEXT NOT NULL CHECK (source IN ('person', 'confirmed_inference')),
+                        updated_at TEXT NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'preference',
+                        requirement_id TEXT REFERENCES requirements(id) ON DELETE CASCADE
+                     );
+                     CREATE TABLE workspace_briefs (
+                        workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+                        directories TEXT NOT NULL DEFAULT '',
+                        verify TEXT NOT NULL DEFAULT '',
+                        constraints TEXT NOT NULL DEFAULT '',
+                        pitfalls TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        updated_by TEXT NOT NULL,
+                        sensitive_paths TEXT NOT NULL DEFAULT '[]'
+                     );
+                     CREATE TABLE workspace_brief_revisions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                        directories TEXT NOT NULL, verify TEXT NOT NULL,
+                        constraints TEXT NOT NULL, pitfalls TEXT NOT NULL,
+                        actor TEXT NOT NULL, created_at TEXT NOT NULL,
+                        sensitive_paths TEXT NOT NULL DEFAULT '[]'
+                     );
+                     CREATE TABLE brain_client_switches (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL);
+                     ALTER TABLE workspaces DROP COLUMN sensitive_paths;"
+                },
+                if old_47_context_cap { 47 } else { 45 }
+            ))
+            .unwrap();
+        let mut connection = connection;
+        let mut schema: Option<Vec<String>> = None;
+        for _ in 0..2 {
+            let store = Store::open_connection(connection).unwrap();
+            let upgraded_profile = store.get_endpoint_profile(profile.id).unwrap().unwrap();
+            assert_eq!(upgraded_profile.disabled, None);
+            let upgraded_ticket = store.ticket(ticket.id).unwrap().unwrap();
+            assert!(!upgraded_ticket.integration);
+            // Creating and reading another endpoint profile succeeds even with leftover context_cap.
+            let extra = ordinary_profile();
+            store.create_endpoint_profile(&extra).unwrap();
+            assert!(store.get_endpoint_profile(extra.id).unwrap().is_some());
+            connection = store.connection.into_inner().unwrap();
+            for (table, column) in [
+                ("endpoint_profiles", "disabled"),
+                ("tickets", "integration"),
+            ] {
+                assert!(
+                    connection
+                        .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")
+                        .unwrap()
+                        .exists([table, column])
+                        .unwrap(),
+                    "{table}.{column}"
+                );
+            }
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                48
+            );
+            let now: Vec<String> = connection
+                .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            if let Some(before) = &schema {
+                assert_eq!(before, &now, "reopening changed the schema");
+            }
+            schema = Some(now);
+        }
+    }
+}
