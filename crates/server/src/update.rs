@@ -33,6 +33,8 @@ use tendly_domain::{AgentRole, SessionStatus};
 use tokio::process::Command;
 
 pub const PACKAGE: &str = "@wnzzer/tendly";
+pub const RELEASES_REPO: &str = "wnzzer/tendly";
+const GITHUB_API_BASE: &str = "https://api.github.com";
 /// Where releases are published first. A mirror lags it by minutes to hours,
 /// and caches a missing package as missing for as long.
 pub const OFFICIAL_REGISTRY: &str = "https://registry.npmjs.org/";
@@ -43,6 +45,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The official registry is a second opinion, not the check itself: when it
 /// cannot be reached the check goes on as if it had not been asked.
 const OFFICIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const GITHUB_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RELEASE_NOTES: usize = 10;
+const MAX_CHANGELOG_BYTES: usize = 512 * 1024;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// What a supervised gateway exits with after an update restart: EX_TEMPFAIL,
 /// so a unit with `Restart=on-failure` brings it back as `Restart=always` does.
@@ -58,6 +63,7 @@ static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The version an update put on disk, until a restart runs it.
 static INSTALLED: Mutex<Option<String>> = Mutex::new(None);
 static LATEST: Mutex<Option<(Instant, Latest)>> = Mutex::new(None);
+static RELEASE_NOTES: Mutex<ReleaseNotesCache> = Mutex::new(ReleaseNotesCache { entry: None });
 /// One install at a time: two npm runs over the same prefix corrupt it.
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -191,6 +197,338 @@ fn version_key(version: &str) -> Option<(u64, u64, u64)> {
 
 pub fn newer(candidate: &str, than: &str) -> bool {
     matches!((version_key(candidate), version_key(than)), (Some(a), Some(b)) if a > b)
+}
+
+/// Normalize a release tag (`v0.1.153` / `0.1.153`) to `major.minor.patch`.
+/// Prerelease tags and malformed versions are ignored.
+fn release_version(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    let clean = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if clean.contains(['-', '+']) {
+        return None;
+    }
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{major}.{minor}.{patch}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseNote {
+    pub version: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedReleaseNotes {
+    at: Instant,
+    current: String,
+    target: String,
+    notes: Vec<ReleaseNote>,
+}
+
+#[derive(Default)]
+struct ReleaseNotesCache {
+    entry: Option<CachedReleaseNotes>,
+}
+
+impl ReleaseNotesCache {
+    fn get_at(
+        &self,
+        current: &str,
+        target: &str,
+        ttl: Duration,
+        now: Instant,
+    ) -> Option<Vec<ReleaseNote>> {
+        let entry = self.entry.as_ref()?;
+        if entry.current == current
+            && entry.target == target
+            && now.saturating_duration_since(entry.at) < ttl
+        {
+            Some(entry.notes.clone())
+        } else {
+            None
+        }
+    }
+
+    fn set_at(&mut self, current: &str, target: &str, notes: Vec<ReleaseNote>, now: Instant) {
+        self.entry = Some(CachedReleaseNotes {
+            at: now,
+            current: current.to_owned(),
+            target: target.to_owned(),
+            notes,
+        });
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+fn normalize_note_body(body: &str) -> String {
+    body.replace("\r\n", "\n").trim().to_owned()
+}
+
+fn finish_notes(mut notes: Vec<ReleaseNote>) -> Vec<ReleaseNote> {
+    notes.sort_by_key(|note| std::cmp::Reverse(version_key(&note.version)));
+    notes.dedup_by(|a, b| a.version == b.version);
+    notes.truncate(MAX_RELEASE_NOTES);
+    notes
+}
+
+fn extract_github_release_notes(
+    releases: Vec<GitHubRelease>,
+    current: &str,
+    target: &str,
+) -> (Vec<ReleaseNote>, bool) {
+    let mut notes = Vec::new();
+    let mut saw_target = false;
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Some(version) = release_version(&release.tag_name) else {
+            continue;
+        };
+        if !newer(&version, current) || newer(&version, target) {
+            continue;
+        }
+        if version == target {
+            saw_target = true;
+        }
+        let body = release
+            .body
+            .as_deref()
+            .map(normalize_note_body)
+            .unwrap_or_default();
+        if !body.is_empty() {
+            notes.push(ReleaseNote { version, body });
+        }
+    }
+    (finish_notes(notes), saw_target)
+}
+
+fn parse_changelog_heading_version(line: &str) -> Option<(usize, String)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=3).contains(&hashes) {
+        return None;
+    }
+    let rest = line.get(hashes..)?.trim();
+    if !line[hashes..].starts_with([' ', '\t']) || rest.is_empty() {
+        return None;
+    }
+    for token in rest.split_whitespace() {
+        let trimmed = token.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ':' | ','));
+        if let Some(version) = release_version(trimmed) {
+            return Some((hashes, version));
+        }
+    }
+    None
+}
+
+fn parse_changelog(content: &str, current: &str, target: &str) -> Vec<ReleaseNote> {
+    let mut notes = Vec::new();
+    let mut active: Option<(usize, String, Vec<&str>)> = None;
+    let flush = |active: Option<(usize, String, Vec<&str>)>, notes: &mut Vec<ReleaseNote>| {
+        if let Some((_, version, lines)) = active
+            && newer(&version, current)
+            && !newer(&version, target)
+        {
+            let body = normalize_note_body(&lines.join("\n"));
+            if !body.is_empty() {
+                notes.push(ReleaseNote { version, body });
+            }
+        }
+    };
+    for line in content.lines() {
+        if let Some((level, version)) = parse_changelog_heading_version(line) {
+            flush(active.take(), &mut notes);
+            active = Some((level, version, Vec::new()));
+            continue;
+        }
+        if let Some((level, _, ref mut lines)) = active {
+            let heading_level = line.bytes().take_while(|&b| b == b'#').count();
+            if (1..=level).contains(&heading_level)
+                && line[heading_level..].starts_with([' ', '\t'])
+            {
+                flush(active.take(), &mut notes);
+            } else {
+                lines.push(line);
+            }
+        }
+    }
+    flush(active.take(), &mut notes);
+    finish_notes(notes)
+}
+
+fn read_local_changelog() -> Option<String> {
+    let mut candidates = vec![PathBuf::from("CHANGELOG.md"), PathBuf::from("CHANGELOG")];
+    if let Some(program) = executable() {
+        if let Some(dir) = program.parent() {
+            candidates.push(dir.join("CHANGELOG.md"));
+        }
+        if let Some(install) = npm_install(program) {
+            candidates.push(
+                install
+                    .node_modules
+                    .join("@wnzzer")
+                    .join("tendly")
+                    .join("CHANGELOG.md"),
+            );
+        }
+    }
+    for path in candidates {
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_CHANGELOG_BYTES as u64 {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return Some(content);
+        }
+    }
+    None
+}
+
+async fn github_get_json<T: for<'de> Deserialize<'de>>(
+    client: &reqwest::Client,
+    url: &str,
+) -> Option<T> {
+    let response = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("tendly/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<T>().await.ok()
+}
+
+async fn fetch_release_notes_with(
+    client: &reqwest::Client,
+    api_base: &str,
+    current: &str,
+    target: &str,
+    changelog: Option<&str>,
+) -> Vec<ReleaseNote> {
+    let base = api_base.trim_end_matches('/');
+    let list_url = format!("{base}/repos/{RELEASES_REPO}/releases?per_page=30");
+    if let Some(releases) = github_get_json::<Vec<GitHubRelease>>(client, &list_url).await {
+        let (notes, saw_target) = extract_github_release_notes(releases, current, target);
+        if !notes.is_empty() || saw_target {
+            if !notes.is_empty() {
+                return notes;
+            }
+            if let Some(content) = changelog {
+                return parse_changelog(content, current, target);
+            }
+            return Vec::new();
+        }
+    }
+
+    let tag_url = format!("{base}/repos/{RELEASES_REPO}/releases/tags/v{target}");
+    if let Some(release) = github_get_json::<GitHubRelease>(client, &tag_url).await
+        && !release.draft
+        && !release.prerelease
+    {
+        let body = release
+            .body
+            .as_deref()
+            .map(normalize_note_body)
+            .unwrap_or_default();
+        if !body.is_empty() {
+            return vec![ReleaseNote {
+                version: release_version(&release.tag_name).unwrap_or_else(|| target.to_owned()),
+                body,
+            }];
+        }
+    }
+
+    changelog
+        .map(|content| parse_changelog(content, current, target))
+        .unwrap_or_default()
+}
+
+async fn release_notes_cached<F, Fut>(
+    cache: &Mutex<ReleaseNotesCache>,
+    current: &str,
+    target: &str,
+    force: bool,
+    ttl: Duration,
+    fetch: F,
+) -> Vec<ReleaseNote>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<ReleaseNote>>,
+{
+    if !newer(target, current) {
+        return Vec::new();
+    }
+    if !force
+        && let Some(cached) =
+            cache
+                .lock()
+                .expect("release notes cache")
+                .get_at(current, target, ttl, Instant::now())
+    {
+        return cached;
+    }
+    let notes = fetch().await;
+    cache.lock().expect("release notes cache").set_at(
+        current,
+        target,
+        notes.clone(),
+        Instant::now(),
+    );
+    notes
+}
+
+async fn release_notes(current: &str, target: &str, force: bool) -> Vec<ReleaseNote> {
+    release_notes_cached(
+        &RELEASE_NOTES,
+        current,
+        target,
+        force,
+        CHECK_TTL,
+        || async {
+            let Ok(client) = reqwest::Client::builder().timeout(GITHUB_TIMEOUT).build() else {
+                return read_local_changelog()
+                    .map(|content| parse_changelog(&content, current, target))
+                    .unwrap_or_default();
+            };
+            let changelog = read_local_changelog();
+            fetch_release_notes_with(
+                &client,
+                GITHUB_API_BASE,
+                current,
+                target,
+                changelog.as_deref(),
+            )
+            .await
+        },
+    )
+    .await
 }
 
 /// The package holding this machine's binary, `@wnzzer/tendly-<platform>`,
@@ -582,6 +920,9 @@ pub struct UpdateStatus {
     mirror_behind: Option<String>,
     /// The by-hand install of `mirror_behind` from the official registry.
     official_command: Option<String>,
+    /// Release notes from `current` (exclusive) up to the target release,
+    /// newest first. Empty when unavailable or up to date.
+    release_notes: Vec<ReleaseNote>,
 }
 
 async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
@@ -596,6 +937,22 @@ async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
         None => (None, None, None),
     };
     let installed = INSTALLED.lock().expect("update state").clone();
+    let available = latest
+        .as_deref()
+        .is_some_and(|latest| newer(latest, installed.as_deref().unwrap_or(current)));
+    let notes_target = installed
+        .as_deref()
+        .filter(|version| newer(version, current))
+        .or_else(|| latest.as_deref().filter(|version| newer(version, current)))
+        .or_else(|| {
+            mirror_behind
+                .as_deref()
+                .filter(|version| newer(version, current))
+        });
+    let release_notes = match notes_target {
+        Some(target) => release_notes(current, target, force).await,
+        None => Vec::new(),
+    };
     let (sessions, workers) = db(state, |store| {
         Ok((
             store.list_sessions(None)?,
@@ -617,9 +974,7 @@ async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
     let running_workers = running.iter().filter(|id| workers.contains(id)).count();
     Ok(UpdateStatus {
         current,
-        available: latest
-            .as_deref()
-            .is_some_and(|latest| newer(latest, installed.as_deref().unwrap_or(current))),
+        available,
         latest,
         installed,
         method: if install.is_some() { "npm" } else { "manual" },
@@ -633,6 +988,7 @@ async fn status(state: &AppState, force: bool) -> Result<UpdateStatus> {
             .as_deref()
             .map(|version| official_command(version, writable)),
         mirror_behind,
+        release_notes,
     })
 }
 
@@ -998,5 +1354,299 @@ mod tests {
             ["--registry", "https://registry.npmjs.org/"]
         );
         assert!(args(None).is_empty());
+    }
+
+    #[test]
+    fn release_version_normalizes_tags_and_rejects_prereleases() {
+        assert_eq!(release_version("v0.1.153").as_deref(), Some("0.1.153"));
+        assert_eq!(release_version(" 0.1.154 ").as_deref(), Some("0.1.154"));
+        assert_eq!(release_version("V1.2.3").as_deref(), Some("1.2.3"));
+        assert_eq!(release_version("v0.1.153-rc.1"), None);
+        assert_eq!(release_version("v0.1.153+build.1"), None);
+        assert_eq!(release_version("v0.1"), None);
+        assert_eq!(release_version("v0.1.2.3"), None);
+        assert_eq!(release_version("latest"), None);
+    }
+
+    #[test]
+    fn github_releases_are_filtered_ordered_newest_first_and_capped_at_ten() {
+        let mut releases = vec![
+            GitHubRelease {
+                tag_name: "v0.1.165".into(),
+                body: Some("too new (beyond target)".into()),
+                draft: false,
+                prerelease: false,
+            },
+            GitHubRelease {
+                tag_name: "v0.1.164-beta.1".into(),
+                body: Some("prerelease".into()),
+                draft: false,
+                prerelease: true,
+            },
+            GitHubRelease {
+                tag_name: "v0.1.163".into(),
+                body: Some("draft".into()),
+                draft: true,
+                prerelease: false,
+            },
+        ];
+        for patch in 150..=162 {
+            releases.push(GitHubRelease {
+                tag_name: format!("v0.1.{patch}"),
+                body: if patch == 158 {
+                    Some("   ".into())
+                } else {
+                    Some(format!("### Changes\r\n- Item {patch}\r\n"))
+                },
+                draft: false,
+                prerelease: false,
+            });
+        }
+        let (notes, saw_target) = extract_github_release_notes(releases, "0.1.150", "0.1.162");
+        assert!(saw_target);
+        // 151..=162 has 12 versions, 158 is empty -> 11 non-empty, capped at 10 (162 down to 152, excluding 158).
+        let versions: Vec<&str> = notes.iter().map(|n| n.version.as_str()).collect();
+        assert_eq!(
+            versions,
+            vec![
+                "0.1.162", "0.1.161", "0.1.160", "0.1.159", "0.1.157", "0.1.156", "0.1.155",
+                "0.1.154", "0.1.153", "0.1.152"
+            ]
+        );
+        assert_eq!(notes[0].body, "### Changes\n- Item 162");
+    }
+
+    #[test]
+    fn changelog_fallback_extracts_versions_between_current_and_target() {
+        let changelog = "\
+# Changelog
+
+## [0.1.155] - 2026-12-09
+- Too new
+
+## [0.1.154] - 2026-12-08
+### Fixes
+- Fix A
+
+## v0.1.153
+- Feature B
+
+## [0.1.152]
+- Already installed
+";
+        let notes = parse_changelog(changelog, "0.1.152", "0.1.154");
+        assert_eq!(
+            notes,
+            vec![
+                ReleaseNote {
+                    version: "0.1.154".into(),
+                    body: "### Fixes\n- Fix A".into(),
+                },
+                ReleaseNote {
+                    version: "0.1.153".into(),
+                    body: "- Feature B".into(),
+                },
+            ]
+        );
+    }
+
+    async fn serve_mock_github(
+        replies: Vec<(&'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0; 16 * 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn test_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn github_fetch_reads_releases_list_and_falls_back_to_tag_changelog_or_empty() {
+        let client = test_http_client();
+
+        // 1. List endpoint returns intermediate releases with expected headers.
+        let list_body = serde_json::json!([
+            {"tag_name": "v0.1.154", "body": "- Fourth", "draft": false, "prerelease": false},
+            {"tag_name": "v0.1.153", "body": "- Third", "draft": false, "prerelease": false},
+            {"tag_name": "v0.1.152", "body": "- Current", "draft": false, "prerelease": false}
+        ])
+        .to_string();
+        let (base, handle) = serve_mock_github(vec![("200 OK", list_body)]).await;
+        let notes = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        let reqs = handle.await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("GET /repos/wnzzer/tendly/releases?per_page=30 "));
+        let lower = reqs[0].to_ascii_lowercase();
+        assert!(lower.contains("user-agent: tendly/"));
+        assert!(lower.contains("accept: application/vnd.github+json"));
+        assert_eq!(
+            notes,
+            vec![
+                ReleaseNote {
+                    version: "0.1.154".into(),
+                    body: "- Fourth".into(),
+                },
+                ReleaseNote {
+                    version: "0.1.153".into(),
+                    body: "- Third".into(),
+                },
+            ]
+        );
+
+        // 2. List fails with 403 rate limit -> falls back to tag endpoint.
+        let tag_body =
+            serde_json::json!({"tag_name": "v0.1.154", "body": "- Single tag note", "draft": false, "prerelease": false})
+                .to_string();
+        let (base, handle) = serve_mock_github(vec![
+            ("403 Forbidden", r#"{"message":"rate limit"}"#.into()),
+            ("200 OK", tag_body),
+        ])
+        .await;
+        let notes = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        let reqs = handle.await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].starts_with("GET /repos/wnzzer/tendly/releases/tags/v0.1.154 "));
+        assert_eq!(
+            notes,
+            vec![ReleaseNote {
+                version: "0.1.154".into(),
+                body: "- Single tag note".into(),
+            }]
+        );
+
+        // 3. Both GitHub endpoints fail -> falls back to CHANGELOG if present, else empty.
+        let (base, handle) = serve_mock_github(vec![
+            ("500 Internal Server Error", "err".into()),
+            ("404 Not Found", "{}".into()),
+        ])
+        .await;
+        let changelog = "## [0.1.154]\n- From changelog\n";
+        let notes =
+            fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", Some(changelog)).await;
+        handle.await.unwrap();
+        assert_eq!(
+            notes,
+            vec![ReleaseNote {
+                version: "0.1.154".into(),
+                body: "- From changelog".into(),
+            }]
+        );
+
+        let (base, handle) = serve_mock_github(vec![
+            ("500 Internal Server Error", "err".into()),
+            ("404 Not Found", "{}".into()),
+        ])
+        .await;
+        let empty = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        handle.await.unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_notes_cache_reuses_entries_until_ttl_or_refresh_or_target_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let cache = Mutex::new(ReleaseNotesCache::default());
+        let calls = AtomicUsize::new(0);
+        let ttl = Duration::from_secs(60);
+
+        // Up-to-date never invokes fetch.
+        let none = release_notes_cached(&cache, "0.1.153", "0.1.153", false, ttl, || async {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            vec![]
+        })
+        .await;
+        assert!(none.is_empty());
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+        // First miss populates cache.
+        let first = release_notes_cached(&cache, "0.1.153", "0.1.154", false, ttl, || async {
+            let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            vec![ReleaseNote {
+                version: "0.1.154".into(),
+                body: format!("note {n}"),
+            }]
+        })
+        .await;
+        assert_eq!(first[0].body, "note 1");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Second non-forced read hits cache.
+        let cached = release_notes_cached(&cache, "0.1.153", "0.1.154", false, ttl, || async {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            vec![]
+        })
+        .await;
+        assert_eq!(cached[0].body, "note 1");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Forced refresh bypasses cache.
+        let refreshed = release_notes_cached(&cache, "0.1.153", "0.1.154", true, ttl, || async {
+            let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            vec![ReleaseNote {
+                version: "0.1.154".into(),
+                body: format!("note {n}"),
+            }]
+        })
+        .await;
+        assert_eq!(refreshed[0].body, "note 2");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Target change misses cache.
+        let next_target =
+            release_notes_cached(&cache, "0.1.153", "0.1.155", false, ttl, || async {
+                let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                vec![ReleaseNote {
+                    version: "0.1.155".into(),
+                    body: format!("note {n}"),
+                }]
+            })
+            .await;
+        assert_eq!(next_target[0].body, "note 3");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+
+        // TTL expiry misses cache.
+        let base = Instant::now();
+        let mut guard = cache.lock().unwrap();
+        guard.set_at(
+            "0.1.153",
+            "0.1.155",
+            vec![ReleaseNote {
+                version: "0.1.155".into(),
+                body: "old".into(),
+            }],
+            base,
+        );
+        assert!(
+            guard
+                .get_at("0.1.153", "0.1.155", ttl, base + Duration::from_secs(59))
+                .is_some()
+        );
+        assert!(
+            guard
+                .get_at("0.1.153", "0.1.155", ttl, base + Duration::from_secs(60))
+                .is_none()
+        );
     }
 }

@@ -2897,6 +2897,8 @@ export const zhCN: Readonly<Record<string, string>> = {
     "安装不会中断任何会话；何时重启由你决定，重启后才运行新版本。",
   "Update now": "立即更新",
   "Release notes": "更新说明",
+  "What's new": "更新内容",
+  "{count} releases": "{count} 个版本",
   "This install belongs to another user (usually installed with sudo). Run this on the server:":
     "当前安装属于其他用户（通常是用 sudo 装的）。请在服务器上运行：",
   "No session is running. Restarting takes Tendly offline for a few seconds.":

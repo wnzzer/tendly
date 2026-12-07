@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import CopyButton from "./CopyButton.vue";
+import UpdateReleaseNotes from "./UpdateReleaseNotes.vue";
 import { errorMessage, request } from "./api";
 import type { BackendHealth } from "./backend-capabilities";
 import {
@@ -12,6 +13,7 @@ import {
   sharedUpdate,
   UPDATE_POLL_MS,
   updateHint,
+  visibleReleaseNotes,
   waitForVersion,
 } from "./update";
 import { useI18n } from "../i18n";
@@ -29,13 +31,14 @@ import { useI18n } from "../i18n";
  * interrupts nothing; restarting stops every running session, so it always
  * says how many (and how many are ticket workers) and asks again first.
  */
-const props = defineProps<{ online: boolean; mobile?: boolean }>();
+const props = defineProps<{ online: boolean; mobile?: boolean; initialOpen?: boolean }>();
 const emit = defineEmits<{ (event: "open-settings"): void }>();
 const { t } = useI18n();
 
 const status = sharedUpdate;
 const hint = computed(() => updateHint(status.value));
-const open = ref(false),
+const notes = computed(() => visibleReleaseNotes(status.value));
+const open = ref(Boolean(props.initialOpen)),
   confirming = ref(false),
   restartFailed = ref(false);
 const busy = ref<"" | "installing" | "restarting" | "counting">("");
@@ -227,6 +230,8 @@ function settings() {
             )
           }}</small>
         </p>
+
+        <UpdateReleaseNotes v-if="notes.length && !confirming" :notes="notes" compact />
 
         <template v-if="hint === 'available'">
           <p class="update-pop-note">
@@ -448,7 +453,7 @@ function settings() {
   top: calc(100% + 8px);
   right: 0;
   z-index: 60;
-  width: 320px;
+  width: min(400px, calc(100vw - 24px));
   padding: 12px 14px 8px;
   border-radius: var(--radius-lg);
   background: var(--surface);
@@ -469,6 +474,8 @@ function settings() {
   left: 10px;
   right: 10px;
   width: auto;
+  max-height: calc(100dvh - var(--mobile-topbar-height, 52px) - env(safe-area-inset-top) - 16px);
+  overflow-y: auto;
 }
 .update-pop > header {
   display: flex;
