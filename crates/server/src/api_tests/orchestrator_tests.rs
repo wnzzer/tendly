@@ -4980,7 +4980,16 @@ async fn a_ticket_reads_small_by_default_and_whole_only_when_asked() {
         json!({ "action": "get", "ticket_id": ticket }),
     )
     .await;
-    let summary_bytes = summary["content"][0]["text"].as_str().unwrap().len();
+    // Timestamps are left out of the count: the clock's sub-second precision is
+    // the platform's (microseconds on macOS, nanoseconds on Linux), and the four
+    // in a read made it 12 bytes longer there than the budget allowed.
+    let summary_bytes: usize = summary["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("_at\":"))
+        .map(|line| line.len() + 1)
+        .sum();
     assert!(
         summary_bytes < 4_000,
         "a ticket read was {summary_bytes} bytes"
