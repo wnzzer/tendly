@@ -3453,7 +3453,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Enable {profile}": "启用 {profile}",
   "Off pauses it: no new tickets or reviews go to it. Sessions already running carry on, and its settings and key are kept.":
     "关闭即停用：不再派新工单，也不再选它做复审。已在运行的会话继续运行，配置和密钥保留。",
-  Reason: "原因",
   "Shown with the endpoint, and to whoever picks one.": "显示在端点旁，选端点时也能看到。",
   Optional: "可选",
   "Enable again at": "到期自动启用",
