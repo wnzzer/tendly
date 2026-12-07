@@ -66,7 +66,11 @@ pub const DEFAULT_CLAUDE_CAP: u64 = 400_000;
 /// the published one) is known and already within it, since the variable
 /// would raise it.
 pub fn claude_cap(state_dir: &Path, model: Option<&str>, cap: Option<u64>) -> Option<u64> {
+    // 0 is the endpoint saying "no limit": Claude Code keeps its own window.
     let cap = cap.unwrap_or(DEFAULT_CLAUDE_CAP);
+    if cap == 0 {
+        return None;
+    }
     let window = model.and_then(|model| context(state_dir, model).context_window);
     match window {
         Some(window) if window <= cap => None,
@@ -265,6 +269,8 @@ mod tests {
         );
         save(&dir, &limits(&[("small-model", 200_000)])).unwrap();
         assert_eq!(claude_cap(&dir, Some("small-model"), None), None);
+        assert_eq!(claude_cap(&dir, None, Some(0)), None, "0 is no limit");
+        assert_eq!(claude_cap(&dir, None, Some(250_000)), Some(250_000));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

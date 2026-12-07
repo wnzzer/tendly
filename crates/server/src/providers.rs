@@ -37,9 +37,9 @@ pub fn validate_context_cap(p: &EndpointProfile) -> Result<(), ApiError> {
             p.provider.label()
         )));
     }
-    if !CONTEXT_CAP_RANGE.contains(&cap) {
+    if cap != 0 && !CONTEXT_CAP_RANGE.contains(&cap) {
         return Err(ApiError::bad(
-            "A context cap is between 100,000 and 10,000,000 tokens",
+            "A context cap is 0 (no limit) or between 100,000 and 10,000,000 tokens",
         ));
     }
     Ok(())

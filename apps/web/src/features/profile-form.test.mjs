@@ -149,3 +149,7 @@ test("a context cap is sent only by a client that has the setting, and clearing 
   assert.equal("context_cap" in profilePayload(empty, undefined, {}, [], false, true), false, "never set, never sent");
   assert.equal(profilePayload(empty, { context_cap: 250000 }, {}, [], false, true).context_cap, null);
 });
+
+test("no limit is a cap of 0 and survives a round trip", () => {
+  assert.equal(profilePayload(form({ context_cap: "0" }), undefined, {}, [], false, true).context_cap, 0);
+});

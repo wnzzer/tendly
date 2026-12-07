@@ -36,7 +36,7 @@ pub fn tools() -> Vec<Value> {
                     "model": { "type": ["string", "null"] },
                     "effort": { "type": ["string", "null"], "description": "Default reasoning effort, e.g. low, medium, high." },
                     "proxy_url": { "type": ["string", "null"] },
-                    "context_cap": { "type": ["integer", "null"], "minimum": 100000, "maximum": 10000000, "description": "Claude Code only: tokens of context a session grows to before it compacts (100000 to 10000000). Null or omitted is the default, 400000." },
+                    "context_cap": { "type": ["integer", "null"], "minimum": 0, "maximum": 10000000, "description": "Claude Code only: tokens of context a session grows to before it compacts (100000 to 10000000). 0 is no limit. Null or omitted is the default, 400000." },
                     "permission_mode": { "type": "string", "enum": ["native", "interactive", "trusted", "plan", "blocked"] },
                     "key": { "type": "string", "enum": ["ask", "none", "keep", "replace"], "description": "create: ask (default when endpoint_url is set) has the person enter a key; none for an endpoint without one. update: keep (default) or replace." },
                     "source_id": { "type": "string", "description": "For import_host: one of the ids host_configurations returns." }
@@ -140,7 +140,14 @@ fn describe(profile: &EndpointProfile) -> Vec<(&'static str, String)> {
         rows.push(("Effort", effort.clone()));
     }
     if let Some(cap) = profile.context_cap {
-        rows.push(("Context cap", format!("{cap} tokens")));
+        rows.push((
+            "Context cap",
+            if cap == 0 {
+                "no limit".into()
+            } else {
+                format!("{cap} tokens")
+            },
+        ));
     }
     if let Some(proxy) = &profile.proxy_url {
         rows.push(("Proxy", proxy.clone()));

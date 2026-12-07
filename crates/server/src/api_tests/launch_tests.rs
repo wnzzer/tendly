@@ -887,6 +887,11 @@ async fn a_claude_launch_compacts_at_its_endpoints_context_cap() {
         ),
         (
             ProviderKind::ClaudeCode,
+            json!({"name":"unlimited","provider":"claude_code","context_cap":0}),
+            None,
+        ),
+        (
+            ProviderKind::ClaudeCode,
             json!({"name":"env wins","provider":"claude_code","context_cap":250000,
                 "environment":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":{"kind":"literal","value":"300k"}}}),
             Some("300k"),

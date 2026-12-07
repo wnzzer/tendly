@@ -74,7 +74,7 @@ export function profilePayload(
   offersApi: boolean,
   offersContextCap = false,
 ) {
-  const cap = Number.parseInt((form.context_cap ?? "").trim(), 10);
+  const cap = Number.parseInt(String(form.context_cap ?? "").trim(), 10);
   return {
     name: form.name.trim(),
     provider: form.provider,

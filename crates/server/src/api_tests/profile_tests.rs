@@ -52,6 +52,9 @@ async fn a_context_cap_is_an_endpoint_setting_of_claude_code_only() {
         cleared["context_cap"].is_null(),
         "null is the default again"
     );
+    let (status, none) = call(f.app(), "PATCH", &url, json!({"context_cap":0})).await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert_eq!(none["context_cap"], 0, "0 is no limit, kept as set");
     let (status, set) = call(f.app(), "PATCH", &url, json!({"context_cap":600000})).await;
     assert_eq!(status, StatusCode::OK, "{set}");
     let (_, list) = call(f.app(), "GET", "/api/endpoint-profiles", json!(null)).await;

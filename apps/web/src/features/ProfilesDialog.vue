@@ -211,6 +211,17 @@ const choices = computed(() => [
   ...Object.entries(aliases.value.value).map(([id, actual]) => ({ id, name: id + " → " + actual })),
   ...offered.value,
 ]);
+/** The context cap as the form offers it: the client's default, a number, or none (0). */
+const contextCapMode = computed({
+  // A number input hands back a number, so compare as text.
+  get: () => {
+    const cap = String(form.context_cap ?? "");
+    return cap === "" ? "default" : cap === "0" ? "none" : "custom";
+  },
+  set: (mode: string) => {
+    form.context_cap = mode === "none" ? "0" : mode === "custom" ? String(client.value.contextCap?.default ?? "") : "";
+  },
+});
 const effortOptions = computed(() =>
   modelEfforts(form.provider, resolved.value || undefined, models.value, form.effort, !editingNative.value),
 );
@@ -476,7 +487,7 @@ function edit(p?: EndpointProfile) {
     api: p?.api ?? "",
     model: p?.model ?? "",
     effort: p?.effort ?? "",
-    context_cap: p?.context_cap ? String(p.context_cap) : "",
+    context_cap: p?.context_cap != null ? String(p.context_cap) : "",
     permission_mode: p?.permission_mode ?? "native",
     secret_ref: p?.secret_ref ?? "",
     proxy_url: p?.proxy_url ?? "",
@@ -1338,18 +1349,24 @@ onBeforeUnmount(() => {
                   ><span class="setting-label"
                     ><strong>{{ t("Context cap") }}</strong
                     ><small>{{
-                      t("Tokens of context a session grows to before it compacts. Empty is {n}.", {
+                      t("Tokens of context a session grows to before it compacts. Default {n}.", {
                         n: client.contextCap.default.toLocaleString("en-US"),
                       })
                     }}</small></span
-                  ><input
-                    v-model="form.context_cap"
-                    type="number"
-                    inputmode="numeric"
-                    :min="client.contextCap.min"
-                    :max="client.contextCap.max"
-                    step="50000"
-                    :placeholder="String(client.contextCap.default)" /></label
+                  ><span class="setting-inline"
+                    ><select v-model="contextCapMode" data-testid="context-cap-mode">
+                      <option value="default">{{ t("Default") }}</option>
+                      <option value="custom">{{ t("Custom") }}</option>
+                      <option value="none">{{ t("No limit") }}</option></select
+                    ><input
+                      v-if="contextCapMode === 'custom'"
+                      v-model="form.context_cap"
+                      type="number"
+                      inputmode="numeric"
+                      data-testid="context-cap-value"
+                      :min="client.contextCap.min"
+                      :max="client.contextCap.max"
+                      step="50000" /></span></label
                 ><label class="setting-row"
                   ><span class="setting-label"
                     ><strong>{{ t("Permission intent") }}</strong
@@ -1535,6 +1552,14 @@ onBeforeUnmount(() => {
   </ModalDialog>
 </template>
 <style scoped>
+.setting-inline {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.setting-inline input {
+  width: 8em;
+}
 .secret-adopt {
   display: flex;
   flex-wrap: wrap;
