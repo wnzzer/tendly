@@ -207,6 +207,8 @@ async fn call(app: Router, method: &str, path: &str, value: Value) -> (StatusCod
         .uri(path)
         .header("host", "127.0.0.1:8787")
         .header("x-tendly-client", "web")
+        // The key the person's window answers with (activity.rs).
+        .header("x-tendly-window", crate::activity::TEST_WINDOW)
         .header("content-type", "application/json")
         .body(Body::from(value.to_string()))
         .unwrap();

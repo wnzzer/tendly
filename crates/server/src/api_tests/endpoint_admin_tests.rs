@@ -731,3 +731,134 @@ async fn a_host_configuration_endpoint_is_paused_and_configured_without_touching
         "the host's files are untouched"
     );
 }
+
+/// A brain's `tendly_endpoint delete` waits for the person like anyone's:
+/// neither the brain itself (with its token, or plainly through loopback,
+/// where the API needs none) nor any request without an open window's key
+/// can approve the card it raised.
+#[tokio::test]
+async fn a_brain_cannot_approve_its_own_delete_and_only_the_window_can() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let profile = claude_endpoint(&f, "claude-3-7-sonnet").await;
+    let workspace = f
+        .state
+        .store
+        .create_workspace("brain", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let brain = f
+        .state
+        .store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "brain")
+        .unwrap();
+    f.state
+        .store
+        .set_session_role(brain.id, Some(tendly_domain::AgentRole::Brain))
+        .unwrap();
+    let brain = f.state.store.get_session(brain.id).unwrap().unwrap();
+    let token = super::agent_roles_tests::running(&f, &brain).await;
+
+    // No window: refused at once, nothing deleted.
+    let refused = super::agent_roles_tests::agent_call(
+        &f,
+        &token,
+        "tendly_endpoint",
+        json!({ "action": "delete", "id": profile.id }),
+    )
+    .await;
+    assert!(
+        error_text(&refused).contains("No Tendly window"),
+        "{refused}"
+    );
+
+    let mut events = f.state.activity.subscribe();
+    let app = f.app();
+    let (call_token, id) = (token.clone(), profile.id);
+    let pending = tokio::spawn(async move {
+        agent_request(
+            app,
+            "POST",
+            "/api/agent/call",
+            Some(&call_token),
+            Some("agent"),
+            json!({ "name": "tendly_endpoint", "arguments": { "action": "delete", "id": id } }),
+        )
+        .await
+    });
+    let card = next_event(&mut events, "request").await;
+    assert_eq!(card["who"]["kind"], "session");
+    let path = format!(
+        "/api/agent-activity/requests/{}",
+        card["id"].as_str().unwrap()
+    );
+    // The brain answers with its own token, as a web client or as an agent.
+    for client in ["web", "agent"] {
+        let (status, _) = agent_request(
+            f.app(),
+            "POST",
+            &path,
+            Some(&token),
+            Some(client),
+            json!({ "approve": true }),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "with its token, as {client}");
+    }
+    // Any local process through loopback without a window's key: a curl.
+    let (status, body) = agent_request(
+        f.app(),
+        "POST",
+        &path,
+        None,
+        Some("web"),
+        json!({ "approve": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // A made-up key is no window's.
+    let request = Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("host", "127.0.0.1:8787")
+        .header("x-tendly-client", "web")
+        .header("x-tendly-window", "guessed")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "approve": true }).to_string()))
+        .unwrap();
+    assert_eq!(
+        f.app().oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    // The agent cannot watch the questions either.
+    let (status, _) = agent_request(
+        f.app(),
+        "GET",
+        "/api/agent-activity/ws",
+        Some(&token),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_ne!(status, StatusCode::SWITCHING_PROTOCOLS);
+    assert!(
+        f.state
+            .store
+            .get_endpoint_profile(profile.id)
+            .unwrap()
+            .is_some(),
+        "nothing is deleted until the person answers"
+    );
+    assert!(!pending.is_finished(), "the brain is still waiting");
+
+    // The person, in the window.
+    let (status, _) = call(f.app(), "POST", &path, json!({ "approve": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, result) = pending.await.unwrap();
+    assert_eq!(tool_text(&result)["deleted"], json!(profile.id));
+    assert!(
+        f.state
+            .store
+            .get_endpoint_profile(profile.id)
+            .unwrap()
+            .is_none()
+    );
+}

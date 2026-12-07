@@ -64,6 +64,11 @@ struct Inner {
     events: broadcast::Sender<Value>,
     pending: Mutex<HashMap<Uuid, Pending>>,
     undo: Mutex<VecDeque<(Uuid, Undo)>>,
+    /// One key per open Tendly window, handed to it over its activity socket
+    /// and good while that socket lives. Only a request carrying one may
+    /// answer a question: an agent calling the API (even on loopback, where
+    /// the API needs no token) cannot approve what it asked for itself.
+    windows: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -78,6 +83,7 @@ impl Default for Activity {
                 events: broadcast::channel(64).0,
                 pending: Mutex::new(HashMap::new()),
                 undo: Mutex::new(VecDeque::new()),
+                windows: Mutex::new(Default::default()),
             }),
         }
     }
@@ -117,10 +123,34 @@ impl Drop for Waiting<'_> {
 }
 
 impl Activity {
-    /// What a browser would see, for tests that play the person.
+    /// What a browser would see, for tests that play the person: a window,
+    /// with the key `TEST_WINDOW` the tests' requests carry.
     #[cfg(test)]
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.inner
+            .windows
+            .lock()
+            .expect("windows")
+            .insert(TEST_WINDOW.into());
         self.inner.events.subscribe()
+    }
+
+    fn open_window(&self) -> String {
+        let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        self.inner
+            .windows
+            .lock()
+            .expect("windows")
+            .insert(key.clone());
+        key
+    }
+
+    fn close_window(&self, key: &str) {
+        self.inner.windows.lock().expect("windows").remove(key);
+    }
+
+    fn is_window(&self, key: &str) -> bool {
+        self.inner.windows.lock().expect("windows").contains(key)
     }
 
     fn watched(&self) -> bool {
@@ -252,9 +282,9 @@ impl Activity {
         kept.remove(index).map(|(_, undo)| undo)
     }
 
-    fn snapshot(&self) -> Value {
+    fn snapshot(&self, window: &str) -> Value {
         let pending = self.inner.pending.lock().expect("pending");
-        json!({ "type": "snapshot", "requests": pending.values().map(|p| p.view.clone()).collect::<Vec<_>>() })
+        json!({ "type": "snapshot", "window": window, "requests": pending.values().map(|p| p.view.clone()).collect::<Vec<_>>() })
     }
 }
 
@@ -265,15 +295,53 @@ pub fn routes() -> Router<AppState> {
         .route("/api/agent-activity/notices/{id}/undo", post(undo))
 }
 
-async fn socket(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+/// The key test requests carry as an open window's.
+#[cfg(test)]
+pub const TEST_WINDOW: &str = "test-window";
+
+/// The header a window answers with.
+const WINDOW_HEADER: &str = "x-tendly-window";
+
+async fn socket(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    // A session's own token opens the agent tools, never the person's window.
+    // A browser always says where the page came from (the guard has checked
+    // it is this server); a script that never says so gets no window key.
+    if crate::agent::is_agent_request(&state, &headers)
+        || !headers.contains_key(axum::http::header::ORIGIN)
+    {
+        return axum::response::IntoResponse::into_response(ApiError::forbidden(
+            "Agents cannot watch the person's questions",
+        ));
+    }
     upgrade.on_upgrade(move |socket| stream(state, socket))
+}
+
+/// Forgets a window's key when its socket closes, however it closes.
+struct OpenWindow {
+    activity: Activity,
+    key: String,
+}
+impl Drop for OpenWindow {
+    fn drop(&mut self) {
+        self.activity.close_window(&self.key);
+    }
 }
 
 async fn stream(state: AppState, mut socket: WebSocket) {
     let activity = state.activity.clone();
+    let window = OpenWindow {
+        key: activity.open_window(),
+        activity: activity.clone(),
+    };
     let mut events = activity.inner.events.subscribe();
     if socket
-        .send(Message::Text(activity.snapshot().to_string().into()))
+        .send(Message::Text(
+            activity.snapshot(&window.key).to_string().into(),
+        ))
         .await
         .is_err()
     {
@@ -285,7 +353,7 @@ async fn stream(state: AppState, mut socket: WebSocket) {
                 let text = match event {
                     Ok(event) => event.to_string(),
                     // Fell behind: start again from what is pending now.
-                    Err(broadcast::error::RecvError::Lagged(_)) => activity.snapshot().to_string(),
+                    Err(broadcast::error::RecvError::Lagged(_)) => activity.snapshot(&window.key).to_string(),
                     Err(broadcast::error::RecvError::Closed) => return,
                 };
                 if socket.send(Message::Text(text.into())).await.is_err() {
@@ -308,11 +376,43 @@ struct AnswerInput {
     secret: Option<String>,
 }
 
+/// Whether this request comes from an open Tendly window: it carries the key
+/// that window's socket was given, and no agent's identity.
+fn from_window(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    !crate::agent::is_agent_request(state, headers)
+        && headers
+            .get("x-tendly-client")
+            .is_none_or(|client| client != "agent")
+        && headers
+            .get(WINDOW_HEADER)
+            .and_then(|key| key.to_str().ok())
+            .is_some_and(|key| state.activity.is_window(key))
+}
+
 async fn answer(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     Json(input): Json<AnswerInput>,
 ) -> Result<Json<Value>, ApiError> {
+    // Approving is the person's, in the window that showed the question. A
+    // call to the API without a window's key -- an agent answering its own
+    // request through loopback, say -- is refused, and logged.
+    if !from_window(&state, &headers) {
+        tracing::warn!(request = %id, approve = input.approve, "refused an answer that did not come from a Tendly window");
+        return Err(ApiError::forbidden(
+            "Only the person can answer this, in an open Tendly window. Agents cannot approve requests.",
+        ));
+    }
+    let title = state
+        .activity
+        .inner
+        .pending
+        .lock()
+        .expect("pending")
+        .get(&id)
+        .map(|pending| pending.view["title"].clone());
+    tracing::info!(request = %id, approve = input.approve, title = ?title, "a Tendly window answered an agent's request");
     let secret = input
         .secret
         .map(|value| value.trim().to_owned())

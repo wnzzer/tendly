@@ -39,7 +39,7 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 
 ## What you see
 
-A change that asks you first appears in the Tendly window as a card: who is asking, what would change, and **Approve** / **Decline**. The call waits up to five minutes for your answer; with no Tendly window open it fails at once instead.
+A change that asks you first appears in the Tendly window as a card: who is asking, what would change, and **Approve** / **Decline**. The call waits up to five minutes for your answer; with no Tendly window open it fails at once instead. Only an open Tendly window can answer a card: each window gets a key of its own over its activity connection, and an answer without one is refused (403) and logged. So no agent -- the super agent included, with its token or through loopback, where the API needs none -- can approve what it asked for, and every answer is written to the server log with the card it answered. On a machine where other local programs should not reach Tendly at all, set an access token (see [Configuration](configuration.md#settings-file)).
 
 When an endpoint needs an API key, the card has a key field. The key goes from that field to Tendly's key store (see [Configuration](configuration.md#state-and-credentials)) and never through the agent or its conversation. Agents are told never to ask for a key in chat.
 
