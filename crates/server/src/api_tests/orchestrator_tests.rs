@@ -7399,3 +7399,401 @@ async fn a_reported_rate_limit_replaces_the_worker_in_its_worktree_without_wakin
     );
     f.state.chats.shutdown().await;
 }
+
+#[tokio::test]
+async fn restart_reconciliation_marks_missing_running_and_waiting_workers_stalled_and_keeps_checks_watching()
+ {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    set_brain_window(&f, 0).await;
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "code"),
+            ticket(&f, "B", &[], "conclusion"),
+        ]),
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let a_worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let b_worker: Uuid = view["tickets"][1]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, a_worker, "turn", Some("completed")).await;
+    wait_event(&f, b_worker, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, a_worker).await;
+    wait_for_worker_idle(&f, b_worker).await;
+
+    // B asks a question with an automatic check; A finished a turn and is idle.
+    let b_token = token_of(&f, b_worker);
+    let ask = agent_call(
+        &f,
+        &b_token,
+        "tendly_report",
+        json!({
+            "state": "waiting",
+            "summary": "Waiting for tag push",
+            "question": "Push tag v0.1.152",
+            "command": "git push origin refs/tags/v0.1.152",
+            "check": { "run": "git rev-parse --verify refs/tags/worker-gone-reconcile", "every_seconds": 30 },
+        }),
+    )
+    .await;
+    assert_eq!(ask["isError"], false, "{ask}");
+
+    // Simulate Tendly restarting: stop the live chat runtimes without clearing the DB,
+    // then run persistence restart reconciliation and stall startup reconciliation.
+    f.state.chats.shutdown().await;
+    f.state.store.reconcile_after_restart().unwrap();
+    crate::stall::reconcile_after_restart(&f.state)
+        .await
+        .unwrap();
+
+    let view = view_of(&f, &requirement).await;
+    for (idx, key) in [(0, "A"), (1, "B")] {
+        let entry = &view["tickets"][idx];
+        assert_eq!(entry["stage"], "running", "{key}: {entry}");
+        assert_eq!(entry["stall"]["kind"], "exited", "{key}: {entry}");
+        assert!(
+            entry["stall"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("进程已退出")),
+            "{key}: {entry}"
+        );
+    }
+    // B's automatic check remains watching despite the Tendly-authored stall report.
+    let b_id: Uuid = ids["B"].parse().unwrap();
+    let b_reports = f.state.store.reports(b_worker, 10).unwrap();
+    let ask_report_id = b_reports
+        .iter()
+        .find(|report| report.state == ReportState::Waiting)
+        .unwrap()
+        .id;
+    let ask_row = f.state.store.report_ask(ask_report_id).unwrap().unwrap();
+    assert_eq!(ask_row.check.unwrap().status, "watching");
+    assert_eq!(
+        f.state
+            .store
+            .latest_worker_authored_report_id(b_worker)
+            .unwrap(),
+        Some(ask_report_id)
+    );
+    assert!(
+        !f.state
+            .store
+            .brains_with_pending_decisions()
+            .unwrap()
+            .is_empty(),
+        "brain must be woken for exited workers (ticket {b_id})"
+    );
+    // Restarting the brain delivers the batched blocked notifications.
+    crate::conversations::open(&f.state, brain).await.unwrap();
+    wait_told(&f, brain, "进程已退出").await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn periodic_stall_sweep_catches_gone_worker_and_manual_restart_preserves_checkout_handoff_and_parked_messages()
+ {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    set_brain_window(&f, 0).await;
+    let (requirement, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old_worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let checkout_path = view["tickets"][0]["checkout_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let checkout_branch = view["tickets"][0]["checkout_branch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_event(&f, old_worker, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, old_worker).await;
+
+    // Worker records a progress note and leaves an uncommitted file before dying.
+    let worker_token = token_of(&f, old_worker);
+    let noted = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({
+            "state": "progress",
+            "summary": "Halfway done",
+            "notes": { "done": "Analyzed stall sweep", "next": "Finish patch" }
+        }),
+    )
+    .await;
+    assert_eq!(noted["isError"], false, "{noted}");
+    std::fs::write(Path::new(&checkout_path).join("wip-handoff.txt"), "keep me").unwrap();
+
+    // Stop the worker unexpectedly (process killed / exited without stop_reason).
+    stop_idle(&f, old_worker).await;
+    crate::stall::sweep(&f.state).await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stall"]["kind"], "exited", "{view}");
+    wait_told(&f, brain, "进程已退出").await;
+
+    // A message parked for the ticket before restart is delivered once restarted.
+    let parked_id = Uuid::new_v4();
+    let target = tendly_domain::Ref::uuid(tendly_domain::RefKind::Ticket, ticket_id);
+    let (status, parked) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{brain}/conversation/message"),
+        json!({"id": parked_id, "target_ref": target, "content": "Parked before manual restart"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{parked}");
+    assert_eq!(parked["delivery"], "parked", "{parked}");
+
+    // One-click restart (empty JSON body, matching tendly_ticket restart defaults).
+    let (status, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_id}/restart"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restarted}");
+    let new_ticket = &restarted["tickets"][0];
+    let new_worker: Uuid = new_ticket["session_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(new_worker, old_worker);
+    assert_eq!(new_ticket["stall"], Value::Null);
+    assert_eq!(new_ticket["checkout_path"], checkout_path);
+    assert_eq!(new_ticket["checkout_branch"], checkout_branch);
+    assert_eq!(new_ticket["restarts"][0]["by"], "person");
+
+    wait_event(&f, new_worker, "turn", Some("completed")).await;
+    wait_for_message_delivery(&f, parked_id).await;
+    let events = f.state.store.conversation(new_worker).unwrap().events;
+    let first_prompt = events
+        .iter()
+        .find(|e| e["role"] == "user")
+        .and_then(|e| e["text"].as_str())
+        .unwrap();
+    assert!(
+        first_prompt.contains("Analyzed stall sweep"),
+        "{first_prompt}"
+    );
+    assert!(first_prompt.contains("Finish patch"), "{first_prompt}");
+    assert!(first_prompt.contains("wip-handoff.txt"), "{first_prompt}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["role"] == "user" && e["id"] == parked_id.to_string()),
+        "parked message should be delivered to the restarted worker"
+    );
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn automatic_check_succeeding_after_worker_exit_restarts_a_worker_or_wakes_the_brain_when_paused()
+ {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    set_brain_window(&f, 0).await;
+    let (requirement, _) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old_worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let checkout_path = view["tickets"][0]["checkout_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_event(&f, old_worker, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, old_worker).await;
+
+    let worker_token = token_of(&f, old_worker);
+    let ask = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({
+            "state": "waiting",
+            "summary": "Waiting for tag",
+            "question": "Push tag v0.1.152",
+            "check": { "run": "git rev-parse --verify refs/tags/check-restart-v1", "every_seconds": 30 },
+            "notes": { "done": "Built release", "next": "Verify release after tag" }
+        }),
+    )
+    .await;
+    assert_eq!(ask["isError"], false, "{ask}");
+
+    // Worker exits and stall::sweep marks the ticket exited.
+    stop_idle(&f, old_worker).await;
+    crate::stall::sweep(&f.state).await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["stall"]["kind"], "exited", "{view}");
+
+    // Check succeeds while worker is gone: auto-restarts a worker and delivers the auto answer.
+    git(&f.path.join("repo"), &["tag", "check-restart-v1"]);
+    crate::report_asks::sweep(&f.state).await.unwrap();
+
+    let view = view_of(&f, &requirement).await;
+    let t = &view["tickets"][0];
+    let new_worker: Uuid = t["session_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(new_worker, old_worker);
+    assert_eq!(t["stall"], Value::Null, "{t}");
+    assert_eq!(t["checkout_path"], checkout_path);
+    assert_eq!(t["restarts"][0]["by"], "scheduler");
+    wait_event(&f, new_worker, "turn", Some("completed")).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            crate::conversations::drain_agent_queue(&f.state).await;
+            let events = f.state.store.conversation(new_worker).unwrap().events;
+            if events.iter().any(|event| {
+                event["role"] == "user"
+                    && event["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Tendly detected it automatically"))
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("restarted worker receives the automatic check completion message");
+
+    // When the check succeeds with no eligible endpoint (or paused), the brain is woken instead.
+    wait_for_worker_idle(&f, new_worker).await;
+    let new_token = token_of(&f, new_worker);
+    let ask2 = agent_call(
+        &f,
+        &new_token,
+        "tendly_report",
+        json!({
+            "state": "waiting",
+            "summary": "Waiting for second tag",
+            "question": "Push tag v0.1.153",
+            "check": { "run": "git rev-parse --verify refs/tags/check-restart-v2", "every_seconds": 30 },
+        }),
+    )
+    .await;
+    assert_eq!(ask2["isError"], false, "{ask2}");
+    stop_idle(&f, new_worker).await;
+    git(&f.path.join("repo"), &["tag", "check-restart-v2"]);
+    for profile in f.state.store.list_endpoint_profiles().unwrap() {
+        crate::stall::hold(
+            profile.id,
+            tendly_domain::StallKind::Quota,
+            "All endpoints held".into(),
+            chrono::Utc::now() + chrono::Duration::minutes(30),
+        );
+    }
+    crate::report_asks::sweep(&f.state).await.unwrap();
+    let after = view_of(&f, &requirement).await;
+    assert_eq!(
+        after["tickets"][0]["session_id"],
+        json!(new_worker.to_string())
+    );
+    crate::scheduler::pass(&f.state).await;
+    wait_told(&f, brain, "automatic check").await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn person_reply_to_waiting_ticket_with_gone_worker_parks_without_marking_answered_until_restarted()
+ {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let ticket_id: Uuid = ids["A"].parse().unwrap();
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let old_worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, old_worker, "turn", Some("completed")).await;
+    wait_for_worker_idle(&f, old_worker).await;
+
+    let worker_token = token_of(&f, old_worker);
+    let ask = agent_call(
+        &f,
+        &worker_token,
+        "tendly_report",
+        json!({
+            "state": "waiting",
+            "summary": "Waiting for confirmation",
+            "question": "Did you push the tag?",
+            "options": ["Done"]
+        }),
+    )
+    .await;
+    assert_eq!(ask["isError"], false, "{ask}");
+
+    // Worker dies before the user sends their reply.
+    stop_idle(&f, old_worker).await;
+    let reply_id = Uuid::new_v4();
+    let target = tendly_domain::Ref::uuid(tendly_domain::RefKind::Ticket, ticket_id);
+    let (status, receipt) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{old_worker}/conversation/message"),
+        json!({ "id": reply_id, "target_ref": target, "content": "Done" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["delivery"], "parked", "{receipt}");
+    assert_eq!(receipt["sent"], false, "{receipt}");
+
+    // The question MUST NOT be marked answered while parked on a dead worker.
+    let view = view_of(&f, &requirement).await;
+    assert!(
+        view["tickets"][0]["last_report"]["ask"]["answer"].is_null(),
+        "parked reply must not mark question answered: {view}"
+    );
+
+    // Clicking "Restart and deliver" restarts the ticket and delivers the parked reply.
+    let (status, restarted) = call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/tickets/{ticket_id}/restart"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restarted}");
+    let new_worker: Uuid = restarted["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(new_worker, old_worker);
+    wait_event(&f, new_worker, "turn", Some("completed")).await;
+    wait_for_message_delivery(&f, reply_id).await;
+    assert!(
+        f.state
+            .store
+            .conversation(new_worker)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| event["role"] == "user" && event["id"] == reply_id.to_string())
+    );
+    let old_report_id = f.state.store.reports(old_worker, 1).unwrap()[0].id;
+    let ask_after = f.state.store.report_ask(old_report_id).unwrap().unwrap();
+    assert_eq!(
+        ask_after.answer.as_ref().map(|a| a.by.as_str()),
+        Some("person")
+    );
+    f.state.chats.shutdown().await;
+}

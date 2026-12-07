@@ -307,6 +307,19 @@ async function saveTicketConfiguration(configuration: TicketConfiguration) {
     busy.value = "";
   }
 }
+async function restartTicketNow(ticket: Ticket) {
+  if (busy.value) return;
+  busy.value = `restart:${ticket.id}`;
+  ticketDetailError.value = "";
+  try {
+    await restartTicket(ticket.id);
+    await refresh();
+  } catch (error) {
+    ticketDetailError.value = errorMessage(error);
+  } finally {
+    busy.value = "";
+  }
+}
 const sessionOf = (ticket: Ticket) => props.sessions.find(session => session.id === ticket.session_id);
 /** A session opens beside the drawer: the requirement's page, a modal, steps aside for it. */
 function openTicket(ticket: Ticket) {
@@ -451,33 +464,39 @@ function primary(item: AttentionItem) {
 // A row's one main action and its menu follow the ticket's state; the same
 // ones in the drawer, on the requirement's page and in the waiting list.
 const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { session: !!sessionOf(ticket) });
-/** The one thing a list row still shows as a button: answering or accepting, the person's to do. */
+/** The one thing a list row still shows as a button: answering, accepting or restarting, the person's to do. */
 function rowPill(ticket: Ticket) {
   const actions = rowActions(ticket);
   const primary = actions.primary;
-  if (primary && (primary.id === "answer" || primary.id === "accept")) return primary;
+  if (primary && (primary.id === "answer" || primary.id === "accept" || primary.id === "restart")) return primary;
   const opens = primary?.id === "open" || actions.menu.some(action => action.id === "open");
   return approvalPill(ticket) && opens ? { id: "open" as const, label: "Approve…" } : undefined;
 }
 /** An approval its row cannot decide inline (no request card below it) is opened in its session. */
 const approvalPill = (ticket: Ticket) => ticketAttention(ticket)?.kind === "approval" && !ticket.approvals?.length;
-/** What the pill leads to, so a stopped worker with a question reads as "answer, and it goes on". */
+/** What the pill leads to, so a missing worker reads honestly instead of promising delivery. */
 function pillHint(ticket: Ticket) {
   const pill = rowPill(ticket);
+  if (pill?.id === "restart") return t("Restart a worker in the same worktree");
   if (pill?.id === "answer")
-    return isWorking(ticket)
-      ? t("Answer its question")
-      : t("Its worker has stopped for your answer; answering resumes it");
+    return ticket.activity === "stopped"
+      ? t("Its worker session is no longer running; answering will prompt to restart and deliver")
+      : isWorking(ticket)
+        ? t("Answer its question")
+        : t("Send your answer to the worker");
   if (pill?.id === "open") return t("Its worker waits for your approval; open its session to decide");
   return pill?.id === "accept" ? t("Accept the delivered work") : "";
 }
 const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
 type Place = "drawer" | "att" | "req";
 /** Where a row opened its one line to answer, nudge or move a ticket, if one is open. */
-const inline = ref<{ place: Place; ticketId: string; kind: "swap" | "message" | "answer" }>();
+const inline = ref<{ place: Place; ticketId: string; kind: "swap" | "message" | "answer"; parked?: boolean }>();
 const inlineError = ref("");
 const inlineOf = (place: Place, ticket: Ticket) =>
   inline.value?.place === place && inline.value.ticketId === ticket.id ? inline.value.kind : undefined;
+const inlineParked = (place: Place, ticket: Ticket) =>
+  inline.value?.place === place && inline.value.ticketId === ticket.id && !!inline.value.parked;
+const workerStopped = (ticket: Ticket) => !!ticket.session_id && ticket.activity === "stopped";
 const swapChoices = () => swapDestinations(props.profiles, endpointHolds.value);
 const swapStart = (ticket: Ticket) =>
   swapDefault(ticket, swapChoices(), preferenceFor(ticket.provider)?.last_endpoint_profile_id);
@@ -508,6 +527,9 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
   switch (id) {
     case "retry":
       void act(`retry:${ticket.id}`, () => retryTicket(ticket.id));
+      break;
+    case "restart":
+      void act(`restart:${ticket.id}`, () => restartTicket(ticket.id));
       break;
     case "swap":
     case "executor":
@@ -571,18 +593,57 @@ async function interrupt(ticket: Ticket) {
   }
 }
 /** Said to one worker: sent when it is between turns, steered while it is in one. */
-async function sendInline(ticket: Ticket, text: string) {
+async function sendInline(ticket: Ticket, text: string, place?: Place) {
   busy.value = `send:${ticket.id}`;
   inlineError.value = "";
+  const targetPlace = place ?? inline.value?.place ?? "drawer";
+  const targetKind = inline.value?.kind === "message" ? "message" : "answer";
   try {
     const [step] = await runBatch(batchPlan(inTurn(ticket) ? "steer" : "send", [ticket]), text);
     if (step.error) inlineError.value = step.error;
     else if (step.skip) inlineError.value = t("It has no running worker to tell");
-    else {
+    else if (step.parked) {
+      inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true };
+      inlineError.value = t(
+        "The worker session is no longer running; your reply was parked and has not been delivered yet.",
+      );
+    } else {
       inline.value = undefined;
-      if (step.queued || step.parked) showBatchOutcome([step]);
+      if (step.queued) showBatchOutcome([step]);
     }
     await refresh();
+  } finally {
+    busy.value = "";
+  }
+}
+/** Park the reply if not sent yet, then restart the ticket so the new worker receives it. */
+async function restartAndDeliverInline(ticket: Ticket, text?: string, place?: Place) {
+  busy.value = `restart:${ticket.id}`;
+  inlineError.value = "";
+  const targetPlace = place ?? inline.value?.place ?? "drawer";
+  const targetKind = inline.value?.kind === "message" ? "message" : "answer";
+  let parkedNow = inline.value?.parked ?? false;
+  try {
+    if (text !== undefined) {
+      const [step] = await runBatch(batchPlan("send", [ticket]), text);
+      if (step.error) {
+        inlineError.value = step.error;
+        return;
+      }
+      if (step.skip) {
+        inlineError.value = t("It has no running worker to tell");
+        return;
+      }
+      if (step.parked) parkedNow = true;
+    }
+    await restartTicket(ticket.id);
+    inline.value = undefined;
+    await refresh();
+  } catch (error) {
+    if (parkedNow) {
+      inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true };
+    }
+    inlineError.value = errorMessage(error);
   } finally {
     busy.value = "";
   }
@@ -1299,9 +1360,11 @@ async function setUp() {
                     : t(
                         item.kind === "held" && item.ticket?.base_error
                           ? "Base unavailable"
-                          : item.kind === "watchdog"
-                            ? item.text
-                            : ATTENTION[item.kind].label,
+                          : item.kind === "stuck" && item.ticket?.stall?.kind === "exited"
+                            ? "Stuck (worker exited)"
+                            : item.kind === "watchdog"
+                              ? item.text
+                              : ATTENTION[item.kind].label,
                       )
                 }}</span><template v-if="item.kind !== 'plan' && item.kind !== 'watchdog' && item.text">
                   ·
@@ -1333,7 +1396,7 @@ async function setUp() {
               v-if="item.ticket && item.kind === 'question'"
               :ticket="item.ticket"
               :busy="!!busy"
-              @reply="text => sendInline(item.ticket!, text)"
+              @reply="text => sendInline(item.ticket!, text, 'att')"
             />
             <TicketInline
               v-if="item.ticket && inlineOf('att', item.ticket)"
@@ -1343,12 +1406,15 @@ async function setUp() {
               :destinations="swapChoices()"
               :initial="swapStart(item.ticket)"
               :steer="inTurn(item.ticket)"
+              :worker-stopped="workerStopped(item.ticket)"
+              :parked="inlineParked('att', item.ticket)"
               :prefill="nudge(item.ticket)"
               :busy="!!busy"
               :error="inlineError"
               @close="inline = undefined"
-              @send="text => sendInline(item.ticket!, text)"
+              @send="text => sendInline(item.ticket!, text, 'att')"
               @swap="configuration => swapInline(item.ticket!, configuration)"
+              @restart-and-deliver="text => restartAndDeliverInline(item.ticket!, text, 'att')"
             />
             <!-- One line: what keeps it from being delivered. The conditions and their output are in the drawer. -->
             <div
@@ -1669,7 +1735,7 @@ async function setUp() {
                   </TicketRowActions>
                 </div>
                 <p v-if="rowNote(ticket)" class="tr-note" :title="rowNote(ticket)">{{ rowNote(ticket) }}</p>
-                <TicketAsk :ticket="ticket" :busy="!!busy" @reply="text => sendInline(ticket, text)" />
+                <TicketAsk :ticket="ticket" :busy="!!busy" @reply="text => sendInline(ticket, text, 'drawer')" />
                 <TicketInline
                   v-if="inlineOf('drawer', ticket)"
                   :key="`inline:${ticket.id}:${inlineOf('drawer', ticket)}`"
@@ -1678,12 +1744,15 @@ async function setUp() {
                   :destinations="swapChoices()"
                   :initial="swapStart(ticket)"
                   :steer="inTurn(ticket)"
+                  :worker-stopped="workerStopped(ticket)"
+                  :parked="inlineParked('drawer', ticket)"
                   :prefill="nudge(ticket)"
                   :busy="!!busy"
                   :error="inlineError"
                   @close="inline = undefined"
-                  @send="text => sendInline(ticket, text)"
+                  @send="text => sendInline(ticket, text, 'drawer')"
                   @swap="configuration => swapInline(ticket, configuration)"
+                  @restart-and-deliver="text => restartAndDeliverInline(ticket, text, 'drawer')"
                 />
                 <PermissionRequest
                   v-for="request in ticket.approvals"
@@ -1821,6 +1890,7 @@ async function setUp() {
       @close="ticketDetailId = ''"
       @save="saveTicketConfiguration"
       @restart="showTicket(ticketDetail.id, true)"
+      @restart-now="restartTicketNow(ticketDetail)"
       @open-worker="
         openTicket(ticketDetail);
         ticketDetailId = '';

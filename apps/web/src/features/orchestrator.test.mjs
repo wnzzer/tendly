@@ -477,6 +477,12 @@ test("ticket status: only what the person must act on waits; quiet states stay q
     false,
   ]);
   assert.deepEqual(status("running", { last_report: report("blocked", "No key") }), ["danger", "Stuck", true, false]);
+  assert.deepEqual(status("running", { stall: { kind: "exited", reason: "gone" } }), [
+    "danger",
+    "Stuck (worker exited)",
+    true,
+    false,
+  ]);
   assert.deepEqual(status("running", { activity: "working" }), ["run", "Running", false, true]);
   // Between turns without a report: idle and quiet, not amber, not in "for you".
   assert.deepEqual(status("running", { unreported: true, activity: "idle" }), [
@@ -681,8 +687,14 @@ test("each state's row offers one main action that follows it, and a short menu 
       ["open", "interrupt", "cancel"],
     ],
     [
-      "stuck",
+      "stuck (worker exited)",
       ticket("A", "running", { stall: { kind: "exited", reason: "gone" } }),
+      "restart",
+      ["swap", "open", "message", "cancel"],
+    ],
+    [
+      "stuck (quota)",
+      ticket("A", "running", { stall: { kind: "quota", reason: "out of quota" } }),
       "swap",
       ["open", "message", "cancel"],
     ],

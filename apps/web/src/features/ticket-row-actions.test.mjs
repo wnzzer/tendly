@@ -25,6 +25,7 @@ after(async () => {
 
 const open = { id: "open", label: "Open session" };
 const answer = { id: "answer", label: "Answer" };
+const restart = { id: "restart", label: "Restart" };
 const cancel = { id: "cancel", label: "Cancel ticket", danger: true };
 const render = props => renderToString(createSSRApp(Actions, { ticketKey: "A", ...props }));
 
@@ -42,6 +43,17 @@ test("what the person must do stays out as a small pill that says what follows",
     actions: { primary: answer, menu: [open, cancel] },
   });
   assert.match(html, /class="tr-pill answer"[^>]*data-action="answer"[^>]*title="answering resumes it"/);
+  assert.doesNotMatch(html, /tr-main/);
+});
+
+test("a worker-exited ticket keeps a one-click restart pill on quiet rows too", async () => {
+  const html = await render({
+    quiet: true,
+    hint: "Restart a worker in the same worktree",
+    actions: { primary: restart, menu: [open, cancel] },
+  });
+  assert.match(html, /class="tr-pill restart"[^>]*data-action="restart"/);
+  assert.match(html, />Restart</);
   assert.doesNotMatch(html, /tr-main/);
 });
 

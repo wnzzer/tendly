@@ -3139,6 +3139,17 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Plan to approve": "待批准",
   "Ready for review": "就绪待验收",
   Stuck: "受阻",
+  "Stuck (worker exited)": "受阻（worker 已退出）",
+  Restart: "重启",
+  "Restart and deliver": "重启并送达",
+  "Restart a worker in the same worktree": "在同一工作树中重启 worker",
+  "Its worker session is no longer running; answering will prompt to restart and deliver":
+    "当前 worker 会话已不在，回复后将提示重启并送达",
+  "Send your answer to the worker": "把你的回答发给 worker",
+  "The worker session is no longer running; restarting will deliver your reply to the new worker.":
+    "当前 worker 会话已不在，重启后会将你的回复送达新 worker。",
+  "The worker session is no longer running; your reply was parked and has not been delivered yet.":
+    "当前 worker 会话已不在，你的回复已暂存但尚未送达。",
   Queued: "排队",
   Running: "运行",
   "In review": "待验收",

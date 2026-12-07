@@ -2698,6 +2698,14 @@ pub(crate) struct RestartInput {
 /// Tickets being restarted now: one restart of a ticket at a time.
 static RESTARTING: StdMutex<Option<HashSet<TicketId>>> = StdMutex::new(None);
 
+pub(crate) fn restarting(id: TicketId) -> bool {
+    RESTARTING
+        .lock()
+        .expect("restarting")
+        .as_ref()
+        .is_some_and(|all| all.contains(&id))
+}
+
 struct RestartClaim(TicketId);
 impl Drop for RestartClaim {
     fn drop(&mut self) {
@@ -2764,10 +2772,85 @@ pub(crate) async fn watchdog_restart(
 enum RestartMode<'a> {
     Manual,
     Queued,
+    Check {
+        reason: String,
+    },
     Automatic {
         expected: &'a Ticket,
         reason: String,
     },
+}
+
+/// Restart a worker automatically when a waiting question's read-only check
+/// succeeded after the previous worker stopped or exited.
+pub(crate) async fn check_restart(
+    state: &AppState,
+    ticket: &Ticket,
+    check_run: &str,
+) -> Result<Ticket, ApiError> {
+    let _pass = crate::scheduler::PASS.lock().await;
+    if crate::scheduler::dispatch_paused(state) {
+        return Err(ApiError::conflict(crate::scheduler::PAUSED_START));
+    }
+    let current = ticket_record(state, ticket.id).await?;
+    if current.stage != TicketStage::Running || current.session_id != ticket.session_id {
+        return Ok(current);
+    }
+    if current
+        .session_id
+        .is_some_and(|session| crate::agent::live(state, session))
+    {
+        return Ok(current);
+    }
+    let same_endpoint = if let Some(endpoint_id) = current.endpoint_id {
+        crate::stall::held(endpoint_id).is_none()
+            && crate::endpoint_usability::require(
+                state,
+                Some(endpoint_id),
+                current.provider,
+                current.model.as_deref(),
+            )
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    let to = if same_endpoint {
+        RestartInput {
+            provider: None,
+            endpoint_id: current.endpoint_id,
+            model: current.model.clone(),
+            effort: current.effort.clone(),
+            watchdog: None,
+        }
+    } else {
+        let limits = crate::scheduler::settings(state);
+        let Some(profile) =
+            crate::scheduler::next_worker_endpoint(state, &current, &limits, current.endpoint_id)
+                .await?
+        else {
+            return Err(ApiError::conflict(
+                "No eligible endpoint is available to restart the worker after its automatic check succeeded",
+            ));
+        };
+        RestartInput {
+            provider: Some(profile.provider.as_str().to_owned()),
+            endpoint_id: Some(profile.id),
+            model: None,
+            effort: None,
+            watchdog: None,
+        }
+    };
+    restart(
+        state,
+        current.id,
+        to,
+        "scheduler",
+        RestartMode::Check {
+            reason: format!("Automatic check `{check_run}` succeeded while the worker was gone"),
+        },
+    )
+    .await
 }
 
 pub(crate) async fn automatic_restart(
@@ -2823,7 +2906,7 @@ async fn restart(
             ticket.key
         )));
     }
-    let automatic = match mode {
+    let (automatic, check_reason) = match mode {
         RestartMode::Automatic { expected, reason } => {
             if &ticket != expected || crate::scheduler::dispatch_paused(state) {
                 return Err(ApiError::conflict(
@@ -2839,9 +2922,10 @@ async fn restart(
             ) {
                 return Err(ApiError::conflict("The current worker is active"));
             }
-            Some(reason)
+            (Some(reason), None)
         }
-        _ => None,
+        RestartMode::Check { reason } => (None, Some(reason)),
+        _ => (None, None),
     };
     let requirement = db(state, {
         let id = ticket.requirement_id;
@@ -2956,6 +3040,7 @@ async fn restart(
     next.model = model.clone();
     next.effort = effort.clone();
     let reason = automatic
+        .or(check_reason)
         .or_else(|| {
             to.watchdog
                 .as_ref()

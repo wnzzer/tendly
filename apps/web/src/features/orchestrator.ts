@@ -807,14 +807,19 @@ export const setExecutor = (id: string, to: TicketConfiguration) =>
     json("PUT", { provider: to.provider, endpoint_id: to.endpointId, model: to.model, effort: to.effort }),
   );
 
-/** Continue in the same worktree and branch on the chosen configuration. */
-export const restartTicket = (id: string, to: TicketConfiguration) =>
-  post(`/tickets/${encodeURIComponent(id)}/restart`, {
-    provider: to.provider,
-    endpoint_id: to.endpointId,
-    model: to.model,
-    effort: to.effort,
-  });
+/** Continue in the same worktree and branch on the ticket's or chosen configuration. */
+export const restartTicket = (id: string, to?: TicketConfiguration) =>
+  post(
+    `/tickets/${encodeURIComponent(id)}/restart`,
+    to
+      ? {
+          provider: to.provider,
+          endpoint_id: to.endpointId,
+          model: to.model,
+          effort: to.effort,
+        }
+      : {},
+  );
 /** Endpoints that get no new tickets now, and until when. */
 export const listEndpointHolds = () =>
   request<{ holds: EndpointHold[] }>(`${base}/endpoint-holds`).then(body => body.holds);
@@ -974,6 +979,7 @@ export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "deta
 
 export type RowActionId =
   | "retry"
+  | "restart"
   | "swap"
   | "executor"
   | "open"
@@ -999,6 +1005,7 @@ export interface RowActions {
 
 const ROW = {
   retry: { id: "retry", label: "Retry start" },
+  restart: { id: "restart", label: "Restart" },
   swapQueued: { id: "swap", label: "Change endpoint" },
   swapRunning: { id: "swap", label: "Continue on another endpoint" },
   executor: { id: "executor", label: "Change executor" },
@@ -1042,8 +1049,11 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
     case "approval":
       return rows(undefined, ...open);
     case "reserve":
-    case "stuck":
       return rows(swap, ...open, ROW.message);
+    case "stuck":
+      return ticket.stall?.kind === "exited"
+        ? rows(ROW.restart, swap, ...open, ROW.message)
+        : rows(swap, ...open, ROW.message);
     case "question":
       return rows(ROW.answer, ...open);
     case "watchdog":
@@ -1155,7 +1165,12 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   }
   if (need) {
     const status = ATTENTION_STATUS[need.kind];
-    const label = need.kind === "held" && ticket.base_error ? "Base unavailable" : status.label;
+    const label =
+      need.kind === "held" && ticket.base_error
+        ? "Base unavailable"
+        : need.kind === "stuck" && ticket.stall?.kind === "exited"
+          ? "Stuck (worker exited)"
+          : status.label;
     return {
       ...status,
       label: need.kind === "watchdog" ? need.text : label,

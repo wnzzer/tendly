@@ -503,6 +503,7 @@ pub struct PendingReport {
 pub const APPROVAL_DETAIL_PREFIX: &str = "Native request data (for reference only): ";
 const APPROVAL_REPORT: &str = "(w.superseded_by IS NULL AND r.state='progress' AND substr(r.detail, 1, length(:approval))=:approval)";
 pub const WATCHDOG_NOTICE_PREFIX: &str = "Tendly watchdog: ";
+pub const STALL_DETAIL_PREFIX: &str = "Noted by Tendly. ";
 
 const DECISION_REPORT: &str = "(r.review_repair=0 AND (r.state IN ('ready','blocked','failed') OR (r.state='waiting' AND r.question IS NOT NULL)))";
 

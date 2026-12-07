@@ -12,7 +12,9 @@ mod conversations;
 pub use conversations::{
     ConversationPage, MessageSubmission, SearchHit, SessionTokens, SessionUsage, StoredConversation,
 };
-pub use ledger::{APPROVAL_DETAIL_PREFIX, PendingReport, WATCHDOG_NOTICE_PREFIX};
+pub use ledger::{
+    APPROVAL_DETAIL_PREFIX, PendingReport, STALL_DETAIL_PREFIX, WATCHDOG_NOTICE_PREFIX,
+};
 pub use roles::NewReport;
 mod asks;
 pub use asks::{AskAnswer, AskCheck, NewAsk, NewCheck, ReportAsk};

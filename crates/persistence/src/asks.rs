@@ -175,6 +175,30 @@ impl Store {
         Ok(Some(report))
     }
 
+    /// Newest report for `session` authored by the worker itself, ignoring
+    /// server-inserted watchdog, approval, and stall notices so an active check
+    /// keeps watching after Tendly marks a missing worker stalled.
+    pub fn latest_worker_authored_report_id(&self, session: SessionId) -> Result<Option<i64>> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT id FROM agent_reports
+                 WHERE session_id=?1 AND instr(summary, ?2)!=1
+                   AND coalesce(instr(detail, ?3), 0)!=1
+                   AND coalesce(instr(detail, ?4), 0)!=1
+                 ORDER BY id DESC LIMIT 1",
+                params![
+                    session.to_string(),
+                    crate::WATCHDOG_NOTICE_PREFIX,
+                    crate::APPROVAL_DETAIL_PREFIX,
+                    crate::STALL_DETAIL_PREFIX,
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     /// Whether a check is still watching for something on this session's
     /// behalf: the worker waits on it, so it is not idle in any useful sense.
     pub fn session_watching(&self, session: SessionId) -> Result<bool> {

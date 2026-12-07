@@ -419,6 +419,14 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     usage::warm(state.clone());
     model_catalog::warm(state.clone());
     price_list::spawn_refresh(state.state_dir.clone());
+    let app = router(state.clone());
+    // Reconcile only after startup has passed all configuration, binding and
+    // ownership checks. `locked_database` stays alive through graceful shutdown.
+    let attached = session_routes::reattach_hosted(&state).await;
+    state.store.reconcile_after_restart_keeping(&attached)?;
+    stall::reconcile_after_restart(&state)
+        .await
+        .map_err(|e| e.message)?;
     scheduler::spawn(state.clone());
     worker_watchdog::spawn(state.clone());
     report_asks::spawn(state.clone());
@@ -426,11 +434,6 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if let Some(metrics) = state.metrics.clone() {
         resources::spawn_recorder(state.clone(), metrics);
     }
-    let app = router(state.clone());
-    // Reconcile only after startup has passed all configuration, binding and
-    // ownership checks. `locked_database` stays alive through graceful shutdown.
-    let attached = session_routes::reattach_hosted(&state).await;
-    state.store.reconcile_after_restart_keeping(&attached)?;
     tracing::info!(%address,db=%database.display(),"Tendly listening (trusted single-user host mode)");
     let tailnet_server = tokio::spawn(
         axum::serve(
