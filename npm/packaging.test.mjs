@@ -152,7 +152,10 @@ test('the publish loop does not feed the package list to npm on stdin', async ()
 // a version whose platform package is missing. The only answer that counts is
 // the official registry's, asked per package and per exact version.
 test('a tag publish is read back from the official registry, package by package', async () => {
-  const workflow = await readFile(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  const workflow = await readFile(path.join(root, '.github/workflows/release.yml'), 'utf8').then(
+    // A Windows checkout may hold CRLF; the patterns below are written for LF.
+    (text) => text.replace(/\r\n/g, '\n'),
+  );
   const step = workflow.slice(workflow.indexOf('name: Verify on the official registry'));
   const verify = step.slice(0, step.indexOf('\n  publish:'));
   assert.match(verify, /if: steps\.version\.outputs\.dry_run == ''/, 'a dry run publishes nothing to look for');
