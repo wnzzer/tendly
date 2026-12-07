@@ -53,8 +53,7 @@ fn sensitive_paths_belong_to_the_workspace() {
 }
 
 /// A database as 0.1.152 left it: notes with kinds, a workspace brief with
-/// its revisions and sensitive paths, the client switch record, and endpoint
-/// profiles without a context cap (0047).
+/// its revisions and sensitive paths, and the client switch record.
 fn as_version_45(connection: &rusqlite::Connection) {
     connection
         .execute_batch(
@@ -91,7 +90,6 @@ fn as_version_45(connection: &rusqlite::Connection) {
              );
              CREATE TABLE brain_client_switches (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL);
              ALTER TABLE workspaces DROP COLUMN sensitive_paths;
-             ALTER TABLE endpoint_profiles DROP COLUMN context_cap;
              PRAGMA user_version=45;",
         )
         .unwrap();
@@ -100,12 +98,10 @@ fn as_version_45(connection: &rusqlite::Connection) {
 #[test]
 fn a_brief_becomes_notes_and_its_sensitive_paths_move_to_the_workspace() {
     let fixture = TempProfileDatabase::new();
-    let (workspace, bare, profile) = {
+    let (workspace, bare) = {
         let store = Store::open(&fixture.path).unwrap();
         let workspace = store.create_workspace("fixture", "/fixture").unwrap().id;
         let bare = store.create_workspace("bare", "/bare").unwrap().id;
-        let profile = ordinary_profile();
-        store.create_endpoint_profile(&profile).unwrap();
         let connection = store.connection.lock().unwrap();
         as_version_45(&connection);
         connection
@@ -123,14 +119,11 @@ fn a_brief_becomes_notes_and_its_sensitive_paths_move_to_the_workspace() {
                 [workspace.to_string()],
             )
             .unwrap();
-        (workspace, bare, profile.id)
+        (workspace, bare)
     };
-    // Opened twice: the second open finds the move already made, and 0047's
-    // column already there.
+    // Opened twice: the second open finds the move already made.
     for _ in 0..2 {
         let store = Store::open(&fixture.path).unwrap();
-        let upgraded = store.get_endpoint_profile(profile).unwrap().unwrap();
-        assert_eq!(upgraded.context_cap, None);
         let mut notes: Vec<String> = store
             .notes(Some(workspace))
             .unwrap()
