@@ -131,6 +131,7 @@ PUT /api/orchestrator/brains/:id/client
 
 - `base` 可填本地分支、远程跟踪分支（如 `origin/test`）或 tag。指定后，Tendly 先在工单的仓库 fetch，再解析出起点提交。抓取失败或找不到 ref 时，工单留在队列并显示受阻原因。省略时从目标工作区当前的本地分支切出。更新时用空字符串清除。
 - `push_to` 列出 `origin` 上已经存在的目标分支，使用短名称。空列表表示没有授权推送的目标。隔离工单的普通 Git 推送只允许快进更新授权分支。已开工的工单不能修改这些字段。
+- `push_to` 里写完整的 `refs/tags/<名称>`（如 `refs/tags/v0.1.153`）表示授权新建这一个 tag：只能新建，远端已有同名 tag 时一律拒绝，禁止移动、覆盖和删除，不允许通配符，未列出的 tag 仍被拦下。推 tag 会触发发布，所以含 tag 的工单至少是 R3。卡片和详情会显示「可新建 tag v0.1.153」。需要更新已推过的 tag 或授权一批 tag 时，由人在主仓库处理。
 
 团队流程「功能分支的修复挑到 test 再提测」可以写成 `base: origin/test`、`push_to: ["test"]`。worker 在工单 worktree 运行 `git cherry-pick <sha>`。有冲突就停下汇报，成功后运行 `git push origin HEAD:test`，再按工单要求提测。远端已前进导致推送无法快进时，汇报或在工单 worktree 内处理，始终保留远端历史。
 

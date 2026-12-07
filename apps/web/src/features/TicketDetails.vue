@@ -12,6 +12,7 @@ import { REPORT_STATE_LABEL } from "./orchestrator-chat";
 import {
   acceptanceSummary,
   hasAutoChecks,
+  pushTargets,
   recoveryText,
   since,
   ticketAcceptanceActions,
@@ -198,7 +199,8 @@ const branches = computed(() => {
   return [
     [t("Branch"), props.branch ?? ""],
     [t("Base branch"), ticket.base ?? ""],
-    [t("Push targets"), ticket.push_to?.join(", ") ?? ""],
+    [t("Push targets"), pushTargets(ticket).branches.join(", ")],
+    [t("New tags allowed"), pushTargets(ticket).tags.join(", ")],
   ].filter(([, value]) => value);
 });
 const permissions = computed(() =>

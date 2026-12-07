@@ -83,7 +83,7 @@ pub fn tool_definition() -> Value {
             "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
             "isolated": { "type": "boolean", "description": "A worktree and branch of its own. Default true for code." },
             "base": { "type": "string", "description": "Isolated ticket starting Git ref, such as origin/test, a local branch or a tag. Fetches before resolving. Omit to use the workspace's current branch." },
-            "push_to": { "type": "array", "items": { "type": "string" }, "description": "Existing branch names on origin this isolated worker may update by fast-forward only. Default empty. Never use force, force-with-lease or delete." },
+            "push_to": { "type": "array", "items": { "type": "string" }, "description": "What this isolated worker may push to origin. A short branch name (an existing branch, fast-forward only), or refs/tags/<name> to create that one new tag (it must not exist on origin yet; a tag is never moved or deleted; no wildcards). A tag push is publishing, so it makes the ticket R3. Default empty. Never use force, force-with-lease or delete." },
             "scope": { "type": "array", "items": { "type": "string" }, "description": "Paths it expects to change." },
             "review": { "type": "boolean", "description": "Code tickets get a cross-review condition by default unless disabled in Preferences. Set false to omit cross-review on this ticket (not allowed from R2 up)." },
             "risk": { "type": "string", "enum": ["R0", "R1", "R2", "R3"], "description": "Risk tier. R0 read-only conclusion; R1 ordinary code; R2 sensitive code (public interfaces or protocols, database migrations, permissions/approvals/security, persisted formats, several repositories); R3 release or production. Default: R0 for a conclusion with no push_to, else R1. Tendly only raises it: push_to main/master/release* or a release deliverable makes R3, an external deliverable at least R2, and a ready worker whose change touches a sensitive path in the workspace brief makes R2. You cannot lower a tier; only the person can. R0/R1 deliver automatically once every command/file/review condition passes (add a person condition yourself when the person must look, e.g. a UI screenshot); R2/R3 wait for the person and keep a cross-review on another client." },
@@ -401,12 +401,34 @@ async fn validate_branches(
     if !push_to.is_empty() {
         let repo = crate::root(state, workspace).await?;
         for branch in push_to {
+            if let Some(tag) = tendly_domain::push_tag(branch) {
+                // A new tag, spelled in full so it cannot pass for a branch.
+                if tag.is_empty()
+                    || tag.starts_with('-')
+                    || branch.len() > 255
+                    || branch.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || branch.contains(['*', '?', '['])
+                {
+                    return Err(ApiError::bad(format!(
+                        "Invalid push_to tag: {branch}. Name one exact tag, like refs/tags/v1.2.3; wildcards are not allowed"
+                    )));
+                }
+                if crate::workspace_io::git_text(&repo, &["check-ref-format", branch])
+                    .await?
+                    .is_none()
+                {
+                    return Err(ApiError::bad(format!("Invalid push_to tag: {branch}")));
+                }
+                continue;
+            }
             if branch.starts_with('-')
                 || branch.starts_with("refs/")
                 || branch.len() > 255
                 || branch.chars().any(char::is_control)
             {
-                return Err(ApiError::bad("push_to must contain short branch names"));
+                return Err(ApiError::bad(
+                    "push_to must contain short branch names, or refs/tags/<name> to create one new tag",
+                ));
             }
             if crate::workspace_io::git_text(
                 &repo,

@@ -2078,6 +2078,16 @@ fn revision(repo: &std::path::Path, name: &str) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+fn run_git_ok(repo: &std::path::Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
 fn rejected_push(repo: &std::path::Path, args: &[&str], reason: &str) {
     let output = Command::new("git")
         .arg("push")
@@ -2154,6 +2164,178 @@ async fn isolated_ticket_fetches_its_base_and_allows_only_authorized_fast_forwar
     // still lets its owner push an unrelated branch.
     git(&repo, &["push", "origin", "HEAD:other"]);
     assert_eq!(revision(&origin, "refs/heads/other"), fix);
+}
+
+#[tokio::test]
+async fn isolated_ticket_may_create_only_the_authorized_new_tag() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let repo = f.path.join("repo");
+    let origin = ticket_origin(&f);
+    let base = revision(&origin, "refs/heads/test");
+    // The remote already has v0.0.9; the main checkout may push anything.
+    git(&repo, &["tag", "v0.0.9"]);
+    git(&repo, &["push", "origin", "v0.0.9"]);
+    let taken = revision(&origin, "refs/tags/v0.0.9");
+
+    let mut release = ticket(&f, "release", &[], "code");
+    release["base"] = json!("origin/test");
+    release["push_to"] = json!(["test", "refs/tags/v0.1.0", "refs/tags/v0.0.9"]);
+    let (requirement, _) = approved(&f, &token, json!([release])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let release = &view["tickets"][0];
+    assert_eq!(
+        release["push_to"],
+        json!(["test", "refs/tags/v0.1.0", "refs/tags/v0.0.9"])
+    );
+    // A tag push publishes, so the ticket is never below R3.
+    assert_eq!(release["risk"]["tier"], "R3", "{release}");
+    let worktree = PathBuf::from(release["checkout_path"].as_str().unwrap());
+    git(
+        &worktree,
+        &["commit", "--allow-empty", "-m", "release commit"],
+    );
+    let head = revision(&worktree, "HEAD");
+
+    // An unauthorized tag is refused, with advice on what to do.
+    git(&worktree, &["tag", "v0.1.1"]);
+    rejected_push(
+        &worktree,
+        &["origin", "v0.1.1"],
+        "unauthorized tag refs/tags/v0.1.1",
+    );
+    rejected_push(&worktree, &["origin", "v0.1.1"], "push protection");
+    rejected_push(&worktree, &["origin", "v0.1.1"], "main repository");
+    rejected_push(&worktree, &["origin", "v0.1.1"], "refs/tags/<name>");
+    // A tag is refused as a whole with the authorized one next to it.
+    git(&worktree, &["tag", "v0.1.0"]);
+    rejected_push(
+        &worktree,
+        &["origin", "v0.1.0", "v0.1.1"],
+        "unauthorized tag",
+    );
+    rejected_push(&worktree, &["origin", "--tags"], "unauthorized tag");
+    assert!(
+        !run_git_ok(&origin, &["rev-parse", "--verify", "refs/tags/v0.1.0"]),
+        "nothing was created"
+    );
+
+    // The authorized new tag can be created, once.
+    git(&worktree, &["push", "origin", "v0.1.0"]);
+    assert_eq!(revision(&origin, "refs/tags/v0.1.0"), head);
+    // The remote's tag cannot be moved, by plain or forced push, or deleted.
+    git(&worktree, &["tag", "-f", "v0.1.0", "HEAD^"]);
+    rejected_push(&worktree, &["origin", "v0.1.0"], "already exists");
+    rejected_push(
+        &worktree,
+        &["--force", "origin", "v0.1.0"],
+        "already exists",
+    );
+    rejected_push(&worktree, &["origin", "+v0.1.0"], "already exists");
+    rejected_push(
+        &worktree,
+        &["origin", ":refs/tags/v0.1.0"],
+        "tag deletion is forbidden",
+    );
+    assert_eq!(revision(&origin, "refs/tags/v0.1.0"), head);
+    // Authorizing a name does not let the worker take over a tag the remote has.
+    git(&worktree, &["tag", "-f", "v0.0.9", "HEAD"]);
+    rejected_push(&worktree, &["origin", "v0.0.9"], "already exists");
+    rejected_push(
+        &worktree,
+        &["--force", "origin", "v0.0.9"],
+        "already exists",
+    );
+    rejected_push(
+        &worktree,
+        &["origin", ":refs/tags/v0.0.9"],
+        "tag deletion is forbidden",
+    );
+    assert_eq!(revision(&origin, "refs/tags/v0.0.9"), taken);
+    // A tag name cannot be used as a branch, nor a branch name as a tag.
+    rejected_push(
+        &worktree,
+        &["origin", "HEAD:refs/heads/v0.1.0"],
+        "unauthorized branch",
+    );
+    rejected_push(
+        &worktree,
+        &["origin", "HEAD:refs/tags/test"],
+        "unauthorized tag",
+    );
+
+    // Branch fast-forwards behave as before.
+    git(&worktree, &["push", "origin", "HEAD:test"]);
+    assert_eq!(revision(&origin, "refs/heads/test"), head);
+    assert_ne!(base, head);
+    rejected_push(
+        &worktree,
+        &["--force", "origin", "HEAD^:test"],
+        "only fast-forward",
+    );
+    rejected_push(
+        &worktree,
+        &["origin", ":test"],
+        "branch deletion is forbidden",
+    );
+    assert_eq!(revision(&origin, "refs/heads/test"), head);
+}
+
+#[tokio::test]
+async fn ticket_without_push_targets_names_the_way_out() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    ticket_origin(&f);
+    let mut plain = ticket(&f, "plain", &[], "code");
+    plain["base"] = json!("origin/test");
+    let (requirement, _) = approved(&f, &token, json!([plain])).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worktree = PathBuf::from(view["tickets"][0]["checkout_path"].as_str().unwrap());
+    git(&worktree, &["tag", "v9.9.9"]);
+    rejected_push(&worktree, &["origin", "v9.9.9"], "no push targets");
+    rejected_push(&worktree, &["origin", "v9.9.9"], "push protection");
+    rejected_push(&worktree, &["origin", "v9.9.9"], "main repository");
+}
+
+#[tokio::test]
+async fn push_to_tags_must_name_one_exact_tag() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, _) =
+        approved(&f, &token, json!([ticket(&f, "first", &[], "conclusion")])).await;
+    for bad in [
+        "refs/tags/",
+        "refs/tags/v*",
+        "refs/tags/v0.?",
+        "refs/tags/v[0-9]",
+        "refs/tags/-v1",
+        "refs/tags/has space",
+        "refs/tags/bad..name",
+        "refs/heads/test",
+        "refs/remotes/origin/x",
+    ] {
+        let mut input = ticket(&f, "second", &["first"], "code");
+        input["push_to"] = json!([bad]);
+        let added = agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({ "action": "add", "requirement_id": requirement, "ticket": input }),
+        )
+        .await;
+        assert_eq!(added["isError"], true, "{bad}: {added}");
+    }
+    let mut input = ticket(&f, "second", &["first"], "code");
+    input["push_to"] = json!(["refs/tags/v0.1.153"]);
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement, "ticket": input }),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][1]["push_to"], json!(["refs/tags/v0.1.153"]));
 }
 
 #[tokio::test]
