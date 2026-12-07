@@ -8,6 +8,10 @@ const props = defineProps<{
   subject: string;
   current?: RiskTier;
   emergency?: boolean;
+  /** The submit button's English label, when not an override or a tier change. */
+  submitLabel?: string;
+  /** One sentence on what submitting does. */
+  note?: string;
   busy: boolean;
   error?: string;
 }>();
@@ -38,6 +42,7 @@ function submit() {
       <form @submit.prevent="submit">
         <h2>{{ title }}</h2>
         <p>{{ subject }}</p>
+        <p v-if="note" class="risk-note">{{ note }}</p>
         <label v-if="current">
           {{ t("Risk tier") }}
           <select v-model="tier" :disabled="busy" autofocus>
@@ -68,11 +73,13 @@ function submit() {
               t(
                 current
                   ? "Save"
-                  : emergency
-                    ? confirming
-                      ? "Confirm emergency release"
-                      : "Continue"
-                    : "Accept anyway",
+                  : submitLabel
+                    ? submitLabel
+                    : emergency
+                      ? confirming
+                        ? "Confirm emergency release"
+                        : "Continue"
+                      : "Accept anyway",
               )
             }}
           </button>
@@ -112,6 +119,10 @@ textarea {
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   padding: var(--space-2);
+}
+.risk-note {
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
 }
 footer {
   display: flex;
