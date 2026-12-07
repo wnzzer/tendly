@@ -843,7 +843,11 @@ watch(
     modelContext.value = undefined;
     if (!model) return;
     try {
-      const info = await request<KnownWindow>(`/models/context?model=${encodeURIComponent(model)}`);
+      const endpoint = props.session.endpoint_profile_id;
+      const info = await request<KnownWindow>(
+        `/models/context?model=${encodeURIComponent(model)}` +
+          (endpoint ? `&endpoint=${encodeURIComponent(endpoint)}` : ""),
+      );
       if (currentModel.value === model) modelContext.value = info;
     } catch {
       /* An older backend: the client's own figure stands. */

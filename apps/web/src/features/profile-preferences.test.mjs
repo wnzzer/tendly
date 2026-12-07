@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   PROFILE_CHOICE_REQUIRED,
   PROFILE_NONE,
+  endpointPaused,
   isProfileSelectionValid,
   preferredProfileSelection,
   profileUsable,
@@ -73,4 +74,19 @@ test("an unusable endpoint cannot be chosen, and says why", () => {
   assert.equal(unusableReason(profile(CLAUDE)), "");
   // An older server that does not say counts as usable.
   assert.equal(profileUsable({}), true);
+});
+
+test("a paused endpoint says so, and a pause past its end no longer counts", () => {
+  const now = Date.parse("2026-12-07T12:00:00Z");
+  assert.equal(unusableReason(profile(CLAUDE, "claude_code", false, "disabled")), "Endpoint disabled");
+  assert.equal(endpointPaused({ enabled: false }), true);
+  assert.equal(
+    endpointPaused({ enabled: true, disabled: { at: "2026-12-07T00:00:00Z" } }),
+    false,
+    "the list's word wins",
+  );
+  assert.equal(endpointPaused({ disabled: { at: "2026-12-07T00:00:00Z" } }, now), true);
+  assert.equal(endpointPaused({ disabled: { at: "x", until: "2026-12-07T13:00:00Z" } }, now), true);
+  assert.equal(endpointPaused({ disabled: { at: "x", until: "2026-12-07T11:00:00Z" } }, now), false);
+  assert.equal(endpointPaused({}), false);
 });

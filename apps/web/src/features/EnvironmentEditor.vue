@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import type { EnvironmentOverrides } from "@tendly/protocol";
 import { newEnvironmentRow, parseEnvironmentRows, type EnvironmentRow } from "./environment-model";
+import { errorMessage, json, request } from "./api";
+import { referencedSecret, secretNameFor, type SecretName } from "./secret-names";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 const { t } = useI18n();
@@ -12,9 +14,52 @@ const props = withDefaults(
     disabled?: boolean;
     supported?: boolean;
     expanded?: boolean;
+    /** Show whether each secret reference is set, and let its value be typed here into Tendly's key store. */
+    manageSecrets?: boolean;
   }>(),
-  { supported: true, disabled: false, expanded: false },
+  { supported: true, disabled: false, expanded: false, manageSecrets: false },
 );
+/**
+ * A secret is never shown: only whether the name it refers to holds a value
+ * (stored by Tendly or set on the server). Its value goes from the field
+ * below straight to the key store (server secrets.rs).
+ */
+const secrets = ref<SecretName[]>(),
+  secretDrafts = reactive<Record<string, string>>({}),
+  secretError = ref("");
+async function loadSecrets() {
+  try {
+    secrets.value = await request<SecretName[]>("/secrets");
+  } catch {
+    secrets.value = undefined;
+  }
+}
+onMounted(() => {
+  if (props.manageSecrets) void loadSecrets();
+});
+function secretSet(row: EnvironmentRow) {
+  const name = referencedSecret(row.value);
+  return !!name && !!secrets.value?.some(entry => entry.name === name);
+}
+async function saveSecret(row: EnvironmentRow) {
+  const value = secretDrafts[row.id]?.trim();
+  if (!value) return;
+  secretError.value = "";
+  const name =
+    referencedSecret(row.value) ??
+    secretNameFor(
+      row.name.trim() || "ENV",
+      (secrets.value ?? []).map(entry => entry.name),
+    );
+  try {
+    await request("/secrets/" + encodeURIComponent(name), json("PUT", { value }));
+    delete secretDrafts[row.id];
+    if (!referencedSecret(row.value)) update(row.id, { value: `env:${name}` });
+    await loadSecrets();
+  } catch (cause) {
+    secretError.value = errorMessage(cause);
+  }
+}
 const emit = defineEmits<{ "update:modelValue": [rows: EnvironmentRow[]] }>();
 const validation = computed(() => parseEnvironmentRows(props.modelValue));
 const inheritedCount = computed(() => Object.keys(props.inherited ?? {}).length);
@@ -143,7 +188,30 @@ function remove(id: string) {
       >
         <Icon name="close" :size="14" />
       </button>
+      <div v-if="manageSecrets && secrets && row.kind === 'secret_ref'" class="environment-secret">
+        <span :class="['secret-state', { set: secretSet(row) }]">{{
+          t(secretSet(row) ? "Secret set" : "Secret not set")
+        }}</span>
+        <input
+          v-model="secretDrafts[row.id]"
+          type="password"
+          autocomplete="new-password"
+          :disabled="disabled || !supported"
+          :placeholder="t(secretSet(row) ? 'Type a new value to replace it' : 'Type its value; it is kept in Tendly')"
+          :aria-label="t('Secret value for {name}', { name: row.name || t('Variable name') })"
+          @keydown.enter.prevent="saveSecret(row)"
+        />
+        <button
+          type="button"
+          class="small-button"
+          :disabled="disabled || !supported || !secretDrafts[row.id]?.trim()"
+          @click="saveSecret(row)"
+        >
+          {{ t("Save secret") }}
+        </button>
+      </div>
     </div>
+    <p v-if="secretError" class="inline-error" role="alert">{{ secretError }}</p>
     <div v-for="message in validation.errors" :key="message" class="inline-error" role="alert">{{ t(message) }}</div>
     <button
       type="button"
@@ -208,6 +276,24 @@ function remove(id: string) {
 }
 .environment-row > .icon-button {
   margin-bottom: 4px;
+}
+.environment-secret {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+}
+.secret-state {
+  font-size: var(--text-xs);
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.secret-state.set {
+  background: var(--ok-soft);
+  color: var(--ok-ink);
 }
 .environment-defaults {
   font-size: var(--text-xs);

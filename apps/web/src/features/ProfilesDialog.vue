@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
-import type { AgentProviderKind, EndpointProfile, KeyHeader, ModelCatalog } from "@tendly/protocol";
+import type { AgentProviderKind, EndpointProfile, EndpointWindow, KeyHeader, ModelCatalog } from "@tendly/protocol";
 import { errorMessage, json, providerLabel, request } from "./api";
 import { parseModelAliases, formatModelAliases } from "./endpoint-models";
 import {
@@ -23,7 +23,7 @@ import { SLOTS, followingRows, setSlot, slotState, slotSummary, type SlotVariabl
 import { effortLabel, modelEfforts } from "./reasoning-effort";
 import { useI18n } from "../i18n";
 import { backendCapabilities } from "./backend-capabilities";
-import { unusableReason } from "./profile-preferences";
+import { endpointPaused, unusableReason } from "./profile-preferences";
 import ModalDialog from "./ModalDialog.vue";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -233,24 +233,46 @@ watch(
 );
 
 /**
- * Context windows, kept per model (server model_limits.rs) so every session
- * on that model uses them: the default model's below it, any chosen model's
- * under its advanced settings. Empty leaves the client to decide; the
+ * Context windows for this endpoint's models (server model_limits.rs): the
+ * default model's below it, any chosen model's under its advanced settings.
+ * They count a session's context on this endpoint and, where the client reads
+ * one from a variable (Claude Code), reach it. Empty leaves the window set
+ * for that model on every endpoint, if any, else the client decides; the
  * published window is shown as a reference but never applied on its own,
- * since an account may not have all of it.
+ * since an account may not have all of it. Nothing is set by default.
  */
 const savedLimits = ref<Limits>(),
   contextDrafts = reactive<Record<string, string>>({});
+/** Windows set for a model on every endpoint (the older, per-model setting): shown as the fallback. */
+const sharedLimits = ref<Limits>({});
+/** Claude Code compacts at these windows; undefined while unchanged. */
+const savedCompact = ref(false),
+  compactDraft = ref<boolean>();
+const autoCompact = computed(() => compactDraft.value ?? savedCompact.value);
 const publishedWindows = reactive<Record<string, number | null>>({});
-async function loadLimits() {
+async function loadLimits(id = editing.value) {
   for (const key of Object.keys(contextDrafts)) delete contextDrafts[key];
+  compactDraft.value = undefined;
+  savedCompact.value = false;
   try {
-    const saved = await request<{ models: Record<string, { context_window: number }> }>("/models/limits");
-    savedLimits.value = Object.fromEntries(
-      Object.entries(saved.models).map(([model, limit]) => [model, limit.context_window]),
+    const shared = await request<{ models: Record<string, { context_window: number }> }>("/models/limits");
+    sharedLimits.value = Object.fromEntries(
+      Object.entries(shared.models).map(([model, limit]) => [model, limit.context_window]),
     );
+    if (!id) {
+      savedLimits.value = {};
+      return;
+    }
+    const own = await request<{ models: Record<string, EndpointWindow> }>(
+      `/endpoint-profiles/${encodeURIComponent(id)}/context-windows`,
+    );
+    if (editing.value !== id) return;
+    savedLimits.value = Object.fromEntries(
+      Object.entries(own.models).map(([model, limit]) => [model, limit.context_window]),
+    );
+    savedCompact.value = Object.values(own.models).some(limit => limit.auto_compact);
   } catch {
-    savedLimits.value = undefined; /* An older backend: no windows to set. */
+    savedLimits.value = undefined; /* An older backend: no windows to set here. */
   }
 }
 function windowText(model: string) {
@@ -281,6 +303,8 @@ function knownWindow(model: string): KnownWindow | undefined {
   return published ? { tokens: published, source: "published" } : undefined;
 }
 function windowPlaceholder(model: string) {
+  const shared = sharedLimits.value[limitKey(model)];
+  if (shared) return t("Every endpoint: {tokens} tokens", { tokens: shared.toLocaleString() });
   const known = knownWindow(model);
   if (!known) return t("Unknown · the client decides");
   return t(known.source === "endpoint" ? "Endpoint reports: {tokens} tokens" : "Published: {tokens} tokens", {
@@ -294,12 +318,25 @@ watch(
   },
 );
 const contextValid = computed(() => Object.values(contextDrafts).every(validWindow));
-/** Write the windows set here, and where the client reads the window from a variable (Claude Code), make sure the default model's is passed, as one listed below. */
-async function saveContextWindows() {
-  if (!savedLimits.value || !contextValid.value) return;
+/** The windows this endpoint will have once saved: the saved ones with the drafts applied. */
+const pendingLimits = computed(() => nextLimits(savedLimits.value ?? {}, contextDrafts) ?? savedLimits.value ?? {});
+/** Rows for models with a window that neither the default model's field nor the model list shows (a host configuration's). */
+const windowModel = ref(""),
+  windowTokens = ref("");
+function addWindow() {
+  if (!windowModel.value.trim() || !validWindow(windowTokens.value) || !windowTokens.value.trim()) return;
+  setWindow(windowModel.value, windowTokens.value);
+  windowModel.value = windowTokens.value = "";
+  schedule();
+}
+/**
+ * Where the client reads the window from a variable (Claude Code), make sure
+ * it is passed: the row that follows the session's model.
+ */
+function passWindowVariable() {
   const variable = client.value.contextWindow.variable;
   if (
-    windowValue(windowText(form.model)) &&
+    Object.keys(pendingLimits.value).length &&
     variable &&
     !environmentDraft.value.some(row => row.name.trim() === variable)
   ) {
@@ -308,16 +345,92 @@ async function saveContextWindows() {
       { ...newEnvironmentRow(), name: variable, kind: "main_model_context" },
     ];
   }
-  const next = nextLimits(savedLimits.value, contextDrafts);
-  if (!next) return;
+}
+/** Write this endpoint's windows, when they or the compaction choice changed. */
+async function saveContextWindows(id: string, drafts: Record<string, string> = contextDrafts) {
+  if (!savedLimits.value || !Object.values(drafts).every(validWindow)) return;
+  const next = nextLimits(savedLimits.value, drafts);
+  if (!next && compactDraft.value === undefined) return;
+  const windows = next ?? savedLimits.value;
+  const compact = autoCompact.value && client.value.autoCompact === true;
   await request(
-    "/models/limits",
+    `/endpoint-profiles/${encodeURIComponent(id)}/context-windows`,
     json("PUT", {
-      models: Object.fromEntries(Object.entries(next).map(([model, window]) => [model, { context_window: window }])),
+      models: Object.fromEntries(
+        Object.entries(windows).map(([model, window]) => [model, { context_window: window, auto_compact: compact }]),
+      ),
     }),
   );
-  savedLimits.value = next;
-  for (const key of Object.keys(contextDrafts)) delete contextDrafts[key];
+  if (editing.value !== id) return;
+  savedLimits.value = windows;
+  savedCompact.value = compact && Object.keys(windows).length > 0;
+  compactDraft.value = undefined;
+  for (const key of Object.keys(drafts)) delete contextDrafts[key];
+}
+/**
+ * Enabled or paused (server profile_routes.rs `set_enabled`): a paused
+ * endpoint takes no new tickets or reviews until it is switched on or its
+ * end passes; sessions running on it carry on, and nothing else changes.
+ */
+const toggling = ref(false);
+const pauseReason = ref(""),
+  pauseUntil = ref("");
+function isPaused(p: EndpointProfile) {
+  return endpointPaused(p);
+}
+const paused = computed(() => !!editingProfile.value && isPaused(editingProfile.value));
+function pauseSummary(p: EndpointProfile) {
+  const parts = [p.disabled?.reason?.trim() || t("Endpoint disabled")];
+  parts.push(
+    p.disabled?.until
+      ? t("until {time}", { time: new Date(p.disabled.until).toLocaleString() })
+      : t("until switched on"),
+  );
+  return parts.join(" · ");
+}
+/** A datetime-local value for now, or for an ISO time. */
+function nowLocal(iso?: string) {
+  const date = iso ? new Date(iso) : new Date();
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+watch(
+  () => editingProfile.value?.disabled,
+  pause => {
+    pauseReason.value = pause?.reason ?? "";
+    pauseUntil.value = pause?.until ? nowLocal(pause.until) : "";
+  },
+  { immediate: true },
+);
+async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason: string; until: string }) {
+  if (toggling.value) return;
+  toggling.value = true;
+  error.value = "";
+  try {
+    const saved = await request<EndpointProfile>(
+      `/endpoint-profiles/${encodeURIComponent(p.id)}/enabled`,
+      json(
+        "PUT",
+        enabled
+          ? { enabled }
+          : {
+              enabled,
+              reason: pause?.reason.trim() || undefined,
+              until: pause?.until ? new Date(pause.until).toISOString() : undefined,
+            },
+      ),
+    );
+    if (editingRecord.value?.id === saved.id) editingRecord.value = { ...editingRecord.value, ...saved };
+    showToast(t(enabled ? "{profile} is enabled." : "{profile} is disabled.", { profile: saved.name }));
+    emit("changed", saved);
+  } catch (cause) {
+    error.value = errorMessage(cause);
+    showToast(errorMessage(cause));
+  } finally {
+    toggling.value = false;
+  }
+}
+function updatePause(p: EndpointProfile) {
+  void setEnabled(p, false, { reason: pauseReason.value, until: pauseUntil.value });
 }
 /** The endpoint models this profile offers in a session's menu; none chosen offers them all. */
 const chosenModels = ref<string[]>([]);
@@ -617,10 +730,13 @@ async function create() {
   error.value = "";
   try {
     await storePastedKey();
-    await saveContextWindows();
+    passWindowVariable();
+    const windows = { ...contextDrafts };
     const saved = await request<EndpointProfile>("/endpoint-profiles", json("POST", payload()));
     const message = "Profile created. Select it when creating a session.";
     pendingNavigation.value = undefined;
+    editing.value = saved.id;
+    await saveContextWindows(saved.id, windows).catch(cause => showToast(errorMessage(cause)));
     edit(saved);
     showToast(t(message));
     emit("changed", saved);
@@ -646,7 +762,7 @@ let autosaveTimer: ReturnType<typeof setTimeout> | undefined, saving: Promise<vo
 /** Everything a save would send. A draft that cannot be sent yet reads as its error. */
 function snapshot() {
   try {
-    return JSON.stringify([payload(), contextDrafts, apiKey.value]);
+    return JSON.stringify([payload(), contextDrafts, compactDraft.value, apiKey.value]);
   } catch (cause) {
     return "invalid:" + errorMessage(cause);
   }
@@ -698,7 +814,8 @@ async function persist() {
   try {
     const previous = editingProfile.value?.secret_ref;
     await storePastedKey();
-    await saveContextWindows();
+    passWindowVariable();
+    await saveContextWindows(id);
     const sent = snapshot();
     const saved = await request<EndpointProfile>(
       "/endpoint-profiles/" + encodeURIComponent(id),
@@ -884,19 +1001,34 @@ onBeforeUnmount(() => {
                 @blur="commitRename"
               />
             </div>
-            <button
-              v-else
-              :class="['profile-card', { selected: editing === p.id && formVisible }]"
-              :disabled="busy"
-              @click="requestLeave(() => edit(p))"
-              @contextmenu="openMenu($event, p)"
-            >
-              <span :class="['provider-mark', p.provider]"><ProviderIcon :provider="p.provider" /></span>
-              <span
-                ><strong>{{ p.name }}</strong
-                ><small :class="{ 'shared-profile-label': !!p.native_config }">{{ profileSummary(p) }}</small></span
+            <div v-else :class="['profile-card-row', { paused: isPaused(p) }]">
+              <button
+                :class="['profile-card', { selected: editing === p.id && formVisible }]"
+                :disabled="busy"
+                @click="requestLeave(() => edit(p))"
+                @contextmenu="openMenu($event, p)"
               >
-            </button>
+                <span :class="['provider-mark', p.provider]"><ProviderIcon :provider="p.provider" /></span>
+                <span
+                  ><strong
+                    >{{ p.name
+                    }}<span v-if="isPaused(p)" class="paused-badge">{{ t("Endpoint disabled") }}</span></strong
+                  ><small :class="{ 'shared-profile-label': !!p.native_config }">{{
+                    isPaused(p) ? pauseSummary(p) : profileSummary(p)
+                  }}</small></span
+                >
+              </button>
+              <input
+                type="checkbox"
+                class="preference-switch profile-switch"
+                role="switch"
+                :checked="!isPaused(p)"
+                :disabled="busy || toggling"
+                :title="t(isPaused(p) ? 'Enable endpoint' : 'Disable endpoint')"
+                :aria-label="t('Enable {profile}', { profile: p.name })"
+                @change="setEnabled(p, ($event.target as HTMLInputElement).checked)"
+              />
+            </div>
           </template>
           <p v-if="!profiles.length" class="small-empty">
             {{ t("No profiles yet. A session needs one: link a host sign-in or add an endpoint.") }}
@@ -1017,6 +1149,51 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </template>
+
+            <section v-if="editing && editingProfile" :class="['setting-card', { 'endpoint-paused': paused }]">
+              <label class="setting-row"
+                ><span class="setting-label"
+                  ><strong>{{ t(paused ? "Endpoint disabled" : "Endpoint enabled") }}</strong
+                  ><small>{{
+                    paused
+                      ? pauseSummary(editingProfile)
+                      : t(
+                          "Off pauses it: no new tickets or reviews go to it. Sessions already running carry on, and its settings and key are kept.",
+                        )
+                  }}</small></span
+                ><input
+                  type="checkbox"
+                  class="preference-switch"
+                  role="switch"
+                  :checked="!paused"
+                  :disabled="busy || toggling"
+                  :aria-label="t('Endpoint enabled')"
+                  @change="setEnabled(editingProfile, ($event.target as HTMLInputElement).checked)"
+              /></label>
+              <template v-if="paused">
+                <label class="setting-row"
+                  ><span class="setting-label"
+                    ><strong>{{ t("Reason") }}</strong
+                    ><small>{{ t("Shown with the endpoint, and to whoever picks one.") }}</small></span
+                  ><input
+                    v-model="pauseReason"
+                    maxlength="500"
+                    autocomplete="off"
+                    :placeholder="t('Optional')"
+                    @change="updatePause(editingProfile)"
+                /></label>
+                <label class="setting-row"
+                  ><span class="setting-label"
+                    ><strong>{{ t("Enable again at") }}</strong
+                    ><small>{{ t("Empty keeps it disabled until it is switched on.") }}</small></span
+                  ><input
+                    v-model="pauseUntil"
+                    type="datetime-local"
+                    :min="nowLocal()"
+                    @change="updatePause(editingProfile)"
+                /></label>
+              </template>
+            </section>
 
             <section class="setting-card">
               <header class="setting-card-head">
@@ -1376,7 +1553,7 @@ onBeforeUnmount(() => {
                     ><small :class="{ error: !validWindow(windowText(form.model)) }">{{
                       !validWindow(windowText(form.model))
                         ? t("A context window is between 1,000 and 100,000,000 tokens.")
-                        : t("tokens, for this model in every profile") + " · " + t(client.contextWindow.help)
+                        : t("tokens, for this model on this endpoint") + " · " + t(client.contextWindow.help)
                     }}</small></span
                   ><input
                     :value="windowText(form.model)"
@@ -1438,9 +1615,86 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </template>
+              <div v-else-if="savedLimits" class="setting-row stack">
+                <span class="setting-label"
+                  ><strong>{{ t("Context windows") }}</strong
+                  ><small>{{
+                    t("tokens, for a model on this endpoint") + " · " + t(client.contextWindow.help)
+                  }}</small></span
+                >
+                <div v-for="(tokens, model) in pendingLimits" :key="model" class="window-row">
+                  <code>{{ model }}</code>
+                  <input
+                    :value="windowText(String(model))"
+                    class="field-mono"
+                    inputmode="numeric"
+                    autocomplete="off"
+                    :aria-label="t('Context window for {model}', { model: String(model) })"
+                    @input="setWindow(String(model), ($event.target as HTMLInputElement).value)"
+                  />
+                  <button
+                    type="button"
+                    class="small-button"
+                    :aria-label="t('Remove')"
+                    @click="
+                      setWindow(String(model), '');
+                      schedule();
+                    "
+                  >
+                    <Icon name="x" :size="12" />
+                  </button>
+                </div>
+                <div class="window-row">
+                  <input
+                    v-model="windowModel"
+                    class="field-mono"
+                    autocomplete="off"
+                    spellcheck="false"
+                    :placeholder="t('Model ID')"
+                    :aria-label="t('Model ID')"
+                  />
+                  <input
+                    v-model="windowTokens"
+                    class="field-mono"
+                    inputmode="numeric"
+                    autocomplete="off"
+                    :placeholder="windowModel.trim() ? windowPlaceholder(windowModel) : t('Tokens')"
+                    :aria-label="t('Tokens')"
+                    @keydown.enter.prevent="addWindow"
+                  />
+                  <button
+                    type="button"
+                    class="small-button"
+                    :disabled="!windowModel.trim() || !windowTokens.trim() || !validWindow(windowTokens)"
+                    @click="addWindow"
+                  >
+                    {{ t("Add") }}
+                  </button>
+                </div>
+              </div>
+              <label v-if="client.autoCompact && savedLimits" class="setting-row"
+                ><span class="setting-label"
+                  ><strong>{{ t("Compact at the window") }}</strong
+                  ><small>{{
+                    Object.keys(pendingLimits).length
+                      ? t(
+                          "Claude Code compacts its context when it reaches this endpoint's window, through CLAUDE_CODE_AUTO_COMPACT_WINDOW. Off leaves Claude Code its own point.",
+                        )
+                      : t("Set a context window above first.")
+                  }}</small></span
+                ><input
+                  type="checkbox"
+                  class="preference-switch"
+                  role="switch"
+                  :checked="autoCompact"
+                  :disabled="busy || !Object.keys(pendingLimits).length"
+                  :aria-label="t('Compact at the window')"
+                  @change="compactDraft = ($event.target as HTMLInputElement).checked"
+              /></label>
               <div class="setting-row stack">
                 <EnvironmentEditor
                   v-model="environmentDraft"
+                  manage-secrets
                   :supported="backendCapabilities.environment"
                   :disabled="busy"
                 />
@@ -1510,6 +1764,81 @@ onBeforeUnmount(() => {
   </ModalDialog>
 </template>
 <style scoped>
+.profile-card-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.profile-card-row .profile-card {
+  flex: 1;
+  min-width: 0;
+}
+.profile-card-row.paused .profile-card strong,
+.profile-card-row.paused .provider-mark {
+  opacity: 0.6;
+}
+.paused-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn-ink, var(--warn));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+.endpoint-paused {
+  border-color: var(--warn-line);
+}
+.window-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 160px) auto;
+  align-items: center;
+  gap: 8px;
+}
+.window-row code {
+  overflow-wrap: anywhere;
+}
+.preference-switch {
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  margin: 0;
+  border-radius: var(--radius-md);
+  background: var(--line-strong);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.preference-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.15s;
+}
+.preference-switch:checked {
+  background: var(--teal);
+}
+.preference-switch:checked::after {
+  transform: translateX(16px);
+}
+.preference-switch:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.preference-switch:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 .secret-adopt {
   display: flex;
   flex-wrap: wrap;
