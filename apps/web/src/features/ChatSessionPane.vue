@@ -255,6 +255,7 @@ const view = computed(() => conversationView(events.value, running.value));
 // Inside the super agent's pane, the brain's conversation can leave out reports and tool calls.
 const orchestrator = inject(ORCHESTRATOR_CHAT, undefined);
 const serverRouted = computed(() => !!orchestrator || managedTicketSessions.value.has(props.session.id));
+const sentReceipts = computed(() => brainReceipts(draft.value));
 // The person's explicit choice of target. Without one the composer sends to
 // the super agent (a focused requirement is the super agent's too).
 const composerChoice = ref<ComposerChoice>();
@@ -275,7 +276,7 @@ const brainSpokeLast = computed(() => {
   const items = withBrainReceipts(view.value.items, sentReceipts.value);
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
-    if (item.type !== "message" || reportBatch(item)) continue;
+    if (item.type !== "message" || (item.role === "user" && parseReportBatch(item.text))) continue;
     return item.role === "assistant";
   }
   return false;
@@ -376,7 +377,6 @@ function dismissCandidates() {
 
 // Each message's delivery shows beside it. Only what is out of the ordinary
 // also raises a short toast (docs/super-agent.md, 投递提示规则).
-const sentReceipts = computed(() => brainReceipts(draft.value));
 const deliveryNote = ref<DeliveryToast>();
 let deliveryNoteTimer: ReturnType<typeof setTimeout> | undefined;
 function showDeliveryNote(note?: DeliveryToast) {
