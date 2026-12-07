@@ -2,12 +2,7 @@ export type ProviderKind = "claude_code" | "codex" | "pi" | "gemini" | "terminal
 export type AgentProviderKind = Exclude<ProviderKind, "terminal">;
 export type SessionStatus = "starting" | "running" | "waiting" | "stopped" | "failed";
 /** `main_model`: the session's main model ID at launch (how Claude Code's slot variables follow it); `main_model_context`: the context window set for that model. */
-export type EnvironmentValue =
-  | { kind: "literal"; value: string }
-  | { kind: "secret_ref"; reference: string }
-  | { kind: "unset" }
-  | { kind: "main_model" }
-  | { kind: "main_model_context" };
+export type EnvironmentValue = { kind: "literal"; value: string } | { kind: "secret_ref"; reference: string } | { kind: "unset" } | { kind: "main_model" } | { kind: "main_model_context" };
 export type EnvironmentOverrides = Record<string, EnvironmentValue>;
 
 export interface Workspace {
@@ -20,10 +15,7 @@ export interface Workspace {
 }
 
 /** Paths copied from the workspace directory (as clones where the file system can), then a command run in the new worktree. */
-export interface WorktreeSetup {
-  copy: string[];
-  command?: string | null;
-}
+export interface WorktreeSetup { copy: string[]; command?: string | null }
 
 export interface Session {
   interaction_mode?: "pty" | "structured";
@@ -99,216 +91,60 @@ export interface EndpointProfile {
   enabled?: boolean;
 }
 
-export interface EndpointDisabled {
-  at: string;
-  reason?: string | null;
-  until?: string | null;
-}
+export interface EndpointDisabled { at: string; reason?: string | null; until?: string | null }
 
 /** A context window set for one endpoint's model; `auto_compact` (Claude Code) compacts there. */
-export interface EndpointWindow {
-  context_window: number;
-  auto_compact?: boolean;
-}
+export interface EndpointWindow { context_window: number; auto_compact?: boolean }
 
 /** Why an endpoint cannot start a session (endpoint_usability.rs). */
-export type EndpointUnusableReason =
-  | "disabled"
-  | "no_key"
-  | "incomplete"
-  | "signed_out"
-  | "quota_exhausted"
-  | "balance_exhausted"
-  | "catalog_auth_rejected"
-  | "turn_auth_rejected"
-  | "model_unavailable";
+export type EndpointUnusableReason = "disabled" | "no_key" | "incomplete" | "signed_out" | "quota_exhausted" | "balance_exhausted" | "catalog_auth_rejected" | "turn_auth_rejected" | "model_unavailable";
 
 /** One request header carrying an endpoint's key: `x-api-key: {key}`, `Authorization: Bearer {key}`, `X-Token: {key}`. */
-export interface KeyHeader {
-  name: string;
-  value: string;
-}
+export interface KeyHeader { name: string; value: string }
 
-export interface FileEntry {
-  name: string;
-  path: string;
-  kind: "file" | "directory" | "symlink" | "other";
-  size: number;
-}
-export interface GitFile {
-  index: string;
-  worktree: string;
-  path: string;
-  original_path?: string;
-}
+export interface FileEntry { name: string; path: string; kind: "file" | "directory" | "symlink" | "other"; size: number; }
+export interface GitFile { index: string; worktree: string; path: string; original_path?: string; }
 /** `operation`: a merge, rebase, cherry-pick or revert stopped part-way. */
 export type GitOperation = "merge" | "rebase" | "cherry-pick" | "revert";
-export interface GitStatus {
-  branch: string | null;
-  files: GitFile[];
-  ahead?: number;
-  behind?: number;
-  upstream?: string;
-  operation?: GitOperation;
-}
+export interface GitStatus { branch: string | null; files: GitFile[]; ahead?: number; behind?: number; upstream?: string; operation?: GitOperation; }
 /** One commit in a log. `refs` are Git's decorations: `HEAD -> main`, `origin/main`, `tag: v1`. Times are in seconds. */
-export interface GitCommit {
-  hash: string;
-  parents: string[];
-  author: string;
-  email: string;
-  date: number;
-  refs: string[];
-  subject: string;
-}
-export interface GitLog {
-  commits: GitCommit[];
-  more: boolean;
-}
-export interface GitChangedFile {
-  status: string;
-  path: string;
-  original_path?: string;
-  added?: number;
-  removed?: number;
-  untracked?: boolean;
-}
-export interface GitCommitDetail {
-  hash: string;
-  parents: string[];
-  author: string;
-  email: string;
-  date: number;
-  committer: string;
-  committer_email: string;
-  commit_date: number;
-  refs: string[];
-  message: string;
-  files: GitChangedFile[];
-  truncated: boolean;
-}
-export interface GitRef {
-  name: string;
-  hash: string;
-  subject: string;
-  date: number;
-  upstream?: string;
-  ahead?: number;
-  behind?: number;
-  gone?: boolean;
-}
-export interface GitWorktree {
-  path: string;
-  branch?: string | null;
-  main: boolean;
-}
+export interface GitCommit { hash: string; parents: string[]; author: string; email: string; date: number; refs: string[]; subject: string; }
+export interface GitLog { commits: GitCommit[]; more: boolean; }
+export interface GitChangedFile { status: string; path: string; original_path?: string; added?: number; removed?: number; untracked?: boolean; }
+export interface GitCommitDetail { hash: string; parents: string[]; author: string; email: string; date: number; committer: string; committer_email: string; commit_date: number; refs: string[]; message: string; files: GitChangedFile[]; truncated: boolean; }
+export interface GitRef { name: string; hash: string; subject: string; date: number; upstream?: string; ahead?: number; behind?: number; gone?: boolean; }
+export interface GitWorktree { path: string; branch?: string | null; main: boolean; }
 /** A branch whose work is already on `GitCleanup.base`: merged, squashed or rebased; or one whose upstream is gone and whose work was not found there. */
-export interface GitCleanupCandidate {
-  name: string;
-  reason: "merged" | "squashed" | "rebased" | "gone";
-  worktree?: string;
-}
-export interface GitCleanup {
-  base?: string | null;
-  branches: GitCleanupCandidate[];
-}
-export interface GitCleanupOutcome {
-  results: Array<{ name: string; removed: boolean; reason?: string }>;
-  branches: GitBranches;
-}
-export interface GitBranches {
-  current?: string | null;
-  branches: string[];
-  worktrees: GitWorktree[];
-  local?: GitRef[];
-  remote?: GitRef[];
-}
+export interface GitCleanupCandidate { name: string; reason: 'merged' | 'squashed' | 'rebased' | 'gone'; worktree?: string; }
+export interface GitCleanup { base?: string | null; branches: GitCleanupCandidate[]; }
+export interface GitCleanupOutcome { results: Array<{ name: string; removed: boolean; reason?: string }>; branches: GitBranches; }
+export interface GitBranches { current?: string | null; branches: string[]; worktrees: GitWorktree[]; local?: GitRef[]; remote?: GitRef[]; }
 /** One file an isolated task changed since it left its base; counts are absent for binary and untracked files. */
-export interface TaskFile {
-  path: string;
-  added?: number;
-  removed?: number;
-  untracked?: boolean;
-}
+export interface TaskFile { path: string; added?: number; removed?: number; untracked?: boolean }
 /** Where an isolated task stands against its base (`/sessions/:id/task`). */
 export interface TaskState {
-  branch: string;
-  base: string;
-  worktree: string;
-  ahead: number;
-  behind: number;
+  branch: string; base: string; worktree: string;
+  ahead: number; behind: number;
   /** Files changed in the worktree and not committed yet. */
   uncommitted: number;
-  files: TaskFile[];
-  files_truncated: boolean;
+  files: TaskFile[]; files_truncated: boolean;
   /** The directory the base is checked out in, if anywhere. */
-  base_checkout: string | null;
-  base_is_workspace: boolean;
-  upstream: string | null;
-  compare_url: string | null;
+  base_checkout: string | null; base_is_workspace: boolean;
+  upstream: string | null; compare_url: string | null;
   preparing: boolean;
 }
-export interface GitRemote {
-  name: string;
-  url: string;
-  push_url?: string;
-}
-export interface GitStash {
-  index: number;
-  hash: string;
-  message: string;
-  date: number;
-  untracked: boolean;
-}
-export interface GitTag {
-  name: string;
-  hash: string;
-  annotated: boolean;
-  subject: string;
-  date: number;
-}
+export interface GitRemote { name: string; url: string; push_url?: string; }
+export interface GitStash { index: number; hash: string; message: string; date: number; untracked: boolean; }
+export interface GitTag { name: string; hash: string; annotated: boolean; subject: string; date: number; }
 /** How an operation that can stop part-way ended. */
-export interface GitOutcome {
-  conflicts: boolean;
-  message: string;
-}
-export interface GitDiff {
-  diff: string;
-  path: string | null;
-  staged: boolean;
-  binary: boolean;
-  truncated: boolean;
-}
-export interface TextFile {
-  path: string;
-  content: string;
-  version: string;
-}
-export interface NativeHistorySource {
-  id: string;
-  provider: AgentProviderKind;
-  label: string;
-  path: string;
-  available: boolean;
-  config_env?: string | null;
-}
+export interface GitOutcome { conflicts: boolean; message: string; }
+export interface GitDiff { diff: string; path: string | null; staged: boolean; binary: boolean; truncated: boolean; }
+export interface TextFile { path: string; content: string; version: string; }
+export interface NativeHistorySource { id:string; provider:AgentProviderKind; label:string; path:string; available:boolean; config_env?:string|null; }
 /** `model`, `effort`: what the history last ran with, where the client records it. */
-export interface NativeHistoryItem {
-  id: string;
-  provider: AgentProviderKind;
-  title: string;
-  cwd: string;
-  updated_at: string;
-  imported_session_id: string | null;
-  model?: string;
-  effort?: string;
-}
+export interface NativeHistoryItem { id:string; provider:AgentProviderKind; title:string; cwd:string; updated_at:string; imported_session_id:string|null; model?:string; effort?:string; }
 /** `context_window`: what the endpoint reported for a model; `published_context`: the published window, for one it said nothing about. Both are shown, never applied: only a window the user sets reaches a client. */
-export interface ModelCatalog {
-  models: Array<{ id: string; name: string; efforts?: string[]; context_window?: number; published_context?: number }>;
-  source_url: string;
-  has_more: boolean;
-}
+export interface ModelCatalog { models: Array<{id:string;name:string;efforts?:string[];context_window?:number;published_context?:number}>; source_url: string; has_more: boolean; }
 /** One model's answer from an explicit check: it ran, or why it did not. */
 export type ModelProbeStatus = "ok" | "unauthorized" | "not_found" | "rate_limited" | "timeout" | "failed";
 /**
