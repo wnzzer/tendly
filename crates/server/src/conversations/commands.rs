@@ -281,9 +281,6 @@ async fn send_message(
     validate_message(&input)?;
     crate::worktree_setup::ready_for(state, id).await;
     let _guard = state.operations.lock().await;
-    // A restart waiting on a turn that has just ended is done first, so the
-    // message is not sent to the client it is about to replace.
-    restart::flush_locked(state, id).await;
     let session = session_record(state, id).await?;
     send_locked(state, &session, input, start_if_stopped).await
 }
@@ -301,7 +298,26 @@ pub(super) fn validate_message(input: &MessageInput) -> Result<()> {
     Ok(())
 }
 
+/// Deliver a message to the session's client. A restart waiting on a turn
+/// that has just ended is done first, whoever sends (a person, a routed
+/// message, the queue, a nudge): the message must not reach the client the
+/// restart is about to replace. The caller holds operations.
 pub(super) async fn send_locked(
+    state: &AppState,
+    session: &Session,
+    input: MessageInput,
+    start_if_stopped: bool,
+) -> Result<CommandAck> {
+    if restart::flush_locked(state, session.id).await {
+        let restarted = session_record(state, session.id).await?;
+        return send_now_locked(state, &restarted, input, start_if_stopped).await;
+    }
+    send_now_locked(state, session, input, start_if_stopped).await
+}
+
+/// `send_locked` without the restart check: for the restart's own notice,
+/// which is sent once the restart has been done.
+pub(super) async fn send_now_locked(
     state: &AppState,
     session: &Session,
     input: MessageInput,

@@ -573,3 +573,74 @@ async fn a_restart_that_cannot_launch_leaves_the_running_session_alone() {
     assert!(fixture.state.chats.get(id).is_some_and(|r| r.running()));
     assert!(restarted(&fixture, id).is_empty());
 }
+
+#[tokio::test]
+async fn a_queued_message_drained_before_the_scheduler_restarts_still_reaches_the_new_client() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    start(&fixture, id).await;
+    say(&fixture, id, "WAIT").await;
+    wait_event(&fixture, id, "turn", Some("running")).await;
+    // Queued behind the running turn, and a restart waits for it too.
+    let sent = crate::conversations::agent_message(&fixture.state, id, "AFTER".into(), "queue")
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery"], "queued", "{sent}");
+    queue_person_restart(&fixture, id).await;
+    // The scheduler looks while the turn is still going: nothing to do yet.
+    crate::conversations::run_due_restarts(&fixture.state).await;
+    assert!(restarted(&fixture, id).is_empty());
+
+    call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    wait_idle(&fixture, id).await;
+    // The turn ended after that look and before the next: the queue is drained
+    // first, and delivery restarts the session before the message reaches it.
+    crate::conversations::drain_agent_queue(&fixture.state).await;
+    assert_eq!(restarted(&fixture, id).len(), 1);
+    assert_eq!(restart_status(&fixture, id).await["pending"], false);
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    let restarted_at = events
+        .iter()
+        .position(|event| event["type"] == "restarted")
+        .unwrap();
+    let message_at = events
+        .iter()
+        .position(|event| event["role"] == "user" && event["text"] == "AFTER")
+        .expect("the queued message was delivered");
+    assert!(restarted_at < message_at, "{events:?}");
+    // And nothing is left to restart the new client again.
+    crate::conversations::run_due_restarts(&fixture.state).await;
+    assert_eq!(restarted(&fixture, id).len(), 1);
+}
+
+#[tokio::test]
+async fn a_nudge_to_an_idle_session_restarts_it_first() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    start(&fixture, id).await;
+    say(&fixture, id, "WAIT").await;
+    wait_event(&fixture, id, "turn", Some("running")).await;
+    queue_person_restart(&fixture, id).await;
+    call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    wait_idle(&fixture, id).await;
+    let sent = crate::conversations::nudge_running(&fixture.state, id, "NUDGE".into())
+        .await
+        .unwrap();
+    assert!(sent);
+    assert_eq!(restarted(&fixture, id).len(), 1);
+    assert_eq!(restart_status(&fixture, id).await["pending"], false);
+}

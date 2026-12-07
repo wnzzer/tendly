@@ -19,7 +19,7 @@
 //! off the very call that asked for it.
 
 use super::*;
-use commands::{MessageInput, send_locked};
+use commands::{MessageInput, send_now_locked};
 use tendly_domain::{EndpointProfile, EnvironmentOverrides};
 
 /// The context window a launch uses, and the window Claude Code is told to
@@ -87,16 +87,18 @@ pub(crate) fn is_pending(state: &AppState, id: SessionId) -> bool {
 
 /// A restart waiting on `id` whose turn has already ended, done now, so a
 /// message reaches the restarted client rather than the one about to be
-/// replaced. The caller holds operations.
-pub(crate) async fn flush_locked(state: &AppState, id: SessionId) {
+/// replaced. True when the session was restarted (its record has changed).
+/// The caller holds operations; every delivery goes through `send_locked`,
+/// which calls this, so no route or queue can reach the old client first.
+pub(crate) async fn flush_locked(state: &AppState, id: SessionId) -> bool {
     if !is_pending(state, id) {
-        return;
+        return false;
     }
     let Some(runtime) = state.chats.get(id).filter(|r| r.running()) else {
-        return;
+        return false;
     };
     if !runtime.idle() {
-        return;
+        return false;
     }
     let by = state
         .chats
@@ -112,6 +114,7 @@ pub(crate) async fn flush_locked(state: &AppState, id: SessionId) {
     if let Err(error) = outcome {
         tracing::warn!(session = %id, error = %error.message, "queued restart failed");
     }
+    true
 }
 
 /// The windows a launch of `session` would use now.
@@ -507,7 +510,7 @@ async fn perform_locked(
             routed_ref: None,
             automated: true,
         };
-        let _ = send_locked(state, &session, input, false).await?;
+        let _ = send_now_locked(state, &session, input, false).await?;
     }
     Ok(changes)
 }

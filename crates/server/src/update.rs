@@ -464,13 +464,17 @@ async fn fetch_release_notes_with(
     };
     let list_url = format!("{base}/repos/{RELEASES_REPO}/releases?per_page=30");
     if let Some(releases) = github_get_json::<Vec<GitHubRelease>>(client, &list_url).await {
-        reached = true;
         let (notes, saw_target) = extract_github_release_notes(releases, current, target);
+        // A list without the target says nothing about it (a page of 30 may
+        // not reach it): only the target's own release settles the answer.
         if !notes.is_empty() {
-            return FetchedNotes { notes, reached };
+            return FetchedNotes {
+                notes,
+                reached: true,
+            };
         }
         if saw_target {
-            return from_changelog(reached);
+            return from_changelog(true);
         }
     }
 
@@ -1609,12 +1613,24 @@ mod tests {
         handle.await.unwrap();
         assert!(empty.notes.is_empty() && !empty.reached);
 
-        // 4. GitHub answers, with nothing for this version: empty, but reached.
+        // 4. The list answers without this version and its own release cannot
+        // be read: not an answer, so it is retried soon.
         let (base, handle) = serve_mock_github(vec![
             ("200 OK", "[]".into()),
             ("404 Not Found", "{}".into()),
         ])
         .await;
+        let answered = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        handle.await.unwrap();
+        assert!(answered.notes.is_empty() && !answered.reached);
+
+        // 5. The release for this version is listed but has no notes: GitHub
+        // did answer, with nothing.
+        let listed = serde_json::json!([
+            {"tag_name": "v0.1.154", "body": "", "draft": false, "prerelease": false}
+        ])
+        .to_string();
+        let (base, handle) = serve_mock_github(vec![("200 OK", listed)]).await;
         let answered = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
         handle.await.unwrap();
         assert!(answered.notes.is_empty() && answered.reached);
