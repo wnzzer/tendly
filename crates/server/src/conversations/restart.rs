@@ -39,6 +39,16 @@ pub(crate) enum Requester {
 }
 
 impl Requester {
+    /// An agent's restart ends with a notice the session must see, so it
+    /// outranks the person's; the session's own call outranks an agent's.
+    fn rank(self) -> u8 {
+        match self {
+            Requester::Person => 0,
+            Requester::Agent => 1,
+            Requester::Itself => 2,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Requester::Person => "person",
@@ -52,6 +62,56 @@ impl Requester {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pending {
     by: Requester,
+}
+
+/// Queue a restart of `id`. When one already waits, the requester that owes
+/// the session a notice is kept: a person's later request must not drop an
+/// agent's, whose restart ends with the note telling the session to carry on.
+fn enqueue(restarts: &mut HashMap<SessionId, Pending>, id: SessionId, by: Requester) {
+    let by = match restarts.get(&id) {
+        Some(pending) if pending.by.rank() >= by.rank() => pending.by,
+        _ => by,
+    };
+    restarts.insert(id, Pending { by });
+}
+
+/// Whether a restart of `id` waits for its turn to end.
+pub(crate) fn is_pending(state: &AppState, id: SessionId) -> bool {
+    state
+        .chats
+        .restarts
+        .lock()
+        .expect("restarts")
+        .contains_key(&id)
+}
+
+/// A restart waiting on `id` whose turn has already ended, done now, so a
+/// message reaches the restarted client rather than the one about to be
+/// replaced. The caller holds operations.
+pub(crate) async fn flush_locked(state: &AppState, id: SessionId) {
+    if !is_pending(state, id) {
+        return;
+    }
+    let Some(runtime) = state.chats.get(id).filter(|r| r.running()) else {
+        return;
+    };
+    if !runtime.idle() {
+        return;
+    }
+    let by = state
+        .chats
+        .restarts
+        .lock()
+        .expect("restarts")
+        .get(&id)
+        .map_or(Requester::Person, |pending| pending.by);
+    let outcome = match session_record(state, id).await {
+        Ok(session) => perform_locked(state, &session, by).await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = outcome {
+        tracing::warn!(session = %id, error = %error.message, "queued restart failed");
+    }
 }
 
 /// The windows a launch of `session` would use now.
@@ -316,12 +376,7 @@ pub(crate) async fn request(
             // so this is a client that has already gone.
             return Err(ApiError::conflict("The session is not running"));
         }
-        state
-            .chats
-            .restarts
-            .lock()
-            .expect("restarts")
-            .insert(id, Pending { by });
+        enqueue(&mut state.chats.restarts.lock().expect("restarts"), id, by);
         crate::scheduler::wake();
         return Ok(json!({
             "restart": "queued",
@@ -387,8 +442,16 @@ async fn perform_locked(
     by: Requester,
 ) -> Result<Vec<&'static str>> {
     let id = session.id;
+    // Whatever waited for the turn's end is done by this restart: left behind
+    // it would restart the new client again at the scheduler's next pass.
+    state.chats.restarts.lock().expect("restarts").remove(&id);
     let current = endpoint(state, session).await?;
     let refreshed = refresh(session, current.as_ref()).map_err(ApiError::conflict)?;
+    // Before the client is stopped: an environment that cannot launch must
+    // leave the running session as it is.
+    if refreshed.snapshot.is_some() {
+        crate::environment::validate(&refreshed.environment)?;
+    }
     let changes = {
         let mut changes = refreshed.changes.clone();
         if let Some(runtime) = state.chats.get(id).filter(|r| r.running())
@@ -408,7 +471,6 @@ async fn perform_locked(
     .await?;
     end_dangling_turn(state, id).await?;
     if let Some(snapshot) = refreshed.snapshot {
-        crate::environment::validate(&refreshed.environment)?;
         let environment = refreshed.environment;
         if !db(state, move |store| {
             store.refresh_session_endpoint(id, &snapshot, &environment)
@@ -629,5 +691,25 @@ mod tests {
     fn the_notice_names_what_changed() {
         assert!(notice(&["environment", "context_window"]).contains("environment, context window"));
         assert!(!notice(&[]).contains("changed"));
+    }
+
+    #[test]
+    fn a_later_request_keeps_the_requester_that_owes_a_notice() {
+        let id = uuid::Uuid::new_v4();
+        let mut restarts = HashMap::new();
+        enqueue(&mut restarts, id, Requester::Itself);
+        enqueue(&mut restarts, id, Requester::Person);
+        assert_eq!(restarts[&id].by, Requester::Itself);
+        enqueue(&mut restarts, id, Requester::Agent);
+        assert_eq!(restarts[&id].by, Requester::Itself);
+
+        let mut restarts = HashMap::new();
+        enqueue(&mut restarts, id, Requester::Person);
+        enqueue(&mut restarts, id, Requester::Agent);
+        assert_eq!(restarts[&id].by, Requester::Agent);
+        enqueue(&mut restarts, id, Requester::Person);
+        assert_eq!(restarts[&id].by, Requester::Agent);
+        enqueue(&mut restarts, id, Requester::Itself);
+        assert_eq!(restarts[&id].by, Requester::Itself);
     }
 }

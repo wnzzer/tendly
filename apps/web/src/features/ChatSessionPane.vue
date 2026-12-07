@@ -82,6 +82,7 @@ import AgentToolsSwitch from "./AgentToolsSwitch.vue";
 import {
   cancelRestart,
   loadRestartStatus,
+  movesRestartStatus,
   requestRestart,
   restartBanner,
   restartChangeLabels,
@@ -1495,13 +1496,7 @@ function attach(id: string, own: number) {
       if (message.type === "configuration" || message.type === "exit") approvalAnswers.clear();
       // Whether a restart is waiting, or would change anything, moves with
       // the client's life and its turns.
-      if (
-        message.type === "restarted" ||
-        message.type === "ready" ||
-        message.type === "exit" ||
-        (message.type === "turn" && message.status !== "running")
-      )
-        void refreshRestart();
+      if (movesRestartStatus(message)) void refreshRestart();
       // A turn starting is also worth reporting: the session takes its name from
       // the message that opened it, and the sidebar is where that name is read.
       if (message.type === "turn") emit("changed");
@@ -2166,6 +2161,11 @@ watch(
 );
 // Read once mounted, never while rendering on the server.
 onMounted(() => void refreshRestart());
+// The turn's own state is live; the server's `busy` is only as fresh as the
+// last refresh, which a turn starting must not have to wait for.
+const restartBusy = computed(
+  () => !!restartStatus.value?.busy || view.value.turn === "running" || view.value.awaitingApproval,
+);
 const restartBannerKind = computed(() => restartBanner(restartStatus.value));
 const restartChanges = computed(() =>
   restartChangeLabels(restartStatus.value?.changes ?? [])
@@ -2623,13 +2623,13 @@ function keydown(event: KeyboardEvent) {
           >
             <Icon name="refresh" :size="14" />{{
               t(
-                restartStatus?.busy
+                restartBusy
                   ? "Restart after this turn (apply latest endpoint settings)"
                   : "Restart (apply latest endpoint settings)",
               )
             }}</button
           ><button
-            v-if="restartOffered(restartStatus) && restartStatus?.busy"
+            v-if="restartOffered(restartStatus) && restartBusy"
             class="chat-restart-now-button"
             :disabled="actionBusy"
             @click="restartSession(true)"
@@ -2658,7 +2658,7 @@ function keydown(event: KeyboardEvent) {
     <div v-if="restartBannerKind === 'changed'" class="chat-notice chat-restart-notice" role="status">
       {{ t("Endpoint settings changed; they take effect after a restart") }} · {{ restartChanges
       }}<button class="chat-link" :disabled="actionBusy" @click="restartSession(false)">
-        {{ t(restartStatus?.busy ? "Restart after this turn" : "Restart") }}
+        {{ t(restartBusy ? "Restart after this turn" : "Restart") }}
       </button>
     </div>
     <div v-else-if="restartBannerKind === 'pending'" class="chat-notice chat-restart-notice" role="status">

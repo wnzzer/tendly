@@ -27,6 +27,18 @@ async fn say(fixture: &Fixture, id: Uuid, content: &str) {
     assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
 }
 
+/// The client's turn has ended and its approvals are settled: what a restart
+/// or a message waiting for it checks.
+async fn wait_idle(fixture: &Fixture, id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fixture.state.chats.get(id).is_some_and(|r| r.idle()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("client idle deadline");
+}
+
 async fn restart_status(fixture: &Fixture, id: Uuid) -> Value {
     let (status, view) = call(
         fixture.app(),
@@ -395,4 +407,169 @@ async fn tendly_session_restart_checks_its_arguments_and_restarts_the_caller_aft
                 .as_str()
                 .is_some_and(|text| text.starts_with("[Tendly] This session was restarted"))
     }));
+}
+
+async fn queue_person_restart(fixture: &Fixture, id: Uuid) {
+    let (status, queued) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/restart"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(queued["restart"], "queued");
+}
+
+#[tokio::test]
+async fn restarting_a_session_that_is_already_queued_leaves_nothing_to_restart_twice() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    start(&fixture, id).await;
+    say(&fixture, id, "WAIT").await;
+    wait_event(&fixture, id, "turn", Some("running")).await;
+    queue_person_restart(&fixture, id).await;
+    assert_eq!(restart_status(&fixture, id).await["pending"], true);
+
+    // "Restart now" over the queued one.
+    let (status, done) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/restart"),
+        json!({"immediate":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["restart"], "done");
+    assert_eq!(restart_status(&fixture, id).await["pending"], false);
+    // The scheduler's pass finds nothing waiting: no second restart.
+    crate::conversations::run_due_restarts(&fixture.state).await;
+    assert_eq!(restarted(&fixture, id).len(), 1);
+
+    // Likewise when the turn had just ended and the person restarts directly.
+    say(&fixture, id, "WAIT").await;
+    wait_event(&fixture, id, "turn", Some("running")).await;
+    queue_person_restart(&fixture, id).await;
+    call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    wait_idle(&fixture, id).await;
+    let (status, done) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/restart"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["restart"], "done");
+    crate::conversations::run_due_restarts(&fixture.state).await;
+    assert_eq!(restarted(&fixture, id).len(), 2);
+}
+
+#[tokio::test]
+async fn a_message_waits_for_a_restart_due_instead_of_reaching_the_old_client() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    start(&fixture, id).await;
+    say(&fixture, id, "WAIT").await;
+    wait_event(&fixture, id, "turn", Some("running")).await;
+    queue_person_restart(&fixture, id).await;
+    call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    wait_idle(&fixture, id).await;
+
+    // The turn is over but the scheduler has not run the restart yet: an
+    // agent's message is queued behind it, not sent to the old client.
+    let sent = crate::conversations::agent_message(&fixture.state, id, "AFTER".into(), "queue")
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery"], "queued", "{sent}");
+    assert!(restarted(&fixture, id).is_empty());
+    crate::conversations::run_due_restarts(&fixture.state).await;
+    crate::conversations::drain_agent_queue(&fixture.state).await;
+    assert_eq!(restarted(&fixture, id).len(), 1);
+    let events = wait_event(&fixture, id, "turn", Some("completed")).await;
+    wait_idle(&fixture, id).await;
+    let restarted_at = events
+        .iter()
+        .position(|event| event["type"] == "restarted")
+        .unwrap();
+    let message_at = events
+        .iter()
+        .position(|event| event["role"] == "user" && event["text"] == "AFTER")
+        .expect("the queued message was delivered");
+    assert!(restarted_at < message_at, "{events:?}");
+
+    // A person's message does the restart first, then reaches the new client.
+    say(&fixture, id, "WAIT").await;
+    wait_event(&fixture, id, "turn", Some("running")).await;
+    queue_person_restart(&fixture, id).await;
+    call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/conversation/interrupt"),
+        json!({}),
+    )
+    .await;
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    wait_idle(&fixture, id).await;
+    say(&fixture, id, "HELLO AGAIN").await;
+    assert_eq!(restarted(&fixture, id).len(), 2);
+    assert_eq!(restart_status(&fixture, id).await["pending"], false);
+}
+
+#[tokio::test]
+async fn a_restart_that_cannot_launch_leaves_the_running_session_alone() {
+    let mut fixture = chat_fixture();
+    // A file-backed store, so an environment the editor would refuse can be
+    // written underneath it (HOME is reserved).
+    let database = fixture.path.join("restart.sqlite");
+    fixture.reopen_chat_store(&database).await;
+    let id = new_chat(&fixture).await;
+    start(&fixture, id).await;
+    say(&fixture, id, "HELLO").await;
+    wait_event(&fixture, id, "turn", Some("completed")).await;
+    wait_idle(&fixture, id).await;
+    assert!(
+        fixture
+            .state
+            .store
+            .set_native_conversation_id(id, NATIVE)
+            .unwrap()
+    );
+    let endpoint = fixture.endpoint("codex");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE endpoint_profiles SET environment=json_set(environment,'$.HOME',json('{\"kind\":\"literal\",\"value\":\"/tmp\"}')) WHERE id=?1",
+            [endpoint.to_string()],
+        )
+        .unwrap();
+    let (status, refused) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/sessions/{id}/restart"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    // Not stopped, and no restart recorded.
+    assert!(matches!(
+        fixture.state.store.get_session(id).unwrap().unwrap().status,
+        SessionStatus::Running
+    ));
+    assert!(fixture.state.chats.get(id).is_some_and(|r| r.running()));
+    assert!(restarted(&fixture, id).is_empty());
 }

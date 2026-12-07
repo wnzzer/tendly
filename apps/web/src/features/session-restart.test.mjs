@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   cancelRestart,
   loadRestartStatus,
+  movesRestartStatus,
   parseRestartStatus,
   requestRestart,
   restartBanner,
@@ -139,4 +140,12 @@ test("the pane reads, asks for and cancels a restart on the session's route", as
     ],
   );
   assert.deepEqual(JSON.parse(calls[1].body), { immediate: true });
+});
+
+test("every turn event moves the restart status, a turn starting as well as one ending", () => {
+  for (const status of ["running", "completed", "interrupted", "failed"])
+    assert.equal(movesRestartStatus({ type: "turn", status }), true, status);
+  for (const type of ["restarted", "ready", "exit"]) assert.equal(movesRestartStatus({ type }), true, type);
+  assert.equal(movesRestartStatus({ type: "message" }), false);
+  assert.equal(movesRestartStatus({}), false);
 });

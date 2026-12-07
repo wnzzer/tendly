@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reviewSummaryCounts, ticketReviewState } from "./ticket-review.ts";
+import { reviewHidesRowWord, reviewSummaryCounts, ticketReviewState } from "./ticket-review.ts";
 import { translate, zhCN } from "../i18n/index.ts";
 
 const now = Date.parse("2026-12-07T14:00:00Z");
@@ -253,4 +253,13 @@ test("delivered tickets with post-delivery open reviews remain visible in review
   ]) {
     assert.ok(Object.hasOwn(zhCN, key), `missing zhCN key: ${key}`);
   }
+});
+
+test("a row's state word stands down whenever its review badge says running, failed or waiting", () => {
+  for (const kind of ["running", "failed", "waiting"]) assert.equal(reviewHidesRowWord({ kind }), true, kind);
+  assert.equal(reviewHidesRowWord({ kind: "passed" }), false);
+  assert.equal(reviewHidesRowWord(undefined), false);
+  // As the rows compute it: a failed review with no repair stopped is still failed.
+  const failed = ticketReviewState(ticket("delivered", { acceptance: [review({ status: "failed" })] }), tEn, now);
+  if (failed) assert.equal(reviewHidesRowWord(failed), failed.kind !== "passed");
 });

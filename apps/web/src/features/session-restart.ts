@@ -78,6 +78,15 @@ export function restartOffered(status: RestartStatus | undefined): boolean {
   return !!status?.supported && !status.pending;
 }
 
+/**
+ * Whether a conversation event can change the restart status: the client's
+ * life, a restart, and every turn event. A turn starting counts as well as
+ * one ending, since `busy` (and so "restart after this turn") flips on both.
+ */
+export function movesRestartStatus(message: { type?: unknown }): boolean {
+  return message.type === "restarted" || message.type === "ready" || message.type === "exit" || message.type === "turn";
+}
+
 export async function loadRestartStatus(id: string): Promise<RestartStatus | undefined> {
   return parseRestartStatus(await request<unknown>(`${sessionPath(id)}/restart`));
 }

@@ -33,7 +33,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
-import { ticketReviewState } from "./ticket-review";
+import { reviewHidesRowWord, ticketReviewState } from "./ticket-review";
 
 const props = defineProps<{
   view: RequirementView;
@@ -102,7 +102,7 @@ const who = (ticket: Ticket) => {
 const loud = (ticket: Ticket) => ["wait", "ask", "danger"].includes(ticketStatus(ticket).tone);
 const hidesRowWord = (ticket: Ticket) => {
   const review = ticketReviewState(ticket, t, props.now);
-  return !!review && (review.kind === "running" || review.kind === "failed" || review.kind === "waiting");
+  return reviewHidesRowWord(review);
 };
 
 const properties = computed(() => {

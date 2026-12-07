@@ -281,6 +281,9 @@ async fn send_message(
     validate_message(&input)?;
     crate::worktree_setup::ready_for(state, id).await;
     let _guard = state.operations.lock().await;
+    // A restart waiting on a turn that has just ended is done first, so the
+    // message is not sent to the client it is about to replace.
+    restart::flush_locked(state, id).await;
     let session = session_record(state, id).await?;
     send_locked(state, &session, input, start_if_stopped).await
 }

@@ -14,7 +14,7 @@ import TicketPanelSummary from "./TicketPanelSummary.vue";
 import TicketReviewBadge from "./TicketReviewBadge.vue";
 import type { TicketTokens } from "./ticket-run";
 import TicketStateIcon from "./TicketStateIcon.vue";
-import { reviewSummaryCounts, ticketReviewState } from "./ticket-review";
+import { reviewHidesRowWord, reviewSummaryCounts, ticketReviewState } from "./ticket-review";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
@@ -1002,8 +1002,7 @@ function toggleReviewFilter(next: ReviewFilter) {
 }
 const showRowState = (ticket: Ticket) => {
   const review = ticketReviewState(ticket, t, now.value);
-  if (review?.kind === "running") return false;
-  if (rowState(ticket).review && review?.kind === "failed") return false;
+  if (reviewHidesRowWord(review)) return false;
   return !runChipSaysRunning(ticket) && !rowPill(ticket);
 };
 /** Under a filter, a group shows only when something in it matches: a plan waits for the person. */

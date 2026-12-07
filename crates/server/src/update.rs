@@ -46,6 +46,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// cannot be reached the check goes on as if it had not been asked.
 const OFFICIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const GITHUB_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long release notes stand after GitHub could not be reached: short, so
+/// a passing failure does not hide the notes for a whole `CHECK_TTL`.
+const NOTES_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_RELEASE_NOTES: usize = 10;
 const MAX_CHANGELOG_BYTES: usize = 512 * 1024;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -232,6 +235,16 @@ struct CachedReleaseNotes {
     current: String,
     target: String,
     notes: Vec<ReleaseNote>,
+    /// Shortens the cache's TTL for this entry (GitHub was unreachable).
+    ttl_cap: Option<Duration>,
+}
+
+/// What a release-notes fetch found: the notes, and whether GitHub answered
+/// at all (a failed request is not the same as an answer with nothing in it).
+#[derive(Debug, Default, PartialEq)]
+struct FetchedNotes {
+    notes: Vec<ReleaseNote>,
+    reached: bool,
 }
 
 #[derive(Default)]
@@ -248,6 +261,7 @@ impl ReleaseNotesCache {
         now: Instant,
     ) -> Option<Vec<ReleaseNote>> {
         let entry = self.entry.as_ref()?;
+        let ttl = entry.ttl_cap.map_or(ttl, |cap| cap.min(ttl));
         if entry.current == current
             && entry.target == target
             && now.saturating_duration_since(entry.at) < ttl
@@ -258,12 +272,20 @@ impl ReleaseNotesCache {
         }
     }
 
-    fn set_at(&mut self, current: &str, target: &str, notes: Vec<ReleaseNote>, now: Instant) {
+    fn set_at(
+        &mut self,
+        current: &str,
+        target: &str,
+        notes: Vec<ReleaseNote>,
+        ttl_cap: Option<Duration>,
+        now: Instant,
+    ) {
         self.entry = Some(CachedReleaseNotes {
             at: now,
             current: current.to_owned(),
             target: target.to_owned(),
             notes,
+            ttl_cap,
         });
     }
 }
@@ -431,43 +453,50 @@ async fn fetch_release_notes_with(
     current: &str,
     target: &str,
     changelog: Option<&str>,
-) -> Vec<ReleaseNote> {
+) -> FetchedNotes {
     let base = api_base.trim_end_matches('/');
+    let mut reached = false;
+    let from_changelog = |reached: bool| FetchedNotes {
+        notes: changelog
+            .map(|content| parse_changelog(content, current, target))
+            .unwrap_or_default(),
+        reached,
+    };
     let list_url = format!("{base}/repos/{RELEASES_REPO}/releases?per_page=30");
     if let Some(releases) = github_get_json::<Vec<GitHubRelease>>(client, &list_url).await {
+        reached = true;
         let (notes, saw_target) = extract_github_release_notes(releases, current, target);
-        if !notes.is_empty() || saw_target {
-            if !notes.is_empty() {
-                return notes;
-            }
-            if let Some(content) = changelog {
-                return parse_changelog(content, current, target);
-            }
-            return Vec::new();
+        if !notes.is_empty() {
+            return FetchedNotes { notes, reached };
+        }
+        if saw_target {
+            return from_changelog(reached);
         }
     }
 
     let tag_url = format!("{base}/repos/{RELEASES_REPO}/releases/tags/v{target}");
-    if let Some(release) = github_get_json::<GitHubRelease>(client, &tag_url).await
-        && !release.draft
-        && !release.prerelease
-    {
-        let body = release
-            .body
-            .as_deref()
-            .map(normalize_note_body)
-            .unwrap_or_default();
-        if !body.is_empty() {
-            return vec![ReleaseNote {
-                version: release_version(&release.tag_name).unwrap_or_else(|| target.to_owned()),
-                body,
-            }];
+    if let Some(release) = github_get_json::<GitHubRelease>(client, &tag_url).await {
+        reached = true;
+        if !release.draft && !release.prerelease {
+            let body = release
+                .body
+                .as_deref()
+                .map(normalize_note_body)
+                .unwrap_or_default();
+            if !body.is_empty() {
+                return FetchedNotes {
+                    notes: vec![ReleaseNote {
+                        version: release_version(&release.tag_name)
+                            .unwrap_or_else(|| target.to_owned()),
+                        body,
+                    }],
+                    reached,
+                };
+            }
         }
     }
 
-    changelog
-        .map(|content| parse_changelog(content, current, target))
-        .unwrap_or_default()
+    from_changelog(reached)
 }
 
 async fn release_notes_cached<F, Fut>(
@@ -480,7 +509,7 @@ async fn release_notes_cached<F, Fut>(
 ) -> Vec<ReleaseNote>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Vec<ReleaseNote>>,
+    Fut: std::future::Future<Output = FetchedNotes>,
 {
     if !newer(target, current) {
         return Vec::new();
@@ -494,14 +523,18 @@ where
     {
         return cached;
     }
-    let notes = fetch().await;
+    let fetched = fetch().await;
+    // GitHub not answering is not "no notes": retry soon instead of hiding
+    // the notes for the whole TTL.
+    let ttl_cap = (!fetched.reached).then_some(NOTES_BACKOFF);
     cache.lock().expect("release notes cache").set_at(
         current,
         target,
-        notes.clone(),
+        fetched.notes.clone(),
+        ttl_cap,
         Instant::now(),
     );
-    notes
+    fetched.notes
 }
 
 async fn release_notes(current: &str, target: &str, force: bool) -> Vec<ReleaseNote> {
@@ -512,12 +545,18 @@ async fn release_notes(current: &str, target: &str, force: bool) -> Vec<ReleaseN
         force,
         CHECK_TTL,
         || async {
+            let changelog = tokio::task::spawn_blocking(read_local_changelog)
+                .await
+                .ok()
+                .flatten();
             let Ok(client) = reqwest::Client::builder().timeout(GITHUB_TIMEOUT).build() else {
-                return read_local_changelog()
-                    .map(|content| parse_changelog(&content, current, target))
-                    .unwrap_or_default();
+                return FetchedNotes {
+                    notes: changelog
+                        .map(|content| parse_changelog(&content, current, target))
+                        .unwrap_or_default(),
+                    reached: false,
+                };
             };
-            let changelog = read_local_changelog();
             fetch_release_notes_with(
                 &client,
                 GITHUB_API_BASE,
@@ -1494,7 +1533,9 @@ mod tests {
         ])
         .to_string();
         let (base, handle) = serve_mock_github(vec![("200 OK", list_body)]).await;
-        let notes = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        let fetched = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        assert!(fetched.reached);
+        let notes = fetched.notes;
         let reqs = handle.await.unwrap();
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0].starts_with("GET /repos/wnzzer/tendly/releases?per_page=30 "));
@@ -1524,7 +1565,9 @@ mod tests {
             ("200 OK", tag_body),
         ])
         .await;
-        let notes = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        let fetched = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        assert!(fetched.reached);
+        let notes = fetched.notes;
         let reqs = handle.await.unwrap();
         assert_eq!(reqs.len(), 2);
         assert!(reqs[1].starts_with("GET /repos/wnzzer/tendly/releases/tags/v0.1.154 "));
@@ -1543,9 +1586,12 @@ mod tests {
         ])
         .await;
         let changelog = "## [0.1.154]\n- From changelog\n";
-        let notes =
+        let fetched =
             fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", Some(changelog)).await;
         handle.await.unwrap();
+        // GitHub never answered: the changelog's notes stand in, marked unreached.
+        assert!(!fetched.reached);
+        let notes = fetched.notes;
         assert_eq!(
             notes,
             vec![ReleaseNote {
@@ -1561,7 +1607,17 @@ mod tests {
         .await;
         let empty = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
         handle.await.unwrap();
-        assert!(empty.is_empty());
+        assert!(empty.notes.is_empty() && !empty.reached);
+
+        // 4. GitHub answers, with nothing for this version: empty, but reached.
+        let (base, handle) = serve_mock_github(vec![
+            ("200 OK", "[]".into()),
+            ("404 Not Found", "{}".into()),
+        ])
+        .await;
+        let answered = fetch_release_notes_with(&client, &base, "0.1.152", "0.1.154", None).await;
+        handle.await.unwrap();
+        assert!(answered.notes.is_empty() && answered.reached);
     }
 
     #[tokio::test]
@@ -1570,11 +1626,15 @@ mod tests {
         let cache = Mutex::new(ReleaseNotesCache::default());
         let calls = AtomicUsize::new(0);
         let ttl = Duration::from_secs(60);
+        let reached = |notes| FetchedNotes {
+            notes,
+            reached: true,
+        };
 
         // Up-to-date never invokes fetch.
         let none = release_notes_cached(&cache, "0.1.153", "0.1.153", false, ttl, || async {
             calls.fetch_add(1, AtomicOrdering::SeqCst);
-            vec![]
+            reached(vec![])
         })
         .await;
         assert!(none.is_empty());
@@ -1583,10 +1643,10 @@ mod tests {
         // First miss populates cache.
         let first = release_notes_cached(&cache, "0.1.153", "0.1.154", false, ttl, || async {
             let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            vec![ReleaseNote {
+            reached(vec![ReleaseNote {
                 version: "0.1.154".into(),
                 body: format!("note {n}"),
-            }]
+            }])
         })
         .await;
         assert_eq!(first[0].body, "note 1");
@@ -1595,7 +1655,7 @@ mod tests {
         // Second non-forced read hits cache.
         let cached = release_notes_cached(&cache, "0.1.153", "0.1.154", false, ttl, || async {
             calls.fetch_add(1, AtomicOrdering::SeqCst);
-            vec![]
+            reached(vec![])
         })
         .await;
         assert_eq!(cached[0].body, "note 1");
@@ -1604,10 +1664,10 @@ mod tests {
         // Forced refresh bypasses cache.
         let refreshed = release_notes_cached(&cache, "0.1.153", "0.1.154", true, ttl, || async {
             let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            vec![ReleaseNote {
+            reached(vec![ReleaseNote {
                 version: "0.1.154".into(),
                 body: format!("note {n}"),
-            }]
+            }])
         })
         .await;
         assert_eq!(refreshed[0].body, "note 2");
@@ -1617,10 +1677,10 @@ mod tests {
         let next_target =
             release_notes_cached(&cache, "0.1.153", "0.1.155", false, ttl, || async {
                 let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                vec![ReleaseNote {
+                reached(vec![ReleaseNote {
                     version: "0.1.155".into(),
                     body: format!("note {n}"),
-                }]
+                }])
             })
             .await;
         assert_eq!(next_target[0].body, "note 3");
@@ -1636,6 +1696,7 @@ mod tests {
                 version: "0.1.155".into(),
                 body: "old".into(),
             }],
+            None,
             base,
         );
         assert!(
@@ -1647,6 +1708,86 @@ mod tests {
             guard
                 .get_at("0.1.153", "0.1.155", ttl, base + Duration::from_secs(60))
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_are_retried_soon_when_github_was_not_reached_but_kept_when_it_answered() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let cache = Mutex::new(ReleaseNotesCache::default());
+        let calls = AtomicUsize::new(0);
+        let ttl = Duration::from_secs(10 * 60);
+        let note = |body: &str| ReleaseNote {
+            version: "0.1.154".into(),
+            body: body.into(),
+        };
+
+        // GitHub failed: the empty answer is cached, but only for the backoff.
+        let first = release_notes_cached(&cache, "0.1.153", "0.1.154", false, ttl, || async {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            FetchedNotes::default()
+        })
+        .await;
+        assert!(first.is_empty());
+        let (current, target) = ("0.1.153", "0.1.154");
+        let at = cache.lock().unwrap().entry.as_ref().unwrap().at;
+        {
+            let guard = cache.lock().unwrap();
+            assert!(
+                guard
+                    .get_at(
+                        current,
+                        target,
+                        ttl,
+                        at + NOTES_BACKOFF - Duration::from_secs(1)
+                    )
+                    .is_some()
+            );
+            assert!(
+                guard
+                    .get_at(current, target, ttl, at + NOTES_BACKOFF)
+                    .is_none(),
+                "an unreached answer must not stand for the whole TTL"
+            );
+        }
+
+        // Expired in effect: the next read fetches again and now gets notes.
+        cache.lock().unwrap().entry.as_mut().unwrap().at -= NOTES_BACKOFF;
+        let second = release_notes_cached(&cache, current, target, false, ttl, || async {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            FetchedNotes {
+                notes: vec![note("- Back")],
+                reached: true,
+            }
+        })
+        .await;
+        assert_eq!(second, vec![note("- Back")]);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+
+        // An answer that was reached stands for the full TTL, even when empty.
+        let at = cache.lock().unwrap().entry.as_ref().unwrap().at;
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .get_at(current, target, ttl, at + NOTES_BACKOFF)
+                .is_some()
+        );
+        let empty = release_notes_cached(&cache, "0.1.153", "0.1.155", false, ttl, || async {
+            FetchedNotes {
+                notes: vec![],
+                reached: true,
+            }
+        })
+        .await;
+        assert!(empty.is_empty());
+        let at = cache.lock().unwrap().entry.as_ref().unwrap().at;
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .get_at("0.1.153", "0.1.155", ttl, at + NOTES_BACKOFF * 2)
+                .is_some()
         );
     }
 }

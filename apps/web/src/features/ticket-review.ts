@@ -178,6 +178,15 @@ function classifyCondition(
 }
 
 /**
+ * Whether a row's own state word stands down for the review badge beside it.
+ * Running, failed and waiting reviews are said by the badge; the word would
+ * repeat it or contradict it. Shared by every list row that shows both.
+ */
+export function reviewHidesRowWord(review: Pick<TicketReviewState, "kind"> | undefined): boolean {
+  return review?.kind === "running" || review?.kind === "failed" || review?.kind === "waiting";
+}
+
+/**
  * Summarize a ticket's cross-review status for first-level UI (ticket rows and
  * the summary bar). Returns undefined before the ticket reaches review, or
  * when the ticket has no cross-review condition.
