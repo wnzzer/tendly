@@ -261,3 +261,28 @@ test("the line is one row that cannot wrap, and what it drops for room is in the
   assert.match(text(await mount(Popover, { total: "800" })), /Tokens 800 /);
   assert.doesNotMatch(text(await mount(Popover, { total: "800" })), /Today/);
 });
+
+test("review summary counts appear when tickets are under review, failed, or waiting, with clickable filter buttons", async () => {
+  const review = (extra = {}) => ({ label: "Cross-review", kind: "review", met: false, status: "pending", ...extra });
+  const tickets = [
+    ticket("r1", { stage: "review", verifier_activity: "working", acceptance: [review({ status: "running" })] }),
+    ticket("r2", {
+      stage: "review",
+      acceptance: [review({ status: "failed", output: "Review timed out without a verdict" })],
+    }),
+    ticket("r3", {
+      stage: "review",
+      acceptance: [review({ status: "pending", output: "No verifier could review this: quota" })],
+    }),
+  ];
+  const html = await render({ tickets, tokens: {}, activeFilter: "review_attention" });
+  const words = text(html);
+  assert.match(words, /1 reviews in progress/);
+  assert.match(words, /1 reviews need attention/);
+  assert.match(words, /1 waiting for review endpoint/);
+  assert.match(html, /data-review-filter="review_running"[^>]*aria-pressed="false"/);
+  assert.match(html, /data-review-filter="review_attention"[^>]*aria-pressed="true"/);
+  assert.match(html, /data-review-filter="review_waiting"[^>]*aria-pressed="false"/);
+  assert.match(html, /status-badge review live inline/);
+  assert.match(html, /status-badge failed inline/);
+});

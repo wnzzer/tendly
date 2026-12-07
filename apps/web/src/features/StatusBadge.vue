@@ -10,12 +10,12 @@ import { STATUS_SHAPE, canMove, type StatusKind } from "./status-indicator";
  * under reduced motion. Labelling is the caller's: the badge itself is hidden
  * from assistive tech unless it is given a `label`.
  */
-const props = defineProps<{ kind: StatusKind; live?: boolean; label?: string }>();
+const props = defineProps<{ kind: StatusKind; live?: boolean; label?: string; inline?: boolean }>();
 </script>
 
 <template>
   <span
-    :class="['status-badge', kind, { live: live && canMove(kind) }]"
+    :class="['status-badge', kind, { live: live && canMove(kind), inline }]"
     :role="label ? 'img' : undefined"
     :title="label"
     :aria-label="label"
@@ -41,6 +41,18 @@ const props = defineProps<{ kind: StatusKind; live?: boolean; label?: string }>(
   background: var(--faint);
   color: var(--on-accent);
   box-shadow: 0 0 0 1.5px var(--ground);
+}
+.status-badge.inline {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  flex: none;
+  isolation: isolate;
+  box-shadow: none;
+}
+.status-badge.inline.queued,
+.status-badge.inline.lined {
+  box-shadow: inset 0 0 0 1.5px var(--faint);
 }
 .status-badge > svg {
   width: 10px;

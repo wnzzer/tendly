@@ -11,7 +11,7 @@ import SessionCommonActions from "./SessionCommonActions.vue";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { isBrain, ticketMarks } from "./orchestrator";
-import { sessionBadge } from "./session-badge";
+import { sessionRowBadge } from "./session-badge";
 import StatusBadge from "./StatusBadge.vue";
 
 const props = withDefaults(
@@ -54,7 +54,6 @@ const confirmDelete = ref(false);
 /** Deleting is offered only where the server allows it: a temporary session,
  * or a permanent one already archived out of its workspace list. */
 const deletable = computed(() => isEphemeralSession(props.session) || isSessionArchived(props.session));
-const badge = computed(() => sessionBadge(props.session.status));
 /** The ticket this session works for: the key, and for a reviewer or verifier its part, so it is not taken for the worker. */
 const ticketMark = computed(() => {
   const mark = ticketMarks.value.get(props.session.id);
@@ -63,8 +62,29 @@ const ticketMark = computed(() => {
   return { role: mark.role, text: part ? `${mark.ticket_key} · ${part}` : mark.ticket_key };
 });
 const asleep = computed(() => props.session.status === "stopped" && !!props.session.stop_reason);
+const badge = computed(() => sessionRowBadge(props.session.status, ticketMark.value?.role, asleep.value));
+const reviewerStatus = computed(() => {
+  if (ticketMark.value?.role !== "reviewer") return undefined;
+  const status = props.session.status;
+  if (status === "stopped" && asleep.value) {
+    return { tone: "idle", label: t("Asleep"), tip: props.session.stop_reason || t("Asleep") };
+  }
+  const map: Record<Session["status"], { tone: string; label: string }> = {
+    running: { tone: "review", label: t("Reviewing") },
+    starting: { tone: "run", label: t("starting") },
+    waiting: { tone: "wait", label: t("Needs you") },
+    failed: { tone: "danger", label: t("failed") },
+    stopped: { tone: "idle", label: t("stopped") },
+  };
+  const entry = map[status];
+  return { ...entry, tip: props.session.error || props.session.stop_reason || entry.label };
+});
 const statusTip = computed(() =>
-  asleep.value ? `${t("Asleep")}\n${props.session.stop_reason}` : t(props.session.status),
+  asleep.value
+    ? `${t("Asleep")}\n${props.session.stop_reason}`
+    : props.session.error
+      ? `${t(props.session.status)}\n${props.session.error}`
+      : t(props.session.status),
 );
 const renaming = ref(false),
   titleDraft = ref(props.session.title),
@@ -318,7 +338,13 @@ function submitRename() {
 <template>
   <li
     class="sidebar-session-row"
-    :class="{ selected, checked, archived: isSessionArchived(session), swiped: swipe !== 0 }"
+    :class="{
+      selected,
+      checked,
+      archived: isSessionArchived(session),
+      swiped: swipe !== 0,
+      reviewer: ticketMark?.role === 'reviewer',
+    }"
     :data-sidebar-session-id="session.id"
     @contextmenu="openMenuFromPointer"
     @keydown="escapeMenu"
@@ -360,7 +386,7 @@ function submitRename() {
         :class="{ active: selected }"
         @keydown="rowKeydown"
         :aria-current="selected ? 'true' : undefined"
-        :title="`${session.title}\n${workspaceName ? `${workspaceName} · ` : ''}${providerLabel(session.provider)} · ${statusTip}`"
+        :title="`${session.title}${ticketMark ? ` (${ticketMark.text})` : ''}\n${workspaceName ? `${workspaceName} · ` : ''}${providerLabel(session.provider)} · ${statusTip}`"
         draggable="true"
         @dragstart="dragSession"
         @click="openRow"
@@ -386,6 +412,11 @@ function submitRename() {
             v-if="ticketMark"
             :class="['session-ticket-mark', ticketMark.role]"
             >{{ ticketMark.text }}</span
+          ><span
+            v-if="reviewerStatus"
+            :class="['session-reviewer-status', reviewerStatus.tone]"
+            :title="reviewerStatus.tip"
+            >{{ reviewerStatus.label }}</span
           ><span v-if="isEphemeralSession(session)" class="session-temporary-badge">{{ t("Temporary") }}</span
           ><span v-if="workspaceName" class="workspace-session-when">{{ workspaceName }}</span></small
         >
@@ -704,7 +735,31 @@ function submitRename() {
 /* A reviewer or verifier reads apart from a worker's plain key. */
 .session-ticket-mark.reviewer,
 .session-ticket-mark.verifier {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--violet-soft);
   color: var(--violet);
+  font-weight: 500;
+}
+.session-reviewer-status {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.session-reviewer-status.review {
+  color: var(--violet);
+  font-weight: 500;
+}
+.session-reviewer-status.run {
+  color: var(--accent-ink);
+}
+.session-reviewer-status.wait {
+  color: var(--warn-ink);
+  font-weight: 500;
+}
+.session-reviewer-status.danger {
+  color: var(--danger-ink);
+  font-weight: 600;
 }
 .session-temporary-badge {
   flex: none;

@@ -8,6 +8,7 @@ import { PROVIDER_KINDS } from "./clients";
 import { filterSessionList, isEphemeralSession, isSessionArchived } from "./session-list";
 import type { SessionArchiveFilter, SessionEphemeralFilter } from "./session-list";
 import { invertSelection, selectRange } from "./session-selection";
+import { ticketMarks } from "./orchestrator";
 import PageShell from "./PageShell.vue";
 import ContextMenu from "./ContextMenu.vue";
 import Icon from "./Icon.vue";
@@ -377,7 +378,19 @@ function relative(at?: string | null) {
               ><strong>{{ entry.session.title }}</strong
               ><small
                 >{{ entry.session.provider === "terminal" ? t("Terminal") : providerLabel(entry.session.provider)
-                }}<template v-if="isEphemeralSession(entry.session)"> · {{ t("Temporary") }}</template
+                }}<template v-if="ticketMarks.get(entry.session.id)">
+                  ·
+                  <span :class="['session-ticket-mark', ticketMarks.get(entry.session.id)!.role]"
+                    >{{ ticketMarks.get(entry.session.id)!.ticket_key
+                    }}{{
+                      ticketMarks.get(entry.session.id)!.role === "reviewer"
+                        ? ` · ${t("Review session")}`
+                        : ticketMarks.get(entry.session.id)!.role === "verifier"
+                          ? ` · ${t("Acceptance session")}`
+                          : ""
+                    }}</span
+                  ></template
+                ><template v-if="isEphemeralSession(entry.session)"> · {{ t("Temporary") }}</template
                 ><template v-if="isSessionArchived(entry.session)"> · {{ t("Archived") }}</template></small
               ><small v-if="entry.session.preview" class="session-row-preview">{{ entry.session.preview }}</small></span
             >
@@ -669,6 +682,11 @@ function relative(at?: string | null) {
   text-align: center;
   color: var(--muted);
   font-size: var(--text-sm);
+}
+.session-ticket-mark.reviewer,
+.session-ticket-mark.verifier {
+  color: var(--violet);
+  font-weight: 500;
 }
 @media (max-width: 760px) {
   .sessions-row {

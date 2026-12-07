@@ -60,7 +60,12 @@ test("the one component owns the breathing and honours reduced motion; no row ca
   const badge = read("./StatusBadge.vue");
   assert.match(badge, /@keyframes status-breathe/);
   assert.match(badge, /@media \(prefers-reduced-motion: reduce\)[^]*animation: none/);
-  for (const file of ["./SidebarSessionRow.vue", "./TicketStateIcon.vue"]) {
+  for (const file of [
+    "./SidebarSessionRow.vue",
+    "./TicketStateIcon.vue",
+    "./TicketReviewBadge.vue",
+    "./TicketPanelSummary.vue",
+  ]) {
     const source = read(file);
     assert.match(source, /<StatusBadge/, file);
     assert.doesNotMatch(source, /@keyframes/, `${file} defines no animation of its own`);

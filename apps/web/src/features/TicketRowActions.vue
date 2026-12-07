@@ -34,7 +34,12 @@ const root = ref<HTMLElement>();
 const toggle = ref<HTMLButtonElement>();
 const menu = ref<HTMLElement>();
 const opened = ref(false);
-const PILL: Partial<Record<RowActionId, string>> = { answer: "edit", accept: "check", restart: "refresh" };
+const PILL: Partial<Record<RowActionId, string>> = {
+  answer: "edit",
+  accept: "check",
+  restart: "refresh",
+  end_review: "stop",
+};
 const APPROVAL: RowAction = { id: "open", label: "Approve…" };
 const pill = computed(() => {
   if (!props.quiet) return undefined;
@@ -207,6 +212,11 @@ function run(action: RowAction) {
   box-shadow: inset 0 0 0 1px var(--warn-line);
   background: var(--warn-soft);
   color: var(--warn-ink);
+}
+.tr-pill.end_review {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-soft);
 }
 .tr-pill:hover:not(:disabled) {
   filter: brightness(0.95);

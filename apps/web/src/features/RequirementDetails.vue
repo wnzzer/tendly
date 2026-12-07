@@ -10,6 +10,7 @@ import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
 import RiskBadge from "./RiskBadge.vue";
+import TicketReviewBadge from "./TicketReviewBadge.vue";
 import TicketStateIcon from "./TicketStateIcon.vue";
 import TicketRowActions from "./TicketRowActions.vue";
 import {
@@ -32,6 +33,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
+import { ticketReviewState } from "./ticket-review";
 
 const props = defineProps<{
   view: RequirementView;
@@ -98,6 +100,10 @@ const who = (ticket: Ticket) => {
 };
 /** The tone a row's word takes: only what waits for the person, or broke, is colored. */
 const loud = (ticket: Ticket) => ["wait", "ask", "danger"].includes(ticketStatus(ticket).tone);
+const hidesRowWord = (ticket: Ticket) => {
+  const review = ticketReviewState(ticket, t, props.now);
+  return !!review && (review.kind === "running" || review.kind === "failed" || review.kind === "waiting");
+};
 
 const properties = computed(() => {
   const path = progress.value.critical_path;
@@ -284,8 +290,10 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               ><span class="rq-title">{{ ticket.title }}</span></span
             >
             <span class="rq-end">
+              <TicketReviewBadge :ticket="ticket" :now="now" />
               <!-- A review reads short, as on the panel's rows; its sentence is the hover and the ticket's page. -->
               <span
+                v-if="!hidesRowWord(ticket)"
                 :class="['rq-word', { [ticketStatus(ticket).tone]: loud(ticket) }]"
                 :title="ticketStatusBrief(ticket, t, now).review ? ticketStatusBrief(ticket, t, now).full : undefined"
                 >{{ ticketStatusBrief(ticket, t, now).text }}</span
