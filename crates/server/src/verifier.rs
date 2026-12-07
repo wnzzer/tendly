@@ -1100,6 +1100,9 @@ async fn recover_failed_review(
         .filter_map(|&index| ticket.acceptance[index].checked_at)
         .min();
     let silent = !failed
+        && state
+            .unreported_escalation
+            .load(std::sync::atomic::Ordering::Relaxed)
         && live
         && !has_jobs(id)
         && round_start.is_some_and(|start| {

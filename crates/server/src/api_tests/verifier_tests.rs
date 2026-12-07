@@ -1448,6 +1448,9 @@ async fn failed_reviewer_backs_off_then_stays_pending_and_notifies_once_per_erro
 async fn a_reviewer_that_never_gives_a_verdict_is_reminded_once_then_replaced() {
     use tendly_domain::AcceptanceStatus;
     let f = chat_fixture();
+    f.state
+        .unreported_escalation
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let (_, _, ticket, worker, _) =
         started(&f, json!([{ "label": "Peer review", "kind": "review" }])).await;
     let id = ticket.parse().unwrap();

@@ -113,6 +113,9 @@ impl Fixture {
             activity: activity::Activity::default(),
             setups: worktree_setup::Setups::default(),
             metrics: None,
+            // Most tests keep a silent worker running; the ones about
+            // unreported workers turn this on.
+            unreported_escalation: Arc::new(false.into()),
         };
         // Free space on the machine running the tests is not what they are
         // about: with the default gate (20 GiB) a busy build host that dipped

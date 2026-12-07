@@ -493,15 +493,9 @@ async fn note_turn(
     } else {
         None
     };
-    // Most tests keep a silent worker healthy for a while: only a ticket whose
-    // key starts with UNREPORTED is held up in them.
-    #[cfg(test)]
-    let may_escalate = silent
-        && db(state, move |store| store.ticket_of_session(id))
-            .await?
-            .is_some_and(|ticket| ticket.key.starts_with("UNREPORTED"));
-    #[cfg(not(test))]
-    let may_escalate = true;
+    let may_escalate = state
+        .unreported_escalation
+        .load(std::sync::atomic::Ordering::Relaxed);
     let (remind, escalate) = {
         let mut watch = runtime.worker.lock().expect("worker turn");
         let escalate = silent && watch.reminded && may_escalate;

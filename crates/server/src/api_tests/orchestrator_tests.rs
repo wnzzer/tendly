@@ -2528,7 +2528,10 @@ async fn ready_reports_inside_the_idle_window_send_together() {
 #[tokio::test]
 async fn a_worker_that_never_reports_is_reminded_then_held_up_and_its_reply_can_be_adopted() {
     let (f, brain, token, _, _) = stall_fixture().await;
-    let mut plan = ticket(&f, "UNREPORTED", &[], "conclusion");
+    f.state
+        .unreported_escalation
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut plan = ticket(&f, "A", &[], "conclusion");
     plan["fallback_endpoints"] = json!([]);
     let (requirement, _) = approved(&f, &token, json!([plan])).await;
 
