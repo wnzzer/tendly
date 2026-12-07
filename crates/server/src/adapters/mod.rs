@@ -230,29 +230,10 @@ pub trait ClientAdapter: Sync {
 
     /// Tell a launch its part in supervised work (agent_roles.rs) through the
     /// client's own system prompt, and for the brain take away the tools
-    /// that would let it do the work itself. A client with no such flags
-    /// leaves `args` alone: it still gets the role's MCP tools and
-    /// instructions.
+    /// that would let it do the work itself where a launch flag can. A
+    /// client that cannot keeps its tools: the brain's instructions ask it to
+    /// hand work out, and it still gets the role's MCP tools.
     fn equip_role(&self, _role: tendly_domain::AgentRole, _prompt: &str, _args: &mut Vec<String>) {}
-    /// Whether it can be the brain: its own shell can be taken away, so it
-    /// plans and hands work out rather than running it.
-    fn can_coordinate(&self) -> bool {
-        false
-    }
-    /// Whether its brain keeps its own tools and Tendly refuses each one it
-    /// asks to run, but Tendly's own (gemini_chat.rs): the tools cannot be
-    /// taken away, only declined when asked, and only in a structured chat,
-    /// where Tendly answers its requests.
-    fn gates_brain_tools(&self) -> bool {
-        false
-    }
-    /// What the brain's launch would carry over from the person's own
-    /// configuration in `home` (its configuration home), read and never
-    /// written: rules that let tools run without asking, and the MCP servers
-    /// it would bring along. `None` for a client that keeps none of it.
-    fn brain_exposure(&self, _home: &Path) -> Option<Result<serde_json::Value, String>> {
-        None
-    }
     /// Whether a message can reach a turn already running. One that cannot
     /// holds the message for the next turn instead.
     fn steers(&self) -> bool {
@@ -336,22 +317,6 @@ pub fn all() -> impl Iterator<Item = &'static dyn ClientAdapter> {
     ProviderKind::AGENTS.into_iter().filter_map(adapter)
 }
 
-/// The clients that can be the brain -- and so the ones a super agent may be
-/// moved to -- in the interface's order. One judgement for the create call,
-/// the role route, the page's coordinator list and the switch.
-pub fn coordinating() -> impl Iterator<Item = &'static dyn ClientAdapter> {
-    all().filter(|client| client.can_coordinate())
-}
-
-/// Their names, for a message that has to say what is possible instead of
-/// carrying a list of its own.
-pub fn coordinating_names() -> String {
-    coordinating()
-        .map(|client| client.kind().label())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// Quote a string as TOML and JSON both write one.
 pub(crate) fn encode(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")
@@ -383,9 +348,6 @@ pub struct Capabilities {
     pub steer: bool,
     pub approvals: bool,
     pub role_prompt: bool,
-    pub coordinate: bool,
-    /// As the brain, its own tools are declined when asked, not removed.
-    pub brain_gate: bool,
     pub limits: &'static [&'static str],
 }
 
@@ -395,8 +357,6 @@ pub fn capabilities(kind: ProviderKind) -> Option<Capabilities> {
         steer: client.steers(),
         approvals: client.asks_approval(),
         role_prompt: client.takes_role_prompt(),
-        coordinate: client.can_coordinate(),
-        brain_gate: client.gates_brain_tools(),
         limits: client.limits(),
     })
 }

@@ -390,45 +390,6 @@ export interface RequirementView {
   progress: Progress;
 }
 
-/**
- * A client that can be the brain, as the server's own registry says
- * (`can_coordinate()`): the one place "supported" is decided, so a client that
- * gains the ability appears without an edit here.
- */
-export interface Coordinator {
-  provider: ProviderKind;
-  label: string;
-  /** Installed on this host. */
-  present: boolean;
-  source?: string;
-  capabilities?: {
-    steer: boolean;
-    approvals: boolean;
-    role_prompt: boolean;
-    coordinate: boolean;
-    limits: string[];
-  };
-}
-
-/** One in-place move of a super agent to another client: same session and ledger. */
-export interface BrainClientSwitch {
-  id: number;
-  session_id: string;
-  from_provider: ProviderKind;
-  from_endpoint_id: string | null;
-  from_model: string | null;
-  to_provider: ProviderKind;
-  to_endpoint_id: string | null;
-  to_model: string | null;
-  to_effort: string | null;
-  by: "person" | "brain";
-  reason?: string | null;
-  /** Whether the earlier conversation went to the new client as text. */
-  carried: boolean;
-  result: string;
-  at: string;
-}
-
 export interface BrainSummary {
   approvals?: PermissionRequest[];
   session: Session;
@@ -440,8 +401,6 @@ export interface BrainSummary {
   worker_session_ids: string[];
   ticket_notices?: TicketNoticeState[];
   requirement_notices?: RequirementNoticeState[];
-  /** The latest client moves, newest first. */
-  client_switches?: BrainClientSwitch[];
 }
 
 /** The sessions the super agent owns, which workspace lists leave out unless asked. */
@@ -461,39 +420,6 @@ export const createBrain = (provider: ProviderKind, endpointId: string, title?: 
       ...(title?.trim() && { title: title.trim() }),
     }),
   );
-export interface BrainClientSwitchInput {
-  provider: ProviderKind;
-  endpointId: string;
-  model?: string;
-  effort?: string;
-  reason?: string;
-  /** Stop a turn that is still running first; the person asked for that. */
-  interrupt?: boolean;
-}
-export interface BrainClientSwitchResult {
-  session: Session;
-  switch: BrainClientSwitch;
-  /** Whether the new client started. A start failure keeps the new client. */
-  started: boolean;
-  start_error?: string | null;
-}
-/**
- * Move a super agent to another client in place: the same session, the same
- * ledger, a new native context. A session token cannot reach this route.
- */
-export const switchBrainClient = (id: string, input: BrainClientSwitchInput) =>
-  request<BrainClientSwitchResult>(
-    `${base}/brains/${encodeURIComponent(id)}/client`,
-    json("PUT", {
-      provider: input.provider,
-      endpoint_profile_id: input.endpointId,
-      ...(input.model?.trim() && { model: input.model.trim() }),
-      ...(input.effort?.trim() && { effort: input.effort.trim() }),
-      ...(input.reason?.trim() && { reason: input.reason.trim() }),
-      confirmed: true,
-      ...(input.interrupt && { interrupt: true }),
-    }),
-  );
 /** What the person addressed lately from this brain, newest first, as `kind:id` values. */
 export const loadRecentRefs = (brainId: string) =>
   request<{ refs: { ref: ObjectRef }[] }>(`${base}/brains/${encodeURIComponent(brainId)}/recent-refs`).then(body =>
@@ -504,34 +430,12 @@ export const loadMessageDelivery = (brainId: string, messageId: string) =>
   request<{ message?: { delivery?: RoutingReceipt["delivery"]; reason?: string | null } }>(
     `${base}/brains/${encodeURIComponent(brainId)}/objects/${encodeURIComponent(`message:${messageId}`)}?detail=true`,
   ).then(view => view.message);
-/** Every client move of one super agent, newest first. */
-export const listBrainClientSwitches = (id: string, limit = 20) =>
-  request<{ switches: BrainClientSwitch[] }>(
-    `${base}/brains/${encodeURIComponent(id)}/client-switches?limit=${limit}`,
-  ).then(body => body.switches);
 /**
  * The brains as last read, shared: the sidebar keeps it fresh, and opening a
  * session asks it whether that session is a brain, which opens in the super
  * agent's pane rather than as a plain conversation.
  */
 export const knownBrains = ref<BrainSummary[]>([]);
-/**
- * The clients a super agent can be moved to, as the server's registry lists
- * them. Empty on a server older than that list, where the create form keeps
- * the two clients it used to offer.
- */
-export const coordinators = ref<Coordinator[]>([]);
-/** Before the server listed coordinators, the create form offered these two. */
-const LEGACY_COORDINATORS: readonly ProviderKind[] = ["claude_code", "codex"];
-/**
- * The clients a new super agent may be created on: the server's registry, and
- * only on an older server the two it used to offer.
- */
-export const coordinatingClients = computed<readonly ProviderKind[]>(() =>
-  coordinators.value.length
-    ? coordinators.value.filter(client => client.capabilities?.coordinate !== false).map(client => client.provider)
-    : LEGACY_COORDINATORS,
-);
 export const archivedBrainIds = ref<string[]>([]);
 export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
 let refreshingBrains: Promise<BrainSummary[]> | undefined;
@@ -540,10 +444,8 @@ export function refreshBrains(): Promise<BrainSummary[]> {
     brains: BrainSummary[];
     archived_brain_ids?: string[];
     managed_session_ids?: string[];
-    coordinators?: Coordinator[];
   }>(`${base}/brains`)
-    .then(({ brains, archived_brain_ids, managed_session_ids, coordinators: listed }) => {
-      coordinators.value = listed ?? [];
+    .then(({ brains, archived_brain_ids, managed_session_ids }) => {
       archivedBrainIds.value = archived_brain_ids ?? [];
       managedTicketSessions.value = new Set(managed_session_ids ?? brains.flatMap(brain => brain.worker_session_ids));
       return (knownBrains.value = brains);

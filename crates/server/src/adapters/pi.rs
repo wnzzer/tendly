@@ -406,10 +406,10 @@ impl ClientAdapter for Pi {
     fn limits(&self) -> &'static [&'static str] {
         &[
             "Never asks before running a tool: it runs every command and edit it decides on.",
-            "Cannot be the brain: its own tools cannot be taken away.",
+            "As the brain its own tools are not taken away: it is asked to hand work out instead.",
         ]
     }
-    // A worker only: Pi has no way to take its own tools away.
+    // Pi has no way to take its own tools away, so a brain keeps them.
     fn equip_role(&self, _role: tendly_domain::AgentRole, prompt: &str, args: &mut Vec<String>) {
         args.extend(["--append-system-prompt".to_owned(), prompt.to_owned()]);
     }

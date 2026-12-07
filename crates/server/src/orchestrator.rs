@@ -2423,7 +2423,6 @@ pub fn routes() -> Router<AppState> {
             get(list_brains).post(create_brain),
         )
         .route("/api/orchestrator/brains/{id}/impact", get(brain_impact))
-        .route("/api/orchestrator/brain-exposure", get(brain_exposure))
         .route(
             "/api/orchestrator/brains/{id}/objects/{reference}",
             get(get_object),
@@ -5084,87 +5083,18 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
         workers.dedup();
         managed_sessions.push(id);
         managed_sessions.extend(workers.iter().copied());
-        let client_switches = crate::brain_clients::recent_switches(&state, id).await?;
         brains.push(json!({
             "session": session, "running": running, "waiting": waiting,
             "requirements": open, "worker_session_ids": workers,
             "approvals": crate::conversations::pending_permissions(&state, id),
             "ticket_notices": ticket_notices, "requirement_notices": requirement_notices,
-            "client_switches": client_switches,
         }));
     }
     managed_sessions.sort();
     managed_sessions.dedup();
     Ok(Json(
-        json!({ "brains": brains, "archived_brain_ids": archived_ids, "managed_session_ids": managed_sessions,
-                "coordinators": crate::brain_clients::coordinators(&state) }),
+        json!({ "brains": brains, "archived_brain_ids": archived_ids, "managed_session_ids": managed_sessions }),
     ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExposureQuery {
-    provider: Option<ProviderKind>,
-    endpoint_profile_id: Option<Uuid>,
-    session_id: Option<SessionId>,
-}
-
-/// What a brain on this client and endpoint (or this brain session) would
-/// carry over from the person's own configuration: read only, as counts and
-/// names. `gated` says the client's own tools are declined when asked rather
-/// than taken away; `exposure` is `detected` with what was found, or
-/// `unavailable` where it could not be read, for the general warning alone.
-async fn brain_exposure(
-    State(state): State<AppState>,
-    Query(query): Query<ExposureQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let (provider, profile) = match (query.session_id, query.provider) {
-        (Some(id), _) => {
-            let session = db(&state, move |store| store.get_session(id))
-                .await?
-                .ok_or_else(|| ApiError::missing("Session"))?;
-            (session.provider, session.endpoint_snapshot)
-        }
-        (None, Some(provider)) => {
-            let profile = match query.endpoint_profile_id {
-                Some(id) => db(&state, move |store| store.get_endpoint_profile(id))
-                    .await?
-                    .filter(|profile| profile.provider == provider),
-                None => None,
-            };
-            let gated = crate::adapters::adapter(provider).is_some_and(|c| c.gates_brain_tools());
-            // No endpoint of this client chosen yet: nothing to read.
-            if profile.is_none() {
-                return Ok(Json(json!({ "gated": gated, "exposure": null })));
-            }
-            (provider, profile)
-        }
-        (None, None) => return Err(ApiError::bad("Name a provider or a session")),
-    };
-    let Some(client) = crate::adapters::adapter(provider).filter(|c| c.gates_brain_tools()) else {
-        return Ok(Json(json!({ "gated": false, "exposure": null })));
-    };
-    // An endpoint without a configuration of the person's own runs in a home
-    // Tendly keeps for the session, which carries none of theirs.
-    let Some(reference) = profile.and_then(|profile| profile.native_config) else {
-        return Ok(Json(json!({ "gated": true, "exposure": {
-            "status": "detected", "source": "tendly", "allow_rules": 0, "allow_kinds": {},
-            "mcp_servers": [], "disabled_mcp_servers": [],
-        }})));
-    };
-    let home = PathBuf::from(reference.config_dir);
-    let read = tokio::task::spawn_blocking(move || client.brain_exposure(&home))
-        .await
-        .map_err(ApiError::internal)?;
-    let exposure = match read {
-        Some(Ok(mut found)) => {
-            found["status"] = json!("detected");
-            found["source"] = json!("own");
-            found
-        }
-        _ => json!({ "status": "unavailable" }),
-    };
-    Ok(Json(json!({ "gated": true, "exposure": exposure })))
 }
 
 #[derive(Deserialize)]
@@ -5181,17 +5111,16 @@ fn default_brain() -> ProviderKind {
     ProviderKind::ClaudeCode
 }
 
-/// A new brain: a structured session of a client that can coordinate,
-/// kept, with the role given before it ever starts.
+/// A new brain: a structured session of any agent client, kept, with the
+/// role given before it ever starts.
 async fn create_brain(
     State(state): State<AppState>,
     Json(input): Json<BrainInput>,
 ) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
-    if !crate::adapters::adapter(input.provider).is_some_and(|client| client.can_coordinate()) {
+    if crate::adapters::adapter(input.provider).is_none() {
         return Err(ApiError::bad(format!(
-            "{} cannot be the brain. {} can coordinate.",
+            "{} cannot be the brain: only an agent client can.",
             input.provider.label(),
-            crate::adapters::coordinating_names(),
         )));
     }
     // Named, and usable now: there is no default endpoint to fall back on.

@@ -563,31 +563,13 @@ async fn set_role(
     if role == Some(AgentRole::Reviewer) {
         return Err(ApiError::bad("Tendly starts reviewer sessions for tickets"));
     }
-    if let Some(role) = role {
+    if role.is_some() {
         let session = db(&state, move |store| store.get_session(id))
             .await?
             .ok_or_else(|| ApiError::missing("Session"))?;
         let client = crate::adapters::adapter(session.provider);
         if client.is_none() {
             return Err(ApiError::bad("Only an agent session can have a role"));
-        }
-        if role == AgentRole::Brain && !client.is_some_and(|client| client.can_coordinate()) {
-            return Err(ApiError::bad(format!(
-                "{} cannot be the brain: its own tools cannot be taken away. {} can coordinate.",
-                session.provider.label(),
-                crate::adapters::coordinating_names(),
-            )));
-        }
-        // Its own tools are declined where Tendly answers what it asks: in a
-        // structured chat, not a terminal.
-        if role == AgentRole::Brain
-            && client.is_some_and(|client| client.gates_brain_tools())
-            && session.interaction_mode != tendly_domain::InteractionMode::Structured
-        {
-            return Err(ApiError::bad(format!(
-                "{} can be the brain only in a structured chat, where Tendly declines its own tools.",
-                session.provider.label()
-            )));
         }
     }
     db(&state, move |store| store.set_session_role(id, role)).await?;

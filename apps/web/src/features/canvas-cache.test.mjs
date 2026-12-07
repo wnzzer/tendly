@@ -89,16 +89,11 @@ test("legacy servers do not get shared-canvas, native history or native configur
     tailnet: false,
     peers: false,
     hostRoots: false,
-    brainClientSwitch: false,
   });
   assert.equal(capabilitiesFor({ ok: true, api_version: 2 }).storedSecrets, false);
   assert.equal(capabilitiesFor({ ok: true, api_version: 2, capabilities: ["stored_secrets"] }).storedSecrets, true);
   assert.equal(capabilitiesFor({ ok: true, api_version: 2, capabilities: ["self_update"] }).selfUpdate, true);
   assert.equal(capabilitiesFor({ ok: true, api_version: 2 }).resourceMonitoring, false);
-  assert.equal(
-    capabilitiesFor({ ok: true, api_version: 2, capabilities: ["brain_client_switch"] }).brainClientSwitch,
-    true,
-  );
   assert.equal(
     capabilitiesFor({ ok: true, api_version: 2, capabilities: ["resource_monitoring"] }).resourceMonitoring,
     true,

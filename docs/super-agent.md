@@ -6,21 +6,18 @@
 
 | 角色 | 能用的客户端 | Tendly 工具 | 原生工具 |
 | --- | --- | --- | --- |
-| 大脑 `brain` | Claude Code、Codex、Antigravity（agy），可由人原地切换 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_note`、`tendly_brief`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | Claude Code 只留 Read / Grep / Glob；Codex 关掉 shell，保留改代码；Antigravity 的原生工具去不掉，只能“问了再拒”（见下文「Antigravity 当大脑」） |
+| 大脑 `brain` | 四家都可以 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_note`、`tendly_brief`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | 能用启动参数收窄的就收窄：Claude Code 只留 Read / Grep / Glob，Codex 关掉 shell、保留改代码。Antigravity 和 Pi 收不窄，保留自己的工具，照常询问；大脑说明要求它把活派出去 |
 | 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage`、`tendly_show`（仅限自己 worktree 内的文件与自身会话/Git 变更） | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
 
 细节见 [Agent tools · Roles](agent-tools.md#roles)。角色只能在会话停止时设置（`PUT /api/sessions/:id/role`）。
 
 ## Antigravity 当大脑
 
-新建超级 agent 时可选择 Antigravity，也可从输入框的端点菜单原地切换。Tendly 沿用端点指向的 Gemini 账号目录。若端点显示未登录，先在设置的官方账号页刷新登录状态。
+新建超级 agent 时可选择 Antigravity。Tendly 沿用端点指向的 Gemini 账号目录。若端点显示未登录，先在设置的官方账号页刷新登录状态。
 
 - **角色**：完整的大脑说明（含 MCP instructions，agy 不会把它读进提示词）和备忘快照，通过 ACP `session/new` 的 `_meta.antigravity.systemPrompt.append` 写入；`/clear` 新开会话时再写一次，`session/resume` 不带（再带会叠加、不会替换）。`initialize` 没有宣告 `systemPrompt.append` 时拒绝以大脑启动。
-- **MCP 与收件箱**：新建、接续和 `/clear` 都通过 ACP 的 `mcpServers` 注册 Tendly 的会话级 MCP，使用与其他大脑相同的工具和工单账本。worker 汇报、待审批通知、忙时合并和持久汇报游标走下文的共用收件箱。缺少 MCP 启动配置时，对话会报错并停止。
-- **权限闸**：固定 agy 的 `default` 模式（问了再做），忽略端点和偏好的权限模式、`--dangerously-skip-permissions` 和 worktree 全信任；模式被切走会切回。每个 `session/request_permission` 都由 Tendly 回答：`toolCall.name` 以 `mcp_tendly_` 开头的放行，其余一律选 `reject_once`，不弹给人。agy 的提问（`elicitation/create`）回 `decline`。被拒后 agy 会立即结束回合，Tendly 在对话里写明原因。只能在结构化对话里当大脑。
-- **权限模式错误**：如果 agy 拒绝设置或恢复 `default`，Tendly 会在对话中显示错误并停止会话。重新开启前可更新 agy，或从端点菜单换成另一客户端。
-- **降级（永久）**：做不到“工具根本不存在”的硬白名单（自定义 agent 白名单实测会静默回退或丢掉 MCP 工具）。不发权限请求的工具拦不到：工作区内读文件、`list_resources`、`read_resource`、`manage_task`；用户 `permissions.allow` 命中的命令也不发请求。用户的全局 MCP 会被带进来，调用时被拒。
-- **提示**：新建时选 Antigravity，以及大脑运行时（头部“工具收窄有限”标记），显示同一个提示：权限风险（含只读检测到的 allow 规则条数、按类型计数和全局 MCP 名称，检测失败退回通用说法）和效果预期。`GET /api/orchestrator/brain-exposure?provider=&endpoint_profile_id=` 或 `?session_id=` 返回检测结果，只给计数和名称，不给规则原文。
+- **MCP 与收件箱**：新建、接续和 `/clear` 都通过 ACP 的 `mcpServers` 注册 Tendly 的会话级 MCP，使用与其他大脑相同的工具和工单账本。worker 汇报、待审批通知、忙时合并和持久汇报游标走下文的共用收件箱。
+- **权限**：agy 的原生工具去不掉，Tendly 也不替它拦：它按端点和偏好的权限模式运行，要用工具时照常问人。
 - **插话**：回合进行中再发 `session/prompt`，agy 会把它并入当前回合，并立即以不带 usage 的 `end_turn` 回答之前的 prompt；只有最新一个 prompt 的回答才结束回合。agy 拒绝并入时，这条消息改为下一轮发出。
 
 ## 已定的决策
@@ -28,8 +25,8 @@
 | 问题 | 决定 |
 | --- | --- |
 | 执行会话权限 | 执行者在自己的 worktree 里用 `trusted`（已实现：启动时切到不询问模式），不隔离的执行者按你的默认设置；大脑保持各自的权限模式。Pi 本来就不问。 |
-| 大脑默认客户端 | Claude Code；可选 Codex 或 Antigravity。选用或切换到 Antigravity 时会展示权限风险与效果预期。 |
-| 几个超级 agent | 任意多个，各有名字、一段对话和自己的需求与工单；槽位全局共用。人可以在调度台原地切换客户端，保留会话和账本，并开启新的原生上下文（见「项目内换客户端」）。 |
+| 大脑默认客户端 | Claude Code；四家都可以选。 |
+| 几个超级 agent | 任意多个，各有名字、一段对话和自己的需求与工单；槽位全局共用。超级 agent 不换客户端：要用另一家，就新建一个超级 agent。 |
 | 选端点 | 没有默认端点。新建超级 agent 必须明确选一个可用端点（预选这个客户端上次用过且仍可用的；不可用的置灰写原因）。大脑给每张工单写 `endpoint_id`（缺了 `tendly_ticket` 拒绝），按 `tendly_list endpoints` 里的 `usable`、余额和额度选；读数过期先刷新。派发时可按额度、并发及近期故障改派备选端点。所有候选都不可用时，工单留在队列并显示原因。见 [端点配置](endpoint-profiles.md)。 |
 | 没汇报 | 一轮正常结束却没 `tendly_report`：提醒一次；再不报就在工单行里标"空闲·未汇报"（灰字，不进等你处理栏，由超级 agent 跟进）（已实现）。 |
 | worker 中断 | 额度用尽、被限流、认证失败、回合失败或进程自己退出：工单仍是 `running`，但标为受阻（`stall`，带原因和重置时间），在「等你处理」显示，受阻时释放槽位。额度、限流和鉴权故障优先自动换端点，无法继续时由调度器发出 `blocked` 汇报；额度、限流、认证这三类还会暂停该端点派新工单，到重置时间为止（没给时间就分别暂停 1 小时、5 分钟、30 分钟）（已实现，见下文「Worker 中断与换端点续做」）。 |
@@ -55,42 +52,6 @@
 大脑忙时到达的事件积在收件箱，回合结束后合成一条消息。大脑空闲时，从首条决策事件开始计时，短窗口内的事件合成一条。窗口默认 **5 秒**，可以用 `GET /api/orchestrator/settings` 读取现有设置，再用 `PUT /api/orchestrator/settings` 写回并设置 `brain_window_ms`（0 到 60000，0 表示空闲时立即投递）。同一窗口里不同工单的决策事件合并成一次唤醒；没有决策事件时，progress 再新也不会叫醒大脑。原生审批通知可提前送出已积累的一批。停止或归档的大脑等人重新打开后再收到汇报。
 
 换端点或客户端重启时，旧 worker 的会话和它已写入账本、但还没投递的汇报都保留。这些汇报仍会送到大脑，并注明“来自已被替换的 worker”，避免大脑把旧状态当成当前 worker 的话。投递游标也落在账本里，进程重启后从游标继续：已记下的汇报不会重发，游标之后的汇报不会丢。完整汇报仍可在工单详情中查看。
-
-## 项目内换客户端
-
-超级 agent 不再锁定创建时的客户端。它输入框上的端点菜单与普通会话是同一个：同客户端换端点、模型和深度走普通会话的现有通路；菜单里的「换成其他客户端」列出其他可协调、已安装且端点可用的客户端，确认后原地换到该客户端（不新开会话、不改路由）。回合进行中或有待审批时确认按钮不可用，提示等回合结束或先停止，不会自动中断；Antigravity 仍会在确认处展示权限风险。切换记入对话里的边界记录，可以从顶栏「⋯」菜单打开「客户端变更记录…」。当前客户端可在侧栏会话的悬停提示中查看，输入框的端点菜单（手机上合在模型菜单里）也会显示客户端图标。
-
-切换接口如下。
-
-```text
-PUT /api/orchestrator/brains/:id/client
-{ "provider": "codex", "endpoint_profile_id": "...", "model": "…", "effort": "high",
-  "reason": "…", "confirmed": true, "interrupt": false }
--> { session, switch: {from_provider,to_provider,to_endpoint_id,to_model,to_effort,by,reason,carried,result,at}, started, start_error }
-```
-
-**不新建会话。** `requirements.brain_session_id`、`brain_deliveries` 的汇报游标、`agent_children`、消息队列、大脑目录 `brains/<id>`、工作区绑定、归档状态和标题都不动；工单执行者（连同各自的客户端、端点、worktree）也不动。正在跑的需求不阻止切换。
-
-**会变的**：`sessions.provider`、`endpoint_profile_id` 和端点快照、环境变量、`configuration_revision` 加一。旧客户端的 `provider_session_id`、`native_source_id`、`native_config_dir`、resume 记录被清空，所以新客户端从一段**新的原生对话**开始。上方对话由既有的 carried transcript 机制最多搬运 64 KiB 文本（约 16k token），明确**不搬运**原生工具调用、旧客户端的原生会话和旧权限决定。角色的系统提示、MCP 工具、权限模式和模型深度按**新**客户端重新施加。
-
-**切换条件**（服务端判定，失败即 400/409 且什么都不改）：
-
-| 情况 | 结果 |
-| --- | --- |
-| 目标客户端不 `can_coordinate()`（Pi / terminal） | 400，文案来自同一个能力注册表 |
-| 端点不属于目标客户端、端点不可用、模型或深度非法 | 400，写明原因 |
-| 会话不是 brain、已归档、有未处理的审批 | 409 |
-| 回合进行中 | 409；带 `interrupt: true` 时先中断该回合（等待其停下，最多 15 秒），再进行切换——不会悄悄中断 |
-| 同一个会话并发两次切换 | 一次成功，另一次 409 |
-| 目标客户端和端点与现在相同且没改模型 | 400 |
-
-切换是一次事务：会话列、对话边界事件（`configuration`，「Codex · <端点名>」）和审计行一起写；写入失败就全部不变。成功后 Tendly 立刻用新客户端启动它（`started`；启动失败会保留新客户端并给出 `start_error`，不自动回退），并 `wake()` 调度器，让压着的汇报照常投递。
-
-审计表 `brain_client_switches` 记录旧/新客户端、端点、模型、深度、操作者（目前只有 `person`）、原因、时间、是否搬运了上文和结果。`GET /api/orchestrator/brains/:id/client-switches` 读它，`GET /api/orchestrator/brains` 的每个大脑也带最近 5 条。前端「客户端变更记录」展示这些行。
-
-`GET /api/orchestrator/brains` 还返回 `coordinators`：客户端、是否本机安装、`capabilities`（含 `coordinate` 和 `limits`），来自 `can_coordinate()` 注册表。前端据此列出可切换的客户端，不再自己维护「受支持列表」。`/api/health` 的 `capabilities` 增加 `brain_client_switch`，旧服务端上新界面自然隐藏入口。
-
-不允许的：大脑自助切换（没有对应的 MCP 工具）、自动回退到旧客户端、跨客户端的普通会话原地切换（普通会话仍只能同客户端换端点，跨客户端走 `handoff` 新会话；界面也不再为超级 agent 单独做一个切换对话框，`interrupt` 只保留在 API，界面不暴露），以及改变工单 `restart` 的语义。
 
 ## 跨工作区派工
 

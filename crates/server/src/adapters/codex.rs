@@ -186,9 +186,6 @@ impl ClientAdapter for Codex {
     fn takes_role_prompt(&self) -> bool {
         true
     }
-    fn can_coordinate(&self) -> bool {
-        true
-    }
 
     fn transcripts(&self) -> &'static [(&'static str, usize)] {
         &[("sessions", 4), ("archived_sessions", 4)]

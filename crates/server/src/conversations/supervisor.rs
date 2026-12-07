@@ -97,11 +97,6 @@ pub(crate) fn chat_init(
 ) -> ChatInit {
     ChatInit {
         read_only_review: role == Some(tendly_domain::AgentRole::Reviewer),
-        // A brain whose client keeps its own tools gets Tendly's answer to
-        // each of them instead (gemini_chat.rs), and a mode that asks.
-        gated_brain: role == Some(tendly_domain::AgentRole::Brain)
-            && crate::adapters::adapter(session.provider)
-                .is_some_and(|client| client.gates_brain_tools()),
         full_trust: policy == Some(crate::preferences::WorkerPolicy::Trusted),
         #[cfg(test)]
         provider: session.provider.as_str().to_owned(),
@@ -204,12 +199,11 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
 }
 
 /// Whether a session's launch pinned its own permission mode: the unattended
-/// launch, a review, a gated brain, or a worker whose endpoint asks for more
+/// launch, a review, or a worker whose endpoint asks for more
 /// care than trust. Such a session is never moved to a preference.
 async fn pinned_permissions(state: &AppState, session: &Session, init: &ChatInit) -> Result<bool> {
     Ok(init.full_trust
         || init.read_only_review
-        || init.gated_brain
         || crate::preferences::worker_policy(state, session)
             .await?
             .is_some())

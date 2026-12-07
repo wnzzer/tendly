@@ -285,10 +285,19 @@ fn either_version_35_preview_gains_the_missing_schema_and_keeps_its_data() {
         }
         for _ in 0..2 {
             let store = Store::open(&fixture.path).unwrap();
-            let switches = store.brain_client_switches(session.id, 10).unwrap();
+            let switches: i64 = store
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM brain_client_switches WHERE session_id=?1",
+                    [session.id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
             let brief = store.brief(workspace.id).unwrap();
             if has_memory {
-                assert!(switches.is_empty());
+                assert_eq!(switches, 0);
                 assert_eq!(brief.unwrap().body.verify, "pnpm check");
                 assert_eq!(store.brief_revisions(workspace.id, 10).unwrap().len(), 1);
                 assert_eq!(
@@ -296,8 +305,7 @@ fn either_version_35_preview_gains_the_missing_schema_and_keeps_its_data() {
                     NoteKind::Decision
                 );
             } else {
-                assert_eq!(switches.len(), 1);
-                assert_eq!(switches[0].from_provider, ProviderKind::Codex);
+                assert_eq!(switches, 1);
                 assert!(brief.is_none());
                 assert!(store.notes(Some(workspace.id)).unwrap().is_empty());
             }

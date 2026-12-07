@@ -166,7 +166,6 @@ fn full_trust_launches_use_the_native_unattended_mode_on_start_and_resume() {
 
     let mut init = ChatInit {
         read_only_review: false,
-        gated_brain: false,
         provider: "claude_code".into(),
         full_trust: true,
         program: "fixture".into(),

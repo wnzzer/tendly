@@ -16,8 +16,7 @@ if(args[0]==='models'){
 log({event:'args',args});
 // An agy that no longer says it takes a system prompt.
 const takesPrompt=process.env.TENDLY_AGY_NO_SYSTEM_PROMPT!=='1';
-const refuseModeAt=Number(process.env.TENDLY_AGY_REFUSE_MODE_AT);
-let sessions=0,asked=0,modeChanges=0,session,held;
+let sessions=0,asked=0,session,held;
 const waiting=new Map();
 const ask=(method,params)=>new Promise(resolve=>{const id=`agy-${++asked}`;waiting.set(id,resolve);send({jsonrpc:'2.0',id,method,params});});
 const update=update=>send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update}});
@@ -30,15 +29,11 @@ const opened=()=>({sessionId:session,
     {id:'mode',currentValue:'default',options:[{value:'default'},{value:'accept-edits'},{value:'auto'},{value:'plan'}]}],
   models:{availableModels:[{modelId:'gemini-4-neon-high'},{modelId:'gemini-4-neon-low'}]}});
 const options=[{optionId:'allow',name:'Allow',kind:'allow_once'},{optionId:'deny',name:'Deny',kind:'reject_once'}];
-// An agy that names no conversation in what it asks for.
-const namesSession=process.env.TENDLY_AGY_PERMISSION_WITHOUT_SESSION!=='1';
-const permission=(toolCallId,name,kind,title,rawInput)=>ask('session/request_permission',{...(namesSession?{sessionId:session}:{}),
+const permission=(toolCallId,name,kind,title,rawInput)=>ask('session/request_permission',{sessionId:session,
   toolCall:{sessionUpdate:'tool_call',toolCallId,name,status:'pending',kind,title,rawInput},options});
 async function turn(id,text){
   if(text==='hold'){held=id;return;}
   if(text==='broken'){say('⚠ failed to construct executor: tool "mcp_lab_echo" not found in registry');return answer(id,{stopReason:'end_turn'});}
-  if(text==='switch'){update({sessionUpdate:'current_mode_update',currentModeId:'accept-edits'});say('Switched.');return answer(id,{stopReason:'end_turn',usage});}
-  if(text==='ask'){const reply=await ask('elicitation/create',{sessionId:session,mode:'form',message:'Which branch?',requestedSchema:{type:'object',properties:{branch:{type:'string'}}}});log({event:'elicitation',reply});say('Asked.');return answer(id,{stopReason:'end_turn',usage});}
   if(text==='tools'){
     for(const [call,name,kind,title,input] of [
       ['call-1','mcp_tendly_tendly_ticket','other','Run mcp_tendly_tendly_ticket',{action:'list'}],
@@ -75,7 +70,6 @@ createInterface({input:process.stdin}).on('line',line=>{
   if(method==='initialize')answer(id,{protocolVersion:1,agentCapabilities:{loadSession:true,_meta:{antigravity:{tier:true,...(takesPrompt?{systemPrompt:{append:true}}:{})}}},authMethods:[]});
   else if(method==='session/new'){session=`agy-session-${++sessions}`;answer(id,opened());}
   else if(method==='session/resume'){session=params.sessionId;answer(id,opened());}
-  else if(method==='session/set_mode'&&++modeChanges===refuseModeAt)send({jsonrpc:'2.0',id,error:{code:-32602,message:'Unsupported mode'}});
   else if(method==='session/set_mode'||method==='session/set_config_option')answer(id,{});
   else if(method==='session/cancel'){if(held){answer(held,{stopReason:'cancelled',usage});held=undefined;}}
   else if(method==='session/prompt'){

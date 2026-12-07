@@ -32,8 +32,7 @@ import { ticketExecutor } from "./ticket-executor";
 import { runChipSaysRunning, tokensReason } from "./ticket-run";
 import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
-import { agentClient, providerLabel } from "./clients";
-import BrainNotice from "./BrainNotice.vue";
+import { AGENT_CLIENTS, agentClient, providerLabel } from "./clients";
 import {
   acceptTicket,
   emergencyCandidates,
@@ -46,7 +45,6 @@ import {
   cancelRequirement,
   cancelTicket,
   retryTicket,
-  coordinatingClients,
   knownBrains,
   refreshBrains,
   attention,
@@ -105,7 +103,6 @@ import {
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
-import BrainClientHistoryDialog from "./BrainClientHistoryDialog.vue";
 import EndpointPicker from "./EndpointPicker.vue";
 import { backendCapabilities } from "./backend-capabilities";
 import { PROFILE_CHOICE_REQUIRED, isProfileSelectionValid, preferredProfileSelection } from "./profile-preferences";
@@ -1011,12 +1008,9 @@ function toggleCondition(
 }
 const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
-// The creation and switch forms share the server's coordinator registry.
-const brainClients = coordinatingClients;
+// Every agent client can be the brain.
+const brainClients = AGENT_CLIENTS;
 const setupClient = ref<ProviderKind>("claude_code");
-/** A brain whose client keeps its own tools: Tendly declines them when asked (BrainNotice.vue). */
-const setupGated = computed(() => !!agentClient(setupClient.value)?.brainGate);
-const brainGated = computed(() => !!brain.value && !!agentClient(brain.value.provider)?.brainGate);
 /**
  * Always an explicit, usable endpoint: there is no default. The one this
  * client last used is preselected while it can still run; otherwise none is.
@@ -1037,13 +1031,6 @@ watch(setupClient, () => {
   setupTouched.value = false;
   setupEndpoint.value = lastUsedEndpoint();
 });
-// The registry arrives after the empty pane does: keep the chosen client one
-// the server actually coordinates.
-watch(brainClients, clients => {
-  if (clients.length && !clients.includes(setupClient.value)) {
-    setupClient.value = clients[0];
-  }
-});
 // Preferences and the endpoint list arrive after the form: preselect once they do,
 // and drop a choice that is no longer usable.
 watch(
@@ -1056,9 +1043,6 @@ watch(
 void loadPreferences().then(() => {
   if (!setupTouched.value) setupEndpoint.value = lastUsedEndpoint();
 });
-// The record of this super agent's client moves (switching itself lives in the composer).
-const clientHistoryOpen = ref(false);
-const clientSwitchSupported = computed(() => !!backendCapabilities.brainClientSwitch);
 const setupName = ref("");
 const setupError = ref("");
 async function setUp() {
@@ -1112,13 +1096,6 @@ async function setUp() {
           <ProviderIcon :provider="client" :size="13" />{{ providerLabel(client) }}
         </button>
       </div>
-      <BrainNotice
-        v-if="setupGated"
-        class="orch-setup-notice"
-        :provider="setupClient"
-        :endpoint-id="setupEndpointValid ? setupEndpoint : undefined"
-        notice-key="new-super-agent"
-      />
       <div class="orch-setup-endpoint">
         <span>{{ t("Endpoint") }}</span>
         <EndpointPicker
@@ -1170,14 +1147,6 @@ async function setUp() {
             <Icon :class="['att-chevron', { open: attOpen }]" name="chevron" :size="14" />
           </button>
           <span v-else class="orch-calm">{{ t("Nothing waits for you") }}</span>
-          <BrainNotice
-            v-if="brainGated"
-            layout="marker"
-            :provider="brain.provider"
-            :session-id="brain.id"
-            :notice-key="brain.id"
-            persist
-          />
           <span class="orch-spacer" />
           <button
             v-if="!drawerOpen && !narrow"
@@ -1212,14 +1181,6 @@ async function setUp() {
               <button type="button" role="menuitem" @click="((moreOpen = false), emit('renameRequest', brain.id))">
                 <span class="orch-menu-check" />{{ t("Rename") }}
               </button>
-              <button
-                v-if="clientSwitchSupported"
-                type="button"
-                role="menuitem"
-                @click="((moreOpen = false), (clientHistoryOpen = true))"
-              >
-                <span class="orch-menu-check" />{{ t("Client changes…") }}
-              </button>
               <template v-if="sessionActions">
                 <button
                   type="button"
@@ -1237,15 +1198,6 @@ async function setUp() {
           </div>
         </div>
 
-        <BrainNotice
-          v-if="brainGated"
-          class="orch-brain-notice"
-          layout="panel"
-          :provider="brain.provider"
-          :session-id="brain.id"
-          :notice-key="brain.id"
-          persist
-        />
         <section
           v-if="attOpen && (brainPermissions.length || waiting.length)"
           class="orch-att"
@@ -1968,13 +1920,6 @@ async function setUp() {
       </button>
     </div>
   </ModalDialog>
-  <BrainClientHistoryDialog
-    v-if="clientHistoryOpen && brain"
-    :session="brain"
-    :profiles="profiles"
-    :recent="knownBrains.find(item => item.session.id === brain?.id)?.client_switches"
-    @close="clientHistoryOpen = false"
-  />
 </template>
 
 <style scoped>
@@ -2125,14 +2070,6 @@ async function setUp() {
 }
 .att-chevron.open {
   transform: rotate(-90deg);
-}
-.orch-setup-notice {
-  width: 100%;
-  max-width: 520px;
-}
-.orch-brain-notice {
-  flex: none;
-  margin: 0 12px 8px;
 }
 .orch-calm {
   overflow: hidden;

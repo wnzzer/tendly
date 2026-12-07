@@ -82,7 +82,7 @@ Where a client has the flags, a launch with a role also says so in the client's 
 
 A session with a role always gets Tendly's tools, whatever the preference or its own switch says: a worker without them could not report. The brain keeps any MCP servers of your own; they are not Tendly's to take away.
 
-A brain's client is the person's choice, not the brain's: `PUT /api/orchestrator/brains/:id/client` moves an existing super agent in place (same session, same ledger, a new native context with the earlier conversation carried as text). There is deliberately no MCP tool for it, so a brain cannot move itself, and the role's tool list above does not change when its client does.
+A brain stays on the client it was created on; another client means another super agent. Where a client's launch can take tools away (Claude Code, Codex), the brain loses the ones that would let it do the work itself; elsewhere (Antigravity, Pi) it keeps its own tools and is asked to hand work out.
 
 New `tendly_ticket` code tickets get a cross-review condition unless they already specify `kind: "review"` in `acceptance`. Set `review: false` on a ticket to disable review. Preferences controls the default. When no usable endpoint on a different client has known quota above its reserve, Tendly skips the review and continues evaluating the other conditions.
 
@@ -119,7 +119,7 @@ clients, or queues with a `reason` when steering is unavailable. The response's
 `delivery` is `"delivered"`, `"queued"`, or `"steered"`. A stopped structured session
 resumes through the normal message path, which reports any startup error.
 
-What each client can do in supervised work, and what it falls back to, is part of `GET /api/clients` and `tendly_list clients` (`capabilities`: `steer`, `approvals`, `role_prompt`, `coordinate`, `brain_gate` and plain-language `limits`). Every client can be steered: a message sent while Antigravity works is another ACP prompt, which agy joins to the running turn. `brain_gate` marks a client whose brain keeps its own tools and has them declined when it asks (Antigravity). Pi never asks before running a tool, which its chat says.
+What each client can do in supervised work, and what it falls back to, is part of `GET /api/clients` and `tendly_list clients` (`capabilities`: `steer`, `approvals`, `role_prompt` and plain-language `limits`). Every client can be steered: a message sent while Antigravity works is another ACP prompt, which agy joins to the running turn. Pi never asks before running a tool, which its chat says.
 
 ## Limits
 

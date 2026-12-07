@@ -157,79 +157,10 @@ pub fn listed_default(output: &str) -> Option<(String, Option<String>)> {
 pub const ROLE_PROMPT: &str = "--tendly-role-prompt";
 
 /// What the brain is told beyond its role. agy files an MCP server's
-/// instructions away as a file instead of reading them, and the brain may not
-/// read that file, so the whole of them goes into the prompt.
+/// instructions away as a file instead of reading them, so the whole of them
+/// goes into the prompt.
 const BRAIN_RULES: &str = "\
-Running in Antigravity: Tendly declines every tool of your own (commands, file changes, reading outside this directory, the web, the browser, subagents, schedules, images) when Antigravity asks for it, and Antigravity then ends your turn without a reply. Use only Tendly's tools (tendly_*). Ask the person a question in your reply, not with a question tool.";
-
-/// What a configuration home's own settings let through without asking, and
-/// the MCP servers it adds to every conversation (adapters `brain_exposure`).
-/// Counts and names only: a rule's own text can carry a path or a secret.
-pub fn exposure(home: &Path) -> Result<Value, String> {
-    fn read(path: &Path) -> Result<Option<Value>, String> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| "unreadable settings".to_owned()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err("unreadable settings".to_owned()),
-        }
-    }
-    let settings = read(&home.join("antigravity-cli").join("settings.json"))?;
-    let allow = match settings
-        .as_ref()
-        .and_then(|s| s.pointer("/permissions/allow"))
-    {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(rules)) => rules.clone(),
-        Some(_) => return Err("unexpected permissions.allow".into()),
-    };
-    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    for rule in &allow {
-        let rule = rule.as_str().unwrap_or("");
-        // `command(ls)`, `write_file(/tmp)`, `mcp(server/tool)`: the kind only.
-        let kind = rule
-            .split_once('(')
-            .map_or(rule, |(kind, _)| kind)
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .take(32)
-            .collect::<String>();
-        let kind = if kind.is_empty() {
-            "other".to_owned()
-        } else {
-            kind
-        };
-        *kinds.entry(kind).or_default() += 1;
-    }
-    let mcp = read(&home.join("config").join("mcp_config.json"))?;
-    let servers = match mcp.as_ref().and_then(|m| m.get("mcpServers")) {
-        None | Some(Value::Null) => serde_json::Map::new(),
-        Some(Value::Object(servers)) => servers.clone(),
-        Some(_) => return Err("unexpected mcpServers".into()),
-    };
-    let name = |name: &String| name.chars().take(64).collect::<String>();
-    let disabled = |server: &Value| server.get("disabled").and_then(Value::as_bool) == Some(true);
-    let enabled: Vec<String> = servers
-        .iter()
-        .filter(|(_, server)| !disabled(server))
-        .map(|(n, _)| name(n))
-        .take(32)
-        .collect();
-    let off: Vec<String> = servers
-        .iter()
-        .filter(|(_, server)| disabled(server))
-        .map(|(n, _)| name(n))
-        .take(32)
-        .collect();
-    Ok(json!({
-        "allow_rules": allow.len(),
-        "allow_kinds": kinds,
-        "mcp_servers": enabled,
-        "disabled_mcp_servers": off,
-    }))
-}
+Running in Antigravity: your own tools stay available and ask the person as usual. Hand the work out with Tendly's tools (tendly_*) rather than doing it yourself.";
 
 impl ClientAdapter for Gemini {
     // A prompt sent while a turn runs joins it (gemini_chat.rs).
@@ -238,23 +169,13 @@ impl ClientAdapter for Gemini {
     }
     fn limits(&self) -> &'static [&'static str] {
         &[
-            "As the brain its own tools are declined when it asks for them, not taken away: Tendly allows only its own (mcp_tendly_*), and Antigravity ends the turn without a reply after a declined tool.",
-            "Some tools run without asking and cannot be declined: reading files in its own directory, list_resources, read_resource and manage_task, and any command the person's own Antigravity permissions.allow rules cover. The person's own MCP servers come along too; Tendly declines their calls.",
+            "As the brain its own tools are not taken away: it is asked to hand work out instead.",
             "Its role reaches it with each new conversation: a resumed one keeps the role it began with, so notes written since come from tendly_note list.",
             "As a worker it gets no system prompt, and Antigravity files Tendly's MCP instructions away instead of reading them: say in the task itself to report with tendly_report.",
         ]
     }
-    fn can_coordinate(&self) -> bool {
-        true
-    }
-    fn gates_brain_tools(&self) -> bool {
-        true
-    }
-    fn brain_exposure(&self, home: &Path) -> Option<Result<Value, String>> {
-        Some(exposure(home))
-    }
-    // Only the brain is told its role this way: it alone runs where Tendly
-    // answers what agy asks, and the chat sends it to agy (gemini_chat.rs).
+    // Only the brain is told its role this way, and the chat sends it to agy
+    // (gemini_chat.rs).
     fn equip_role(&self, role: tendly_domain::AgentRole, prompt: &str, args: &mut Vec<String>) {
         if role != tendly_domain::AgentRole::Brain {
             return;

@@ -17,8 +17,6 @@ pub use roles::NewReport;
 mod asks;
 pub use asks::{AskAnswer, AskCheck, NewAsk, NewCheck, ReportAsk};
 mod balances;
-mod brain_clients;
-pub use brain_clients::BrainClientSwitchRequest;
 mod briefs;
 mod canvas;
 mod ledger;

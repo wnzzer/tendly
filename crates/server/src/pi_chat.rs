@@ -944,7 +944,6 @@ mod tests {
     fn init(args: &[&str]) -> ChatInit {
         ChatInit {
             read_only_review: false,
-            gated_brain: false,
             full_trust: false,
             provider: "pi".into(),
             program: "pi".into(),

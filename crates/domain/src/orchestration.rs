@@ -523,27 +523,3 @@ pub struct Restart {
     pub reason: Option<String>,
     pub at: DateTime<Utc>,
 }
-
-/// A super agent moved to another client in place: the same session and the
-/// same ledger, a new native context (docs/super-agent.md).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BrainClientSwitch {
-    pub id: i64,
-    pub session_id: SessionId,
-    pub from_provider: ProviderKind,
-    pub from_endpoint_id: Option<Uuid>,
-    pub from_model: Option<String>,
-    pub to_provider: ProviderKind,
-    pub to_endpoint_id: Option<Uuid>,
-    pub to_model: Option<String>,
-    pub to_effort: Option<String>,
-    /// `person` today; `brain` is left for a tool, if it is ever given one.
-    pub by: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Whether the earlier conversation was carried as text into the new context.
-    pub carried: bool,
-    /// `switched` once done; a refused request records nothing.
-    pub result: String,
-    pub at: DateTime<Utc>,
-}

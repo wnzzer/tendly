@@ -419,8 +419,7 @@ async fn shared_canvas_uses_existing_authentication_and_health_capabilities() {
             "resource_monitoring",
             "tailnet",
             "peers",
-            "host_roots",
-            "brain_client_switch"
+            "host_roots"
         ])
     );
     let allowed = Request::builder()

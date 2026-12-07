@@ -32,7 +32,7 @@ supported: true
 
 如果某个 provider 不支持目标模式，Tendly 应明确显示“已降级为 native”，不能静默伪造安全性。
 
-切换大脑客户端（`PUT /api/orchestrator/brains/:id/client`）时，按目标客户端应用角色权限。Claude Code 只留只读工具，Codex 关 shell，Antigravity 固定使用结构化对话的[权限闸](super-agent.md#antigravity-当大脑)。Tendly MCP 工具仍按角色配置，待审批由人处理完后才能切换。
+大脑按所在客户端施加角色权限：Claude Code 只留只读工具，Codex 关 shell；Antigravity 和 Pi 收不窄，保留自己的工具并照常询问。Tendly MCP 工具按角色配置。
 
 运行中的确认事件也使用最小公共模型：
 

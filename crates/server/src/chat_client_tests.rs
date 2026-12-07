@@ -256,7 +256,6 @@ fn init(dir: &std::path::Path, args: &[&str]) -> ChatInit {
 fn init_for(client: &Client, dir: &std::path::Path, args: &[&str]) -> ChatInit {
     ChatInit {
         read_only_review: false,
-        gated_brain: false,
         full_trust: false,
         provider: client.provider.into(),
         // Execute the checked-in fixture. On Unix a concurrent fork can inherit
@@ -2021,7 +2020,6 @@ async fn real_claude_a_turn_and_an_interrupt() {
         std::fs::create_dir_all(&dir).unwrap();
         let init = ChatInit {
             read_only_review: false,
-            gated_brain: false,
             full_trust: false,
             provider: "claude_code".into(),
             program: program.into(),
@@ -2275,7 +2273,6 @@ async fn agy_in(
     }
     let adapter = crate::gemini_chat::adapter(&env, &[]);
     let mut init = init_for(&GEMINI, &dir, args);
-    init.gated_brain = brain;
     init.resume_id = resume.map(str::to_owned);
     // `agy models` can list before the conversation is ready.
     let steps: Vec<Step> = std::iter::once(Wait(|e| e["type"] == "ready"))
@@ -2323,102 +2320,6 @@ fn agy_brain_identity() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
-async fn agy_brain_runs_only_tendlys_tools_and_never_asks_the_person() {
-    let run = agy(
-        "agy-brain-gate",
-        true,
-        // Neither the endpoint's skip-permissions nor its mode survives.
-        &[
-            ROLE,
-            "BE THE BRAIN",
-            "--dangerously-skip-permissions",
-            "--mode",
-            "auto",
-        ],
-        None,
-        [
-            Send(json!({"type":"message","id":"one","content":"tools"})),
-            Wait(|e| turn(e, "one", "completed")),
-            // The person cannot loosen it either.
-            Send(json!({"type":"permission","mode":"danger"})),
-            Wait(|e| e["type"] == "error" && e["message"] == "Unsupported permission mode."),
-        ],
-    )
-    .await;
-    let args = &run.native[0]["args"];
-    assert_eq!(
-        args,
-        &json!(["acp"]),
-        "the prompt never reaches agy's own options"
-    );
-    let allowed = json!({"outcome":"selected","optionId":"allow"});
-    let denied = json!({"outcome":"selected","optionId":"deny"});
-    assert_eq!(
-        permissions(&run),
-        [
-            ("mcp_tendly_tendly_ticket".to_owned(), allowed),
-            ("mcp_lab_echo".to_owned(), denied.clone()),
-            ("write_file".to_owned(), denied.clone()),
-            ("run_command".to_owned(), denied.clone()),
-            ("read_url_content".to_owned(), denied.clone()),
-            ("invoke_subagent".to_owned(), denied),
-        ]
-    );
-    assert!(!run.events.iter().any(|e| e["type"] == "approval"));
-    // Declined calls say so in their rows.
-    assert!(run.events.iter().any(|e| {
-        e["type"] == "tool"
-            && e["id"] == "call-4"
-            && e["status"] == "failed"
-            && e["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("Declined by Tendly")
-    }));
-    // Its role went with the new conversation; it runs asking (`default`).
-    let new = frames(&run, "session/new");
-    assert_eq!(
-        new[0]["params"]["_meta"],
-        json!({"antigravity":{"systemPrompt":{"append":"BE THE BRAIN"}}})
-    );
-    assert!(
-        frames(&run, "session/set_mode")
-            .iter()
-            .all(|f| f["params"]["modeId"] == "default")
-    );
-    assert!(!frames(&run, "session/set_mode").is_empty());
-}
-
-#[tokio::test]
-async fn agy_brain_keeps_tendlys_tools_though_a_request_names_no_session() {
-    let run = agy_in(
-        "agy-brain-unnamed-session",
-        true,
-        &[ROLE, "BE THE BRAIN"],
-        None,
-        &[("TENDLY_AGY_PERMISSION_WITHOUT_SESSION", "1")],
-        [
-            Send(json!({"type":"message","id":"one","content":"tools"})),
-            Wait(|e| turn(e, "one", "completed")),
-        ],
-    )
-    .await;
-    let allowed = json!({"outcome":"selected","optionId":"allow"});
-    let denied = json!({"outcome":"selected","optionId":"deny"});
-    assert_eq!(
-        permissions(&run),
-        [
-            ("mcp_tendly_tendly_ticket".to_owned(), allowed),
-            ("mcp_lab_echo".to_owned(), denied.clone()),
-            ("write_file".to_owned(), denied.clone()),
-            ("run_command".to_owned(), denied.clone()),
-            ("read_url_content".to_owned(), denied.clone()),
-            ("invoke_subagent".to_owned(), denied),
-        ]
-    );
-}
-
-#[tokio::test]
 async fn agy_brain_role_goes_with_new_conversations_only() {
     let run = agy(
         "agy-brain-resume",
@@ -2462,105 +2363,6 @@ async fn agy_brain_role_goes_with_new_conversations_only() {
 }
 
 #[tokio::test]
-async fn agy_brain_stops_before_prompt_if_default_mode_is_refused() {
-    let run = agy_in(
-        "agy-brain-mode-refused",
-        true,
-        &[ROLE, "BE THE BRAIN"],
-        None,
-        &[("TENDLY_AGY_REFUSE_MODE_AT", "1")],
-        [
-            send_message(1, "hello"),
-            Wait(|e| {
-                e["type"] == "error"
-                    && e["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("could not enforce"))
-            }),
-            finished(1, "failed"),
-            Wait(|e| e["type"] == "exit"),
-        ],
-    )
-    .await;
-    assert_eq!(frames(&run, "session/set_mode").len(), 1);
-    assert!(frames(&run, "session/prompt").is_empty());
-}
-
-#[tokio::test]
-async fn agy_brain_stops_if_its_default_mode_cannot_be_restored() {
-    let run = agy_in(
-        "agy-brain-mode-restore-refused",
-        true,
-        &[ROLE, "BE THE BRAIN"],
-        None,
-        &[("TENDLY_AGY_REFUSE_MODE_AT", "2")],
-        [
-            send_message(1, "switch"),
-            Wait(|e| {
-                e["type"] == "error"
-                    && e["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("could not enforce"))
-            }),
-            Wait(|e| e["type"] == "exit"),
-        ],
-    )
-    .await;
-    assert_eq!(frames(&run, "session/set_mode").len(), 2);
-    assert_eq!(frames(&run, "session/prompt").len(), 1);
-}
-
-#[tokio::test]
-async fn agy_brain_declines_questions_and_says_why_a_turn_ended_empty() {
-    let run = agy(
-        "agy-brain-ask",
-        true,
-        &[ROLE, "BE THE BRAIN"],
-        None,
-        [
-            Send(json!({"type":"message","id":"ask","content":"ask"})),
-            Wait(|e| turn(e, "ask", "completed")),
-            Send(json!({"type":"message","id":"cut","content":"declined"})),
-            Wait(|e| turn(e, "cut", "completed")),
-        ],
-    )
-    .await;
-    let asked = run
-        .native
-        .iter()
-        .find(|f| f["event"] == "elicitation")
-        .expect("question answered");
-    assert_eq!(asked["reply"], json!({"action":"decline"}));
-    assert!(run.events.iter().any(|e| {
-        e["type"] == "error"
-            && e["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("Tendly declined run_command for the super agent")
-    }));
-}
-
-#[tokio::test]
-async fn agy_brain_stays_in_the_mode_that_asks() {
-    let run = agy(
-        "agy-brain-mode",
-        true,
-        &[ROLE, "BE THE BRAIN"],
-        None,
-        [
-            Send(json!({"type":"message","id":"one","content":"switch"})),
-            Wait(|e| turn(e, "one", "completed")),
-            Sleep(100),
-        ],
-    )
-    .await;
-    // Once as the turn starts, and again after agy left `default`.
-    let modes = frames(&run, "session/set_mode");
-    assert!(modes.len() >= 2, "{modes:?}");
-    assert!(modes.iter().all(|f| f["params"]["modeId"] == "default"));
-}
-
-#[tokio::test]
 async fn agy_brain_will_not_start_where_agy_takes_no_system_prompt() {
     let dir = scenario_dir("agy-no-prompt");
     let log = dir.join("native.jsonl");
@@ -2568,8 +2370,7 @@ async fn agy_brain_will_not_start_where_agy_takes_no_system_prompt() {
     env.insert("TENDLY_AGY_NO_SYSTEM_PROMPT".into(), "1".into());
     env.extend(agy_brain_identity());
     let mut adapter = crate::gemini_chat::adapter(&env, &[]);
-    let mut init = init_for(&GEMINI, &dir, &[ROLE, "BE THE BRAIN"]);
-    init.gated_brain = true;
+    let init = init_for(&GEMINI, &dir, &[ROLE, "BE THE BRAIN"]);
     adapter.start(&init).await.expect("start");
     let mut events = Vec::new();
     while let Ok(Some(Ok(event))) =

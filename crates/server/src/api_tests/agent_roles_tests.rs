@@ -321,28 +321,16 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
             .map(|at| args[at + 1].clone())
     };
 
-    // Pi cannot be the brain, Antigravity only in a structured chat (where
-    // Tendly answers what it asks), and a terminal has no role.
+    // Every agent client can be the brain; a terminal has no role.
     let pi = session(ProviderKind::Pi, "pi");
     let gemini = session(ProviderKind::Gemini, "gemini");
     let terminal = session(ProviderKind::Terminal, "shell");
-    for (id, role) in [
-        (pi.id, "brain"),
-        (gemini.id, "brain"),
-        (terminal.id, "worker"),
-    ] {
-        let (code, body) = set(id, role).await;
-        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    for id in [pi.id, gemini.id] {
+        let (code, body) = set(id, "brain").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
     }
-    let (_, refused) = set(pi.id, "brain").await;
-    let reason = refused["error"].as_str().expect("brain role refusal");
-    assert!(reason.contains("Pi cannot be the brain"), "{reason}");
-    assert!(
-        ["Claude Code", "Codex", "Antigravity"]
-            .iter()
-            .all(|name| reason.contains(name)),
-        "{reason}"
-    );
+    let (code, body) = set(terminal.id, "worker").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
 
     // The tools come with a role even where the preference turns them off.
     let (status, _) = call(
@@ -419,7 +407,7 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
             .contains(&crate::adapters::gemini::ROLE_PROMPT.to_owned())
     );
 
-    // The brain on Antigravity, in a structured chat: its whole role (the
+    // The brain on Antigravity: its whole role (the
     // MCP instructions too, which agy never reads) goes with the launch for
     // the chat to send as the conversation's system prompt.
     assert!(
@@ -434,7 +422,7 @@ async fn each_client_is_told_its_role_and_the_brain_loses_its_own_tools() {
     let prompt = value_after(&args, crate::adapters::gemini::ROLE_PROMPT).expect("role prompt");
     assert!(prompt.starts_with("You are the coordinating session"));
     assert!(prompt.contains(crate::agent_roles::BRAIN_INSTRUCTIONS));
-    assert!(prompt.contains("Use only Tendly's tools"));
+    assert!(prompt.contains("Hand the work out with Tendly's tools"));
     assert!(!args.iter().any(|arg| arg == "--tools"), "{args:?}");
 }
 
