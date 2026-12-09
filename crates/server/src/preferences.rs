@@ -306,7 +306,7 @@ pub async fn initial_permission(state: &AppState, session: &Session) -> Result<O
 }
 
 /// How a ticket's own agent is allowed to run: its worker, and the verifier
-/// that checks the worker's work (docs/permission-boundary.md).
+/// and reviewer that check the worker's work (docs/permission-boundary.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerPolicy {
     /// Nobody sits at this client to answer an approval, so every command
@@ -327,7 +327,11 @@ pub async fn worker_policy(state: &AppState, session: &Session) -> Result<Option
     let id = session.id;
     if !matches!(
         db(state, move |store| store.session_role(id)).await?,
-        Some(tendly_domain::AgentRole::Worker | tendly_domain::AgentRole::Verifier)
+        Some(
+            tendly_domain::AgentRole::Worker
+                | tendly_domain::AgentRole::Verifier
+                | tendly_domain::AgentRole::Reviewer
+        )
     ) {
         return Ok(None);
     }

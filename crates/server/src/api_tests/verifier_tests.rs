@@ -311,13 +311,16 @@ async fn a_review_runs_on_another_client_and_a_failed_command_goes_to_the_brain(
         Some(tendly_domain::AgentRole::Reviewer)
     );
     assert_eq!(f.state.store.agent_parent(reviewer).unwrap(), Some(worker));
+    let policy = crate::preferences::worker_policy(&f.state, &session)
+        .await
+        .unwrap();
     assert_eq!(
-        crate::preferences::worker_policy(&f.state, &session)
-            .await
-            .unwrap(),
-        None,
-        "a reviewer is not a ticket's own agent: it keeps the read-only review launch"
+        policy,
+        Some(crate::preferences::WorkerPolicy::Trusted),
+        "a reviewer runs with the same permissions as a worker"
     );
+    let spec = crate::launch::prepare(&f.state, &session).await.unwrap();
+    assert!(crate::conversations::chat_init(&spec, &session, policy).full_trust);
     assert_eq!(view["tickets"][0]["acceptance"][0]["status"], "running");
     told(
         &f,
