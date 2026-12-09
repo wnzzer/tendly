@@ -182,6 +182,28 @@ pub fn launch_model(state: &AppState, session: &tendly_domain::Session) -> Optio
         })
 }
 
+/// The key under which an endpoint's `context_windows` holds the window of
+/// "the endpoint's default model".
+pub const DEFAULT_KEY: &str = "default";
+
+/// The model key to look windows up by: the session's own model, else the
+/// endpoint's `default` entry when it has one. Only the lookup changes; no
+/// `--model` is added, the client keeps its own default model.
+pub fn window_key(
+    state_dir: &Path,
+    endpoint: Option<Uuid>,
+    model: Option<String>,
+) -> Option<String> {
+    model.or_else(|| {
+        let id = endpoint?;
+        load(state_dir)
+            .endpoints
+            .get(&id)?
+            .contains_key(DEFAULT_KEY)
+            .then(|| DEFAULT_KEY.to_owned())
+    })
+}
+
 /// Check one endpoint's windows: real model IDs, sane sizes, none above the
 /// model's own window, and compaction only for a client that does it.
 pub fn validate_endpoint(
@@ -596,6 +618,34 @@ mod tests {
             both.published, published.context_window,
             "the published one stays visible"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_default_entry_stands_in_only_when_no_model_is_known() {
+        let dir = directory();
+        let endpoint = Uuid::new_v4();
+        assert_eq!(window_key(&dir, Some(endpoint), None), None);
+        let entry = |window| EndpointLimit {
+            context_window: window,
+            auto_compact: true,
+        };
+        save_endpoint(
+            &dir,
+            endpoint,
+            [
+                ("default".into(), entry(150_000)),
+                ("opus".into(), entry(90_000)),
+            ]
+            .into(),
+        )
+        .unwrap();
+        let key = window_key(&dir, Some(endpoint), None).unwrap();
+        assert_eq!(auto_compact_window(&dir, endpoint, &key), Some(150_000));
+        let named = window_key(&dir, Some(endpoint), Some("opus".into())).unwrap();
+        assert_eq!(auto_compact_window(&dir, endpoint, &named), Some(90_000));
+        assert_eq!(window_key(&dir, Some(Uuid::new_v4()), None), None);
+        assert_eq!(window_key(&dir, None, None), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
