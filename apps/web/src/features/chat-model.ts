@@ -495,27 +495,44 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
 
 /** WS events are already ordered. A replayed sequence must not append deltas twice. */
 export function appendChatEvent(events: readonly ChatEvent[], event: ChatEvent): ChatEvent[] {
-  if (event.seq !== undefined && events.some(existing => existing.seq === event.seq)) return [...events];
-  // A finished message keeps its place but not its pieces, as the server
-  // stores it: the first delta stays, emptied, where the message began among
-  // the calls made while it streamed; the final message carries the text.
-  if (event.type === "message" && !event.delta) {
-    let first = -1;
-    const kept = events.filter((existing, index) => {
-      if (existing.type !== "message" || !existing.delta || existing.id !== event.id) return true;
-      if (first === -1) {
-        first = index;
-        return true;
-      }
-      return false;
-    });
-    if (first !== -1) {
-      const place = events[first]!;
-      kept[kept.indexOf(place)] = { ...place, text: "" } as ChatEvent;
-      return [...kept, event];
+  return appendChatEvents(events, [event]);
+}
+/**
+ * A frame's worth of events applied at once: the history is copied once and
+ * searched for a duplicate only when a sequence number is not past the highest
+ * one held, rather than copied and scanned once per streamed piece.
+ */
+export function appendChatEvents(events: readonly ChatEvent[], incoming: readonly ChatEvent[]): ChatEvent[] {
+  let next = [...events];
+  let highest = -1;
+  for (const existing of events) if (existing.seq !== undefined && existing.seq > highest) highest = existing.seq;
+  for (const event of incoming) {
+    if (event.seq !== undefined) {
+      if (event.seq <= highest && next.some(existing => existing.seq === event.seq)) continue;
+      if (event.seq > highest) highest = event.seq;
     }
+    // A finished message keeps its place but not its pieces, as the server
+    // stores it: the first delta stays, emptied, where the message began among
+    // the calls made while it streamed; the final message carries the text.
+    if (event.type === "message" && !event.delta) {
+      let first = -1;
+      const kept = next.filter((existing, index) => {
+        if (existing.type !== "message" || !existing.delta || existing.id !== event.id) return true;
+        if (first === -1) {
+          first = index;
+          return true;
+        }
+        return false;
+      });
+      if (first !== -1) {
+        const place = next[first]!;
+        kept[kept.indexOf(place)] = { ...place, text: "" } as ChatEvent;
+        next = kept;
+      }
+    }
+    next.push(event);
   }
-  return [...events, event];
+  return next;
 }
 /** Each event's size on the wire, measured once: events never change. */
 const eventSizes = new WeakMap<ChatEvent, number>();
@@ -528,6 +545,8 @@ function eventBytes(event: ChatEvent): number {
   }
   return bytes;
 }
+/** The events whose latest of a kind is kept however old it is. */
+const CONTROL_TYPES = new Set(["ready", "turn", "exit", "configuration", "usage", "settings", "cleared"]);
 /**
  * What a view keeps in memory: history is kept in full on the server and read
  * in pages, so this bounds only how much one view holds (older pages read again
@@ -546,7 +565,7 @@ export function pruneChatEvents(
     // events, so the last of each is kept rather than only the last overall.
     // A turn's cost is history like its reply; only the live context is a control.
     if (
-      ["ready", "turn", "exit", "configuration", "usage", "settings", "cleared"].includes(event.type) &&
+      CONTROL_TYPES.has(event.type) &&
       !(event.type === "usage" && event.turn)
     ) {
       controls.set(event.type === "settings" && event.models?.length ? "settings:models" : event.type, event);

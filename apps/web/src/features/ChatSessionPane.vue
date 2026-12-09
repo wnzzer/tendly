@@ -22,7 +22,7 @@ import { createSessionStream, type SessionStreamState } from "./session-stream";
 import { onPageReturn } from "./page-return";
 import {
   acknowledgeDraft,
-  appendChatEvent,
+  appendChatEvents,
   canClearContext,
   chatDrafts,
   createChatDraftStore,
@@ -1455,7 +1455,7 @@ function updateSnapshot(raw: unknown) {
   const snapshot = parseConversationSnapshot(raw);
   // A resumed greeting carries only what follows the view's last event.
   const bounded = pruneChatEvents(
-    snapshot.after === undefined ? snapshot.events : snapshot.events.reduce(appendChatEvent, events.value),
+    snapshot.after === undefined ? snapshot.events : appendChatEvents(events.value, snapshot.events),
   );
   mode.value = snapshot.mode;
   running.value = snapshot.running;
@@ -1476,9 +1476,7 @@ function attach(id: string, own: number) {
   // in order, so the view is rebuilt once a frame rather than once a piece.
   const batch = createFrameBatch<ChatEvent>(messages => {
     if (!current()) return;
-    let next = events.value;
-    for (const message of messages) next = appendChatEvent(next, message);
-    const bounded = pruneChatEvents(next);
+    const bounded = pruneChatEvents(appendChatEvents(events.value, messages));
     events.value = bounded.events;
     truncated.value ||= bounded.truncated;
     if (bounded.dropped !== undefined) older.value = Math.max(older.value ?? 0, bounded.dropped + 1);

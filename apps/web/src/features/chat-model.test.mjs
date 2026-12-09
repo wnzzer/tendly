@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   acknowledgeDraft,
   appendChatEvent,
+  appendChatEvents,
   approvalPayloadAnswers,
   canClearContext,
   conversationView,
@@ -1250,4 +1251,29 @@ test("a worktree setup is one card, running and then done in the same place", ()
   assert.equal(view.items[1].status, "failed");
   assert.equal(view.items[1].log, "Copied .env.\nERR_PNPM");
   assert.equal("seq" in view.items[1], false);
+});
+
+test("a frame of events applied at once matches applying them one by one", () => {
+  const held = [
+    { seq: 1, type: "message", id: "u", role: "user", text: "Go" },
+    { seq: 2, type: "message", id: "a", role: "assistant", text: "Hel", delta: true },
+  ];
+  const frame = [
+    { seq: 2, type: "message", id: "a", role: "assistant", text: "Hel", delta: true },
+    { seq: 3, type: "tool_call", id: "c", name: "read" },
+    { seq: 4, type: "message", id: "a", role: "assistant", text: "lo", delta: true },
+    { seq: 4, type: "message", id: "a", role: "assistant", text: "lo", delta: true },
+    { seq: 5, type: "message", id: "a", role: "assistant", text: "Hello" },
+    { type: "ready" },
+    { seq: 6, type: "turn", status: "completed" },
+  ];
+  const batched = appendChatEvents(held, frame);
+  assert.deepEqual(batched, frame.reduce(appendChatEvent, held));
+  assert.deepEqual(
+    batched.map(event => event.seq),
+    [1, 2, 3, 5, undefined, 6],
+  );
+  assert.equal(batched[1].text, "");
+  assert.equal(held.length, 2);
+  assert.equal(held[1].text, "Hel");
 });
