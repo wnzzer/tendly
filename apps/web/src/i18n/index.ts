@@ -3447,10 +3447,21 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Change endpoint": "换端点",
   "{count} ticket updates": "{count} 条更新",
 
-  // Moving a super agent to another client in place.
+  // Handing a super agent off to another client.
   "Client changes": "客户端变更记录",
-  "Keeps this session, its tickets and queued reports; a new native conversation starts in the client.":
-    "保留当前会话、工单和排队中的汇报；客户端开一段新的原生对话。",
+  "Hand off to another client…": "转到其他客户端…",
+  "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.":
+    "在那边新建一个超级 agent，接手未完成的工作和收件箱；当前这个停止，并标记为已交接。",
+  "Hand this super agent off to {provider}?": "把这个超级 agent 交接给 {provider}？",
+  "A new super agent on {provider} · {endpoint} takes over the open requirements, tickets and inbox, with the recent conversation. This one stops, marked handed off; a turn in progress is finished first.":
+    "将在 {provider} · {endpoint} 上新建一个超级 agent，接手未完成的需求、工单和收件箱，并带上最近的对话。当前这个会停止并标记为已交接；如果正在跑一轮，会等这一轮结束再交接。",
+  "Hand off": "交接",
+  "This super agent was handed off": "这个超级 agent 已交接",
+  "Its open requirements, tickets and inbox moved to the new super agent. This conversation is kept as it was.":
+    "未完成的需求、工单和收件箱已转给新的超级 agent。这段对话原样保留。",
+  "Open the new super agent": "打开新的超级 agent",
+  "Hands off to {provider} when this turn ends": "这一轮结束后交接给 {provider}",
+  "Cancel handoff": "取消交接",
   "The endpoint's own depth": "端点自身的深度",
   "Memory…": "记忆…",
   "Memory for {workspace}": "{workspace} 的记忆",

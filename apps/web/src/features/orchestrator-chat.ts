@@ -5,7 +5,7 @@
  * provides the context, and without it nothing here applies.
  */
 import type { InjectionKey, Ref } from "vue";
-import type { EndpointProfile } from "@tendly/protocol";
+import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { ReportState, RequirementView, Ticket } from "./orchestrator";
 
 /** How the scheduler's message to the brain begins (crates/server/src/scheduler.rs). */
@@ -96,6 +96,8 @@ export interface OrchestratorChat {
   profiles: Ref<readonly EndpointProfile[]>;
   showTicket: (ticketId: string) => void;
   editRisk?: (ticket: Ticket) => void;
+  /** Show another super agent in this pane: the one a handoff made. */
+  openBrain?: (session: Session) => void;
 }
 export const ORCHESTRATOR_CHAT: InjectionKey<OrchestratorChat> = Symbol("orchestrator-chat");
 

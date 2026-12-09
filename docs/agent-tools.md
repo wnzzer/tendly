@@ -31,7 +31,7 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 | `tendly_preferences` | New-session defaults per client: endpoint, effort, permission; the interface and terminal theme | Only a switch to running tools without asking |
 | `tendly_workspace` | Add a directory as a workspace | — |
 | `tendly_spawn` | Start a Claude Code, Codex, Pi or Gemini session with a first message, optionally as an isolated task | The first time per session |
-| `tendly_session` | Follow sessions it started (`list`, `result`, `wait`, `message`); rename or keep its own; `restart` one it started (or its ticket's worker) or itself on the endpoint's current configuration | — |
+| `tendly_session` | Follow sessions it started (`list`, `result`, `wait`, `message`); rename or keep its own; `restart` one it started (or its ticket's worker) or itself on the endpoint's current configuration; a super agent's `handoff` to another client (the person confirms; after this turn) | — |
 | `tendly_show` | Open a file at a line, the Git changes, or a session in your window | — |
 | `tendly_usage` | The quota its official account last reported | — |
 | `tendly_canvas` | List the tabs on the canvas; close some or all | Only when it would discard a temporary session still working |
