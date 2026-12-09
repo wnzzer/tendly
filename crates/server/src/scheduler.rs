@@ -583,9 +583,10 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             let selected =
                 endpoint_routing::select(state, ticket, &limits, pool, &preferred, None).await?;
             if let Some(profile) = selected.profile {
-                loaded = None;
                 release(ticket.id);
-                start(state, &requirement, ticket, &profile, selected.reason).await?;
+                if start(state, &requirement, ticket, &profile, selected.reason).await? {
+                    loaded = None;
+                }
             } else if let Some(wait) = selected.waiting {
                 line.wait(ticket.id, wait);
             } else {
@@ -768,8 +769,10 @@ pub fn endpoint_held(ticket: &Ticket) -> Option<crate::stall::Hold> {
     crate::stall::held(ticket.endpoint_id?)
 }
 
-/// Start one ticket's worker. False when it was no longer queued, or the
-/// start failed and will be tried again later.
+/// Start one ticket's worker. True when it claimed the ticket and tried to
+/// launch it, started or not: what is running or which endpoint is healthy
+/// may have changed. False when it left the ticket as it was (no longer
+/// queued, dispatch paused, or a dependency not yet delivered).
 async fn start(
     state: &AppState,
     requirement: &Requirement,
@@ -871,7 +874,7 @@ async fn start(
             }
             if endpoint_failure {
                 retry_now(id);
-                return Ok(false);
+                return Ok(true);
             }
             let changed = failed(|all| {
                 let previous = all.get(&id);
@@ -903,7 +906,7 @@ async fn start(
                 );
             }
             tracing::warn!(ticket = %id, "could not start a worker: {}", error.message);
-            Ok(false)
+            Ok(true)
         }
     }
 }
