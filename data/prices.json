@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-01T21:02:00Z",
+  "updatedAt": "2026-12-09T16:41:40Z",
   "source": "LiteLLM model_prices_and_context_window.json, with data/prices-overrides.json",
   "models": {
     "claude-3-5-haiku": {
@@ -1636,11 +1636,25 @@
     "qwen-max": {
       "input": 1.6,
       "output": 6.4,
-      "cacheRead": 1.6,
+      "cacheRead": 0.32,
       "contextWindow": 30720,
       "maxOutput": 8192
     },
-    "qwen-plus": {
+    "qwen-plus-2025-01-25": {
+      "input": 0.4,
+      "output": 1.2,
+      "cacheRead": 0.4,
+      "contextWindow": 129024,
+      "maxOutput": 8192
+    },
+    "qwen-plus-2025-04-28": {
+      "input": 0.4,
+      "output": 1.2,
+      "cacheRead": 0.4,
+      "contextWindow": 129024,
+      "maxOutput": 16384
+    },
+    "qwen-plus-2025-07-14": {
       "input": 0.4,
       "output": 1.2,
       "cacheRead": 0.4,
@@ -1702,6 +1716,14 @@
       "cacheRead": 0.16,
       "contextWindow": 131072,
       "maxOutput": 32768
+    },
+    "qwen3.5-flash": {
+      "input": 0.1,
+      "output": 0.4,
+      "cacheRead": 0.1,
+      "contextWindow": 991808,
+      "maxOutput": 65536,
+      "cacheWrite": 0.125
     },
     "qwen3.7-max": {
       "input": 2.5,
