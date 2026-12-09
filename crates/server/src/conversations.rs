@@ -448,8 +448,17 @@ impl ChatManager {
             .clone()
     }
     /// Release what is kept per session once it is deleted: its channel holds
-    /// up to 256 of its last events for as long as it is in the map.
+    /// up to 256 of its last events for as long as it is in the map, and its
+    /// stopped registration would otherwise stay for every pass over the
+    /// registry to step through. One still running stays, so its process is
+    /// never left without the entry that counts and stops it.
     pub(crate) fn forget(&self, id: SessionId) {
+        {
+            let mut sessions = self.sessions.lock().expect("chat sessions");
+            if sessions.get(&id).is_some_and(|runtime| !runtime.running()) {
+                sessions.remove(&id);
+            }
+        }
         self.channels.lock().expect("chat channels").remove(&id);
         self.permissions
             .lock()
@@ -462,6 +471,13 @@ impl ChatManager {
         self.channels
             .lock()
             .expect("chat channels")
+            .contains_key(&id)
+    }
+    #[cfg(test)]
+    pub(crate) fn registered(&self, id: SessionId) -> bool {
+        self.sessions
+            .lock()
+            .expect("chat sessions")
             .contains_key(&id)
     }
     fn publish(&self, id: SessionId, event: Value) {

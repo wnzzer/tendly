@@ -592,3 +592,33 @@ async fn a_deleted_session_leaves_no_event_channel_behind() {
     assert_eq!(status, StatusCode::OK);
     assert!(!f.state.chats.holds(id), "the channel outlived its session");
 }
+
+#[tokio::test]
+async fn a_deleted_session_leaves_no_chat_registration_behind() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = register(&f).await;
+    let (_, scratch) = call(
+        f.app(),
+        "POST",
+        &format!("/api/workspaces/{workspace}/sessions"),
+        json!({"title":"Scratch","provider":"claude_code","ephemeral":true,"endpoint_profile_id":f.endpoint("claude_code")}),
+    )
+    .await;
+    let id: SessionId = scratch["id"].as_str().unwrap().parse().unwrap();
+    // A conversation that ran once stays registered, stopped, after it ends.
+    f.state
+        .chats
+        .register_for_test(id, crate::conversations::ChatRuntime::stoppable_for_test());
+    let (status, _) = call(
+        f.app(),
+        "DELETE",
+        &format!("/api/sessions/{id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !f.state.chats.registered(id),
+        "the stopped registration outlived its session"
+    );
+}
