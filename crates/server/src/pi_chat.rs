@@ -43,9 +43,6 @@ pub fn pi_launch(init: &ChatInit) -> Result<Vec<String>, String> {
             _ => return Err("Unsupported Pi launch option in structured mode.".into()),
         }
     }
-    if init.read_only_review {
-        args.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
-    }
     if let Some(resume) = resume {
         args.extend(["--session".to_owned(), resume]);
     }
@@ -943,7 +940,6 @@ mod tests {
 
     fn init(args: &[&str]) -> ChatInit {
         ChatInit {
-            read_only_review: false,
             full_trust: false,
             provider: "pi".into(),
             program: "pi".into(),
@@ -951,6 +947,14 @@ mod tests {
             cwd: "/work".into(),
             resume_id: None,
         }
+    }
+
+    #[test]
+    fn a_reviewer_launch_has_no_tool_allowlist() {
+        // A reviewer runs with the worker's permissions: no `--tools` list
+        // that would filter out Tendly's own MCP tools.
+        let args = pi_launch(&init(&["--extension", "/x/tools.mjs"])).unwrap();
+        assert!(!args.iter().any(|a| a == "--tools"), "{args:?}");
     }
 
     #[test]

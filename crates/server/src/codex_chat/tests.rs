@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn codex_reads_flags_inline_or_separate_and_refuses_empty_values() {
     let init = |args: &[&str]| ChatInit {
-        read_only_review: false,
         full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),
@@ -38,9 +37,25 @@ fn codex_reads_flags_inline_or_separate_and_refuses_empty_values() {
 }
 
 #[test]
+fn a_reviewer_launch_is_neither_read_only_nor_never_approving() {
+    let init = ChatInit {
+        full_trust: false,
+        provider: "codex".into(),
+        program: "codex".into(),
+        args: vec![],
+        cwd: "/fixture".into(),
+        resume_id: None,
+    };
+    let launch = codex_launch(&init).unwrap();
+    assert_eq!(launch.args, ["app-server"]);
+    assert!(launch.thread.get("sandbox").is_none());
+    assert!(launch.thread.get("approvalPolicy").is_none());
+    assert!(!launch.args.iter().any(|a| a.contains("read-only")));
+}
+
+#[test]
 fn launch_arguments_translate_as_the_bridge_translates_them() {
     let init = |args: &[&str]| ChatInit {
-        read_only_review: false,
         full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),

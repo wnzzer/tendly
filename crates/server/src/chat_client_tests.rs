@@ -255,7 +255,6 @@ fn init(dir: &std::path::Path, args: &[&str]) -> ChatInit {
 }
 fn init_for(client: &Client, dir: &std::path::Path, args: &[&str]) -> ChatInit {
     ChatInit {
-        read_only_review: false,
         full_trust: false,
         provider: client.provider.into(),
         // Execute the checked-in fixture. On Unix a concurrent fork can inherit
@@ -2019,7 +2018,6 @@ async fn real_claude_a_turn_and_an_interrupt() {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let init = ChatInit {
-            read_only_review: false,
             full_trust: false,
             provider: "claude_code".into(),
             program: program.into(),

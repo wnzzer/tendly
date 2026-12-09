@@ -805,7 +805,7 @@ fn review_job(
     );
     (
         format!(
-            "Review ticket {key}: {title}\n\nUse read-only tools. Scope: review ONLY the changes introduced by this ticket. For first-round conditions, read the diff ({bytes} bytes) with tendly_review_diff, {scope_hint}, and check correctness, missing task requirements, safety and obvious regressions. Only run a small targeted read-only check if you suspect a specific bug. {scratch}{instructions}{delivery}{author_verification}{integration_section}{budget_note}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
+            "Review ticket {key}: {title}\n\nDo not modify, commit or push code. Scope: review ONLY the changes introduced by this ticket. For first-round conditions, read the diff ({bytes} bytes) with tendly_review_diff, {scope_hint}, and check correctness, missing task requirements, safety and obvious regressions. Only run a small targeted read-only check if you suspect a specific bug. {scratch}{instructions}{delivery}{author_verification}{integration_section}{budget_note}\n\nThe task the worker was given:\n{task}\n\nIts acceptance conditions:\n{conditions}\nCall tendly_verdict for {asked}: pass, or blocking with a short summary and a list of concrete issues. For each call, set review_round to {round}.",
             key = ticket.key,
             title = ticket.title,
             task = ticket.task.trim(),

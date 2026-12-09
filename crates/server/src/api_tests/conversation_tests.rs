@@ -1128,7 +1128,6 @@ async fn stopping_waits_for_a_client_that_takes_its_full_shutdown_time() {
     let id = new_chat(&fixture).await;
     let session = session_record(&fixture.state, id).await.unwrap();
     let init = crate::chat_adapter::ChatInit {
-        read_only_review: false,
         full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),
@@ -1852,7 +1851,6 @@ impl crate::chat_adapter::ClientAdapter for BadStart {
 
 pub(super) fn test_init(fixture: &Fixture) -> crate::chat_adapter::ChatInit {
     crate::chat_adapter::ChatInit {
-        read_only_review: false,
         full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),

@@ -81,12 +81,7 @@ pub fn gemini_launch(init: &ChatInit, gemini_dir: Option<&str>) -> Result<Launch
             _ => return Err("Unsupported Antigravity launch option in structured mode.".into()),
         }
     }
-    if init.read_only_review {
-        launch
-            .args
-            .retain(|arg| arg != "--dangerously-skip-permissions");
-        launch.mode = Some("plan".into());
-    } else if init.full_trust {
+    if init.full_trust {
         launch.mode = Some("auto".into());
     }
     Ok(launch)
@@ -254,7 +249,6 @@ struct Tool {
 
 struct Gemini {
     full_trust: bool,
-    read_only_review: bool,
     core: Core<Then, Responder, ()>,
     program: String,
     /// The home the launch names (`--gemini-dir`), else agy's own.
@@ -388,7 +382,6 @@ impl Gemini {
             }
         };
         self.full_trust = init.full_trust;
-        self.read_only_review = init.read_only_review;
         self.model = self.launch.model.clone();
         self.effort = self.launch.effort.clone();
         self.pending_model = self.model.is_some() || self.effort.is_some();
@@ -800,7 +793,7 @@ impl Gemini {
         self.report();
     }
     fn choose_permission(&mut self, mode: String) {
-        if self.read_only_review || agy_mode(&mode).is_none() {
+        if agy_mode(&mode).is_none() {
             self.core.raw_error("Unsupported permission mode.");
             return;
         }
@@ -1171,7 +1164,7 @@ impl Gemini {
             let _ = self.core.send(reply);
             return;
         }
-        if self.read_only_review || !ours || self.core.active.is_none() {
+        if !ours || self.core.active.is_none() {
             let _ = self.core.send(cancelled(&id));
             return;
         }
@@ -1387,7 +1380,6 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
         },
         |core| Gemini {
             full_trust: false,
-            read_only_review: false,
             core,
             program: String::new(),
             gemini_dir,
@@ -1472,7 +1464,6 @@ mod tests {
 
     fn init(args: &[&str], resume: Option<&str>) -> ChatInit {
         ChatInit {
-            read_only_review: false,
             full_trust: false,
             provider: "gemini".into(),
             program: "agy".into(),
@@ -1557,6 +1548,18 @@ mod tests {
         assert_eq!(launch.resume.as_deref(), Some("abc-1"));
         assert!(gemini_launch(&init(&["--sandbox"], None), None).is_err());
         assert!(gemini_launch(&init(&["--conversation", "b"], Some("a")), None).is_err());
+    }
+
+    #[test]
+    fn a_reviewer_launch_keeps_its_permissions_and_is_not_forced_into_plan() {
+        let launch = gemini_launch(&init(&["--dangerously-skip-permissions"], None), None).unwrap();
+        assert_ne!(launch.mode.as_deref(), Some("plan"));
+        let mut trusted = init(&[], None);
+        trusted.full_trust = true;
+        assert_eq!(
+            gemini_launch(&trusted, None).unwrap().mode.as_deref(),
+            Some("auto")
+        );
     }
 
     #[test]
