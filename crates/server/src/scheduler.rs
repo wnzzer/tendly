@@ -528,6 +528,10 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
     let requirements = db(state, |store| store.active_requirements()).await?;
     let preferred = endpoint_routing::preferred(state).await?;
     let mut line = Line::default();
+    // What is running changes in this pass only when it starts a ticket: the
+    // pool is read once and again after each start, not once per queued
+    // ticket, which with every slot busy is every ticket on every tick.
+    let mut loaded: Option<Pool> = None;
     for requirement in requirements {
         let id = requirement.id;
         let tickets = db(state, move |store| store.tickets_of(id)).await?;
@@ -538,7 +542,10 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             if settings(state).paused {
                 return Ok(());
             }
-            let pool = Pool::load(state).await?;
+            if loaded.is_none() {
+                loaded = Some(Pool::load(state).await?);
+            }
+            let pool = loaded.as_ref().expect("pool loaded");
             let (total, by_requirement) = slots(&pool.running, id);
             if total >= limits.slots {
                 line.wait(
@@ -574,8 +581,9 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
                 continue;
             }
             let selected =
-                endpoint_routing::select(state, ticket, &limits, &pool, &preferred, None).await?;
+                endpoint_routing::select(state, ticket, &limits, pool, &preferred, None).await?;
             if let Some(profile) = selected.profile {
+                loaded = None;
                 release(ticket.id);
                 start(state, &requirement, ticket, &profile, selected.reason).await?;
             } else if let Some(wait) = selected.waiting {
