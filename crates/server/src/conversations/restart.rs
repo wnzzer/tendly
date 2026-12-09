@@ -210,14 +210,24 @@ enum Tell {
 
 /// The windows a launch of `session` would use now.
 pub(crate) fn window(state: &AppState, session: &Session) -> Window {
-    let Some(model) = crate::model_limits::launch_model(state, session) else {
+    window_of(
+        &state.state_dir,
+        session,
+        crate::model_limits::launch_model(state, session),
+    )
+}
+
+/// `window` for a known launch model (None: fall back to the `default` key).
+fn window_of(state_dir: &std::path::Path, session: &Session, model: Option<String>) -> Window {
+    let Some(model) =
+        crate::model_limits::window_key(state_dir, session.endpoint_profile_id, model)
+    else {
         return (None, None);
     };
-    let main =
-        crate::model_limits::window_for(&state.state_dir, session.endpoint_profile_id, &model);
+    let main = crate::model_limits::window_for(state_dir, session.endpoint_profile_id, &model);
     let compact = match (session.provider, session.endpoint_profile_id) {
         (ProviderKind::ClaudeCode, Some(endpoint)) => {
-            crate::model_limits::auto_compact_window(&state.state_dir, endpoint, &model)
+            crate::model_limits::auto_compact_window(state_dir, endpoint, &model)
         }
         _ => None,
     };
@@ -722,6 +732,52 @@ mod tests {
             stop_reason: None,
             ephemeral: false,
         }
+    }
+
+    fn windows(dir: &std::path::Path, endpoint: uuid::Uuid, entries: &[(&str, u64)]) {
+        crate::model_limits::save_endpoint(
+            dir,
+            endpoint,
+            entries
+                .iter()
+                .map(|(model, window)| {
+                    (
+                        (*model).to_owned(),
+                        crate::model_limits::EndpointLimit {
+                            context_window: *window,
+                            auto_compact: true,
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_session_without_a_model_reports_the_default_window() {
+        let dir = std::env::temp_dir().join(format!("tendly-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = session(profile(&[]), &[]);
+        let endpoint = session.endpoint_profile_id.unwrap();
+        // No default key, no model: nothing.
+        assert_eq!(window_of(&dir, &session, None), (None, None));
+        windows(&dir, endpoint, &[("default", 150_000), ("opus", 90_000)]);
+        assert_eq!(
+            window_of(&dir, &session, None),
+            (Some(150_000), Some(150_000))
+        );
+        // A named model still uses its own key.
+        assert_eq!(
+            window_of(&dir, &session, Some("Opus".into())),
+            (Some(90_000), Some(90_000))
+        );
+        // A named model without an entry does not borrow the default.
+        assert_eq!(
+            window_of(&dir, &session, Some("haiku".into())),
+            (None, None)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

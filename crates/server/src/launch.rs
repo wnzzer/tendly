@@ -120,7 +120,16 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
     let main_model = session.endpoint_snapshot.as_ref().and_then(resolve_model);
     // A host configuration names no model; its window is the one set for
     // the model its catalog says it runs by default.
-    let window_model = crate::model_limits::launch_model(state, session);
+    // With no model known at all, the endpoint's `default` window entry
+    // stands in for it (lookup only; no --model is added).
+    let window_model = crate::model_limits::window_key(
+        &state.state_dir,
+        session.endpoint_profile_id,
+        crate::model_limits::launch_model(state, session),
+    );
+    // Priority for CLAUDE_CODE_AUTO_COMPACT_WINDOW: a value the session or
+    // endpoint environment sets explicitly is applied after this injection
+    // by `environment::apply` and wins; context_windows only fills the gap.
     let main_context = window_model.as_deref().and_then(|model| {
         crate::model_limits::window_for(&state.state_dir, session.endpoint_profile_id, model)
     });
