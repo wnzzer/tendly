@@ -394,6 +394,12 @@ pub(super) async fn stop_session(
     Ok(Json(session_record(&state, id).await?))
 }
 /// Ends a session's client and process; the caller holds the operations lock.
+/// What the server holds in memory for a session it deleted.
+pub(crate) fn forget_session(state: &AppState, id: SessionId) {
+    state.chats.forget(id);
+    state.runtime.forget(&id.to_string());
+}
+
 pub(super) async fn stop_session_locked(state: &AppState, id: SessionId) -> Result<()> {
     state.chats.stop(id).await?;
     if let Some(runtime) = state.runtime.get(&id.to_string()) {
@@ -492,6 +498,7 @@ pub(super) async fn discard_session(
     if !db(&state, move |store| store.delete_session(id)).await? {
         return Err(ApiError::missing("Session"));
     }
+    forget_session(&state, id);
     // An isolated task's worktree with nothing in it goes with the session.
     crate::tasks::forget(&state, &session).await;
     Ok(Json(serde_json::json!({ "id": id })))

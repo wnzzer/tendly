@@ -447,6 +447,23 @@ impl ChatManager {
             .or_insert_with(|| broadcast::channel(256).0)
             .clone()
     }
+    /// Release what is kept per session once it is deleted: its channel holds
+    /// up to 256 of its last events for as long as it is in the map.
+    pub(crate) fn forget(&self, id: SessionId) {
+        self.channels.lock().expect("chat channels").remove(&id);
+        self.permissions
+            .lock()
+            .expect("chat permissions")
+            .remove(&id);
+        self.restarts.lock().expect("restarts").remove(&id);
+    }
+    #[cfg(test)]
+    pub(crate) fn holds(&self, id: SessionId) -> bool {
+        self.channels
+            .lock()
+            .expect("chat channels")
+            .contains_key(&id)
+    }
     fn publish(&self, id: SessionId, event: Value) {
         let _ = self.channel(id).send(event);
     }

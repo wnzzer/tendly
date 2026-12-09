@@ -2752,6 +2752,7 @@ pub(crate) async fn delete_brain(state: &AppState, id: SessionId) -> Result<(), 
     if !db(state, move |store| store.delete_session(id)).await? {
         return Err(ApiError::missing("Session"));
     }
+    crate::session_routes::forget_session(state, id);
     Ok(())
 }
 

@@ -435,17 +435,38 @@ impl RuntimeManager {
     ) -> RuntimeResult<Arc<RuntimeSession>> {
         let registry = self.sessions.clone();
         tokio::task::spawn_blocking(move || {
-            let mut sessions=registry.write().expect("runtime sessions lock poisoned");
-            if sessions.get(&id).is_some_and(|existing|existing.running()) {
+            let mut sessions = registry.write().expect("runtime sessions lock poisoned");
+            if sessions.get(&id).is_some_and(|existing| existing.running()) {
                 return Err(format!("session {id:?} is already running").into());
             }
-            if sessions.len()>=128 && !sessions.contains_key(&id) {
-                return Err("Runtime registry is full (128 sessions). Restart the server to release stopped replay buffers.".into());
+            // A stopped session keeps its replay in memory only until another
+            // needs the room: it is gone after a restart anyway.
+            if sessions.len() >= 128 && !sessions.contains_key(&id) {
+                sessions.retain(|_, existing| existing.running());
             }
-            let session=spawn(&id)?;
-            sessions.insert(id,session.clone());
+            if sessions.len() >= 128 && !sessions.contains_key(&id) {
+                return Err(
+                    "Runtime registry is full (128 sessions). Stop a terminal to make room.".into(),
+                );
+            }
+            let session = spawn(&id)?;
+            sessions.insert(id, session.clone());
             Ok(session)
-        }).await.map_err(|error| -> RuntimeError { Box::new(error) })?
+        })
+        .await
+        .map_err(|error| -> RuntimeError { Box::new(error) })?
+    }
+
+    /// Release a stopped session's replay: its session is gone. A running one
+    /// is left alone; stopping it is the caller's.
+    pub fn forget(&self, id: &str) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .expect("runtime sessions lock poisoned");
+        if sessions.get(id).is_some_and(|existing| !existing.running()) {
+            sessions.remove(id);
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<RuntimeSession>> {
@@ -840,6 +861,28 @@ mod tests {
     } else {
         b"printf '\\ntendly_runtime_sentinel\\n'\nexit\n"
     };
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopped_sessions_make_room_and_a_forgotten_one_is_released() {
+        let manager = RuntimeManager::new();
+        for i in 0..140 {
+            let id = format!("runtime-test-full-{i}");
+            let session = manager
+                .start(id.clone(), shell_spec(&["-c", "exit 0"]))
+                .await
+                .unwrap_or_else(|error| panic!("start {i}: {error}"));
+            tokio::time::timeout(Duration::from_secs(5), session.wait())
+                .await
+                .expect("short command exits");
+            if i == 0 {
+                manager.forget(&id);
+                assert!(manager.get(&id).is_none(), "a stopped session is released");
+            }
+        }
+        assert!(manager.sessions.read().unwrap().len() <= 128);
+        manager.shutdown().await;
+    }
 
     #[tokio::test]
     async fn interactive_shell_emits_output_and_exits() {

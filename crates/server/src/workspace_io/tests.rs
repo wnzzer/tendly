@@ -809,7 +809,11 @@ async fn the_git_dir_is_found_on_disk_as_git_finds_it() {
     fs::create_dir_all(repo.path.join("sub/deeper")).unwrap();
     let linked = repo.path.join("linked");
     repo.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
-    for place in [repo.path.clone(), repo.path.join("sub/deeper"), linked.clone()] {
+    for place in [
+        repo.path.clone(),
+        repo.path.join("sub/deeper"),
+        linked.clone(),
+    ] {
         let asked = git_text(&place, &["rev-parse", "--absolute-git-dir"])
             .await
             .unwrap()

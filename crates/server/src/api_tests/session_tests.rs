@@ -566,3 +566,29 @@ async fn creating_a_cross_client_handoff_persists_the_source_history() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn a_deleted_session_leaves_no_event_channel_behind() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = register(&f).await;
+    let (_, scratch) = call(
+        f.app(),
+        "POST",
+        &format!("/api/workspaces/{workspace}/sessions"),
+        json!({"title":"Scratch","provider":"claude_code","ephemeral":true,"endpoint_profile_id":f.endpoint("claude_code")}),
+    )
+    .await;
+    let id: SessionId = scratch["id"].as_str().unwrap().parse().unwrap();
+    // Anything published opens the channel, which then holds its last events.
+    f.state.chats.session_renamed(id);
+    assert!(f.state.chats.holds(id));
+    let (status, _) = call(
+        f.app(),
+        "DELETE",
+        &format!("/api/sessions/{id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!f.state.chats.holds(id), "the channel outlived its session");
+}

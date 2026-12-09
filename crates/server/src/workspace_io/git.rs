@@ -149,7 +149,10 @@ pub(super) fn find_git_dir(root: &Path) -> Option<PathBuf> {
             let text = std::fs::read_to_string(&candidate).ok()?;
             let named = Path::new(text.trim_end().strip_prefix("gitdir: ")?);
             let named = dir.join(named);
-            return named.is_dir().then(|| dunce::canonicalize(&named).ok()).flatten();
+            return named
+                .is_dir()
+                .then(|| dunce::canonicalize(&named).ok())
+                .flatten();
         }
         at = dir.parent();
     }

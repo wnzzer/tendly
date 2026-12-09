@@ -208,6 +208,7 @@ async fn launch(
         && state.chats.stop(id).await.is_ok()
     {
         let _ = db(state, move |store| store.delete_session(id)).await;
+        crate::session_routes::forget_session(state, id);
     }
     let started = started.map_err(|error| error.message)?;
     started["started"]["id"]
