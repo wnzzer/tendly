@@ -101,6 +101,7 @@ const MARKER: &str = "Written by `tendly service install`";
 async fn install(state_dir: &Path, address: SocketAddr) -> Outcome {
     let launch = Launch::current(state_dir)?;
     refuse_hand_written("replace")?;
+    refuse_other_state(state_dir, "replace")?;
     // The service is about to want the port a background gateway holds.
     if let Some(pid) = daemon::stop(state_dir, Duration::from_secs(20))? {
         println!("Stopped the background gateway (pid {pid}); the service takes over");
@@ -129,6 +130,7 @@ async fn uninstall(state_dir: &Path) -> Outcome {
         return Ok(());
     };
     refuse_hand_written("remove")?;
+    refuse_other_state(state_dir, "remove")?;
     unregister()?;
     // On Windows the entry only started a watchdog and an ordinary
     // background gateway; neither outlives the entry.
@@ -163,12 +165,115 @@ pub fn installed() -> Option<String> {
     }
 }
 
-/// Whether `start`, `stop` and `restart` belong to the service manager: it
-/// runs the gateway there, and a gateway it did not start would be fought
-/// over the port. Windows' watchdog keeps an ordinary background gateway up,
-/// so there those commands stay the gateway's own (see `watched`).
-pub fn manages_gateway() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos")) && installed().is_some()
+/// Whether `start`, `stop` and `restart` for `state_dir` belong to the service
+/// manager: it runs that gateway, and a gateway it did not start would be
+/// fought over the port. Windows' watchdog keeps an ordinary background
+/// gateway up, so there those commands stay the gateway's own (see `watched`).
+///
+/// Only the state directory the service was installed for. The service has
+/// one fixed name per user, so answering for any state directory made a
+/// second instance's `tendly start` (another `TENDLY_STATE_DIR`, another
+/// port) run `launchctl kickstart -k` on the installed one: it was killed and
+/// restarted, and every session it ran went with it.
+pub fn manages_gateway(state_dir: &Path) -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        && service_text()
+            .is_some_and(|text| serves(&text, state_dir, default_state_dir().as_deref()))
+}
+
+/// What the service file says, where there is one.
+fn service_text() -> Option<String> {
+    std::fs::read_to_string(service_file()?).ok()
+}
+
+/// Where Tendly keeps its state when nothing says otherwise: what a service
+/// file that names no state directory (one written by hand) runs with.
+fn default_state_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".tendly"))
+}
+
+/// Whether the service file `text` runs the gateway of `state_dir`.
+fn serves(text: &str, state_dir: &Path, default: Option<&Path>) -> bool {
+    let installed = installed_state_dir(text).or_else(|| default.map(Path::to_path_buf));
+    installed.is_some_and(|installed| same_directory(&installed, state_dir))
+}
+
+/// Two names for one directory: `/tmp` and `/private/tmp` on macOS, a
+/// trailing slash, a symlinked home.
+fn same_directory(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    a == b || resolve(a) == resolve(b)
+}
+
+/// The state directory a service file was written for: the launch agent's
+/// `TENDLY_STATE_DIR` entry or the unit's `Environment=` line.
+fn installed_state_dir(text: &str) -> Option<PathBuf> {
+    const PLIST_KEY: &str = "<key>TENDLY_STATE_DIR</key>";
+    if let Some(at) = text.find(PLIST_KEY) {
+        let rest = text[at + PLIST_KEY.len()..].trim_start();
+        let value = rest.strip_prefix("<string>")?;
+        let value = &value[..value.find("</string>")?];
+        return Some(PathBuf::from(unxml(value)));
+    }
+    text.lines().find_map(|line| {
+        let word = line.trim().strip_prefix("Environment=")?;
+        let pair = unsystemd_word(word);
+        pair.strip_prefix("TENDLY_STATE_DIR=").map(PathBuf::from)
+    })
+}
+
+fn unxml(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+/// The inverse of `systemd_word`, for the words it writes.
+fn unsystemd_word(word: &str) -> String {
+    let Some(inner) = word
+        .strip_prefix('"')
+        .and_then(|word| word.strip_suffix('"'))
+    else {
+        return word.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&next)) | ('%', Some(&next @ '%')) | ('$', Some(&next @ '$')) => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Installing or removing the service replaces the one gateway it runs, so
+/// it is refused from any other state directory: a test instance's
+/// `tendly service uninstall` would otherwise stop the real one.
+fn refuse_other_state(state_dir: &Path, verb: &str) -> Outcome {
+    let Some(text) = service_text() else {
+        return Ok(());
+    };
+    let Some(installed) = installed_state_dir(&text) else {
+        return Ok(());
+    };
+    if same_directory(&installed, state_dir) || env::args().any(|argument| argument == "--force") {
+        return Ok(());
+    }
+    Err(format!(
+        "The installed service runs the Tendly in {}, not this one in {}. Leave it, or pass \
+         --force to {verb} it.",
+        installed.display(),
+        state_dir.display()
+    )
+    .into())
 }
 
 /// Whether a watchdog should keep the background gateway up: Windows, with
@@ -561,6 +666,64 @@ mod tests {
         assert!(plist.contains("<key>PATH</key><string>/usr/bin:/a&amp;b</string>"));
         assert!(plist.contains("<dict><key>SuccessfulExit</key><false/></dict>"));
         assert!(plist.contains("<key>Label</key><string>com.wnzzer.tendly</string>"));
+    }
+
+    #[cfg(unix)]
+    fn temporary(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "tendly-service-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn both_service_files_name_the_state_directory_they_were_written_for() {
+        let mut launch = launch();
+        launch.state_dir = PathBuf::from("/home/me/odd & \"dir\" 100%/$x\\y");
+        assert_eq!(
+            installed_state_dir(&launch_agent(&launch)),
+            Some(launch.state_dir.clone())
+        );
+        assert_eq!(
+            installed_state_dir(&systemd_unit(&launch)),
+            Some(launch.state_dir.clone())
+        );
+        assert_eq!(
+            installed_state_dir("[Service]\nExecStart=tendly serve\n"),
+            None
+        );
+    }
+
+    /// INST-KILL: a second instance started from a test state directory ran
+    /// `launchctl kickstart -k` on the installed service and took every
+    /// session of the real gateway down with it.
+    #[cfg(unix)]
+    #[test]
+    fn the_service_answers_only_for_the_state_directory_it_was_installed_for() {
+        let real = temporary("real");
+        let test = temporary("test");
+        let mut launch = launch();
+        launch.state_dir = real.clone();
+        for text in [launch_agent(&launch), systemd_unit(&launch)] {
+            assert!(serves(&text, &real, None));
+            assert!(!serves(&text, &test, None), "{text}");
+            // Not even when the test directory is where a default would point.
+            assert!(!serves(&text, &test, Some(&test)));
+        }
+        // Another name for the same directory is still the same directory.
+        let alias = test.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(serves(&launch_agent(&launch), &alias, None));
+        // A hand-written file that names no state runs the default one.
+        let bare = "[Service]\nExecStart=tendly serve\n";
+        assert!(serves(bare, &real, Some(&real)));
+        assert!(!serves(bare, &test, Some(&real)));
+        assert!(!serves(bare, &real, None));
+        let _ = std::fs::remove_dir_all(real);
+        let _ = std::fs::remove_dir_all(test);
     }
 
     #[test]

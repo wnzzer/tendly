@@ -212,13 +212,15 @@ pub(super) async fn gateway_status(
         (Some(pid), false) => println!("Process {pid} is up but {address} is not answering"),
         // Something else owns the port: reporting "not running" alone would be
         // true and useless when a start is about to fail on the bind.
-        (None, true) => match service::installed() {
-            Some(place) => {
-                println!("Running as a service ({place})\n");
-                print_access(state_dir, address, false).await;
+        (None, true) => {
+            match service::installed().filter(|_| service::manages_gateway(state_dir)) {
+                Some(place) => {
+                    println!("Running as a service ({place})\n");
+                    print_access(state_dir, address, false).await;
+                }
+                None => println!("Not started from this state directory, but {address} answers"),
             }
-            None => println!("Not started from this state directory, but {address} answers"),
-        },
+        }
         (None, false) => println!("Not running"),
     }
     Ok(())
