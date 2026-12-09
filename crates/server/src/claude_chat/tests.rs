@@ -190,7 +190,6 @@ fn claude_reads_flags_inline_or_separate_and_accepts_empty_values() {
 
 fn init(args: &[&str]) -> ChatInit {
     ChatInit {
-        read_only_review: false,
         full_trust: false,
         provider: "claude_code".into(),
         program: "claude".into(),
@@ -198,6 +197,18 @@ fn init(args: &[&str]) -> ChatInit {
         cwd: "/work".into(),
         resume_id: None,
     }
+}
+
+#[test]
+fn a_reviewer_launch_is_not_limited_to_strict_mcp_config() {
+    let launch = claude_launch(&init(&[])).unwrap();
+    assert!(!launch.args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(
+        launch
+            .args
+            .iter()
+            .any(|a| a == "--allow-dangerously-skip-permissions")
+    );
 }
 
 #[test]

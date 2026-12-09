@@ -116,11 +116,7 @@ pub fn claude_launch(init: &ChatInit) -> Result<Launch, String> {
     // Permit switching into the unattended mode later without permitting it
     // now: the client refuses set_permission_mode to bypassPermissions unless
     // it was launched this way, and this flag allows rather than enables.
-    if init.read_only_review {
-        args.push("--strict-mcp-config".into());
-    } else {
-        args.push("--allow-dangerously-skip-permissions".into());
-    }
+    args.push("--allow-dangerously-skip-permissions".into());
     if init.full_trust {
         args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
     }

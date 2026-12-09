@@ -57,11 +57,10 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         )));
     }
     let spec = crate::launch::prepare(state, session).await?;
-    let role = db(state, move |store| store.session_role(id)).await?;
     // A ticket's worker or verifier brings its own permission policy: either
     // the unattended launch, or the stricter mode its endpoint chose.
     let policy = crate::preferences::worker_policy(state, session).await?;
-    let init = chat_init(&spec, session, role, policy);
+    let init = chat_init(&spec, session, policy);
     let window = super::restart::window(state, session);
     #[cfg(test)]
     if let Some(script) = &state.chat_fixture {
@@ -92,16 +91,14 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
     Ok(runtime)
 }
 
-/// The job a client starts with: its launch, and what its role makes of the
-/// client's own permissions.
+/// The job a client starts with: its launch and its permission policy. A
+/// reviewer gets the same permissions as a worker on the same client.
 pub(crate) fn chat_init(
     spec: &tendly_runtime::SpawnSpec,
     session: &Session,
-    role: Option<tendly_domain::AgentRole>,
     policy: Option<crate::preferences::WorkerPolicy>,
 ) -> ChatInit {
     ChatInit {
-        read_only_review: role == Some(tendly_domain::AgentRole::Reviewer),
         full_trust: policy == Some(crate::preferences::WorkerPolicy::Trusted),
         #[cfg(test)]
         provider: session.provider.as_str().to_owned(),
@@ -209,7 +206,6 @@ pub(crate) async fn run_adapter<A: ClientAdapter>(
 /// care than trust. Such a session is never moved to a preference.
 async fn pinned_permissions(state: &AppState, session: &Session, init: &ChatInit) -> Result<bool> {
     Ok(init.full_trust
-        || init.read_only_review
         || crate::preferences::worker_policy(state, session)
             .await?
             .is_some())

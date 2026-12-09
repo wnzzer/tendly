@@ -527,12 +527,7 @@ async fn ticket_workers_start_unattended_on_every_client() {
                 "{provider:?} on {mode}"
             );
             let spec = crate::launch::prepare(&f.state, &session).await.unwrap();
-            let init = crate::conversations::chat_init(
-                &spec,
-                &session,
-                Some(tendly_domain::AgentRole::Worker),
-                policy,
-            );
+            let init = crate::conversations::chat_init(&spec, &session, policy);
             assert!(init.full_trust, "{provider:?} on {mode}");
             assert_unattended(&provider, &init);
 
@@ -550,7 +545,7 @@ async fn ticket_workers_start_unattended_on_every_client() {
                 "{provider:?} on {mode}"
             );
             let spec = crate::launch::prepare(&f.state, &plain).await.unwrap();
-            let init = crate::conversations::chat_init(&spec, &plain, None, None);
+            let init = crate::conversations::chat_init(&spec, &plain, None);
             assert!(!init.full_trust, "{provider:?} on {mode}");
         }
     }
@@ -651,12 +646,7 @@ async fn a_workers_stricter_endpoint_keeps_its_mode() {
                 continue;
             }
         };
-        let init = crate::conversations::chat_init(
-            &spec,
-            &session,
-            Some(tendly_domain::AgentRole::Worker),
-            policy,
-        );
+        let init = crate::conversations::chat_init(&spec, &session, policy);
         assert!(!init.full_trust, "{mode}");
         let launch = crate::claude_chat::claude_launch(&init).unwrap();
         let pair: Vec<&str> = kept.splitn(2, ' ').collect();
@@ -836,12 +826,7 @@ async fn an_isolated_worker_on_a_host_account_endpoint_runs_unattended() {
         "a native endpoint does not ask for more care than trust"
     );
     let spec = crate::launch::prepare(&f.state, &session).await.unwrap();
-    let init = crate::conversations::chat_init(
-        &spec,
-        &session,
-        Some(tendly_domain::AgentRole::Worker),
-        policy,
-    );
+    let init = crate::conversations::chat_init(&spec, &session, policy);
     assert!(init.full_trust);
     assert_unattended(&ProviderKind::ClaudeCode, &init);
     let launch = crate::claude_chat::claude_launch(&init).unwrap();
