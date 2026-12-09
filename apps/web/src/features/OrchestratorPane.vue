@@ -350,7 +350,10 @@ async function loadFullViews() {
   });
   fullViews.value = next;
 }
-watch(() => fullNeeded.value.join(","), () => void loadFullViews());
+watch(
+  () => fullNeeded.value.join(","),
+  () => void loadFullViews(),
+);
 const destinations = computed(() => swapDestinations(props.profiles, endpointHolds.value));
 function showTicket(id: string, restart = false) {
   ticketDetailId.value = id;

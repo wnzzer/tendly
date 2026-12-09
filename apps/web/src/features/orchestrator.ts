@@ -591,7 +591,8 @@ export const listRequirements = (brainId: string, brief = false) =>
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}${brief ? "&brief=true" : ""}`,
   ).then(body => body.requirements);
 /** One requirement in full, as its page shows it. */
-export const getRequirement = (id: string) => request<RequirementView>(`${base}/requirements/${encodeURIComponent(id)}`);
+export const getRequirement = (id: string) =>
+  request<RequirementView>(`${base}/requirements/${encodeURIComponent(id)}`);
 /** Tokens by ticket id, over every worker session each has had. */
 export const loadTicketTokens = (brainId: string, since: string) =>
   request<{ tickets: Record<string, TicketTokens> }>(

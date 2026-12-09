@@ -15,14 +15,28 @@ use uuid::Uuid;
 
 fn filler(seed: usize, bytes: usize) -> String {
     let words = [
-        "worker", "ticket", "requirement", "review", "scheduler", "ledger", "verify", "commit",
-        "branch", "server", "panel", "render", "latency", "budget", "endpoint", "report",
+        "worker",
+        "ticket",
+        "requirement",
+        "review",
+        "scheduler",
+        "ledger",
+        "verify",
+        "commit",
+        "branch",
+        "server",
+        "panel",
+        "render",
+        "latency",
+        "budget",
+        "endpoint",
+        "report",
     ];
     let mut text = String::with_capacity(bytes + 16);
     let mut i = seed;
     while text.len() < bytes {
         text.push_str(words[i % words.len()]);
-        text.push(if i % 13 == 0 { '\n' } else { ' ' });
+        text.push(if i.is_multiple_of(13) { '\n' } else { ' ' });
         i = i.wrapping_mul(31).wrapping_add(7);
     }
     text
@@ -41,7 +55,9 @@ fn main() {
     let brain = store
         .create_session(workspace.id, ProviderKind::ClaudeCode, "Super agent")
         .expect("brain");
-    store.set_session_role(brain.id, Some(AgentRole::Brain)).unwrap();
+    store
+        .set_session_role(brain.id, Some(AgentRole::Brain))
+        .unwrap();
     for i in 0..400 {
         let role = if i % 2 == 0 { "user" } else { "assistant" };
         store
@@ -115,9 +131,15 @@ fn main() {
                 continue;
             }
             let worker = store
-                .create_session(workspace.id, ProviderKind::ClaudeCode, &format!("{} worker", ticket.key))
+                .create_session(
+                    workspace.id,
+                    ProviderKind::ClaudeCode,
+                    &format!("{} worker", ticket.key),
+                )
                 .unwrap();
-            store.set_session_role(worker.id, Some(AgentRole::Worker)).unwrap();
+            store
+                .set_session_role(worker.id, Some(AgentRole::Worker))
+                .unwrap();
             store.set_agent_parent(worker.id, brain.id).unwrap();
             ticket.session_id = Some(worker.id);
             store.update_ticket(&ticket).unwrap();
@@ -133,7 +155,12 @@ fn main() {
                 store
                     .add_report(
                         worker.id,
-                        NewReport { state, summary: &summary, detail: Some(&detail), question: None },
+                        NewReport {
+                            state,
+                            summary: &summary,
+                            detail: Some(&detail),
+                            question: None,
+                        },
                     )
                     .unwrap();
             }
@@ -151,9 +178,15 @@ fn main() {
                 .unwrap();
             if n % 2 == 0 {
                 let reviewer = store
-                    .create_session(workspace.id, ProviderKind::Codex, &format!("{} review", ticket.key))
+                    .create_session(
+                        workspace.id,
+                        ProviderKind::Codex,
+                        &format!("{} review", ticket.key),
+                    )
                     .unwrap();
-                store.set_session_role(reviewer.id, Some(AgentRole::Reviewer)).unwrap();
+                store
+                    .set_session_role(reviewer.id, Some(AgentRole::Reviewer))
+                    .unwrap();
                 store.set_agent_parent(reviewer.id, worker.id).unwrap();
             }
         }

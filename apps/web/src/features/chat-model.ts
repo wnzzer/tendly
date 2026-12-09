@@ -564,10 +564,7 @@ export function pruneChatEvents(
     // The model list and the current selection can arrive in separate settings
     // events, so the last of each is kept rather than only the last overall.
     // A turn's cost is history like its reply; only the live context is a control.
-    if (
-      CONTROL_TYPES.has(event.type) &&
-      !(event.type === "usage" && event.turn)
-    ) {
+    if (CONTROL_TYPES.has(event.type) && !(event.type === "usage" && event.turn)) {
       controls.set(event.type === "settings" && event.models?.length ? "settings:models" : event.type, event);
     }
     // A granted one is decided history, not an open request to keep forever.

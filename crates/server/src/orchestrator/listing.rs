@@ -21,17 +21,18 @@ const ROW_TEXT: usize = 200;
 /// Characters kept of an unmet check's output: the badges match its first lines.
 const OUTPUT_TEXT: usize = 600;
 
-pub(super) async fn brief_list(
-    state: &AppState,
-    brain: SessionId,
-) -> Result<Vec<Value>, ApiError> {
+pub(super) async fn brief_list(state: &AppState, brain: SessionId) -> Result<Vec<Value>, ApiError> {
     let (requirements, tickets, targets) = db(state, move |store| {
         let requirements = store.requirements_of(brain)?;
         let mut tickets = Vec::with_capacity(requirements.len());
         for requirement in &requirements {
             tickets.push(store.tickets_of(requirement.id)?);
         }
-        Ok((requirements, tickets, store.integration_review_targets(brain)?))
+        Ok((
+            requirements,
+            tickets,
+            store.integration_review_targets(brain)?,
+        ))
     })
     .await?;
     let mut views = Vec::with_capacity(requirements.len());
@@ -59,8 +60,10 @@ fn over(requirement: &Requirement, tickets: &[Ticket]) -> bool {
     };
     finished
         && tickets.iter().all(|ticket| {
-            matches!(ticket.stage, TicketStage::Delivered | TicketStage::Cancelled)
-                && settle_view(ticket).is_null()
+            matches!(
+                ticket.stage,
+                TicketStage::Delivered | TicketStage::Cancelled
+            ) && settle_view(ticket).is_null()
                 && !ticket.acceptance.iter().any(|condition| {
                     condition.check == AcceptanceCheck::Review
                         && (condition.status == AcceptanceStatus::Running
@@ -167,7 +170,11 @@ pub(super) fn brief(view: &mut Value) {
         brief_conditions(requirement.get_mut("acceptance"));
     }
     let tickets = view.get_mut("tickets").and_then(Value::as_array_mut);
-    for ticket in tickets.into_iter().flatten().filter_map(Value::as_object_mut) {
+    for ticket in tickets
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
         clip(ticket.get_mut("task"), ROW_TEXT);
         brief_conditions(ticket.get_mut("acceptance"));
         for report in ["last_report", "delivery_report"] {
@@ -202,19 +209,34 @@ mod tests {
         brief(&mut view);
         assert_eq!(view["brief"], true);
         let ticket = &view["tickets"][0];
-        assert_eq!(ticket["task"].as_str().unwrap().chars().count(), ROW_TEXT + 1);
+        assert_eq!(
+            ticket["task"].as_str().unwrap().chars().count(),
+            ROW_TEXT + 1
+        );
         assert_eq!(ticket["title"], "T");
         let condition = &ticket["acceptance"][0];
-        assert_eq!(condition["output"].as_str().unwrap().chars().count(), OUTPUT_TEXT + 1);
+        assert_eq!(
+            condition["output"].as_str().unwrap().chars().count(),
+            OUTPUT_TEXT + 1
+        );
         assert_eq!(condition["status"], "failed");
         let mut passed = json!({"requirement": {}, "tickets": [{"acceptance": [{"met": true, "output": long}]}]});
         brief(&mut passed);
-        let output = passed["tickets"][0]["acceptance"][0]["output"].as_str().unwrap();
+        let output = passed["tickets"][0]["acceptance"][0]["output"]
+            .as_str()
+            .unwrap();
         assert_eq!(output.chars().count(), ROW_TEXT + 1);
         assert_eq!(condition["verifier"]["verdict"], "fail");
         assert!(condition["verifier"].get("issues").is_none());
-        assert_eq!(condition["review_retry"]["rounds"][0]["budget"]["timed_out"], true);
-        assert!(condition["review_retry"]["rounds"][0].get("issues").is_none());
+        assert_eq!(
+            condition["review_retry"]["rounds"][0]["budget"]["timed_out"],
+            true
+        );
+        assert!(
+            condition["review_retry"]["rounds"][0]
+                .get("issues")
+                .is_none()
+        );
         assert_eq!(ticket["last_report"]["summary"], "s");
         assert!(ticket["last_report"].get("detail").is_none());
         assert!(ticket["delivery_report"].get("detail").is_none());
@@ -228,7 +250,8 @@ mod tests {
         clip(Some(&mut wide), ROW_TEXT);
         assert!(wide.as_str().unwrap().ends_with('…'));
         // Nothing is added: a missing or null field stays as it was.
-        let mut bare = json!({"requirement": {}, "tickets": [{"acceptance": [{"review_retry": null}]}]});
+        let mut bare =
+            json!({"requirement": {}, "tickets": [{"acceptance": [{"review_retry": null}]}]});
         brief(&mut bare);
         assert_eq!(
             bare,

@@ -563,19 +563,47 @@ async fn the_brief_list_cuts_long_text_and_skips_finished_lookups() {
     let long = "长任务文本 ".repeat(400);
     let mut a = ticket(&f, "A", &[], "external");
     a["task"] = json!(long);
-    let finished = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
-        "action": "plan", "title": "Finished", "tickets": [a, ticket(&f, "B", &[], "code")],
-    })).await);
+    let finished = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan", "title": "Finished", "tickets": [a, ticket(&f, "B", &[], "code")],
+            }),
+        )
+        .await,
+    );
     let finished_id = finished["requirement_id"].as_str().unwrap().to_owned();
-    call(f.app(), "POST", &format!("/api/orchestrator/requirements/{finished_id}/approve"), Value::Null).await;
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{finished_id}/approve"),
+        Value::Null,
+    )
+    .await;
     set_stage(&f, &finished["tickets"][0]["id"], TicketStage::Delivered);
-    let cancelled = agent_call(&f, &token, "tendly_ticket", json!({ "action": "cancel", "requirement_id": finished_id })).await;
+    let cancelled = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "cancel", "requirement_id": finished_id }),
+    )
+    .await;
     assert_eq!(cancelled["isError"], false, "{cancelled}");
     let mut c = ticket(&f, "C", &[], "external");
     c["task"] = json!(long);
-    let draft = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
-        "action": "plan", "title": "Draft", "tickets": [c],
-    })).await);
+    let draft = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan", "title": "Draft", "tickets": [c],
+            }),
+        )
+        .await,
+    );
     let draft_id = draft["requirement_id"].as_str().unwrap().to_owned();
 
     let list = |brief: bool| {
@@ -590,7 +618,12 @@ async fn the_brief_list_cuts_long_text_and_skips_finished_lookups() {
     let (code, brief) = list(true).await;
     assert_eq!(code, StatusCode::OK);
     let views = brief["requirements"].as_array().unwrap();
-    let of = |id: &str| views.iter().find(|view| view["requirement"]["id"] == id).unwrap();
+    let of = |id: &str| {
+        views
+            .iter()
+            .find(|view| view["requirement"]["id"] == id)
+            .unwrap()
+    };
     for view in views {
         assert_eq!(view["brief"], true);
     }
@@ -599,7 +632,11 @@ async fn the_brief_list_cuts_long_text_and_skips_finished_lookups() {
     assert_eq!(done["requirement"]["status"], "cancelled");
     assert_eq!(done["tickets"][0]["stage"], "delivered");
     assert_eq!(done["tickets"][0]["approvals"], json!([]));
-    assert!(done["tickets"][0].get("last_report").is_none(), "{}", done["tickets"][0]);
+    assert!(
+        done["tickets"][0].get("last_report").is_none(),
+        "{}",
+        done["tickets"][0]
+    );
     assert!(done["tickets"][0]["task"].as_str().unwrap().ends_with('…'));
     assert!(done["progress"].is_object());
     // Under way (a draft): the person's view, its task cut.
