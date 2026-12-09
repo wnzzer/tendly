@@ -322,8 +322,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if action == "watchdog" {
         return watchdog::run(&state_dir, address).await;
     }
-    // Installed as a service, the gateway is the service manager's to run.
-    if matches!(action.as_str(), "start" | "stop" | "restart") && service::manages_gateway() {
+    // Installed as a service, the gateway is the service manager's to run --
+    // the gateway of the state directory it was installed for, and no other.
+    if matches!(action.as_str(), "start" | "stop" | "restart")
+        && service::manages_gateway(&state_dir)
+    {
         return service_control(&state_dir, address, &action).await;
     }
     match action.as_str() {

@@ -45,6 +45,30 @@ A reviewer gets `TENDLY_SCRATCH_DIR` (`<state>/scratch/<session>`, which also ho
 
 Worker clients start without the server's `TENDLY_STATE_DIR`, so integration tests that launch a separate Tendly instance can select their own state. The worker's Tendly MCP uses its injected server URL and session credentials.
 
+### Running a test instance beside the real one
+
+A worker that needs a live Tendly (for a smoke test or a UI check) runs it in the foreground with `serve`, with a state directory and a port of its own:
+
+```sh
+state=$(mktemp -d /tmp/tdy-XXXXXX)   # short: pty sockets live under it (100-byte limit)
+env -u TENDLY_HOME -u TENDLY_DB -u TENDLY_ADDR -u TENDLY_TOKEN \
+    -u TENDLY_URL -u TENDLY_AGENT_TOKEN -u TENDLY_SESSION_ID \
+    TENDLY_STATE_DIR="$state" TENDLY_ADDR=127.0.0.1:8796 \
+    TENDLY_WORKSPACE_ROOTS="$state" TENDLY_BROWSE_ROOTS="$state" \
+    RUST_LOG=tendly=info \
+    target/debug/tendly-server serve > "$state/server.out" 2>&1 &
+echo $! > "$state/test.pid"
+# ... and stop exactly that process:
+kill "$(cat "$state/test.pid")"
+```
+
+- **Use `serve`, never `start`, `stop`, `restart`, `service …` or a bare `tendly`** (a bare command is `start`). Up to 0.1.154, when the user had run `tendly service install`, `start`/`stop`/`restart` ignored `TENDLY_STATE_DIR` and `TENDLY_ADDR`. They went to the one per-user service (`launchctl kickstart -k gui/<uid>/com.wnzzer.tendly`, or `systemctl --user … tendly.service`). That restarted the user's real gateway, and every session it ran exited with it, including the worker that typed the command. The service now answers only for the state directory it was installed for, and `service install`/`uninstall` refuse to act for another state directory without `--force`. Even so, `serve` with an explicit pid stays the safe pattern, because an older installed binary still has the old behaviour.
+- **Pick a fresh state directory** every time. The database, lock, token, `pty/` sockets, logs and scratch directories all live under it, so nothing is shared with `~/.tendly`. Do not point `TENDLY_DB` elsewhere.
+- **Pick a free port that is not the user's**: not 28789 (the installed gateway) and not 8787/8788 (development). Leave `--lan` and `--tailscale` off: `--tailscale` publishes through the machine's single `tailscale serve`.
+- **Clear the inherited `TENDLY_*` variables** listed above. A worker has `TENDLY_URL`, `TENDLY_AGENT_TOKEN` and `TENDLY_SESSION_ID` for its own MCP connection, which belong to the real gateway. A shell may also carry `TENDLY_HOME`, `TENDLY_DB`, `TENDLY_ADDR` or `TENDLY_TOKEN`, and any of these would mix the test instance with the real one.
+- **Stop it by pid**, never with `pkill`/`killall tendly…`: the real gateway, its `pty-host` processes and other workers' instances match the same names.
+- For a client the test does not need for real, use a stand-in binary (`TENDLY_PI_BIN`, `TENDLY_CLAUDE_BIN`, `TENDLY_CODEX_BIN`) so no real account or quota is touched.
+
 ## Verify
 
 ```sh
