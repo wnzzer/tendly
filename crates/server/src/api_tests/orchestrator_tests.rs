@@ -33,7 +33,7 @@ async fn brain_with_token(f: &Fixture) -> (Session, String) {
     (brain, token)
 }
 
-fn ticket(f: &Fixture, key: &str, depends_on: &[&str], deliverable: &str) -> Value {
+pub(super) fn ticket(f: &Fixture, key: &str, depends_on: &[&str], deliverable: &str) -> Value {
     json!({ "key": key, "title": format!("Ticket {key}"), "task": "Do it", "provider": "codex",
             "endpoint_id": f.endpoint("codex"), "deliverable": deliverable, "depends_on": depends_on })
 }
@@ -1659,7 +1659,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
 
 /// A running Codex brain whose workers start on the first Codex endpoint,
 /// with a second Codex endpoint to move them to.
-async fn stall_fixture() -> (Fixture, Uuid, String, Value, Value) {
+pub(super) async fn stall_fixture() -> (Fixture, Uuid, String, Value, Value) {
     use super::conversation_tests::{chat_fixture, codex_profile, new_chat};
     let f = chat_fixture();
     let first = codex_profile(&f).await;
@@ -1696,7 +1696,11 @@ async fn stall_fixture() -> (Fixture, Uuid, String, Value, Value) {
 }
 
 /// Plan and approve one requirement; its id and its tickets' ids by key.
-async fn approved(f: &Fixture, token: &str, tickets: Value) -> (String, HashMap<String, String>) {
+pub(super) async fn approved(
+    f: &Fixture,
+    token: &str,
+    tickets: Value,
+) -> (String, HashMap<String, String>) {
     let planned = tool_text(
         &agent_call(
             f,
@@ -2432,7 +2436,7 @@ async fn wait_for_message_delivery(f: &Fixture, message: Uuid) {
     .unwrap_or_else(|_| panic!("message {message} is delivered"));
 }
 
-async fn set_brain_window(f: &Fixture, ms: u64) {
+pub(super) async fn set_brain_window(f: &Fixture, ms: u64) {
     let (code, result) = call(
         f.app(),
         "PUT",
@@ -2466,7 +2470,7 @@ async fn inbox_fixture() -> (Fixture, Uuid, Vec<String>) {
     (f, brain, tokens)
 }
 
-async fn inbox_report(f: &Fixture, token: &str, state: &str, summary: &str) {
+pub(super) async fn inbox_report(f: &Fixture, token: &str, state: &str, summary: &str) {
     let report = agent_call(
         f,
         token,
@@ -2477,7 +2481,7 @@ async fn inbox_report(f: &Fixture, token: &str, state: &str, summary: &str) {
     assert_eq!(report["isError"], false, "{report}");
 }
 
-fn inbox_messages(f: &Fixture, brain: Uuid) -> Vec<String> {
+pub(super) fn inbox_messages(f: &Fixture, brain: Uuid) -> Vec<String> {
     f.state
         .store
         .conversation(brain)

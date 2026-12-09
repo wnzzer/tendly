@@ -683,6 +683,82 @@ impl Store {
     pub fn mark_reports_delivered(&self, brain: SessionId, report: i64) -> Result<()> {
         advance_reports(&self.connection.lock().expect("sqlite lock"), brain, report)
     }
+
+    /// Move what `from` still owns to the brain `to`, in one transaction:
+    /// every requirement not done or cancelled (and so its tickets, their
+    /// workers and reports), the sessions it started, and its delivery
+    /// cursor, so `to` is told only what `from` was not. `from` is marked
+    /// superseded by `to`. Finished requirements stay with `from` as its
+    /// history. Returns the requirements moved.
+    pub fn hand_off_brain(&self, from: SessionId, to: SessionId) -> Result<Vec<RequirementId>> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let (from_text, to_text) = (from.to_string(), to.to_string());
+        let moved: Vec<RequirementId> = {
+            let mut statement = tx.prepare(
+                "UPDATE requirements SET brain_session_id=?2, updated_at=?3
+                 WHERE brain_session_id=?1 AND status NOT IN ('done','cancelled')
+                 RETURNING id",
+            )?;
+            statement
+                .query_map(
+                    params![from_text, to_text, Utc::now().to_rfc3339()],
+                    |row| uuid(row.get(0)?),
+                )?
+                .collect::<Result<_>>()?
+        };
+        for id in &moved {
+            tx.execute(
+                "UPDATE orchestration_objects SET parent_ref=?2 WHERE ref=?1",
+                params![format!("requirement:{id}"), format!("session:{to_text}")],
+            )?;
+        }
+        tx.execute(
+            "UPDATE agent_children SET parent_session_id=?2 WHERE parent_session_id=?1",
+            params![from_text, to_text],
+        )?;
+        let cursor: Option<i64> = tx
+            .query_row(
+                "SELECT delivered_report_id FROM brain_deliveries WHERE brain_session_id=?1",
+                [&from_text],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(cursor) = cursor {
+            advance_reports(&tx, to, cursor)?;
+        }
+        tx.execute(
+            "UPDATE orchestration_objects SET superseded_by=?2 WHERE ref=?1",
+            params![format!("session:{from_text}"), format!("session:{to_text}")],
+        )?;
+        tx.execute(
+            "UPDATE orchestration_objects SET replaces=?2 WHERE ref=?1",
+            params![format!("session:{to_text}"), format!("session:{from_text}")],
+        )?;
+        tx.commit()?;
+        Ok(moved)
+    }
+
+    /// The brain `brain` was handed off to, and the one it took over from.
+    pub fn brain_handoff_links(
+        &self,
+        brain: SessionId,
+    ) -> Result<(Option<SessionId>, Option<SessionId>)> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let row: Option<(Option<String>, Option<String>)> = connection
+            .query_row(
+                "SELECT superseded_by, replaces FROM orchestration_objects WHERE ref=?1",
+                [format!("session:{brain}")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let session = |value: Option<String>| {
+            value
+                .and_then(|value| value.strip_prefix("session:").map(str::to_owned))
+                .and_then(|id| id.parse().ok())
+        };
+        Ok(row.map_or((None, None), |(to, from)| (session(to), session(from))))
+    }
 }
 
 pub(super) fn advance_reports(

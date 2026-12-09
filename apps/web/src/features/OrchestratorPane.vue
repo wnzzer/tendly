@@ -889,6 +889,10 @@ provide(ORCHESTRATOR_CHAT, {
   profiles: computed(() => props.profiles),
   showTicket,
   editRisk: ticket => openRiskAction({ kind: "edit", ticket }),
+  openBrain: session => {
+    emit("changed");
+    emit("brainCreated", session);
+  },
   approve: id => void act(`approve:${id}`, () => approveRequirement(id)),
   openTicket: id => {
     const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);

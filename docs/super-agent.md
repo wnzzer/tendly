@@ -26,7 +26,7 @@
 | --- | --- |
 | 执行会话权限 | 执行者在自己的 worktree 里用 `trusted`（已实现：启动时切到不询问模式），不隔离的执行者按你的默认设置；大脑保持各自的权限模式。Pi 本来就不问。 |
 | 大脑默认客户端 | Claude Code；四家都可以选。 |
-| 几个超级 agent | 任意多个，各有名字、一段对话和自己的需求与工单；槽位全局共用。超级 agent 不换客户端：要用另一家，就新建一个超级 agent。 |
+| 几个超级 agent | 任意多个，各有名字、一段对话和自己的需求与工单；槽位全局共用。超级 agent 不原地换客户端；要换到另一家，用「转到其他客户端…」交接给一个新的超级 agent（见「交接到其他客户端」）。 |
 | 选端点 | 没有默认端点。新建超级 agent 必须明确选一个可用端点（预选这个客户端上次用过且仍可用的；不可用的置灰写原因）。大脑给每张工单写 `endpoint_id`（缺了 `tendly_ticket` 拒绝），按 `tendly_list endpoints` 里的 `usable`、余额和额度选；读数过期先刷新。派发时可按额度、并发及近期故障改派备选端点。所有候选都不可用时，工单留在队列并显示原因。见 [端点配置](endpoint-profiles.md)。 |
 | 没汇报 | 一轮正常结束却没 `tendly_report`：提醒一次，并把它的最后一条回复附在提醒里；提醒后的下一轮仍不汇报（或提醒送不出去、工具根本不可用，如 Gemini 缺 tendly 工具），工单标为受阻 `stall.kind = unreported`（「已空闲但未汇报」），写一条 `blocked` 汇报唤醒大脑，详情里是 worker 的最后回复。大脑用 `tendly_ticket adopt_report`、用户点行上的「采纳为交付汇报」，都会把这条回复记成 worker 的 `ready` 汇报，之后走复审和交付；也可以发消息让它补报，或重启工单。两个阶段之间，工单行显示灰字"空闲·未汇报"，不同于运行中（已实现）。 |
 | 复审员没交结论 | 复审员一轮正常结束、本轮复审仍是“复审中”且没有 `tendly_verdict`：提醒一次（附它的最后回复）；提醒的那一轮仍无结论（或提醒送不出去），这次复审按失败记录，原因写“复审员未提交结论”，沿用复审的退避与换端点重试，再由新复审员复审，不会一直挂在“Under review by the verifier”（已实现）。 |
@@ -53,6 +53,20 @@
 大脑忙时到达的事件积在收件箱，回合结束后合成一条消息。大脑空闲时，从首条决策事件开始计时，短窗口内的事件合成一条。窗口默认 **5 秒**，可以用 `GET /api/orchestrator/settings` 读取现有设置，再用 `PUT /api/orchestrator/settings` 写回并设置 `brain_window_ms`（0 到 60000，0 表示空闲时立即投递）。同一窗口里不同工单的决策事件合并成一次唤醒；没有决策事件时，progress 再新也不会叫醒大脑。原生审批通知可提前送出已积累的一批。停止或归档的大脑等人重新打开后再收到汇报。
 
 换端点或客户端重启时，旧 worker 的会话和它已写入账本、但还没投递的汇报都保留。这些汇报仍会送到大脑，并注明“来自已被替换的 worker”，避免大脑把旧状态当成当前 worker 的话。投递游标也落在账本里，进程重启后从游标继续：已记下的汇报不会重发，游标之后的汇报不会丢。完整汇报仍可在工单详情中查看。
+
+## 交接到其他客户端
+
+超级 agent 不原地换客户端（0.1.153 去掉了原地切换）。要换到另一家，就把它**交接**给一个新的超级 agent：输入框端点 chip 菜单里的「转到其他客户端…」列出其他客户端的端点，确认后：
+
+- 在目标客户端和端点上新建一个 brain 会话（新的大脑目录），原会话的对话复制进来；最近的对话原文（最多 64 KiB，与换端点相同的 carried transcript）随第一条消息发出。第一条消息写明交接来源，并列出接手的需求和工单（最多 12 KiB）。
+- 原 brain 名下所有**未完成**（不是 done/cancelled）的需求移到新 brain：`requirements.brain_session_id` 和 `orchestration_objects` 的父引用一起改，工单、worker、汇报都跟着需求走；原 brain 用 `tendly_spawn` 起的会话（`agent_children`）也移过去。汇报游标 `brain_deliveries` 复制给新 brain，已经告诉过原 brain 的汇报不会重发，之后的汇报和收件箱只发给新 brain。已结束的需求留在原 brain，作为历史。备忘是全局或工作区级的，不归某个 brain，不用迁移。
+- 原 brain 停止，对话末尾记一条 `handed_off`，`orchestration_objects` 里标记 `superseded_by` 指向新 brain（新 brain 的 `replaces` 指回来）；不删除、不归档。界面上显示「这个超级 agent 已交接」，并可以打开新的超级 agent。
+- 原 brain 正在跑一轮时不打断：交接排进 restart 的同一个队列，这一轮结束后执行；排队期间可以取消。排队时发给原 brain 的消息，交接后转给新 brain。
+- 不能交接给同一个客户端（同一客户端换端点仍用端点菜单），也不能交接给 terminal；已经交接过的 brain 不能再交接。
+
+大脑也可以自己发起：`tendly_session` `{action:"handoff", provider, endpoint_id, model?}`。Tendly 先在窗口里请人确认，确认后等这一轮结束再交接。
+
+接口：`POST /api/orchestrator/brains/:id/handoff {provider,endpoint_profile_id,model?,title?}` 返回 `{handoff:"done",session}` 或 `{handoff:"queued",to,message}`；`GET` 同一路径返回 `{handed_off_to,taken_over_from,pending}`。`GET /api/sessions/:id/restart` 也带 `handoff_pending`。
 
 ## 跨工作区派工
 

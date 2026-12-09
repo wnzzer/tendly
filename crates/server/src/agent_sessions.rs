@@ -80,10 +80,13 @@ pub fn tools() -> Vec<Value> {
         ),
         crate::agent::tool(
             "tendly_session",
-            "Follow the sessions you started (list, result, wait until its turn ends, message it), or manage your own session (rename, keep). Result and wait return a bounded last_reply by default. Set full_reply: true to read it in full. For a local ticket, pass its ticket id to result, wait or message to target its current worker. You cannot read sessions you did not start. restart ends a session's client and starts it again on its endpoint's current configuration (environment, proxy, context window; its model and depth stay), continuing the same conversation: a session you started or a ticket's worker (id), or your own session (no id). By default it waits for the session's turn to end; immediate cuts that turn. Your own session always restarts after your current turn ends, and then gets a short notice to carry on.",
+            "Follow the sessions you started (list, result, wait until its turn ends, message it), or manage your own session (rename, keep). Result and wait return a bounded last_reply by default. Set full_reply: true to read it in full. For a local ticket, pass its ticket id to result, wait or message to target its current worker. You cannot read sessions you did not start. restart ends a session's client and starts it again on its endpoint's current configuration (environment, proxy, context window; its model and depth stay), continuing the same conversation: a session you started or a ticket's worker (id), or your own session (no id). By default it waits for the session's turn to end; immediate cuts that turn. Your own session always restarts after your current turn ends, and then gets a short notice to carry on. handoff (super agent only) moves you to another client: a new super agent starts on provider and endpoint_id, takes over your open requirements, tickets and inbox, and gets your recent conversation; you stop after this turn. The person confirms it in the Tendly window.",
             object(
                 json!({
-                    "action": { "type": "string", "enum": ["list", "result", "wait", "message", "rename", "keep", "restart"] },
+                    "action": { "type": "string", "enum": ["list", "result", "wait", "message", "rename", "keep", "restart", "handoff"] },
+                    "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "For handoff: the client to move to (another one than yours)." },
+                    "endpoint_id": { "type": "string", "description": "For handoff: a usable endpoint of that client, from tendly_list endpoints." },
+                    "model": { "type": "string", "description": "For handoff: optional model." },
                     "id": { "type": "string", "description": "A session you started or a local ticket you own, for result, wait, message and restart. Leave it out of restart to restart your own session." },
                     "immediate": { "type": "boolean", "description": "For restart of a session you started: restart now, cutting its current turn. Default false: after the turn ends. Not for your own session." },
                     "full_reply": { "type": "boolean", "description": "For result or wait: return the entire last_reply." },
@@ -775,8 +778,9 @@ pub async fn session(
             Ok(json!({ "kept": true }))
         }
         Some("restart") => restart(state, &me, arguments).await,
+        Some("handoff") => handoff(state, caller, &me, arguments).await,
         _ => Err(ApiError::bad(
-            "action must be list, result, wait, message, rename, keep or restart",
+            "action must be list, result, wait, message, rename, keep, restart or handoff",
         )),
     }
 }
@@ -1071,4 +1075,69 @@ pub async fn usage(state: &AppState, caller: Caller) -> Result<Value, ApiError> 
     let mut quota = crate::accounts::quota_summary(&account);
     quota["known"] = json!(true);
     Ok(quota)
+}
+
+/// `handoff`: the super agent asks to move itself to another client. The
+/// person confirms; the handoff then waits for this turn to end.
+async fn handoff(
+    state: &AppState,
+    caller: Caller,
+    me: &Session,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
+    if crate::agent_roles::role_of(state, caller).await? != Some(tendly_domain::AgentRole::Brain) {
+        return Err(ApiError::bad("Only a super agent can hand itself off"));
+    }
+    let provider: ProviderKind = serde_json::from_value(
+        arguments
+            .get("provider")
+            .cloned()
+            .ok_or_else(|| ApiError::bad("provider is required"))?,
+    )
+    .map_err(|_| ApiError::bad("provider is not a known client"))?;
+    let endpoint_profile_id: uuid::Uuid = text(arguments, "endpoint_id")
+        .ok_or_else(|| ApiError::bad("endpoint_id is required"))?
+        .parse()
+        .map_err(|_| ApiError::bad("endpoint_id is not an endpoint id"))?;
+    let model = text(arguments, "model")
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty());
+    let profile = db(state, move |s| s.get_endpoint_profile(endpoint_profile_id))
+        .await?
+        .ok_or_else(|| ApiError::bad(format!("No endpoint profile {endpoint_profile_id}")))?;
+    let mut rows = vec![
+        ("From", format!("{} · {}", me.provider.label(), me.title)),
+        ("To", format!("{} · {}", provider.label(), profile.name)),
+    ];
+    if let Some(model) = &model {
+        rows.push(("Model", model.clone()));
+    }
+    let answer = state
+        .activity
+        .ask(
+            who(state, caller).await,
+            "Hand this super agent off to {client}",
+            json!({ "client": provider.label() }),
+            rows,
+            vec!["A new super agent takes over its open requirements, tickets and inbox, with its recent conversation. This one stops after its current turn and stays, marked handed off."],
+            None,
+        )
+        .await?;
+    if !matches!(answer, Answer::Approved { .. }) {
+        return Err(ApiError::conflict(
+            "The person declined. Nothing was handed off.",
+        ));
+    }
+    crate::brain_handoff::request(
+        state,
+        me.id,
+        crate::brain_handoff::Plan {
+            provider,
+            endpoint_profile_id,
+            model,
+            title: None,
+        },
+        crate::conversations::RestartRequester::Itself,
+    )
+    .await
 }

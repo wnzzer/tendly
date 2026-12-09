@@ -28,7 +28,7 @@ const props = defineProps<{
   /** How the session's endpoint is named, for one no longer in the list. */
   name: string;
   handoffs: HandoffChoice[];
-  /** The clients move this very session (a super agent) instead of opening a new one. */
+  /** A super agent: another client means handing it off to a new super agent. */
   inPlace?: boolean;
   /** The phone's card layout, rather than the chip's menu. */
   card?: boolean;
@@ -91,10 +91,12 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
     ><button v-if="unlisted" type="button" class="selected" disabled>{{ name }}</button
     ><template v-if="handoffs.length"
       ><p class="chat-menu-section">
-        {{ t("Switch to another client")
+        {{ t(inPlace ? "Hand off to another client…" : "Switch to another client")
         }}<small>{{
           inPlace
-            ? t("Keeps this session, its tickets and queued reports; a new native conversation starts in the client.")
+            ? t(
+                "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.",
+              )
             : t("Opens a new session with this conversation in its message box; this one stays as it is.")
         }}</small>
       </p>
@@ -150,13 +152,17 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
     </nav>
     <details v-if="handoffs.length" class="chat-card-handoff">
       <summary>
-        <Icon name="sync" :size="14" /><span>{{ t("Switch to another client") }}</span
+        <Icon name="sync" :size="14" /><span>{{
+          t(inPlace ? "Hand off to another client…" : "Switch to another client")
+        }}</span
         ><Icon name="chevron" :size="12" class="chat-card-handoff-caret" />
       </summary>
       <p>
         {{
           inPlace
-            ? t("Keeps this session, its tickets and queued reports; a new native conversation starts in the client.")
+            ? t(
+                "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.",
+              )
             : t("Opens a new session with this conversation in its message box; this one stays as it is.")
         }}
       </p>

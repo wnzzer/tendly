@@ -5733,32 +5733,64 @@ async fn create_brain(
     State(state): State<AppState>,
     Json(input): Json<BrainInput>,
 ) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
-    if crate::adapters::adapter(input.provider).is_none() {
+    let session = new_brain(
+        &state,
+        input.provider,
+        input.endpoint_profile_id,
+        None,
+        input.title,
+        None,
+    )
+    .await?;
+    if let Some(endpoint) = session.endpoint_profile_id {
+        crate::preferences::remember_endpoint(&state, input.provider, endpoint).await;
+    }
+    Ok((axum::http::StatusCode::CREATED, Json(json!(session))))
+}
+
+/// Create a brain session on `provider` and a usable endpoint, in a new
+/// neutral directory. `handoff_source` copies that session's conversation in,
+/// to be carried with the first message (a handoff between clients).
+pub(crate) async fn new_brain(
+    state: &AppState,
+    provider: ProviderKind,
+    endpoint_profile_id: Option<Uuid>,
+    model: Option<String>,
+    title: Option<String>,
+    handoff_source: Option<SessionId>,
+) -> Result<Session, ApiError> {
+    if crate::adapters::adapter(provider).is_none() {
         return Err(ApiError::bad(format!(
             "{} cannot be the brain: only an agent client can.",
-            input.provider.label(),
+            provider.label(),
         )));
     }
     // Named, and usable now: there is no default endpoint to fall back on.
     let endpoint =
-        crate::endpoint_usability::require(&state, input.endpoint_profile_id, input.provider, None)
+        crate::endpoint_usability::require(state, endpoint_profile_id, provider, model.as_deref())
             .await?
             .id;
-    let title = input
-        .title
+    let title = title
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .unwrap_or("Super agent")
         .to_owned();
-    let create: crate::CreateSession = serde_json::from_value(json!({
+    let mut create = json!({
         "interaction_mode": "structured",
-        "provider": input.provider,
+        "provider": provider,
         "title": title,
         "endpoint_profile_id": endpoint,
         "ephemeral": false,
-    }))
-    .map_err(|error| ApiError::bad(error.to_string()))?;
+    });
+    if let Some(model) = model {
+        create["model"] = json!(model);
+    }
+    if let Some(source) = handoff_source {
+        create["handoff_source_id"] = json!(source);
+    }
+    let create: crate::CreateSession =
+        serde_json::from_value(create).map_err(|error| ApiError::bad(error.to_string()))?;
     let directory = state
         .state_dir
         .join("brains")
@@ -5770,17 +5802,13 @@ async fn create_brain(
         .to_str()
         .ok_or_else(|| ApiError::internal("Invalid brain directory"))?
         .to_owned();
-    let backing = db(&state, move |store| {
-        store.create_brain_directory(&directory)
-    })
-    .await?;
+    let backing = db(state, move |store| store.create_brain_directory(&directory)).await?;
     let (_, Json(session)) =
         crate::create_session(State(state.clone()), Path(backing.id), Json(create)).await?;
     let id = session.id;
-    db(&state, move |store| {
+    db(state, move |store| {
         store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))
     })
     .await?;
-    crate::preferences::remember_endpoint(&state, input.provider, endpoint).await;
-    Ok((axum::http::StatusCode::CREATED, Json(json!(session))))
+    Ok(session)
 }

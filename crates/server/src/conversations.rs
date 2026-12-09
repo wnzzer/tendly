@@ -38,6 +38,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 mod agent_queue;
 mod commands;
 mod events;
+pub(crate) mod handoff;
 mod history;
 mod restart;
 pub(crate) mod routing;
@@ -516,6 +517,7 @@ pub fn routes() -> Router<AppState> {
         .merge(commands::routes())
         .merge(socket::routes())
         .merge(restart::routes())
+        .merge(handoff::routes())
 }
 
 #[cfg(test)]

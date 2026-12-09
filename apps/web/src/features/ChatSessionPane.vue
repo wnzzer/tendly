@@ -109,6 +109,13 @@ import { approvalChoices, submitApproval, type ApprovalDecision } from "./chat-a
 import { applyCommand, matchCommands, moveHighlight, slashQuery, unsupportedCommand } from "./slash-commands";
 import { MarkdownContent } from "./MarkdownContent";
 import { handoffArrivals, handoffChoices as handoffChoicesFor, handoffTitle, type HandoffChoice } from "./handoff";
+import {
+  canHandOff,
+  cancelBrainHandoff,
+  handBrainOff,
+  loadBrainHandoff,
+  type BrainHandoffStatus,
+} from "./brain-handoff";
 import { messageQueue, queuedContent, type QueuedMessage } from "./message-queue";
 import { lastChatSeq } from "./chat-model";
 import { attachedImagePaths } from "./markdown-model";
@@ -1204,11 +1211,40 @@ function useStarter(prompt: string) {
 /** Who wrote a reply: this session's client, or the one a carried-over reply came from. */
 const authorOf = (item: { provider?: string }) => (item.provider ?? props.session.provider) as ProviderKind;
 // An ordinary session carries its conversation to a new session on another
-// client. A super agent stays on its client: its tickets and queued reports
-// belong to it, so another client means another super agent.
+// client. A super agent stays on its client; handing it off starts a new
+// super agent there, which takes over its open work (brain-handoff.ts).
+const brainHandoff = ref<BrainHandoffStatus>();
+async function refreshBrainHandoff() {
+  if (!orchestrator || isPreview.value) return;
+  const id = props.session.id;
+  try {
+    const status = await loadBrainHandoff(id);
+    if (props.session.id === id) brainHandoff.value = status;
+  } catch {
+    // An older server has no handoff: the menu then offers none.
+    if (props.session.id === id) brainHandoff.value = undefined;
+  }
+}
 const handoffChoices = computed(() =>
-  orchestrator ? [] : handoffChoicesFor(props.session.provider, endpointMenuProfiles.value ?? props.profiles, t),
+  orchestrator && (!brainHandoff.value || !canHandOff(brainHandoff.value))
+    ? []
+    : handoffChoicesFor(props.session.provider, endpointMenuProfiles.value ?? props.profiles, t),
 );
+async function openSuccessor() {
+  const id = brainHandoff.value?.handed_off_to;
+  if (!id) return;
+  await runAction(async () => {
+    const successor = await request<Session>(sessionPath(id));
+    if (orchestrator?.openBrain) orchestrator.openBrain(successor);
+    else emit("openSession", successor);
+  });
+}
+async function cancelPendingHandoff() {
+  await runAction(async () => {
+    await cancelBrainHandoff(props.session.id);
+    await refreshBrainHandoff();
+  });
+}
 const handoffTarget = ref<HandoffChoice>();
 function pickHandoff(choice: HandoffChoice) {
   endpointMenu.value?.close(true);
@@ -1219,6 +1255,18 @@ async function confirmHandoff() {
   const choice = handoffTarget.value,
     source = props.session;
   if (!choice || actionBusy.value) return;
+  if (orchestrator) {
+    await runAction(async () => {
+      const result = await handBrainOff(source.id, choice);
+      handoffTarget.value = undefined;
+      emit("changed");
+      if (result.handoff === "done") {
+        await refreshBrainHandoff();
+        orchestrator.openBrain?.(result.session);
+      } else await refreshBrainHandoff();
+    });
+    return;
+  }
   await runAction(async () => {
     const created = await request<Session>(
       `${workspacePath(choice.workspaceId ?? source.workspace_id)}/sessions`,
@@ -1623,6 +1671,8 @@ watch(
     wakeAttempted = "";
     launchFallback.value = "";
     handoffTarget.value = undefined;
+    brainHandoff.value = undefined;
+    void refreshBrainHandoff();
     mode.value = undefined;
     events.value = [];
     older.value = undefined;
@@ -1643,6 +1693,10 @@ watch(
   },
 );
 // What this view shows is kept for when it is shown again (conversation-cache.ts).
+// A handoff waiting for the turn happens when it ends.
+watch(running, () => {
+  if (brainHandoff.value?.pending) void refreshBrainHandoff();
+});
 watch([events, mode, running, truncated, older], () => {
   if (!isPreview.value)
     conversationCache.remember(props.session.id, {
@@ -3276,7 +3330,53 @@ function keydown(event: KeyboardEvent) {
             </button>
           </div>
         </div>
-        <div v-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
+        <div v-if="orchestrator && brainHandoff?.handed_off_to" class="chat-endpoint-confirm chat-brain-handed-off">
+          <strong>{{ t("This super agent was handed off") }}</strong>
+          <p>
+            {{
+              t(
+                "Its open requirements, tickets and inbox moved to the new super agent. This conversation is kept as it was.",
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="openSuccessor">
+              {{ t("Open the new super agent") }}
+            </button>
+          </div>
+        </div>
+        <div v-else-if="orchestrator && brainHandoff?.pending" class="chat-endpoint-confirm chat-brain-handed-off">
+          <strong>{{
+            t("Hands off to {provider} when this turn ends", {
+              provider: providerLabel(brainHandoff.pending.provider),
+            })
+          }}</strong>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="cancelPendingHandoff">
+              {{ t("Cancel handoff") }}
+            </button>
+          </div>
+        </div>
+        <div v-if="handoffTarget && orchestrator" class="chat-endpoint-confirm chat-handoff-confirm">
+          <strong>{{
+            t("Hand this super agent off to {provider}?", { provider: providerLabel(handoffTarget.provider) })
+          }}</strong>
+          <p>
+            {{
+              t(
+                "A new super agent on {provider} · {endpoint} takes over the open requirements, tickets and inbox, with the recent conversation. This one stops, marked handed off; a turn in progress is finished first.",
+                { provider: providerLabel(handoffTarget.provider), endpoint: handoffTarget.name },
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="confirmHandoff">
+              {{ t("Hand off") }}</button><button type="button" @click="handoffTarget = undefined">
+              {{ t("Cancel") }}
+            </button>
+          </div>
+        </div>
+        <div v-else-if="handoffTarget" class="chat-endpoint-confirm chat-handoff-confirm">
           <strong>{{
             t("Continue this conversation in {provider}?", { provider: providerLabel(handoffTarget.provider) })
           }}</strong>

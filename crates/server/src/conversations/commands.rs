@@ -312,6 +312,26 @@ pub(super) async fn send_locked(
     let Some(flushed) = restart::flush_locked(state, session.id, carries).await else {
         return send_now_locked(state, session, input, start_if_stopped, None).await;
     };
+    if let Some(to) = flushed.handed_off_to {
+        // The super agent moved to another client while this message waited
+        // for its turn: the brain that now owns the work gets it.
+        // It is busy with the first message the handoff sent, most likely:
+        // then the message waits in its queue for that turn to end.
+        if state
+            .chats
+            .get(to)
+            .is_some_and(|r| r.running() && !r.idle())
+        {
+            agent_queue::enqueue_locked(state, to, input.content, true, None).await?;
+            return Ok(accepted(None, false));
+        }
+        let successor = session_record(state, to).await?;
+        let input = MessageInput {
+            configuration_revision: None,
+            ..input
+        };
+        return send_now_locked(state, &successor, input, true, None).await;
+    }
     let restarted = session_record(state, session.id).await?;
     let result = send_now_locked(
         state,

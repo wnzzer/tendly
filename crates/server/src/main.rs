@@ -23,6 +23,7 @@ mod cli;
 mod clients;
 mod codex_chat;
 mod conversations;
+use conversations::handoff as brain_handoff;
 mod daemon;
 mod directories;
 mod embedded;
