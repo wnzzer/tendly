@@ -171,11 +171,23 @@ async fn a_handoff_moves_open_work_and_the_inbox_to_a_new_brain_with_the_context
     );
     let echoed = events_of(&f, successor, "message")
         .into_iter()
+        .rev()
         .filter_map(|e| e["text"].as_str().map(str::to_owned))
+        // The last one is the new client's; the copied conversation holds
+        // the old client's echo too.
         .find(|text| text.starts_with("echo: "))
         .expect("the client was sent the carried conversation");
     assert!(echoed.contains("PINEAPPLE"), "{echoed}");
     assert!(echoed.contains("You take over"), "{echoed}");
+
+    // The cursor came along: what the old brain was told waits for no one.
+    assert!(
+        f.state
+            .store
+            .pending_reports(successor, 10)
+            .unwrap()
+            .is_empty()
+    );
 
     // From now on a worker's report reaches the new brain, and only it.
     inbox_report(&f, &workers[0], "ready", "Ready after the handoff").await;
@@ -190,11 +202,9 @@ async fn a_handoff_moves_open_work_and_the_inbox_to_a_new_brain_with_the_context
     })
     .await
     .expect("the new brain is told");
+    // Once: in the conversation copied over, not delivered again.
     let told = inbox_messages(&f, successor).join("\n");
-    assert!(
-        !told.contains("Told the old brain"),
-        "not told twice: {told}"
-    );
+    assert_eq!(told.matches("Told the old brain").count(), 1, "{told}");
     assert_eq!(
         inbox_messages(&f, brain).len(),
         1,
