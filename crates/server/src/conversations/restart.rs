@@ -58,21 +58,57 @@ impl Requester {
     }
 }
 
-/// A restart waiting for its session's turn to end.
-#[derive(Debug, Clone, Copy)]
+/// A restart waiting for its session's turn to end, or a super agent's
+/// handoff to another client, which waits the same way.
+#[derive(Debug, Clone)]
 pub(crate) struct Pending {
     by: Requester,
+    /// Set when the brain is to be handed off instead of restarted: the
+    /// handoff replaces the client, so a restart queued with it is moot.
+    handoff: Option<crate::brain_handoff::Plan>,
 }
 
 /// Queue a restart of `id`. When one already waits, the requester that owes
 /// the session a notice is kept: a person's later request must not drop an
 /// agent's, whose restart ends with the note telling the session to carry on.
 fn enqueue(restarts: &mut HashMap<SessionId, Pending>, id: SessionId, by: Requester) {
-    let by = match restarts.get(&id) {
-        Some(pending) if pending.by.rank() >= by.rank() => pending.by,
-        _ => by,
+    let (by, handoff) = match restarts.get(&id) {
+        Some(pending) if pending.by.rank() >= by.rank() => (pending.by, pending.handoff.clone()),
+        Some(pending) => (by, pending.handoff.clone()),
+        None => (by, None),
     };
-    restarts.insert(id, Pending { by });
+    restarts.insert(id, Pending { by, handoff });
+}
+
+/// Queue the handoff of the brain `id` for when its turn ends. It replaces
+/// whatever restart waited: the old client is not started again.
+pub(crate) fn enqueue_handoff(
+    state: &AppState,
+    id: SessionId,
+    by: Requester,
+    plan: crate::brain_handoff::Plan,
+) {
+    state.chats.restarts.lock().expect("restarts").insert(
+        id,
+        Pending {
+            by,
+            handoff: Some(plan),
+        },
+    );
+}
+
+/// The handoff waiting on `id`'s turn, if one does.
+pub(crate) fn pending_handoff(
+    state: &AppState,
+    id: SessionId,
+) -> Option<crate::brain_handoff::Plan> {
+    state
+        .chats
+        .restarts
+        .lock()
+        .expect("restarts")
+        .get(&id)
+        .and_then(|pending| pending.handoff.clone())
 }
 
 /// Whether a restart of `id` waits for its turn to end.
@@ -87,6 +123,8 @@ pub(crate) fn is_pending(state: &AppState, id: SessionId) -> bool {
 
 /// What [`flush_locked`] did: the session was restarted before a message.
 pub(crate) struct Flushed {
+    /// The brain was handed off instead: the message goes to this session.
+    pub handed_off_to: Option<SessionId>,
     /// What an agent's restart owes its session (see [`notice`]), to go ahead
     /// of the message that triggered the restart in the same turn. None for a
     /// person's restart, or when the message cannot carry it.
@@ -113,33 +151,50 @@ pub(crate) async fn flush_locked(
     if !is_pending(state, id) {
         return None;
     }
-    let Some(runtime) = state.chats.get(id).filter(|r| r.running()) else {
-        // The client ended before its turn did; the next start uses whatever
-        // its session pins, and a restart now would start it.
-        state.chats.restarts.lock().expect("restarts").remove(&id);
-        return None;
-    };
-    if !runtime.idle() {
+    let runtime = state.chats.get(id).filter(|r| r.running());
+    if runtime.as_ref().is_some_and(|r| !r.idle()) {
         return None;
     }
-    let by = state
+    let (by, handoff) = state
         .chats
         .restarts
         .lock()
         .expect("restarts")
         .get(&id)
-        .map_or(Requester::Person, |pending| pending.by);
+        .map_or((Requester::Person, None), |pending| {
+            (pending.by, pending.handoff.clone())
+        });
+    if runtime.is_none() && handoff.is_none() {
+        // The client ended before its turn did; the next start uses whatever
+        // its session pins, and a restart now would start it.
+        state.chats.restarts.lock().expect("restarts").remove(&id);
+        return None;
+    }
+    if let Some(plan) = handoff {
+        // A handoff is due whether or not the old client still runs.
+        state.chats.restarts.lock().expect("restarts").remove(&id);
+        return crate::brain_handoff::perform_due_locked(state, id, plan)
+            .await
+            .map(|to| Flushed {
+                handed_off_to: Some(to.id),
+                notice: None,
+            });
+    }
     let outcome = match session_record(state, id).await {
         Ok(session) => perform_locked(state, &session, by, Tell::WithMessage).await,
         Err(error) => Err(error),
     };
     match outcome {
         Ok(changes) => Some(Flushed {
+            handed_off_to: None,
             notice: (carries && by != Requester::Person).then(|| notice(&changes)),
         }),
         Err(error) => {
             tracing::warn!(session = %id, error = %error.message, "queued restart failed");
-            Some(Flushed { notice: None })
+            Some(Flushed {
+                handed_off_to: None,
+                notice: None,
+            })
         }
     }
 }
@@ -340,10 +395,12 @@ async fn view(state: &AppState, session: &Session) -> Value {
         Err(reason) => (Vec::new(), Some(reason)),
     };
     let reason = blocked.or(refused);
+    let handoff = pending_handoff(state, session.id);
     json!({
         "running": runtime.is_some(),
         "busy": runtime.as_ref().is_some_and(|r| !r.idle()),
-        "pending": pending,
+        "pending": pending && handoff.is_none(),
+        "handoff_pending": handoff.map(|plan| plan.view()),
         "supported": reason.is_none(),
         "reason": reason,
         "changes": changes,
@@ -449,18 +506,23 @@ pub(crate) async fn run_due(state: &AppState) {
         .collect();
     for id in waiting {
         let _guard = state.operations.lock().await;
-        let Some(runtime) = state.chats.get(id).filter(|r| r.running()) else {
+        let runtime = state.chats.get(id).filter(|r| r.running());
+        if runtime.as_ref().is_some_and(|r| !r.idle()) {
+            continue;
+        }
+        if runtime.is_none() && pending_handoff(state, id).is_none() {
             // The client ended before its turn did; the next start uses
             // whatever its session pins, and a restart now would start it.
             state.chats.restarts.lock().expect("restarts").remove(&id);
-            continue;
-        };
-        if !runtime.idle() {
             continue;
         }
         let Some(pending) = state.chats.restarts.lock().expect("restarts").remove(&id) else {
             continue;
         };
+        if let Some(plan) = pending.handoff {
+            crate::brain_handoff::perform_due_locked(state, id, plan).await;
+            continue;
+        }
         let outcome = match session_record(state, id).await {
             Ok(session) => perform_locked(state, &session, pending.by, Tell::Alone)
                 .await
@@ -573,7 +635,7 @@ pub(crate) fn notice(changes: &[&str]) -> String {
 
 /// A turn the stopped client left running is over: otherwise the watchdog
 /// would take it for one that hangs.
-async fn end_dangling_turn(state: &AppState, id: SessionId) -> Result<()> {
+pub(crate) async fn end_dangling_turn(state: &AppState, id: SessionId) -> Result<()> {
     let page = db(state, move |store| store.conversation_page(id, None, 50)).await?;
     if let Some(turn) = page
         .events

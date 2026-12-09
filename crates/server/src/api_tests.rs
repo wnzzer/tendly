@@ -4,6 +4,7 @@ mod agent_roles_tests;
 mod agent_tools_tests;
 mod archive_tests;
 mod balance_tests;
+mod brain_handoff_tests;
 mod canvas_tests;
 mod conversation_tests;
 mod endpoint_admin_tests;
