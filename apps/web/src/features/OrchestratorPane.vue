@@ -17,7 +17,7 @@ import TicketStateIcon from "./TicketStateIcon.vue";
 import { reviewHidesRowWord, reviewSummaryCounts, ticketReviewState } from "./ticket-review";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { TicketConfiguration } from "./orchestrator";
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -69,6 +69,7 @@ import {
   updateSchedulerSettings,
   setExecutor,
   listRequirements,
+  getRequirement,
   listEndpointHolds,
   restartTicket,
   type EndpointHold,
@@ -114,6 +115,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
+import { reuseUnchanged } from "./ledger-views";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
 import EndpointPicker from "./EndpointPicker.vue";
@@ -158,7 +160,20 @@ const { t } = useI18n();
 const sessionActions = inject(SESSION_ACTIONS);
 
 const brain = computed(() => props.sessions.find(session => session.id === props.brainSessionId));
-const views = ref<RequirementView[]>([]);
+/** The panel's brief list (see `RequirementView.brief`). Shallow: it is only
+ * ever replaced, and thousands of tickets need no deep proxies. */
+const views = shallowRef<RequirementView[]>([]);
+/** Each view's text as it came: a poll that brings nothing new keeps the
+ * objects (and the rendering) it has. */
+const viewText = new WeakMap<object, string>();
+function takeViews(next: RequirementView[]) {
+  const merged = reuseUnchanged(views.value, next, viewText);
+  if (merged.changed) views.value = merged.views;
+}
+/** Requirements read in full for a page open on them (the list is brief). */
+const fullViews = shallowRef<Record<string, RequirementView>>({});
+const fullOf = (view: RequirementView | undefined) =>
+  view?.brief ? (fullViews.value[view.requirement.id] ?? view) : view;
 
 const paused = computed(() => !!settings.value.paused);
 /** Stop starting new workers, or start again; running ones are left alone. */
@@ -187,8 +202,11 @@ const open = computed(() =>
       !settled(view),
   ),
 );
-const closed = computed(() => views.value.filter(view => !open.value.includes(view)));
-const selected = computed(() => views.value.find(view => view.requirement.id === detailId.value));
+const closed = computed(() => {
+  const shown = new Set(open.value);
+  return views.value.filter(view => !shown.has(view));
+});
+const selected = computed(() => fullOf(views.value.find(view => view.requirement.id === detailId.value)));
 const endpointHolds = ref<EndpointHold[]>([]);
 const brainPermissions = computed(
   () => knownBrains.value.find(item => item.session.id === props.brainSessionId)?.approvals ?? [],
@@ -226,9 +244,10 @@ async function refresh() {
   if (!brain) return;
   const revision = ++refreshRevision;
   try {
-    const next = await listRequirements(brain);
+    const next = await listRequirements(brain, true);
     if (revision !== refreshRevision) return;
-    views.value = next;
+    takeViews(next);
+    void loadFullViews();
     loadError.value = "";
     // Token sums read each worker's whole history, so they are asked for less often than the ledger moves.
     if (Date.now() - tokensAt >= TOKENS_EVERY) {
@@ -258,8 +277,12 @@ async function refresh() {
 onMounted(() => {
   void refresh();
   // The ledger moves on its own (workers report, the scheduler starts them).
+  // One poll at a time: on a large ledger an answer can take longer than the interval.
+  let polling = false;
   timer = setInterval(() => {
-    if (document.visibilityState === "visible") void refresh();
+    if (document.visibilityState !== "visible" || polling) return;
+    polling = true;
+    void refresh().finally(() => (polling = false));
   }, 3000);
 });
 onBeforeUnmount(() => clearInterval(timer));
@@ -270,6 +293,7 @@ watch(
     ++tokensRevision;
     ++refreshRevision;
     views.value = [];
+    fullViews.value = {};
     ticketTokens.value = {};
     void refresh();
   },
@@ -294,9 +318,39 @@ async function act(key: string, action: () => Promise<unknown>) {
 const ticketDetailId = ref("");
 const restartingTicket = ref(false);
 const ticketDetailError = ref("");
-const ticketDetail = computed(() =>
-  views.value.flatMap(view => view.tickets).find(ticket => ticket.id === ticketDetailId.value),
+/** The requirement the open ticket's page is in. */
+const ticketDetailView = computed(() =>
+  ticketDetailId.value
+    ? views.value.find(view => view.tickets.some(ticket => ticket.id === ticketDetailId.value))
+    : undefined,
 );
+const ticketDetail = computed(() =>
+  fullOf(ticketDetailView.value)?.tickets.find(ticket => ticket.id === ticketDetailId.value),
+);
+/** The requirements a page is open on, read in full; others are let go. */
+const fullNeeded = computed(() =>
+  [
+    ...new Set(
+      [detailId.value, ticketDetailView.value?.requirement.id].filter(
+        (id): id is string => !!id && !!views.value.find(view => view.requirement.id === id)?.brief,
+      ),
+    ),
+  ].sort(),
+);
+let fullRevision = 0;
+async function loadFullViews() {
+  const ids = fullNeeded.value;
+  const revision = ++fullRevision;
+  const loaded = await Promise.all(ids.map(id => getRequirement(id).catch(() => fullViews.value[id])));
+  if (revision !== fullRevision) return;
+  const next: Record<string, RequirementView> = {};
+  ids.forEach((id, index) => {
+    const view = loaded[index];
+    if (view) next[id] = view;
+  });
+  fullViews.value = next;
+}
+watch(() => fullNeeded.value.join(","), () => void loadFullViews());
 const destinations = computed(() => swapDestinations(props.profiles, endpointHolds.value));
 function showTicket(id: string, restart = false) {
   ticketDetailId.value = id;
@@ -331,7 +385,9 @@ async function restartTicketNow(ticket: Ticket) {
     busy.value = "";
   }
 }
-const sessionOf = (ticket: Ticket) => props.sessions.find(session => session.id === ticket.session_id);
+/** Sessions by id: every row looks its worker up, and a brain can have thousands. */
+const sessionById = computed(() => new Map(props.sessions.map(session => [session.id, session])));
+const sessionOf = (ticket: Ticket) => (ticket.session_id ? sessionById.value.get(ticket.session_id) : undefined);
 /** A session opens beside the drawer: the requirement's page, a modal, steps aside for it. */
 function openTicket(ticket: Ticket) {
   const session = sessionOf(ticket);
@@ -340,7 +396,7 @@ function openTicket(ticket: Ticket) {
   emit("openSession", session);
 }
 function openVerifier(id: string) {
-  const session = props.sessions.find(candidate => candidate.id === id);
+  const session = sessionById.value.get(id);
   if (!session) return;
   detailId.value = undefined;
   emit("openSession", session);

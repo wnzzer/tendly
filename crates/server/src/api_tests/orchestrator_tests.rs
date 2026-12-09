@@ -554,6 +554,77 @@ async fn cancelling_leaves_delivered_work_and_closes_the_rest() {
     assert_eq!(view["tickets"][1]["stage"], "cancelled");
 }
 
+/// The panel's brief list (PERF-UI): long text cut, a finished requirement
+/// without its per-ticket lookups, and the full list and page unchanged.
+#[tokio::test]
+async fn the_brief_list_cuts_long_text_and_skips_finished_lookups() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let long = "长任务文本 ".repeat(400);
+    let mut a = ticket(&f, "A", &[], "external");
+    a["task"] = json!(long);
+    let finished = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
+        "action": "plan", "title": "Finished", "tickets": [a, ticket(&f, "B", &[], "code")],
+    })).await);
+    let finished_id = finished["requirement_id"].as_str().unwrap().to_owned();
+    call(f.app(), "POST", &format!("/api/orchestrator/requirements/{finished_id}/approve"), Value::Null).await;
+    set_stage(&f, &finished["tickets"][0]["id"], TicketStage::Delivered);
+    let cancelled = agent_call(&f, &token, "tendly_ticket", json!({ "action": "cancel", "requirement_id": finished_id })).await;
+    assert_eq!(cancelled["isError"], false, "{cancelled}");
+    let mut c = ticket(&f, "C", &[], "external");
+    c["task"] = json!(long);
+    let draft = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({
+        "action": "plan", "title": "Draft", "tickets": [c],
+    })).await);
+    let draft_id = draft["requirement_id"].as_str().unwrap().to_owned();
+
+    let list = |brief: bool| {
+        let app = f.app();
+        let path = format!(
+            "/api/orchestrator/requirements?brain_session_id={}{}",
+            brain.id,
+            if brief { "&brief=true" } else { "" }
+        );
+        async move { call(app, "GET", &path, Value::Null).await }
+    };
+    let (code, brief) = list(true).await;
+    assert_eq!(code, StatusCode::OK);
+    let views = brief["requirements"].as_array().unwrap();
+    let of = |id: &str| views.iter().find(|view| view["requirement"]["id"] == id).unwrap();
+    for view in views {
+        assert_eq!(view["brief"], true);
+    }
+    // Finished: the ledger and each worker's state, no reports or notes.
+    let done = of(&finished_id);
+    assert_eq!(done["requirement"]["status"], "cancelled");
+    assert_eq!(done["tickets"][0]["stage"], "delivered");
+    assert_eq!(done["tickets"][0]["approvals"], json!([]));
+    assert!(done["tickets"][0].get("last_report").is_none(), "{}", done["tickets"][0]);
+    assert!(done["tickets"][0]["task"].as_str().unwrap().ends_with('…'));
+    assert!(done["progress"].is_object());
+    // Under way (a draft): the person's view, its task cut.
+    let open = of(&draft_id);
+    assert!(open["tickets"][0].get("fallback_options").is_some());
+    assert!(open["tickets"][0]["task"].as_str().unwrap().chars().count() <= 201);
+    assert!(open["tickets"][0].get("progress_note").is_none());
+
+    // The full list and a requirement's page are as they were.
+    let (_, full) = list(false).await;
+    let full_draft = full["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|view| view["requirement"]["id"] == draft_id.as_str())
+        .unwrap();
+    assert!(full_draft.get("brief").is_none());
+    let whole = |task: &Value| task.as_str().unwrap().trim() == long.trim();
+    assert!(whole(&full_draft["tickets"][0]["task"]));
+    let page = view_of(&f, &finished_id).await;
+    assert!(page.get("brief").is_none());
+    assert!(whole(&page["tickets"][0]["task"]));
+    assert!(page["tickets"][0].get("fallback_options").is_some());
+}
+
 pub(super) fn git(repo: &std::path::Path, args: &[&str]) {
     assert!(
         Command::new("git")
