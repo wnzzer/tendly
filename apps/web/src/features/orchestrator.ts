@@ -486,6 +486,9 @@ export interface RequirementView {
   requirement: Requirement;
   tickets: Ticket[];
   progress: Progress;
+  /** From the panel's brief list: long text is cut and a finished requirement's
+   * tickets lack their reports and reviewer details; its page reads it in full. */
+  brief?: boolean;
 }
 
 /** A session of a ticket as the sidebar marks it: its key and what the session is for. */
@@ -582,10 +585,13 @@ export function refreshBrains(): Promise<BrainSummary[]> {
 }
 export const isBrain = (sessionId: string) =>
   archivedBrainIds.value.includes(sessionId) || knownBrains.value.some(brain => brain.session.id === sessionId);
-export const listRequirements = (brainId: string) =>
+/** A brain's ledger; `brief` is the panel's list (see `RequirementView.brief`). */
+export const listRequirements = (brainId: string, brief = false) =>
   request<{ requirements: RequirementView[] }>(
-    `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}`,
+    `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}${brief ? "&brief=true" : ""}`,
   ).then(body => body.requirements);
+/** One requirement in full, as its page shows it. */
+export const getRequirement = (id: string) => request<RequirementView>(`${base}/requirements/${encodeURIComponent(id)}`);
 /** Tokens by ticket id, over every worker session each has had. */
 export const loadTicketTokens = (brainId: string, since: string) =>
   request<{ tickets: Record<string, TicketTokens> }>(

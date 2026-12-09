@@ -29,6 +29,7 @@ use tendly_domain::{
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+mod listing;
 mod settling;
 
 /// The most tickets one requirement holds: more is a plan to split.
@@ -1378,33 +1379,40 @@ async fn person_view(
     Ok(view)
 }
 
-/// A ticket's sessions as the sidebar marks them: its worker, and the reviewer
+/// Tickets' sessions as the sidebar marks them: each worker, and the reviewer
 /// and verifier sessions it has had, each with the ticket key and its role.
-async fn ticket_session_marks(state: &AppState, ticket: &Ticket) -> Result<Vec<Value>, ApiError> {
-    let Some(worker) = ticket.session_id else {
+/// One store call for all of them (a brain can have thousands).
+async fn ticket_session_marks(
+    state: &AppState,
+    tickets: &[Ticket],
+) -> Result<Vec<Value>, ApiError> {
+    let workers: Vec<(SessionId, String)> = tickets
+        .iter()
+        .filter_map(|ticket| ticket.session_id.map(|id| (id, ticket.key.clone())))
+        .collect();
+    if workers.is_empty() {
         return Ok(Vec::new());
-    };
-    let mut marks =
-        vec![json!({ "session_id": worker, "ticket_key": ticket.key, "role": "worker" })];
-    let children = db(state, move |store| {
-        let mut found = Vec::new();
-        for child in store.agent_children(worker)? {
-            if let Some(role) = store.session_role(child)?
-                && matches!(
-                    role,
-                    tendly_domain::AgentRole::Reviewer | tendly_domain::AgentRole::Verifier
-                )
-            {
-                found.push((child, role));
+    }
+    db(state, move |store| {
+        let mut marks = Vec::new();
+        for (worker, key) in workers {
+            marks.push(json!({ "session_id": worker, "ticket_key": key, "role": "worker" }));
+            for child in store.agent_children(worker)? {
+                if let Some(role) = store.session_role(child)?
+                    && matches!(
+                        role,
+                        tendly_domain::AgentRole::Reviewer | tendly_domain::AgentRole::Verifier
+                    )
+                {
+                    marks.push(
+                        json!({ "session_id": child, "ticket_key": key, "role": role.as_str() }),
+                    );
+                }
             }
         }
-        Ok(found)
+        Ok(marks)
     })
-    .await?;
-    marks.extend(children.into_iter().map(|(session, role)| {
-        json!({ "session_id": session, "ticket_key": ticket.key, "role": role.as_str() })
-    }));
-    Ok(marks)
+    .await
 }
 
 /// Give the brain the same native request the person sees, through the
@@ -3016,15 +3024,23 @@ async fn object_view(
 }
 
 #[derive(Deserialize)]
-struct BrainQuery {
+struct ListQuery {
     brain_session_id: SessionId,
+    /// The panel's list: no long text, finished requirements without their
+    /// per-ticket lookups (see `listing`).
+    #[serde(default)]
+    brief: bool,
 }
 
 async fn list_requirements(
     State(state): State<AppState>,
-    Query(query): Query<BrainQuery>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let brain = query.brain_session_id;
+    if query.brief {
+        let views = listing::brief_list(&state, brain).await?;
+        return Ok(Json(json!({ "requirements": views })));
+    }
     let requirements = db(&state, move |store| store.requirements_of(brain)).await?;
     let mut views = Vec::new();
     for requirement in requirements {
@@ -5559,9 +5575,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                     .flat_map(|ticket| ticket.restarts.iter())
                     .filter_map(|restart| restart.from_session_id),
             );
-            for ticket in &tickets {
-                ticket_sessions.extend(ticket_session_marks(&state, ticket).await?);
-            }
+            ticket_sessions.extend(ticket_session_marks(&state, &tickets).await?);
             requirement_notices.push(json!({
                 "id": requirement.id, "title": requirement.title, "status": requirement.status,
                 "acceptance_failed": checks_failed(&requirement.acceptance),
