@@ -57,6 +57,8 @@ impl MetricsStore {
         let connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        // Samples are cheap to lose and written often: sync at checkpoints only.
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 5 {
             return Err(rusqlite::Error::InvalidQuery);

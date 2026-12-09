@@ -192,6 +192,10 @@ impl Store {
     pub(crate) fn open_connection(mut connection: Connection) -> Result<Self> {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        // Every streamed event is its own commit. In WAL mode NORMAL syncs at
+        // checkpoints rather than on each commit: the database stays intact if
+        // the process dies, and only the last commits can be lost to a power cut.
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         // Migrations always write. Take the write lock before reading the schema
         // so SQLite can wait for a competing writer instead of upgrading a snapshot.

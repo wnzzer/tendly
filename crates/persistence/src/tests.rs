@@ -1449,3 +1449,15 @@ fn version_twenty_eight_copies_what_was_said_for_search() {
     assert_eq!(found[0].matches, 2, "the user's and the finished reply");
     assert_eq!(found[0].role, "assistant");
 }
+
+#[test]
+fn a_file_store_syncs_at_checkpoints_rather_than_every_commit() {
+    let fixture = TempProfileDatabase::new();
+    let store = Store::open(&fixture.path).unwrap();
+    let connection = store.connection.lock().unwrap();
+    let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0)).unwrap();
+    let synchronous: i64 = connection.pragma_query_value(None, "synchronous", |row| row.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    // 1 is NORMAL; the default, FULL (2), syncs the log on every event written.
+    assert_eq!(synchronous, 1);
+}
