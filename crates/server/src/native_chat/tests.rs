@@ -267,19 +267,30 @@ fn a_backlog_of_unread_events_stops_growing() {
         inputs,
         Arc::new(std::sync::Mutex::new(None)),
     );
+    core.open_turn("t1".into());
     let chunk = "x".repeat(180 * 1024);
     for _ in 0..32 {
         core.emit(json!({"type":"tool","text":chunk}));
     }
     let mut bytes = 0;
+    let mut queued = Vec::new();
     while let Ok(event) = events.try_recv() {
         bytes += stringify(&event).len() + 1;
+        queued.push(event);
     }
     assert!(
         bytes <= 4 * 1024 * 1024 + 192 * 1024,
         "{bytes} bytes queued"
     );
     assert!(core.backlogged, "the backlog did not stop the conversation");
+    // The stop is said, and the running turn ends, rather than only an exit.
+    let tail: Vec<&str> = queued[queued.len() - 2..]
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(tail, ["error", "turn"]);
+    assert_eq!(queued.last().unwrap()["status"], "failed");
+    assert!(core.active.is_none());
 }
 
 #[test]

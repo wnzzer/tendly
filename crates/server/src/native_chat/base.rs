@@ -211,10 +211,27 @@ impl<T, R, X: Default> Core<T, R, X> {
         }
         // The bridge stops when more than 4 MB of its output is unread, rather
         // than buffer without bound; the loop shuts the conversation down.
-        if self.backlogged || self.unsent.load(Ordering::Acquire) > MAX_UNSENT {
-            self.backlogged = true;
+        if self.backlogged {
             return;
         }
+        if self.unsent.load(Ordering::Acquire) > MAX_UNSENT {
+            self.backlogged = true;
+            // Said past the limit, as the oversized event is: without it the
+            // conversation would record only that the client exited, and the
+            // running turn would never end.
+            self.deliver(json!({
+                "type":"error",
+                "message":"The client wrote output faster than it could be saved, so it was stopped. Reopen the session to continue."
+            }));
+            if let Some(turn) = self.active.take() {
+                let id = self.turns[turn].id.clone();
+                self.deliver(json!({"type":"turn","id":id,"status":"failed"}));
+            }
+            return;
+        }
+        self.deliver(event);
+    }
+    fn deliver(&mut self, event: Value) {
         self.unsent
             .fetch_add(stringify(&event).len() + 1, Ordering::AcqRel);
         let _ = self.events.send(event);
