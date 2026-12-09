@@ -109,11 +109,18 @@ pub async fn git_status(root: &Path) -> Result<GitStatus, IoError> {
 /// Which operation, if any, Git stopped in the middle of: its marker files sit
 /// in this checkout's own Git directory, so a worktree reports only its own.
 pub(crate) async fn git_operation(root: &Path) -> Option<String> {
-    let dir = git_text(root, &["rev-parse", "--absolute-git-dir"])
-        .await
-        .ok()
-        .flatten()?;
-    let dir = Path::new(&dir);
+    // Status is polled every few seconds per open view: finding the Git
+    // directory on disk spares a process per poll; Git is asked only when the
+    // layout is not the plain one.
+    let dir = match find_git_dir(root) {
+        Some(dir) => dir,
+        None => git_text(root, &["rev-parse", "--absolute-git-dir"])
+            .await
+            .ok()
+            .flatten()?
+            .into(),
+    };
+    let dir = dir.as_path();
     [
         ("rebase-merge", "rebase"),
         ("rebase-apply", "rebase"),
@@ -124,6 +131,29 @@ pub(crate) async fn git_operation(root: &Path) -> Option<String> {
     .into_iter()
     .find(|(marker, _)| dir.join(marker).exists())
     .map(|(_, name)| name.to_owned())
+}
+
+/// The Git directory of the checkout holding `root`, read as Git finds it:
+/// the nearest `.git` above, a directory itself or, in a linked worktree or
+/// submodule, a file naming it (Git runs here without `GIT_*` variables, so
+/// none of them moves it). `None` sends the question to Git.
+pub(super) fn find_git_dir(root: &Path) -> Option<PathBuf> {
+    let mut at = Some(root);
+    while let Some(dir) = at {
+        let candidate = dir.join(".git");
+        let meta = std::fs::metadata(&candidate).ok();
+        if meta.as_ref().is_some_and(|meta| meta.is_dir()) {
+            return Some(candidate);
+        }
+        if meta.is_some_and(|meta| meta.is_file()) {
+            let text = std::fs::read_to_string(&candidate).ok()?;
+            let named = Path::new(text.trim_end().strip_prefix("gitdir: ")?);
+            let named = dir.join(named);
+            return named.is_dir().then(|| dunce::canonicalize(&named).ok()).flatten();
+        }
+        at = dir.parent();
+    }
+    None
 }
 
 pub(super) fn parse_git_status(bytes: &[u8]) -> GitStatus {

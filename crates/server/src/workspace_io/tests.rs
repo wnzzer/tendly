@@ -799,3 +799,32 @@ fn pastes_are_kept_for_a_week() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn the_git_dir_is_found_on_disk_as_git_finds_it() {
+    let repo = TempRepo::new();
+    fs::write(repo.path.join("a.txt"), "a").unwrap();
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "-m", "a"]);
+    fs::create_dir_all(repo.path.join("sub/deeper")).unwrap();
+    let linked = repo.path.join("linked");
+    repo.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    for place in [repo.path.clone(), repo.path.join("sub/deeper"), linked.clone()] {
+        let asked = git_text(&place, &["rev-parse", "--absolute-git-dir"])
+            .await
+            .unwrap()
+            .unwrap();
+        let found = find_git_dir(&place).expect("found on disk");
+        assert_eq!(
+            dunce::canonicalize(found).unwrap(),
+            dunce::canonicalize(asked).unwrap(),
+            "{}",
+            place.display()
+        );
+    }
+    // A linked worktree reports only its own operation.
+    let found = find_git_dir(&linked).unwrap();
+    fs::write(found.join("MERGE_HEAD"), "0000").unwrap();
+    assert_eq!(git_operation(&linked).await.as_deref(), Some("merge"));
+    assert_eq!(git_operation(&repo.path).await, None);
+}
