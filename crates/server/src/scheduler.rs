@@ -609,8 +609,16 @@ impl Line {
     }
 }
 
+/// Whether a ticket holds a worker slot: its worker runs and is not held up.
+/// A ticket in review does not, even while its worker repairs what a review
+/// blocked or answers the brain; nor does the brain, a reviewer or a session
+/// the person started. The one rule the scheduler and the panel count by.
+pub(crate) fn takes_slot(ticket: &Ticket) -> bool {
+    ticket.stage == TicketStage::Running && ticket.stall.is_none()
+}
+
 fn slots(running: &[Ticket], requirement: uuid::Uuid) -> (usize, usize) {
-    let active = running.iter().filter(|ticket| ticket.stall.is_none());
+    let active = running.iter().filter(|ticket| takes_slot(ticket));
     (
         active.clone().count(),
         active

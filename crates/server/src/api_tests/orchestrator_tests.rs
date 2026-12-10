@@ -1013,6 +1013,12 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
     let b = &view["tickets"][1];
     assert_eq!(b["stage"], "running", "{view}");
     assert_eq!(settings["slots_in_use"]["total"], 1, "{settings}");
+    // ...and names them, so the panel can say which workers hold a slot.
+    let holders = settings["slots_in_use"]["tickets"].as_array().unwrap();
+    assert_eq!(holders.len(), 1, "{settings}");
+    assert_eq!(holders[0]["id"], b["id"], "{settings}");
+    assert_eq!(holders[0]["key"], b["key"], "{settings}");
+    assert_eq!(holders[0]["endpoint_id"], b["endpoint_id"], "{settings}");
     assert_eq!(
         settings["slots_in_use"]["by_endpoint"][b["endpoint_id"].as_str().unwrap()],
         1,
@@ -1026,6 +1032,18 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         1,
         "{settings}"
     );
+    // Its worker keeps working once the ticket is in review (repairing what a
+    // review blocked, answering the brain), but holds no slot: the scheduler
+    // and the panel both leave it out.
+    let b_id: Uuid = b["id"].as_str().unwrap().parse().unwrap();
+    let running_b = f.state.store.ticket(b_id).unwrap().unwrap();
+    let mut in_review = running_b.clone();
+    in_review.stage = TicketStage::Review;
+    f.state.store.update_ticket(&in_review).unwrap();
+    let (_, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
+    assert_eq!(settings["slots_in_use"]["total"], 0, "{settings}");
+    assert_eq!(settings["slots_in_use"]["tickets"], json!([]), "{settings}");
+    f.state.store.update_ticket(&running_b).unwrap();
     // A ticket whose endpoint cannot run it is held, saying why, and never
     // started on it.
     crate::scheduler::pass(&f.state).await;

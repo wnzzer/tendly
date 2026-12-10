@@ -622,8 +622,45 @@ export interface SchedulerSettings {
   native_chats?: NativeChats;
   /** Read-only: the slots taken now across every super agent, as the
    * scheduler counts them, and of those how many run on each endpoint. */
-  slots_in_use?: { total: number; by_endpoint: Record<string, number> };
+  slots_in_use?: { total: number; by_endpoint: Record<string, number>; tickets?: SlotHolder[] };
   endpoint_load?: EndpointLoad[];
+}
+/** A ticket whose worker holds a slot, as the scheduler counts it (any super agent's). */
+export interface SlotHolder {
+  id: string;
+  key: string;
+  title: string;
+  requirement_id: string;
+  endpoint_id: string | null;
+}
+/** Why a worker that is in a turn holds no slot. */
+export type SlotlessReason = "review" | "stalled" | "finished";
+/** What the panel's hover and slots' panel say for each reason. */
+export const SLOTLESS_REASON_TEXT: Record<SlotlessReason, string> = {
+  review: "in review, repairing or answering",
+  stalled: "held up",
+  finished: "work handed over",
+};
+/**
+ * Workers in a turn that hold no slot, and why. Slots count only running
+ * tickets that are not held up (`scheduler::takes_slot`): a ticket in review
+ * keeps its worker -- it repairs what a review blocked, or answers the brain
+ * -- without holding a slot, and so do held-up and finished ones. Without
+ * this the line reads "2 working" beside "1/8" and looks wrong.
+ */
+export function workingWithoutSlot(tickets: readonly Ticket[]): { ticket: Ticket; reason: SlotlessReason }[] {
+  return tickets.flatMap(ticket => {
+    if (!ticket.session_id || ticket.activity !== "working" || ticket.stage === "cancelled") return [];
+    const reason: SlotlessReason | null =
+      ticket.stage === "review"
+        ? "review"
+        : ticket.stage === "delivered"
+          ? "finished"
+          : ticket.stage === "running" && ticket.stall
+            ? "stalled"
+            : null;
+    return reason ? [{ ticket, reason }] : [];
+  });
 }
 export interface EndpointLoad {
   id: string;

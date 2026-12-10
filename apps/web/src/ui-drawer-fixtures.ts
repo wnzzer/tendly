@@ -771,6 +771,37 @@ function finishedAt(item: RequirementView, created: number, finished: number): R
   return item;
 }
 
+// `?scene=slots`: two workers in a turn beside one slot taken. T-4 runs and
+// holds a slot; T-3 is in review, its worker repairing what a cross-review
+// blocked, and holds none. Every other running ticket waits in the queue.
+const slotsScene = new URLSearchParams(location.search).get("scene") === "slots";
+if (slotsScene) {
+  requirements.splice(0, requirements.length, ...requirements.filter(item => item.requirement.id === "r-usability"));
+  for (const item of requirements[0].tickets) {
+    if (item.key === "T-3") Object.assign(item, { activity: "working", run: { tool: "Edit" } });
+    else if (item.stage === "running" && item.key !== "T-4")
+      Object.assign(item, { stage: "queued", session_id: null, activity: undefined, stall: null });
+  }
+}
+const slotHolders = requirements
+  .flatMap(item => item.tickets)
+  .filter(item => item.stage === "running" && !item.stall)
+  .map(item => ({
+    id: item.id,
+    key: item.key,
+    title: item.title,
+    requirement_id: item.requirement_id,
+    endpoint_id: item.endpoint_id,
+  }));
+const slotsInUse = {
+  total: slotHolders.length,
+  by_endpoint: slotHolders.reduce<Record<string, number>>((all, item) => {
+    if (item.endpoint_id) all[item.endpoint_id] = (all[item.endpoint_id] ?? 0) + 1;
+    return all;
+  }, {}),
+  tickets: slotHolders,
+};
+
 // `?scene=composer`: the brain's conversation connects (offline), so the
 // composer's target strip and a parked message's withdraw buttons can be shown.
 const composerScene = new URLSearchParams(location.search).get("scene") === "composer";
@@ -817,7 +848,9 @@ const answers: [RegExp, unknown][] = [
   [
     /^\/orchestrator\/settings/,
     {
-      slots: 4,
+      slots: slotsScene ? 8 : 4,
+      ...(slotsScene ? { per_endpoint: { "ep-codex": 2, "ep-pi": 2 } } : {}),
+      slots_in_use: slotsInUse,
       check_timeout_secs: 900,
       brain_window_ms: 800,
       native_chat_limit: 32,

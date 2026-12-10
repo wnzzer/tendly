@@ -11,6 +11,8 @@ import {
   nativeChatsWarningText,
   schedulerReady,
   schedulerSettings,
+  SLOTLESS_REASON_TEXT,
+  workingWithoutSlot,
   type Ticket,
 } from "./orchestrator";
 import { reviewSummaryCounts } from "./ticket-review";
@@ -95,6 +97,25 @@ const slots = computed(() => {
     ),
   };
 });
+/**
+ * Who holds the slots (any super agent's tickets, as the server names them)
+ * and which of this panel's workers in a turn hold none, with why: "2 working"
+ * beside "1/8" is then read, not guessed at.
+ */
+const holders = computed(() => (schedulerReady.value ? schedulerSettings.value.slots_in_use?.tickets : undefined));
+const slotless = computed(() => workingWithoutSlot(props.tickets));
+const slotlessById = computed(() => new Map(slotless.value.map(entry => [entry.ticket.id, entry.reason])));
+const slotlessLine = computed(() =>
+  slotless.value.length
+    ? t("Working without a slot: {workers}", {
+        workers: slotless.value
+          .map(({ ticket, reason }) =>
+            t("{key} ({reason})", { key: ticket.key, reason: t(SLOTLESS_REASON_TEXT[reason]) }),
+          )
+          .join(t(", ")),
+      })
+    : "",
+);
 const native = computed(() => nativeChats(schedulerSettings.value));
 /** Why the native processes are on the line at all; nothing while they are well under their limit. */
 const nativeWarning = computed(() => nativeChatsWarning(native.value));
@@ -110,7 +131,12 @@ const nativeTitle = computed(() =>
 const slotTitle = computed(() =>
   [
     `${t("Slots")} ${slots.value.used ?? "—"}/${slots.value.limit}`,
+    holders.value?.length
+      ? t("Holding a slot: {keys}", { keys: holders.value.map(holder => holder.key).join(t(", ")) })
+      : "",
+    slotlessLine.value,
     t("Worker sessions running at once; your own sessions do not count"),
+    t("Super agents, reviewers and workers of tickets in review hold no slot"),
     slots.value.full ? t("All slots are taken: queued tickets wait for one") : "",
     slots.value.paused ? t("Dispatch paused") : "",
   ]
@@ -218,7 +244,11 @@ onBeforeUnmount(() => {
     <div ref="line" class="status-line" :data-tightness="tightness">
       <span
         :class="['status-item', 'workers', { on: active.length }]"
-        :title="gone.workersWord ? `${active.length} ${t('Active workers')}` : undefined"
+        :title="
+          [gone.workersWord ? `${active.length} ${t('Active workers')}` : '', slotlessLine]
+            .filter(Boolean)
+            .join('\n') || undefined
+        "
         ><i class="status-dot" aria-hidden="true" /><b>{{ active.length }}</b
         ><span v-if="!gone.workersWord">{{ t("Active workers") }}</span></span
       >
@@ -310,12 +340,20 @@ onBeforeUnmount(() => {
       <li v-for="ticket in active" :key="ticket.id" :title="ticket.title">
         <span class="worker-key">{{ ticket.key }}</span>
         <span class="worker-tool">{{ ticket.run?.tool || "—" }}</span>
+        <small
+          v-if="slotlessById.get(ticket.id)"
+          class="worker-slotless"
+          data-slotless
+          :title="t(SLOTLESS_REASON_TEXT[slotlessById.get(ticket.id)!])"
+          >{{ t("no slot") }}</small
+        >
       </li>
     </ul>
     <TicketSlotsPopover
       v-if="open"
       class="slot-popover"
       :profiles="profiles"
+      :tickets="tickets"
       :total="sums.total"
       :today="sums.today"
       @close="close()"
@@ -545,6 +583,12 @@ button.status-item:focus-visible {
   overflow: hidden;
   color: var(--ink-soft);
   text-overflow: ellipsis;
+}
+/* A worker in a turn that holds no slot: said once, quietly, so the count beside the slots adds up. */
+.worker-slotless {
+  flex: none;
+  color: var(--faint);
+  font-size: inherit;
 }
 .slot-popover {
   position: absolute;

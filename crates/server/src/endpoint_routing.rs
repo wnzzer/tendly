@@ -126,7 +126,7 @@ impl Pool {
         self.running
             .iter()
             .filter_map(|ticket| {
-                (Some(ticket.id) != exclude && ticket.stall.is_none())
+                (Some(ticket.id) != exclude && crate::scheduler::takes_slot(ticket))
                     .then_some(ticket.endpoint_id)
                     .flatten()
             })

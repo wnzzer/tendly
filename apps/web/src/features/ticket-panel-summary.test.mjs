@@ -194,6 +194,56 @@ test("the slots' panel says how many idle helpers sleep, and when", async () => 
   assert.doesNotMatch(await mount(Popover, {}), /data-idle-stop/);
 });
 
+test("two workers in a turn beside one slot taken: the line and the slots' panel say which holds it and why the other does not", async () => {
+  const kunlun = "7d3feae3-0000-0000-0000-000000000000";
+  const max = "a07e2b31-0000-0000-0000-000000000000";
+  // As reported: SC-IPWL runs on kunlun Codex; UI-MAIN's worker repairs what a
+  // cross-review blocked, its ticket still in review. The scheduler counts one.
+  settle({
+    slots: 8,
+    per_endpoint: { [kunlun]: 2 },
+    slots_in_use: {
+      total: 1,
+      by_endpoint: { [kunlun]: 1 },
+      tickets: [{ id: "sc", key: "SC-IPWL", title: "Ticket sc", requirement_id: "r", endpoint_id: kunlun }],
+    },
+  });
+  const tickets = [
+    ticket("sc", { key: "SC-IPWL", activity: "working", endpoint_id: kunlun, run: { tool: "Bash" } }),
+    ticket("ui", {
+      key: "UI-MAIN",
+      stage: "review",
+      acceptance: [],
+      activity: "working",
+      endpoint_id: max,
+      run: { tool: "Edit" },
+    }),
+    ticket("old", { key: "OLD", stage: "running", stall: { kind: "quota" }, activity: "working", run: {} }),
+  ];
+  assert.deepEqual(
+    orchestrator.workingWithoutSlot(tickets).map(({ ticket, reason }) => [ticket.key, reason]),
+    [
+      ["UI-MAIN", "review"],
+      ["OLD", "stalled"],
+    ],
+  );
+  const html = await render({ tickets, tokens: {} });
+  const words = text(html);
+  assert.match(words, / 3 Active workers /);
+  assert.match(words, /Slots 1\/8 /);
+  // The slots' hover names the holder and the workers that hold none, with why.
+  const slotTitle = html.match(/title="([^"]*)"[^>]*data-slots/)?.[1] ?? "";
+  assert.match(slotTitle, /Holding a slot: SC-IPWL/);
+  assert.match(slotTitle, /Working without a slot: UI-MAIN \(in review, repairing or answering\), OLD \(held up\)/);
+  assert.match(slotTitle, /Super agents, reviewers and workers of tickets in review hold no slot/);
+  // Under the line, each worker in a turn without a slot says so.
+  assert.match(words, / SC-IPWL Bash UI-MAIN Edit no slot OLD — no slot/);
+  const popover = text(await mount(Popover, { tickets, profiles: [{ id: kunlun, name: "kunlun Codex" }] }));
+  assert.match(popover, /SC-IPWL Ticket sc kunlun Codex/);
+  assert.match(popover, /UI-MAIN Ticket ui no slot · in review, repairing or answering/);
+  assert.match(popover, /kunlun Codex 1\/2/);
+});
+
 test("slots not yet counted by the server show a dash, and a paused dispatch says so", async () => {
   settle({ slots: 4, paused: true });
   const words = text(await render({ tickets: [ticket("a")], tokens: {} }));

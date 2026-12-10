@@ -5433,22 +5433,32 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
 }
 
 /// The slots taken now, across every super agent, counted as the scheduler
-/// counts them: running tickets that are not held up, and of those, how many
-/// run on each endpoint.
+/// counts them (`scheduler::takes_slot`): running tickets that are not held
+/// up, how many run on each endpoint, and which tickets they are, so the
+/// panel can name them beside workers that work without holding one.
 async fn slots_in_use(state: &AppState) -> Result<Value, ApiError> {
     let running = db(state, |store| store.tickets_in_stage(TicketStage::Running)).await?;
     let mut by_endpoint = serde_json::Map::new();
-    let mut total = 0u64;
-    for ticket in running.iter().filter(|ticket| ticket.stall.is_none()) {
-        total += 1;
+    let mut tickets = Vec::new();
+    for ticket in running
+        .iter()
+        .filter(|ticket| crate::scheduler::takes_slot(ticket))
+    {
         if let Some(endpoint) = ticket.endpoint_id {
             let count = by_endpoint
                 .entry(endpoint.to_string())
                 .or_insert_with(|| json!(0));
             *count = json!(count.as_u64().unwrap_or(0) + 1);
         }
+        tickets.push(json!({
+            "id": ticket.id,
+            "key": ticket.key,
+            "title": ticket.title,
+            "requirement_id": ticket.requirement_id,
+            "endpoint_id": ticket.endpoint_id,
+        }));
     }
-    Ok(json!({ "total": total, "by_endpoint": by_endpoint }))
+    Ok(json!({ "total": tickets.len(), "by_endpoint": by_endpoint, "tickets": tickets }))
 }
 
 async fn put_settings(
