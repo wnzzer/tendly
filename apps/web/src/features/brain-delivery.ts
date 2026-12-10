@@ -9,6 +9,7 @@
  */
 import { reactive } from "vue";
 import type { ChatDraft, ChatItem } from "./chat-model";
+import type { MessageMention } from "./brain-mentions";
 import type { ObjectRef, RoutingReceipt } from "./orchestrator";
 
 export type Delivery = NonNullable<RoutingReceipt["delivery"]>;
@@ -24,6 +25,8 @@ export interface BrainReceipt {
   reason?: string;
   /** The conversation row it was sent after, for a message the brain's transcript never shows. */
   after?: string;
+  /** What it referenced, as the composer named it, until the transcript's own row shows it. */
+  mentions?: MessageMention[];
 }
 
 /** The status shown beside a message. */
@@ -127,7 +130,14 @@ export function withBrainReceipts(items: ChatItem[], records: ReadonlyMap<string
   for (const [id, receipt] of records) {
     if (native.has(id) || receipt.delivery === "closed" || receipt.delivery === "failed") continue;
     const anchor = receipt.after && items.some(item => item.id === receipt.after) ? receipt.after : undefined;
-    const row: ChatItem = { type: "message", role: "user", id, text: receipt.text, sent: status(receipt) };
+    const row: ChatItem = {
+      type: "message",
+      role: "user",
+      id,
+      text: receipt.text,
+      sent: status(receipt),
+      ...(receipt.mentions?.length ? { mentions: receipt.mentions } : {}),
+    };
     const group = after.get(anchor);
     if (group) group.push(row);
     else after.set(anchor, [row]);
@@ -135,7 +145,14 @@ export function withBrainReceipts(items: ChatItem[], records: ReadonlyMap<string
   return items
     .flatMap(item => {
       const receipt = item.type === "message" && item.role === "user" ? records.get(item.id) : undefined;
-      const row = receipt ? { ...item, sent: status(receipt) } : item;
+      const row =
+        receipt && item.type === "message"
+          ? {
+              ...item,
+              sent: status(receipt),
+              ...(!item.mentions?.length && receipt.mentions?.length ? { mentions: receipt.mentions } : {}),
+            }
+          : item;
       return [row, ...(after.get(item.id) ?? [])];
     })
     .concat(after.get(undefined) ?? []);

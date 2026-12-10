@@ -1055,6 +1055,7 @@ export type RowActionId =
   | "settle"
   | "end_review"
   | "interrupt"
+  | "mention"
   | "cancel";
 /** One thing a row can do: an English label to translate. */
 export interface RowAction {

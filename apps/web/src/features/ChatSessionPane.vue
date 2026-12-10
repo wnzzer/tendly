@@ -149,6 +149,17 @@ import {
   turnUsageTitle as formatTurnUsageTitle,
 } from "./chat-format";
 import { mentionQuery, applyMention } from "./file-mentions";
+import {
+  MAX_MENTIONS,
+  addMention,
+  dropHashQuery,
+  hashQuery,
+  mentionLabel,
+  mentionOf,
+  mentionOptions,
+  removeMention,
+  type MessageMention,
+} from "./brain-mentions";
 import { createFileSearch } from "./file-search";
 import type { SearchHit } from "./file-search";
 import { useI18n } from "../i18n";
@@ -802,6 +813,80 @@ watch(
   },
 );
 onBeforeUnmount(() => mentionSearch.cancel());
+/**
+ * References: the tickets and requirements the next message to the super
+ * agent is about. They never change whom it goes to (the target chip does);
+ * the server names each from the ledger ahead of the text the brain reads.
+ * The pane owns the list, so a row's "Reference in chat" adds to it too.
+ */
+const localMentions = ref<ObjectRef[]>([]);
+const mentionList = orchestrator?.mentions ?? localMentions;
+const mentionChips = computed(() =>
+  mentionList.value.map(reference => ({ reference, mention: mentionOf(composerTargets.value, reference) })),
+);
+const hashDismissed = ref(false);
+const hashTarget = computed(() =>
+  !orchestrator || isPreview.value || hashDismissed.value || commandsOpen.value
+    ? undefined
+    : hashQuery(draft.value.text, caret.value),
+);
+const hashOptions = computed(() =>
+  hashTarget.value ? mentionOptions(composerTargets.value, hashTarget.value.query, mentionList.value) : [],
+);
+const hashOpen = computed(() => hashOptions.value.length > 0);
+const hashIndex = ref(0);
+watch(
+  () => hashOptions.value.map(option => option.value).join("\u0000"),
+  () => {
+    hashIndex.value = 0;
+  },
+);
+watch(
+  () => draft.value.text,
+  () => {
+    hashDismissed.value = false;
+  },
+);
+const mentionsFull = () => {
+  error.value = t("A message references at most {count} tickets or requirements.", { count: MAX_MENTIONS });
+};
+function chooseHash(option: BrainTarget | undefined) {
+  const query = hashTarget.value;
+  if (!query || !option) return;
+  const next = addMention(mentionList.value, option.ref);
+  if (next.full) return mentionsFull();
+  mentionList.value = next.list;
+  const end = caret.value;
+  draft.value.text = dropHashQuery(draft.value.text, query.start, end);
+  void nextTick(() => {
+    const input = composerInput.value;
+    if (!input) return;
+    input.focus();
+    input.setSelectionRange(query.start, query.start);
+    caret.value = query.start;
+  });
+}
+function unmention(reference: ObjectRef) {
+  mentionList.value = removeMention(mentionList.value, reference);
+}
+/** A referenced object, shown where the ledger keeps it. */
+function showMention(mention: Pick<MessageMention, "ref">) {
+  if (mention.ref.kind === "ticket") orchestrator?.showTicket(mention.ref.id);
+  else orchestrator?.showRequirement?.(mention.ref.id);
+}
+watch(
+  () => orchestrator?.mentionsRefused?.value,
+  (count, before) => {
+    if (count && count !== before) mentionsFull();
+  },
+);
+// Added from a row's menu: the person goes on typing the message it is for.
+watch(
+  () => mentionList.value.length,
+  (count, before) => {
+    if (count > (before ?? 0) && document.activeElement !== composerInput.value) composerInput.value?.focus();
+  },
+);
 const {
   slowNow,
   agentStats,
@@ -1958,6 +2043,10 @@ async function send(queue = false) {
   target.attachments = [];
   target.pending = pendingMessage(messageId, content, typed, props.session);
   target.pending.targetRef = composerTarget.value?.ref;
+  if (orchestrator && mentionList.value.length) {
+    target.pending.mentions = [...mentionList.value];
+    mentionList.value = [];
+  }
   lapsedTarget.value = undefined;
   if (!queue && (composerTarget.value?.ref.kind === "ticket" || canQueue.value)) {
     target.pending.steer = true;
@@ -2064,8 +2153,16 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
           : undefined,
         targetRef: pending.targetRef,
         after: view.value.items.at(-1)?.id,
+        mentions: (pending.mentions ?? [])
+          .map(reference => mentionOf(composerTargets.value, reference))
+          .filter((mention): mention is MessageMention => !!mention),
       }
     : undefined;
+  // A message that did not go keeps what it referenced for the next try.
+  const keepMentions = () => {
+    if (pending.mentions?.length && !mentionList.value.length && props.session.id === id)
+      mentionList.value = [...pending.mentions];
+  };
   try {
     const receipt = await request<RoutingReceipt>(
       `${sessionPath(id)}/conversation/${pending.steer ? "steer" : "message"}`,
@@ -2074,11 +2171,13 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
         content,
         configuration_revision: pending.configurationRevision ?? 0,
         target_ref: pending.targetRef,
+        ...(pending.mentions?.length ? { mentions: pending.mentions } : {}),
       }),
     );
     if (receipt.delivery === "closed") {
       target.pending = undefined;
       if (!target.text) target.text = pending.text;
+      keepMentions();
       if (routed) {
         if (props.session.id === id)
           recordReceipt(messageId, { ...routed, delivery: "closed", reason: receipt.reason });
@@ -2120,6 +2219,7 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
       }
       requeue();
     } else settleFailed(target, messageId, content, cause);
+    if (!deliveryUncertain(cause)) keepMentions();
     if (routed && !deliveryUncertain(cause)) {
       if (props.session.id === id)
         recordReceipt(messageId, { ...routed, delivery: "failed", reason: errorMessage(cause) });
@@ -2328,6 +2428,19 @@ function paneKeydown(event: KeyboardEvent) {
     openSearch();
     return;
   }
+  if (
+    hashOpen.value &&
+    listKeydown(
+      event,
+      hashIndex,
+      hashOptions.value.length,
+      () => chooseHash(hashOptions.value[hashIndex.value] ?? hashOptions.value[0]),
+      () => {
+        hashDismissed.value = true;
+      },
+    )
+  )
+    return;
   if (answerFromKeys(event)) return;
   if (event.key !== "Escape" || event.defaultPrevented || composing.value) return;
   if (sessionMenu.value?.open) {
@@ -2895,6 +3008,24 @@ function keydown(event: KeyboardEvent) {
               @click="openLightbox(attachmentImage(path), path)"
             />
           </div>
+          <ul
+            v-if="item.role === 'user' && item.mentions?.length"
+            class="chat-refs chat-message-refs"
+            :aria-label="t('Referenced in this message')"
+          >
+            <li v-for="mention in item.mentions" :key="mention.ref.kind + ':' + mention.ref.id" class="chat-ref">
+              <button
+                type="button"
+                :disabled="!orchestrator || isPreview"
+                :title="mentionLabel(mention) + ' · ' + t(targetState(mention.state))"
+                @click="showMention(mention)"
+              >
+                <Icon :name="mention.ref.kind === 'requirement' ? 'layout' : 'ticket'" :size="12" /><span>{{
+                  mentionLabel(mention)
+                }}</span>
+              </button>
+            </li>
+          </ul>
           <MarkdownContent
             :text="item.text"
             :image-url="workspaceImage"
@@ -3460,6 +3591,31 @@ function keydown(event: KeyboardEvent) {
             <strong>{{ hit.name }}</strong><small>{{ hit.path }}</small></button
           ><small>{{ t("Files in this workspace · Enter or Tab to insert") }}</small>
         </div>
+        <div
+          v-if="hashOpen"
+          class="chat-commands chat-mentions chat-ref-picker"
+          role="listbox"
+          :aria-label="t('Reference a ticket or requirement')"
+        >
+          <button
+            v-for="(option, index) in hashOptions"
+            :key="option.value"
+            type="button"
+            role="option"
+            :aria-selected="index === hashIndex"
+            :class="{ highlighted: index === hashIndex }"
+            @mousedown.prevent="chooseHash(option)"
+            @mouseenter="hashIndex = index"
+          >
+            <Icon :name="option.ref.kind === 'requirement' ? 'layout' : 'ticket'" :size="12" /><strong>{{
+              option.label
+            }}</strong
+            ><small
+              >{{ option.ref.kind === "ticket" ? option.requirement + " · " : ""
+              }}{{ t(targetState(option.state)) }}</small
+            ></button
+          ><small>{{ t("Reference in this message · Enter or Tab to add · Esc to close") }}</small>
+        </div>
         <div v-if="commandsOpen" class="chat-commands" role="listbox" :aria-label="t('Native client commands')">
           <button
             v-for="(command, index) in commandMatches"
@@ -3547,6 +3703,37 @@ function keydown(event: KeyboardEvent) {
             <Icon name="close" :size="11" />
           </button>
         </div>
+        <ul
+          v-if="orchestrator && !isPreview && mentionChips.length"
+          class="chat-refs"
+          :aria-label="t('Referenced in this message')"
+        >
+          <li
+            v-for="chip in mentionChips"
+            :key="chip.reference.kind + ':' + chip.reference.id"
+            :class="['chat-ref', { 'is-gone': !chip.mention }]"
+            :title="
+              chip.mention
+                ? mentionLabel(chip.mention) + ' · ' + t(targetState(chip.mention.state))
+                : t('No longer in this ledger')
+            "
+          >
+            <Icon :name="chip.reference.kind === 'requirement' ? 'layout' : 'ticket'" :size="12" /><span>{{
+              chip.mention ? mentionLabel(chip.mention) : chip.reference.id.slice(0, 8)
+            }}</span
+            ><button
+              type="button"
+              :aria-label="
+                t('Remove reference to {name}', {
+                  name: chip.mention ? mentionLabel(chip.mention) : chip.reference.id,
+                })
+              "
+              @click="unmention(chip.reference)"
+            >
+              <Icon name="close" :size="11" />
+            </button>
+          </li>
+        </ul>
         <textarea
           ref="composerInput"
           data-pane-input
@@ -5065,6 +5252,75 @@ function keydown(event: KeyboardEvent) {
   direction: rtl;
   text-align: right;
   color: var(--muted);
+}
+/* References ride above the box as chips, apart from the recipient chip below it. */
+.chat-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+}
+.chat-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  min-height: 24px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+}
+.chat-ref > span,
+.chat-ref button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-ref.is-gone {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.chat-ref > button {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-ref > button:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+.chat-message-refs {
+  margin: 0 0 4px;
+}
+.chat-message-refs .chat-ref {
+  padding: 0;
+}
+.chat-message-refs .chat-ref > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  height: 22px;
+  padding: 0 8px;
+  color: var(--ink-soft);
+  font: inherit;
+}
+.chat-message-refs .chat-ref > button:disabled {
+  cursor: default;
+}
+.chat-ref-picker small {
+  direction: ltr;
 }
 /* A subagent's own calls, indented by how deep they ran. */
 .chat-tool-children {

@@ -1,6 +1,7 @@
 import type { ObjectRef } from "./orchestrator";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { Attachment } from "./attachment-state";
+import { validMentions, type MessageMention } from "./brain-mentions";
 
 /** A model exactly as the native client described it. `efforts` lists the
  * thinking depths that model supports; a model that states none supports none,
@@ -60,6 +61,8 @@ export type ChatEvent = { seq?: number } & (
       delta?: boolean;
       steered?: boolean;
       provider?: string;
+      /** The tickets and requirements a person's message to a super agent referenced. */
+      mentions?: MessageMention[];
     }
   | {
       type: "tool";
@@ -124,6 +127,7 @@ export type ChatItem =
       steered?: boolean;
       usage?: TurnUsage;
       provider?: string;
+      mentions?: MessageMention[];
       /** In the super agent's pane: how a message the person sent there fared, and to whom. */
       sent?: {
         delivery: "delivered" | "steered" | "queued" | "parked" | "closed" | "uncertain" | "withdrawn" | "failed";
@@ -276,6 +280,8 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
         previous = index === undefined ? undefined : items[index];
       const steered = event.steered === true || (previous?.type === "message" && previous.steered === true);
       const kept = previous?.type === "message" ? previous.usage : undefined;
+      const carried = validMentions(event.mentions);
+      const mentions = carried.length ? carried : previous?.type === "message" ? previous.mentions : undefined;
       const next: ChatItem = {
         type: "message",
         id: event.id,
@@ -284,6 +290,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
         ...(steered ? { steered: true } : {}),
         ...(kept ? { usage: kept } : {}),
         ...(event.provider ? { provider: event.provider } : {}),
+        ...(mentions?.length ? { mentions } : {}),
       };
       if (index === undefined) {
         indexes.set(key, items.length);
@@ -860,6 +867,8 @@ export interface ChatDraft {
     profileId?: string | null;
     configurationRevision?: number;
     targetRef?: ObjectRef;
+    /** Tickets and requirements the message references; the recipient is still `targetRef`. */
+    mentions?: ObjectRef[];
     steer?: boolean;
   };
   notice?: string;

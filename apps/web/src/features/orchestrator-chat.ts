@@ -6,7 +6,7 @@
  */
 import type { InjectionKey, Ref } from "vue";
 import type { EndpointProfile, Session } from "@tendly/protocol";
-import type { ReportState, RequirementView, Ticket } from "./orchestrator";
+import type { ObjectRef, ReportState, RequirementView, Ticket } from "./orchestrator";
 
 /** How the scheduler's message to the brain begins (crates/server/src/scheduler.rs). */
 export const REPORTS_PREFIX = "Tendly: your workers reported.";
@@ -98,6 +98,12 @@ export interface OrchestratorChat {
   editRisk?: (ticket: Ticket) => void;
   /** Show another super agent in this pane: the one a handoff made. */
   openBrain?: (session: Session) => void;
+  /** What the composer's next message references (tickets and requirements), set from a row's menu too. */
+  mentions?: Ref<ObjectRef[]>;
+  /** Counts the references a full list refused, so the composer can say why nothing was added. */
+  mentionsRefused?: Ref<number>;
+  /** Show a requirement in the drawer. */
+  showRequirement?: (requirementId: string) => void;
 }
 export const ORCHESTRATOR_CHAT: InjectionKey<OrchestratorChat> = Symbol("orchestrator-chat");
 

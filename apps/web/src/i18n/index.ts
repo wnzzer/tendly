@@ -3179,6 +3179,13 @@ export const zhCN: Readonly<Record<string, string>> = {
   "View conditions": "查看条件",
   "Cancel ticket": "取消工单",
   "Cancel requirement": "取消需求",
+  "Reference in chat": "引用到对话",
+  "Reference a ticket or requirement": "引用工单或需求",
+  "Reference in this message · Enter or Tab to add · Esc to close": "引用到这条消息 · Enter 或 Tab 添加 · Esc 关闭",
+  "Referenced in this message": "这条消息引用的对象",
+  "Remove reference to {name}": "移除对 {name} 的引用",
+  "No longer in this ledger": "已不在账本里",
+  "A message references at most {count} tickets or requirements.": "一条消息最多引用 {count} 个工单或需求。",
   "Cancel this ticket?": "取消这张工单？",
   "Cancel this requirement?": "取消这个需求？",
   "Its worker is stopped and its pending approvals withdrawn. The worktree, branch and uncommitted work are kept.":

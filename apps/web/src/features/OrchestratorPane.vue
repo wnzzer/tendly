@@ -108,6 +108,7 @@ import {
   workingAfterDelivery,
   type AttentionItem,
   type Deliverable,
+  type ObjectRef,
   type RequirementView,
   type RowAction,
   type RowActionId,
@@ -115,6 +116,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
+import { addMention, withMentionAction } from "./brain-mentions";
 import { reuseUnchanged } from "./ledger-views";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
@@ -703,15 +705,35 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       if (isWorking(ticket) || inTurn(ticket)) ask({ kind: "interrupt", ticket });
       else void interrupt(ticket);
       break;
+    case "mention":
+      mention({ kind: "ticket", id: ticket.id });
+      break;
     case "cancel":
       ask({ kind: "ticket", ticket });
       break;
   }
 }
-/** The menu of a requirement's group: only cancelling it, after asking. */
+/** The menu of a requirement's group: referencing it in the chat, and cancelling it after asking. */
 function performRequirement(view: RequirementView, id: RowActionId) {
+  if (id === "mention") mention({ kind: "requirement", id: view.requirement.id });
   if (id === "cancel") ask({ kind: "requirement", view });
 }
+// What the brain's composer references next; a row's menu adds to it as well.
+const mentions = ref<ObjectRef[]>([]);
+const mentionsRefused = ref(0);
+watch(
+  () => props.brainSessionId,
+  () => {
+    mentions.value = [];
+  },
+);
+function mention(reference: ObjectRef) {
+  const next = addMention(mentions.value, reference);
+  if (next.full) mentionsRefused.value++;
+  else mentions.value = next.list;
+}
+const requirementActions = (view: RequirementView): RowActions =>
+  withMentionAction(requirementCancellable(view.requirement) ? REQUIREMENT_ACTIONS : { menu: [] });
 async function runInterrupt(ticket: Ticket) {
   showBatchOutcome(await runBatch(batchPlan("interrupt", [ticket]), ""));
 }
@@ -891,6 +913,9 @@ provide(ORCHESTRATOR_CHAT, {
   busy,
   profiles: computed(() => props.profiles),
   showTicket,
+  showRequirement,
+  mentions,
+  mentionsRefused,
   editRisk: ticket => openRiskAction({ kind: "edit", ticket }),
   openBrain: session => {
     emit("changed");
@@ -1785,10 +1810,9 @@ async function setUp() {
                 {{ t("Approve start") }}
               </button>
               <TicketRowActions
-                v-if="requirementCancellable(view.requirement)"
                 class="gh-more-actions"
                 :ticket-key="view.requirement.title"
-                :actions="REQUIREMENT_ACTIONS"
+                :actions="requirementActions(view)"
                 :disabled="!!busy"
                 @act="id => performRequirement(view, id)"
               />
@@ -1872,7 +1896,7 @@ async function setUp() {
                     :approval="approvalPill(ticket)"
                     :hint="pillHint(ticket)"
                     :ticket-key="ticket.key"
-                    :actions="rowActions(ticket)"
+                    :actions="withMentionAction(rowActions(ticket))"
                     :disabled="!!busy"
                     @act="id => perform(ticket, id, 'drawer')"
                   >
