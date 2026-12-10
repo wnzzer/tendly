@@ -86,7 +86,7 @@ import {
   recoveryText,
   isWorking,
   ticketOrder,
-  requirementOrder,
+  finishedOrder,
   ticketBranches,
   ticketNote,
   waitingText,
@@ -194,9 +194,8 @@ const settled = (view: RequirementView) =>
   view.requirement.status === "active" &&
   view.tickets.length > 0 &&
   view.tickets.every(ticket => ticket.stage === "cancelled");
-/** Unfinished requirements, what waits for the person first and the ones whose work is over last. */
 const open = computed(() =>
-  requirementOrder(views.value).filter(
+  views.value.filter(
     view =>
       (view.requirement.status === "draft" ||
         view.requirement.status === "active" ||
@@ -206,9 +205,10 @@ const open = computed(() =>
       !settled(view),
   ),
 );
+/** Finished requirements, the most recently finished first (the server lists by priority, then age). */
 const closed = computed(() => {
   const shown = new Set(open.value);
-  return views.value.filter(view => !shown.has(view));
+  return finishedOrder(views.value.filter(view => !shown.has(view)));
 });
 const selected = computed(() => fullOf(views.value.find(view => view.requirement.id === detailId.value)));
 const endpointHolds = ref<EndpointHold[]>([]);

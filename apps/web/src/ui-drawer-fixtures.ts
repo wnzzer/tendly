@@ -704,9 +704,33 @@ export const requirements: RequirementView[] = [
     "在设置里加一个用量看板：按端点、按天看请求数和 token 用量，低于保留线的端点一眼能看出来；桌面和手机都能用，不引入新的图表库。",
   ),
   view("r-search", "会话全文搜索", "active", search, ["Q-3", "Q-4"], [cond("能按关键词找到半年前的会话")]),
-  view("r-probe", "端点模型检查", "done", shipped, []),
-  view("r-page", "工单独立页面（放弃）", "cancelled", [], []),
+  // Finished, listed as the server does (priority, then the oldest first);
+  // `updated_at` is when each turned done or cancelled.
+  finishedAt(view("r-probe", "端点模型检查", "done", shipped, []), 2880, 1500),
+  finishedAt(
+    view("r-sidebar", "会话侧栏按工作区分组", "done", [ticket("W-1", "侧栏分组与折叠", "delivered")], []),
+    2600,
+    25,
+  ),
+  finishedAt(view("r-page", "工单独立页面（放弃）", "cancelled", [], []), 2400, 900),
+  finishedAt(
+    view("r-contrast", "深色主题对比度修正", "done", [ticket("K-1", "暗色下次要文字对比度", "delivered")], []),
+    2200,
+    240,
+  ),
+  finishedAt(
+    view("r-export", "会话导出为 Markdown", "done", [ticket("X-1", "导出按钮与文件名", "delivered")], []),
+    2000,
+    1900,
+  ),
 ];
+
+/** A finished requirement created and finished the given minutes ago. */
+function finishedAt(item: RequirementView, created: number, finished: number): RequirementView {
+  item.requirement.created_at = ago(created);
+  item.requirement.updated_at = ago(finished);
+  return item;
+}
 
 // `?scene=composer`: the brain's conversation connects (offline), so the
 // composer's target strip and a parked message's withdraw buttons can be shown.

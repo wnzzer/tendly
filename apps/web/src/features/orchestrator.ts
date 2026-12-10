@@ -1520,34 +1520,41 @@ export function ticketActivityAt(ticket: Ticket): number {
   );
 }
 
-/** Order by rank, then the most recent activity first; ties keep the server's order. */
-function byRankThenRecent<T>(items: readonly T[], rank: (item: T) => TicketRank, at: (item: T) => number): T[] {
-  return items
-    .map((item, index) => ({ item, index, rank: TICKET_RANKS.indexOf(rank(item)), at: at(item) }))
-    .sort((a, b) => a.rank - b.rank || b.at - a.at || a.index - b.index)
-    .map(({ item }) => item);
-}
-
-/** The order of a requirement's tickets: what waits for the person, then under way, queued, and what is over last. */
+/**
+ * The order of a requirement's tickets: what waits for the person, then under
+ * way, queued, and what is over last; within a rank the latest activity
+ * first, and ties keep the server's order.
+ */
 export function ticketOrder(tickets: readonly Ticket[]): Ticket[] {
-  return byRankThenRecent(tickets, ticketRank, ticketActivityAt);
+  return tickets
+    .map((ticket, index) => ({
+      ticket,
+      index,
+      rank: TICKET_RANKS.indexOf(ticketRank(ticket)),
+      at: ticketActivityAt(ticket),
+    }))
+    .sort((a, b) => a.rank - b.rank || b.at - a.at || a.index - b.index)
+    .map(({ ticket }) => ticket);
 }
 
-/** A requirement's rank: a plan to approve waits for the person; otherwise its most pressing ticket's. */
-export function requirementRank(view: RequirementView): TicketRank {
-  const status = view.requirement.status;
-  if (status === "draft") return "attention";
-  if (!view.tickets.length) return status === "active" ? "active" : "ended";
-  return TICKET_RANKS[Math.min(...view.tickets.map(ticket => TICKET_RANKS.indexOf(ticketRank(ticket))))];
+/**
+ * When a finished requirement finished. The ledger keeps no completion time:
+ * a requirement's `updated_at` is written when it turns done or cancelled
+ * (`save_requirement` on the server) and, in practice, not after; one still
+ * active whose every ticket was cancelled finished with its last ticket.
+ */
+export function requirementFinishedAt(view: RequirementView): number {
+  const own = stamp(view.requirement.updated_at);
+  if (view.requirement.status === "done" || view.requirement.status === "cancelled") return own;
+  return Math.max(own, ...view.tickets.map(ticket => stamp(ticket.updated_at)));
 }
 
-/** When anything last happened on a requirement or any of its tickets. */
-export const requirementActivityAt = (view: RequirementView): number =>
-  Math.max(stamp(view.requirement.updated_at), ...view.tickets.map(ticketActivityAt));
-
-/** The drawer's order of requirements: the same ranks as tickets, so finished ones sink. */
-export function requirementOrder<View extends RequirementView>(views: readonly View[]): View[] {
-  return byRankThenRecent(views, requirementRank, requirementActivityAt);
+/** The finished requirements, the most recently finished first; ties keep the server's order. */
+export function finishedOrder<View extends RequirementView>(views: readonly View[]): View[] {
+  return views
+    .map((view, index) => ({ view, index, at: requirementFinishedAt(view) }))
+    .sort((a, b) => b.at - a.at || a.index - b.index)
+    .map(({ view }) => view);
 }
 
 /** Running and waiting counts for a requirement's line. */

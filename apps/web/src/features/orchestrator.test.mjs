@@ -40,8 +40,8 @@ import {
   ticketOrder,
   ticketActivityAt,
   ticketRank,
-  requirementOrder,
-  requirementRank,
+  finishedOrder,
+  requirementFinishedAt,
   unmetConditions,
 } from "./orchestrator.ts";
 import { zhCN } from "../i18n/index.ts";
@@ -211,35 +211,31 @@ test("a delivered ticket still being reviewed or asking for approval is not over
   assert.equal(ticketRank(ticket("C", "delivered")), "ended");
 });
 
-test("requirements sort by their most pressing ticket, finished ones last", () => {
+test("finished requirements list the most recently finished first", () => {
   const at = minute => `2026-12-10T10:${String(minute).padStart(2, "0")}:00Z`;
-  const view = (id, status, tickets, updated = "") => ({
+  const view = (id, status, updated, tickets = []) => ({
     requirement: { ...requirement(status, id), updated_at: updated },
     tickets,
     progress: progress({}, tickets.length),
   });
+  // The server's order: priority, then the oldest first.
   const views = [
-    view("all-delivered", "active", [ticket("A", "delivered", { updated_at: at(59) })]),
-    view("running", "active", [
-      ticket("B", "running", { activity: "working", updated_at: at(10) }),
-      ticket("B2", "delivered"),
-    ]),
-    view("plan", "draft", [ticket("C", "draft")], at(5)),
-    view("done", "done", [ticket("D", "delivered", { updated_at: at(58) })]),
-    view("asks", "active", [
-      ticket("E", "running", { last_report: report("waiting", "?", "Which?") }),
-      ticket("E2", "queued", { updated_at: at(30) }),
-    ]),
-    view("queued", "active", [ticket("F", "queued", { updated_at: at(1) })]),
-    view("fresh", "active", [], at(2)),
+    view("old-done", "done", at(5), [ticket("A", "delivered", { updated_at: at(4) })]),
+    view("cancelled", "cancelled", at(30)),
+    // A later ticket update (a worker put to sleep) does not move a done requirement.
+    view("new-done", "done", at(50), [ticket("B", "delivered", { updated_at: at(59) })]),
+    // Still active, every ticket cancelled: it finished with its last ticket.
+    view("all-cancelled", "active", at(1), [ticket("C", "cancelled", { updated_at: at(40) })]),
+    view("unknown", "done", ""),
+    view("mid-done", "done", at(20)),
   ];
   assert.deepEqual(
-    views.map(item => requirementRank(item)),
-    ["ended", "active", "attention", "ended", "attention", "queued", "active"],
+    views.map(item => requirementFinishedAt(item)),
+    [at(5), at(30), at(50), at(40), null, at(20)].map(time => (time ? Date.parse(time) : 0)),
   );
   assert.deepEqual(
-    requirementOrder(views).map(item => item.requirement.id),
-    ["asks", "plan", "running", "fresh", "queued", "all-delivered", "done"],
+    finishedOrder(views).map(item => item.requirement.id),
+    ["new-done", "all-cancelled", "cancelled", "mid-done", "old-done", "unknown"],
   );
 });
 
