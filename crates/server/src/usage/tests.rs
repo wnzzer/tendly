@@ -545,3 +545,110 @@ fn a_short_window_never_has_more_left_than_the_week() {
     assert_eq!(rows[0].estimated_remaining_tokens, Some(20_000_000));
     assert_eq!(rows[0].estimated_remaining_cost, Some(12.0));
 }
+
+/// A Codex rollout: its conversation and directory once, then one token count.
+fn rollout(conversation: &str, input: u64) -> Vec<Value> {
+    vec![
+        serde_json::json!({"timestamp":"2026-10-01T11:00:00Z","type":"session_meta","payload":{"id":conversation,"cwd":"/repo"}}),
+        serde_json::json!({"timestamp":"2026-10-01T11:00:00Z","type":"turn_context","payload":{"model":"house-model-x","cwd":"/repo"}}),
+        serde_json::json!({"timestamp":"2026-10-01T11:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":input},"last_token_usage":{"input_tokens":input,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}}}),
+    ]
+}
+
+#[test]
+fn a_sessions_configuration_revisions_are_homes_of_that_session() {
+    let state = std::env::temp_dir().join(format!("tendly-usage-{}", uuid::Uuid::new_v4()));
+    let session = state.join("sessions/s1");
+    // A session moved to a worktree, then given another endpoint: its client
+    // homes are numbered 2 and 7, and 1 was never written.
+    let codex = session.join("configurations/2/sessions/2026/10/01/rollout.jsonl");
+    write(&codex, &rollout("x2", 100));
+    let claude = session.join("configurations/7/projects/-repo/c7.jsonl");
+    write(
+        &claude,
+        &[
+            serde_json::json!({"type":"assistant","timestamp":"2026-10-01T10:00:00Z","sessionId":"c7","cwd":"/repo",
+            "message":{"id":"m7","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":2}}}),
+        ],
+    );
+    let pi = session.join("configurations/7/sessions/--repo--/p7.jsonl");
+    write(
+        &pi,
+        &[
+            serde_json::json!({"type":"session","id":"p7","timestamp":"2026-10-01T12:00:00Z","cwd":"/repo"}),
+            serde_json::json!({"type":"message","id":"1","timestamp":"2026-10-01T12:00:01Z","message":{"role":"assistant","model":"glm-5.3-flash","usage":{"input":5,"output":1}}}),
+        ],
+    );
+    // Anything but a revision number is not a home.
+    write(
+        &session.join("configurations/notes/leftover.jsonl"),
+        &rollout("x9", 900),
+    );
+
+    let homes = super::handlers::state_homes(&state);
+    let named = |revision: &str| {
+        homes
+            .iter()
+            .any(|(home, name)| home.ends_with(revision) && name.as_deref() == Some("s1"))
+    };
+    assert!(named("configurations/2"), "a revision is a home");
+    assert!(named("configurations/7"));
+    assert!(named("s1"), "and so is the session's own directory");
+    assert!(
+        !homes.iter().any(|(home, _)| home.ends_with("notes")),
+        "a name that is not a number is not a revision"
+    );
+
+    let calls = collect(&homes);
+    assert_eq!(calls.len(), 3, "one call from each client's home");
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.home_session.as_deref() == Some("s1")),
+        "every revision is attributed to its session"
+    );
+    let from = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
+        .unwrap()
+        .timestamp();
+    let result = report(
+        &calls,
+        from,
+        from + 86_400,
+        0,
+        &HashMap::new(),
+        &Prices::default(),
+        &Filter::default(),
+    );
+    assert_eq!(result.totals.tokens.input, 100 + 10 + 5);
+    assert_eq!(result.totals.calls, 3);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn a_transcript_under_a_session_is_counted_once() {
+    let state = std::env::temp_dir().join(format!("tendly-usage-{}", uuid::Uuid::new_v4()));
+    let session = state.join("sessions/s1");
+    // Written before the first configuration change, and after it.
+    write(
+        &session.join("sessions/2026/10/01/rollout.jsonl"),
+        &rollout("x1", 100),
+    );
+    let moved = session.join("configurations/1");
+    write(
+        &moved.join("sessions/2026/10/02/rollout.jsonl"),
+        &rollout("x1", 100),
+    );
+
+    let mut homes = super::handlers::state_homes(&state);
+    assert_eq!(
+        collect(&homes).len(),
+        2,
+        "each file is one call, top level and revision alike"
+    );
+    // A session pointed at a directory the scan already has, as a resumed one
+    // can be, must not read that home twice.
+    homes.push((moved.clone(), Some(Arc::from("s1"))));
+    assert_eq!(collect(&homes).len(), 2);
+    std::fs::remove_dir_all(state).ok();
+}

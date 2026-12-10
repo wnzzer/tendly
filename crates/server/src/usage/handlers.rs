@@ -27,15 +27,7 @@ fn homes(state: &AppState) -> Result<(Vec<Home>, HashMap<String, SessionLink>)> 
         .iter()
         .map(|source| (source.config_dir.clone(), None))
         .collect();
-    for root in ["sessions", "accounts"] {
-        if let Ok(entries) = std::fs::read_dir(state.state_dir.join(root)) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let session = (root == "sessions").then(|| Arc::from(name.as_str()));
-                homes.push((entry.path(), session));
-            }
-        }
-    }
+    homes.extend(state_homes(&state.state_dir));
     let mut links = HashMap::new();
     for session in &sessions {
         if let Some(dir) = &session.native_config_dir {
@@ -51,6 +43,53 @@ fn homes(state: &AppState) -> Result<(Vec<Home>, HashMap<String, SessionLink>)> 
         }
     }
     Ok((homes, links))
+}
+
+/// Every home the state directory holds: one per session, per account, and per
+/// configuration revision of a session.
+pub(super) fn state_homes(state_dir: &Path) -> Vec<Home> {
+    let mut homes = Vec::new();
+    for root in ["sessions", "accounts"] {
+        if let Ok(entries) = std::fs::read_dir(state_dir.join(root)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let session = (root == "sessions").then(|| Arc::from(name.as_str()));
+                let path = entry.path();
+                // A session whose configuration changed writes its client home
+                // under `configurations/<revision>` from then on, and the
+                // revision only ever rises: every one of them is a home of
+                // this same session, and their numbers may skip.
+                let revisions = if session.is_some() {
+                    revision_homes(&path)
+                } else {
+                    Vec::new()
+                };
+                homes.push((path, session.clone()));
+                homes.extend(revisions.into_iter().map(|home| (home, session.clone())));
+            }
+        }
+    }
+    homes
+}
+
+/// The homes a session's configuration revisions gave it, oldest number first.
+pub(super) fn revision_homes(session: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(session.join("configurations")) else {
+        return Vec::new();
+    };
+    let mut homes: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            !name.is_empty()
+                && name.bytes().all(|byte| byte.is_ascii_digit())
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    homes.sort();
+    homes
 }
 
 /// Read every transcript once, in the background after start, so the usage
