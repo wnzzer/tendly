@@ -1055,3 +1055,18 @@ test("integration deferral and review budget helpers format and translate all ke
     assert.ok(Object.hasOwn(zhCN, key), key);
   }
 });
+
+test("a finished requirement is one line that opens its tickets in place, a page at a time", async () => {
+  const { sourceText } = await import("../source-text.mjs");
+  const pane = sourceText(new URL("./OrchestratorPane.vue", import.meta.url)).replace(/\s+/g, " ");
+  assert.match(
+    pane,
+    /<details v-if="closed\.length && filter === 'all'" class="grp closed">/,
+    "the section stays folded",
+  );
+  assert.match(pane, /:aria-expanded="finishedOpen\.has\(item\.view\.requirement\.id\)" @click="toggleFinished\(/);
+  assert.match(pane, /<div v-if="finishedOpen\.has\(item\.view\.requirement\.id\)" class="fin-tickets">/);
+  assert.match(pane, /@click="finishedLimit \+= FINISHED_PAGE"/);
+  assert.equal(zhCN["Show more ({count} left)"], "显示更多（剩余 {count}）");
+  assert.equal(zhCN.Yesterday, "昨天");
+});

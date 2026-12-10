@@ -216,6 +216,14 @@ const finishedLimit = ref(FINISHED_PAGE);
 const finished = computed(() => finishedSections(closed.value.filter(groupVisible), finishedLimit.value, now.value));
 const FINISHED_DAY = { today: "Today", yesterday: "Yesterday", earlier: "Earlier" } as const;
 /** The quiet words after a finished requirement's title: when, how many tickets, and a cancellation. */
+/** Finished requirements opened in place to show their tickets; folded until clicked. */
+const finishedOpen = ref<Set<string>>(new Set());
+function toggleFinished(id: string) {
+  const next = new Set(finishedOpen.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  finishedOpen.value = next;
+}
 function finishedMeta(view: RequirementView, at: number) {
   const words = [at ? since(new Date(at).toISOString(), now.value) : ""];
   if (view.progress.tickets) words.push(t("{count} tickets", { count: view.progress.tickets }));
@@ -1984,18 +1992,38 @@ async function setUp() {
             </summary>
             <template v-for="section in finished.sections" :key="section.day">
               <p class="fin-day">{{ t(FINISHED_DAY[section.day]) }}</p>
-              <div v-for="item in section.items" :key="item.view.requirement.id" class="tr-line fin">
-                <button
-                  type="button"
-                  class="tr openable"
-                  :title="item.view.requirement.title"
-                  @click="showDetail(item.view.requirement.id)"
-                >
-                  <span class="dt idle" />
-                  <span class="nm">{{ item.view.requirement.title }}</span>
-                  <span class="fin-meta">{{ finishedMeta(item.view, item.at) }}</span>
-                </button>
-              </div>
+              <template v-for="item in section.items" :key="item.view.requirement.id">
+                <div class="tr-line fin">
+                  <button
+                    type="button"
+                    class="tr openable"
+                    :title="item.view.requirement.title"
+                    :aria-expanded="finishedOpen.has(item.view.requirement.id)"
+                    @click="toggleFinished(item.view.requirement.id)"
+                  >
+                    <span class="dt idle" />
+                    <span class="nm">{{ item.view.requirement.title }}</span>
+                    <span class="fin-meta">{{ finishedMeta(item.view, item.at) }}</span>
+                  </button>
+                </div>
+                <!-- Its tickets only when asked for, as quiet as the line above; its page is one more click. -->
+                <div v-if="finishedOpen.has(item.view.requirement.id)" class="fin-tickets">
+                  <button
+                    v-for="ticket in ticketOrder(item.view.tickets)"
+                    :key="ticket.id"
+                    type="button"
+                    class="fin-ticket"
+                    :title="ticket.title"
+                    @click="showTicket(ticket.id)"
+                  >
+                    <TicketStateIcon :ticket="ticket" :size="12" /><span class="tr-key">{{ ticket.key }}</span
+                    ><span class="tr-title">{{ ticket.title }}</span>
+                  </button>
+                  <button type="button" class="gh-more fin-page" @click="showDetail(item.view.requirement.id)">
+                    {{ t("Requirement") }} ›
+                  </button>
+                </div>
+              </template>
             </template>
             <button v-if="finished.hidden" type="button" class="gh-more" @click="finishedLimit += FINISHED_PAGE">
               {{ t("Show more ({count} left)", { count: finished.hidden }) }}
@@ -3567,6 +3595,42 @@ async function setUp() {
   .grp.closed .fin .tr.openable:hover {
     color: var(--ink-soft);
   }
+}
+.fin-tickets {
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 var(--space-1) 26px;
+  padding-left: var(--space-2);
+  border-left: 1px solid var(--line);
+}
+.fin-ticket {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 22px;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--faint);
+  font: inherit;
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .fin-ticket:hover {
+    background: var(--fill);
+    color: var(--ink-soft);
+  }
+}
+.fin-ticket .tr-title {
+  white-space: nowrap;
+}
+.grp.closed .fin-page {
+  margin: 0;
+  align-self: flex-start;
 }
 .fin-meta {
   flex: none;
