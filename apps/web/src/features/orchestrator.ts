@@ -1557,6 +1557,43 @@ export function finishedOrder<View extends RequirementView>(views: readonly View
     .map(({ view }) => view);
 }
 
+/** The day a finished requirement is listed under: today, yesterday (local time) or earlier. */
+export type FinishedDay = "today" | "yesterday" | "earlier";
+export function finishedDay(at: number, now = Date.now()): FinishedDay {
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  if (at >= midnight.getTime()) return "today";
+  midnight.setDate(midnight.getDate() - 1);
+  return at >= midnight.getTime() ? "yesterday" : "earlier";
+}
+
+export interface FinishedSection<View extends RequirementView> {
+  day: FinishedDay;
+  items: { view: View; at: number }[];
+}
+
+/**
+ * The finished list as the panel shows it: the most recently finished first,
+ * only the first `limit`, under a heading per day; `hidden` is how many more
+ * "Show more" would bring.
+ */
+export function finishedSections<View extends RequirementView>(
+  views: readonly View[],
+  limit: number,
+  now = Date.now(),
+): { sections: FinishedSection<View>[]; hidden: number } {
+  const ordered = finishedOrder(views);
+  const sections: FinishedSection<View>[] = [];
+  for (const view of ordered.slice(0, Math.max(0, limit))) {
+    const at = requirementFinishedAt(view);
+    const day = finishedDay(at, now);
+    const last = sections[sections.length - 1];
+    if (last?.day === day) last.items.push({ view, at });
+    else sections.push({ day, items: [{ view, at }] });
+  }
+  return { sections, hidden: Math.max(0, ordered.length - Math.max(0, limit)) };
+}
+
 /** Running and waiting counts for a requirement's line. */
 export function counts(view: RequirementView): { running: number; waiting: number } {
   let running = 0,

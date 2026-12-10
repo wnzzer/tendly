@@ -723,6 +723,32 @@ export const requirements: RequirementView[] = [
     2000,
     1900,
   ),
+  ...(
+    [
+      ["工作区固定与排序", 90, 3],
+      ["终端字体跟随设置", 150, 1],
+      ["审批弹窗键盘操作", 1500, 2],
+      ["端点配额提醒文案", 1700, 4],
+      ["会话标题自动生成", 3100, 2],
+      ["Windows 路径兼容", 4400, 5],
+      ["复制代码块按钮", 5800, 1],
+      ["更新提示走官方源", 7300, 2],
+      ["工单详情折叠长输出", 8600, 3],
+      ["安装脚本校验签名", 10100, 2],
+    ] as const
+  ).map(([title, finished, count], index) =>
+    finishedAt(
+      view(
+        `r-old-${index}`,
+        title,
+        "done",
+        Array.from({ length: count }, (_, n) => ticket(`O${index}-${n + 1}`, `${title} ${n + 1}`, "delivered")),
+        [],
+      ),
+      finished + 600,
+      finished,
+    ),
+  ),
 ];
 
 /** A finished requirement created and finished the given minutes ago. */

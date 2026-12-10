@@ -86,7 +86,7 @@ import {
   recoveryText,
   isWorking,
   ticketOrder,
-  finishedOrder,
+  finishedSections,
   ticketBranches,
   ticketNote,
   waitingText,
@@ -205,11 +205,25 @@ const open = computed(() =>
       !settled(view),
   ),
 );
-/** Finished requirements, the most recently finished first (the server lists by priority, then age). */
+/** Finished requirements (the server lists them by priority, then age). */
 const closed = computed(() => {
   const shown = new Set(open.value);
-  return finishedOrder(views.value.filter(view => !shown.has(view)));
+  return views.value.filter(view => !shown.has(view));
 });
+/** How many finished requirements the folded section lists before "Show more". */
+const FINISHED_PAGE = 8;
+const finishedLimit = ref(FINISHED_PAGE);
+/** The finished section: the most recently finished first, a few at a time, by day. */
+const finished = computed(() => finishedSections(closed.value.filter(groupVisible), finishedLimit.value, now.value));
+const FINISHED_DAY = { today: "Today", yesterday: "Yesterday", earlier: "Earlier" } as const;
+/** The quiet words after a finished requirement's title: when, how many tickets, and a cancellation. */
+function finishedMeta(view: RequirementView, at: number) {
+  const words = [at ? since(new Date(at).toISOString(), now.value) : ""];
+  if (view.progress.tickets) words.push(t("{count} tickets", { count: view.progress.tickets }));
+  if (view.requirement.status === "cancelled") words.push(t("Cancelled"));
+  else if (settled(view)) words.push(t("All tickets cancelled"));
+  return words.filter(Boolean).join(" · ");
+}
 const selected = computed(() => fullOf(views.value.find(view => view.requirement.id === detailId.value)));
 const endpointHolds = ref<EndpointHold[]>([]);
 const brainPermissions = computed(
@@ -1962,23 +1976,31 @@ async function setUp() {
                   : t("No matching tickets")
             }}
           </p>
+          <!-- Finished requirements stay folded: one quiet line each, the latest first, by day. -->
           <details v-if="closed.length && filter === 'all'" class="grp closed">
             <summary class="gh">
-              <span class="gh-title">{{ t("Finished") }}</span><span class="gh-pct">{{ closed.length }}</span>
+              <span class="gh-title">{{ t("Finished") }}</span><span class="gh-pct">{{
+                closed.filter(groupVisible).length
+              }}</span>
             </summary>
-            <div v-for="view in closed.filter(groupVisible)" :key="view.requirement.id" class="tr-line faded">
-              <button type="button" class="tr openable" @click="showDetail(view.requirement.id)">
-                <span class="dt idle" />
-                <span class="nm">{{ view.requirement.title }}</span>
-                <span class="tr-st">{{
-                  view.requirement.status === "done"
-                    ? t("Done")
-                    : settled(view)
-                      ? t("All tickets cancelled")
-                      : t("Cancelled")
-                }}</span>
-              </button>
-            </div>
+            <template v-for="section in finished.sections" :key="section.day">
+              <p class="fin-day">{{ t(FINISHED_DAY[section.day]) }}</p>
+              <div v-for="item in section.items" :key="item.view.requirement.id" class="tr-line fin">
+                <button
+                  type="button"
+                  class="tr openable"
+                  :title="item.view.requirement.title"
+                  @click="showDetail(item.view.requirement.id)"
+                >
+                  <span class="dt idle" />
+                  <span class="nm">{{ item.view.requirement.title }}</span>
+                  <span class="fin-meta">{{ finishedMeta(item.view, item.at) }}</span>
+                </button>
+              </div>
+            </template>
+            <button v-if="finished.hidden" type="button" class="gh-more" @click="finishedLimit += FINISHED_PAGE * 2">
+              {{ t("Show more ({count} left)", { count: finished.hidden }) }}
+            </button>
           </details>
           <p v-if="!views.length" class="drawer-empty">
             {{ t("No requirements yet. Tell the super agent what you want done.") }}
@@ -3524,6 +3546,37 @@ async function setUp() {
 }
 .grp.closed .tr {
   color: var(--muted);
+}
+/* Finished work recedes: a smaller, fainter, tighter line than a requirement under way. */
+.fin-day {
+  margin: var(--space-2) 0 0;
+  padding: 0 var(--space-2) 0 26px;
+  color: var(--faint);
+  font-size: var(--text-xs);
+  line-height: 20px;
+}
+.grp.closed .fin .tr {
+  min-height: 24px;
+  color: var(--faint);
+  font-size: var(--text-xs);
+}
+.grp.closed .fin .dt {
+  width: 6px;
+  height: 6px;
+}
+@media (hover: hover) {
+  .grp.closed .fin .tr.openable:hover {
+    color: var(--ink-soft);
+  }
+}
+.fin-meta {
+  flex: none;
+  justify-self: end;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.narrow .grp.closed .fin .tr {
+  min-height: 32px;
 }
 .drawer-empty {
   padding: var(--space-8) var(--space-5);

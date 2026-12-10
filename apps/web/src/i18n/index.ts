@@ -3268,6 +3268,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{keys} off the critical path": "{keys} 不在关键路径上",
   "Started {time} ago": "{time} 前开始",
   Finished: "已结束",
+  Yesterday: "昨天",
+  "Show more ({count} left)": "显示更多（还有 {count} 个）",
   "Worker sessions running at once; your own sessions do not count": "同时运行的执行会话数；你自己的会话不算",
   "Hide tickets": "收起工单",
   "Show tickets": "查看工单",

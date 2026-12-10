@@ -40,7 +40,9 @@ import {
   ticketOrder,
   ticketActivityAt,
   ticketRank,
+  finishedDay,
   finishedOrder,
+  finishedSections,
   requirementFinishedAt,
   unmetConditions,
 } from "./orchestrator.ts";
@@ -237,6 +239,46 @@ test("finished requirements list the most recently finished first", () => {
     finishedOrder(views).map(item => item.requirement.id),
     ["new-done", "all-cancelled", "cancelled", "mid-done", "old-done", "unknown"],
   );
+});
+
+test("the finished list shows a page at a time, under today, yesterday and earlier", () => {
+  const now = new Date(2026, 11, 10, 15, 0).getTime();
+  const local = (day, hour) => new Date(2026, 11, day, hour, 0).toISOString();
+  assert.equal(finishedDay(new Date(2026, 11, 10, 0, 0).getTime(), now), "today");
+  assert.equal(finishedDay(new Date(2026, 11, 9, 23, 59).getTime(), now), "yesterday");
+  assert.equal(finishedDay(new Date(2026, 11, 9, 0, 0).getTime(), now), "yesterday");
+  assert.equal(finishedDay(new Date(2026, 11, 8, 23, 59).getTime(), now), "earlier");
+  assert.equal(finishedDay(0, now), "earlier", "no time at all is earlier");
+  const view = (id, updated) => ({
+    requirement: { ...requirement("done", id), updated_at: updated },
+    tickets: [],
+    progress: progress({}, 0),
+  });
+  const views = [
+    view("d8", local(8, 9)),
+    view("t1", local(10, 9)),
+    view("y1", local(9, 20)),
+    view("t2", local(10, 14)),
+    view("d5", local(5, 9)),
+    view("y2", local(9, 1)),
+  ];
+  const shape = ({ sections, hidden }) => [sections.map(s => [s.day, s.items.map(i => i.view.requirement.id)]), hidden];
+  assert.deepEqual(shape(finishedSections(views, 4, now)), [
+    [
+      ["today", ["t2", "t1"]],
+      ["yesterday", ["y1", "y2"]],
+    ],
+    2,
+  ]);
+  assert.deepEqual(shape(finishedSections(views, 10, now)), [
+    [
+      ["today", ["t2", "t1"]],
+      ["yesterday", ["y1", "y2"]],
+      ["earlier", ["d8", "d5"]],
+    ],
+    0,
+  ]);
+  assert.deepEqual(shape(finishedSections([], 8, now)), [[], 0]);
 });
 
 test("the bar shows each stage's share, drafts with the queued", () => {
