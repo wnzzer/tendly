@@ -6190,6 +6190,87 @@ async fn recent_refs_list_the_objects_the_person_last_addressed_from_the_brain()
 }
 
 #[tokio::test]
+async fn a_person_references_tickets_without_changing_the_recipient() {
+    use tendly_domain::{Ref, RefKind};
+
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            ticket(&f, "A", &[], "conclusion"),
+            ticket(&f, "B", &[], "conclusion")
+        ]),
+    )
+    .await;
+    let a = Ref::uuid(RefKind::Ticket, ids["A"].parse().unwrap());
+    let b = Ref::uuid(RefKind::Ticket, ids["B"].parse().unwrap());
+    let r = Ref::uuid(RefKind::Requirement, requirement.parse().unwrap());
+    let path = format!("/api/sessions/{}/conversation/message", brain.id);
+
+    // The client's names count for nothing: the snapshot comes from the ledger.
+    let id = Uuid::new_v4();
+    let (status, receipt) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"id": id, "content": "Write the doc A needs", "mentions": [a, r, a]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    // Still addressed to the brain itself.
+    assert_eq!(
+        receipt["target_ref"],
+        json!(Ref::uuid(RefKind::Session, brain.id))
+    );
+    let event = f
+        .state
+        .store
+        .object_event(&Ref::uuid(RefKind::Message, id))
+        .unwrap()
+        .unwrap();
+    let mentions = event.payload["mentions"].as_array().expect("mentions");
+    assert_eq!(mentions.len(), 2, "each object once: {}", event.payload);
+    assert_eq!(mentions[0]["ref"], json!(a));
+    assert_eq!(mentions[0]["key"], "A");
+    assert_eq!(mentions[0]["title"], "Ticket A");
+    assert!(mentions[0]["state"].is_string());
+    assert_eq!(mentions[0]["requirement_ref"], json!(r));
+    assert_eq!(mentions[1]["ref"], json!(r));
+    assert!(mentions[1].get("key").is_none());
+
+    // At most four, only tickets and requirements, only this brain's.
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"id": Uuid::new_v4(), "content": "x", "mentions": [a, b, r,
+            Ref::uuid(RefKind::Ticket, Uuid::new_v4()), Ref::uuid(RefKind::Ticket, Uuid::new_v4())]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &path,
+        json!({"id": Uuid::new_v4(), "content": "x",
+            "mentions": [Ref::uuid(RefKind::Session, brain.id)]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (other, _) = brain_with_token(&f).await;
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{}/conversation/message", other.id),
+        json!({"id": Uuid::new_v4(), "content": "x", "mentions": [a]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_question_offers_replies_a_command_and_a_check_that_answers_it_when_done() {
     let (f, brain, token, _, _) = stall_fixture().await;
     set_brain_window(&f, 0).await;

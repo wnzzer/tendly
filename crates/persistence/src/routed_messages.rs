@@ -12,6 +12,36 @@ pub struct MessageRoute {
     pub steer: bool,
     pub text: String,
     pub revision: Option<u64>,
+    /// The tickets and requirements the person referenced, as the ledger
+    /// named them when the message was sent.
+    pub mentions: Vec<Mention>,
+}
+
+/// A ticket or requirement a person's message refers to, without making it
+/// the recipient. The snapshot rides in the message's event payload and in
+/// its conversation event, so a later rename does not rewrite what was said.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Mention {
+    #[serde(rename = "ref")]
+    pub reference: Ref,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub title: String,
+    /// The ticket's stage or the requirement's status.
+    pub state: String,
+    /// The requirement a referenced ticket belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_ref: Option<Ref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_title: Option<String>,
+}
+
+/// The mentions stored in a message event's payload; none for older events.
+pub(crate) fn payload_mentions(payload: &Value) -> Vec<Mention> {
+    payload
+        .get("mentions")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
 }
 
 impl MessageRoute {
@@ -101,18 +131,16 @@ impl Store {
             "Message",
             delivery,
         )?;
-        record_event(
-            &tx,
-            "message",
-            &reference,
-            message.refs.clone(),
-            json!({
-                "mode": mode,
-                "causes": causes,
-                "requested_session_ref": message.requested_session.map(|id| Ref::uuid(RefKind::Session, id)),
-                "allow_delivered_worker": message.allow_delivered_worker,
-            }),
-        )?;
+        let mut payload = json!({
+            "mode": mode,
+            "causes": causes,
+            "requested_session_ref": message.requested_session.map(|id| Ref::uuid(RefKind::Session, id)),
+            "allow_delivered_worker": message.allow_delivered_worker,
+        });
+        if !message.mentions.is_empty() {
+            payload["mentions"] = json!(message.mentions);
+        }
+        record_event(&tx, "message", &reference, message.refs.clone(), payload)?;
         tx.execute(
             "INSERT INTO routed_messages(ref,requested_session_id,mode,text,text_hash,delivery,revision,ack)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -186,6 +214,7 @@ impl Store {
                     steer: mode == "steer",
                     text,
                     revision,
+                    mentions: payload_mentions(&event.payload),
                 })
             })
             .collect()
@@ -304,6 +333,40 @@ impl Store {
             .collect()
     }
 
+    /// What a person's reference to a ticket or requirement names now, for
+    /// the snapshot a message carries. `None` for any other kind of object
+    /// or one the ledger does not have.
+    pub fn mention(&self, reference: &Ref) -> Result<Option<Mention>> {
+        let Some(id) = reference.uuid_id() else {
+            return Ok(None);
+        };
+        match reference.kind {
+            RefKind::Ticket => {
+                let Some(ticket) = self.ticket(id)? else {
+                    return Ok(None);
+                };
+                let requirement = self.requirement(ticket.requirement_id)?;
+                Ok(Some(Mention {
+                    reference: reference.clone(),
+                    key: Some(ticket.key),
+                    title: ticket.title,
+                    state: stage_name(&ticket.stage),
+                    requirement_ref: Some(Ref::uuid(RefKind::Requirement, ticket.requirement_id)),
+                    requirement_title: requirement.map(|requirement| requirement.title),
+                }))
+            }
+            RefKind::Requirement => Ok(self.requirement(id)?.map(|requirement| Mention {
+                reference: reference.clone(),
+                key: None,
+                title: requirement.title,
+                state: stage_name(&requirement.status),
+                requirement_ref: None,
+                requirement_title: None,
+            })),
+            _ => Ok(None),
+        }
+    }
+
     pub fn message_status(&self, reference: &Ref) -> Result<Option<Value>> {
         self.connection.lock().expect("sqlite lock").query_row(
             "SELECT m.delivery,m.session_id,m.status_reason,o.replaces
@@ -321,4 +384,11 @@ impl Store {
             },
         ).optional()
     }
+}
+
+fn stage_name(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }

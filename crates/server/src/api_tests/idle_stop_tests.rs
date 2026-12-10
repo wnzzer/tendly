@@ -387,6 +387,7 @@ async fn a_cancelled_worker_waits_for_its_turn_approval_check_and_parked_message
         steer: false,
         text: "Follow up later".into(),
         revision: None,
+        mentions: Vec::new(),
     };
     f.state
         .store

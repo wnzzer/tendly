@@ -177,6 +177,8 @@ pub(crate) async fn perform_locked(
         content: brief(state, &source, to).await?,
         configuration_revision: None,
         target_ref: None,
+        mentions: Vec::new(),
+        mentioned: Vec::new(),
         routed_ref: None,
         automated: true,
     };

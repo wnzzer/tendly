@@ -930,6 +930,9 @@ impl Store {
             }
             message["ref"] = json!(reference);
             message["refs"] = json!(event.refs);
+            if let Some(mentions) = event.payload.get("mentions") {
+                message["mentions"] = mentions.clone();
+            }
         } else if let Some(source) = reference {
             use tendly_domain::{Ref, RefEnvelope, RefKind};
             let session = Ref::uuid(RefKind::Session, id);

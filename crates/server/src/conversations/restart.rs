@@ -616,6 +616,8 @@ async fn perform_locked(
             content: notice(&changes),
             configuration_revision: None,
             target_ref: None,
+            mentions: Vec::new(),
+            mentioned: Vec::new(),
             routed_ref: None,
             automated: true,
         };

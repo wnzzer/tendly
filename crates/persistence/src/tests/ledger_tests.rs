@@ -627,6 +627,7 @@ fn ref_preview_upgrade_keeps_pending_messages_and_events() {
         steer: false,
         text: "Still waiting in the REF preview".into(),
         revision: None,
+        mentions: Vec::new(),
     };
     let ack = serde_json::json!({"message_id": message.id, "delivery": "parked"});
     let event;
@@ -1314,4 +1315,101 @@ fn upgrades_from_45_to_48_and_handles_old_47_context_cap_idempotently() {
             schema = Some(now);
         }
     }
+}
+
+#[test]
+fn a_message_keeps_the_snapshot_of_what_it_references() {
+    use tendly_domain::{Ref, RefEnvelope, RefKind};
+
+    let store = Store::open(":memory:").unwrap();
+    let workspace = store.create_workspace("fixture", "/fixture").unwrap();
+    let brain = store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "Brain")
+        .unwrap();
+    let now = Utc::now();
+    let requirement = Requirement {
+        id: Uuid::new_v4(),
+        brain_session_id: brain.id,
+        title: "Feishu".to_owned(),
+        goal: "Connect".to_owned(),
+        priority: 0,
+        status: RequirementStatus::Active,
+        acceptance: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let first = ticket(&requirement, workspace.id, "A");
+    store.create_plan(&requirement, &[first.clone()]).unwrap();
+
+    let ticket_ref = Ref::uuid(RefKind::Ticket, first.id);
+    let requirement_ref = Ref::uuid(RefKind::Requirement, requirement.id);
+    let mention = store.mention(&ticket_ref).unwrap().unwrap();
+    assert_eq!(mention.key.as_deref(), Some("A"));
+    assert_eq!(mention.title, "Ticket A");
+    assert_eq!(mention.state, "draft");
+    assert_eq!(mention.requirement_ref.as_ref(), Some(&requirement_ref));
+    assert_eq!(mention.requirement_title.as_deref(), Some("Feishu"));
+    let whole = store.mention(&requirement_ref).unwrap().unwrap();
+    assert_eq!(
+        (whole.title.as_str(), whole.state.as_str()),
+        ("Feishu", "active")
+    );
+    assert!(
+        store
+            .mention(&Ref::uuid(RefKind::Ticket, Uuid::new_v4()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .mention(&Ref::uuid(RefKind::Session, brain.id))
+            .unwrap()
+            .is_none()
+    );
+
+    let message = MessageRoute {
+        id: Uuid::new_v4(),
+        refs: RefEnvelope {
+            target_ref: Ref::uuid(RefKind::Session, brain.id),
+            source_ref: Ref::person(),
+            caused_by: None,
+            supersedes: None,
+        },
+        requested_session: Some(brain.id),
+        allow_delivered_worker: false,
+        steer: false,
+        text: "Write the doc".into(),
+        revision: None,
+        mentions: vec![mention.clone(), whole.clone()],
+    };
+    let ack = serde_json::json!({"message_id": message.id, "delivery": "parked"});
+    assert!(matches!(
+        store.enqueue_message(&message, &ack, &[], None).unwrap(),
+        RouteSubmission::New
+    ));
+    let pending = store.pending_messages(None, 10).unwrap();
+    assert_eq!(pending[0].mentions, vec![mention.clone(), whole.clone()]);
+
+    // Once delivered, the person's message in the conversation shows them.
+    store
+        .submit_routed_message(
+            brain.id,
+            &message.id.to_string(),
+            &message.text,
+            false,
+            &message.reference(),
+        )
+        .unwrap();
+    let events = store.conversation(brain.id).unwrap().events;
+    let sent = events
+        .iter()
+        .find(|event| event["id"] == message.id.to_string())
+        .unwrap();
+    assert_eq!(sent["text"], "Write the doc");
+    assert_eq!(sent["mentions"][0]["ref"], serde_json::json!(ticket_ref));
+    assert_eq!(sent["mentions"][0]["key"], "A");
+    assert_eq!(
+        sent["mentions"][1]["ref"],
+        serde_json::json!(requirement_ref)
+    );
 }

@@ -35,6 +35,8 @@ pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Res
         content,
         configuration_revision: None,
         target_ref: None,
+        mentions: Vec::new(),
+        mentioned: Vec::new(),
         routed_ref: None,
         automated: true,
     };
@@ -60,6 +62,8 @@ pub(crate) async fn say_to_running(
             content,
             configuration_revision: None,
             target_ref: None,
+            mentions: Vec::new(),
+            mentioned: Vec::new(),
             routed_ref: None,
             automated: true,
         },
@@ -82,6 +86,8 @@ pub(crate) async fn nudge_running(
         content,
         configuration_revision: None,
         target_ref: None,
+        mentions: Vec::new(),
+        mentioned: Vec::new(),
         routed_ref: None,
         automated: true,
     };
@@ -148,6 +154,13 @@ pub(super) struct MessageInput {
     pub(super) content: String,
     pub(super) configuration_revision: Option<u64>,
     pub(super) target_ref: Option<tendly_domain::Ref>,
+    /// Tickets or requirements the message is about; the recipient stays
+    /// `target_ref`. Only a super agent's conversation takes them.
+    #[serde(default)]
+    pub(super) mentions: Vec<tendly_domain::Ref>,
+    /// The ledger's snapshot of `mentions`, resolved when it was routed.
+    #[serde(skip)]
+    pub(super) mentioned: Vec<tendly_persistence::Mention>,
     #[serde(skip)]
     pub(super) routed_ref: Option<tendly_domain::Ref>,
     #[serde(skip)]
@@ -353,6 +366,8 @@ pub(super) async fn send_locked(
             content: notice,
             configuration_revision: None,
             target_ref: None,
+            mentions: Vec::new(),
+            mentioned: Vec::new(),
             routed_ref: None,
             automated: true,
         };
@@ -500,14 +515,59 @@ pub(super) async fn steer_locked(
 }
 
 fn native_content(input: &MessageInput) -> std::borrow::Cow<'_, str> {
-    if let Some(target) = input.target_ref.as_ref().filter(|target| {
-        input.routed_ref.is_some()
-            && target.kind == tendly_domain::RefKind::Requirement
-            && !input.content.trim_start().starts_with('/')
-    }) {
-        return format!("[target_ref: {target}]\n{}", input.content).into();
+    if input.routed_ref.is_none() || input.content.trim_start().starts_with('/') {
+        return input.content.as_str().into();
     }
-    input.content.as_str().into()
+    let mut prefix = refs_header(&input.mentioned);
+    if let Some(target) = input
+        .target_ref
+        .as_ref()
+        .filter(|target| target.kind == tendly_domain::RefKind::Requirement)
+    {
+        prefix += &format!("[target_ref: {target}]\n");
+    }
+    if prefix.is_empty() {
+        return input.content.as_str().into();
+    }
+    (prefix + &input.content).into()
+}
+
+/// The lines ahead of a message which say exactly which tickets and
+/// requirements the person means; empty when the message names none.
+pub(crate) fn refs_header(mentions: &[tendly_persistence::Mention]) -> String {
+    if mentions.is_empty() {
+        return String::new();
+    }
+    let mut header = String::from("Tendly refs:\n");
+    for mention in mentions {
+        header += &format!("- {}", mention.reference);
+        if let Some(key) = &mention.key {
+            header += &format!(" {}", one_line(key));
+        }
+        header += &format!(" \"{}\" · {}", one_line(&mention.title), mention.state);
+        if let Some(requirement) = &mention.requirement_ref {
+            header += &format!(" · in {requirement}");
+            if let Some(title) = &mention.requirement_title {
+                header += &format!(" \"{}\"", one_line(title));
+            }
+        }
+        header.push('\n');
+    }
+    header + "\n"
+}
+
+/// A name on one line of a header, quoted, and not much longer than a title.
+fn one_line(text: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let flat: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "'");
+    if flat.chars().count() <= MAX_CHARS {
+        return flat;
+    }
+    flat.chars().take(MAX_CHARS).collect::<String>() + "…"
 }
 
 async fn submit(
@@ -826,4 +886,93 @@ pub async fn stop_if_idle(state: &AppState, id: SessionId) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod refs_tests {
+    use super::*;
+    use tendly_domain::{Ref, RefKind};
+    use tendly_persistence::Mention;
+
+    fn routed(content: &str, target: Option<Ref>, mentioned: Vec<Mention>) -> MessageInput {
+        MessageInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            content: content.into(),
+            configuration_revision: None,
+            target_ref: target,
+            mentions: Vec::new(),
+            mentioned,
+            routed_ref: Some(Ref::uuid(RefKind::Message, uuid::Uuid::new_v4())),
+            automated: false,
+        }
+    }
+
+    fn ticket(requirement: uuid::Uuid) -> (Ref, Mention) {
+        let reference = Ref::uuid(RefKind::Ticket, uuid::Uuid::new_v4());
+        let mention = Mention {
+            reference: reference.clone(),
+            key: Some("A-2".into()),
+            title: "Integration \"doc\"\nsecond line".into(),
+            state: "review".into(),
+            requirement_ref: Some(Ref::uuid(RefKind::Requirement, requirement)),
+            requirement_title: Some("Feishu".into()),
+        };
+        (reference, mention)
+    }
+
+    #[test]
+    fn the_header_names_each_reference_from_the_ledger_snapshot() {
+        let requirement = uuid::Uuid::new_v4();
+        let (reference, mention) = ticket(requirement);
+        let whole = Mention {
+            reference: Ref::uuid(RefKind::Requirement, requirement),
+            key: None,
+            title: "Feishu".into(),
+            state: "active".into(),
+            requirement_ref: None,
+            requirement_title: None,
+        };
+        let header = refs_header(&[mention, whole]);
+        assert_eq!(
+            header,
+            format!(
+                "Tendly refs:\n- {reference} A-2 \"Integration 'doc' second line\" · review · in requirement:{requirement} \"Feishu\"\n- requirement:{requirement} \"Feishu\" · active\n\n"
+            )
+        );
+        assert_eq!(refs_header(&[]), "");
+    }
+
+    #[test]
+    fn the_brain_reads_the_refs_ahead_of_the_message() {
+        let requirement = uuid::Uuid::new_v4();
+        let (_, mention) = ticket(requirement);
+        let input = routed("Write it", None, vec![mention.clone()]);
+        let content = native_content(&input);
+        assert!(content.starts_with("Tendly refs:\n- ticket:"), "{content}");
+        assert!(content.ends_with("\n\nWrite it"), "{content}");
+
+        // A requirement recipient keeps its marker after the refs.
+        let target = Ref::uuid(RefKind::Requirement, requirement);
+        let input = routed("Write it", Some(target.clone()), vec![mention.clone()]);
+        let content = native_content(&input);
+        assert!(
+            content.contains(&format!("\n\n[target_ref: {target}]\nWrite it")),
+            "{content}"
+        );
+
+        // A command goes alone, and so does a message without refs.
+        assert_eq!(
+            native_content(&routed("/clear", None, vec![mention])),
+            "/clear"
+        );
+        assert_eq!(native_content(&routed("Plain", None, Vec::new())), "Plain");
+    }
+
+    #[test]
+    fn a_long_title_is_cut_on_one_line() {
+        let title = "x".repeat(300);
+        let cut = one_line(&title);
+        assert_eq!(cut.chars().count(), 121);
+        assert!(cut.ends_with('…'));
+    }
 }

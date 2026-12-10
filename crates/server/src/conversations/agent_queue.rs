@@ -20,6 +20,8 @@ impl Pending {
             content: self.text.clone(),
             configuration_revision: None,
             target_ref: None,
+            mentions: Vec::new(),
+            mentioned: Vec::new(),
             routed_ref: None,
             automated: true,
         }

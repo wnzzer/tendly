@@ -3,7 +3,7 @@
 use super::*;
 use commands::{MessageInput, send_locked, steer_locked, validate_message};
 use tendly_domain::{AgentRole, Ref, RefEnvelope, RefKind, TicketStage};
-use tendly_persistence::{MessageRoute, RouteSubmission};
+use tendly_persistence::{Mention, MessageRoute, RouteSubmission};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -211,7 +211,21 @@ pub(super) async fn person(
         _ if explicit.is_some_and(|target| target != session) => {
             return Err(ApiError::missing("Target"));
         }
+        _ if !input.mentions.is_empty() => {
+            return Err(ApiError::bad(
+                "Only a super agent's conversation takes references",
+            ));
+        }
         _ => return Ok(None),
+    };
+    let mentions = if input.mentions.is_empty() {
+        Vec::new()
+    } else if role == Some(AgentRole::Brain) {
+        mentions(state, id, &input.mentions).await?
+    } else {
+        return Err(ApiError::bad(
+            "Only a super agent's conversation takes references",
+        ));
     };
     let explicit_worker_from_brain =
         role == Some(AgentRole::Brain) && target.kind == RefKind::Ticket;
@@ -235,10 +249,55 @@ pub(super) async fn person(
         steer,
         text: input.content.clone(),
         revision: input.configuration_revision,
+        mentions,
     };
     route(state, message, None, Vec::new(), start_recipient)
         .await
         .map(Some)
+}
+
+/// The most references one message carries.
+pub(crate) const MAX_MENTIONS: usize = 4;
+
+/// The ledger's snapshot of each ticket or requirement a person's message to
+/// `brain` references, in the order given, each once. Whatever the client
+/// named them, the names come from the ledger; an object outside this
+/// brain's ledger is refused as missing.
+async fn mentions(state: &AppState, brain: SessionId, refs: &[Ref]) -> Result<Vec<Mention>> {
+    let mut unique: Vec<Ref> = Vec::new();
+    for reference in refs {
+        if !unique.contains(reference) {
+            unique.push(reference.clone());
+        }
+    }
+    if unique.len() > MAX_MENTIONS {
+        return Err(ApiError::bad(format!(
+            "A message references at most {MAX_MENTIONS} tickets or requirements"
+        )));
+    }
+    if unique
+        .iter()
+        .any(|reference| !matches!(reference.kind, RefKind::Ticket | RefKind::Requirement))
+    {
+        return Err(ApiError::bad(
+            "A message can reference only tickets and requirements",
+        ));
+    }
+    let found = db(state, move |store| {
+        let mut found = Vec::with_capacity(unique.len());
+        for reference in &unique {
+            if !store.object_owned_by(reference, brain)? {
+                return Ok(None);
+            }
+            match store.mention(reference)? {
+                Some(mention) => found.push(mention),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(found))
+    })
+    .await?;
+    found.ok_or_else(|| ApiError::missing("Mention"))
 }
 
 pub(crate) async fn from_brain(
@@ -286,6 +345,7 @@ pub(crate) async fn from_brain(
         steer,
         text: text.to_owned(),
         revision: None,
+        mentions: Vec::new(),
     };
     route(state, message, None, Vec::new(), start_recipient).await
 }
@@ -311,6 +371,7 @@ pub(crate) async fn system_message(
         steer: false,
         text,
         revision: None,
+        mentions: Vec::new(),
     };
     route(
         state,
@@ -443,6 +504,8 @@ fn input(message: &MessageRoute, enforce_revision: bool) -> MessageInput {
             None
         },
         target_ref: Some(message.refs.target_ref.clone()),
+        mentions: Vec::new(),
+        mentioned: message.mentions.clone(),
         routed_ref: Some(message.reference()),
         automated: false,
     }
@@ -628,6 +691,7 @@ async fn enqueue_system_message(
         steer: false,
         text,
         revision: None,
+        mentions: Vec::new(),
     };
     let to = recipient(state, &message).await?;
     let ack = receipt(
