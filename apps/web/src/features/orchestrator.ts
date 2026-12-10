@@ -1557,6 +1557,9 @@ export function finishedOrder<View extends RequirementView>(views: readonly View
     .map(({ view }) => view);
 }
 
+/** How many finished requirements the folded section lists at first, and each "Show more" adds. */
+export const FINISHED_PAGE = 10;
+
 /** The day a finished requirement is listed under: today, yesterday (local time) or earlier. */
 export type FinishedDay = "today" | "yesterday" | "earlier";
 export function finishedDay(at: number, now = Date.now()): FinishedDay {
@@ -1579,7 +1582,7 @@ export interface FinishedSection<View extends RequirementView> {
  */
 export function finishedSections<View extends RequirementView>(
   views: readonly View[],
-  limit: number,
+  limit = FINISHED_PAGE,
   now = Date.now(),
 ): { sections: FinishedSection<View>[]; hidden: number } {
   const ordered = finishedOrder(views);

@@ -43,6 +43,7 @@ import {
   finishedDay,
   finishedOrder,
   finishedSections,
+  FINISHED_PAGE,
   requirementFinishedAt,
   unmetConditions,
 } from "./orchestrator.ts";
@@ -279,6 +280,19 @@ test("the finished list shows a page at a time, under today, yesterday and earli
     0,
   ]);
   assert.deepEqual(shape(finishedSections([], 8, now)), [[], 0]);
+  // By default the first ten show, and "Show more" brings ten more.
+  assert.equal(FINISHED_PAGE, 10);
+  const many = Array.from({ length: 23 }, (_, n) => view(`m${n}`, local(1 + (n % 9), n % 24)));
+  const first = finishedSections(many, undefined, now);
+  assert.equal(first.sections.flatMap(s => s.items).length, 10);
+  assert.equal(first.hidden, 13);
+  assert.equal(finishedSections(many, FINISHED_PAGE * 2, now).hidden, 3);
+  const listed = finishedSections(many, 100, now).sections.flatMap(s => s.items.map(i => i.at));
+  assert.deepEqual(
+    listed,
+    [...listed].sort((a, b) => b - a),
+    "the latest first, across the days",
+  );
 });
 
 test("the bar shows each stage's share, drafts with the queued", () => {

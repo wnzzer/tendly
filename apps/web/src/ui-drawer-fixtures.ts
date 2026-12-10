@@ -704,6 +704,19 @@ export const requirements: RequirementView[] = [
     "在设置里加一个用量看板：按端点、按天看请求数和 token 用量，低于保留线的端点一眼能看出来；桌面和手机都能用，不引入新的图表库。",
   ),
   view("r-search", "会话全文搜索", "active", search, ["Q-3", "Q-4"], [cond("能按关键词找到半年前的会话")]),
+  // Under way though every ticket is delivered: its own condition still waits for the person.
+  view(
+    "r-all-delivered",
+    "插件目录与安装向导",
+    "active",
+    [
+      ticket("G-1", "插件目录页", "delivered", { acceptance: [passed("全套检查", 300)] }),
+      ticket("G-2", "安装向导三步流程", "delivered", { acceptance: [passed("全套检查", 200)] }),
+      ticket("G-3", "安装失败的回滚", "delivered", { acceptance: [passed("全套检查", 120)] }),
+    ],
+    [],
+    [cond("在一台新机器上从零装好一个插件")],
+  ),
   // Finished, listed as the server does (priority, then the oldest first);
   // `updated_at` is when each turned done or cancelled.
   finishedAt(view("r-probe", "端点模型检查", "done", shipped, []), 2880, 1500),

@@ -87,6 +87,7 @@ import {
   isWorking,
   ticketOrder,
   finishedSections,
+  FINISHED_PAGE,
   ticketBranches,
   ticketNote,
   waitingText,
@@ -210,8 +211,6 @@ const closed = computed(() => {
   const shown = new Set(open.value);
   return views.value.filter(view => !shown.has(view));
 });
-/** How many finished requirements the folded section lists before "Show more". */
-const FINISHED_PAGE = 8;
 const finishedLimit = ref(FINISHED_PAGE);
 /** The finished section: the most recently finished first, a few at a time, by day. */
 const finished = computed(() => finishedSections(closed.value.filter(groupVisible), finishedLimit.value, now.value));
@@ -1998,7 +1997,7 @@ async function setUp() {
                 </button>
               </div>
             </template>
-            <button v-if="finished.hidden" type="button" class="gh-more" @click="finishedLimit += FINISHED_PAGE * 2">
+            <button v-if="finished.hidden" type="button" class="gh-more" @click="finishedLimit += FINISHED_PAGE">
               {{ t("Show more ({count} left)", { count: finished.hidden }) }}
             </button>
           </details>
