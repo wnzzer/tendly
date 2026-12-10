@@ -133,3 +133,11 @@ test("the composer sends references apart from its target and clears them after"
   assert.match(pane, /mentions: pending\.mentions/);
   assert.match(pane, /target\.pending\.mentions = \[\.\.\.mentionList\.value\];\s*mentionList\.value = \[\];/);
 });
+
+test("the # list takes its keys in the composer's own handler, before Enter can send", () => {
+  const pane = sourceText(new URL("./ChatSessionPane.vue", import.meta.url));
+  const composer = pane.slice(pane.indexOf("function keydown(event: KeyboardEvent)"));
+  assert.match(composer, /^[\s\S]*?hashOpen\.value &&[\s\S]*?if \(event\.key !== "Enter"\) return;/);
+  const pane2 = pane.slice(pane.indexOf("function paneKeydown("), pane.indexOf("function keydown(event: KeyboardEvent)"));
+  assert.doesNotMatch(pane2, /hashOpen/);
+});

@@ -2428,19 +2428,6 @@ function paneKeydown(event: KeyboardEvent) {
     openSearch();
     return;
   }
-  if (
-    hashOpen.value &&
-    listKeydown(
-      event,
-      hashIndex,
-      hashOptions.value.length,
-      () => chooseHash(hashOptions.value[hashIndex.value] ?? hashOptions.value[0]),
-      () => {
-        hashDismissed.value = true;
-      },
-    )
-  )
-    return;
   if (answerFromKeys(event)) return;
   if (event.key !== "Escape" || event.defaultPrevented || composing.value) return;
   if (sessionMenu.value?.open) {
@@ -2620,6 +2607,19 @@ function keydown(event: KeyboardEvent) {
       () => chooseMention(mentionHits.value[mentionIndex.value] ?? mentionHits.value[0]),
       () => {
         mentionsDismissed.value = true;
+      },
+    )
+  )
+    return;
+  if (
+    hashOpen.value &&
+    listKeydown(
+      event,
+      hashIndex,
+      hashOptions.value.length,
+      () => chooseHash(hashOptions.value[hashIndex.value] ?? hashOptions.value[0]),
+      () => {
+        hashDismissed.value = true;
       },
     )
   )

@@ -1339,7 +1339,9 @@ fn a_message_keeps_the_snapshot_of_what_it_references() {
         updated_at: now,
     };
     let first = ticket(&requirement, workspace.id, "A");
-    store.create_plan(&requirement, &[first.clone()]).unwrap();
+    store
+        .create_plan(&requirement, std::slice::from_ref(&first))
+        .unwrap();
 
     let ticket_ref = Ref::uuid(RefKind::Ticket, first.id);
     let requirement_ref = Ref::uuid(RefKind::Requirement, requirement.id);
