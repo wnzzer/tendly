@@ -1485,20 +1485,69 @@ export function segments(progress: Progress): { stage: SegmentStage; count: numb
   }).filter(segment => segment.count > 0);
 }
 
-/** The drawer's order within a requirement: what waits for the person, then running, then the rest. */
+/**
+ * How much a ticket needs the person, for ordering lists, most first:
+ * `attention` waits for them (work to accept, a question or approval, a
+ * blocked or failed start, a draft to approve), `active` is under way (a
+ * worker or a verifier at it, or a worker between turns), `queued` waits for
+ * its turn, and `ended` is over (delivered with nothing left open, cancelled).
+ */
+export const TICKET_RANKS = ["attention", "active", "queued", "ended"] as const;
+export type TicketRank = (typeof TICKET_RANKS)[number];
+
+export function ticketRank(ticket: Ticket): TicketRank {
+  if (ticket.stage === "cancelled") return "ended";
+  const status = ticketStatus(ticket);
+  if (status.waiting || ticket.stage === "draft") return "attention";
+  if (status.running) return "active";
+  if (ticket.stage === "delivered") return "ended";
+  if (ticket.stage === "queued") return "queued";
+  return "active";
+}
+
+const stamp = (time: string | null | undefined) => {
+  const value = time ? Date.parse(time) : NaN;
+  return Number.isFinite(value) ? value : 0;
+};
+
+/** When anything last happened on a ticket (ms since the epoch; 0 when unknown). */
+export function ticketActivityAt(ticket: Ticket): number {
+  return Math.max(
+    stamp(ticket.updated_at),
+    stamp(ticket.last_progress_at),
+    stamp(ticket.last_report?.created_at),
+    stamp(ticket.run?.turn_started_at),
+  );
+}
+
+/** Order by rank, then the most recent activity first; ties keep the server's order. */
+function byRankThenRecent<T>(items: readonly T[], rank: (item: T) => TicketRank, at: (item: T) => number): T[] {
+  return items
+    .map((item, index) => ({ item, index, rank: TICKET_RANKS.indexOf(rank(item)), at: at(item) }))
+    .sort((a, b) => a.rank - b.rank || b.at - a.at || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+/** The order of a requirement's tickets: what waits for the person, then under way, queued, and what is over last. */
 export function ticketOrder(tickets: readonly Ticket[]): Ticket[] {
-  const rank = (ticket: Ticket) => {
-    const need = ticketAttention(ticket);
-    if (need) return ATTENTION_ORDER.indexOf(need.kind);
-    if (ticketStatus(ticket).running) return ATTENTION_ORDER.length;
-    return (
-      ATTENTION_ORDER.length + ["running", "queued", "draft", "review", "delivered", "cancelled"].indexOf(ticket.stage)
-    );
-  };
-  return tickets
-    .map((ticket, index) => ({ ticket, index }))
-    .sort((a, b) => rank(a.ticket) - rank(b.ticket) || a.index - b.index)
-    .map(({ ticket }) => ticket);
+  return byRankThenRecent(tickets, ticketRank, ticketActivityAt);
+}
+
+/** A requirement's rank: a plan to approve waits for the person; otherwise its most pressing ticket's. */
+export function requirementRank(view: RequirementView): TicketRank {
+  const status = view.requirement.status;
+  if (status === "draft") return "attention";
+  if (!view.tickets.length) return status === "active" ? "active" : "ended";
+  return TICKET_RANKS[Math.min(...view.tickets.map(ticket => TICKET_RANKS.indexOf(ticketRank(ticket))))];
+}
+
+/** When anything last happened on a requirement or any of its tickets. */
+export const requirementActivityAt = (view: RequirementView): number =>
+  Math.max(stamp(view.requirement.updated_at), ...view.tickets.map(ticketActivityAt));
+
+/** The drawer's order of requirements: the same ranks as tickets, so finished ones sink. */
+export function requirementOrder<View extends RequirementView>(views: readonly View[]): View[] {
+  return byRankThenRecent(views, requirementRank, requirementActivityAt);
 }
 
 /** Running and waiting counts for a requirement's line. */

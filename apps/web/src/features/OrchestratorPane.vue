@@ -86,6 +86,7 @@ import {
   recoveryText,
   isWorking,
   ticketOrder,
+  requirementOrder,
   ticketBranches,
   ticketNote,
   waitingText,
@@ -193,8 +194,9 @@ const settled = (view: RequirementView) =>
   view.requirement.status === "active" &&
   view.tickets.length > 0 &&
   view.tickets.every(ticket => ticket.stage === "cancelled");
+/** Unfinished requirements, what waits for the person first and the ones whose work is over last. */
 const open = computed(() =>
-  views.value.filter(
+  requirementOrder(views.value).filter(
     view =>
       (view.requirement.status === "draft" ||
         view.requirement.status === "active" ||
@@ -1966,7 +1968,7 @@ async function setUp() {
             </summary>
             <div v-for="view in closed.filter(groupVisible)" :key="view.requirement.id" class="tr-line faded">
               <button type="button" class="tr openable" @click="showDetail(view.requirement.id)">
-                <span :class="['dt', view.requirement.status === 'done' ? 'ok' : 'idle']" />
+                <span class="dt idle" />
                 <span class="nm">{{ view.requirement.title }}</span>
                 <span class="tr-st">{{
                   view.requirement.status === "done"

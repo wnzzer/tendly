@@ -38,6 +38,10 @@ import {
   ticketCheckout,
   ticketFileReference,
   ticketOrder,
+  ticketActivityAt,
+  ticketRank,
+  requirementOrder,
+  requirementRank,
   unmetConditions,
 } from "./orchestrator.ts";
 import { zhCN } from "../i18n/index.ts";
@@ -157,9 +161,85 @@ test("the attention bar puts failures and questions before plans and finished wo
   );
   assert.deepEqual(counts(views[0]), { running: 1, waiting: 3 });
   assert.deepEqual(counts(views[1]), { running: 0, waiting: 1 });
+  // All three wait for the person and none has a time: the server's order stands.
   assert.deepEqual(
     ticketOrder(views[0].tickets).map(item => item.key),
-    ["C", "B", "A"],
+    ["A", "B", "C"],
+  );
+});
+
+test("tickets sort by how much they need the person, then by their latest activity", () => {
+  const at = minute => `2026-12-10T10:${String(minute).padStart(2, "0")}:00Z`;
+  const tickets = [
+    ticket("DONE", "delivered", { updated_at: at(59) }),
+    ticket("CANCEL", "cancelled", { updated_at: at(58) }),
+    ticket("Q-OLD", "queued", { updated_at: at(1) }),
+    ticket("RUN", "running", { activity: "working", updated_at: at(10) }),
+    ticket("Q-NEW", "queued", { updated_at: at(40) }),
+    ticket("ASK", "running", { last_report: { ...report("waiting", "?", "Which?"), created_at: at(5) } }),
+    ticket("READY", "review", { updated_at: at(20), last_report: report("ready", "Done") }),
+    ticket("BLOCKED", "queued", { start_error: "no endpoint", updated_at: at(2) }),
+    ticket("FIX", "draft", { kind: "fix", updated_at: at(3) }),
+    ticket("RUN-NEW", "running", { activity: "working", run: { turn_started_at: at(50), tool: null } }),
+  ];
+  assert.deepEqual(
+    tickets.map(item => [item.key, ticketRank(item)]),
+    [
+      ["DONE", "ended"],
+      ["CANCEL", "ended"],
+      ["Q-OLD", "queued"],
+      ["RUN", "active"],
+      ["Q-NEW", "queued"],
+      ["ASK", "attention"],
+      ["READY", "attention"],
+      ["BLOCKED", "attention"],
+      ["FIX", "attention"],
+      ["RUN-NEW", "active"],
+    ],
+  );
+  assert.deepEqual(
+    ticketOrder(tickets).map(item => item.key),
+    ["READY", "ASK", "FIX", "BLOCKED", "RUN-NEW", "RUN", "Q-NEW", "Q-OLD", "DONE", "CANCEL"],
+  );
+  assert.equal(ticketActivityAt(ticket("X", "queued")), 0, "no time at all reads as the oldest");
+});
+
+test("a delivered ticket still being reviewed or asking for approval is not over yet", () => {
+  const approval = { id: "p1", title: "Run a command", tool: "Bash", created_at: "" };
+  assert.equal(ticketRank(ticket("A", "delivered", { approvals: [approval] })), "attention");
+  assert.equal(ticketRank(ticket("B", "delivered", { activity: "working" })), "active");
+  assert.equal(ticketRank(ticket("C", "delivered")), "ended");
+});
+
+test("requirements sort by their most pressing ticket, finished ones last", () => {
+  const at = minute => `2026-12-10T10:${String(minute).padStart(2, "0")}:00Z`;
+  const view = (id, status, tickets, updated = "") => ({
+    requirement: { ...requirement(status, id), updated_at: updated },
+    tickets,
+    progress: progress({}, tickets.length),
+  });
+  const views = [
+    view("all-delivered", "active", [ticket("A", "delivered", { updated_at: at(59) })]),
+    view("running", "active", [
+      ticket("B", "running", { activity: "working", updated_at: at(10) }),
+      ticket("B2", "delivered"),
+    ]),
+    view("plan", "draft", [ticket("C", "draft")], at(5)),
+    view("done", "done", [ticket("D", "delivered", { updated_at: at(58) })]),
+    view("asks", "active", [
+      ticket("E", "running", { last_report: report("waiting", "?", "Which?") }),
+      ticket("E2", "queued", { updated_at: at(30) }),
+    ]),
+    view("queued", "active", [ticket("F", "queued", { updated_at: at(1) })]),
+    view("fresh", "active", [], at(2)),
+  ];
+  assert.deepEqual(
+    views.map(item => requirementRank(item)),
+    ["ended", "active", "attention", "ended", "attention", "queued", "active"],
+  );
+  assert.deepEqual(
+    requirementOrder(views).map(item => item.requirement.id),
+    ["asks", "plan", "running", "fresh", "queued", "all-delivered", "done"],
   );
 });
 

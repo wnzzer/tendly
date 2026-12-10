@@ -106,15 +106,16 @@ const props = defineProps<{ kind: StatusKind; live?: boolean; label?: string; in
 .failed {
   background: var(--danger);
 }
-.delivered {
-  background: var(--ok);
-}
+/* Over (delivered, cancelled) or stopped: a neutral grey ring, like a stopped
+   session; only the glyph inside ("✓" or "⊘") tells them apart. */
+.delivered,
 .cancelled,
 .stopped {
   background: var(--ground);
   color: var(--faint);
   border: 1.5px solid var(--faint);
 }
+.delivered > svg,
 .cancelled > svg,
 .stopped > svg {
   margin: -1.5px;

@@ -14,7 +14,10 @@ import type { TicketBadgeKind } from "./ticket-badge";
  *   waiting    amber "!"                        blocked    red "–"        failed   red "×"
  *   queued     hollow grey ring                 lined      ring with clock hands
  *   draft      dashed ring
- *   delivered  green "✓"                        stopped    grey "⊘" (a cancelled ticket; a stopped session draws nothing)
+ *   delivered  grey ring with "✓"               stopped    grey ring with "⊘" (a cancelled ticket; a stopped session draws nothing)
+ *
+ * What is over (delivered, cancelled, stopped) is neutral grey, never green:
+ * green would read as "going well" next to the work still under way.
  */
 export type StatusKind = TicketBadgeKind | "stopped";
 

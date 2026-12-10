@@ -71,3 +71,20 @@ test("the one component owns the breathing and honours reduced motion; no row ca
     assert.doesNotMatch(source, /@keyframes/, `${file} defines no animation of its own`);
   }
 });
+
+test("what is over is neutral grey, never green: delivered draws like cancelled and a stopped session", async () => {
+  const { sourceText, compactCss } = await import("../source-text.mjs");
+  const css = compactCss(sourceText(new URL("./StatusBadge.vue", import.meta.url)).split("<style scoped>")[1]);
+  assert.doesNotMatch(css, /var\(--ok\)/, "no state badge uses the success green");
+  assert.match(
+    css,
+    /^\.delivered,\.cancelled,\.stopped\{background:var\(--ground\);color:var\(--faint\);border:1\.5px solid var\(--faint\)\}$/m,
+  );
+  const ticketBadgeKinds = ["delivered", "cancelled"].map(
+    stage => ticketBadge(ticket({ stage, activity: "stopped" })).kind,
+  );
+  assert.deepEqual(ticketBadgeKinds, ["delivered", "cancelled"]);
+  assert.notEqual(STATUS_SHAPE.delivered, STATUS_SHAPE.cancelled, "the glyph still tells delivered from cancelled");
+  const pane = sourceText(new URL("./OrchestratorPane.vue", import.meta.url));
+  assert.doesNotMatch(pane, /'dt',[^\]]*'ok'/, "a finished requirement's dot is not green either");
+});
