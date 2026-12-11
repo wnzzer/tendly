@@ -9,6 +9,7 @@ import {
   outputSpeed,
   rangeStart,
   trend,
+  usageBounds,
 } from "./usage-model.ts";
 
 test("tokens and cost read at a glance", () => {
@@ -37,6 +38,32 @@ test("a trend needs a previous period, and a range starts at local midnight", ()
   assert.equal(trend(5, 0), undefined);
   const start = new Date(rangeStart(7, new Date(2026, 9, 5, 15, 30)) * 1000);
   assert.deepEqual([start.getDate(), start.getHours(), start.getMinutes()], [29, 0, 0]);
+});
+
+test("today spans local midnight to now, while 24H is a rolling range", () => {
+  const now = new Date(2026, 9, 5, 15, 30, 45, 600);
+  const midnight = new Date(2026, 9, 5);
+  const to = new Date(2026, 9, 5, 15, 30, 46).getTime() / 1000;
+  assert.deepEqual(usageBounds("today", now), {
+    from: midnight.getTime() / 1000,
+    to,
+    tz: -now.getTimezoneOffset(),
+  });
+  assert.equal(usageBounds("24h", now).from, to - 86400);
+  assert.equal(usageBounds("7d", now).from, new Date(2026, 8, 29).getTime() / 1000);
+  assert.equal(usageBounds("today", midnight).from, usageBounds("today", midnight).to);
+});
+
+test("today follows local midnight when the UTC offset changes during the day", () => {
+  const prior = process.env.TZ;
+  try {
+    process.env.TZ = "America/New_York";
+    const { from, to } = usageBounds("today", new Date(2026, 2, 8, 12));
+    assert.equal(to - from, 11 * 3600);
+  } finally {
+    if (prior === undefined) delete process.env.TZ;
+    else process.env.TZ = prior;
+  }
 });
 
 test("speed and failure rate only where a client logs them", () => {

@@ -155,6 +155,24 @@ export function rangeStart(days: number, now = new Date()): number {
   return Math.floor(start.getTime() / 1000);
 }
 
+export const usageRanges = [
+  { id: "today", label: "Today", days: 1 },
+  { id: "24h", label: "24H", hours: 24 },
+  { id: "7d", label: "7D", days: 7 },
+  { id: "30d", label: "30D", days: 30 },
+  { id: "90d", label: "90D", days: 90 },
+] as const;
+export type UsageRange = (typeof usageRanges)[number]["id"];
+
+/** Calendar ranges start at local midnight. The rolling day always spans 24 hours. */
+export function usageBounds(range: UsageRange, now = new Date()) {
+  // The API uses an exclusive end and timestamps rounded down to seconds.
+  const to = Math.ceil(now.getTime() / 1000);
+  const chosen = usageRanges.find(entry => entry.id === range)!;
+  const from = "hours" in chosen ? to - chosen.hours * 3600 : rangeStart(chosen.days, now);
+  return { from, to, tz: -now.getTimezoneOffset() };
+}
+
 /** 9h 50m, 1292h 59m: time spent, in hours past a day as the dashboard reads it. */
 export function formatHours(minutes: number): string {
   const total = Math.max(0, Math.round(minutes));

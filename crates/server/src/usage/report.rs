@@ -28,7 +28,7 @@ pub struct Bucket {
     pub timed_ms: u64,
 }
 impl Bucket {
-    fn add(&mut self, call: &Call, prices: &Prices) {
+    fn add(&mut self, call: &Call, total: u64, cost: Option<f64>) {
         if call.user {
             self.user_messages += 1;
             return;
@@ -43,10 +43,10 @@ impl Bucket {
             Outcome::Unlogged => {}
         }
         self.tokens.add(&call.tokens);
-        self.total += call.tokens.total();
-        match prices.cost(call) {
+        self.total += total;
+        match cost {
             Some(value) => self.cost += value,
-            None => self.unpriced += call.tokens.total(),
+            None => self.unpriced += total,
         }
         if call.outcome != Outcome::Failed {
             self.calls += 1;
@@ -137,7 +137,7 @@ impl Filter {
             // A message belongs to a conversation, not a model: keep it under a model filter.
             && self.model.as_deref().is_none_or(|model| call.user || &*call.model == model)
             && self.project.as_deref().is_none_or(|project| {
-                &*call.cwd == project || call.cwd.starts_with(&format!("{}/", project.trim_end_matches('/')))
+                &*call.cwd == project || call.cwd.strip_prefix(project.trim_end_matches('/')).is_some_and(|suffix| suffix.starts_with('/'))
             })
     }
 }
@@ -148,6 +148,10 @@ type Conversations = HashMap<(ProviderKind, Arc<str>), (ConversationRow, HashSet
 pub struct SessionLink {
     pub id: String,
     pub title: String,
+}
+
+pub(super) fn previous_start(from: i64, to: i64) -> i64 {
+    from.saturating_sub(to.saturating_sub(from))
 }
 
 pub(super) fn report(
@@ -166,11 +170,12 @@ pub(super) fn report(
             .unwrap_or_default()
             .with_timezone(&offset)
     };
-    let span = (to - from).max(0);
+    let previous_from = previous_start(from, to);
+    let mut model_prices = HashMap::new();
     let mut totals = Bucket::default();
     let mut previous = Bucket::default();
-    let mut days: BTreeMap<String, Bucket> = BTreeMap::new();
-    let mut models: HashMap<(String, ProviderKind), Bucket> = HashMap::new();
+    let mut days = BTreeMap::new();
+    let mut models: HashMap<(&str, ProviderKind), Bucket> = HashMap::new();
     let mut providers: HashMap<ProviderKind, Bucket> = HashMap::new();
     let mut heatmap = vec![vec![0u64; 24]; 7];
     let mut heatmap_cost = vec![vec![0f64; 24]; 7];
@@ -180,33 +185,45 @@ pub(super) fn report(
     let mut previous_active: HashSet<i64> = HashSet::new();
     let mut previous_spans: HashMap<(ProviderKind, Arc<str>), (i64, i64)> = HashMap::new();
     let mut options_providers: HashSet<ProviderKind> = HashSet::new();
-    let mut options_models: HashMap<String, u64> = HashMap::new();
+    let mut options_models: HashMap<&str, u64> = HashMap::new();
     let mut options_projects: HashMap<Arc<str>, u64> = HashMap::new();
     let mut conversations: Conversations = HashMap::new();
     let mut directories: HashMap<Arc<str>, u64> = HashMap::new();
     // Every day of the range has a row, so a quiet day shows as zero, not a gap.
     let mut day = local(from).date_naive();
-    let last = local(to).date_naive();
+    let last = local(to.saturating_sub(1).max(from)).date_naive();
     while day <= last && days.len() < 400 {
-        days.insert(day.format("%Y-%m-%d").to_string(), Bucket::default());
+        days.insert(day, Bucket::default());
         day += ChronoDuration::days(1);
     }
     for call in calls {
-        let in_range = call.at >= from && call.at < to;
+        if call.at < previous_from || call.at >= to {
+            continue;
+        }
+        let in_range = call.at >= from;
+        let total = call.tokens.total();
         if in_range {
             options_providers.insert(call.provider);
             if !call.user && !call.model.is_empty() {
-                *options_models.entry(call.model.to_string()).or_default() += call.tokens.total();
+                *options_models.entry(&call.model).or_default() += total;
             }
             if !call.cwd.is_empty() {
-                *options_projects.entry(call.cwd.clone()).or_default() += call.tokens.total();
+                *options_projects.entry(call.cwd.clone()).or_default() += total;
             }
         }
         if !filter.keeps(call) {
             continue;
         }
-        if call.at >= from - span && call.at < from {
-            previous.add(call, prices);
+        let cost = if call.user {
+            None
+        } else {
+            model_prices
+                .entry(call.model.as_ref())
+                .or_insert_with(|| prices.of(&call.model))
+                .map(|(price, _)| tokens_cost(price, call.provider, &call.tokens))
+        };
+        if !in_range {
+            previous.add(call, total, cost);
             previous_active.insert(slot(call.at));
             let span = previous_spans
                 .entry((call.provider, call.conversation.clone()))
@@ -215,57 +232,50 @@ pub(super) fn report(
             span.1 = span.1.max(call.at);
             continue;
         }
-        if !in_range {
-            continue;
-        }
-        totals.add(call, prices);
+        totals.add(call, total, cost);
         active.insert(slot(call.at));
         let at = local(call.at);
-        days.entry(at.format("%Y-%m-%d").to_string())
+        days.entry(at.date_naive())
             .or_default()
-            .add(call, prices);
+            .add(call, total, cost);
         // A failure before any model was named belongs to no model's row.
         let nameless_failure =
             call.model.is_empty() && matches!(call.outcome, Outcome::Failed | Outcome::Retried);
         if !call.user && !nameless_failure {
             models
-                .entry((call.model.to_string(), call.provider))
+                .entry((&call.model, call.provider))
                 .or_default()
-                .add(call, prices);
+                .add(call, total, cost);
             let (weekday, hour) = (
                 at.weekday().num_days_from_monday() as usize,
                 at.hour() as usize,
             );
-            heatmap[weekday][hour] += call.tokens.total();
-            heatmap_cost[weekday][hour] += prices.cost(call).unwrap_or(0.0);
-            *directories.entry(call.cwd.clone()).or_default() += call.tokens.total();
+            heatmap[weekday][hour] += total;
+            heatmap_cost[weekday][hour] += cost.unwrap_or(0.0);
+            *directories.entry(call.cwd.clone()).or_default() += total;
         }
         providers
             .entry(call.provider)
             .or_default()
-            .add(call, prices);
-        let link = call
-            .home_session
-            .as_deref()
-            .and_then(|id| {
-                links
-                    .get(id)
-                    .map(|link| (id.to_string(), link.title.clone()))
-            })
-            .or_else(|| {
-                links
-                    .get(&*call.conversation)
-                    .map(|link| (link.id.clone(), link.title.clone()))
-            });
+            .add(call, total, cost);
         let (row, model_set) = conversations
             .entry((call.provider, call.conversation.clone()))
             .or_insert_with(|| {
+                let link = call
+                    .home_session
+                    .as_deref()
+                    .and_then(|id| links.get(id).map(|link| (id, &link.title)))
+                    .or_else(|| {
+                        links
+                            .get(&*call.conversation)
+                            .map(|link| (link.id.as_str(), &link.title))
+                    });
                 (
                     ConversationRow {
                         conversation: call.conversation.to_string(),
                         provider: call.provider,
-                        session_id: link.as_ref().map(|(id, _)| id.clone()),
-                        title: link.as_ref().map(|(_, title)| title.clone()),
+                        session_id: link.map(|(id, _)| id.to_owned()),
+                        title: link.map(|(_, title)| title.clone()),
                         cwd: call.cwd.to_string(),
                         models: Vec::new(),
                         first_at: call.at,
@@ -277,7 +287,7 @@ pub(super) fn report(
             });
         row.first_at = row.first_at.min(call.at);
         row.last_at = row.last_at.max(call.at);
-        row.bucket.add(call, prices);
+        row.bucket.add(call, total, cost);
         if !call.user && !call.model.is_empty() && model_set.insert(call.model.clone()) {
             row.models.push(call.model.to_string());
         }
@@ -288,7 +298,7 @@ pub(super) fn report(
     for slot in &active {
         let at = local(slot * 300);
         heatmap_active[at.weekday().num_days_from_monday() as usize][at.hour() as usize] += 5;
-        if let Some(day) = days.get_mut(&at.format("%Y-%m-%d").to_string()) {
+        if let Some(day) = days.get_mut(&at.date_naive()) {
             day.active_minutes += 5;
         }
     }
@@ -300,7 +310,7 @@ pub(super) fn report(
         .values()
         .map(|(first, last)| last - first)
         .sum();
-    let mut options_models: Vec<(String, u64)> = options_models.into_iter().collect();
+    let mut options_models: Vec<_> = options_models.into_iter().collect();
     options_models.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let mut options_projects: Vec<(Arc<str>, u64)> = options_projects.into_iter().collect();
     options_projects.sort_by_key(|entry| std::cmp::Reverse(entry.1));
@@ -311,7 +321,7 @@ pub(super) fn report(
             .collect(),
         models: options_models
             .into_iter()
-            .map(|(model, _)| model)
+            .map(|(model, _)| model.to_owned())
             .take(40)
             .collect(),
         projects: options_projects
@@ -323,11 +333,11 @@ pub(super) fn report(
     let mut models: Vec<ModelRow> = models
         .into_iter()
         .map(|((model, provider), bucket)| {
-            let priced = prices.of(&model);
+            let priced = model_prices[model];
             ModelRow {
                 price: priced.map(|(price, _)| price),
                 custom_price: priced.is_some_and(|(_, custom)| custom),
-                model,
+                model: model.to_owned(),
                 provider,
                 bucket,
             }
@@ -364,7 +374,10 @@ pub(super) fn report(
         previous,
         days: days
             .into_iter()
-            .map(|(date, bucket)| DayRow { date, bucket })
+            .map(|(date, bucket)| DayRow {
+                date: date.format("%Y-%m-%d").to_string(),
+                bucket,
+            })
             .collect(),
         models,
         providers,

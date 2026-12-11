@@ -259,7 +259,10 @@ export function usageInsights(data: UsageReport, t: Translate, weekdays: readonl
         share: Math.round((top.total / data.totals.total) * 100),
       }),
     );
-  const peak = [...data.days].sort((a, b) => b.total - a.total)[0];
+  const peak = data.days.reduce<(typeof data.days)[number] | undefined>(
+    (best, day) => (day.total > (best?.total ?? 0) ? day : best),
+    undefined,
+  );
   if (peak?.total)
     lines.push(
       t("The busiest day was {date}, with {tokens} tokens.", { date: peak.date, tokens: formatTokens(peak.total) }),

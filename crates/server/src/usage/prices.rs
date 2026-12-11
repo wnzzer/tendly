@@ -89,7 +89,7 @@ pub(super) fn load_prices(state_dir: &Path) -> Prices {
 
 /// A cache write without a price of its own costs what its client's vendor
 /// charges (adapters' `cache_write_rates`).
-fn tokens_cost(price: Price, provider: ProviderKind, tokens: &Tokens) -> f64 {
+pub(super) fn tokens_cost(price: Price, provider: ProviderKind, tokens: &Tokens) -> f64 {
     let Price {
         input,
         output,

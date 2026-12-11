@@ -2,6 +2,7 @@
 //! where it was last read, into de-duplicated calls.
 
 use super::*;
+use std::ops::{Range, RangeBounds};
 
 /// One model call, with its tokens split the way prices are.
 #[derive(Debug, Clone)]
@@ -70,6 +71,7 @@ pub(crate) struct FileState {
     pub(crate) request_starts: HashMap<Arc<str>, i64>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Source {
     provider: ProviderKind,
     file: PathBuf,
@@ -81,29 +83,32 @@ pub(crate) fn empty() -> Arc<str> {
 }
 
 /// Read what the file has gained since last time; start over if it shrank.
-fn refresh(source: &Source, state: &mut FileState) {
+/// Returns whether call positions, timestamps or de-duplication keys changed.
+fn refresh(source: &Source, state: &mut FileState) -> bool {
     let Some(client) = crate::adapters::adapter(source.provider) else {
-        return;
+        return false;
     };
     if client.transcript_file_extension().is_some() {
         return refresh_whole(client, source, state);
     }
     let Ok(metadata) = std::fs::metadata(&source.file) else {
-        return;
+        return false;
     };
     let modified = metadata.modified().ok();
     if metadata.len() == state.len && modified == state.modified {
-        return;
+        return false;
     }
-    if metadata.len() < state.offset {
+    let replaced = metadata.len() < state.offset;
+    if replaced {
         *state = new_state();
     }
     let Ok(mut file) = File::open(&source.file) else {
-        return;
+        return replaced;
     };
     if file.seek(SeekFrom::Start(state.offset)).is_err() {
-        return;
+        return replaced;
     }
+    let old_count = state.calls.len();
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     loop {
@@ -120,6 +125,7 @@ fn refresh(source: &Source, state: &mut FileState) {
     }
     state.len = metadata.len();
     state.modified = modified;
+    replaced || state.calls.len() != old_count
 }
 
 /// A file read whole, again whenever it or its write-ahead log changes: a
@@ -128,9 +134,9 @@ fn refresh_whole(
     client: &dyn crate::adapters::ClientAdapter,
     source: &Source,
     state: &mut FileState,
-) {
+) -> bool {
     let Ok(metadata) = std::fs::metadata(&source.file) else {
-        return;
+        return false;
     };
     let mut wal = source.file.clone().into_os_string();
     wal.push("-wal");
@@ -141,12 +147,13 @@ fn refresh_whole(
         .ok()
         .max(log.and_then(|log| log.modified().ok()));
     if len == state.len && modified == state.modified {
-        return;
+        return false;
     }
     *state = new_state();
     client.read_transcript_file(&source.file, source, state);
     state.len = len;
     state.modified = modified;
+    true
 }
 
 #[cfg(test)]
@@ -231,28 +238,165 @@ fn sources(homes: &[Home]) -> Vec<Source> {
 /// Read state by client and file: two clients keep transcripts under the same
 /// directory name (Codex's and Pi's `sessions/`), so one file is read once per
 /// client, each from where that client's reader left off.
-fn cache() -> &'static Mutex<HashMap<(ProviderKind, PathBuf), FileState>> {
-    static CACHE: OnceLock<Mutex<HashMap<(ProviderKind, PathBuf), FileState>>> = OnceLock::new();
+type Files = HashMap<(ProviderKind, PathBuf), FileState>;
+
+#[derive(Default)]
+struct Cache {
+    files: Files,
+    report: Option<ReportIndex>,
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// All calls from every transcript under the homes, de-duplicated.
-pub(super) fn collect(homes: &[Home]) -> Vec<Call> {
-    let mut cache = cache().lock().expect("usage cache");
-    let mut calls = Vec::new();
-    let mut seen = HashSet::new();
-    for source in sources(homes) {
-        let state = cache
-            .entry((source.provider, source.file.clone()))
-            .or_insert_with(new_state);
-        refresh(&source, state);
-        for call in &state.calls {
-            if let Some(key) = &call.dedupe
-                && !seen.insert(key.clone())
+fn refresh_sources(sources: &[Source], cache: &mut Cache) {
+    let mut unread = Vec::new();
+    let mut queued = HashSet::new();
+    for source in sources {
+        match cache.files.get_mut(&(source.provider, source.file.clone())) {
+            Some(state) => {
+                if refresh(source, state) {
+                    cache.report = None;
+                }
+            }
+            None if queued.insert((source.provider, &source.file)) => unread.push(source),
+            None => {}
+        }
+    }
+    if unread.is_empty() {
+        return;
+    }
+    cache.report = None;
+    let read = |source: &&Source| {
+        let mut state = new_state();
+        refresh(source, &mut state);
+        ((source.provider, source.file.clone()), state)
+    };
+    // Parse batches of newly discovered files concurrently on a cold start.
+    // Ordinary appends are handled above and start no threads.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    let size = unread.len().div_ceil(workers).max(32);
+    let mut batches = unread.chunks(size);
+    let first = batches.next().unwrap();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = batches
+            .map(|batch| scope.spawn(move || batch.iter().map(read).collect::<Vec<_>>()))
+            .collect();
+        cache.files.extend(first.iter().map(read));
+        for worker in workers {
+            cache
+                .files
+                .extend(worker.join().expect("usage transcript reader"));
+        }
+    });
+}
+
+#[derive(Default)]
+struct TranscriptRange {
+    bounds: Option<(i64, i64)>,
+    duplicates: Vec<usize>,
+}
+
+/// One entry per source, in discovery order. Cache the original first-copy
+/// decision for duplicate replies even when their timestamps disagree.
+struct ReportIndex {
+    sources: Vec<Source>,
+    ranges: Vec<TranscriptRange>,
+}
+
+impl ReportIndex {
+    fn new(sources: Vec<Source>, files: &Files) -> Self {
+        let mut seen = HashSet::new();
+        let ranges = sources
+            .iter()
+            .map(|source| {
+                let mut range = TranscriptRange::default();
+                for (index, call) in files[&(source.provider, source.file.clone())]
+                    .calls
+                    .iter()
+                    .enumerate()
+                {
+                    if call.dedupe.as_deref().is_some_and(|key| !seen.insert(key)) {
+                        range.duplicates.push(index);
+                    } else {
+                        let (first, last) = range.bounds.unwrap_or((call.at, call.at));
+                        range.bounds = Some((first.min(call.at), last.max(call.at)));
+                    }
+                }
+                range
+            })
+            .collect();
+        Self { sources, ranges }
+    }
+
+    fn calls(&self, files: &Files, times: Range<i64>) -> Vec<Call> {
+        let mut calls = Vec::new();
+        for (source, range) in self.sources.iter().zip(&self.ranges) {
+            if !range
+                .bounds
+                .is_some_and(|(first, last)| first < times.end && last >= times.start)
             {
                 continue;
             }
-            calls.push(call.clone());
+            let mut duplicates = range.duplicates.iter().copied().peekable();
+            let state = &files[&(source.provider, source.file.clone())];
+            for (index, call) in state.calls.iter().enumerate() {
+                if duplicates.next_if_eq(&index).is_none() && times.contains(&call.at) {
+                    calls.push(call.clone());
+                }
+            }
+        }
+        calls
+    }
+}
+
+fn report_index(cache: &mut Cache, sources: Vec<Source>) -> (&ReportIndex, &Files) {
+    refresh_sources(&sources, cache);
+    let Cache { files, report } = cache;
+    if report.as_ref().is_none_or(|index| index.sources != sources) {
+        *report = Some(ReportIndex::new(sources, files));
+    }
+    (report.as_ref().unwrap(), files)
+}
+
+pub(super) fn warm_transcripts(homes: &[Home]) {
+    let sources = sources(homes);
+    report_index(&mut cache().lock().expect("usage cache"), sources);
+}
+
+pub(super) fn collect_report(homes: &[Home], times: Range<i64>) -> Vec<Call> {
+    if times.is_empty() {
+        return Vec::new();
+    }
+    let sources = sources(homes);
+    let mut cache = cache().lock().expect("usage cache");
+    let (index, files) = report_index(&mut cache, sources);
+    index.calls(files, times)
+}
+
+/// Keep only the requested times, after choosing the first occurrence of each
+/// event. Copies from other transcripts may give the same event a different time.
+pub(super) fn collect(homes: &[Home], times: impl RangeBounds<i64>) -> Vec<Call> {
+    let sources = sources(homes);
+    let mut cache = cache().lock().expect("usage cache");
+    refresh_sources(&sources, &mut cache);
+    let mut calls = Vec::new();
+    let mut seen = HashSet::new();
+    for Source { provider, file, .. } in sources {
+        let state = &cache.files[&(provider, file)];
+        for call in &state.calls {
+            if let Some(key) = call.dedupe.as_deref()
+                && !seen.insert(key)
+            {
+                continue;
+            }
+            if times.contains(&call.at) {
+                calls.push(call.clone());
+            }
         }
     }
     calls

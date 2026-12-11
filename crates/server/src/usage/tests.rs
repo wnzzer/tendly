@@ -38,7 +38,7 @@ fn transcripts_of_both_clients_are_counted_once_each() {
         ],
     );
     let homes = vec![(home.clone(), None)];
-    let calls = collect(&homes);
+    let calls = collect(&homes, ..);
     assert_eq!(calls.len(), 2);
     let from = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
         .unwrap()
@@ -89,8 +89,68 @@ fn transcripts_of_both_clients_are_counted_once_each() {
 
     // An appended line is all a second read costs, and it is counted.
     write(&codex, &[count(300, 150)]);
-    assert_eq!(collect(&homes).len(), 3);
+    assert_eq!(collect(&homes, ..).len(), 3);
     std::fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn ranged_collection_keeps_the_comparison_window_and_dedupes_before_filtering() {
+    let home = std::env::temp_dir().join(format!("tendly-usage-{}", uuid::Uuid::new_v4()));
+    let from = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
+        .unwrap()
+        .timestamp();
+    let to = from + 600;
+    let before = previous_start(from, to);
+    let reply = |id: &str, at| {
+        serde_json::json!({
+            "type": "assistant", "timestamp": DateTime::from_timestamp(at, 0).unwrap().to_rfc3339(),
+            "sessionId": "c1", "cwd": "/repo", "requestId": id,
+            "message": {"id": id, "model": "claude-opus-5-5", "usage": {"input_tokens": 15}}
+        })
+    };
+    // Two homes guarantee source order, regardless of filesystem directory order.
+    let first = home.join("first");
+    let second = home.join("second");
+    write(
+        &first.join("projects/repo/c1.jsonl"),
+        &[reply("copy", before - 1)],
+    );
+    let path = second.join("projects/repo/c1.jsonl");
+    write(
+        &path,
+        &[
+            reply("copy", from),
+            reply("current", from),
+            reply("end", to),
+            reply("comparison", before),
+        ],
+    );
+    let homes = [(first.clone(), None), (second, None)];
+    warm_transcripts(&homes);
+    let calls = collect_report(&homes, before..to);
+    assert_eq!(
+        calls.iter().map(|call| call.at).collect::<Vec<_>>(),
+        [from, before]
+    );
+    let result = report(
+        &calls,
+        from,
+        to,
+        0,
+        &HashMap::new(),
+        &Prices::default(),
+        &Filter::default(),
+    );
+    assert_eq!(result.totals.calls, 1);
+    assert_eq!(result.previous.calls, 1);
+
+    // Clients can append an event with an earlier timestamp after a report.
+    write(&path, &[reply("late", from - 1)]);
+    assert_eq!(collect_report(&homes, before..to).len(), 3);
+    // When the source with the original goes away, its copy becomes visible.
+    std::fs::remove_file(first.join("projects/repo/c1.jsonl")).unwrap();
+    assert_eq!(collect_report(&homes, before..to).len(), 4);
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
@@ -125,7 +185,7 @@ fn messages_activity_and_filters() {
             reply("m2", "2026-10-01T10:21:00Z"),
         ],
     );
-    let calls = collect(&[(home.clone(), None)]);
+    let calls = collect(&[(home.clone(), None)], ..);
     let from = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
         .unwrap()
         .timestamp();
@@ -475,7 +535,7 @@ fn speed_and_failures_come_from_what_each_client_logs() {
             ),
         ],
     );
-    let calls = collect(&[(home.clone(), None)]);
+    let calls = collect(&[(home.clone(), None)], ..);
     let from = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
         .unwrap()
         .timestamp();
@@ -600,7 +660,7 @@ fn a_sessions_configuration_revisions_are_homes_of_that_session() {
         "a name that is not a number is not a revision"
     );
 
-    let calls = collect(&homes);
+    let calls = collect(&homes, ..);
     assert_eq!(calls.len(), 3, "one call from each client's home");
     assert!(
         calls
@@ -642,13 +702,13 @@ fn a_transcript_under_a_session_is_counted_once() {
 
     let mut homes = super::handlers::state_homes(&state);
     assert_eq!(
-        collect(&homes).len(),
+        collect(&homes, ..).len(),
         2,
         "each file is one call, top level and revision alike"
     );
     // A session pointed at a directory the scan already has, as a resumed one
     // can be, must not read that home twice.
     homes.push((moved.clone(), Some(Arc::from("s1"))));
-    assert_eq!(collect(&homes).len(), 2);
+    assert_eq!(collect(&homes, ..).len(), 2);
     std::fs::remove_dir_all(state).ok();
 }

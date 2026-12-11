@@ -13,6 +13,8 @@ pub struct UsageQuery {
     provider: Option<String>,
     model: Option<String>,
     project: Option<String>,
+    /// Number of leading conversation rows to include. Counts and totals still cover the range.
+    conversation_limit: Option<usize>,
 }
 
 /// The user's own homes, every home a session was given, every account and
@@ -97,7 +99,7 @@ pub(super) fn revision_homes(session: &Path) -> Vec<PathBuf> {
 pub fn warm(state: AppState) {
     tokio::task::spawn_blocking(move || {
         if let Ok((homes, _)) = homes(&state) {
-            collect(&homes);
+            warm_transcripts(&homes);
         }
     });
 }
@@ -108,7 +110,7 @@ async fn usage(
 ) -> Result<Json<Report>> {
     let now = Utc::now().timestamp();
     let to = query.to.unwrap_or(now).min(now + 86_400);
-    let from = query.from.unwrap_or(to - 30 * 86_400).min(to);
+    let from = query.from.unwrap_or(to.saturating_sub(30 * 86_400)).min(to);
     let tz = query.tz.unwrap_or(0);
     let filter = Filter {
         provider: query
@@ -118,14 +120,19 @@ async fn usage(
         model: query.model.filter(|model| !model.is_empty()),
         project: query.project.filter(|project| !project.is_empty()),
     };
-    let (homes, links) = homes(&state)?;
-    let prices = load_prices(&state.state_dir);
+    let limit = query.conversation_limit;
     let report = tokio::task::spawn_blocking(move || {
-        let calls = collect(&homes);
-        report(&calls, from, to, tz, &links, &prices, &filter)
+        let (homes, links) = homes(&state)?;
+        let prices = load_prices(&state.state_dir);
+        let calls = collect_report(&homes, previous_start(from, to)..to);
+        let mut report = report(&calls, from, to, tz, &links, &prices, &filter);
+        if let Some(limit) = limit {
+            report.conversations.truncate(limit);
+        }
+        Ok::<_, crate::ApiError>(report)
     })
     .await
-    .map_err(crate::ApiError::internal)?;
+    .map_err(crate::ApiError::internal)??;
     Ok(Json(report))
 }
 

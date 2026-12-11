@@ -319,7 +319,7 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
             // When the percentage was read: use logged after it is not in it.
             let read_at = observed_at.or(checked_at).unwrap_or(now);
             let first_row = rows.len();
-            let calls = collect(&[(PathBuf::from(&account.storage_path), None)]);
+            let calls = collect(&[(PathBuf::from(&account.storage_path), None)], ..=read_at);
             let plan = logged_plan.or_else(|| account.plan.clone());
             let tier = if provider == ProviderKind::ClaudeCode {
                 account.quota_tier.as_deref()

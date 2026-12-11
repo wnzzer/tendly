@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import type { Session, Workspace } from "@tendly/protocol";
 import { ApiError, errorMessage, json, providerLabel, request } from "./api";
 import { backendCapabilities } from "./backend-capabilities";
@@ -17,11 +17,13 @@ import {
   formatHours,
   formatTokens,
   outputSpeed,
-  rangeStart,
+  usageBounds,
+  usageRanges,
   type Allowance,
   type Price,
   type UsageBucket,
   type UsageProvider,
+  type UsageRange,
   type UsageReport,
 } from "./usage-model";
 import {
@@ -49,54 +51,77 @@ const props = defineProps<{ sessions: Session[]; workspaces: Workspace[]; embedd
 const emit = defineEmits<{ back: []; openSession: [session: Session] }>();
 const { t, locale } = useI18n();
 
-const RANGES = [
-  { id: "today", label: "Today", days: 1 },
-  { id: "24h", label: "24H", hours: 24 },
-  { id: "7d", label: "7D", days: 7 },
-  { id: "30d", label: "30D", days: 30 },
-  { id: "90d", label: "90D", days: 90 },
-] as const;
-type RangeId = (typeof RANGES)[number]["id"];
-const range = ref<RangeId>("30d");
+const TOP_SESSIONS = 30;
+const range = ref<UsageRange>("today");
 const filter = reactive({ provider: "" as UsageProvider | "", model: "", project: "" });
 const endpointBalances = ref<InstanceType<typeof EndpointBalances>>();
-const report = ref<UsageReport>(),
+const report = shallowRef<UsageReport>(),
   allowance = ref<Allowance[]>([]),
   loading = ref(false),
   error = ref(""),
   unsupported = ref(false);
+let reportRequest: AbortController | undefined;
+let allowanceRequest: AbortController | undefined;
+let accountsRequest: AbortController | undefined;
 
-async function load() {
+async function loadReport() {
+  reportRequest?.abort();
+  const pending = new AbortController();
+  reportRequest = pending;
   loading.value = true;
   error.value = "";
-  void endpointBalances.value?.load();
-  const now = Math.floor(Date.now() / 1000);
-  const chosen = RANGES.find(entry => entry.id === range.value)!;
-  const from = "hours" in chosen ? now - chosen.hours * 3600 : rangeStart(chosen.days);
+  const { from, to, tz } = usageBounds(range.value);
   const query = new URLSearchParams({
     from: String(from),
-    to: String(now + 60),
-    tz: String(-new Date().getTimezoneOffset()),
+    to: String(to),
+    tz: String(tz),
+    conversation_limit: String(TOP_SESSIONS),
   });
   for (const [key, value] of Object.entries(filter)) if (value) query.set(key, value);
   try {
-    const [next, windows, views] = await Promise.all([
-      request<UsageReport>(`/usage?${query}`),
-      request<Allowance[]>("/usage/allowance").catch(() => [] as Allowance[]),
-      request<AccountView[]>("/accounts").catch(() => [] as AccountView[]),
-    ]);
+    const next = await request<UsageReport>(`/usage?${query}`, { signal: pending.signal });
+    if (pending.signal.aborted) return;
     report.value = next;
-    allowance.value = windows;
-    accountViews.value = views;
+    unsupported.value = false;
+    hover.value = -1;
   } catch (cause) {
+    if (pending.signal.aborted) return;
     if (cause instanceof ApiError && [404, 501].includes(cause.status)) unsupported.value = true;
     else error.value = errorMessage(cause);
   } finally {
-    loading.value = false;
+    if (reportRequest === pending) loading.value = false;
   }
 }
-onMounted(load);
-watch([range, () => ({ ...filter })], load, { deep: true });
+
+async function loadAllowance() {
+  allowanceRequest?.abort();
+  const pending = new AbortController();
+  allowanceRequest = pending;
+  const rows = await request<Allowance[]>("/usage/allowance", { signal: pending.signal }).catch(() => undefined);
+  if (rows && !pending.signal.aborted) allowance.value = rows;
+}
+
+async function loadAccounts() {
+  accountsRequest?.abort();
+  const pending = new AbortController();
+  accountsRequest = pending;
+  const views = await request<AccountView[]>("/accounts", { signal: pending.signal }).catch(() => undefined);
+  if (views && !pending.signal.aborted) accountViews.value = views;
+}
+
+function refresh() {
+  void loadReport();
+  void loadAllowance();
+  void loadAccounts();
+  void endpointBalances.value?.load();
+}
+
+onMounted(() => {
+  void loadReport();
+  void loadAllowance();
+  void loadAccounts();
+});
+watch([range, () => filter.provider, () => filter.model, () => filter.project], loadReport);
 
 /** One card per account, its windows side by side. */
 const accounts = computed(() => allowanceCards(allowance.value));
@@ -153,6 +178,9 @@ onMounted(() => {
   );
 });
 onBeforeUnmount(() => {
+  reportRequest?.abort();
+  allowanceRequest?.abort();
+  accountsRequest?.abort();
   resize?.disconnect();
   clearInterval(quotaTimer);
 });
@@ -225,7 +253,7 @@ async function refreshQuota(id: string) {
     if (quotaSource(id) === "refresh") {
       const view = await request<AccountView>("/accounts/" + encodeURIComponent(id) + "/refresh", json("POST", {}));
       quotaNotice.value = view.error || t("Allowance updated for {name}.", { name: view.name });
-      allowance.value = await request<Allowance[]>("/usage/allowance").catch(() => allowance.value);
+      await loadAllowance();
       return;
     }
     const view = await request<AccountView>("/accounts/" + encodeURIComponent(id) + "/usage", json("POST", {}));
@@ -241,7 +269,7 @@ async function refreshQuota(id: string) {
       quotaRefusals[id] = 0;
       beginQuotaCooldown(id, usageBackoffSeconds(0));
     }
-    allowance.value = await request<Allowance[]>("/usage/allowance").catch(() => allowance.value);
+    await loadAllowance();
   } catch (cause) {
     quotaNotice.value = errorMessage(cause);
     beginQuotaCooldown(id, 60);
@@ -250,13 +278,24 @@ async function refreshQuota(id: string) {
   }
 }
 const days = computed(() => report.value?.days ?? []);
-const stack = (day: UsageBucket) => dayParts(day, dayMetric.value, shown);
-const dayTotal = (day: UsageBucket) => stack(day).reduce((sum, part) => sum + part.value, 0);
-const dayMax = computed(() => Math.max(1e-9, ...days.value.map(dayTotal)));
+const stacks = computed(() => days.value.map(day => dayParts(day, dayMetric.value, shown)));
+const dayMax = computed(() =>
+  stacks.value.reduce(
+    (max, parts) =>
+      Math.max(
+        max,
+        parts.reduce((sum, part) => sum + part.value, 0),
+      ),
+    1e-9,
+  ),
+);
 const formatMetric = (value: number, metric: Metric) =>
   metric === "cost" ? formatCost(value) : metric === "time" ? formatHours(value) : formatTokens(value);
-const bars = (index: number) =>
-  stackedBar(stack(days.value[index]!), index, days.value.length, dayMax.value, chart.width, chart.height);
+const bars = computed(() =>
+  stacks.value.map((parts, index) =>
+    stackedBar(parts, index, stacks.value.length, dayMax.value, chart.width, chart.height),
+  ),
+);
 const hover = ref(-1);
 const hovered = computed(() => (hover.value >= 0 ? days.value[hover.value] : undefined));
 const labelEvery = computed(() => Math.ceil(days.value.length / 8));
@@ -279,27 +318,33 @@ const weekdays = computed(() =>
   ),
 );
 
-const workspaceFor = (cwd: string) =>
+const workspaceRoots = computed(() =>
   props.workspaces
-    .filter(workspace => cwd === workspace.root_path || cwd.startsWith(workspace.root_path.replace(/\/$/, "") + "/"))
-    .sort((a, b) => b.root_path.length - a.root_path.length)[0];
+    .map(({ root_path: root, name }) => ({ root, name, prefix: root.replace(/\/$/, "") + "/" }))
+    .sort((a, b) => b.root.length - a.root.length),
+);
 const speedHint = (row: UsageBucket) =>
   outputSpeed(row) === undefined ? t("This client does not log how long a call takes") : undefined;
 const failureHint = (row: UsageBucket) =>
   failureRate(row) === undefined
     ? t("This client does not log failed requests")
     : t("{failed} failed, {retried} retried", { failed: row.failed ?? 0, retried: row.retried ?? 0 });
-const projectName = (cwd: string) => workspaceFor(cwd)?.name ?? cwd.split("/").filter(Boolean).pop() ?? cwd;
+const projectName = (cwd: string) =>
+  workspaceRoots.value.find(({ root, prefix }) => cwd === root || cwd.startsWith(prefix))?.name ??
+  cwd.split("/").filter(Boolean).pop() ??
+  cwd;
 const modelMax = computed(() => Math.max(1, ...(report.value?.models ?? []).map(row => row.total)));
 const directoryMax = computed(() => Math.max(1, ...(report.value?.directories ?? []).map(([, total]) => total)));
+const sessionsById = computed(() => new Map(props.sessions.map(session => [session.id, session])));
+const topSessions = computed(() => report.value?.conversations.slice(0, TOP_SESSIONS) ?? []);
 function openConversation(id: string | null) {
-  const session = id ? props.sessions.find(item => item.id === id) : undefined;
+  const session = id ? sessionsById.value.get(id) : undefined;
   if (session) emit("openSession", session);
 }
-const when = (at: number) =>
-  new Intl.DateTimeFormat(locale.value, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(
-    new Date(at * 1000),
-  );
+const dateTime = computed(
+  () => new Intl.DateTimeFormat(locale.value, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
+);
+const when = (at: number) => dateTime.value.format(at * 1000);
 function clearFilters() {
   filter.provider = "";
   filter.model = "";
@@ -328,7 +373,8 @@ async function savePrice(model: string, remove = false) {
       };
     await request("/usage/prices", json("PUT", { models }));
     editing.value = undefined;
-    await load();
+    void loadAllowance();
+    await loadReport();
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
@@ -349,7 +395,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
     @back="emit('back')"
   >
     <template #actions
-      ><button class="secondary-button" :disabled="loading" @click="load">
+      ><button class="secondary-button" :disabled="loading" @click="refresh">
         <Icon name="refresh" :size="14" />{{ t("Refresh") }}
       </button></template
     >
@@ -416,7 +462,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
         <div class="filter-row">
           <span class="filter-label"><Icon name="clock" :size="13" />{{ t("Date") }}</span>
           <button
-            v-for="entry in RANGES"
+            v-for="entry in usageRanges"
             :key="entry.id"
             type="button"
             :class="['chip', { selected: range === entry.id }]"
@@ -527,7 +573,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
                     @mouseenter="hover = index"
                   />
                   <rect
-                    v-for="segment in bars(index)"
+                    v-for="segment in bars[index]"
                     :key="segment.key"
                     :x="segment.x"
                     :y="segment.y"
@@ -555,7 +601,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
                 :style="{ left: `${((52 + ((hover + 0.5) * chart.width) / days.length) / (chart.width + 60)) * 100}%` }"
               >
                 <strong>{{ hovered.date }}</strong>
-                <span v-for="part in stack(hovered)" :key="part.key"
+                <span v-for="part in stacks[hover]" :key="part.key"
                   ><i :style="{ background: part.color }" />{{ t(part.label)
                   }}<b>{{ formatMetric(part.value, dayMetric) }}</b></span
                 >
@@ -720,7 +766,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
             <h2>{{ t("Top sessions") }}</h2>
             <small>{{
               t("{shown} of {count}", {
-                shown: Math.min(report.conversations.length, 30),
+                shown: topSessions.length,
                 count: report.conversation_count,
               })
             }}</small>
@@ -739,9 +785,9 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
               </thead>
               <tbody>
                 <tr
-                  v-for="row in report.conversations.slice(0, 30)"
+                  v-for="row in topSessions"
                   :key="row.provider + row.conversation"
-                  :class="{ link: !!row.session_id && sessions.some(item => item.id === row.session_id) }"
+                  :class="{ link: !!row.session_id && sessionsById.has(row.session_id) }"
                   @click="openConversation(row.session_id)"
                 >
                   <td>
