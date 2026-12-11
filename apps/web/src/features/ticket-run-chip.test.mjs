@@ -51,10 +51,7 @@ test("a running turn names its tool and how long it has run, with the tokens bes
   assert.match(html, /Bash/);
   assert.match(html, /2m 0\ds/);
   assert.match(html, /13k<small[^>]*>tok<\/small>/);
-  assert.match(
-    html,
-    /aria-label="Bash · 2m 0\ds — Tokens: 12k in \(of which 9k cached\) · 800 out · 1 session\(s\)"/,
-  );
+  assert.match(html, /aria-label="Bash · 2m 0\ds — Tokens: 12k in \(of which 9k cached\) · 800 out · 1 session\(s\)"/);
 });
 
 test("a ticket's reviewers count in its tokens, and their share is said apart", async () => {

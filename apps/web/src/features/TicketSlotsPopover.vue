@@ -155,7 +155,9 @@ const idleStop = computed(() => {
         <span>{{ t("Tokens") }}</span><b>{{ total ?? "—" }}</b>
       </h4>
       <p v-if="today" class="pop-note">{{ t("Today") }} {{ today }}</p>
-      <p class="pop-note">{{ t("Reported tokens of workers and their reviewers across all tickets. + indicates incomplete data.") }}</p>
+      <p class="pop-note">
+        {{ t("Reported tokens of workers and their reviewers across all tickets. + indicates incomplete data.") }}
+      </p>
     </template>
     <RouterLink class="pop-more" to="/settings/preferences#super-agent" @click="emit('close')">
       {{ t("More options") }} <Icon name="chevron" :size="12" />
