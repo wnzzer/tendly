@@ -6,12 +6,10 @@ import { conversationView } from "./chat-model.ts";
 import {
   MAX_MENTIONS,
   addMention,
-  dropHashQuery,
   hashQuery,
   mentionLabel,
   mentionOf,
   mentionOptions,
-  removeMention,
   validMentions,
   withMentionAction,
 } from "./brain-mentions.ts";
@@ -45,15 +43,13 @@ test("a reference is added once, at most four, and only to a ticket or requireme
   const refused = addMention(list, ref("ticket", "t3"));
   assert.equal(refused.full, true);
   assert.deepEqual(refused.list, list);
-  assert.deepEqual(removeMention(list, ref("ticket", "t1"))[0], ref("ticket", "t2"));
 });
 
-test("# at the caret opens a search; the query is taken out when a reference is chosen", () => {
+test("# at the caret opens a search and reports where the query starts", () => {
   assert.deepEqual(hashQuery("#", 1), { start: 0, query: "" });
   assert.deepEqual(hashQuery("look at #A-", 11), { start: 8, query: "A-" });
   assert.equal(hashQuery("issue#3", 7), undefined, "a # inside a word is text");
   assert.equal(hashQuery("#A done", 7), undefined, "a space ends the query");
-  assert.equal(dropHashQuery("look at #A- now", 8, 11), "look at  now");
 });
 
 test("the search lists requirements first, open before finished, and skips what is referenced", () => {
@@ -127,11 +123,12 @@ test("rows offer Reference in chat ahead of anything dangerous", () => {
   assert.match(pane, /requirementActions\(view\)/);
 });
 
-test("the composer sends references apart from its target and clears them after", () => {
+test("the composer sends the references read from its draft apart from its target", () => {
   const pane = sourceText(new URL("./ChatSessionPane.vue", import.meta.url));
   assert.match(pane, /target_ref: pending\.targetRef,/);
   assert.match(pane, /mentions: pending\.mentions/);
-  assert.match(pane, /target\.pending\.mentions = \[\.\.\.mentionList\.value\];\s*mentionList\.value = \[\];/);
+  assert.match(pane, /mentionedRefs = computed\(\(\) => composerMentions\(draft\.value\.references\)\)/);
+  assert.match(pane, /target\.pending\.mentions = mentionedRefs\.value/);
 });
 
 test("the # list takes its keys in the composer's own handler, before Enter can send", () => {

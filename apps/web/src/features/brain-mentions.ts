@@ -38,8 +38,6 @@ export function addMention(list: readonly ObjectRef[], ref: ObjectRef): { list: 
   return { list: [...list, ref], full: false };
 }
 
-export const removeMention = (list: readonly ObjectRef[], ref: ObjectRef) => list.filter(item => !same(item, ref));
-
 /**
  * The `#query` being typed at the caret, if any: a `#` at the start or after
  * a space, followed by no space. `start` is where the `#` is.
@@ -49,11 +47,6 @@ export function hashQuery(text: string, caret: number): { start: number; query: 
   const match = /(^|\s)#([^\s#]*)$/.exec(before);
   if (!match) return undefined;
   return { start: caret - match[2].length - 1, query: match[2] };
-}
-
-/** The text with the `#query` at `start` (up to the caret) taken out. */
-export function dropHashQuery(text: string, start: number, caret: number) {
-  return text.slice(0, start) + text.slice(caret);
 }
 
 /**

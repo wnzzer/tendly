@@ -1,5 +1,6 @@
 import { reactive } from "vue";
 import { composeMessage, type Attachment } from "./attachment-state";
+import type { ComposerReference } from "./composer-references";
 import type { ObjectRef } from "./orchestrator";
 
 /**
@@ -16,6 +17,7 @@ import type { ObjectRef } from "./orchestrator";
 export interface QueuedMessage {
   id: string;
   text: string;
+  references?: ComposerReference[];
   attachments?: Attachment[];
   targetRef?: ObjectRef;
 }

@@ -5,7 +5,7 @@
  */
 import type { Session } from "@tendly/protocol";
 import { ApiConnectionError } from "./api";
-import { acknowledgeReceipt, type ChatDraft } from "./chat-model";
+import { acknowledgeReceipt, clearSentDraft, type ChatDraft } from "./chat-model";
 
 type Pending = NonNullable<ChatDraft["pending"]>;
 
@@ -43,10 +43,10 @@ export function deliveryUncertain(cause: unknown): boolean {
  */
 export function settleAccepted(draft: ChatDraft, messageId: string, content: string, receipt: unknown) {
   acknowledgeReceipt(draft, receipt);
-  if (draft.text === content) draft.text = "";
   // A durable receipt can acknowledge an older, already-trimmed message.
   // Missing receipts still need the canonical event; never replay automatically.
   if (draft.pending?.id === messageId) {
+    clearSentDraft(draft, content);
     draft.pending.state = "unknown";
     draft.notice = "Message accepted. Refresh the conversation if its event has not appeared.";
   }

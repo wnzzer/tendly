@@ -43,6 +43,8 @@ import {
   SUBAGENT_TOOLS,
 } from "./chat-model";
 import ProviderIcon from "./ProviderIcon.vue";
+import ChatReferenceEditor from "./ChatReferenceEditor.vue";
+import { composerDocument, composerMentions, type ComposerReference } from "./composer-references";
 import Icon from "./Icon.vue";
 import ContextMenu from "./ContextMenu.vue";
 import ChipMenu from "./ChipMenu.vue";
@@ -152,12 +154,10 @@ import { mentionQuery, applyMention } from "./file-mentions";
 import {
   MAX_MENTIONS,
   addMention,
-  dropHashQuery,
   hashQuery,
   mentionLabel,
   mentionOf,
   mentionOptions,
-  removeMention,
   type MessageMention,
 } from "./brain-mentions";
 import { createFileSearch } from "./file-search";
@@ -257,6 +257,7 @@ const viewport = ref<HTMLElement>(),
 const confirmEnd = ref(false);
 const sessionMenu = ref<HTMLDetailsElement>();
 const composerInput = ref<HTMLTextAreaElement>();
+const referenceEditor = ref<InstanceType<typeof ChatReferenceEditor>>();
 const composing = ref(false);
 const {
   tabStyle: tabMenuStyle,
@@ -267,6 +268,29 @@ const approvalBusy = ref(""),
   approvalAnswers = useApprovalAnswers();
 const previewDrafts = createChatDraftStore();
 const draft = computed(() => reactive((isPreview.value ? previewDrafts : chatDrafts).get(props.session.id)));
+// For completion queries, a chip is one space. Its position still matches the
+// editor's caret, and a # or @ just after a chip can start a new query.
+const composerText = computed(() => composerDocument(draft.value.text, draft.value.references, " "));
+function focusComposer(options?: FocusOptions) {
+  if (referenceEditor.value) referenceEditor.value.focus();
+  else composerInput.value?.focus(options);
+}
+function focusComposerEnd() {
+  if (referenceEditor.value) {
+    referenceEditor.value.focusEnd();
+    return;
+  }
+  const input = composerInput.value;
+  if (!input) return;
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(input.value.length, input.value.length);
+  input.scrollTop = input.scrollHeight;
+  caret.value = input.value.length;
+}
+function isComposerEvent(event: Event) {
+  const target = event.target;
+  return target instanceof Node && (target === composerInput.value || referenceEditor.value?.contains(target));
+}
 const view = computed(() => conversationView(events.value, running.value));
 /** Tool calls made back to back read as one card; see tool-runs.ts. */
 // A running subagent lives in the dock above the composer, not in the history;
@@ -388,7 +412,7 @@ watch(
 function bindCandidate(target: BrainTarget) {
   pickTarget(target.value);
   candidatesDismissed.value = "";
-  void nextTick(() => composerInput.value?.focus());
+  void nextTick(() => focusComposer());
 }
 function dismissCandidates() {
   candidatesDismissed.value = candidateKey.value;
@@ -495,7 +519,7 @@ async function sendToBrainInstead(id: string) {
 }
 function restoreLapsed() {
   if (lapsedTicket.value) pickTarget(lapsedTicket.value.value);
-  void nextTick(() => composerInput.value?.focus());
+  void nextTick(() => focusComposer());
 }
 
 async function copyComposerReference() {
@@ -758,7 +782,9 @@ const caret = ref(0),
   commandsDismissed = ref(false);
 /** Suggestions exist only while a command is being typed and the client
  * advertised some. A client with no commands never opens a menu. */
-const commandQuery = computed(() => (commandsDismissed.value ? undefined : slashQuery(draft.value.text, caret.value)));
+const commandQuery = computed(() =>
+  commandsDismissed.value ? undefined : slashQuery(composerText.value, caret.value),
+);
 const commandMatches = computed(() =>
   commandQuery.value ? matchCommands(view.value.commands, commandQuery.value.term) : [],
 );
@@ -783,7 +809,7 @@ const mentionHits = ref<SearchHit[]>([]);
 const mentionsDismissed = ref(false);
 const mentionSearch = createFileSearch();
 const mentionTarget = computed(() =>
-  mentionsDismissed.value || commandsOpen.value ? undefined : mentionQuery(draft.value.text, caret.value),
+  mentionsDismissed.value || commandsOpen.value ? undefined : mentionQuery(composerText.value, caret.value),
 );
 watch(
   () => mentionTarget.value?.term,
@@ -806,32 +832,25 @@ watch(
     mentionIndex.value = 0;
   },
 );
-watch(
-  () => draft.value.text,
-  () => {
-    mentionsDismissed.value = false;
-  },
-);
+watch(composerText, () => {
+  mentionsDismissed.value = false;
+});
 onBeforeUnmount(() => mentionSearch.cancel());
 /**
  * References: the tickets and requirements the next message to the super
  * agent is about. They never change whom it goes to (the target chip does);
  * the server names each from the ledger ahead of the text the brain reads.
- * The pane owns the list, so a row's "Reference in chat" adds to it too.
+ * Both # completion and the ledger's row menu insert into the editor.
  */
-const localMentions = ref<ObjectRef[]>([]);
-const mentionList = orchestrator?.mentions ?? localMentions;
-const mentionChips = computed(() =>
-  mentionList.value.map(reference => ({ reference, mention: mentionOf(composerTargets.value, reference) })),
-);
+const mentionedRefs = computed(() => composerMentions(draft.value.references));
 const hashDismissed = ref(false);
 const hashTarget = computed(() =>
   !orchestrator || isPreview.value || hashDismissed.value || commandsOpen.value
     ? undefined
-    : hashQuery(draft.value.text, caret.value),
+    : hashQuery(composerText.value, caret.value),
 );
 const hashOptions = computed(() =>
-  hashTarget.value ? mentionOptions(composerTargets.value, hashTarget.value.query, mentionList.value) : [],
+  hashTarget.value ? mentionOptions(composerTargets.value, hashTarget.value.query, mentionedRefs.value) : [],
 );
 const hashOpen = computed(() => hashOptions.value.length > 0);
 const hashIndex = ref(0);
@@ -841,52 +860,28 @@ watch(
     hashIndex.value = 0;
   },
 );
-watch(
-  () => draft.value.text,
-  () => {
-    hashDismissed.value = false;
-  },
-);
+watch(composerText, () => {
+  hashDismissed.value = false;
+});
 const mentionsFull = () => {
   error.value = t("A message references at most {count} tickets or requirements.", { count: MAX_MENTIONS });
 };
 function chooseHash(option: BrainTarget | undefined) {
   const query = hashTarget.value;
   if (!query || !option) return;
-  const next = addMention(mentionList.value, option.ref);
-  if (next.full) return mentionsFull();
-  mentionList.value = next.list;
-  const end = caret.value;
-  draft.value.text = dropHashQuery(draft.value.text, query.start, end);
-  void nextTick(() => {
-    const input = composerInput.value;
-    if (!input) return;
-    input.focus();
-    input.setSelectionRange(query.start, query.start);
-    caret.value = query.start;
-  });
+  insertReference(option.ref, { from: query.start, to: caret.value });
 }
-function unmention(reference: ObjectRef) {
-  mentionList.value = removeMention(mentionList.value, reference);
+function insertReference(reference: ObjectRef, range?: { from: number; to: number }) {
+  const next = addMention(mentionedRefs.value, reference);
+  if (next.full) return mentionsFull();
+  if (next.list.length === mentionedRefs.value.length) return focusComposer();
+  referenceEditor.value?.insertReference(reference, range);
 }
 /** A referenced object, shown where the ledger keeps it. */
 function showMention(mention: Pick<MessageMention, "ref">) {
   if (mention.ref.kind === "ticket") orchestrator?.showTicket(mention.ref.id);
   else orchestrator?.showRequirement?.(mention.ref.id);
 }
-watch(
-  () => orchestrator?.mentionsRefused?.value,
-  (count, before) => {
-    if (count && count !== before) mentionsFull();
-  },
-);
-// Added from a row's menu: the person goes on typing the message it is for.
-watch(
-  () => mentionList.value.length,
-  (count, before) => {
-    if (count > (before ?? 0) && document.activeElement !== composerInput.value) composerInput.value?.focus();
-  },
-);
 const {
   slowNow,
   agentStats,
@@ -913,18 +908,11 @@ const turnUsageTitle = (spent: TurnUsage) => formatTurnUsageTitle(spent, t);
 function chooseMention(hit: SearchHit | undefined) {
   const query = mentionTarget.value;
   if (!query || !hit) return;
-  const next = applyMention(draft.value.text, query, hit.path);
-  draft.value.text = next.text;
+  const next = applyMention(composerText.value, query, hit.path);
+  replaceComposerText(query.start, query.end, next.text.slice(query.start, next.caret));
   mentionsDismissed.value = false;
   mentionIndex.value = 0;
   mentionHits.value = [];
-  void nextTick(() => {
-    const input = composerInput.value;
-    if (!input) return;
-    input.focus();
-    input.setSelectionRange(next.caret, next.caret);
-    caret.value = next.caret;
-  });
 }
 
 const fileInput = ref<HTMLInputElement>();
@@ -1278,13 +1266,7 @@ const startersAvailable = computed(
 function useStarter(prompt: string) {
   if (!startersAvailable.value) return;
   draft.value.text = t(prompt);
-  void nextTick(() => {
-    const input = composerInput.value;
-    if (!input) return;
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-    caret.value = input.value.length;
-  });
+  void nextTick(focusComposerEnd);
 }
 /**
  * Continuing this conversation with another agent.
@@ -1487,6 +1469,19 @@ const canConfigure = computed(
 const structuredSession = computed(
   () => mode.value === "structured" || (mode.value === undefined && props.session.interaction_mode === "structured"),
 );
+const composerDisabled = computed(() => !supported.value || !structuredSession.value || !!draft.value.pending);
+const referenceRequests = orchestrator?.referenceRequests;
+if (referenceRequests) {
+  watch(
+    [referenceRequests, referenceEditor, composerDisabled, composing],
+    ([requests, editor, disabled, active]) => {
+      if (!requests.length || !editor || disabled || active) return;
+      referenceRequests.value = [];
+      for (const reference of requests) insertReference(reference);
+    },
+    { flush: "post" },
+  );
+}
 const booting = computed(
   () =>
     !isPreview.value &&
@@ -1497,6 +1492,19 @@ const booting = computed(
     (!!(entry.value as { pending?: unknown }).pending ||
       running.value ||
       (loading.value && ["starting", "running", "waiting"].includes(props.session.status))),
+);
+const composerPlaceholder = computed(() =>
+  booting.value
+    ? t("{provider} is starting — you can already type…", { provider: providerLabel(props.session.provider) })
+    : view.value.turn === "running"
+      ? steers.value
+        ? t(mobile.value ? "Steer the agent…" : "Agent is working — Enter steers it, ⌥/Alt+Enter queues for after")
+        : t("Agent is working — what you send goes after this turn")
+      : orchestrator
+        ? t("Tell the super agent… a new requirement, a change of priority, a question about a ticket")
+        : mobile.value
+          ? t("Message {provider}…", { provider: providerLabel(props.session.provider) })
+          : t("Ask your agent to build, explore, or fix something…"),
 );
 const statusLabel = computed(() =>
   chatStatusLabel({
@@ -1795,15 +1803,7 @@ watch([events, mode, running, truncated, older], () => {
 onMounted(() => {
   mounted.value = true;
   if (!handoffArrivals.delete(props.session.id)) return;
-  void nextTick(() => {
-    const input = composerInput.value;
-    if (!input) return;
-    const end = input.value.length;
-    input.focus();
-    input.setSelectionRange(end, end);
-    input.scrollTop = input.scrollHeight;
-    caret.value = end;
-  });
+  void nextTick(focusComposerEnd);
 });
 /**
  * Coming back to the page re-reads the conversation and re-attaches a view
@@ -1909,8 +1909,10 @@ function takeDraft(): QueuedMessage {
       text: target.text,
       targetRef: composerTarget.value?.ref,
       ...(target.attachments?.length ? { attachments: target.attachments } : {}),
+      ...(target.references?.length ? { references: target.references } : {}),
     };
   target.text = "";
+  target.references = undefined;
   target.attachments = [];
   return item;
 }
@@ -1919,7 +1921,7 @@ function queueDraft() {
   messageQueue.push(props.session.id, takeDraft());
 }
 const steering = ref(false);
-async function steerText(text: string, targetRef?: ObjectRef): Promise<boolean> {
+async function steerText(text: string, targetRef?: ObjectRef, mentions?: ObjectRef[]): Promise<boolean> {
   const id = props.session.id,
     content = text.trim();
   // Already composed: any attachments are named in it.
@@ -1929,7 +1931,7 @@ async function steerText(text: string, targetRef?: ObjectRef): Promise<boolean> 
   try {
     const receipt = await request<RoutingReceipt>(
       `${sessionPath(id)}/conversation/steer`,
-      json("POST", { id: randomId(), content, target_ref: targetRef }),
+      json("POST", { id: randomId(), content, target_ref: targetRef, ...(mentions?.length ? { mentions } : {}) }),
     );
     if (receipt.delivery === "closed") {
       if (props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
@@ -1957,17 +1959,31 @@ function interruptWithDraft() {
 }
 async function steerQueued(id: string) {
   const item = messageQueue.remove(props.session.id, id);
-  if (item && !(await steerText(queuedContent(item, !!orchestrator), item.targetRef))) {
+  if (
+    item &&
+    !(await steerText(queuedContent(item, !!orchestrator), item.targetRef, composerMentions(item.references)))
+  ) {
     messageQueue.get(props.session.id).unshift(item);
   }
 }
 const steerMenu = ref<InstanceType<typeof ChipMenu>>();
 function editQueued(id: string) {
-  const item = messageQueue.remove(props.session.id, id);
+  const item = messageQueue.get(props.session.id).find(item => item.id === id);
   if (!item) return;
-  draft.value.text = draft.value.text.trim() ? `${draft.value.text}\n${item.text}` : item.text;
+  const prefix = draft.value.text.trim() || draft.value.references?.length ? draft.value.text + "\n" : "";
+  const references = [...(draft.value.references ?? [])];
+  let mentions = composerMentions(references);
+  for (const reference of item.references ?? []) {
+    const next = addMention(mentions, reference.ref);
+    if (next.full) return mentionsFull();
+    if (next.list.length > mentions.length) references.push({ ...reference, offset: prefix.length + reference.offset });
+    mentions = next.list;
+  }
+  messageQueue.remove(props.session.id, id);
+  draft.value.text = prefix + item.text;
+  if (references.length) draft.value.references = references;
   if (item.attachments?.length) draft.value.attachments = [...(draft.value.attachments ?? []), ...item.attachments];
-  void nextTick(() => composerInput.value?.focus());
+  void nextTick(focusComposerEnd);
 }
 function sendQueuedNow(id: string) {
   const list = messageQueue.get(props.session.id),
@@ -1987,8 +2003,10 @@ watch(
     const id = props.session.id,
       target = draft.value,
       messageId = randomId();
-    target.pending = pendingMessage(messageId, queuedContent(next, !!orchestrator), target.text, props.session);
+    target.pending = pendingMessage(messageId, queuedContent(next, !!orchestrator), next.text, props.session);
     target.pending.targetRef = next.targetRef;
+    target.pending.mentions = composerMentions(next.references);
+    target.pending.fromQueue = true;
     target.notice = undefined;
     error.value = "";
     void deliver(id, target, () => messageQueue.get(id).unshift(next));
@@ -2003,11 +2021,11 @@ watch(canSend, ready => {
   }
 });
 // Editing the draft, or another session, withdraws it: only what Enter was pressed on goes.
-watch([() => props.session.id, () => draft.value.text, composerTargetValue], () => {
+watch([() => props.session.id, () => draft.value.text, mentionedRefs, composerTargetValue], () => {
   sendWhenReady.value = false;
 });
 async function send(queue = false) {
-  if (composerTargetClosed.value) return;
+  if (composing.value || composerTargetClosed.value) return;
   if (canQueue.value && !serverRouted.value) {
     if (queue) queueDraft();
     else await steerDraft();
@@ -2043,10 +2061,7 @@ async function send(queue = false) {
   target.attachments = [];
   target.pending = pendingMessage(messageId, content, typed, props.session);
   target.pending.targetRef = composerTarget.value?.ref;
-  if (orchestrator && mentionList.value.length) {
-    target.pending.mentions = [...mentionList.value];
-    mentionList.value = [];
-  }
+  if (orchestrator) target.pending.mentions = mentionedRefs.value;
   lapsedTarget.value = undefined;
   if (!queue && (composerTarget.value?.ref.kind === "ticket" || canQueue.value)) {
     target.pending.steer = true;
@@ -2158,11 +2173,6 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
           .filter((mention): mention is MessageMention => !!mention),
       }
     : undefined;
-  // A message that did not go keeps what it referenced for the next try.
-  const keepMentions = () => {
-    if (pending.mentions?.length && !mentionList.value.length && props.session.id === id)
-      mentionList.value = [...pending.mentions];
-  };
   try {
     const receipt = await request<RoutingReceipt>(
       `${sessionPath(id)}/conversation/${pending.steer ? "steer" : "message"}`,
@@ -2176,8 +2186,8 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
     );
     if (receipt.delivery === "closed") {
       target.pending = undefined;
-      if (!target.text) target.text = pending.text;
-      keepMentions();
+      if (requeue) requeue();
+      else if (!target.text) target.text = pending.text;
       if (routed) {
         if (props.session.id === id)
           recordReceipt(messageId, { ...routed, delivery: "closed", reason: receipt.reason });
@@ -2219,7 +2229,6 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
       }
       requeue();
     } else settleFailed(target, messageId, content, cause);
-    if (!deliveryUncertain(cause)) keepMentions();
     if (routed && !deliveryUncertain(cause)) {
       if (props.session.id === id)
         recordReceipt(messageId, { ...routed, delivery: "failed", reason: errorMessage(cause) });
@@ -2357,11 +2366,10 @@ function cancelEndpointChange() {
  * nowhere, and "/" there opens the commands as it would in the composer.
  */
 function typeIntoComposer(event: KeyboardEvent): boolean {
-  const input = composerInput.value,
-    target = event.target instanceof Element ? event.target : null;
+  const target = event.target instanceof Element ? event.target : null;
   if (
-    !input ||
-    input.disabled ||
+    (!composerInput.value && !referenceEditor.value) ||
+    composerDisabled.value ||
     isPreview.value ||
     event.defaultPrevented ||
     event.ctrlKey ||
@@ -2371,28 +2379,23 @@ function typeIntoComposer(event: KeyboardEvent): boolean {
     return false;
   if (
     !target ||
-    target === input ||
+    isComposerEvent(event) ||
     target.closest('input, textarea, select, [contenteditable="true"], details, [role="menu"], [role="dialog"]')
   )
     return false;
   if (event.isComposing || event.key === "Process") {
-    input.focus({ preventScroll: true });
+    focusComposer({ preventScroll: true });
     return true;
   }
   if (event.key === "Enter" && !target.closest('button, a, summary, [role="button"], [role="option"]')) {
     event.preventDefault();
-    input.focus({ preventScroll: true });
+    focusComposer({ preventScroll: true });
     return true;
   }
   if (event.key.length !== 1 || event.key === " ") return false;
   event.preventDefault();
-  draft.value.text += event.key;
-  void nextTick(() => {
-    const end = input.value.length;
-    input.focus({ preventScroll: true });
-    input.setSelectionRange(end, end);
-    caret.value = end;
-  });
+  const end = composerText.value.length;
+  replaceComposerText(end, end, event.key);
   return true;
 }
 /**
@@ -2410,7 +2413,7 @@ function answerFromKeys(event: KeyboardEvent): boolean {
       ? "accept"
       : matches(event, CHORDS.remove) &&
           choices.includes("decline") &&
-          !(event.target === composerInput.value && draft.value.text)
+          !(isComposerEvent(event) && composerText.value.length)
         ? "decline"
         : undefined;
   if (!answer) return false;
@@ -2420,6 +2423,7 @@ function answerFromKeys(event: KeyboardEvent): boolean {
   return true;
 }
 function paneKeydown(event: KeyboardEvent) {
+  if (isComposerEvent(event) && (composing.value || event.isComposing || event.keyCode === 229)) return;
   if (typeIntoComposer(event)) return;
   // Find searches the whole conversation: the browser's own find sees only the rows in the page.
   if (matches(event, CHORDS.find) && !isPreview.value) {
@@ -2440,23 +2444,18 @@ function paneKeydown(event: KeyboardEvent) {
     event.preventDefault();
     event.stopPropagation();
     confirmEnd.value = false;
-    composerInput.value?.focus({ preventScroll: true });
+    focusComposer({ preventScroll: true });
     return;
   }
   if (endpointConfirm.value) {
     event.preventDefault();
     event.stopPropagation();
     cancelEndpointChange();
-    composerInput.value?.focus({ preventScroll: true });
+    focusComposer({ preventScroll: true });
     return;
   }
   // Interrupting is the composer's Esc, as in the client's own terminal; from the timeline it would be too easy to do by accident.
-  if (
-    event.target === composerInput.value &&
-    !isPreview.value &&
-    view.value.turn === "running" &&
-    !view.value.awaitingApproval
-  ) {
+  if (isComposerEvent(event) && !isPreview.value && view.value.turn === "running" && !view.value.awaitingApproval) {
     event.preventDefault();
     event.stopPropagation();
     void interrupt();
@@ -2464,7 +2463,7 @@ function paneKeydown(event: KeyboardEvent) {
   }
   // Leaving the composer stays in the conversation, where the next key typed
   // comes back to it, rather than dropping focus on the page.
-  if (event.target === composerInput.value) {
+  if (isComposerEvent(event)) {
     event.preventDefault();
     event.stopPropagation();
     viewport.value?.focus({ preventScroll: true });
@@ -2547,25 +2546,40 @@ async function applyEffort(level: string) {
     await request(`${sessionPath(session)}/conversation/model`, json("POST", { effort: level }));
   });
 }
+function updateCaret(position: number) {
+  caret.value = position;
+  if (!composerText.value.startsWith("/")) commandsDismissed.value = false;
+}
 function syncCaret(event: Event) {
   const input = event.target as HTMLTextAreaElement;
-  caret.value = input.selectionStart ?? input.value.length;
-  if (!input.value.startsWith("/")) commandsDismissed.value = false;
+  updateCaret(input.selectionStart ?? input.value.length);
+}
+function editReferenceDraft(edit: { text: string; references: ComposerReference[] }) {
+  draft.value.text = edit.text;
+  draft.value.references = edit.references;
+}
+function replaceComposerText(from: number, to: number, text: string) {
+  if (referenceEditor.value) {
+    referenceEditor.value.replace(from, to, text);
+    return;
+  }
+  draft.value.text = draft.value.text.slice(0, from) + text + draft.value.text.slice(to);
+  void nextTick(() => {
+    const input = composerInput.value;
+    if (!input) return;
+    const position = from + text.length;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(position, position);
+    updateCaret(position);
+  });
 }
 function chooseCommand(command: string) {
   const query = commandQuery.value;
   if (!query) return;
-  const next = applyCommand(draft.value.text, query, command);
-  draft.value.text = next.text;
+  const next = applyCommand(composerText.value, query, command);
+  replaceComposerText(0, query.length, next.text.slice(0, next.caret));
   commandsDismissed.value = false;
   commandIndex.value = 0;
-  void nextTick(() => {
-    const input = composerInput.value;
-    if (!input) return;
-    input.focus();
-    input.setSelectionRange(next.caret, next.caret);
-    caret.value = next.caret;
-  });
 }
 /** A key for the open suggestion list; whether the list took it. */
 function listKeydown(event: KeyboardEvent, index: Ref<number>, count: number, choose: () => void, dismiss: () => void) {
@@ -3703,59 +3717,38 @@ function keydown(event: KeyboardEvent) {
             <Icon name="close" :size="11" />
           </button>
         </div>
-        <ul
-          v-if="orchestrator && !isPreview && mentionChips.length"
-          class="chat-refs"
-          :aria-label="t('Referenced in this message')"
-        >
-          <li
-            v-for="chip in mentionChips"
-            :key="chip.reference.kind + ':' + chip.reference.id"
-            :class="['chat-ref', { 'is-gone': !chip.mention }]"
-            :title="
-              chip.mention
-                ? mentionLabel(chip.mention) + ' · ' + t(targetState(chip.mention.state))
-                : t('No longer in this ledger')
-            "
-          >
-            <Icon :name="chip.reference.kind === 'requirement' ? 'layout' : 'ticket'" :size="12" /><span>{{
-              chip.mention ? mentionLabel(chip.mention) : chip.reference.id.slice(0, 8)
-            }}</span
-            ><button
-              type="button"
-              :aria-label="
-                t('Remove reference to {name}', {
-                  name: chip.mention ? mentionLabel(chip.mention) : chip.reference.id,
-                })
-              "
-              @click="unmention(chip.reference)"
-            >
-              <Icon name="close" :size="11" />
-            </button>
-          </li>
-        </ul>
+        <ChatReferenceEditor
+          v-if="orchestrator && !isPreview"
+          ref="referenceEditor"
+          :key="session.id"
+          :text="draft.text"
+          :references="draft.references"
+          :targets="composerTargets"
+          :label="t('Message your agent')"
+          :title="keyHint"
+          :placeholder="composerPlaceholder"
+          :disabled="composerDisabled"
+          :touch-first="touchFirst"
+          :composing="composing"
+          @edit="editReferenceDraft"
+          @caret="updateCaret"
+          @focus="wake"
+          @paste="pasteFiles"
+          @drop="dropFiles"
+          @composition="composing = $event"
+          @keydown="keydown"
+        />
         <textarea
+          v-else
           ref="composerInput"
           data-pane-input
           :enterkeyhint="touchFirst ? 'enter' : undefined"
           v-model="draft.text"
           :aria-label="t('Message your agent')"
           :title="keyHint"
-          :placeholder="
-            booting
-              ? t('{provider} is starting — you can already type…', { provider: providerLabel(session.provider) })
-              : view.turn === 'running'
-                ? steers
-                  ? t(mobile ? 'Steer the agent…' : 'Agent is working — Enter steers it, ⌥/Alt+Enter queues for after')
-                  : t('Agent is working — what you send goes after this turn')
-                : orchestrator
-                  ? t('Tell the super agent… a new requirement, a change of priority, a question about a ticket')
-                  : mobile
-                    ? t('Message {provider}…', { provider: providerLabel(session.provider) })
-                    : t('Ask your agent to build, explore, or fix something…')
-          "
+          :placeholder="composerPlaceholder"
           rows="2"
-          :disabled="!supported || !structuredSession || !!draft.pending"
+          :disabled="composerDisabled"
           @focus="wake"
           @paste="pasteFiles"
           @dragover.prevent
@@ -4885,6 +4878,7 @@ function keydown(event: KeyboardEvent) {
     border-color var(--duration-fast) var(--ease-out),
     box-shadow var(--duration-fast) var(--ease-out);
 }
+.chat-composer > .chat-reference-editor,
 .chat-composer > textarea {
   display: block;
   width: 100%;
@@ -4903,6 +4897,11 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-composer > textarea::placeholder {
   color: var(--muted);
+}
+.chat-composer > .chat-reference-editor {
+  display: flex;
+  flex-direction: column;
+  resize: none;
 }
 .chat-composer-controls {
   display: flex;
@@ -5253,7 +5252,6 @@ function keydown(event: KeyboardEvent) {
   text-align: right;
   color: var(--muted);
 }
-/* References ride above the box as chips, apart from the recipient chip below it. */
 .chat-refs {
   display: flex;
   flex-wrap: wrap;
@@ -5281,25 +5279,6 @@ function keydown(event: KeyboardEvent) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.chat-ref.is-gone {
-  color: var(--muted);
-  text-decoration: line-through;
-}
-.chat-ref > button {
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: none;
-  color: var(--muted);
-  cursor: pointer;
-}
-.chat-ref > button:hover {
-  background: var(--surface);
-  color: var(--ink);
-}
 .chat-message-refs {
   margin: 0 0 4px;
 }
@@ -5315,6 +5294,13 @@ function keydown(event: KeyboardEvent) {
   padding: 0 8px;
   color: var(--ink-soft);
   font: inherit;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  cursor: pointer;
+}
+.chat-message-refs .chat-ref > button:hover {
+  background: var(--surface);
 }
 .chat-message-refs .chat-ref > button:disabled {
   cursor: default;
@@ -5663,6 +5649,7 @@ function keydown(event: KeyboardEvent) {
 .chat-composer:focus-within {
   border-color: var(--line-strong);
 }
+.chat-composer > .chat-reference-editor,
 .chat-composer > textarea {
   font-size: var(--text-md);
   line-height: 1.6;
@@ -5790,6 +5777,7 @@ function keydown(event: KeyboardEvent) {
   padding: 8px 9px max(5px, env(safe-area-inset-bottom));
   border-radius: var(--radius-md);
 }
+.chat-composer > .chat-reference-editor,
 .chat-composer > textarea {
   min-height: 48px;
   max-height: 160px;
@@ -5826,6 +5814,7 @@ function keydown(event: KeyboardEvent) {
     padding: 10px 10px max(7px, env(safe-area-inset-bottom));
     border-radius: var(--radius-lg);
   }
+  .chat-composer > .chat-reference-editor,
   .chat-composer > textarea {
     min-height: 66px;
     max-height: 200px;
@@ -5844,6 +5833,7 @@ function keydown(event: KeyboardEvent) {
   .chat-menu button {
     min-height: 44px;
   }
+  .chat-composer > .chat-reference-editor,
   .chat-composer > textarea {
     font-size: var(--input-text);
   }
@@ -6586,7 +6576,7 @@ function keydown(event: KeyboardEvent) {
   grid-template-columns: minmax(0, 1fr) auto;
   grid-auto-flow: row;
 }
-.chat-composer.is-phone:has(.chat-jump) > :not(textarea, .chat-jump) {
+.chat-composer.is-phone:has(.chat-jump) > :not(textarea, .chat-reference-editor, .chat-jump) {
   grid-column: 1 / -1;
 }
 .chat-jump {
@@ -6596,6 +6586,7 @@ function keydown(event: KeyboardEvent) {
 .chat-jump svg {
   transform: rotate(90deg);
 }
+.chat-composer.is-phone > .chat-reference-editor,
 .chat-composer.is-phone > textarea {
   min-height: 40px;
   max-height: 38vh;
@@ -7005,6 +6996,7 @@ function keydown(event: KeyboardEvent) {
   user-select: text;
   -webkit-touch-callout: default;
 }
+.chat-composer > .chat-reference-editor,
 .chat-composer > textarea {
   -webkit-user-select: text;
   user-select: text;

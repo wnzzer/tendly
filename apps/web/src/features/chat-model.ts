@@ -2,6 +2,7 @@ import type { ObjectRef } from "./orchestrator";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { Attachment } from "./attachment-state";
 import { validMentions, type MessageMention } from "./brain-mentions";
+import type { ComposerReference } from "./composer-references";
 
 /** A model exactly as the native client described it. `efforts` lists the
  * thinking depths that model supports; a model that states none supports none,
@@ -853,6 +854,8 @@ export function canClearContext(state: {
 
 export interface ChatDraft {
   text: string;
+  /** Inline references travel with this session's draft. Offsets are in the plain text. */
+  references?: ComposerReference[];
   /** Files attached and not yet sent; kept here, with the text, past a tab switch. */
   attachments?: Attachment[];
   pending?: {
@@ -869,6 +872,8 @@ export interface ChatDraft {
     targetRef?: ObjectRef;
     /** Tickets and requirements the message references; the recipient is still `targetRef`. */
     mentions?: ObjectRef[];
+    /** A message released from the local queue does not consume the draft being edited. */
+    fromQueue?: boolean;
     steer?: boolean;
   };
   notice?: string;
@@ -887,12 +892,17 @@ export function createChatDraftStore() {
   };
 }
 export const chatDrafts = createChatDraftStore();
+export function clearSentDraft(draft: ChatDraft, text: string) {
+  if (draft.pending?.fromQueue || draft.text !== text) return;
+  draft.text = "";
+  draft.references = undefined;
+}
 export function acknowledgeDraft(draft: ChatDraft, events: readonly ChatEvent[]): boolean {
   const pending = draft.pending;
   if (!pending || !events.some(event => event.type === "message" && event.role === "user" && event.id === pending.id))
     return false;
   // Only the message that was sent is cleared; anything typed since stays.
-  if (draft.text === pending.text) draft.text = "";
+  clearSentDraft(draft, pending.text);
   draft.pending = undefined;
   draft.notice = undefined;
   return true;
@@ -907,7 +917,7 @@ export function acknowledgeReceipt(draft: ChatDraft, receipt: unknown): boolean 
     (receipt as { id?: unknown }).id !== pending.id
   )
     return false;
-  if (draft.text === pending.text) draft.text = "";
+  clearSentDraft(draft, pending.text);
   draft.pending = undefined;
   draft.notice = undefined;
   return true;

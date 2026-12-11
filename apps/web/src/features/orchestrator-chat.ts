@@ -98,10 +98,8 @@ export interface OrchestratorChat {
   editRisk?: (ticket: Ticket) => void;
   /** Show another super agent in this pane: the one a handoff made. */
   openBrain?: (session: Session) => void;
-  /** What the composer's next message references (tickets and requirements), set from a row's menu too. */
-  mentions?: Ref<ObjectRef[]>;
-  /** Counts the references a full list refused, so the composer can say why nothing was added. */
-  mentionsRefused?: Ref<number>;
+  /** Insertions requested from the ledger's row menus, consumed by the composer. */
+  referenceRequests?: Ref<ObjectRef[]>;
   /** Show a requirement in the drawer. */
   showRequirement?: (requirementId: string) => void;
 }

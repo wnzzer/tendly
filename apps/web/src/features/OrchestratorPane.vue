@@ -118,7 +118,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
-import { addMention, withMentionAction } from "./brain-mentions";
+import { withMentionAction } from "./brain-mentions";
 import { reuseUnchanged } from "./ledger-views";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
@@ -741,19 +741,15 @@ function performRequirement(view: RequirementView, id: RowActionId) {
   if (id === "mention") mention({ kind: "requirement", id: view.requirement.id });
   if (id === "cancel") ask({ kind: "requirement", view });
 }
-// What the brain's composer references next; a row's menu adds to it as well.
-const mentions = ref<ObjectRef[]>([]);
-const mentionsRefused = ref(0);
+const referenceRequests = ref<ObjectRef[]>([]);
 watch(
   () => props.brainSessionId,
   () => {
-    mentions.value = [];
+    referenceRequests.value = [];
   },
 );
 function mention(reference: ObjectRef) {
-  const next = addMention(mentions.value, reference);
-  if (next.full) mentionsRefused.value++;
-  else mentions.value = next.list;
+  referenceRequests.value = [...referenceRequests.value, reference];
 }
 const requirementActions = (view: RequirementView): RowActions =>
   withMentionAction(requirementCancellable(view.requirement) ? REQUIREMENT_ACTIONS : { menu: [] });
@@ -937,8 +933,7 @@ provide(ORCHESTRATOR_CHAT, {
   profiles: computed(() => props.profiles),
   showTicket,
   showRequirement,
-  mentions,
-  mentionsRefused,
+  referenceRequests,
   editRisk: ticket => openRiskAction({ kind: "edit", ticket }),
   openBrain: session => {
     emit("changed");
