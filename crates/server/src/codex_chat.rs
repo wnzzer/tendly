@@ -45,7 +45,8 @@ struct TurnExtra {
     early: Vec<Written>,
     native_turn: Option<Value>,
     interrupt_sent: bool,
-    turn_usage: Option<Value>,
+    /// Every request the turn made, summed as Codex reports them.
+    turn_usage: Option<Spent>,
 }
 
 /// The continuation after a native request is answered.
@@ -101,6 +102,9 @@ struct Codex {
     full_trust: bool,
     sandbox_overridden: bool,
     base_sandbox: Option<Value>,
+    /// Each thread's running token total as last reported, so the next
+    /// report's growth is what was spent since (see [`usage_step`]).
+    thread_totals: HashMap<String, Value>,
 }
 
 impl Codex {
@@ -593,23 +597,29 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             // Codex approves per command, so only the two ends of the range exist.
             permission_modes: Some(&["ask", "danger"]),
         },
-        |core| Codex {
-            core,
-            program: String::new(),
-            launch: None,
-            deferred: Vec::new(),
-            tools: IndexMap::new(),
-            output_emits: HashMap::new(),
-            models: None,
-            default_model: None,
-            effort: None,
-            approval_policy: None,
-            sandbox_policy: None,
-            full_trust: false,
-            sandbox_overridden: false,
-            base_sandbox: None,
-        },
+        client,
     )
+}
+
+/// A Codex conversation on `core`, before anything has been said.
+fn client(core: Core<Then, Responder, TurnExtra>) -> Codex {
+    Codex {
+        core,
+        program: String::new(),
+        launch: None,
+        deferred: Vec::new(),
+        tools: IndexMap::new(),
+        output_emits: HashMap::new(),
+        models: None,
+        default_model: None,
+        effort: None,
+        approval_policy: None,
+        sandbox_policy: None,
+        full_trust: false,
+        sandbox_overridden: false,
+        base_sandbox: None,
+        thread_totals: HashMap::new(),
+    }
 }
 
 /// `knownReply` for JSON-RPC: a message with an id and no method answers the

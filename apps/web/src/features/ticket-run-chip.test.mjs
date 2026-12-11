@@ -53,8 +53,23 @@ test("a running turn names its tool and how long it has run, with the tokens bes
   assert.match(html, /13k<small[^>]*>tok<\/small>/);
   assert.match(
     html,
-    /aria-label="Bash · 2m 0\ds — Tokens: 12k in \(of which 9k cached\) · 800 out · 1 worker session\(s\)"/,
+    /aria-label="Bash · 2m 0\ds — Tokens: 12k in \(of which 9k cached\) · 800 out · 1 session\(s\)"/,
   );
+});
+
+test("a ticket's reviewers count in its tokens, and their share is said apart", async () => {
+  const html = await render({
+    ticket: ticket({ stage: "delivered", run: null }),
+    tokens: tokens({
+      input: 17_000,
+      total: 17_900,
+      sessions: 2,
+      measured_sessions: 2,
+      review: { input: 5_000, output: 100, cached: 4_000, total: 5_100, sessions: 1 },
+    }),
+  });
+  assert.match(html, /18k<small[^>]*>tok<\/small>/);
+  assert.match(html, /· 2 session\(s\) · of which review 5.1k \(1 session\(s\)\)"/);
 });
 
 test("a turn with no tool name still says it is in progress", async () => {

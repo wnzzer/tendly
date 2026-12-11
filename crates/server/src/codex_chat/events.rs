@@ -20,6 +20,9 @@ impl Codex {
             .unwrap_or(&empty)
             .clone();
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "thread/tokenUsage/updated" {
+            self.count_usage(&p);
+        }
         if truthy(p.get("threadId"))
             && let Some(current) = &self.core.native_session_id
             && p.get("threadId") != Some(&json!(current))
@@ -40,18 +43,6 @@ impl Codex {
                 let window = usage.and_then(|u| u.get("modelContextWindow")).cloned();
                 self.core
                     .usage(chosen.cloned().as_ref(), context.as_ref(), window.as_ref());
-                if let (Some(turn), Some(last)) = (self.core.active, last) {
-                    let native = self.core.turns[turn].extra.native_turn.as_ref();
-                    if !truthy(p.get("turnId")) || !truthy(native) || p.get("turnId") == native {
-                        let input = count(last.get("inputTokens"));
-                        let output = count(last.get("outputTokens"));
-                        let cached = count(last.get("cachedInputTokens"));
-                        if input != 0 || output != 0 {
-                            self.core.turns[turn].extra.turn_usage =
-                                Some(json!({"input":input,"output":output,"cached":cached}));
-                        }
-                    }
-                }
                 return;
             }
             "error" => {
@@ -87,8 +78,9 @@ impl Codex {
                     Some("failed") => "failed",
                     _ => "completed",
                 };
-                if let Some(spent) = self.core.turns[turn].extra.turn_usage.clone() {
-                    self.core.emit(json!({"type":"usage","turn":spent}));
+                if let Some(spent) = self.core.turns[turn].extra.turn_usage.take() {
+                    self.core
+                        .emit(json!({"type":"usage","turn":spent.to_json()}));
                 }
                 self.core.finish(status);
                 if status == "interrupted" {
@@ -242,5 +234,47 @@ impl Codex {
         };
         self.core
             .emit(json!({"type":"tool","id":id,"name":name,"status":status,"text":text}));
+    }
+}
+
+impl Codex {
+    /// Adds what a `thread/tokenUsage/updated` reports spent to the running
+    /// turn. Every thread of the session counts -- a sub-agent Codex starts
+    /// runs on a thread of its own, and its requests are this turn's spend --
+    /// and each thread's total moves on even when no turn takes the growth, so
+    /// nothing spent between turns lands in the next one.
+    pub(super) fn count_usage(&mut self, p: &Value) {
+        let Some(update) = p.get("tokenUsage").filter(|u| u.is_object()) else {
+            return;
+        };
+        let thread = p
+            .get("threadId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let spent = usage_step(self.thread_totals.get(&thread), update);
+        if let Some(total) = update.get("total").filter(|t| t.is_object()) {
+            self.thread_totals.insert(thread.clone(), total.clone());
+        }
+        let Some(turn) = self.core.active else {
+            return;
+        };
+        // The session's own thread names the turn it belongs to; a report of
+        // an earlier turn of it is not this one's.
+        let own = match &self.core.native_session_id {
+            Some(current) => thread.is_empty() || thread == *current,
+            None => true,
+        };
+        let native = self.core.turns[turn].extra.native_turn.as_ref();
+        if own && truthy(p.get("turnId")) && truthy(native) && p.get("turnId") != native {
+            return;
+        }
+        if !spent.is_empty() {
+            self.core.turns[turn]
+                .extra
+                .turn_usage
+                .get_or_insert_with(Spent::default)
+                .add(spent);
+        }
     }
 }

@@ -5355,7 +5355,8 @@ async fn restarting_a_ticket_frees_the_old_workers_place() {
 }
 
 /// Tokens come only from what the clients reported, summed over every worker
-/// session the ticket has had, and a worker that reports nothing is named.
+/// session the ticket has had and the reviewers they started, and a worker
+/// that reports nothing is named.
 #[tokio::test]
 async fn a_tickets_tokens_sum_every_worker_session_and_name_the_unmeasured_ones() {
     use super::conversation_tests::wait_event;
@@ -5491,6 +5492,51 @@ async fn a_tickets_tokens_sum_every_worker_session_and_name_the_unmeasured_ones(
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+
+    // A reviewer the worker started is part of what the ticket cost, and its
+    // share is said apart; a session of any other role under it is not.
+    let reviewer = f
+        .state
+        .store
+        .create_session(workspace, ProviderKind::ClaudeCode, "reviewer")
+        .unwrap();
+    let helper = f
+        .state
+        .store
+        .create_session(workspace, ProviderKind::ClaudeCode, "helper")
+        .unwrap();
+    for (child, role) in [
+        (reviewer.id, Some(tendly_domain::AgentRole::Reviewer)),
+        (helper.id, None),
+    ] {
+        f.state.store.set_agent_parent(child, new).unwrap();
+        f.state.store.set_session_role(child, role).unwrap();
+        f.state
+            .store
+            .append_conversation_event(
+                child,
+                json!({"type":"usage","turn":{"input":5000,"output":60,"cached":4000}}),
+            )
+            .unwrap();
+    }
+    let (_, reviewed) = call(f.app(), "GET", &usage_path, Value::Null).await;
+    let reviewed = tokens(&reviewed);
+    assert_eq!(reviewed["sessions"], 4, "{reviewed}");
+    assert_eq!(
+        reviewed["input"].as_u64().unwrap(),
+        mixed["input"].as_u64().unwrap() + 5000,
+        "{reviewed}"
+    );
+    assert_eq!(
+        reviewed["output"].as_u64().unwrap(),
+        mixed["output"].as_u64().unwrap() + 60,
+        "{reviewed}"
+    );
+    assert_eq!(
+        reviewed["review"],
+        json!({"input":5000,"output":60,"cached":4000,"total":5060,"sessions":1}),
+        "{reviewed}"
+    );
 }
 
 #[tokio::test]

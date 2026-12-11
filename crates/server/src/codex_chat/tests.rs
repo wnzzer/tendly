@@ -231,3 +231,194 @@ fn absolute_paths_are_found_anywhere_in_a_request_up_to_a_limit() {
     paths_in(&json!([[[[[[[["/too/deep"]]]]]]]]), &mut deep, 0);
     assert!(deep.is_empty(), "nesting past six levels is not searched");
 }
+
+/// A Codex conversation writing into a channel, on thread `main`, in a turn
+/// app-server has started as `t1`.
+fn in_a_turn() -> (Codex, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    let (events, received) = tokio::sync::mpsc::unbounded_channel();
+    let (inputs, _inputs) = tokio::sync::mpsc::unbounded_channel();
+    let protocol = Protocol {
+        frame: json_rpc_frame,
+        reply: json_rpc_reply,
+        client_name: "Codex",
+        exited: "Codex app-server exited.",
+        permission_modes: None,
+    };
+    let core = Core::new(
+        &BTreeMap::new(),
+        &[],
+        &protocol,
+        events,
+        inputs,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    );
+    let mut codex = client(core);
+    codex.core.native_session_id = Some("main".into());
+    codex.core.open_turn("turn".into());
+    codex.on_notification(
+        json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t1"}}}),
+    );
+    (codex, received)
+}
+
+fn breakdown(input: i64, cached: i64, output: i64) -> Value {
+    json!({"inputTokens":input,"cachedInputTokens":cached,"outputTokens":output,"totalTokens":input+output})
+}
+
+/// One request's report: `last` that request, `total` the thread's sum.
+fn spent(codex: &mut Codex, thread: &str, turn: &str, last: Value, total: Value) {
+    codex.on_notification(json!({"method":"thread/tokenUsage/updated","params":{
+        "threadId":thread,"turnId":turn,
+        "tokenUsage":{"last":last,"total":total,"modelContextWindow":258400}}}));
+}
+
+fn turn_usage(
+    codex: &mut Codex,
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+) -> Vec<Value> {
+    codex.on_notification(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t1","status":"completed"}}}));
+    let mut seen = Vec::new();
+    while let Ok(event) = received.try_recv() {
+        if event["type"] == "usage" && event.get("turn").is_some() {
+            seen.push(event["turn"].clone());
+        }
+    }
+    seen
+}
+
+#[test]
+fn a_turn_spends_every_request_it_made_not_only_its_last() {
+    let (mut codex, mut received) = in_a_turn();
+    // A resumed thread: its total already holds an earlier session's 50k.
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(10_000, 8_000, 100),
+        breakdown(60_000, 40_000, 1_100),
+    );
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(12_000, 9_000, 200),
+        breakdown(72_000, 49_000, 1_300),
+    );
+    // The same report again adds nothing.
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(12_000, 9_000, 200),
+        breakdown(72_000, 49_000, 1_300),
+    );
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(15_000, 14_000, 300),
+        breakdown(87_000, 63_000, 1_600),
+    );
+    assert_eq!(
+        turn_usage(&mut codex, &mut received),
+        vec![json!({"input":37_000,"output":600,"cached":31_000})]
+    );
+}
+
+#[test]
+fn the_next_turn_counts_from_where_the_last_one_ended() {
+    let (mut codex, mut received) = in_a_turn();
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(10_000, 0, 100),
+        breakdown(10_000, 0, 100),
+    );
+    assert_eq!(turn_usage(&mut codex, &mut received).len(), 1);
+    // Compaction between turns moves the total, but belongs to no turn.
+    spent(
+        &mut codex,
+        "main",
+        "",
+        breakdown(5_000, 0, 500),
+        breakdown(15_000, 0, 600),
+    );
+    codex.core.open_turn("again".into());
+    codex.on_notification(
+        json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t1"}}}),
+    );
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(20_000, 15_000, 50),
+        breakdown(35_000, 15_000, 650),
+    );
+    assert_eq!(
+        turn_usage(&mut codex, &mut received),
+        vec![json!({"input":20_000,"output":50,"cached":15_000})]
+    );
+}
+
+#[test]
+fn a_sub_agents_thread_is_spent_by_the_turn_that_started_it() {
+    let (mut codex, mut received) = in_a_turn();
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(10_000, 0, 100),
+        breakdown(10_000, 0, 100),
+    );
+    spent(
+        &mut codex,
+        "child",
+        "c1",
+        breakdown(3_000, 1_000, 40),
+        breakdown(3_000, 1_000, 40),
+    );
+    spent(
+        &mut codex,
+        "child",
+        "c1",
+        breakdown(4_000, 3_000, 60),
+        breakdown(7_000, 4_000, 100),
+    );
+    // A report of an earlier turn of the session's own thread is not this one's.
+    spent(
+        &mut codex,
+        "main",
+        "t0",
+        breakdown(9_000, 0, 9),
+        breakdown(19_000, 0, 109),
+    );
+    assert_eq!(
+        turn_usage(&mut codex, &mut received),
+        vec![json!({"input":17_000,"output":200,"cached":4_000})]
+    );
+}
+
+#[test]
+fn a_total_that_falls_or_is_missing_leaves_only_the_last_request() {
+    let before = breakdown(90_000, 80_000, 900);
+    let update = json!({"last":breakdown(5_000, 4_000, 50),"total":breakdown(5_000, 4_000, 50)});
+    assert_eq!(
+        usage_step(Some(&before), &update),
+        Spent {
+            input: 5_000,
+            output: 50,
+            cached: 4_000
+        }
+    );
+    let update = json!({"last":breakdown(6_000, 0, 60)});
+    assert_eq!(
+        usage_step(Some(&before), &update),
+        Spent {
+            input: 6_000,
+            output: 60,
+            cached: 0
+        }
+    );
+    assert_eq!(usage_step(None, &json!({})), Spent::default());
+}

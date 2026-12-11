@@ -143,3 +143,63 @@ pub(super) fn request_key(id: &Value) -> String {
         ),
     }
 }
+
+/// Tokens a turn has spent so far: prompt (cache reads included, as Codex
+/// counts it), output, and the cached share of the prompt.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Spent {
+    pub input: i64,
+    pub output: i64,
+    pub cached: i64,
+}
+
+impl Spent {
+    fn of(breakdown: &Value) -> Self {
+        Self {
+            input: count(breakdown.get("inputTokens")),
+            output: count(breakdown.get("outputTokens")),
+            cached: count(breakdown.get("cachedInputTokens")),
+        }
+    }
+
+    pub(super) fn add(&mut self, more: Spent) {
+        self.input += more.input;
+        self.output += more.output;
+        self.cached += more.cached;
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.input == 0 && self.output == 0
+    }
+
+    pub(super) fn to_json(self) -> Value {
+        json!({"input": self.input, "output": self.output, "cached": self.cached})
+    }
+}
+
+/// What one `thread/tokenUsage/updated` adds to a thread's spend, given the
+/// thread's running `total` from the update before it, and that total now.
+///
+/// A turn makes many model requests -- one per tool round -- and Codex sends
+/// an update after each: `last` is that one request, `total` the thread's sum
+/// so far. Taking `last` as the turn's spend counted only the turn's final
+/// request. The growth of `total` is every request since the previous update,
+/// and a repeated update adds nothing. With no earlier total (the first update
+/// this process has seen, say of a resumed thread whose total includes earlier
+/// sessions), or a total that went down, only `last` is new.
+pub(super) fn usage_step(before: Option<&Value>, update: &Value) -> Spent {
+    let last = update.get("last").filter(|v| v.is_object());
+    let total = update.get("total").filter(|v| v.is_object()).map(Spent::of);
+    if let (Some(before), Some(total)) = (before.map(Spent::of), total)
+        && total.input >= before.input
+        && total.output >= before.output
+        && total.cached >= before.cached
+    {
+        return Spent {
+            input: total.input - before.input,
+            output: total.output - before.output,
+            cached: total.cached - before.cached,
+        };
+    }
+    last.map(Spent::of).unwrap_or_default()
+}

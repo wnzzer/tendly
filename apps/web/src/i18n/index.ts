@@ -976,10 +976,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Turn in progress": "回合进行中",
   "Active workers": "工作中",
   "Current tools": "正在调用的工具",
-  "Reported worker tokens across all tickets. + indicates incomplete data.":
-    "该超级 agent 下所有工单的 worker 已上报 Token，+ 表示统计不完整。",
-  "Reported worker tokens since local midnight. + indicates incomplete data.":
-    "自浏览器本地午夜起 worker 已上报的 Token，+ 表示统计不完整。",
+  "Reported tokens of workers and their reviewers across all tickets. + indicates incomplete data.":
+    "该超级 agent 下所有工单的 worker 及其复审已上报的 Token，+ 表示统计不完整。",
+  "Reported tokens of workers and their reviewers since local midnight. + indicates incomplete data.":
+    "自浏览器本地午夜起 worker 及其复审已上报的 Token，+ 表示统计不完整。",
   "Under cross-review": "交叉审查中",
   Paused: "已暂停",
   Full: "已满",
@@ -998,8 +998,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "a terminal-mode worker, whose client reports no token counts": "终端模式的 worker，其客户端不上报 token 数",
   "a worker whose client has not reported a finished turn yet": "客户端尚未上报任何已完成回合的 worker",
   "Tokens unavailable: {reason}": "无法统计 token：{reason}",
-  "Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} worker session(s)":
-    "Token：输入 {input}（其中缓存 {cached}）· 输出 {output} · 共 {sessions} 个 worker 会话",
+  "Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} session(s)":
+    "Token：输入 {input}（其中缓存 {cached}）· 输出 {output} · 共 {sessions} 个会话",
+  "of which review {review} ({n} session(s))": "其中复审 {review}（{n} 个会话）",
   "Excludes {n} session(s) with no count: {reason}": "不含 {n} 个无计数的会话：{reason}",
   "Possible scope drift": "可能跑偏",
   "Possibly stuck (same command keeps failing)": "可能卡住（同一命令反复失败）",

@@ -69,12 +69,16 @@ const tokenTitle = computed(() => {
   if (!view || !tokens) return "";
   const reason = t(tokensReason(view.reason));
   if (!tokens.available) return t("Tokens unavailable: {reason}", { reason });
-  const base = t("Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} worker session(s)", {
+  const counted = t("Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} session(s)", {
     input: formatTokens(tokens.input),
     cached: formatTokens(tokens.cached),
     output: formatTokens(tokens.output),
     sessions: tokens.sessions,
   });
+  const review = tokens.review;
+  const base = review?.sessions
+    ? `${counted} · ${t("of which review {review} ({n} session(s))", { review: formatTokens(review.total), n: review.sessions })}`
+    : counted;
   return view.partial
     ? `${base} · ${t("Excludes {n} session(s) with no count: {reason}", { n: tokens.unmeasured.length, reason })}`
     : base;

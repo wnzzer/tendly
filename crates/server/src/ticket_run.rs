@@ -7,7 +7,8 @@
 //!   command line or any tool input: a tool event's `text` carries those, and
 //!   is not read here.
 //! * tokens, summed over every worker session the ticket has had -- the current
-//!   one and each one a restart replaced -- from the `usage` events the clients
+//!   one and each one a restart replaced -- and every reviewer and verifier
+//!   session those workers started, from the `usage` events the clients
 //!   emitted. A session with none (a terminal-mode worker, whose client writes
 //!   no structured events) is named as unmeasured; nothing is estimated.
 //!   Given `since` (the start of the person's day, from their browser), the
@@ -22,7 +23,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tendly_domain::{InteractionMode, SessionId, Ticket};
+use tendly_domain::{AgentRole, InteractionMode, SessionId, Ticket};
 
 /// Longest tool name shown; a name is a label, not a place to carry input.
 const TOOL_NAME_CHARS: usize = 48;
@@ -117,14 +118,30 @@ pub(crate) async fn run_view(state: &AppState, session: SessionId) -> Value {
     json!({ "turn_started_at": started, "tool": current_tool(&events) })
 }
 
-/// One ticket's tokens, summed over its worker sessions.
+/// One ticket's tokens, summed over its worker sessions and the reviewer and
+/// verifier sessions each of them started: what the ticket cost, as the
+/// session list counts the same sessions.
 pub(crate) async fn ticket_tokens(
     state: &AppState,
     ticket: &Ticket,
     since: Option<DateTime<Utc>>,
 ) -> Result<Value, ApiError> {
-    let wanted = worker_sessions(ticket);
-    let (usage, records) = db(state, move |store| {
+    let workers = worker_sessions(ticket);
+    let (usage, records, reviews) = db(state, move |store| {
+        let mut reviews = Vec::new();
+        for worker in &workers {
+            for child in store.agent_children(*worker)? {
+                if matches!(
+                    store.session_role(child)?,
+                    Some(AgentRole::Reviewer | AgentRole::Verifier)
+                ) && !workers.contains(&child)
+                    && !reviews.contains(&child)
+                {
+                    reviews.push(child);
+                }
+            }
+        }
+        let wanted: Vec<SessionId> = workers.iter().chain(&reviews).copied().collect();
         let usage = store.session_usage(&wanted, since)?;
         let mut records = Vec::new();
         for id in &wanted {
@@ -132,18 +149,27 @@ pub(crate) async fn ticket_tokens(
                 records.push(session);
             }
         }
-        Ok((usage, records))
+        Ok((usage, records, reviews))
     })
     .await?;
     let (mut input, mut output, mut cached, mut measured) = (0u64, 0u64, 0u64, 0u64);
+    let (mut review_input, mut review_output, mut review_cached, mut review_sessions) =
+        (0u64, 0u64, 0u64, 0u64);
     let mut unmeasured = Vec::new();
     for session in &records {
+        let review = reviews.contains(&session.id);
+        review_sessions += u64::from(review);
         match usage.get(&session.id) {
             Some(spent) => {
                 measured += 1;
                 input += spent.total.input;
                 output += spent.total.output;
                 cached += spent.total.cached;
+                if review {
+                    review_input += spent.total.input;
+                    review_output += spent.total.output;
+                    review_cached += spent.total.cached;
+                }
             }
             None => unmeasured.push(json!({
                 "session_id": session.id,
@@ -168,6 +194,14 @@ pub(crate) async fn ticket_tokens(
         "sessions": records.len(),
         "measured_sessions": measured,
         "unmeasured": unmeasured,
+        // The reviewers' and verifiers' share of the sums above.
+        "review": {
+            "input": review_input,
+            "output": review_output,
+            "cached": review_cached,
+            "total": review_input + review_output,
+            "sessions": review_sessions,
+        },
     });
     if let Some(since) = since {
         let (mut input, mut output, mut cached, mut reports, mut undated) =

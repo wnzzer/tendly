@@ -164,7 +164,7 @@ const sums = computed(() => ({
 }));
 const totalTitle = computed(() =>
   [
-    t("Reported worker tokens across all tickets. + indicates incomplete data."),
+    t("Reported tokens of workers and their reviewers across all tickets. + indicates incomplete data."),
     sums.value.today && `${t("Today")} ${sums.value.today}`,
   ]
     .filter(Boolean)
@@ -289,7 +289,7 @@ onBeforeUnmount(() => {
       <span
         v-if="sums.today && !gone.today"
         class="status-item tokens"
-        :title="t('Reported worker tokens since local midnight. + indicates incomplete data.')"
+        :title="t('Reported tokens of workers and their reviewers since local midnight. + indicates incomplete data.')"
         >{{ t("Today") }} <b>{{ sums.today }}</b></span
       >
     </div>

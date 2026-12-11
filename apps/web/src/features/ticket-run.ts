@@ -6,7 +6,10 @@
  */
 import type { Ticket } from "./orchestrator";
 
-/** The server's token sum for one ticket, over every worker session it has had. */
+/**
+ * The server's token sum for one ticket, over every worker session it has had
+ * and the reviewer and verifier sessions they started.
+ */
 export interface TicketTokens {
   available: boolean;
   input: number;
@@ -14,8 +17,11 @@ export interface TicketTokens {
   cached: number;
   total: number;
   today?: { since: string; available: boolean; total: number; undated: number };
+  /** Sessions summed: the workers and the reviewers and verifiers they started. */
   sessions: number;
   measured_sessions: number;
+  /** The reviewers' and verifiers' share of the sums. */
+  review?: { input: number; output: number; cached: number; total: number; sessions: number };
   unmeasured: { session_id: string; provider: string; reason: "terminal_session" | "no_turn_reported" }[];
 }
 
