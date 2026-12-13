@@ -4959,6 +4959,67 @@ async fn watchdog_reports_stale_progress_and_scope_drift_but_accepts_normal_prog
 }
 
 #[tokio::test]
+async fn watchdog_ignores_files_brought_in_by_a_merge_but_still_reports_worker_drift() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, worker) = watchdog_worker(&f, &token).await;
+    let scan = || {
+        crate::worker_watchdog::sweep(
+            &f.state,
+            chrono::Duration::seconds(1200),
+            chrono::Duration::hours(1),
+            3,
+            50,
+        )
+    };
+    let repo = f.path.join("repo");
+    git(&repo, &["checkout", "-qb", "other-many-files"]);
+    std::fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    std::fs::write(repo.join(".github/workflows/check.yml"), "name: check\n").unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+    for i in 0..20 {
+        std::fs::write(repo.join(format!("apps/web/view_{i}.vue")), "<template/>\n").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "many out-of-scope files"]);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    let checkout = PathBuf::from(
+        f.state
+            .store
+            .get_session(worker)
+            .unwrap()
+            .unwrap()
+            .checkout_path
+            .unwrap(),
+    );
+    std::fs::create_dir_all(checkout.join("src")).unwrap();
+    std::fs::write(checkout.join("src/in_scope.rs"), "// in scope\n").unwrap();
+    git(&checkout, &["add", "-A"]);
+    git(&checkout, &["commit", "-qm", "worker in-scope change"]);
+    git(&checkout, &["merge", "--no-edit", "other-many-files"]);
+
+    scan().await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert!(
+        view["tickets"][0]["watchdog_warning"].is_null(),
+        "merged branch files should not trigger scope drift: {view}"
+    );
+
+    std::fs::write(checkout.join("outside.txt"), "worker out-of-scope\n").unwrap();
+    git(&checkout, &["add", "-A"]);
+    git(&checkout, &["commit", "-qm", "worker out-of-scope change"]);
+    scan().await.unwrap();
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(
+        view["tickets"][0]["watchdog_warning"],
+        "Possible scope drift"
+    );
+    wait_told(&f, brain, "outside.txt").await;
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
 async fn brain_attachment_is_stored_previewed_and_sent_from_the_client_directory() {
     use super::conversation_tests::{chat_fixture, wait_event};
 

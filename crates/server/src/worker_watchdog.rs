@@ -173,6 +173,67 @@ async fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
     ok.then_some(out)
 }
 
+fn parse_z_paths(bytes: &[u8]) -> BTreeSet<String> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
+}
+
+async fn diff_names(repo: &Path, rev: &str) -> Option<BTreeSet<String>> {
+    git(
+        repo,
+        &["diff", "--name-only", "--no-renames", "-z", rev, "--"],
+    )
+    .await
+    .map(|bytes| parse_z_paths(&bytes))
+}
+
+async fn tracked_changes(
+    repo: &Path,
+    head_sha: Option<&str>,
+    base_sha: Option<&str>,
+) -> Option<BTreeSet<String>> {
+    let mut uncommitted = diff_names(repo, "HEAD").await?;
+    // An uncommitted merge stages files from MERGE_HEAD that the worker did not change.
+    if git(repo, &["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .await
+        .is_some()
+        && let Some(merge_diff) = diff_names(repo, "MERGE_HEAD").await
+    {
+        uncommitted.retain(|path| merge_diff.contains(path));
+    }
+    let Some(base) = base_sha.filter(|base| Some(*base) != head_sha) else {
+        return Some(uncommitted);
+    };
+    let range = format!("{base}..HEAD");
+    // Walk only the worker's first-parent line and use combined diff (`--cc`) on
+    // merges so files carried in unchanged from a merged branch are excluded.
+    let committed = git(
+        repo,
+        &[
+            "log",
+            "--first-parent",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--cc",
+            "--format=",
+            &range,
+            "--",
+        ],
+    )
+    .await?;
+    let mut files = parse_z_paths(&committed);
+    files.extend(uncommitted);
+    // Drop files the worker changed earlier and later reverted back to `base`.
+    if let Some(net) = diff_names(repo, base).await {
+        files.retain(|path| net.contains(path));
+    }
+    Some(files)
+}
+
 async fn changes(
     state: &AppState,
     session: &Session,
@@ -184,7 +245,8 @@ async fn changes(
         None => crate::root(state, session.workspace_id).await.ok()?,
     };
     let mut hash = DefaultHasher::new();
-    git(&repo, &["rev-parse", "HEAD"]).await?.hash(&mut hash);
+    let head = git(&repo, &["rev-parse", "HEAD"]).await?;
+    head.hash(&mut hash);
     git(
         &repo,
         &[
@@ -208,26 +270,16 @@ async fn changes(
     } else {
         None
     };
-    let base = merge_base
+    let head_sha = std::str::from_utf8(&head).ok().map(str::trim);
+    let base_sha = merge_base
         .as_deref()
         .and_then(|sha| std::str::from_utf8(sha).ok())
-        .map_or("HEAD", str::trim);
-    let tracked = git(
-        &repo,
-        &["diff", "--name-only", "--no-renames", "-z", base, "--"],
-    )
-    .await?;
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty());
+    let mut files = tracked_changes(&repo, head_sha, base_sha).await?;
     let untracked = git(&repo, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
     untracked.hash(&mut hash);
-    let paths = |bytes: &[u8]| -> Vec<String> {
-        bytes
-            .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty())
-            .map(|name| String::from_utf8_lossy(name).into_owned())
-            .collect()
-    };
-    let mut files: BTreeSet<_> = paths(&tracked).into_iter().collect();
-    for file in paths(&untracked) {
+    for file in parse_z_paths(&untracked) {
         if let Ok(metadata) = tokio::fs::symlink_metadata(repo.join(&file)).await {
             metadata.len().hash(&mut hash);
             metadata.modified().ok().hash(&mut hash);
@@ -731,5 +783,128 @@ mod tests {
             Some("Possible scope drift")
         );
         assert!(outside_scope(&files, &[], 50).is_empty());
+    }
+
+    struct TempRepo(std::path::PathBuf);
+
+    impl TempRepo {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("tendly-watchdog-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let repo = Self(dir);
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.git(&["config", "user.name", "Tendly test"]);
+            repo.git(&["config", "user.email", "test@tendly.invalid"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, content).unwrap();
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.0)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn tracked_changes_ignores_merged_branch_files_and_catches_worker_drift() {
+        let repo = TempRepo::new();
+        repo.write("README.md", "base\n");
+        repo.write("shared.txt", "base\n");
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "base"]);
+        let base_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // Another branch updates and creates many out-of-scope files.
+        repo.git(&["checkout", "-q", "-b", "other"]);
+        repo.write("README.md", "from other\n");
+        repo.write("Cargo.toml", "[workspace]\n");
+        repo.write(".github/workflows/ci.yml", "name: ci\n");
+        for i in 0..30 {
+            repo.write(&format!("apps/web/file_{i}.ts"), "export const x = 1;\n");
+        }
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "other changes"]);
+
+        // Worker branches from base, edits only in-scope `src/`, and merges `other`.
+        repo.git(&["checkout", "-q", "-b", "worker", &base_sha]);
+        repo.write("src/lib.rs", "pub fn ok() {}\n");
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "worker in-scope"]);
+        repo.git(&["merge", "--no-edit", "other"]);
+
+        let head_sha = repo.git(&["rev-parse", "HEAD"]);
+        let files = tracked_changes(&repo.0, Some(&head_sha), Some(&base_sha))
+            .await
+            .unwrap();
+        assert_eq!(files, BTreeSet::from(["src/lib.rs".to_owned()]));
+        assert!(outside_scope(&files, &["src/".into()], 50).is_empty());
+
+        // An uncommitted merge in progress also keeps merged files out of scope checks.
+        repo.git(&["checkout", "-q", "-b", "other2", "other"]);
+        for i in 30..45 {
+            repo.write(&format!("docs/doc_{i}.md"), "# doc\n");
+        }
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "other2 changes"]);
+        repo.git(&["checkout", "-q", "worker"]);
+        repo.git(&["merge", "--no-commit", "--no-ff", "other2"]);
+        let files = tracked_changes(&repo.0, Some(&head_sha), Some(&base_sha))
+            .await
+            .unwrap();
+        assert_eq!(files, BTreeSet::from(["src/lib.rs".to_owned()]));
+
+        // Worker editing an out-of-scope file during the merge still triggers drift.
+        repo.write("outside.txt", "worker drift\n");
+        repo.git(&["add", "outside.txt"]);
+        repo.git(&["commit", "-q", "-m", "merge other2 with drift"]);
+        let head_sha = repo.git(&["rev-parse", "HEAD"]);
+        let files = tracked_changes(&repo.0, Some(&head_sha), Some(&base_sha))
+            .await
+            .unwrap();
+        assert_eq!(
+            files,
+            BTreeSet::from(["outside.txt".to_owned(), "src/lib.rs".to_owned()])
+        );
+        let outside = outside_scope(&files, &["src/".into()], 50);
+        assert_eq!(outside, ["outside.txt"]);
+        assert_eq!(
+            warning(0, 1200, false, &outside),
+            Some("Possible scope drift")
+        );
+
+        // Reverting that out-of-scope file clears the drift.
+        repo.git(&["rm", "-q", "outside.txt"]);
+        repo.git(&["commit", "-q", "-m", "revert drift"]);
+        let head_sha = repo.git(&["rev-parse", "HEAD"]);
+        let files = tracked_changes(&repo.0, Some(&head_sha), Some(&base_sha))
+            .await
+            .unwrap();
+        assert_eq!(files, BTreeSet::from(["src/lib.rs".to_owned()]));
+        assert!(outside_scope(&files, &["src/".into()], 50).is_empty());
     }
 }
