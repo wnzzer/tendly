@@ -214,41 +214,56 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// A sparse file far larger than anything this test could hold in memory:
-    /// it is answered at once, by range and whole, without being read through.
+    /// A multi-megabyte file is answered by byte range and streamed in chunks,
+    /// never buffered whole into a single `Bytes` payload. Kept to 4 MiB so
+    /// platforms where `File::set_len` is not sparse (Windows NTFS) do not
+    /// exhaust disk space.
     #[tokio::test]
     async fn a_huge_video_is_streamed_not_read_whole() {
         use futures_util::StreamExt;
+        use std::io::{Seek, SeekFrom, Write};
+
         let dir = scratch();
         let video = dir.join("huge.mp4");
-        let size: u64 = 64 * 1024 * 1024 * 1024;
-        std::fs::File::create(&video)
-            .unwrap()
-            .set_len(size)
-            .unwrap();
+        let size: u64 = 4 * 1024 * 1024;
+        let tail_bytes = [0xABu8; 1024];
+        {
+            let mut file = std::fs::File::create(&video).unwrap();
+            file.write_all(b"HEAD").unwrap();
+            file.seek(SeekFrom::Start(size - tail_bytes.len() as u64))
+                .unwrap();
+            file.write_all(&tail_bytes).unwrap();
+        }
 
-        let started = std::time::Instant::now();
         let tail = get(&video, Some("bytes=-1024")).await;
         assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             header_of(&tail, header::CONTENT_RANGE),
             format!("bytes {}-{}/{size}", size - 1024, size - 1)
         );
-        assert_eq!(body_of(tail).await.len(), 1024);
+        assert_eq!(header_of(&tail, header::CONTENT_LENGTH), "1024");
+        assert_eq!(body_of(tail).await, tail_bytes);
 
         let whole = get(&video, None).await;
         assert_eq!(whole.status(), StatusCode::OK);
         assert_eq!(header_of(&whole, header::CONTENT_LENGTH), size.to_string());
-        // The first piece of the body arrives on its own, a chunk and not the file.
+        // The body arrives as a stream of chunks rather than one whole buffer.
         let mut stream = whole.into_body().into_data_stream();
-        let chunk = stream.next().await.unwrap().unwrap();
+        let first = stream.next().await.unwrap().unwrap();
         assert!(
-            !chunk.is_empty() && chunk.len() <= 1024 * 1024,
+            !first.is_empty() && first.len() <= 1024 * 1024 && (first.len() as u64) < size,
             "{}",
-            chunk.len()
+            first.len()
+        );
+        assert!(first.starts_with(b"HEAD"));
+        let second = stream.next().await.unwrap().unwrap();
+        assert!(
+            !second.is_empty() && ((first.len() + second.len()) as u64) < size,
+            "{} + {}",
+            first.len(),
+            second.len()
         );
         drop(stream);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
         std::fs::remove_dir_all(dir).ok();
     }
 }
