@@ -74,6 +74,8 @@
   --overlay: #1c181440;
   /* The dark that dims behind sheets and lightboxes, in either theme. */
   --shade: #1c1814;
+  /* Default white canvas behind an unstyled HTML preview frame, in either theme. */
+  --page-canvas: #ffffff;
   --card-highlight: #ffffffcc;
   --selected: color-mix(in srgb, var(--ink) 8%, transparent);
   --glass: color-mix(in srgb, var(--bg) 72%, transparent);

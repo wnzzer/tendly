@@ -394,7 +394,7 @@
   width: 100%;
   min-height: 0;
   border: 0;
-  background: #fff;
+  background: var(--page-canvas);
 }
 .markdown-preview .chat-markdown {
   max-width: 820px;
