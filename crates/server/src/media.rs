@@ -104,4 +104,151 @@ mod tests {
         assert!(to_png(&dir.join("broken.tif")).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tendly-media-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn get(target: &Path, range: Option<&str>) -> Response {
+        let mut request = Request::builder().uri("/raw");
+        if let Some(range) = range {
+            request = request.header(header::RANGE, range);
+        }
+        serve(
+            target.to_owned(),
+            false,
+            request.body(Body::empty()).unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn header_of(response: &Response, name: header::HeaderName) -> &str {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    }
+
+    async fn body_of(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn video_is_served_by_byte_range_so_it_can_start_and_seek() {
+        let dir = scratch();
+        let video = dir.join("clip.mp4");
+        let bytes: Vec<u8> = (0..10_000u32).map(|index| (index % 251) as u8).collect();
+        std::fs::write(&video, &bytes).unwrap();
+
+        let whole = get(&video, None).await;
+        assert_eq!(whole.status(), StatusCode::OK);
+        assert_eq!(header_of(&whole, header::ACCEPT_RANGES), "bytes");
+        assert_eq!(header_of(&whole, header::CONTENT_TYPE), "video/mp4");
+        assert_eq!(header_of(&whole, header::CONTENT_LENGTH), "10000");
+        assert_eq!(body_of(whole).await, bytes);
+
+        let first = get(&video, Some("bytes=0-1023")).await;
+        assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_of(&first, header::CONTENT_RANGE),
+            "bytes 0-1023/10000"
+        );
+        assert_eq!(header_of(&first, header::CONTENT_LENGTH), "1024");
+        assert_eq!(body_of(first).await, &bytes[..1024]);
+
+        let rest = get(&video, Some("bytes=9000-")).await;
+        assert_eq!(rest.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_of(&rest, header::CONTENT_RANGE),
+            "bytes 9000-9999/10000"
+        );
+        assert_eq!(body_of(rest).await, &bytes[9000..]);
+
+        let suffix = get(&video, Some("bytes=-500")).await;
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_of(&suffix, header::CONTENT_RANGE),
+            "bytes 9500-9999/10000"
+        );
+        assert_eq!(body_of(suffix).await, &bytes[9500..]);
+
+        // A range past the end, or one that is no range at all.
+        for unsatisfiable in ["bytes=10000-", "bytes=20000-30000"] {
+            let refused = get(&video, Some(unsatisfiable)).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "{unsatisfiable}"
+            );
+            assert_eq!(header_of(&refused, header::CONTENT_RANGE), "bytes */10000");
+        }
+        let malformed = get(&video, Some("bytes=abc")).await;
+        assert_eq!(malformed.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn video_formats_are_named_for_the_browser() {
+        let dir = scratch();
+        for (name, kind) in [
+            ("a.mp4", "video/mp4"),
+            ("a.m4v", "video/x-m4v"),
+            ("a.webm", "video/webm"),
+            ("a.MOV", "video/quicktime"),
+            ("a.mkv", "video/x-matroska"),
+            ("a.ogv", "video/ogg"),
+        ] {
+            let target = dir.join(name);
+            std::fs::write(&target, b"0123456789").unwrap();
+            let response = get(&target, Some("bytes=0-0")).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{name}");
+            assert_eq!(header_of(&response, header::CONTENT_TYPE), kind, "{name}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A sparse file far larger than anything this test could hold in memory:
+    /// it is answered at once, by range and whole, without being read through.
+    #[tokio::test]
+    async fn a_huge_video_is_streamed_not_read_whole() {
+        use futures_util::StreamExt;
+        let dir = scratch();
+        let video = dir.join("huge.mp4");
+        let size: u64 = 64 * 1024 * 1024 * 1024;
+        std::fs::File::create(&video)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let tail = get(&video, Some("bytes=-1024")).await;
+        assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_of(&tail, header::CONTENT_RANGE),
+            format!("bytes {}-{}/{size}", size - 1024, size - 1)
+        );
+        assert_eq!(body_of(tail).await.len(), 1024);
+
+        let whole = get(&video, None).await;
+        assert_eq!(whole.status(), StatusCode::OK);
+        assert_eq!(header_of(&whole, header::CONTENT_LENGTH), size.to_string());
+        // The first piece of the body arrives on its own, a chunk and not the file.
+        let mut stream = whole.into_body().into_data_stream();
+        let chunk = stream.next().await.unwrap().unwrap();
+        assert!(
+            !chunk.is_empty() && chunk.len() <= 1024 * 1024,
+            "{}",
+            chunk.len()
+        );
+        drop(stream);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

@@ -4,6 +4,7 @@ import {
   announceFilesChanged,
   createFileWatch,
   directoriesToReload,
+  fileStamp,
   onFilesChanged,
   touchesFile,
 } from "./file-watch.ts";
@@ -163,4 +164,23 @@ test("a host that cannot watch is not asked again", () => {
   watch.sync([]);
   watch.sync(["w1"]);
   assert.equal(sockets.length, 1);
+});
+
+test("a media file's stamp comes from a HEAD request and changes with its size or date", async () => {
+  const calls = [];
+  const answer = (status, headers) => async (url, init) => {
+    calls.push([url, init.method]);
+    return new Response(null, { status, headers });
+  };
+  const stamp = await fileStamp("/raw?path=a.mp4", answer(200, { "content-length": "10", "last-modified": "Mon" }));
+  assert.equal(stamp, "10|Mon");
+  assert.deepEqual(calls[0], ["/raw?path=a.mp4", "HEAD"]);
+  assert.notEqual(await fileStamp("/x", answer(200, { "content-length": "11", "last-modified": "Mon" })), stamp);
+  assert.equal(await fileStamp("/x", answer(404, {})), undefined);
+  assert.equal(
+    await fileStamp("/x", async () => {
+      throw new Error("offline");
+    }),
+    undefined,
+  );
 });

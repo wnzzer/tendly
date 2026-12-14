@@ -16,7 +16,7 @@ import {
   type MarkdownMode,
 } from "./file-view";
 import { lineRange, pendingJump, takeJump } from "./file-jumps";
-import { onFilesChanged, touchesFile } from "./file-watch";
+import { fileStamp, onFilesChanged, touchesFile } from "./file-watch";
 import { escapeHtml, languageFor, loadHighlighter, MAX_HIGHLIGHT_BYTES, wrapsProse } from "./highlighting";
 import { MarkdownContent } from "./MarkdownContent";
 import {
@@ -558,11 +558,32 @@ async function hostChanged() {
 const stopWatching = onFilesChanged((changed, paths) => {
   if (changed !== place.value || !props.path || !touchesFile(paths, props.path)) return;
   if (kind.value === "text") void hostChanged();
-  else {
-    mediaVersion.value++;
-    mediaFailed.value = false;
-  }
+  else if (paths) reloadMedia();
+  else void reloadMediaIfChanged();
 });
+/**
+ * What the shown media file looked like when it was last loaded. A batch that
+ * names no paths reloads it only if this changed: reloading a video restarts
+ * it, and a render beside it can send such batches every fraction of a second.
+ */
+let mediaStamp: string | undefined;
+function reloadMedia() {
+  mediaVersion.value++;
+  mediaFailed.value = false;
+  void stampMedia();
+}
+async function stampMedia() {
+  const own = revision;
+  mediaStamp = undefined;
+  const stamp = await fileStamp(url.value);
+  if (own === revision) mediaStamp = stamp;
+}
+async function reloadMediaIfChanged() {
+  const own = revision;
+  const stamp = await fileStamp(url.value);
+  if (own !== revision || (stamp && stamp === mediaStamp)) return;
+  reloadMedia();
+}
 watch(
   [place, () => props.path],
   () => {
@@ -578,6 +599,7 @@ watch(
     if (!draft.value.loaded) void read();
     else if (kind.value === "text") void hostChanged();
     else mediaVersion.value++;
+    if (kind.value !== "text") void stampMedia();
   },
   { immediate: true, flush: "sync" },
 );

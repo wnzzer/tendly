@@ -42,6 +42,25 @@ export function touchesFile(paths: ChangedPaths, path: string): boolean {
   return !paths || paths.includes(path);
 }
 
+/**
+ * Size and date of a served file, from a HEAD request: enough to tell a
+ * rewritten video from a batch that only said "everything changed" (a render
+ * writing thousands of frames beside it). Reloading a playing video on every
+ * such batch restarts it from the beginning; `undefined` when the server
+ * could not say, which callers treat as changed.
+ */
+export async function fileStamp(url: string, fetcher: typeof fetch = fetch): Promise<string | undefined> {
+  try {
+    const response = await fetcher(url, { method: "HEAD", cache: "no-store" });
+    if (!response.ok) return undefined;
+    const length = response.headers.get("content-length"),
+      modified = response.headers.get("last-modified");
+    return length || modified ? `${length ?? ""}|${modified ?? ""}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface FileWatchMessage {
   type: "ready" | "changed" | "unavailable";
   paths?: ChangedPaths;
