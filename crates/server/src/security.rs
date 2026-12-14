@@ -360,7 +360,14 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
             "This address is not one Tendly was told to answer for. Add it to TENDLY_ALLOWED_ORIGINS.",
         );
     }
+    let path = request.uri().path();
+    // A sandboxed preview page (html_preview.rs) is an opaque origin: what it
+    // loads comes with `Origin: null`, as cross-site, without a cookie. Its
+    // token is the credential, it is read-only, and it answers nothing else.
+    let preview = path.starts_with(crate::html_preview::PREFIX)
+        && matches!(*request.method(), Method::GET | Method::HEAD);
     if let Some(origin) = headers.get(header::ORIGIN)
+        && !preview
         && !origin.to_str().ok().is_some_and(|v| {
             state.security.origins.contains(v)
                 || state.security.own_origin(v)
@@ -369,17 +376,18 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
     {
         return error(StatusCode::FORBIDDEN, "Untrusted Origin");
     }
-    let path = request.uri().path();
     if headers
         .get("sec-fetch-site")
         .is_some_and(|v| v == "cross-site")
+        && !preview
         && !page_opened_from_elsewhere(request.method(), path, headers)
     {
         return error(StatusCode::FORBIDDEN, "Cross-site requests are blocked");
     }
     if path.starts_with("/api/") {
         // Pairing is authenticated by the invite code it carries (peers.rs).
-        let public = path == "/api/health" || path == "/api/auth" || path == "/api/peer/pair";
+        let public =
+            path == "/api/health" || path == "/api/auth" || path == "/api/peer/pair" || preview;
         // A session's agent token opens the agent tools and nothing else; the
         // rest of the API still takes the deployment's own credentials.
         let agent_path = path.starts_with("/api/agent/");
@@ -431,10 +439,13 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
     response
         .headers_mut()
         .insert("referrer-policy", "no-referrer".parse().unwrap());
-    response.headers_mut().insert(
-        "cross-origin-resource-policy",
-        "same-origin".parse().unwrap(),
-    );
+    // A preview link's own answer says `cross-origin`: its page is opaque.
+    if !preview {
+        response.headers_mut().insert(
+            "cross-origin-resource-policy",
+            "same-origin".parse().unwrap(),
+        );
+    }
     response
 }
 

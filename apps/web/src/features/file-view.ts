@@ -20,6 +20,14 @@ export function visibleMode(isMarkdown: boolean, mode: MarkdownMode, canSplit: b
   return mode === "split" && !canSplit ? "preview" : mode;
 }
 
+/**
+ * Whether a file opens as a rendered page (in a sandboxed frame) rather than
+ * in the editor: HTML read as text, unless its source was asked for.
+ */
+export function rendersAsPage(path: string, kind: string, mode: "rendered" | "source"): boolean {
+  return kind === "text" && mode === "rendered" && /\.html?$/i.test(path);
+}
+
 /** The views offered: three where two columns fit, else reading and editing. */
 export function modeChoices(canSplit: boolean): { mode: MarkdownMode; label: string }[] {
   return canSplit

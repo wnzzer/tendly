@@ -12,6 +12,8 @@ pub(super) struct AppState {
     pub(super) roots: host_roots::HostRoots,
     /// Files and folders the person opened to the read-only preview, until restart.
     pub(super) host_grants: host_grants::HostGrants,
+    /// Links to workspace HTML pages shown in a sandbox (`html_preview.rs`).
+    pub(super) html_previews: html_preview::HtmlPreviews,
     pub(super) native_sources: Vec<native_history::NativeSource>,
     pub(super) native_bridge: PathBuf,
     #[cfg(test)]

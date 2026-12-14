@@ -7,6 +7,7 @@ import {
   lineOfOffset,
   modeChoices,
   parseMarkdownMode,
+  rendersAsPage,
   visibleMode,
 } from "./file-view.ts";
 
@@ -45,4 +46,13 @@ test("the band sits on the caret line, measured where lines wrap", () => {
   assert.deepEqual(caretBand(1, true, rows), { top: 32, height: 60 });
   assert.equal(caretBand(5, true, rows), undefined, "not measured yet");
   assert.equal(caretBand(-1, false, rows), undefined, "the editor does not have the caret");
+});
+
+test("an html file opens rendered, and shows its source when asked", () => {
+  assert.equal(rendersAsPage("docs/assets/ui-refresh-prototype.html", "text", "rendered"), true);
+  assert.equal(rendersAsPage("INDEX.HTM", "text", "rendered"), true);
+  assert.equal(rendersAsPage("docs/a.html", "text", "source"), false);
+  assert.equal(rendersAsPage("README.md", "text", "rendered"), false);
+  assert.equal(rendersAsPage("a.html.txt", "text", "rendered"), false);
+  assert.equal(rendersAsPage("a.html", "binary", "rendered"), false);
 });

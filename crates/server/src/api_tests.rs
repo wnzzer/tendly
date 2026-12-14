@@ -91,6 +91,7 @@ impl Fixture {
                 vec![dunce::canonicalize(&path).unwrap()],
             ),
             host_grants: crate::host_grants::HostGrants::default(),
+            html_previews: crate::html_preview::HtmlPreviews::default(),
             native_sources: Vec::new(),
             native_bridge: PathBuf::from("packages/native-bridge/history.mjs"),
             chat_fixture: Some(

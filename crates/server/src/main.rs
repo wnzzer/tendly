@@ -41,6 +41,7 @@ mod git_routes;
 mod host_grants;
 mod host_roots;
 mod host_routes;
+mod html_preview;
 mod idle_stop;
 mod installation;
 mod launch;
@@ -408,6 +409,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         state_dir,
         roots,
         host_grants: host_grants::HostGrants::default(),
+        html_previews: html_preview::HtmlPreviews::default(),
         native_sources: native_history::sources(),
         security,
         tailnet,
@@ -530,6 +532,7 @@ fn router(state: AppState) -> Router {
         .merge(peers::routes())
         .merge(peer_proxy::routes())
         .merge(host_routes::routes())
+        .merge(html_preview::routes())
         .merge(workspace_routes::routes())
         .merge(session_routes::routes())
         .merge(pty_routes::routes())

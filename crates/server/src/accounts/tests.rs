@@ -22,6 +22,7 @@ impl Fixture {
             state_dir: root.clone(),
             roots: crate::host_roots::HostRoots::fixed(vec![root.clone()], vec![root.clone()]),
             host_grants: crate::host_grants::HostGrants::default(),
+            html_previews: crate::html_preview::HtmlPreviews::default(),
             native_sources: vec![],
             native_bridge: root.join("unused-history.mjs"),
             chat_fixture: None,

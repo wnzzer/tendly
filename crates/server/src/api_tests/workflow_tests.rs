@@ -552,3 +552,129 @@ async fn attachment_upload_stays_inside_its_own_workspace_directory() {
     assert_eq!(upload("empty.txt", b"").await.0, StatusCode::BAD_REQUEST);
     assert_eq!(upload("   ", b"data").await.0, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn html_preview_runs_in_a_sandbox_and_stays_in_its_folder() {
+    let f = Fixture::new(
+        "127.0.0.1:8787".parse().unwrap(),
+        Some("fixture-token-long-enough"),
+    );
+    let app = f.app();
+    let repo = f.path.join("repo");
+    fs::create_dir_all(repo.join("docs/assets")).unwrap();
+    fs::write(
+        repo.join("docs/assets/page.html"),
+        "<link rel=stylesheet href=style.css><p>hi</p>",
+    )
+    .unwrap();
+    fs::write(repo.join("docs/assets/style.css"), "p{color:red}").unwrap();
+    fs::write(repo.join("docs/secret.txt"), "above the page").unwrap();
+    fs::write(f.path.join("outside.html"), "<p>outside</p>").unwrap();
+    let w = f
+        .state
+        .store
+        .create_workspace("html", repo.to_str().unwrap())
+        .unwrap();
+    let ask = |path: &str, bearer: bool| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(format!("/api/workspaces/{}/html-preview", w.id))
+            .header("host", "127.0.0.1:8787")
+            .header("x-tendly-client", "web")
+            .header("content-type", "application/json");
+        if bearer {
+            builder = builder.header("authorization", "Bearer fixture-token-long-enough");
+        }
+        builder
+            .body(Body::from(json!({ "path": path }).to_string()))
+            .unwrap()
+    };
+    // Asking for a link takes the person's own credentials.
+    let refused = app.clone().oneshot(ask("docs/assets/page.html", false));
+    assert_eq!(refused.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    // Only pages, and only inside the workspace.
+    for (path, status) in [
+        ("docs/secret.txt", StatusCode::BAD_REQUEST),
+        ("../outside.html", StatusCode::BAD_REQUEST),
+    ] {
+        let response = app.clone().oneshot(ask(path, true)).await.unwrap();
+        assert_eq!(response.status(), status, "{path}");
+    }
+    let response = app
+        .clone()
+        .oneshot(ask("docs/assets/page.html", true))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let link: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    let url = link["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with("/api/html-preview/") && url.ends_with("/page.html"));
+    let folder = url.trim_end_matches("page.html").to_owned();
+
+    // What the sandboxed page sends: no cookie, Origin null, cross-site.
+    let fetch = |uri: String| {
+        Request::builder()
+            .uri(uri)
+            .header("host", "127.0.0.1:8787")
+            .header("origin", "null")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for (name, body) in [
+        ("page.html", "<link rel=stylesheet href=style.css><p>hi</p>"),
+        ("style.css", "p{color:red}"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(fetch(format!("{folder}{name}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let headers = response.headers();
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "sandbox allow-scripts"
+        );
+        assert_eq!(headers["cross-origin-resource-policy"], "cross-origin");
+        assert_eq!(
+            &to_bytes(response.into_body(), 4096).await.unwrap()[..],
+            body.as_bytes()
+        );
+    }
+    assert!(
+        app.clone()
+            .oneshot(fetch(format!("{folder}page.html")))
+            .await
+            .unwrap()
+            .headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    // Nothing above the page's folder, however it is spelled.
+    for escape in ["../secret.txt", "..%2Fsecret.txt", "%2E%2E/secret.txt"] {
+        let response = app
+            .clone()
+            .oneshot(fetch(format!("{folder}{escape}")))
+            .await
+            .unwrap();
+        assert!(response.status().is_client_error(), "{escape}");
+    }
+    // A token not issued opens nothing; nor does the route open anything but reads.
+    let unknown = app
+        .clone()
+        .oneshot(fetch("/api/html-preview/nottoken/page.html".into()))
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let write = Request::builder()
+        .method("PUT")
+        .uri(format!("{folder}page.html"))
+        .header("host", "127.0.0.1:8787")
+        .header("x-tendly-client", "web")
+        .body(Body::empty())
+        .unwrap();
+    assert!(app.oneshot(write).await.unwrap().status().is_client_error());
+}

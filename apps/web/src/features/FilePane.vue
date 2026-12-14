@@ -12,6 +12,7 @@ import {
   lineOfOffset,
   modeChoices,
   parseMarkdownMode,
+  rendersAsPage,
   visibleMode,
   type MarkdownMode,
 } from "./file-view";
@@ -238,7 +239,42 @@ const paneWidth = ref(0);
 const canSplit = computed(() => paneWidth.value >= 720);
 /** What is on screen. Two columns that do not fit become the rendered view. */
 const view = computed<MarkdownMode>(() => visibleMode(isMarkdown.value, mode.value, canSplit.value));
-const showEditor = computed(() => view.value !== "preview");
+/**
+ * An HTML page is shown rendered by default, in a sandboxed frame: scripts
+ * run, but in an opaque origin that cannot reach Tendly (html_preview.rs).
+ * The frame shows what is saved; a draft is seen by saving it.
+ */
+const htmlMode = ref<"rendered" | "source">("rendered");
+const isHtml = computed(() => rendersAsPage(props.path ?? "", kind.value, "rendered"));
+const showPage = computed(() => rendersAsPage(props.path ?? "", kind.value, htmlMode.value));
+const pageUrl = ref(""),
+  pageError = ref("");
+let pageRequest = 0;
+watch(
+  () => [props.path, place.value] as const,
+  () => {
+    htmlMode.value = "rendered";
+  },
+);
+watch(
+  () => [showPage.value, props.path, place.value, draft.value.original] as const,
+  async ([show, path, at]) => {
+    const id = ++pageRequest;
+    if (!show || !path) return;
+    try {
+      const link = await request<{ url: string }>(placeUrl(at, "/html-preview"), json("POST", { path }));
+      if (id !== pageRequest) return;
+      pageUrl.value = link.url;
+      pageError.value = "";
+    } catch (cause) {
+      if (id !== pageRequest) return;
+      pageUrl.value = "";
+      pageError.value = errorMessage(cause);
+    }
+  },
+  { immediate: true },
+);
+const showEditor = computed(() => view.value !== "preview" && !showPage.value);
 const showPreview = computed(() => isMarkdown.value && view.value !== "source");
 const choices = computed(() => modeChoices(canSplit.value));
 let paneWatcher: ResizeObserver | undefined;
@@ -635,6 +671,18 @@ onBeforeUnmount(() => {
         <a class="icon-button" :href="url" download :aria-label="t('Download {path}', { path })"
           ><Icon name="download" :size="15"
         /></a>
+        <div v-if="isHtml" class="md-modes" role="group" :aria-label="t('HTML view')">
+          <button
+            v-for="choice in ['rendered', 'source'] as const"
+            :key="choice"
+            type="button"
+            :class="{ active: htmlMode === choice }"
+            :aria-pressed="htmlMode === choice"
+            @click="htmlMode = choice"
+          >
+            {{ t(choice === "rendered" ? "Rendered" : "Source") }}
+          </button>
+        </div>
         <div v-if="isMarkdown && kind === 'text'" class="md-modes" role="group" :aria-label="t('Markdown view')">
           <button
             v-for="choice in choices"
@@ -675,6 +723,19 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="loading" class="pane-empty">
       <p>{{ t("Reading file from host…") }}</p>
+    </div>
+    <div v-else-if="showPage" class="html-page">
+      <div v-if="pageError && !error" class="inline-error" role="alert">{{ pageError }}</div>
+      <!-- Never allow-same-origin: the page would then be Tendly's own origin. -->
+      <iframe
+        v-else-if="pageUrl"
+        :key="pageUrl"
+        class="html-page-frame"
+        :src="pageUrl"
+        sandbox="allow-scripts"
+        referrerpolicy="no-referrer"
+        :title="t('Rendered {path}', { path })"
+      />
     </div>
     <div v-else-if="kind === 'text' && draft.loaded" :class="['text-body', { 'is-split': view === 'split' }]">
       <div
@@ -758,13 +819,15 @@ onBeforeUnmount(() => {
             ? t("No preview")
             : kind !== "text"
               ? t(`${kind} preview`)
-              : isMarkdown && view === "preview"
-                ? t("Rendered markdown")
-                : oversize
-                  ? t("Plain text · too large to highlight")
-                  : language
-                    ? language
-                    : t("Plain text editor")
+              : showPage
+                ? t("Rendered HTML · sandboxed")
+                : isMarkdown && view === "preview"
+                  ? t("Rendered markdown")
+                  : oversize
+                    ? t("Plain text · too large to highlight")
+                    : language
+                      ? language
+                      : t("Plain text editor")
       }}</span><span v-if="kind === 'text' && draft.loaded">{{
         t("{count} lines · {status}", { count: lineCount, status: t(dirty ? "Unsaved draft" : "In sync at last read") })
       }}</span>
