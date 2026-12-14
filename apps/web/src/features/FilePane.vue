@@ -256,11 +256,18 @@ watch(
     htmlMode.value = "rendered";
   },
 );
+// The saved text is a key only once read, so opening a page asks for one link,
+// and saving it asks for a fresh one.
 watch(
-  () => [showPage.value, props.path, place.value, draft.value.original] as const,
-  async ([show, path, at]) => {
+  () => [showPage.value, props.path, place.value, draft.value.loaded ? draft.value.original : undefined] as const,
+  async ([show, path, at, saved], before) => {
     const id = ++pageRequest;
-    if (!show || !path) return;
+    // Another page, place or view: what was framed is not this page's.
+    if (!before || before[0] !== show || before[1] !== path || before[2] !== at) {
+      pageUrl.value = "";
+      pageError.value = "";
+    }
+    if (!show || !path || saved === undefined) return;
     try {
       const link = await request<{ url: string }>(placeUrl(at, "/html-preview"), json("POST", { path }));
       if (id !== pageRequest) return;
@@ -461,7 +468,9 @@ watch(
   async ([loaded]) => {
     if (!loaded || !props.path || !pendingJump(place.value, props.path)) return;
     if (!showEditor.value) {
-      mode.value = canSplit.value ? "split" : "source";
+      // A rendered page has no lines either: its source is shown.
+      if (showPage.value) htmlMode.value = "source";
+      else mode.value = canSplit.value ? "split" : "source";
       await nextTick();
     }
     const input = editor.value;
