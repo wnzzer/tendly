@@ -1,0 +1,9 @@
+Tendly: your workers reported. Decide what follows; do not repeat these to the person, who sees them.
+
+- FIX 修复资产阶段 schema (v2) (Claude Code, ticket 11111111-2222-3333-4444-555555555555) ready [report:2222]: 三项评审问题都已修完，全量测试 2348 passed。
+  Worktree: /work/app.worktrees/tendly-fix
+- EXP 核对来源并生成 SQL (Claude Code, ticket 66666666-7777-8888-9999-000000000000) waiting [report:2225]: 核对没通过，没有生成 SQL。
+  Asks the person: 这个 rwlb 地址是不是同一个实例？
+Recent progress (for context):
+- EXP 核对来源并生成 SQL (Claude Code, ticket:66666666-7777-8888-9999-000000000000) progress [report:2223]: 开始核对。
+- FIX 修复资产阶段 schema (v2) (Claude Code, ticket:11111111-2222-3333-4444-555555555555) progress [report:2224, previous worker]: 处理评审阻塞项。

@@ -8,8 +8,13 @@ import type { InjectionKey, Ref } from "vue";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { ObjectRef, ReportState, RequirementView, Ticket } from "./orchestrator";
 
-/** How the scheduler's message to the brain begins (crates/server/src/scheduler.rs). */
+/**
+ * How the scheduler's message to the brain begins (crates/server/src/scheduler.rs,
+ * `reports_message_with_failures`): with worker reports, or with only other
+ * updates (a requirement delivered, a check that failed, a worker that stalled).
+ */
 export const REPORTS_PREFIX = "Tendly: your workers reported.";
+export const UPDATES_PREFIX = "Tendly: updates need your attention.";
 
 export interface BatchReport {
   key: string;
@@ -18,35 +23,95 @@ export interface BatchReport {
   ticketId: string;
   state: ReportState | string;
   summary: string;
+  /** The report's number in the ledger (`[report:N]`), when the line names it. */
+  reportId?: string;
+  /** From a worker since replaced; kept for its history. */
+  superseded?: boolean;
+  /** Listed under "Recent progress (for context)", not as something to decide. */
+  context?: boolean;
   question?: string;
   /** The worktree the reporting worker ran in, when Tendly recorded it. */
   checkout?: string;
 }
 
-const REPORT_LINE = /^- (\S+) (.*) \((.+?), ticket ([0-9a-f-]{36})\) ([a-z_]+): (.*)$/;
+/** Any other line of the batch: a requirement delivered, a failed check, a stalled worker. */
+export interface BatchNotice {
+  text: string;
+  /** The indented lines under it (failed checks, issues found). */
+  detail?: string;
+  ticketId?: string;
+  requirementId?: string;
+}
+
+export interface ReportBatch {
+  reports: BatchReport[];
+  notices: BatchNotice[];
+}
+
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+// `- KEY title (Client, ticket ID) state [report:N]: summary`; progress lines
+// write `ticket:ID`, and lines from before object references had no `[…]`.
+const REPORT_LINE = new RegExp(`^- (\\S+) (.*) \\((.+?), ticket[ :](${UUID})\\) ([a-z_]+)(?: \\[([^\\]]*)\\])?: (.*)$`);
 const WORKTREE_LINE = /^ {2}Worktree: (.*)$/;
 const QUESTION_LINE = /^ {2}Asks the person: (.*)$/;
+const PROGRESS_HEADING = /^Recent progress\b/;
+const NOTICE_TICKET = new RegExp(`ticket[ :](${UUID})\\)`);
+const NOTICE_REQUIREMENT = new RegExp(`^Requirement "[^"]*" \\((${UUID})\\)`);
+/** Ids the brain needs and the person does not: `(ID)`, `(ticket ID)`, `, ticket ID)`. */
+const BARE_ID = new RegExp(` \\((?:ticket[ :])?${UUID}\\)|, ticket[ :]${UUID}(?=\\))`, "g");
 
-/** The reports in a message Tendly sent the brain, or nothing when it is not one. */
-export function parseReportBatch(text: string): BatchReport[] | undefined {
-  if (!text.startsWith(REPORTS_PREFIX)) return undefined;
+/** The reports and other updates in a message Tendly sent the brain, or nothing when it is not one. */
+export function parseReportBatch(text: string): ReportBatch | undefined {
+  if (!text.startsWith(REPORTS_PREFIX) && !text.startsWith(UPDATES_PREFIX)) return undefined;
   const reports: BatchReport[] = [];
-  for (const line of text.split("\n")) {
+  const notices: BatchNotice[] = [];
+  let last: BatchReport | BatchNotice | undefined;
+  let context = false;
+  for (const line of text.split("\n").slice(1)) {
+    if (PROGRESS_HEADING.test(line)) {
+      context = true;
+      last = undefined;
+      continue;
+    }
     const report = REPORT_LINE.exec(line);
     if (report) {
-      const [, key, title, client, ticketId, state, summary] = report;
-      reports.push({ key, title, client, ticketId, state, summary });
+      const [, key, title, client, ticketId, state, reference, summary] = report;
+      const item: BatchReport = { key, title, client, ticketId, state, summary };
+      const reportId = reference && /(?:^|\s)report:(\d+)/.exec(reference)?.[1];
+      if (reportId) item.reportId = reportId;
+      if (reference?.includes("previous worker")) item.superseded = true;
+      if (context) item.context = true;
+      reports.push(item);
+      last = item;
       continue;
     }
-    const worktree = WORKTREE_LINE.exec(line);
-    if (worktree && reports.length) {
-      reports[reports.length - 1].checkout = worktree[1];
+    if (line.startsWith("- ")) {
+      const body = line.slice(2).trim();
+      const notice: BatchNotice = { text: body.replace(BARE_ID, "") };
+      const ticketId = NOTICE_TICKET.exec(body)?.[1];
+      const requirementId = NOTICE_REQUIREMENT.exec(body)?.[1];
+      if (ticketId) notice.ticketId = ticketId;
+      if (requirementId) notice.requirementId = requirementId;
+      notices.push(notice);
+      last = notice;
       continue;
     }
-    const question = QUESTION_LINE.exec(line);
-    if (question && reports.length) reports[reports.length - 1].question = question[1];
+    if (!line.startsWith("  ") || !last) continue;
+    if ("state" in last) {
+      const worktree = WORKTREE_LINE.exec(line);
+      if (worktree) last.checkout = worktree[1];
+      const question = QUESTION_LINE.exec(line);
+      if (question) last.question = question[1];
+    } else {
+      const detail = line.trim();
+      if (detail) last.detail = last.detail ? `${last.detail}\n${detail}` : detail;
+    }
   }
-  return reports;
+  if (!reports.length && !notices.length) {
+    const rest = text.split("\n").slice(1).join("\n").trim();
+    if (rest) notices.push({ text: rest });
+  }
+  return { reports, notices };
 }
 
 /** What each report state is called on screen (English, to translate). */
@@ -60,11 +125,26 @@ export const REPORT_STATE_LABEL: Record<string, string> = {
 };
 
 /** One line for a folded batch: who said what, shortest first. `label` names a state (translated on screen). */
-export function batchSummary(
-  reports: readonly BatchReport[],
-  label: (state: string) => string = state => state,
+export function batchSummary(batch: ReportBatch, label: (state: string) => string = state => state): string {
+  return [
+    ...batch.reports.map(report => `${report.key} ${label(report.state)}`),
+    ...batch.notices.map(notice => notice.text),
+  ].join(" · ");
+}
+
+/**
+ * What a folded batch is called: its reports and its other updates, counted.
+ * `t` translates (English source strings, as elsewhere).
+ */
+export function batchTitle(
+  batch: ReportBatch,
+  t: (source: string, values?: Record<string, string | number>) => string = (source, values = {}) =>
+    source.replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? "")),
 ): string {
-  return reports.map(report => `${report.key} ${label(report.state)}`).join(" · ");
+  const parts: string[] = [];
+  if (batch.reports.length) parts.push(t("{count} reports", { count: batch.reports.length }));
+  if (batch.notices.length) parts.push(t("{count} updates", { count: batch.notices.length }));
+  return parts.join(" · ") || t("Tendly notice");
 }
 
 /**

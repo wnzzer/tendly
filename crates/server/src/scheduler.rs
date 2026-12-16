@@ -1493,23 +1493,8 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         }
         if !progress.is_empty() {
             append_line(&mut message, "\nRecent progress (for context):");
-            for item in progress {
-                let line = format!(
-                    "- {} {} ({}, ticket:{}) progress [{}{}]: {}",
-                    item.key,
-                    item.title,
-                    item.provider.label(),
-                    item.ticket_id,
-                    Ref::report(item.report.id),
-                    if item.superseded {
-                        ", previous worker"
-                    } else {
-                        ""
-                    },
-                    item.report.summary,
-                );
-                let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-                append_line(&mut message, &format!("\n{line}"));
+            for item in &progress {
+                append_line(&mut message, &format!("\n{}", progress_line(item)));
             }
         }
         match crate::conversations::routing::system_message(
@@ -1554,6 +1539,27 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         }
     }
     Ok(next)
+}
+
+/// One line of "Recent progress (for context)" in a brain's wake. The web
+/// pane reads these lines back (apps/web/src/features/orchestrator-chat.ts);
+/// `the_brain_batch_reads_as_the_web_pane_parses_it` holds the two together.
+fn progress_line(item: &tendly_persistence::PendingReport) -> String {
+    let line = format!(
+        "- {} {} ({}, ticket:{}) progress [{}{}]: {}",
+        item.key,
+        item.title,
+        item.provider.label(),
+        item.ticket_id,
+        Ref::report(item.report.id),
+        if item.superseded {
+            ", previous worker"
+        } else {
+            ""
+        },
+        item.report.summary,
+    );
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 const MORE_EVENTS: &str = "\n- …more; tendly_ticket list shows where each ticket is.";
@@ -1605,6 +1611,9 @@ fn format_failed_item(item: &FailedCheckItem) -> String {
     line
 }
 
+/// What a brain is told in one wake. The web pane folds this message into a
+/// "N reports" row by parsing its lines (apps/web/src/features/orchestrator-chat.ts):
+/// change a line's shape there too, and the fixture both sides test against.
 pub fn reports_message_with_failures(
     pending: &[tendly_persistence::PendingReport],
     notices: &[CheckFailureNotice],
@@ -1754,5 +1763,101 @@ mod tests {
         assert!(failed(|all| all.get(&other).is_none()));
         failed(|all| all.remove(&id));
         blocked_map(|all| all.remove(&id));
+    }
+
+    /// The super agent's pane parses this text back into rows
+    /// (apps/web/src/features/orchestrator-chat.test.mjs reads the same
+    /// fixture). When the shape of a line changes, update the fixture and the
+    /// parser together: a line the parser misses shows as "0 reports".
+    #[test]
+    fn the_brain_batch_reads_as_the_web_pane_parses_it() {
+        use tendly_domain::AgentReport;
+        use tendly_persistence::PendingReport;
+        use uuid::Uuid;
+        let ticket_a = Uuid::from_u128(0x11111111_2222_3333_4444_555555555555);
+        let ticket_b = Uuid::from_u128(0x66666666_7777_8888_9999_000000000000);
+        let pending = |id: i64,
+                       ticket_id: Uuid,
+                       key: &str,
+                       title: &str,
+                       state: ReportState,
+                       summary: &str,
+                       question: Option<&str>,
+                       checkout: Option<&str>,
+                       superseded: bool| PendingReport {
+            report: AgentReport {
+                id,
+                session_id: Uuid::nil(),
+                state,
+                summary: summary.into(),
+                detail: None,
+                question: question.map(Into::into),
+                created_at: Utc::now(),
+            },
+            ticket_id,
+            requirement_id: Uuid::nil(),
+            key: key.into(),
+            title: title.into(),
+            provider: tendly_domain::ProviderKind::ClaudeCode,
+            checkout_path: checkout.map(Into::into),
+            superseded,
+        };
+        let decisions = [
+            pending(
+                2222,
+                ticket_a,
+                "FIX",
+                "修复资产阶段 schema (v2)",
+                ReportState::Ready,
+                "三项评审问题都已修完，全量测试 2348 passed。",
+                None,
+                Some("/work/app.worktrees/tendly-fix"),
+                false,
+            ),
+            pending(
+                2225,
+                ticket_b,
+                "EXP",
+                "核对来源并生成 SQL",
+                ReportState::Waiting,
+                "核对没通过，没有生成 SQL。",
+                Some("这个 rwlb 地址是不是同一个实例？"),
+                None,
+                false,
+            ),
+        ];
+        let progress = [
+            pending(
+                2223,
+                ticket_b,
+                "EXP",
+                "核对来源并生成 SQL",
+                ReportState::Progress,
+                "开始核对。",
+                None,
+                None,
+                false,
+            ),
+            pending(
+                2224,
+                ticket_a,
+                "FIX",
+                "修复资产阶段 schema (v2)",
+                ReportState::Progress,
+                "处理评审阻塞项。",
+                None,
+                None,
+                true,
+            ),
+        ];
+        let mut message = reports_message_with_failures(&decisions, &[]);
+        append_line(&mut message, "\nRecent progress (for context):");
+        for item in &progress {
+            append_line(&mut message, &format!("\n{}", progress_line(item)));
+        }
+        assert_eq!(
+            message,
+            include_str!("../../../apps/web/src/features/orchestrator-chat.fixture.txt")
+        );
     }
 }

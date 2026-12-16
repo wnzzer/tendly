@@ -3296,6 +3296,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{count} running": "{count} 运行",
   "Show the super agent's sessions": "在工作区里显示超级 agent 的会话",
   "{count} reports": "{count} 条汇报",
+  "{count} updates": "{count} 条更新",
+  "Tendly notice": "Tendly 通知",
   Ticket: "工单",
   Executor: "执行者",
   "Depends on": "依赖",

@@ -1,7 +1,11 @@
 <script setup lang="ts">
-/** A batch of worker reports Tendly handed the brain, folded to one line that opens to a row each. */
+/**
+ * A batch Tendly handed the brain, folded to one line that opens to a row each:
+ * the workers' reports, then its other updates (a requirement delivered, a
+ * failed check), then the recent progress it gave for context.
+ */
 import { computed, inject } from "vue";
-import { ORCHESTRATOR_CHAT, REPORT_STATE_LABEL, batchSummary, parseReportBatch } from "./orchestrator-chat";
+import { ORCHESTRATOR_CHAT, REPORT_STATE_LABEL, batchSummary, batchTitle, parseReportBatch } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
@@ -9,22 +13,35 @@ import { useI18n } from "../i18n";
 const props = defineProps<{ text: string }>();
 const chat = inject(ORCHESTRATOR_CHAT, undefined);
 const { t } = useI18n();
-const reports = computed(() => parseReportBatch(props.text) ?? []);
+const batch = computed(() => parseReportBatch(props.text) ?? { reports: [], notices: [] });
+const decisions = computed(() => batch.value.reports.filter(report => !report.context));
+const progress = computed(() => batch.value.reports.filter(report => report.context));
 const openFile = (ticketId: string, checkout?: string) =>
   chat ? (reference: { path: string; line?: number }) => chat.openTicketFile(ticketId, reference, checkout) : undefined;
 const stateLabel = (state: string) => (REPORT_STATE_LABEL[state] ? t(REPORT_STATE_LABEL[state]) : state);
 const TONE: Record<string, string> = { waiting: "q", ready: "r", blocked: "d", failed: "d", progress: "run" };
+const openNotice = (notice: { ticketId?: string; requirementId?: string }) => {
+  if (!chat) return undefined;
+  if (notice.ticketId) return () => chat.openTicket(notice.ticketId!);
+  const showRequirement = chat.showRequirement;
+  if (notice.requirementId && showRequirement) return () => showRequirement(notice.requirementId!);
+  return undefined;
+};
 </script>
 
 <template>
   <details class="orch-batch">
     <summary>
       <Icon class="orch-batch-mark" name="chevron" :size="12" /><span class="orch-batch-count">{{
-        t("{count} reports", { count: reports.length })
+        batchTitle(batch, t)
       }}</span
-      ><small>{{ batchSummary(reports, stateLabel) }}</small>
+      ><small>{{ batchSummary(batch, stateLabel) }}</small>
     </summary>
-    <div v-for="report in reports" :key="report.ticketId + report.summary" class="orch-batch-row">
+    <div
+      v-for="report in [...decisions, ...progress]"
+      :key="report.reportId ?? report.ticketId + report.summary"
+      class="orch-batch-row"
+    >
       <span :class="['orch-batch-dot', TONE[report.state] ?? 'i']" />
       <span class="orch-batch-client">{{ report.client }}</span>
       <span class="orch-batch-what"
@@ -34,6 +51,16 @@ const TONE: Record<string, string> = { waiting: "q", ready: "r", blocked: "d", f
           :open-file="openFile(report.ticketId, report.checkout)"
       /></span>
       <button v-if="chat" type="button" class="orch-batch-open" @click="chat.openTicket(report.ticketId)">
+        {{ t("Open") }}
+      </button>
+    </div>
+    <div v-for="(notice, index) in batch.notices" :key="'notice-' + index" class="orch-batch-row">
+      <span class="orch-batch-dot i" />
+      <span class="orch-batch-client">Tendly</span>
+      <span class="orch-batch-what" :title="notice.detail ? `${notice.text}\n${notice.detail}` : notice.text">{{
+        notice.text
+      }}</span>
+      <button v-if="openNotice(notice)" type="button" class="orch-batch-open" @click="openNotice(notice)?.()">
         {{ t("Open") }}
       </button>
     </div>
