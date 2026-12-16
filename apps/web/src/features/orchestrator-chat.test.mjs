@@ -158,6 +158,7 @@ test("updates with recent progress count both, and a failed check keeps its line
     `- AP 工单审批 (ticket ${C}): worker launch failed: no slot`,
     "Recent progress (for context):",
     `- TR trusted 放开 (Claude Code, ticket:${B}) progress [report:7]: 正在编译跑测试。`,
+    "- …more; tendly_ticket list shows where each ticket is.",
   ].join("\n");
   const batch = parseReportBatch(text);
   assert.deepEqual(

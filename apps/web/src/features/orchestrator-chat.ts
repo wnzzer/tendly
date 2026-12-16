@@ -87,6 +87,11 @@ export function parseReportBatch(text: string): ReportBatch | undefined {
     }
     if (line.startsWith("- ")) {
       const body = line.slice(2).trim();
+      // The server's mark that it cut the message short (MORE_EVENTS): not an update of its own.
+      if (body.startsWith("…more;")) {
+        last = undefined;
+        continue;
+      }
       const notice: BatchNotice = { text: body.replace(BARE_ID, "") };
       const ticketId = NOTICE_TICKET.exec(body)?.[1];
       const requirementId = NOTICE_REQUIREMENT.exec(body)?.[1];
