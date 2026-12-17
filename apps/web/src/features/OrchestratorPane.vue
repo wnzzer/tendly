@@ -1196,6 +1196,8 @@ useRequirementNotice(
     brainChanged: () => (detailId.value = undefined),
     // After the mount settles: the canvas that holds the pane may not be bound yet.
     taken: () => void nextTick(() => emit("requirementTaken")),
+    rendered: () => selected.value?.requirement.id,
+    asked: () => detailId.value,
   },
 );
 /**

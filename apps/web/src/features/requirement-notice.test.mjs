@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { effectScope, nextTick, shallowRef } from "vue";
+import { effectScope, nextTick, ref, shallowRef } from "vue";
 import { useRequirementNotice } from "./requirement-notice.ts";
 import { orchestratorPane, paneString, withoutRequirementNotice } from "./pane-context.ts";
 import { findNode, updatePane } from "../layout/layout-engine.ts";
@@ -14,12 +14,16 @@ function harness() {
   const layout = shallowRef(orchestratorPane("brain"));
   const pane = () => findNode(layout.value, "orchestrator");
   const shown = [];
-  let detail;
+  /** The mounted pane's own state: the page asked for, and whether its list has come. */
+  const detail = ref();
+  const listed = ref(false);
   /** A notice: App.vue's openOrchestrator -> Canvas.openPane. */
   const notice = (requirement, ticket) =>
     (layout.value = updatePane(layout.value, orchestratorPane("brain", requirement, ticket)));
-  /** The pane mounted (again): switching back to it, a reload. */
-  const mount = () => {
+  /** The pane mounted (again): switching back to it, a reload. Its list loads later unless `loaded`. */
+  const mount = ({ loaded = true } = {}) => {
+    detail.value = undefined;
+    listed.value = loaded;
     const scope = effectScope();
     scope.run(() =>
       useRequirementNotice(
@@ -30,20 +34,31 @@ function harness() {
         }),
         {
           show: (id, ticket) => {
-            detail = id;
+            detail.value = id;
             shown.push([id, ticket]);
           },
-          brainChanged: () => (detail = undefined),
+          brainChanged: () => (detail.value = undefined),
           taken: () => {
             const next = withoutRequirementNotice(pane());
             if (next) layout.value = updatePane(layout.value, next);
           },
+          rendered: () => (listed.value ? detail.value : undefined),
+          asked: () => detail.value,
         },
       ),
     );
     return () => scope.stop();
   };
-  return { layout, pane, shown, notice, mount, detail: () => detail, close: () => (detail = undefined) };
+  return {
+    layout,
+    pane,
+    shown,
+    notice,
+    mount,
+    load: () => (listed.value = true),
+    detail: () => detail.value,
+    close: () => (detail.value = undefined),
+  };
 }
 
 test("a notice opens its requirement once: closed, then mounted again, the pane does not reopen it", async () => {
@@ -99,6 +114,45 @@ test("taking the notice keeps the page open; only another brain closes it", asyn
   unmount();
 });
 
+test("a pane remounted before the requirement's page appeared still opens it, and only then lets it go", async () => {
+  const h = harness();
+  h.notice("req-1", "ticket-1");
+  let unmount = h.mount({ loaded: false });
+  await nextTick();
+  assert.equal(h.detail(), "req-1");
+  assert.equal(paneString(h.pane(), "requirement_id"), "req-1", "kept while the list is still loading");
+
+  // The split folds into a tab group on a resize: the pane unmounts before its list came.
+  unmount();
+  unmount = h.mount({ loaded: false });
+  await nextTick();
+  assert.equal(h.detail(), "req-1", "the new pane still opens it");
+  assert.equal(paneString(h.pane(), "ticket_id"), "ticket-1");
+
+  h.load();
+  await nextTick();
+  assert.equal(paneString(h.pane(), "requirement_id"), undefined, "on screen now: the notice is taken");
+  assert.equal(paneString(h.pane(), "ticket_id"), undefined);
+
+  h.close();
+  unmount();
+  unmount = h.mount();
+  await nextTick();
+  assert.equal(h.detail(), undefined);
+  unmount();
+});
+
+test("closing the page before it loaded also takes the notice", async () => {
+  const h = harness();
+  h.notice("req-1");
+  const unmount = h.mount({ loaded: false });
+  await nextTick();
+  h.close();
+  await nextTick();
+  assert.equal(paneString(h.pane(), "requirement_id"), undefined);
+  unmount();
+});
+
 test("only a pane that carries a notice changes", () => {
   assert.equal(withoutRequirementNotice(orchestratorPane("brain")), undefined);
   assert.deepEqual(withoutRequirementNotice(orchestratorPane("brain", "r", "t")).metadata, {
@@ -114,6 +168,7 @@ test("the super agent's pane, its WorkspacePane and App.vue are wired to drop th
   assert.match(pane, /useRequirementNotice\(/);
   assert.doesNotMatch(pane, /ref<string \| undefined>\(props\.requirementId\)/, "no page opened from a stale prop");
   assert.match(pane, /emit\("requirementTaken"\)/);
+  assert.match(pane, /rendered: \(\) => selected\.value\?\.requirement\.id/, "taken once the page is on screen");
   assert.match(host, /@requirement-taken="emit\('requirementTaken', pane\)"/);
   assert.match(app, /@requirement-taken="requirementTaken"/);
   assert.match(app, /withoutRequirementNotice\(pane\)/);
