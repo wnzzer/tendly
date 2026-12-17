@@ -104,6 +104,7 @@ import {
   changesPane,
   sessionPane,
   orchestratorPane,
+  withoutRequirementNotice,
   ORCHESTRATOR_PANE_ID,
   renameSessionPanes,
   acceptsScopedPane,
@@ -961,6 +962,11 @@ function brainCreated(_paneId: string, session: Session) {
   sessionsRevision++;
   sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)];
   canvas.value?.openPane(orchestratorPane(session.id));
+}
+/** The super agent's pane has opened the requirement a notice named: it stops asking for it. */
+function requirementTaken(pane: PaneNode) {
+  const next = withoutRequirementNotice(pane);
+  if (next) canvas.value?.updatePane(next);
 }
 /** A draft tab becomes the session it created, in the same place. */
 function draftCreated(paneId: string, session: Session) {
@@ -2229,6 +2235,7 @@ onUnmounted(() => {
                 @browse="id => openFiles(id ?? selectedWorkspaceId)"
                 @draft-created="draftCreated"
                 @brain-created="brainCreated"
+                @requirement-taken="requirementTaken"
                 @close-draft="id => canvas?.closePane(id)"
                 @leave-terminal="id => canvas?.closePane(id)"
             /></template>

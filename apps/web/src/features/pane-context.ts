@@ -220,6 +220,17 @@ export function orchestratorPane(brainSessionId?: string, requirementId?: string
     },
   };
 }
+/**
+ * The super agent's pane once it has opened the requirement a notice named:
+ * the same pane without `requirement_id` / `ticket_id`, which are a one-time
+ * request and must not reopen that page every time the pane mounts again (the
+ * layout is saved). Undefined when there is nothing to take.
+ */
+export function withoutRequirementNotice(pane: PaneNode): PaneNode | undefined {
+  if (!pane.metadata || (!("requirement_id" in pane.metadata) && !("ticket_id" in pane.metadata))) return undefined;
+  const { requirement_id: _requirement, ticket_id: _ticket, ...metadata } = pane.metadata;
+  return { ...pane, metadata };
+}
 
 /**
  * What a pane is called on screen. A session's or a file's title is its own

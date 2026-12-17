@@ -46,6 +46,8 @@ const emit = defineEmits<{
   leaveTerminal: [paneId: string];
   /** The super agent's pane made its brain: bind the pane to it. */
   brainCreated: [paneId: string, session: Session];
+  /** The super agent's pane has shown the requirement it was opened on: the pane no longer asks for it. */
+  requirementTaken: [pane: PaneNode];
 }>();
 const workspace = computed(() => paneWorkspace(props.pane, props.workspaces, props.sessions));
 const session = computed(() => paneSession(props.pane, props.sessions));
@@ -119,6 +121,7 @@ function renameSession(id: string) {
     :sessions="sessions"
     :profiles="profiles"
     @brain-created="emit('brainCreated', pane.id, $event)"
+    @requirement-taken="emit('requirementTaken', pane)"
     @open-session="emit('openSession', $event)"
     @changed="emit('sessionChanged')"
     @rename-request="renameSession"

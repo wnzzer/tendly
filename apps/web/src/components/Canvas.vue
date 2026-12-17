@@ -365,6 +365,10 @@ function replaceWith(id: string, pane: PaneNode) {
   if (maximized.value === id) maximized.value = pane.id;
   selectPane(pane);
 }
+/** Change what an open pane carries (its parameters) in place, leaving selection and focus where they are. */
+function updateOpenPane(pane: PaneNode) {
+  if (findNode(working.value.root, pane.id)?.type === "pane") commit(updatePane(working.value.root, pane));
+}
 /** Point the pane `id` at what `pane` shows -- a file renamed -- leaving selection and focus where they are. */
 function retarget(id: string, pane: PaneNode) {
   if (findNode(working.value.root, pane.id)) {
@@ -544,6 +548,7 @@ defineExpose({
   openPaneAt,
   replaceWith,
   retarget,
+  updatePane: updateOpenPane,
   focusPane,
   closePane: close,
   maximizePane: maximize,

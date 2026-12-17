@@ -136,6 +136,7 @@ import {
   type BatchOutcome,
 } from "./orchestrator-batch";
 import { useI18n } from "../i18n";
+import { useRequirementNotice } from "./requirement-notice";
 
 const props = defineProps<{
   paneId: string;
@@ -155,6 +156,8 @@ const emit = defineEmits<{
   profiles: [];
   reveal: [id: string];
   keep: [id: string];
+  /** The requirement (and ticket) the pane was opened on is shown: drop them from the pane's parameters. */
+  requirementTaken: [];
   openFile: [
     workspace: string | undefined,
     reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
@@ -188,8 +191,8 @@ const loadError = ref("");
 const busy = ref("");
 const now = ref(Date.now());
 /** The requirement whose details (what is left, its conditions) the drawer shows; none until asked. */
-const detailId = ref<string | undefined>(props.requirementId);
-const detailTicketId = ref<string | undefined>(props.ticketId);
+const detailId = ref<string | undefined>();
+const detailTicketId = ref<string | undefined>();
 /** Under way, but every ticket it had was cancelled: nothing left to watch, so it waits with the finished. */
 const settled = (view: RequirementView) =>
   view.requirement.status === "active" &&
@@ -1183,13 +1186,16 @@ watch(toastAnchor, node => {
 onBeforeUnmount(() => {
   if (layer && layer.value === toastAnchor.value) layer.value = undefined;
 });
-watch(
-  () => [props.brainSessionId, props.requirementId, props.ticketId],
-  () => {
-    if (props.requirementId) {
+useRequirementNotice(
+  () => ({ brain: props.brainSessionId, requirement: props.requirementId, ticket: props.ticketId }),
+  {
+    show: (id, ticket) => {
       drawerOpen.value = true;
-      showDetail(props.requirementId, props.ticketId);
-    } else detailId.value = undefined;
+      showDetail(id, ticket);
+    },
+    brainChanged: () => (detailId.value = undefined),
+    // After the mount settles: the canvas that holds the pane may not be bound yet.
+    taken: () => void nextTick(() => emit("requirementTaken")),
   },
 );
 /**
@@ -1271,7 +1277,7 @@ onMounted(() => {
   if (!root.value || typeof ResizeObserver === "undefined") return;
   observer = new ResizeObserver(([entry]) => {
     const isNarrow = entry.contentRect.width < 860;
-    if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow || !!props.requirementId;
+    if (isNarrow !== narrow.value) drawerOpen.value = !isNarrow || !!detailId.value;
     narrow.value = isNarrow;
   });
   observer.observe(root.value);
