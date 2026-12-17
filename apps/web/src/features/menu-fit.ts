@@ -84,6 +84,9 @@ export function revealItem(container: HTMLElement, item: Element | null | undefi
 export const SELECTED_ITEM =
   '[aria-selected="true"], [aria-checked="true"], [aria-current="true"], .selected, .is-selected, .current, .highlighted, .active';
 
+/** Below this, a clipping container's room is too little to be worth keeping to. */
+const MIN_ROOM = 140;
+
 export interface MenuFitOptions {
   /** What the menu hangs from; by default its <details>' summary, or the element just before it. */
   anchor?: (menu: HTMLElement) => Element | null | undefined;
@@ -129,7 +132,17 @@ export function fitElement(menu: HTMLElement, options: MenuFitOptions = {}) {
   }
   const prefer = state?.prefer ?? options.side ?? "down";
   const gap = options.gap ?? 6;
-  const { side, maxHeight } = fitMenu(at, visibleSpan(menu), menu.scrollHeight, prefer, { gap });
+  let { side, maxHeight } = fitMenu(at, visibleSpan(menu), menu.scrollHeight, prefer, { gap });
+  // A container too short to show a few rows of it (a small dialog) is scrolled
+  // instead: the menu then takes the window's room, as a fixed one would.
+  if (maxHeight < Math.min(cap, menu.scrollHeight, MIN_ROOM))
+    ({ side, maxHeight } = fitMenu(
+      at,
+      { top: 0, bottom: window.visualViewport?.height ?? window.innerHeight },
+      menu.scrollHeight,
+      prefer,
+      { gap },
+    ));
   menu.style.maxHeight = `${Math.min(cap, maxHeight)}px`;
   menu.style.overflowY = "auto";
   menu.style.overscrollBehavior = "contain";
