@@ -519,12 +519,23 @@ onUnmounted(() => {
   color: var(--faint);
   background: var(--surface);
 }
-.form-stack .directory-filter > input {
+.directory-filter {
+  transition:
+    border-color var(--duration-fast),
+    box-shadow var(--duration-fast);
+}
+.directory-filter:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.form-stack .directory-filter > input,
+.form-stack .directory-filter > input:focus {
   border: 0;
   padding: 7px 0;
   font-size: var(--text-xs);
   background: none;
   outline: none;
+  box-shadow: none;
 }
 .directory-list {
   height: 185px;
