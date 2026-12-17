@@ -1,0 +1,4 @@
+# Fixtures that tests compare byte for byte (a Rust test via include_str! and
+# the web tests read the same file). Checked out with LF on every platform, so
+# Windows' core.autocrlf cannot turn them into CRLF and break the comparison.
+*.fixture.txt text eol=lf
