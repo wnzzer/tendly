@@ -126,6 +126,7 @@ import { layoutInTrouble, useCanvasPersistence } from "./features/canvas-persist
 import { opensOnArrival, useSessionChanges } from "./features/session-changes";
 import { paletteItems as buildPaletteItems, shortcutHint } from "./features/palette-items";
 import { WORKSPACE_GIT, useWorkspaceGit } from "./features/workspace-git";
+import { vMenuFit } from "./features/menu-fit";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 
@@ -1935,7 +1936,7 @@ onUnmounted(() => {
             >
               <Icon name="chevron" :size="12" class="new-session-caret" />
             </summary>
-            <nav class="new-session-menu" :aria-label="t('New session')">
+            <nav v-menu-fit="'down'" class="new-session-menu" :aria-label="t('New session')">
               <button
                 v-for="provider in PROVIDER_KINDS"
                 :key="provider"

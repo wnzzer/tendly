@@ -19,6 +19,7 @@ import { sessionStatuses } from "../features/attention";
 import { DEFAULT_CLIENT, PROVIDER_KINDS, providerLabel } from "../features/clients";
 import { firstAppearance } from "./pane-entrance";
 import { draggedTab, insertionIsNoop, tabInsertion } from "../features/tab-drag";
+import { vMenuFit } from "../features/menu-fit";
 const { t } = useI18n();
 
 const props = defineProps<{
@@ -731,7 +732,7 @@ onBeforeUnmount(() => {
           <summary class="dock-action" :title="t('New session here')" :aria-label="t('New session here')">
             <Icon name="plus" :size="15" />
           </summary>
-          <div class="dock-menu-items">
+          <div v-menu-fit="'down'" class="dock-menu-items">
             <MenuFlyout :label="t(lastKind.title, lastKind.values)" @activate="createSession(lastKind.provider)">
               <template #icon
                 ><TabIcon

@@ -53,6 +53,7 @@ import {
 import { useI18n } from "../i18n";
 import { DEFAULT_CLIENT } from "../features/clients";
 import { reusablePane } from "../features/pane-context";
+import { vMenuFit } from "../features/menu-fit";
 import {
   SWIPE_EDGE_PX,
   SWIPE_LONG_PRESS_MS,
@@ -749,7 +750,7 @@ onBeforeUnmount(() => {
           >
             <Icon name="layout" :size="13" />
           </summary>
-          <div class="dock-layout-options">
+          <div v-menu-fit="'up'" class="dock-layout-options">
             <div class="dock-menu-label">{{ t("Layout presets") }}</div>
             <button
               type="button"

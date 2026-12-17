@@ -176,6 +176,7 @@ import { canReopenInTerminal, terminalReopen } from "./terminal-reopen";
 import { randomId } from "./random-id";
 import CopyButton from "./CopyButton.vue";
 import { copyText, preserveNativeContextMenu } from "./clipboard";
+import { revealItem } from "./menu-fit";
 
 const props = defineProps<{
   paneId?: string;
@@ -826,6 +827,8 @@ watch(
 );
 const mentionsOpen = computed(() => !!mentionTarget.value && mentionHits.value.length > 0);
 const mentionIndex = ref(0);
+/** The open command, file or reference list: the row the arrow keys are on stays in view. */
+const suggestionList = ref<HTMLElement>();
 watch(
   () => mentionHits.value.map(hit => hit.path).join("\u0000"),
   () => {
@@ -854,6 +857,10 @@ const hashOptions = computed(() =>
 );
 const hashOpen = computed(() => hashOptions.value.length > 0);
 const hashIndex = ref(0);
+watch([commandIndex, mentionIndex, hashIndex], async () => {
+  await nextTick();
+  if (suggestionList.value) revealItem(suggestionList.value, suggestionList.value.querySelector(".highlighted"));
+});
 watch(
   () => hashOptions.value.map(option => option.value).join("\u0000"),
   () => {
@@ -3591,7 +3598,13 @@ function keydown(event: KeyboardEvent) {
             </button>
           </div>
         </div>
-        <div v-if="mentionsOpen" class="chat-commands chat-mentions" role="listbox" :aria-label="t('Workspace files')">
+        <div
+          v-if="mentionsOpen"
+          ref="suggestionList"
+          class="chat-commands chat-mentions"
+          role="listbox"
+          :aria-label="t('Workspace files')"
+        >
           <button
             v-for="(hit, index) in mentionHits"
             :key="hit.path"
@@ -3607,6 +3620,7 @@ function keydown(event: KeyboardEvent) {
         </div>
         <div
           v-if="hashOpen"
+          ref="suggestionList"
           class="chat-commands chat-mentions chat-ref-picker"
           role="listbox"
           :aria-label="t('Reference a ticket or requirement')"
@@ -3630,7 +3644,13 @@ function keydown(event: KeyboardEvent) {
             ></button
           ><small>{{ t("Reference in this message · Enter or Tab to add · Esc to close") }}</small>
         </div>
-        <div v-if="commandsOpen" class="chat-commands" role="listbox" :aria-label="t('Native client commands')">
+        <div
+          v-if="commandsOpen"
+          ref="suggestionList"
+          class="chat-commands"
+          role="listbox"
+          :aria-label="t('Native client commands')"
+        >
           <button
             v-for="(command, index) in commandMatches"
             :key="command"

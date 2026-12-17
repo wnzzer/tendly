@@ -13,6 +13,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import Icon from "./Icon.vue";
+import { revealItem, SELECTED_ITEM } from "./menu-fit";
 
 // `@activate` arrives as this prop, so the row can tell whether it has an action of its own.
 // `value` is what the row is currently set to, shown before the arrow.
@@ -25,11 +26,12 @@ defineOptions({ inheritAttrs: false });
 const open = ref(false),
   trigger = ref<HTMLButtonElement>(),
   flyout = ref<HTMLElement>();
-const position = ref({ left: 0, top: 0 });
+const position = ref<{ left: number; top: number; maxHeight?: number }>({ left: 0, top: 0 });
 const style = computed(() => ({
   left: position.value.left + "px",
   top: position.value.top + "px",
   minWidth: props.width + "px",
+  ...(position.value.maxHeight === undefined ? {} : { maxHeight: position.value.maxHeight + "px" }),
 }));
 let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -42,10 +44,17 @@ async function show(focus: boolean) {
   }
   open.value = true;
   await nextTick();
-  // Kept on screen once its real height is known.
-  const box = flyout.value?.getBoundingClientRect();
-  if (box && box.bottom > window.innerHeight - 8)
-    position.value = { ...position.value, top: Math.max(4, window.innerHeight - 8 - box.height) };
+  // Kept on screen once its real height is known: moved up as far as it must,
+  // and never taller than the window, so a long list scrolls to its last row.
+  // On a phone it opens inline in the sheet, which scrolls instead.
+  const menu = flyout.value;
+  if (menu && getComputedStyle(menu).position === "fixed") {
+    const bottom = (window.visualViewport?.height ?? window.innerHeight) - 8;
+    const top = Math.max(8, Math.min(position.value.top, bottom - menu.scrollHeight));
+    position.value = { ...position.value, top, maxHeight: Math.max(0, bottom - top) };
+    await nextTick();
+    revealItem(menu, menu.querySelector(SELECTED_ITEM));
+  }
   if (focus) flyout.value?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
 }
 function keep() {
@@ -163,6 +172,8 @@ onBeforeUnmount(() => clearTimeout(timer));
 .menu-flyout {
   position: fixed;
   z-index: 71;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -214,6 +225,8 @@ onBeforeUnmount(() => clearTimeout(timer));
 @media (max-width: 760px) {
   .menu-flyout {
     position: static;
+    max-height: none !important;
+    overflow: visible;
     min-width: 0 !important;
     padding: 0 0 0 22px;
     border: 0;

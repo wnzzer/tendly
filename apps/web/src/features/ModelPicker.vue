@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ModelCatalog } from "@tendly/protocol";
 import Icon from "./Icon.vue";
 import { effortLabel } from "./reasoning-effort";
 import { useI18n } from "../i18n";
+import { revealItem, vMenuFit } from "./menu-fit";
 
 type ModelEntry = ModelCatalog["models"][number];
 const props = defineProps<{
@@ -23,6 +24,12 @@ const options = computed(() => {
   const term = query.value.trim().toLocaleLowerCase();
   if (!term) return unique;
   return unique.filter(entry => `${entry.id} ${entry.name}`.toLocaleLowerCase().includes(term));
+});
+const menu = ref<HTMLElement>();
+// The row the arrow keys are on stays in view, however far down the list it is.
+watch(activeIndex, async index => {
+  await nextTick();
+  if (menu.value) revealItem(menu.value, menu.value.querySelectorAll("[role=option]")[index]);
 });
 function sync(value: string) {
   query.value = value;
@@ -95,7 +102,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onOutside));
         <Icon name="chevron" :size="13" />
       </button>
     </div>
-    <div v-if="open" id="model-picker-options" class="model-picker-menu" role="listbox">
+    <div v-if="open" id="model-picker-options" ref="menu" v-menu-fit="'down'" class="model-picker-menu" role="listbox">
       <button
         v-for="(entry, index) in options"
         :key="entry.id"

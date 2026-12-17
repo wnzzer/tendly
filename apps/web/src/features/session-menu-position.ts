@@ -1,4 +1,5 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from "vue";
+import { fitMenu } from "./menu-fit";
 
 interface MenuRect {
   left: number;
@@ -17,12 +18,14 @@ export function sessionMenuPosition(
   const maxWidth = Math.max(0, viewport.width - inset * 2);
   const width = Math.min(panel.width, maxWidth);
   const left = Math.max(inset, Math.min(anchor.right - width, viewport.width - width - inset));
-  const below = anchor.bottom + 5;
-  const top =
-    below + panel.height <= viewport.height - inset || anchor.top < panel.height + inset
-      ? below
-      : Math.max(inset, anchor.top - panel.height - 5);
-  return { left, top, maxWidth, maxHeight: Math.max(0, viewport.height - top - inset) };
+  // Below the tab while it fits there, else on whichever side has more room;
+  // never taller than that room, so a long menu scrolls to its last item.
+  const { side, maxHeight } = fitMenu(anchor, { top: 0, bottom: viewport.height }, panel.height, "down", {
+    gap: 5,
+    inset,
+  });
+  const top = side === "down" ? anchor.bottom + 5 : Math.max(inset, anchor.top - 5 - Math.min(panel.height, maxHeight));
+  return { left, top, maxWidth, maxHeight };
 }
 
 /** A style is written only when it says something new: each write re-renders
