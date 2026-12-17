@@ -267,6 +267,8 @@ const TOKENS_EVERY = 12_000;
 let tokensAt = 0;
 let tokensRevision = 0;
 const ticketTokens = ref<Record<string, TicketTokens>>({});
+/** The request (by `refreshRevision`) whose requirement list came last; older and other brains' never land. */
+const listedRevision = ref(0);
 async function refresh() {
   const brain = props.brainSessionId;
   if (!brain) return;
@@ -275,6 +277,7 @@ async function refresh() {
     const next = await listRequirements(brain, true);
     if (revision !== refreshRevision) return;
     takeViews(next);
+    listedRevision.value = revision;
     void loadFullViews();
     loadError.value = "";
     // Token sums read each worker's whole history, so they are asked for less often than the ledger moves.
@@ -1193,11 +1196,13 @@ useRequirementNotice(
       drawerOpen.value = true;
       showDetail(id, ticket);
     },
-    brainChanged: () => (detailId.value = undefined),
+    hide: () => (detailId.value = undefined),
     // After the mount settles: the canvas that holds the pane may not be bound yet.
     taken: () => void nextTick(() => emit("requirementTaken")),
     rendered: () => selected.value?.requirement.id,
     asked: () => detailId.value,
+    requested: () => refreshRevision,
+    listed: () => listedRevision.value,
   },
 );
 /**
