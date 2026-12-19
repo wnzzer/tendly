@@ -19,6 +19,7 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         endpoint_id: None,
         model: None,
         effort: None,
+        codex_fast: false,
         workspace_id: workspace,
         isolated: true,
         base: None,
@@ -1158,6 +1159,8 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
             connection = store.connection.into_inner().unwrap();
             for (table, column) in [
                 ("sessions", "stop_reason"),
+                ("sessions", "codex_fast"),
+                ("tickets", "codex_fast"),
                 ("tickets", "risk"),
                 ("tickets", "forced"),
                 ("workspaces", "sensitive_paths"),
@@ -1208,7 +1211,7 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
             schema = Some(now);
         }
     }
-    assert_eq!(crate::migrations::SCHEMA_VERSION, 48);
+    assert_eq!(crate::migrations::SCHEMA_VERSION, 49);
 }
 
 /// A 0.1.152 (version 45) database upgrades cleanly through 0046, 0047
@@ -1300,7 +1303,7 @@ fn upgrades_from_45_to_48_and_handles_old_47_context_cap_idempotently() {
                 connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                48
+                crate::migrations::SCHEMA_VERSION
             );
             let now: Vec<String> = connection
                 .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
@@ -1414,4 +1417,36 @@ fn a_message_keeps_the_snapshot_of_what_it_references() {
         sent["mentions"][1]["ref"],
         serde_json::json!(requirement_ref)
     );
+}
+
+#[test]
+fn codex_fast_survives_reopen_and_follows_only_the_current_worker() {
+    let path = std::env::temp_dir().join(format!("speed-{}.db", Uuid::new_v4()));
+    let store = Store::open(&path).unwrap();
+    let (_, _, mut ticket, worker) = brain_fixture(&store, "A");
+    let (_, _, other, second) = brain_fixture(&store, "B");
+    ticket.codex_fast = true;
+    store.update_ticket(&ticket).unwrap();
+    let chat = store
+        .create_session(ticket.workspace_id, ProviderKind::Codex, "Chat")
+        .unwrap();
+    store.set_codex_fast(chat.id, true).unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert!(store.codex_fast(worker.id).unwrap());
+    assert!(store.codex_fast(chat.id).unwrap());
+    assert!(!store.codex_fast(second.id).unwrap());
+    assert!(!store.ticket(other.id).unwrap().unwrap().codex_fast);
+    store.set_codex_fast(worker.id, false).unwrap();
+    assert!(!store.ticket(ticket.id).unwrap().unwrap().codex_fast);
+    let replacement = store
+        .create_session(ticket.workspace_id, ProviderKind::Codex, "Replacement")
+        .unwrap();
+    ticket.session_id = Some(replacement.id);
+    store.update_ticket(&ticket).unwrap();
+    store.set_codex_fast(worker.id, false).unwrap();
+    assert!(store.codex_fast(replacement.id).unwrap());
+    assert!(store.codex_fast(chat.id).unwrap());
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }

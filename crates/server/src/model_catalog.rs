@@ -20,6 +20,8 @@ pub struct ModelEntry {
     pub efforts: Vec<String>,
     #[serde(skip)]
     pub reports_efforts: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub codex_fast: bool,
     /// The model this configuration resolves to when none is named. Reported so
     /// a session that has not started can offer that model's levels rather than
     /// guessing from the first row, or offering none at all.
@@ -119,6 +121,15 @@ pub fn list_url(profile: &EndpointProfile) -> Result<Url, ApiError> {
     url.set_path(&format!("{path}{suffix}"));
     Ok(url)
 }
+/// An explicit Fast tier on this endpoint, never inferred from a model name.
+pub(crate) fn offers_fast(row: &Value) -> bool {
+    row["serviceTiers"].as_array().is_some_and(|tiers| {
+        tiers
+            .iter()
+            .any(|tier| tier["id"] == "priority" && tier["name"] == "Fast")
+    })
+}
+
 pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCatalog, ApiError> {
     let rows = value
         .get("data")
@@ -177,6 +188,7 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
             id: id.into(),
             name: name.into(),
             efforts,
+            codex_fast: offers_fast(row),
             reports_efforts: row
                 .get("supportedReasoningEfforts")
                 .is_some_and(Value::is_array),
@@ -718,6 +730,7 @@ pub(crate) fn parse_claude_models(value: Value) -> Result<ModelCatalog, ApiError
             name: name.into(),
             efforts,
             reports_efforts: true,
+            codex_fast: false,
             // Codex marks the row its configuration resolves to; a catalog that
             // marks none leaves the field false rather than electing one.
             is_default: row

@@ -841,6 +841,7 @@ async fn start(
             ticket.endpoint_id = Some(profile.id);
             ticket.model = None;
             ticket.effort = None;
+            ticket.codex_fast = false;
         }
         ticket.stage = TicketStage::Running;
         ticket.updated_at = Utc::now();

@@ -84,6 +84,7 @@ pub fn tool_definition() -> Value {
             "providers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) }, "description": "Allowed clients including the primary; also filters explicit fallback endpoints." },
             "model": { "type": "string", "description": "A model from tendly_list endpoints; omit to use the endpoint configuration." },
             "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
+            "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard." },
             "isolated": { "type": "boolean", "description": "A worktree and branch of its own. Default true for code." },
             "base": { "type": "string", "description": "Isolated ticket starting Git ref, such as origin/test, a local branch or a tag. Fetches before resolving. Omit to use the workspace's current branch." },
             "push_to": { "type": "array", "items": { "type": "string" }, "description": "What this isolated worker may push to origin. A short branch name (an existing branch, fast-forward only), or refs/tags/<name> to create that one new tag (it must not exist on origin yet; a tag is never moved or deleted; no wildcards). A tag push is publishing, so it makes the ticket R3. Default empty. Never use force, force-with-lease or delete." },
@@ -124,6 +125,7 @@ pub fn tool_definition() -> Value {
                 "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
                 "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
+            "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard." },
                 "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces. Set fallback_endpoints to null to restore inference or providers to [] to remove the client restriction. Set model or effort to an empty string to use the endpoint setting, base to an empty string to clear it, and push_to to [] to revoke pushes." }
             },
             "required": ["action"],
@@ -158,6 +160,7 @@ enum Call {
         endpoint_id: Option<Uuid>,
         model: Option<String>,
         effort: Option<String>,
+        codex_fast: Option<bool>,
     },
     AdoptReport {
         ticket_id: TicketId,
@@ -218,6 +221,7 @@ struct TicketInput {
     providers: Option<Vec<ProviderKind>>,
     model: Option<String>,
     effort: Option<String>,
+    codex_fast: Option<bool>,
     isolated: Option<bool>,
     base: Option<String>,
     push_to: Option<Vec<String>>,
@@ -246,6 +250,7 @@ struct Changes {
     providers: Option<Vec<ProviderKind>>,
     model: Option<String>,
     effort: Option<String>,
+    codex_fast: Option<bool>,
     isolated: Option<bool>,
     base: Option<String>,
     push_to: Option<Vec<String>>,
@@ -849,8 +854,16 @@ async fn new_ticket(
             providers: input.providers,
             ..Default::default()
         },
-        model,
+        model: model.clone(),
         effort,
+        codex_fast: crate::ticket_models::speed(
+            state,
+            &profile,
+            model.as_deref(),
+            input.codex_fast,
+            false,
+        )
+        .await?,
         workspace_id: workspace,
         isolated,
         base,
@@ -1995,6 +2008,7 @@ async fn brain_call(
         endpoint_id,
         model,
         effort,
+        codex_fast,
     } = call
     {
         let to = RestartInput {
@@ -2002,6 +2016,7 @@ async fn brain_call(
             endpoint_id,
             model,
             effort,
+            codex_fast,
         };
         let ticket = ticket_record(state, ticket_id).await?;
         owned(state, brain, ticket.requirement_id).await?;
@@ -2325,7 +2340,11 @@ async fn update(
     if routing_changed || executor_changed {
         validate_routing(state, &ticket).await?;
     }
-    if executor_changed || changes.model.is_some() || changes.effort.is_some() {
+    if executor_changed
+        || changes.model.is_some()
+        || changes.effort.is_some()
+        || changes.codex_fast.is_some()
+    {
         if executor_changed || changes.model.is_some() {
             ticket.model = crate::app::optional(changes.model);
         }
@@ -2351,6 +2370,14 @@ async fn update(
             &profile,
             ticket.model.as_deref(),
             ticket.effort.as_deref(),
+        )
+        .await?;
+        ticket.codex_fast = crate::ticket_models::speed(
+            state,
+            &profile,
+            ticket.model.as_deref(),
+            changes.codex_fast,
+            !executor_changed && ticket.codex_fast,
         )
         .await?;
     }
@@ -3133,6 +3160,7 @@ struct ExecutorInput {
     endpoint_id: Option<Uuid>,
     model: Option<String>,
     effort: Option<String>,
+    codex_fast: Option<bool>,
 }
 
 /// Change the endpoint or its model and depth overrides before dispatch.
@@ -3172,6 +3200,14 @@ async fn set_executor(
         ticket.effort.as_deref(),
     )
     .await?;
+    ticket.codex_fast = crate::ticket_models::speed(
+        &state,
+        &profile,
+        ticket.model.as_deref(),
+        input.codex_fast,
+        !changed && ticket.codex_fast,
+    )
+    .await?;
     ticket.provider = provider;
     ticket.endpoint_id = input.endpoint_id;
     ticket.updated_at = chrono::Utc::now();
@@ -3194,6 +3230,7 @@ pub(crate) struct RestartInput {
     #[serde(default)]
     model: Option<String>,
     effort: Option<String>,
+    codex_fast: Option<bool>,
 }
 
 /// Tickets being restarted now: one restart of a ticket at a time.
@@ -3234,6 +3271,7 @@ pub(crate) async fn resume_restart(
             endpoint_id: ticket.endpoint_id,
             model: ticket.model.clone(),
             effort: ticket.effort.clone(),
+            codex_fast: None,
         },
         "scheduler",
         RestartMode::Queued,
@@ -3296,6 +3334,7 @@ pub(crate) async fn check_restart(
             endpoint_id: current.endpoint_id,
             model: current.model.clone(),
             effort: current.effort.clone(),
+            codex_fast: None,
         }
     } else {
         let limits = crate::scheduler::settings(state);
@@ -3312,6 +3351,7 @@ pub(crate) async fn check_restart(
             endpoint_id: Some(profile.id),
             model: None,
             effort: None,
+            codex_fast: None,
         }
     };
     restart(
@@ -3340,6 +3380,7 @@ pub(crate) async fn automatic_restart(
             endpoint_id: Some(profile.id),
             model: None,
             effort: None,
+            codex_fast: None,
         },
         "automatic",
         RestartMode::Automatic {
@@ -3434,6 +3475,14 @@ async fn restart(
     }
     let effort = crate::app::optional(to.effort);
     crate::ticket_models::validate(state, &profile, model.as_deref(), effort.as_deref()).await?;
+    let codex_fast = crate::ticket_models::speed(
+        state,
+        &profile,
+        model.as_deref(),
+        to.codex_fast,
+        ticket.endpoint_id == Some(endpoint) && ticket.codex_fast,
+    )
+    .await?;
     let launch_effort =
         crate::ticket_models::launch_effort(state, &profile, model.as_deref(), effort.clone())
             .await;
@@ -3472,6 +3521,7 @@ async fn restart(
         current.endpoint_id = Some(endpoint);
         current.model = model;
         current.effort = effort;
+        current.codex_fast = codex_fast;
         current.stall = None;
         let queued = save_ticket(state, current).await?;
         crate::scheduler::wake();
@@ -3595,6 +3645,7 @@ async fn restart(
             current.endpoint_id = Some(endpoint);
             current.model = model;
             current.effort = effort;
+            current.codex_fast = codex_fast;
             current.stall = None;
             save_ticket(state, current).await?;
             Ok(())

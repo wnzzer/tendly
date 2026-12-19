@@ -358,6 +358,7 @@ pub(super) async fn follow_up(state: &AppState, ticket: &Ticket) -> Result<(), A
     let new_id = Uuid::new_v4();
     let mut draft = ticket.clone();
     draft.id = new_id;
+    draft.codex_fast = false;
     draft.key = format!("FIX-{}", &new_id.simple().to_string()[..8]);
     draft.title = format!("Follow-up fix: {}", ticket.title);
     let issues = evidence

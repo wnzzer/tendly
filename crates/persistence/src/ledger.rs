@@ -9,7 +9,7 @@ use tendly_domain::{
 
 const REQUIREMENT_COLUMNS: &str =
     "id,brain_session_id,title,goal,priority,status,acceptance,created_at,updated_at";
-const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,risk,forced,stall_recoveries,routing,integration";
+const TICKET_COLUMNS: &str = "id,requirement_id,key,title,task,deliverable,stage,provider,endpoint_id,model,workspace_id,isolated,scope,depends_on,acceptance,session_id,created_by,created_at,updated_at,stall,restarts,base,push_to,effort,review_base,review,kind,follow_up_to,risk,forced,stall_recoveries,routing,integration,codex_fast";
 
 /// A value stored as its serde name: `"draft"`, not `"\"draft\""`.
 fn name<T: serde::Serialize>(value: &T) -> String {
@@ -63,6 +63,7 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         endpoint_id: row.get::<_, Option<String>>(8)?.map(uuid).transpose()?,
         model: row.get(9)?,
         effort: row.get(23)?,
+        codex_fast: row.get(33)?,
         review_base: row.get(24)?,
         review: row.get(25)?,
         integration: row.get::<_, i64>(32)? != 0,
@@ -118,7 +119,7 @@ fn conditions_before(connection: &Connection, target: &Ref) -> Result<Vec<Accept
 
 fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)"),
+        &format!("INSERT INTO tickets ({TICKET_COLUMNS},position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)"),
         params![
             ticket.id.to_string(),
             ticket.requirement_id.to_string(),
@@ -153,6 +154,7 @@ fn insert_ticket(connection: &Connection, ticket: &Ticket, position: i64) -> Res
             json(&ticket.stall_recoveries),
             json(&ticket.routing),
             ticket.integration as i64,
+            ticket.codex_fast,
             position,
         ],
     )?;
@@ -441,7 +443,7 @@ impl Store {
                     ELSE delivery_report_id END,
                 review_report_confirmed=CASE
                     WHEN stage='review' AND ?5='review' THEN review_report_confirmed OR ?23
-                    ELSE 0 END, routing=?27, integration=?28
+                    ELSE 0 END, routing=?27, integration=?28, codex_fast=?29
              WHERE id=?1",
             params![
                 ticket.id.to_string(),
@@ -472,6 +474,7 @@ impl Store {
                 ticket.forced.as_ref().map(json),
                 json(&ticket.routing),
                 ticket.integration as i64,
+            ticket.codex_fast,
             ],
         )?;
         if updated == 0 {

@@ -648,6 +648,7 @@ async fn a_host_configuration_endpoint_is_paused_and_configured_without_touching
                 name: "Sonnet".into(),
                 efforts: Vec::new(),
                 reports_efforts: false,
+                codex_fast: false,
                 is_default: true,
                 context_window: None,
                 published_context: None,

@@ -8,6 +8,7 @@ use tendly_domain::{EndpointProfile, ProviderKind};
 pub(crate) struct Choice {
     id: String,
     name: String,
+    codex_fast: bool,
     efforts: Vec<String>,
 }
 
@@ -32,6 +33,14 @@ impl Options {
                         .any(|model| model.efforts.iter().any(|effort| effort == level))
             })
             .collect()
+    }
+
+    pub(crate) fn supports_fast(&self, model: Option<&str>) -> bool {
+        model.or(self.default_model.as_deref()).is_some_and(|id| {
+            self.models
+                .iter()
+                .any(|choice| choice.id == id && choice.codex_fast)
+        })
     }
 
     fn efforts_for(&self, model: Option<&str>) -> &[String] {
@@ -94,6 +103,8 @@ pub(crate) async fn options(state: &AppState, profile: &EndpointProfile) -> Opti
         .map(|id| {
             let entry = entries.iter().find(|entry| entry.id == id);
             Choice {
+                codex_fast: profile.provider == ProviderKind::Codex
+                    && entry.is_some_and(|e| e.codex_fast),
                 name: entry.map_or_else(|| id.clone(), |entry| entry.name.clone()),
                 efforts: entry
                     .filter(|entry| entry.reports_efforts)
@@ -162,4 +173,24 @@ pub(crate) async fn launch_effort(
     let effort = effort?;
     // An empty ladder means this model has no reasoning control.
     (!options(state, profile).await.efforts_for(model).is_empty()).then_some(effort)
+}
+
+/// Validate new requests against this endpoint. A same-endpoint restart
+/// retains the choice and the new client checks it again before dispatch.
+pub(crate) async fn speed(
+    state: &AppState,
+    profile: &EndpointProfile,
+    model: Option<&str>,
+    requested: Option<bool>,
+    previous: bool,
+) -> Result<bool, ApiError> {
+    if requested == Some(true)
+        && (profile.provider != ProviderKind::Codex
+            || !options(state, profile).await.supports_fast(model))
+    {
+        return Err(ApiError::bad(
+            "This endpoint and model do not advertise Codex Fast. Choose Standard.",
+        ));
+    }
+    Ok(requested.unwrap_or(previous))
 }

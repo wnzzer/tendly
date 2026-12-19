@@ -423,6 +423,9 @@ pub struct Ticket {
     pub routing: TicketRouting,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Requested Codex speed, independently of reasoning effort.
+    #[serde(default)]
+    pub codex_fast: bool,
     pub workspace_id: WorkspaceId,
     /// A worktree and branch of its own.
     pub isolated: bool,

@@ -188,6 +188,30 @@ pub enum MessageSubmission {
 }
 
 impl Store {
+    /// Only the currently linked worker shares the ticket's setting. Old
+    /// workers, reviewers and successor chats cannot write through to it.
+    pub fn codex_fast(&self, id: SessionId) -> Result<bool> {
+        self.connection.lock().expect("sqlite lock").query_row(
+            "SELECT COALESCE((SELECT codex_fast FROM tickets WHERE session_id=?1 AND stage!='queued'),codex_fast)
+             FROM sessions WHERE id=?1", [id.to_string()], |row| row.get(0))
+    }
+
+    pub fn set_codex_fast(&self, id: SessionId, fast: bool) -> Result<()> {
+        let mut conn = self.connection.lock().expect("sqlite lock");
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "UPDATE tickets SET codex_fast=?2 WHERE session_id=?1 AND stage!='queued'",
+            params![id.to_string(), fast],
+        )? == 0
+        {
+            tx.execute(
+                "UPDATE sessions SET codex_fast=?2 WHERE id=?1",
+                params![id.to_string(), fast],
+            )?;
+        }
+        tx.commit()
+    }
+
     pub fn set_interaction_mode(&self, id: SessionId, mode: InteractionMode) -> Result<bool> {
         Ok(self.connection.lock().expect("sqlite lock").execute(
             "UPDATE sessions SET interaction_mode=?1,updated_at=?2 WHERE id=?3 AND status IN ('stopped','failed') AND (provider!='terminal' OR ?1='pty')",
@@ -240,7 +264,7 @@ impl Store {
             return Ok(false);
         }
         let changed = tx.execute(
-            "UPDATE sessions SET provider=?1,endpoint_profile_id=?2,endpoint_snapshot=?3,
+            "UPDATE sessions SET codex_fast=0,provider=?1,endpoint_profile_id=?2,endpoint_snapshot=?3,
              environment=?4,provider_session_id=NULL,native_source_id=NULL,native_config_dir=NULL,
              resume_source_id=NULL,resume_configuration_revision=NULL,configuration_revision=configuration_revision+1,
              status='stopped',error=NULL,stop_reason=NULL,updated_at=?5
@@ -370,6 +394,16 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(conversion_error)?;
+        if profile_id != session.endpoint_profile_id {
+            tx.execute(
+                "UPDATE sessions SET codex_fast=0 WHERE id=?1",
+                [id.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE tickets SET codex_fast=0 WHERE session_id=?1 AND stage!='queued'",
+                [id.to_string()],
+            )?;
+        }
         tx.execute("UPDATE sessions SET endpoint_profile_id=?1,endpoint_snapshot=?2,environment=?3,provider_session_id=NULL,native_source_id=NULL,native_config_dir=NULL,resume_source_id=NULL,resume_configuration_revision=NULL,configuration_revision=configuration_revision+1,updated_at=?4,error=NULL WHERE id=?5",
             params![profile_id.map(|v|v.to_string()),encoded,serde_json::to_string(&environment).map_err(conversion_error)?,Utc::now().to_rfc3339(),id.to_string()])?;
         append(
