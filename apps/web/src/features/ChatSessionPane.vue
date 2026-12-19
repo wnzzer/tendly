@@ -5941,6 +5941,12 @@ function keydown(event: KeyboardEvent) {
     padding: 3px 3px 10px;
   }
 
+  /* A wrapped native hint can scroll inside an empty two-row field when
+     the wheel crosses it. Fit the hint, leaving draft sizing and scrolling alone. */
+  .chat-composer > textarea:placeholder-shown {
+    field-sizing: content;
+  }
+
   .chat-endpoint {
     max-width: 52%;
   }

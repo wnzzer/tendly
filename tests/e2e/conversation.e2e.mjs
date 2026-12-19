@@ -538,6 +538,26 @@ test('two pages on one session see each other\'s messages, answers and interrupt
   assert.deepEqual(browser.errors.filter(error => error !== '409 PUT /api/canvas/layout'), []);
 });
 
+test('a wrapped placeholder stays in view under the wheel and long drafts still scroll', async () => {
+  const { page, input, pane } = await open('claude_code');
+  // A narrow desktop split, with enough wrapping to exceed the default two rows.
+  await pane.locator('.chat-pane').evaluate(el => { el.style.maxWidth = '240px'; });
+  await input.evaluate(el => { el.style.width = '100px'; });
+  await input.focus();
+  await input.hover();
+  await page.mouse.wheel(0, 160);
+  await page.waitForTimeout(200);
+  assert.equal(await input.evaluate(el => el.scrollTop), 0);
+  assert.ok(await input.evaluate(el => el.scrollHeight <= el.clientHeight + 1));
+  const draft = 'line\n'.repeat(32);
+  await input.fill(draft);
+  await input.evaluate(el => { el.scrollTop = 0; });
+  await input.hover();
+  await page.mouse.wheel(0, 160);
+  await until(() => input.evaluate(el => el.scrollTop > 0), 3000, 'draft to scroll');
+  assert.equal(await input.inputValue(), draft);
+});
+
 // ---- Bugs found while writing this file. Each fails today. ----
 
 // Regression (found by the exploratory run): wheel-scrolling up during a streamed reply snaps back to the bottom (virtualizer scrollToIndex reconcile)
