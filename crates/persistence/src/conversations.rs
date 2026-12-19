@@ -1044,7 +1044,8 @@ pub(super) fn append(
         && let Some(title) = event["text"].as_str().and_then(derived_title)
     {
         tx.execute(
-            "UPDATE sessions SET title=?1,title_source='derived' WHERE id=?2 AND title_source='auto'",
+            "UPDATE sessions SET title=?1,title_source='derived' WHERE id=?2 AND title_source='auto'
+             AND NOT EXISTS (SELECT 1 FROM session_roles WHERE session_id=?2 AND role='brain')",
             params![title, id.to_string()],
         )?;
     }

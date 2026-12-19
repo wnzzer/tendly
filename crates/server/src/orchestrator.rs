@@ -5796,9 +5796,6 @@ pub(crate) async fn new_brain(
     if let Some(model) = model {
         create["model"] = json!(model);
     }
-    if let Some(source) = handoff_source {
-        create["handoff_source_id"] = json!(source);
-    }
     let create: crate::CreateSession =
         serde_json::from_value(create).map_err(|error| ApiError::bad(error.to_string()))?;
     let directory = state
@@ -5817,8 +5814,15 @@ pub(crate) async fn new_brain(
         crate::create_session(State(state.clone()), Path(backing.id), Json(create)).await?;
     let id = session.id;
     db(state, move |store| {
-        store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))
+        // Copied messages must see the role too: the first prompt names
+        // ordinary chats, but a brain keeps its chosen or default name.
+        store.set_session_role(id, Some(tendly_domain::AgentRole::Brain))?;
+        if let Some(source) = handoff_source {
+            store.carry_conversation(source, id)?;
+        }
+        store
+            .get_session(id)?
+            .ok_or(tendly_persistence::DbError::QueryReturnedNoRows)
     })
-    .await?;
-    Ok(session)
+    .await
 }

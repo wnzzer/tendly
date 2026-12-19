@@ -3133,7 +3133,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Failed to read selected file.": "读取所选文件失败。",
   "Terminal copied text": "终端已复制文本",
   "Tap Copy to place it on your clipboard": "点击「复制」写入系统剪贴板",
-  "Super agent": "超级 agent",
+  "Super agent": "超级 Agent",
   "Could not start": "起不来",
   "Asks you": "问你",
   "Waits for approval": "等你审批",

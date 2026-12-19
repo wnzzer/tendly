@@ -441,3 +441,39 @@ async fn the_brain_asks_to_hand_itself_off_and_the_person_confirms() {
         .unwrap();
     assert_eq!(requirement_ids(&f, successor), vec![requirement]);
 }
+
+#[tokio::test]
+async fn brain_names_survive_prompts_and_copied_history() {
+    let f = super::conversation_tests::chat_fixture();
+    let (status, created) = call(
+        f.app(),
+        "POST",
+        "/api/orchestrator/brains",
+        json!({"provider":"codex","endpoint_profile_id":f.endpoint("codex")}),
+    )
+    .await;
+    assert!(status.is_success(), "{created}");
+    let brain: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+    let name = || f.state.store.get_session(brain).unwrap().unwrap().title;
+    assert_eq!(name(), "Super agent");
+    say(
+        &f,
+        brain,
+        "A long opening request which should never become a coordinator's name",
+    )
+    .await;
+    wait_idle(&f, brain).await;
+    assert_eq!(name(), "Super agent");
+    f.state
+        .store
+        .update_session_title(brain, "My team")
+        .unwrap();
+    say(&f, brain, "Another request").await;
+    wait_idle(&f, brain).await;
+    assert_eq!(name(), "My team");
+    let (status, result) = hand_off(&f, brain).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["session"]["title"], "My team");
+    assert_eq!(name(), "My team");
+    f.state.chats.shutdown().await;
+}
