@@ -1277,3 +1277,23 @@ test("a frame of events applied at once matches applying them one by one", () =>
   assert.equal(held.length, 2);
   assert.equal(held[1].text, "Hel");
 });
+
+test("a brain round trip retains signed replies and clears the old context meter and permission", () => {
+  const reply = (provider, text) => ({ type: "message", role: "assistant", id: "1", provider, text });
+  const boundary = id => ({ type: "configuration", id, text: "Switched" });
+  const view = conversationView([
+    reply("codex", "first"),
+    boundary("to-claude"),
+    { type: "settings", permission_mode: "danger" },
+    { type: "usage", context_tokens: 1200 },
+    reply("claude_code", "second"),
+    boundary("to-codex"),
+    reply("codex", "third"),
+  ]);
+  assert.deepEqual(
+    view.items.filter(item => item.type === "message").map(item => item.provider),
+    ["codex", "claude_code", "codex"],
+  );
+  assert.deepEqual(view.usage, {});
+  assert.equal(view.permissionMode, undefined);
+});

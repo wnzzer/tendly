@@ -3487,6 +3487,17 @@ export const zhCN: Readonly<Record<string, string>> = {
     "未完成的需求、工单和收件箱已转给新的超级 agent。这段对话原样保留。",
   "Open the new super agent": "打开新的超级 agent",
   "Hands off to {provider} when this turn ends": "这一轮结束后交接给 {provider}",
+  "Keep this chat, its tickets and inbox.": "保留当前聊天、工单和收件箱。",
+  "Switch to {provider} after this turn": "本轮结束后切换到 {provider}",
+  "Cancel switch": "取消切换",
+  "Switch this chat to {provider} · {endpoint}?": "在当前聊天切换到 {provider} · {endpoint}？",
+  "The new client gets recent messages and open work after this turn. Tickets and the inbox stay here. Tool output and permissions are left behind.":
+    "当前轮次结束后，新客户端会收到近期对话和未完成工作摘要。工单和收件箱保留在这里，工具输出和权限不会带过去。",
+  "Switch after this turn": "本轮结束后切换",
+  "Switch in this chat": "在当前聊天切换",
+  "Hand off to a new super agent…": "新建超级 Agent 并交接…",
+  "The super agent switched in this chat. The new client receives recent messages and open work without earlier tool calls or permissions.":
+    "已在当前聊天切换。新客户端接收近期对话和未完成工作，不沿用先前的工具调用和权限。",
   "Cancel handoff": "取消交接",
   "The endpoint's own depth": "端点自身的深度",
   "Memory…": "记忆…",

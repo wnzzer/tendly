@@ -28,8 +28,9 @@ const props = defineProps<{
   /** How the session's endpoint is named, for one no longer in the list. */
   name: string;
   handoffs: HandoffChoice[];
-  /** A super agent: another client means handing it off to a new super agent. */
+  /** A super agent can switch here or explicitly hand off to a new one. */
   inPlace?: boolean;
+  newBrainOnly?: boolean;
   /** The phone's card layout, rather than the chip's menu. */
   card?: boolean;
   preview?: boolean;
@@ -91,13 +92,15 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
     ><button v-if="unlisted" type="button" class="selected" disabled>{{ name }}</button
     ><template v-if="handoffs.length"
       ><p class="chat-menu-section">
-        {{ t(inPlace ? "Hand off to another client…" : "Switch to another client")
+        {{ t(newBrainOnly ? "Hand off to a new super agent…" : "Switch to another client")
         }}<small>{{
           inPlace
-            ? t(
-                "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.",
-              )
-            : t("Opens a new session with this conversation in its message box; this one stays as it is.")
+            ? t("Keep this chat, its tickets and inbox.")
+            : newBrainOnly
+              ? t(
+                  "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.",
+                )
+              : t("Opens a new session with this conversation in its message box; this one stays as it is.")
         }}</small>
       </p>
       <button
@@ -153,17 +156,19 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
     <details v-if="handoffs.length" class="chat-card-handoff">
       <summary>
         <Icon name="sync" :size="14" /><span>{{
-          t(inPlace ? "Hand off to another client…" : "Switch to another client")
+          t(newBrainOnly ? "Hand off to a new super agent…" : "Switch to another client")
         }}</span
         ><Icon name="chevron" :size="12" class="chat-card-handoff-caret" />
       </summary>
       <p>
         {{
           inPlace
-            ? t(
-                "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.",
-              )
-            : t("Opens a new session with this conversation in its message box; this one stays as it is.")
+            ? t("Keep this chat, its tickets and inbox.")
+            : newBrainOnly
+              ? t(
+                  "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.",
+                )
+              : t("Opens a new session with this conversation in its message box; this one stays as it is.")
         }}
       </p>
       <nav>

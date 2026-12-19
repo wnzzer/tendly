@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   canHandOff,
   cancelBrainHandoff,
+  cancelBrainSwitch,
+  switchBrain,
   handBrainOff,
   handedOffTo,
   handoffBody,
@@ -48,11 +50,15 @@ test("the conversation's last handed-off event names the successor", () => {
   );
 });
 
-test("the chip menu says hand off for a super agent, and the pane shows the banner and the link", () => {
+test("the endpoint menu offers an in-place switch and explicitly labels the separate new brain", () => {
   const menu = markupOf(new URL("./ChatEndpointChoices.vue", import.meta.url));
-  assert.ok(menu.includes(`inPlace ? "Hand off to another client…" : "Switch to another client"`));
+  assert.ok(menu.includes(`newBrainOnly ? "Hand off to a new super agent…" : "Switch to another client"`));
   const pane = markupOf(new URL("./ChatSessionPane.vue", import.meta.url));
   for (const needle of [
+    "switchTarget && orchestrator",
+    "confirmSwitch",
+    "cancelPendingSwitch",
+    "brainHandoff?.switch_pending",
     "brainHandoff?.handed_off_to",
     "brainHandoff?.pending",
     "openSuccessor",
@@ -61,7 +67,10 @@ test("the chip menu says hand off for a super agent, and the pane shows the bann
   ])
     assert.ok(pane.includes(needle), needle);
   for (const key of [
-    "Hand off to another client…",
+    "Switch in this chat",
+    "Switch after this turn",
+    "Cancel switch",
+    "Hand off to a new super agent…",
     "Starts a new super agent there that takes over the open work and inbox; this one stops, marked handed off.",
     "Hand this super agent off to {provider}?",
     "A new super agent on {provider} · {endpoint} takes over the open requirements, tickets and inbox, with the recent conversation. This one stops, marked handed off; a turn in progress is finished first.",
@@ -73,7 +82,8 @@ test("the chip menu says hand off for a super agent, and the pane shows the bann
     "Cancel handoff",
   ])
     assert.ok(zhCN[key], key);
-  assert.equal(zhCN["Hand off to another client…"], "转到其他客户端…");
+  assert.equal(zhCN["Super agent"], "超级 Agent");
+  assert.equal(zhCN["Hand off to a new super agent…"], "新建超级 Agent 并交接…");
 });
 
 let calls, previousFetch;
@@ -104,4 +114,25 @@ test("the pane hands off, reads and cancels on the brain's routes", async () => 
     ],
   );
   assert.deepEqual(JSON.parse(calls[0].body), { provider: "gemini", endpoint_profile_id: "e 1" });
+});
+
+test("switch confirms the viewed revision, never creates a session and cancels independently", async () => {
+  const choice = { provider: "claude_code", profileId: "endpoint", name: "Claude", note: "" };
+  assert.equal(canHandOff({ switch_pending: choice }), false);
+  await switchBrain({ id: "brain 1", configuration_revision: 7 }, choice);
+  await cancelBrainSwitch("brain 1");
+  assert.deepEqual(
+    calls.map(call => [call.method, new URL(call.url, "http://x").pathname]),
+    [
+      ["POST", "/api/orchestrator/brains/brain%201/switch"],
+      ["DELETE", "/api/orchestrator/brains/brain%201/switch"],
+    ],
+  );
+  assert.deepEqual(JSON.parse(calls[0].body), {
+    provider: "claude_code",
+    endpoint_profile_id: "endpoint",
+    configuration_revision: 7,
+    confirmed: true,
+  });
+  assert.throws(() => switchBrain({ id: "brain" }, { ...choice, profileId: null }));
 });

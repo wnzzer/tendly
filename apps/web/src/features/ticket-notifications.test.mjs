@@ -150,7 +150,7 @@ test("approval copy names the native command and requirement instead of the brai
   assert.equal(notice.subtitle, "界面打磨 和验收");
 
   const [main] = ticketUpdates([{ ...brain([]), approvals: [approval] }]);
-  assert.equal(ticketNoticeCopy(main, t).title, "超级 agent 等你审批：git push origin feat/x");
+  assert.equal(ticketNoticeCopy(main, t).title, "超级 Agent 等你审批：git push origin feat/x");
 });
 
 test("a worker approval is shown in ordinary chat and hidden when its super agent is in view", () => {

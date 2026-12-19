@@ -114,6 +114,8 @@ import { handoffArrivals, handoffChoices as handoffChoicesFor, handoffTitle, typ
 import {
   canHandOff,
   cancelBrainHandoff,
+  cancelBrainSwitch,
+  switchBrain,
   handBrainOff,
   loadBrainHandoff,
   type BrainHandoffStatus,
@@ -721,6 +723,7 @@ const endpointChoices = computed(() =>
 );
 async function refreshEndpointChoices() {
   if (isPreview.value) return;
+  void refreshBrainHandoff();
   try {
     endpointMenuProfiles.value = await request<EndpointProfile[]>("/endpoint-profiles");
   } catch {
@@ -1275,35 +1278,63 @@ function useStarter(prompt: string) {
   draft.value.text = t(prompt);
   void nextTick(focusComposerEnd);
 }
-/**
- * Continuing this conversation with another agent.
- *
- * The clients cannot read each other's histories, so this opens a new
- * session with a durable copy of the conversation. The server includes it
- * with the next message, including after a reload.
- */
 /** Who wrote a reply: this session's client, or the one a carried-over reply came from. */
 const authorOf = (item: { provider?: string }) => (item.provider ?? props.session.provider) as ProviderKind;
-// An ordinary session carries its conversation to a new session on another
-// client. A super agent stays on its client; handing it off starts a new
-// super agent there, which takes over its open work (brain-handoff.ts).
+// A switch and a handoff have different effects even when the destination is identical.
 const brainHandoff = ref<BrainHandoffStatus>();
+let brainStatusRequest = 0;
 async function refreshBrainHandoff() {
   if (!orchestrator || isPreview.value) return;
-  const id = props.session.id;
+  const id = props.session.id,
+    own = ++brainStatusRequest;
   try {
     const status = await loadBrainHandoff(id);
-    if (props.session.id === id) brainHandoff.value = status;
+    if (own === brainStatusRequest && props.session.id === id) brainHandoff.value = status;
   } catch {
-    // An older server has no handoff: the menu then offers none.
-    if (props.session.id === id) brainHandoff.value = undefined;
+    // Keep a pending action visible through transient disconnects.
   }
 }
-const handoffChoices = computed(() =>
-  orchestrator && (!brainHandoff.value || !canHandOff(brainHandoff.value))
-    ? []
-    : handoffChoicesFor(props.session.provider, endpointMenuProfiles.value ?? props.profiles, t),
+const inPlace = computed(() => !!orchestrator && !!brainHandoff.value?.switch_supported);
+const canSwitchBrain = computed(
+  () =>
+    inPlace.value &&
+    canHandOff(brainHandoff.value) &&
+    !isPreview.value &&
+    !view.value.awaitingApproval &&
+    !loading.value &&
+    !actionBusy.value &&
+    !draft.value.pending,
 );
+const endpointConfigurable = computed(() => (inPlace.value ? canSwitchBrain.value : canConfigure.value));
+const handoffChoices = computed(() => {
+  if (
+    orchestrator &&
+    (!brainHandoff.value || !canHandOff(brainHandoff.value) || (inPlace.value && !canSwitchBrain.value))
+  )
+    return [];
+  const profiles = endpointMenuProfiles.value ?? props.profiles;
+  return handoffChoicesFor(props.session.provider, orchestrator ? profiles.filter(profileUsable) : profiles, t);
+});
+const switchTarget = ref<HandoffChoice>();
+async function confirmSwitch() {
+  const choice = switchTarget.value;
+  if (!choice || !canSwitchBrain.value) return;
+  await runAction(async id => {
+    const result = await switchBrain(props.session, choice);
+    if (props.session.id !== id) return;
+    switchTarget.value = undefined;
+    if (result.error) error.value = result.error;
+    emit("changed");
+    await refreshBrainHandoff();
+  });
+}
+async function cancelPendingSwitch() {
+  await runAction(async id => {
+    await cancelBrainSwitch(id);
+    await refreshBrainHandoff();
+    emit("changed");
+  });
+}
 async function openSuccessor() {
   const id = brainHandoff.value?.handed_off_to;
   if (!id) return;
@@ -1323,7 +1354,11 @@ const handoffTarget = ref<HandoffChoice>();
 function pickHandoff(choice: HandoffChoice) {
   endpointMenu.value?.close(true);
   modelMenu.value?.close();
-  if (!isPreview.value) handoffTarget.value = choice;
+  if (isPreview.value) return;
+  handoffTarget.value = undefined;
+  switchTarget.value = undefined;
+  if (canSwitchBrain.value) switchTarget.value = choice;
+  else if (!inPlace.value) handoffTarget.value = choice;
 }
 async function confirmHandoff() {
   const choice = handoffTarget.value,
@@ -1437,15 +1472,22 @@ async function moveToBranch(branch: string) {
   });
 }
 function pickEndpoint(id: string) {
+  if (inPlace.value) {
+    const profile = endpointChoices.value.find(p => p.id === id);
+    if (profile && profileUsable(profile) && id !== props.session.endpoint_profile_id)
+      pickHandoff({ provider: profile.provider, profileId: id, name: profile.name, note: "" });
+    return;
+  }
   if (!canConfigure.value) return;
   selectedProfile.value = id;
   chooseEndpoint();
   endpointMenu.value?.close(true);
   modelMenu.value?.close();
 }
-/** The chip opens even while this session is busy: changing its endpoint waits,
- * but moving to another client opens a new session and never has to. */
-const canOpenEndpoint = computed(() => !isPreview.value && (canConfigure.value || handoffChoices.value.length > 0));
+/** A busy brain can queue a change. An ordinary chat can open a new session. */
+const canOpenEndpoint = computed(
+  () => !isPreview.value && (endpointConfigurable.value || handoffChoices.value.length > 0),
+);
 const canChangePermission = computed(
   () =>
     canConfigure.value ||
@@ -1638,6 +1680,7 @@ function attach(id: string, own: number) {
         running.value = false;
         emit("changed");
       }
+      if (message.type === "error" && brainHandoff.value?.switch_pending) void refreshBrainHandoff();
       if (message.type === "approval_resolved") approvalAnswers.clear(message.id);
       if (message.type === "configuration" || message.type === "exit") approvalAnswers.clear();
       // Whether a restart is waiting, or would change anything, moves with
@@ -1672,6 +1715,10 @@ function attach(id: string, own: number) {
       if (message && typeof message === "object" && (message as { type?: string }).type === "snapshot") {
         batch.flush();
         updateSnapshot(message);
+        if (orchestrator && brainHandoff.value?.switch_pending) {
+          emit("changed");
+          void refreshBrainHandoff();
+        }
         return;
       }
       if (message && typeof message === "object" && (message as { type?: string }).type === "session_renamed") {
@@ -1771,6 +1818,7 @@ watch(
     wakeAttempted = "";
     launchFallback.value = "";
     handoffTarget.value = undefined;
+    switchTarget.value = undefined;
     brainHandoff.value = undefined;
     void refreshBrainHandoff();
     mode.value = undefined;
@@ -1794,8 +1842,8 @@ watch(
 );
 // What this view shows is kept for when it is shown again (conversation-cache.ts).
 // A handoff waiting for the turn happens when it ends.
-watch(running, () => {
-  if (brainHandoff.value?.pending) void refreshBrainHandoff();
+watch([running, () => view.value.turn], () => {
+  if (brainHandoff.value?.pending || brainHandoff.value?.switch_pending) void refreshBrainHandoff();
 });
 watch([events, mode, running, truncated, older], () => {
   if (!isPreview.value)
@@ -1820,7 +1868,10 @@ onMounted(() => {
 let stopPageReturn = () => {};
 onMounted(() => {
   stopPageReturn = onPageReturn(stale => {
-    if (mounted.value) void refreshRestart();
+    if (mounted.value) {
+      void refreshRestart();
+      void refreshBrainHandoff();
+    }
     if (!mounted.value || isPreview.value || loading.value || actionBusy.value || mode.value !== "structured") return;
     // A view that gave up re-reads the conversation; a live or retrying one is
     // woken, which replaces a stale socket and probes one that looks open.
@@ -3009,7 +3060,11 @@ function keydown(event: KeyboardEvent) {
               name="superAgent"
               :size="15"
             /><ProviderIcon v-else-if="item.role === 'assistant'" :provider="authorOf(item)" :size="15" /><span>{{
-              item.role === "user" ? t("You") : orchestrator ? t("Super agent") : providerLabel(authorOf(item))
+              item.role === "user"
+                ? t("You")
+                : orchestrator
+                  ? t("Super agent") + " · " + providerLabel(authorOf(item))
+                  : providerLabel(authorOf(item))
             }}</span
             ><em
               v-if="item.steered"
@@ -3509,7 +3564,50 @@ function keydown(event: KeyboardEvent) {
             </button>
           </div>
         </div>
-        <div v-if="handoffTarget && orchestrator" class="chat-endpoint-confirm chat-handoff-confirm">
+        <div
+          v-else-if="orchestrator && brainHandoff?.switch_pending"
+          class="chat-endpoint-confirm chat-brain-handed-off"
+        >
+          <strong>{{
+            t("Switch to {provider} after this turn", { provider: providerLabel(brainHandoff.switch_pending.provider) })
+          }}</strong>
+          <div>
+            <button type="button" :disabled="actionBusy" @click="cancelPendingSwitch">{{ t("Cancel switch") }}</button>
+          </div>
+        </div>
+        <div v-if="switchTarget && orchestrator" class="chat-endpoint-confirm chat-handoff-confirm">
+          <strong>{{
+            t("Switch this chat to {provider} · {endpoint}?", {
+              provider: providerLabel(switchTarget.provider),
+              endpoint: switchTarget.name,
+            })
+          }}</strong>
+          <p>
+            {{
+              t(
+                "The new client gets recent messages and open work after this turn. Tickets and the inbox stay here. Tool output and permissions are left behind.",
+              )
+            }}
+          </p>
+          <div>
+            <button type="button" :disabled="!canSwitchBrain" @click="confirmSwitch">
+              {{ t(view.turn === "running" ? "Switch after this turn" : "Switch in this chat") }}
+            </button>
+            <button
+              v-if="switchTarget.provider !== session.provider"
+              type="button"
+              :disabled="!canSwitchBrain"
+              @click="
+                handoffTarget = switchTarget;
+                switchTarget = undefined;
+              "
+            >
+              {{ t("Hand off to a new super agent…") }}
+            </button>
+            <button type="button" @click="switchTarget = undefined">{{ t("Cancel") }}</button>
+          </div>
+        </div>
+        <div v-else-if="handoffTarget && orchestrator" class="chat-endpoint-confirm chat-handoff-confirm">
           <strong>{{
             t("Hand this super agent off to {provider}?", { provider: providerLabel(handoffTarget.provider) })
           }}</strong>
@@ -3901,10 +3999,11 @@ function keydown(event: KeyboardEvent) {
                 :session="session"
                 :profiles="endpointChoices"
                 :selected="selectedProfile"
-                :configurable="canConfigure"
+                :configurable="endpointConfigurable"
                 :name="endpointName"
                 :handoffs="handoffChoices"
-                :in-place="!!orchestrator"
+                :in-place="inPlace"
+                :new-brain-only="!!orchestrator && !inPlace"
                 :preview="isPreview"
                 @pick="pickEndpoint"
                 @handoff="pickHandoff"
@@ -3939,10 +4038,11 @@ function keydown(event: KeyboardEvent) {
                 :session="session"
                 :profiles="endpointChoices"
                 :selected="selectedProfile"
-                :configurable="canConfigure"
+                :configurable="endpointConfigurable"
                 :name="endpointName"
                 :handoffs="handoffChoices"
-                :in-place="!!orchestrator"
+                :in-place="inPlace"
+                :new-brain-only="!!orchestrator && !inPlace"
                 :preview="isPreview"
                 @pick="pickEndpoint"
                 @handoff="pickHandoff"

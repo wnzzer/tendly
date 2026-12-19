@@ -425,6 +425,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
       items.push(event);
       ready = false;
       turn = "idle";
+      usage = {};
       commands = [];
       announced = false;
       models = [];
