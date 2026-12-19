@@ -36,6 +36,7 @@ use tendly_persistence::MessageSubmission;
 use tokio::sync::{Notify, broadcast, mpsc};
 
 mod agent_queue;
+mod brain_switch;
 mod commands;
 mod events;
 pub(crate) mod handoff;
@@ -69,7 +70,8 @@ pub struct ChatManager {
     /// When a start was last refused because the limit was reached; cleared
     /// by the next start the limit lets through. What the panel warns about.
     refused: Arc<Mutex<Option<Instant>>>,
-    /// Restarts waiting for their session's turn to end (restart.rs).
+    /// In-place switches have their own cancellation route.
+    switches: Arc<Mutex<HashMap<SessionId, brain_switch::Plan>>>,
     restarts: Arc<Mutex<HashMap<SessionId, restart::Pending>>>,
 }
 /// How long stopping a conversation waits for it to end. Its supervisor may
@@ -465,6 +467,7 @@ impl ChatManager {
             .lock()
             .expect("chat permissions")
             .remove(&id);
+        self.switches.lock().expect("switches").remove(&id);
         self.restarts.lock().expect("restarts").remove(&id);
     }
     #[cfg(test)]
@@ -518,6 +521,7 @@ pub fn routes() -> Router<AppState> {
         .merge(socket::routes())
         .merge(restart::routes())
         .merge(handoff::routes())
+        .merge(brain_switch::routes())
 }
 
 #[cfg(test)]

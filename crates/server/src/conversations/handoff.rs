@@ -1,7 +1,6 @@
 //! Handing a super agent off to another client.
 //!
-//! A brain stays on its client (docs/super-agent.md): moving it in place was
-//! taken out in 0.1.153. A handoff starts a new brain on the chosen client and
+//! Unlike an in-place switch, a handoff starts a new brain on the chosen client and
 //! endpoint instead, and moves the work over to it: every requirement not
 //! done or cancelled (with its tickets, their workers and reports), the
 //! sessions the old brain started and its report cursor. Worker reports and
@@ -108,6 +107,7 @@ pub(crate) async fn request(
 ) -> Result<Value> {
     let _guard = state.operations.lock().await;
     let session = session_record(state, id).await?;
+    brain_switch::ensure_available(state, id)?;
     check(state, &session, &plan).await?;
     let runtime = state.chats.get(id).filter(|r| r.running());
     let busy = runtime.as_ref().is_some_and(|r| !r.idle());
@@ -199,21 +199,32 @@ pub(crate) async fn perform_locked(
 
 /// The new brain's first message: where it came from, and the open work it
 /// now owns. The earlier conversation's recent text goes ahead of it.
-async fn brief(state: &AppState, source: &Session, to: SessionId) -> Result<String> {
+pub(super) async fn brief(state: &AppState, source: &Session, to: SessionId) -> Result<String> {
     let requirements = db(state, move |store| {
         let mut open = Vec::new();
         for requirement in store.requirements_of(to)? {
+            use tendly_domain::RequirementStatus::{Cancelled, Done};
+            if matches!(requirement.status, Done | Cancelled) {
+                continue;
+            }
             let tickets = store.tickets_of(requirement.id)?;
             open.push((requirement, tickets));
         }
         Ok(open)
     })
     .await?;
-    let mut text = format!(
-        "[Tendly] You take over as the super agent from \"{}\" ({}), which was handed off to you and has stopped. Its recent conversation is above. The requirements and tickets below are now yours: worker reports and the inbox come to you from here on. Check them with tendly_ticket list before acting; do not redo work already handed out.\n",
-        source.title,
-        source.provider.label(),
-    );
+    let mut text = if source.id == to {
+        format!(
+            "[Tendly] You continue as the same super agent after switching from {}. Your recent conversation is above. You still own the open work, worker reports and inbox. Check tendly_ticket list before acting. Do not repeat work or dispatch duplicate workers.\n",
+            source.provider.label()
+        )
+    } else {
+        format!(
+            "[Tendly] You take over as the super agent from \"{}\" ({}), which was handed off to you and has stopped. Its recent conversation is above. The requirements and tickets below are now yours: worker reports and the inbox come to you from here on. Check them with tendly_ticket list before acting; do not redo work already handed out.\n",
+            source.title,
+            source.provider.label(),
+        )
+    };
     if requirements.is_empty() {
         text.push_str("\nNo requirement was open.\n");
     }
@@ -313,6 +324,8 @@ async fn handoff_status(
     session_record(&state, id).await?;
     let (to, from) = db(&state, move |store| store.brain_handoff_links(id)).await?;
     Ok(Json(json!({
+        "switch_supported": true,
+        "switch_pending": brain_switch::pending(&state,id),
         "handed_off_to": to,
         "taken_over_from": from,
         "pending": restart::pending_handoff(&state, id).map(|plan| plan.view()),

@@ -202,6 +202,89 @@ impl Store {
         )? == 1)
     }
 
+    /// Change only the brain's native context. All ledger ownership, delivery
+    /// cursors, references and message receipts stay on the same session.
+    pub fn switch_brain_client(
+        &self,
+        id: SessionId,
+        revision: u64,
+        target: &EndpointProfile,
+    ) -> Result<bool> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = tx.query_row(
+            &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id=?1"),
+            [id.to_string()],
+            session_row,
+        )?;
+        let current = tx
+            .query_row(
+                &format!("SELECT {PROFILE_COLUMNS} FROM endpoint_profiles WHERE id=?1"),
+                [target.id.to_string()],
+                profile_row,
+            )
+            .optional()?;
+        // The profile editor can run while the previous process shuts down.
+        let encoded = serde_json::to_string(target).map_err(conversion_error)?;
+        if !target.provider.is_agent()
+            || !target.enabled_at(Utc::now())
+            || session.endpoint_profile_id == Some(target.id)
+            || current
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(conversion_error)?
+                .as_ref()
+                != Some(&encoded)
+        {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE sessions SET provider=?1,endpoint_profile_id=?2,endpoint_snapshot=?3,
+             environment=?4,provider_session_id=NULL,native_source_id=NULL,native_config_dir=NULL,
+             resume_source_id=NULL,resume_configuration_revision=NULL,configuration_revision=configuration_revision+1,
+             status='stopped',error=NULL,stop_reason=NULL,updated_at=?5
+             WHERE id=?6 AND configuration_revision=?7 AND status IN ('stopped','failed')
+             AND interaction_mode='structured' AND archived_at IS NULL
+             AND EXISTS(SELECT 1 FROM session_roles WHERE session_id=?6 AND role='brain')
+             AND NOT EXISTS(SELECT 1 FROM orchestration_objects WHERE ref='session:' || ?6 AND superseded_by IS NOT NULL)",
+            params![target.provider.as_str(),target.id.to_string(),encoded,
+                serde_json::to_string(&target.environment).map_err(conversion_error)?,
+                Utc::now().to_rfc3339(),id.to_string(),revision],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        // Older replies without a signature used the session's current provider.
+        // Preserve existing signatures across repeated switches and handoffs.
+        tx.execute(
+            "UPDATE conversation_events SET event_json=json_set(event_json,'$.provider',?2),
+             byte_count=length(CAST(json_set(event_json,'$.provider',?2) AS BLOB))
+             WHERE session_id=?1 AND json_extract(event_json,'$.type')='message'
+             AND json_extract(event_json,'$.role')='assistant' AND json_extract(event_json,'$.provider') IS NULL",
+            params![id.to_string(),session.provider.as_str()],
+        )?;
+        // Only accepted, unsent rows cross this boundary. Never retry a
+        // dispatching/uncertain message or rewrite its identity or payload.
+        tx.execute(
+            "UPDATE routed_messages SET revision=revision+1 WHERE requested_session_id=?1
+             AND revision=?2 AND delivery IN ('queued','parked')",
+            params![id.to_string(), revision],
+        )?;
+        append(
+            &tx,
+            id,
+            json!({
+                "type":"configuration","id":Uuid::new_v4(),"profile_name":format!("{} · {}",target.provider.label(),target.name),
+                "from_provider":session.provider,"provider":target.provider,"configuration_revision":revision+1,
+                "from_endpoint_profile_id":session.endpoint_profile_id,"endpoint_profile_id":target.id,
+                "text":"The super agent switched in this chat. The new client receives recent messages and open work without earlier tool calls or permissions."
+            }),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// A confirmed provider-local switch starts a fresh native context. Never
     /// carry credentials/environment from the previous account to its successor.
     pub fn switch_session_configuration(

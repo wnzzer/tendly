@@ -477,3 +477,5 @@ async fn brain_names_survive_prompts_and_copied_history() {
     assert_eq!(name(), "My team");
     f.state.chats.shutdown().await;
 }
+
+mod in_place;

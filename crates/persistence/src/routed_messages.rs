@@ -171,6 +171,27 @@ impl Store {
             ])
     }
 
+    /// Session and requirement references can both address the same brain.
+    /// A fresh arrival must not jump over older rows just because its target
+    /// is spelled differently.
+    pub fn has_earlier_message(&self, message: &MessageRoute) -> Result<bool> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .prepare(
+                "SELECT 1 FROM routed_messages m JOIN orchestration_objects o ON o.ref=m.ref
+             WHERE m.delivery IN ('queued','parked')
+             AND m.rowid < (SELECT rowid FROM routed_messages WHERE ref=?1)
+             AND (o.parent_ref=?2 OR (m.requested_session_id=?3 AND
+                 EXISTS(SELECT 1 FROM session_roles WHERE session_id=?3 AND role='brain')))",
+            )?
+            .exists(params![
+                message.reference().to_string(),
+                message.refs.target_ref.to_string(),
+                message.requested_session.map(|id| id.to_string())
+            ])
+    }
+
     pub fn pending_messages(
         &self,
         target: Option<&Ref>,

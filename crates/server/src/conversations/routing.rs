@@ -251,9 +251,20 @@ pub(super) async fn person(
         revision: input.configuration_revision,
         mentions,
     };
-    route(state, message, None, Vec::new(), start_recipient)
-        .await
-        .map(Some)
+    let brain_revision = input
+        .configuration_revision
+        .filter(|_| role == Some(AgentRole::Brain))
+        .map(|revision| (id, revision));
+    route(
+        state,
+        message,
+        None,
+        Vec::new(),
+        start_recipient,
+        brain_revision,
+    )
+    .await
+    .map(Some)
 }
 
 /// The most references one message carries.
@@ -347,7 +358,7 @@ pub(crate) async fn from_brain(
         revision: None,
         mentions: Vec::new(),
     };
-    route(state, message, None, Vec::new(), start_recipient).await
+    route(state, message, None, Vec::new(), start_recipient, None).await
 }
 
 pub(crate) async fn system_message(
@@ -379,6 +390,7 @@ pub(crate) async fn system_message(
         cursor.map(|cursor| (id, cursor)),
         causes,
         StartRecipient::Never,
+        None,
     )
     .await
 }
@@ -405,6 +417,7 @@ async fn route(
     cursor: Option<(SessionId, i64)>,
     causes: Vec<Ref>,
     start_recipient: StartRecipient,
+    brain_revision: Option<(SessionId, u64)>,
 ) -> Result<Value> {
     validate_message(&input(&message, false))?;
     if start_recipient != StartRecipient::Never
@@ -413,6 +426,22 @@ async fn route(
         crate::worktree_setup::ready_for(state, id).await;
     }
     let _guard = state.operations.lock().await;
+    // Check the originating chat, even when the person addressed a worker.
+    // A retry of an accepted id still goes through normal deduplication,
+    // including the content and target checks. The lock spans acceptance.
+    if let Some((brain, revision)) = brain_revision
+        && session_record(state, brain).await?.configuration_revision != revision
+    {
+        let reference = message.reference();
+        if db(state, move |s| s.message_status(&reference))
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::conflict(
+                "The session configuration changed. Refresh before sending.",
+            ));
+        }
+    }
     let to = recipient(state, &message).await?;
     if to.closed && message.refs.source_ref.kind == RefKind::System {
         return Ok(receipt(
@@ -471,6 +500,13 @@ async fn route(
         RouteSubmission::New if to.closed => return Ok(initial),
         RouteSubmission::New => {}
     }
+    // Acceptance is durable. If this message beats the scheduler to the
+    // switch, its original row (including mentions) waits behind the brief.
+    if let Some(id) = to.id
+        && brain_switch::flush_locked(state, id).await
+    {
+        return Ok(initial);
+    }
     if start_recipient != StartRecipient::Never
         && let Some(id) = to.id
         && state.chats.get(id).is_none_or(|r| !r.running())
@@ -524,6 +560,11 @@ async fn dispatch(
     } else if let Some(id) = to.id
         && let Some(runtime) = state.chats.get(id).filter(|runtime| runtime.running())
     {
+        // A turn may end between accepting and dispatching. Never use a
+        // pre-switch batch or steer a message into the departing client.
+        if brain_switch::pending(state, id).is_some() {
+            return Ok(receipt(message, &to, "queued", None));
+        }
         let session = session_record(state, id).await?;
         let supports_steer =
             crate::adapters::capabilities(session.provider).is_some_and(|cap| cap.steer);
@@ -605,9 +646,8 @@ async fn dispatch(
 }
 
 async fn has_earlier(state: &AppState, message: &MessageRoute) -> Result<bool> {
-    let target = message.refs.target_ref.clone();
-    let first = db(state, move |store| store.pending_messages(Some(&target), 1)).await?;
-    Ok(first.first().is_some_and(|first| first.id != message.id))
+    let message = message.clone();
+    db(state, move |store| store.has_earlier_message(&message)).await
 }
 
 async fn conflicts_with_submission(
@@ -627,9 +667,26 @@ async fn conflicts_with_submission(
 pub(super) async fn drain(state: &AppState) -> Result<()> {
     let _guard = state.operations.lock().await;
     let pending = db(state, |store| store.pending_messages(None, 4096)).await?;
+    let mut deferred = std::collections::HashSet::new();
     for message in pending {
         let to = recipient(state, &message).await?;
-        dispatch(state, &message, to, false).await?;
+        // The batch was read before the transaction advanced its revisions.
+        // Read this brain's rows afresh next pass, in their original order.
+        if let Some(id) = to.id
+            && (deferred.contains(&id) || brain_switch::flush_locked(state, id).await)
+        {
+            deferred.insert(id);
+            continue;
+        }
+        let destination = to.id;
+        let ack = dispatch(state, &message, to, false).await?;
+        // A busy turn can end between rows. If a row stayed in the queue,
+        // no later row to that client may take the newly available turn.
+        if let Some(id) = destination
+            && matches!(ack["delivery"].as_str(), Some("queued" | "parked"))
+        {
+            deferred.insert(id);
+        }
     }
     Ok(())
 }

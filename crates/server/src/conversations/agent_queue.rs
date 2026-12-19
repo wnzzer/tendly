@@ -91,7 +91,11 @@ pub(crate) async fn agent_message(
     let already_queued = merge_pending(state, id, &mut pending).await?;
     // A restart waiting for the turn's end comes first: the scheduler's pass
     // runs it before delivering, so the message reaches the restarted client.
-    if busy || already_queued || super::restart::is_pending(state, id) {
+    if busy
+        || already_queued
+        || super::restart::is_pending(state, id)
+        || brain_switch::pending(state, id).is_some()
+    {
         save(state, id, &pending)?;
         crate::scheduler::wake();
         let mut result = json!({"id":id,"sent":false,"delivery":"queued"});

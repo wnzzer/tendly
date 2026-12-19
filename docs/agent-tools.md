@@ -83,7 +83,7 @@ Where a client has the flags, a launch with a role also says so in the client's 
 
 A session with a role always gets Tendly's tools, whatever the preference or its own switch says: a worker without them could not report. The brain keeps any MCP servers of your own; they are not Tendly's to take away.
 
-A brain stays on the client it was created on; another client means another super agent. Where a client's launch can take tools away (Claude Code, Codex), the brain loses the ones that would let it do the work itself; elsewhere (Antigravity, Pi) it keeps its own tools and is asked to hand work out.
+The person can switch a brain’s client in the current chat or hand its open work off to a new brain. Where a client's launch can take tools away (Claude Code, Codex), the brain loses the ones that would let it do the work itself; elsewhere (Antigravity, Pi) it keeps its own tools and is asked to hand work out.
 
 New `tendly_ticket` code tickets get a cross-review condition unless they already specify `kind: "review"` in `acceptance`. Set `review: false` on a ticket to disable review, or mark an integration ticket with `integration: true` so R0/R1 non-integration code tickets in its `depends_on` (without `review: true`) defer cross-review until the integration ticket is reviewed ("Will be reviewed in {key}"). R2/R3 constituents (including R1 tickets raised to R2 by workspace sensitive paths) keep standalone cross-review. Cancelling the integration ticket restores cross-review on uncovered constituents. Preferences controls the default. When no usable endpoint on a different client has known quota above its reserve, Tendly skips the review and continues evaluating the other conditions.
 

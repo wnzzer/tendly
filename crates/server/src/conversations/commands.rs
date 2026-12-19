@@ -321,6 +321,10 @@ pub(super) async fn send_locked(
     input: MessageInput,
     start_if_stopped: bool,
 ) -> Result<CommandAck> {
+    if brain_switch::flush_locked(state, session.id).await {
+        // A queue retains its own message until the summary has completed.
+        return Err(ApiError::conflict("Wait for the client switch to finish"));
+    }
     let carries = !input.content.trim_start().starts_with('/');
     let Some(flushed) = restart::flush_locked(state, session.id, carries).await else {
         return send_now_locked(state, session, input, start_if_stopped, None).await;
@@ -794,6 +798,7 @@ async fn configuration(
     }
     crate::providers::validate_effort(input.effort.as_deref())?;
     let _guard = state.operations.lock().await;
+    brain_switch::ensure_available(&state, id)?;
     let session = session_record(&state, id).await?;
     if session.provider == ProviderKind::Terminal {
         return Err(ApiError::bad(

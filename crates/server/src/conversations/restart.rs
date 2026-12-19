@@ -467,6 +467,7 @@ pub(crate) async fn request(
     crate::worktree_setup::ready_for(state, id).await;
     let _guard = state.operations.lock().await;
     let session = session_record(state, id).await?;
+    brain_switch::ensure_available(state, id)?;
     resumable(state, &session)
         .await
         .map_err(ApiError::conflict)?;
@@ -506,6 +507,7 @@ pub(crate) async fn request(
 /// scheduler's pass, before queued messages are delivered, so a message
 /// waiting for the same turn reaches the restarted client.
 pub(crate) async fn run_due(state: &AppState) {
+    brain_switch::run_due(state).await;
     let waiting: Vec<SessionId> = state
         .chats
         .restarts
