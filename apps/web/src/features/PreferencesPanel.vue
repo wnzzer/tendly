@@ -18,13 +18,14 @@ import {
   updateSchedulerSettings,
 } from "./orchestrator";
 
-function saveEndpointLimit(id: string, event: Event) {
+function saveWorkerLimit(event: Event, endpointId?: string) {
   const select = event.target as HTMLSelectElement;
   const limit = select.value ? Number(select.value) : null;
-  select.value = String(schedulerSettings.value.per_endpoint?.[id] ?? "");
-  void updateSchedulerSettings(current => ({ per_endpoint: endpointLimits(current, id, limit) })).catch(() =>
-    showToast(t("Could not save worker slots"), { tone: "error" }),
-  );
+  const settings = schedulerSettings.value;
+  select.value = String((endpointId ? settings.per_endpoint?.[endpointId] : settings.account_soft_limit) ?? "");
+  void updateSchedulerSettings(current =>
+    endpointId ? { per_endpoint: endpointLimits(current, endpointId, limit) } : { account_soft_limit: limit },
+  ).catch(() => showToast(t("Could not save worker slots"), { tone: "error" }));
 }
 
 function saveNativeChatLimit(event: Event) {
@@ -423,12 +424,37 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           <option v-for="n in REVIEW_DURATION_CHOICES" :key="n" :value="n">{{ reviewDurationLabel(n) }}</option>
         </select>
       </label>
+      <label v-if="schedulerSettings.account_soft_limit !== undefined" class="preference-row">
+        <span>
+          <strong>{{ t("Maximum per subscription account") }}</strong>
+          <small>{{
+            t(
+              "Workers on all endpoints using the same sign-in count together. Service limits and quota reserves still apply.",
+            )
+          }}</small>
+        </span>
+        <select
+          data-account-limit
+          :value="schedulerSettings.account_soft_limit ?? ''"
+          :disabled="!schedulerReady || schedulerSaving"
+          @change="saveWorkerLimit($event)"
+        >
+          <option value="">{{ t("Unlimited") }}</option>
+          <option
+            v-if="(schedulerSettings.account_soft_limit ?? 0) > MAX_WORKER_SLOTS"
+            :value="schedulerSettings.account_soft_limit"
+          >
+            {{ schedulerSettings.account_soft_limit }}
+          </option>
+          <option v-for="n in MAX_WORKER_SLOTS" :key="n" :value="n">{{ n }}</option>
+        </select>
+      </label>
       <details>
         <summary class="preference-row">
           <span
             ><strong>{{ t("Maximum per endpoint") }}</strong>
             <small>{{
-              t("Limit concurrent workers on accounts with less quota to avoid using it all at once.")
+              t("Unlimited removes only the endpoint limit. Account and overall limits still apply.")
             }}</small></span
           >
           <Icon name="chevron" :size="14" />
@@ -441,7 +467,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
             <select
               :value="schedulerSettings.per_endpoint?.[profile.id] ?? ''"
               :disabled="!schedulerReady || schedulerSaving"
-              @change="saveEndpointLimit(profile.id, $event)"
+              @change="saveWorkerLimit($event, profile.id)"
             >
               <option value="">{{ t("Unlimited") }}</option>
               <option

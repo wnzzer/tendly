@@ -182,11 +182,14 @@ impl Pool {
                 *limit,
             ));
         }
-        let limit = account_limit(profile, limits);
-        if profile.native_config.is_some() && account_used >= limit {
+        if let Some(limit) = account_limit(profile, limits)
+            && account_used >= limit
+        {
             return Err(Waiting::slots(
-                "endpoint_slots",
-                format!("account concurrency is full ({account_used}/{limit})"),
+                "account_slots",
+                format!(
+                    "account concurrency is full ({account_used}/{limit}), set by account_soft_limit"
+                ),
                 account_used,
                 limit,
             ));
@@ -206,13 +209,9 @@ impl Pool {
                     id: profile.id,
                     name: &profile.name,
                     running,
-                    soft_limit: endpoint_limit(profile, settings)
-                        .min(account_limit(profile, settings)),
+                    soft_limit: endpoint_limit(profile, settings),
                     account_running: profile.native_config.is_some().then_some(account_running),
-                    account_limit: profile
-                        .native_config
-                        .is_some()
-                        .then(|| account_limit(profile, settings)),
+                    account_limit: account_limit(profile, settings),
                     last_failure: last_failure.and_then(|failure| failure.failure.as_deref()),
                     last_failed_at: last_failure
                         .and_then(|failure| DateTime::from_timestamp(failure.at, 0)),
@@ -244,12 +243,9 @@ fn endpoint_limit(profile: &EndpointProfile, limits: &Settings) -> usize {
         .unwrap_or(limits.slots)
 }
 
-fn account_limit(profile: &EndpointProfile, limits: &Settings) -> usize {
-    if profile.native_config.is_some() {
-        crate::scheduler::ACCOUNT_SOFT_LIMIT.min(limits.slots)
-    } else {
-        limits.slots
-    }
+fn account_limit(profile: &EndpointProfile, limits: &Settings) -> Option<usize> {
+    profile.native_config.as_ref()?;
+    limits.account_soft_limit
 }
 
 pub(crate) fn worker_client_available(state: &AppState, provider: ProviderKind) -> bool {
@@ -329,7 +325,7 @@ pub(crate) async fn eligibility(
 /// nobody needs to act and it starts by itself when the resource frees.
 #[derive(Clone, Serialize, Debug, PartialEq)]
 pub struct Waiting {
-    /// `endpoint_slots`, `global_slots`, `requirement_slots`, `native_chat_slots`,
+    /// `endpoint_slots`, `account_slots`, `global_slots`, `requirement_slots`, `native_chat_slots`,
     /// `switch_slot` or `quota_reserve`.
     pub kind: &'static str,
     /// The endpoint it waits on, when it waits on one.

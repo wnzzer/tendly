@@ -3555,6 +3555,8 @@ async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
     for settings in [
         json!({"slots": 0}),
         json!({"slots": 33}),
+        json!({"slots": 4, "account_soft_limit": 0}),
+        json!({"slots": 4, "account_soft_limit": 33}),
         json!({"slots": 4, "per_endpoint": { (id): 0 }}),
         json!({"slots": 4, "per_endpoint": { (id): 33 }}),
         json!({"slots": 4, "per_endpoint": { (unknown): 1 }}),
@@ -3562,7 +3564,7 @@ async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
         let (code, _) = call(f.app(), "PUT", "/api/orchestrator/settings", settings).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
-    let settings = json!({"slots": 6, "per_endpoint": { (id): 2 }});
+    let settings = json!({"slots": 6, "per_endpoint": { (id): 2 }, "account_soft_limit": 3, "per_requirement": 5});
     let (code, _) = call(f.app(), "PUT", "/api/orchestrator/settings", settings).await;
     assert_eq!(code, StatusCode::OK);
     let (_, token) = brain_with_token(&f).await;
@@ -3571,6 +3573,8 @@ async fn scheduler_slot_settings_validate_limits_and_endpoint_ids() {
         serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status["scheduler"]["slots"], 6);
     assert_eq!(status["scheduler"]["per_endpoint"][id], 2);
+    assert_eq!(status["scheduler"]["account_soft_limit"], 3);
+    assert_eq!(status["scheduler"]["per_requirement"], 5);
 }
 
 /// A ticket whose work is a file, a conclusion or something outside this
@@ -6985,6 +6989,131 @@ async fn disabling_auto_delivery_during_review_adds_a_person_condition() {
 }
 
 #[tokio::test]
+async fn native_worker_four_obeys_only_configured_slot_limits() {
+    let (mut f, _, token, _, _) = stall_fixture().await;
+    let (source, _) = f.native_source(ProviderKind::Codex, vec![]);
+    let (code, profile) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles/import-native",
+        json!({"source_id":source, "name":"Codex Plus", "confirmed_shared_config":true}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{profile}");
+    let id = profile["id"].as_str().unwrap();
+    let tickets = ["A", "B", "C", "D"].map(|key| {
+        let mut plan = pinned_ticket(&f, key, "conclusion");
+        plan["endpoint_id"] = json!(id);
+        plan
+    });
+    let (requirement, _) = approved(&f, &token, json!(tickets)).await;
+    let path = "/api/orchestrator/settings";
+    for (settings, kind) in [
+        (json!({"slots":3}), "global_slots"),
+        (json!({"slots":16,"per_requirement":3}), "requirement_slots"),
+        (
+            json!({"slots":16,"per_endpoint":{(id):3}}),
+            "endpoint_slots",
+        ),
+        (
+            json!({"slots":16,"per_endpoint":{(id):10},"account_soft_limit":3}),
+            "account_slots",
+        ),
+    ] {
+        let (code, saved) = call(f.app(), "PUT", path, settings).await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        crate::scheduler::pass(&f.state).await;
+        let view = view_of(&f, &requirement).await;
+        let last = &view["tickets"][3];
+        assert_eq!(last["stage"], "queued", "{last}");
+        let wait = &last["waiting_for"];
+        assert_eq!(wait["kind"], kind, "{last}");
+        assert_eq!(wait["used"], 3);
+        assert_eq!(wait["limit"], 3);
+    }
+    let (_, settings) = call(f.app(), "GET", path, Value::Null).await;
+    let load = settings["endpoint_load"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|load| load["id"] == id)
+        .unwrap();
+    assert_eq!(load["soft_limit"], 10);
+    assert_eq!(load["account_limit"], 3);
+    assert_eq!(load["account_running"], 3);
+
+    // Clearing the account limit wakes the queue without freeing any worker.
+    let (code, saved) = call(
+        f.app(),
+        "PUT",
+        path,
+        json!({"slots":16,"per_endpoint":{(id):10},"account_soft_limit":null}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{saved}");
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let last = &view["tickets"][3];
+    assert_eq!(last["stage"], "running", "{last}");
+    assert!(last["waiting_for"].is_null());
+    let (_, settings) = call(f.app(), "GET", path, Value::Null).await;
+    assert_eq!(settings["account_soft_limit"], Value::Null);
+    assert_eq!(settings["slots_in_use"]["by_endpoint"][id], 4);
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_slots_count_other_profiles_of_the_same_sign_in_only_when_configured() {
+    let (mut f, _, token, _, _) = stall_fixture().await;
+    let (source, _) = f.native_source(ProviderKind::Codex, vec![]);
+    let (_, profile) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles/import-native",
+        json!({"source_id":source, "name":"Codex Plus", "confirmed_shared_config":true}),
+    )
+    .await;
+    let id: Uuid = profile["id"].as_str().unwrap().parse().unwrap();
+    let mut plan = pinned_ticket(&f, "D", "conclusion");
+    plan["endpoint_id"] = json!(id);
+    let (_, ids) = approved(&f, &token, json!([plan])).await;
+    let queued = f
+        .state
+        .store
+        .ticket(ids["D"].parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let mut pool = crate::endpoint_routing::Pool::load(&f.state).await.unwrap();
+    // Model two profiles sharing one sign-in without creating duplicate native imports.
+    let mut alias = pool.profiles.iter().find(|p| p.id == id).unwrap().clone();
+    alias.id = Uuid::new_v4();
+    for endpoint in [id, id, alias.id] {
+        let mut running = queued.clone();
+        running.id = Uuid::new_v4();
+        running.stage = TicketStage::Running;
+        running.endpoint_id = Some(endpoint);
+        pool.running.push(running);
+    }
+    pool.profiles.push(alias);
+    let settings = crate::scheduler::settings(&f.state);
+    assert_eq!(settings.account_soft_limit, None);
+    let preferred = HashMap::new();
+    let select = |limits| {
+        crate::endpoint_routing::select(&f.state, &queued, limits, &pool, &preferred, None)
+    };
+    assert_eq!(select(&settings).await.unwrap().profile.unwrap().id, id);
+    let limited = crate::scheduler::Settings {
+        account_soft_limit: Some(3),
+        ..Default::default()
+    };
+    let wait = select(&limited).await.unwrap().waiting.unwrap();
+    assert_eq!(wait.kind, "account_slots");
+    assert_eq!(wait.used, Some(3));
+    assert!(wait.reason.contains("account_soft_limit"));
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
 async fn dispatch_uses_ordered_fallbacks_when_the_primary_reaches_its_worker_limit() {
     let (f, _, token, primary, spare) = stall_fixture().await;
     let (status, last) = call(
@@ -7357,6 +7486,7 @@ async fn settings_written_by_an_earlier_version_keep_what_still_applies() {
     let (status, settings) = call(f.app(), "GET", "/api/orchestrator/settings", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{settings}");
     assert_eq!(settings["slots"], 7);
+    assert_eq!(settings["account_soft_limit"], 2);
     assert!(settings.get("watchdog_auto_recovery").is_none());
 }
 

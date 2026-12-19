@@ -114,6 +114,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Below quota reserve": "低于保留线",
   "Queued, waiting for a free slot": "排队中，等空位",
   "Queued · No. {n}": "排队中 · 第 {n} 位",
+  "Waiting for a free account slot for {endpoint}": "等 {endpoint} 所用账号的空位",
   "Waiting for a free slot on {endpoint}": "等 {endpoint} 空位",
   "Waiting for a free worker slot": "等空闲的 worker 槽位",
   "Waiting for a free slot in this requirement": "等本需求的空闲槽位",
@@ -128,8 +129,11 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Concurrent workers": "同时运行的 worker",
   "Reducing the limit lets running workers finish.": "调小后，已在运行的 worker 会继续完成。",
   "Maximum per endpoint": "每个端点最多",
-  "Limit concurrent workers on accounts with less quota to avoid using it all at once.":
-    "给额度少的账号限流，避免同时启动太多 worker 耗尽额度。",
+  "Maximum per subscription account": "每个订阅账号最多",
+  "Workers on all endpoints using the same sign-in count together. Service limits and quota reserves still apply.":
+    "使用同一账号的端点合计并发数。服务商限流和额度保留仍然生效。",
+  "Unlimited removes only the endpoint limit. Account and overall limits still apply.":
+    "选择「不限」只取消该端点的上限，账号和全局上限仍然生效。",
   Unlimited: "不限",
   "No endpoint profiles": "暂无端点",
   "Increase worker slots": "增加 worker 槽位",

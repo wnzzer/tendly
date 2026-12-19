@@ -255,6 +255,37 @@ test("slots not yet counted by the server show a dash, and a paused dispatch say
   assert.doesNotMatch(counted, /Full|Paused/);
 });
 
+test("the account cap stays visible at a single endpoint and clearing it updates both limits immediately", async () => {
+  const fetched = globalThis.fetch;
+  const current = {
+    slots: 16,
+    account_soft_limit: 3,
+    per_endpoint: { plus: 10 },
+    endpoint_load: [
+      { id: "plus", name: "Codex Plus", running: 3, soft_limit: 10, account_running: 3, account_limit: 3 },
+    ],
+  };
+  settle(current);
+  assert.match(text(await mount(Popover, {})), /Codex Plus 3\/10 Shared account 3\/3/);
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method !== "PUT") return Response.json(current);
+    const body = JSON.parse(init.body);
+    assert.deepEqual(body, { slots: 16, account_soft_limit: null, per_endpoint: {} });
+    return Response.json(body);
+  };
+  try {
+    await orchestrator.updateSchedulerSettings(settings => ({
+      account_soft_limit: null,
+      per_endpoint: orchestrator.endpointLimits(settings, "plus", null),
+    }));
+    const words = text(await mount(Popover, {}));
+    assert.match(words, /Codex Plus 3\/Unlimited/);
+    assert.doesNotMatch(words, /3\/3|3\/10/);
+  } finally {
+    globalThis.fetch = fetched;
+  }
+});
+
 test("saving a new native process limit moves the limit shown beside the count", async () => {
   const fetched = globalThis.fetch;
   let stored = { slots: 4, native_chat_limit: 32 };

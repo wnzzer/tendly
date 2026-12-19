@@ -53,13 +53,14 @@ const endpoints = computed(() => {
     settings.endpoint_load?.map(load => ({
       id: load.id,
       name: load.name,
-      limit: load.soft_limit,
+      // Counts are from the last poll. Show newly saved limits immediately.
+      limit: settings.account_soft_limit === undefined ? load.soft_limit : settings.per_endpoint?.[load.id],
       used: load.running,
       failure: load.last_failure,
       at: load.last_failed_at,
       cooldown: load.cooldown,
       accountRunning: load.account_running,
-      accountLimit: load.account_limit,
+      accountLimit: settings.account_soft_limit === undefined ? load.account_limit : settings.account_soft_limit,
     })) ??
     Object.entries(settings.per_endpoint ?? {}).map(([id, limit]) => ({
       id,
@@ -110,14 +111,25 @@ const idleStop = computed(() => {
     <template v-if="endpoints.length">
       <h4>{{ t("Limits per endpoint") }}</h4>
       <ul class="endpoint-list" :aria-label="t('Limits per endpoint')">
-        <li v-for="endpoint in endpoints" :key="endpoint.id" :class="{ full: (endpoint.used ?? 0) >= endpoint.limit }">
+        <li
+          v-for="endpoint in endpoints"
+          :key="endpoint.id"
+          :class="{ full: endpoint.limit != null && (endpoint.used ?? 0) >= endpoint.limit }"
+        >
           <span class="endpoint-name" :title="endpoint.name">{{ endpoint.name }}</span>
-          <b>{{ endpoint.used ?? "—" }}/{{ endpoint.limit }}</b>
+          <b>{{ endpoint.used ?? "—" }}/{{ endpoint.limit ?? t("Unlimited") }}</b>
           <small
-            v-if="endpoint.accountRunning !== null && endpoint.accountRunning !== endpoint.used"
+            v-if="
+              endpoint.accountRunning !== null &&
+              (endpoint.accountLimit != null || endpoint.accountRunning !== endpoint.used)
+            "
+            :class="{ warn: endpoint.accountLimit != null && endpoint.accountRunning >= endpoint.accountLimit }"
             class="endpoint-state"
             >{{
-              t("Shared account {used}/{limit}", { used: endpoint.accountRunning, limit: endpoint.accountLimit ?? "—" })
+              t("Shared account {used}/{limit}", {
+                used: endpoint.accountRunning,
+                limit: endpoint.accountLimit ?? t("Unlimited"),
+              })
             }}</small
           >
           <small
@@ -205,6 +217,7 @@ h4 b {
   margin: 0;
 }
 .pop-note.warn,
+.endpoint-state.warn,
 b.warn {
   color: var(--warn-ink);
 }

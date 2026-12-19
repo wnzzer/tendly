@@ -258,7 +258,14 @@ export function ticketFallbacks(ticket: Ticket) {
 }
 
 export interface Waiting {
-  kind: "endpoint_slots" | "global_slots" | "requirement_slots" | "native_chat_slots" | "switch_slot" | "quota_reserve";
+  kind:
+    | "account_slots"
+    | "endpoint_slots"
+    | "global_slots"
+    | "requirement_slots"
+    | "native_chat_slots"
+    | "switch_slot"
+    | "quota_reserve";
   endpoint?: string | null;
   used?: number | null;
   limit?: number | null;
@@ -275,6 +282,8 @@ export function waitingText(waiting: Waiting, t: Translate): string {
   const count = waiting.used != null && waiting.limit != null ? ` (${waiting.used}/${waiting.limit})` : "";
   const endpoint = waiting.endpoint ?? "";
   switch (waiting.kind) {
+    case "account_slots":
+      return t("Waiting for a free account slot for {endpoint}", { endpoint }) + count;
     case "endpoint_slots":
       return t("Waiting for a free slot on {endpoint}", { endpoint }) + count;
     case "global_slots":
@@ -602,6 +611,8 @@ export interface SchedulerSettings {
   slots: number;
   per_requirement?: number | null;
   per_endpoint?: Record<string, number>;
+  /** Per signed-in account across its endpoints. Null means unlimited, undefined on older servers. */
+  account_soft_limit?: number | null;
   quota_reserve_percent?: number;
   /** Start nothing new; running workers go on. */
   paused?: boolean;

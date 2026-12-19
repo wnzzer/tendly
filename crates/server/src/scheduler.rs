@@ -41,10 +41,6 @@ fn default_check_timeout_secs() -> u64 {
     DEFAULT_CHECK_TIMEOUT_SECS
 }
 
-/// The most workers one signed-in official account runs at once: more and
-/// the account's own rate limits start refusing turns.
-pub const ACCOUNT_SOFT_LIMIT: usize = 3;
-
 fn default_reserve() -> u8 {
     20
 }
@@ -81,6 +77,9 @@ pub struct Settings {
     /// Endpoint profiles that allow fewer at once than `slots`.
     #[serde(default)]
     pub per_endpoint: HashMap<uuid::Uuid, usize>,
+    /// Optional worker cap for each native sign-in, shared by its profiles.
+    #[serde(default)]
+    pub account_soft_limit: Option<usize>,
     #[serde(default = "default_reserve")]
     pub quota_reserve_percent: u8,
     /// Start nothing new. Running workers go on, and their reports still
@@ -116,9 +115,8 @@ pub struct Settings {
 /// Fields earlier versions kept in `orchestrator.json` and no longer do. A
 /// file that still carries them loads with them left out, rather than failing
 /// and falling back to every default.
-const RETIRED_FIELDS: [&str; 7] = [
+const RETIRED_FIELDS: [&str; 6] = [
     "disk_min_free_gib",
-    "account_soft_limit",
     "endpoint_reserve_percent",
     "endpoint_reserve_amount",
     "watchdog_auto_recovery",
@@ -132,6 +130,7 @@ impl Default for Settings {
             slots: 4,
             per_requirement: None,
             per_endpoint: HashMap::new(),
+            account_soft_limit: None,
             quota_reserve_percent: default_reserve(),
             paused: false,
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
@@ -187,6 +186,13 @@ fn read_settings(path: &std::path::Path) -> Settings {
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|mut value| {
             if let Some(object) = value.as_object_mut() {
+                // This field used to be retired. Keep valid numeric limits from
+                // older files without letting a malformed one reset all settings.
+                if let Some(limit) = object.get("account_soft_limit")
+                    && !matches!(limit.as_u64(), Some(n) if (1..=SLOTS_LIMIT as u64).contains(&n))
+                {
+                    object.remove("account_soft_limit");
+                }
                 for field in RETIRED_FIELDS {
                     object.remove(field);
                 }
@@ -262,10 +268,14 @@ pub async fn configured_settings(state: &AppState) -> Result<Settings, ApiError>
 }
 
 pub async fn save_settings(state: &AppState, settings: &Settings) -> Result<(), ApiError> {
-    let limits = [Some(settings.slots), settings.per_requirement]
-        .into_iter()
-        .flatten()
-        .chain(settings.per_endpoint.values().copied());
+    let limits = [
+        Some(settings.slots),
+        settings.per_requirement,
+        settings.account_soft_limit,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(settings.per_endpoint.values().copied());
     for limit in limits {
         if !(1..=SLOTS_LIMIT).contains(&limit) {
             return Err(ApiError::bad(format!(

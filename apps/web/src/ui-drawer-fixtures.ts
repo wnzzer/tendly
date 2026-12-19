@@ -388,7 +388,7 @@ const usability: Ticket[] = [
   ticket("T-13", "并发满员：等 claude code max 空位", "queued", {
     endpoint_id: "ep-pro",
     waiting_for: {
-      kind: "endpoint_slots",
+      kind: "account_slots",
       endpoint: "claude code max",
       used: 3,
       limit: 3,

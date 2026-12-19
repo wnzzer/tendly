@@ -978,7 +978,7 @@ test("only a plan to approve or a requirement under way can be cancelled", () =>
 test("a full endpoint or slot is a place in the queue, not a failure", () => {
   const t = (source, values = {}) => source.replace(/\{(\w+)\}/g, (_, key) => values[key] ?? "");
   const waiting_for = {
-    kind: "endpoint_slots",
+    kind: "account_slots",
     endpoint: "claude code max",
     used: 3,
     limit: 3,
@@ -990,7 +990,11 @@ test("a full endpoint or slot is a place in the queue, not a failure", () => {
   assert.equal(ticketAttention(queued), undefined);
   assert.deepEqual(ticketStatus(queued), { tone: "idle", label: "Queued", waiting: false, running: false });
   assert.equal(ticketStatusText(queued, t), "Queued · No. 2");
-  assert.equal(waitingText(waiting_for, t), "Waiting for a free slot on claude code max (3/3)");
+  assert.equal(waitingText(waiting_for, t), "Waiting for a free account slot for claude code max (3/3)");
+  assert.equal(
+    waitingText({ ...waiting_for, kind: "endpoint_slots" }, t),
+    "Waiting for a free slot on claude code max (3/3)",
+  );
   assert.equal(
     waitingText({ kind: "global_slots", used: 4, limit: 4, reason: "" }, t),
     "Waiting for a free worker slot (4/4)",
