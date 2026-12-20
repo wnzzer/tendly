@@ -48,6 +48,7 @@ import { composerDocument, composerMentions, type ComposerReference } from "./co
 import Icon from "./Icon.vue";
 import ContextMenu from "./ContextMenu.vue";
 import ChipMenu from "./ChipMenu.vue";
+import CodexSpeed from "./CodexSpeed.vue";
 import ChatEffortChip from "./ChatEffortChip.vue";
 import ChatPermissionChip from "./ChatPermissionChip.vue";
 import ChatEndpointChoices from "./ChatEndpointChoices.vue";
@@ -1641,7 +1642,9 @@ async function scrollToLatest(force = false) {
   el.scrollTop = el.scrollHeight;
   followBottom.value = true;
 }
+const speedRefresh = ref(0);
 function updateSnapshot(raw: unknown) {
+  speedRefresh.value++;
   const snapshot = parseConversationSnapshot(raw);
   // A resumed greeting carries only what follows the view's last event.
   const bounded = pruneChatEvents(
@@ -1689,6 +1692,7 @@ function attach(id: string, own: number) {
       // A turn starting is also worth reporting: the session takes its name from
       // the message that opened it, and the sidebar is where that name is read.
       if (message.type === "turn") emit("changed");
+      if (["turn", "ready", "settings", "error", "exit"].includes(message.type)) speedRefresh.value++;
     }
     void scrollToLatest();
   });
@@ -1719,6 +1723,10 @@ function attach(id: string, own: number) {
           emit("changed");
           void refreshBrainHandoff();
         }
+        return;
+      }
+      if (message && typeof message === "object" && (message as { type?: string }).type === "codex_speed_changed") {
+        speedRefresh.value++;
         return;
       }
       if (message && typeof message === "object" && (message as { type?: string }).type === "session_renamed") {
@@ -4050,7 +4058,12 @@ function keydown(event: KeyboardEvent) {
                   modelMenu?.close();
                   emit('profiles');
                 " /></ChatModelChip
-            ><ChatEffortChip
+            ><CodexSpeed
+              v-if="session.provider === 'codex' && !isPreview"
+              :key="session.id + '/' + session.configuration_revision"
+              :session-id="session.id"
+              :refresh="speedRefresh"
+            /><ChatEffortChip
               v-if="effortChoices.length"
               :choices="effortChoices"
               :live="liveEffort"
@@ -6779,6 +6792,26 @@ function keydown(event: KeyboardEvent) {
 .chat-composer.is-phone .chat-chip-strip :deep(.chip-menu-caret) {
   width: 10px;
   height: 10px;
+}
+
+/* With speed in the phone row, keep room for the model even alongside a
+   long branch or ticket title. The compact controls keep their full cards. */
+@container (max-width: 480px) {
+  .chat-composer.is-phone
+    .chat-chip-strip:has(.chat-speed)
+    :deep(:is(.chat-branch, .brain-target, .chat-effort) > summary) {
+    width: 34px;
+    padding: 0;
+    justify-content: center;
+  }
+  .chat-composer.is-phone
+    .chat-chip-strip:has(.chat-speed)
+    :deep(:is(.chat-branch, .brain-target, .chat-effort) > summary :is(.chip-menu-caret, .chip-menu-label)) {
+    display: none;
+  }
+  .chat-composer.is-phone .chat-chip-strip:has(.chat-speed) :deep(.chat-model > summary) {
+    padding-inline: 4px;
+  }
 }
 
 /* A control's card on a phone: the pane's width, choices at thumb height. Deep,

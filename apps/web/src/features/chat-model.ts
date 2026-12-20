@@ -15,6 +15,7 @@ export interface NativeModel {
   description?: string;
   efforts?: string[];
   isDefault?: boolean;
+  codex_fast?: boolean;
 }
 /** What a native request reaches for, as the bridge describes it. */
 export interface ApprovalScope {

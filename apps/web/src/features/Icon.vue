@@ -16,6 +16,7 @@ const paths: Record<string, string> = {
   ticket: "M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4z M15 7v2 M15 11v2 M15 15v2",
   git: "M6 3v12a5 5 0 0 0 10 0V8 M3 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0 M13 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
   superAgent: SUPER_AGENT_ICONS[SUPER_AGENT_ICON],
+  bolt: "M13 2 4 14h7l-1 8 10-13h-8z",
   spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z",
   terminal: "m5 7 5 5-5 5 M13 17h6",
   monitor: "M4 5h16v10H4z M9 19h6 M12 15v4",

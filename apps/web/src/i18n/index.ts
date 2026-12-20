@@ -1633,6 +1633,29 @@ export const zhCN: Readonly<Record<string, string>> = {
   "The header value must contain {key} exactly once, on one line": "请求头的值必须包含且只包含一个 {key}，且不能换行",
   "Use a query parameter name of letters, digits, _ . or -": "参数名只能包含字母、数字、_ . 或 -",
   "Authentication headers are managed by the balance configuration": "认证请求头由余额配置管理，脚本不能设置",
+  "Codex speed": "Codex 速度",
+  "Speed unavailable": "速度状态未知",
+  "Fast failed": "Fast 请求失败",
+  "Fast unavailable": "Fast 不可用",
+  "Next turn · Fast": "下一轮 · Fast",
+  "Next turn · Standard": "下一轮 · Standard",
+  "Fast unavailable for this client or model. Using Standard.": "当前客户端或模型未提供 Fast，使用 Standard。",
+  "Checking Fast support…": "正在检查 Fast 支持情况…",
+  "Fast request failed. Choose Standard or check access before retrying.":
+    "Fast 请求失败，请改用 Standard 或检查权限后重试。",
+  "Changes apply next turn.": "切换将在下一轮生效。",
+  "Fast requested this turn.": "本轮已请求 Fast。",
+  "This turn uses Standard.": "本轮使用 Standard。",
+  "Fast requested last turn.": "上轮已请求 Fast。",
+  "Fast uses more allowance or credits. Thinking depth stays the same.": "Fast 会消耗更多额度或点数，不改变思考深度。",
+  "This Codex client or model does not advertise Fast. Choose Standard.":
+    "当前 Codex 客户端或模型未提供 Fast，请选择 Standard。",
+  "This endpoint and model do not advertise Codex Fast. Choose Standard.":
+    "当前端点和模型未提供 Codex Fast，请选择 Standard。",
+  "Fast is unavailable for this Codex client or model. This turn uses Standard.":
+    "当前 Codex 客户端或模型不支持 Fast，本轮使用 Standard。",
+  "The Codex Fast request failed. Check access or choose Standard before retrying.":
+    "Codex Fast 请求失败，请检查权限或切回 Standard 后重试。",
   "Thinking depth": "思考深度",
   "Automatic · provider default": "自动 · 使用客户端默认值",
   "Plan · review before edits": "计划 · 修改前先审阅",

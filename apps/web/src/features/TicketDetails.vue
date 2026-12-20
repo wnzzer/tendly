@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import { errorMessage, providerLabel, request } from "./api";
+import CodexSpeed from "./CodexSpeed.vue";
 import ChatEffortChip from "./ChatEffortChip.vue";
 import ChatModelChip from "./ChatModelChip.vue";
 import type { NativeModel } from "./chat-model";
@@ -62,6 +63,7 @@ const endpoint = ref(
   props.destinations.some(profile => profile.id === props.ticket.endpoint_id) ? (props.ticket.endpoint_id ?? "") : "",
 );
 const model = ref(endpoint.value ? (props.ticket.model ?? "") : "");
+const fast = ref(!!endpoint.value && !!props.ticket.codex_fast);
 const effort = ref(endpoint.value ? (props.ticket.effort ?? "") : "");
 const profile = computed(() => props.destinations.find(profile => profile.id === endpoint.value));
 const selected = computed(() => props.profiles.find(profile => profile.id === props.ticket.endpoint_id));
@@ -88,6 +90,16 @@ const efforts = computed(
     options.value?.efforts ??
     [],
 );
+const offersFast = computed(
+  () => options.value?.models.find(entry => entry.id === (model.value || defaultModel.value))?.codex_fast === true,
+);
+const speedRefresh = ref(0);
+watch(
+  () => props.ticket,
+  () => {
+    speedRefresh.value++;
+  },
+);
 const staleModel = computed(() => !!model.value && !models.value.some(entry => entry.id === model.value));
 watch(
   () => profile.value?.id,
@@ -102,6 +114,7 @@ watch(
     if (previous) {
       model.value = "";
       effort.value = "";
+      fast.value = false;
     }
     if (!id) return;
     try {
@@ -119,6 +132,7 @@ watch(
 function pickModel(id: string) {
   if (model.value !== id) effort.value = "";
   model.value = id;
+  if (!offersFast.value) fast.value = false;
   modelChip.value?.close(true);
 }
 
@@ -129,6 +143,7 @@ function save() {
     endpointId: profile.value.id,
     model: model.value,
     effort: effort.value,
+    codex_fast: fast.value && offersFast.value,
   });
 }
 
@@ -507,6 +522,16 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               />
             </div>
           </template>
+          <template v-if="profile?.provider === 'codex'">
+            <span class="td-label">{{ t("Speed") }}</span>
+            <CodexSpeed
+              :ticket-id="ticket.id"
+              :draft="fast"
+              :supported="loading ? undefined : offersFast"
+              :disabled="busy || loading"
+              @pick="fast = $event"
+            />
+          </template>
           <p v-if="profile && options && !efforts.length" class="td-hint">
             {{ t("Thinking depth is unavailable for this model.") }}
           </p>
@@ -516,6 +541,10 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           </p>
         </form>
         <dl class="td-props">
+          <template v-if="!configuring && ticket.provider === 'codex' && ticket.session_id">
+            <dt>{{ t("Speed") }}</dt>
+            <dd><CodexSpeed :ticket-id="ticket.id" :session-id="ticket.session_id" :refresh="speedRefresh" /></dd>
+          </template>
           <template v-if="fallbackList || ticket.fallback_endpoints?.length === 0">
             <dt>{{ t("Fallback endpoints") }}</dt>
             <dd>{{ fallbackList || t("Primary endpoint only") }}</dd>

@@ -398,6 +398,7 @@ export interface Ticket {
   work_phase?: "coding" | "verification" | "wrap_up";
   model: string | null;
   effort: string | null;
+  codex_fast?: boolean;
   effective_model?: string | null;
   effective_effort?: string | null;
   effort_ignored?: boolean;
@@ -909,12 +910,19 @@ export interface TicketConfiguration {
   endpointId: string;
   model: string;
   effort: string;
+  codex_fast?: boolean;
 }
 
 export const setExecutor = (id: string, to: TicketConfiguration) =>
   request<RequirementView>(
     `${base}/tickets/${encodeURIComponent(id)}/executor`,
-    json("PUT", { provider: to.provider, endpoint_id: to.endpointId, model: to.model, effort: to.effort }),
+    json("PUT", {
+      provider: to.provider,
+      endpoint_id: to.endpointId,
+      model: to.model,
+      effort: to.effort,
+      codex_fast: to.codex_fast,
+    }),
   );
 
 /** Continue in the same worktree and branch on the ticket's or chosen configuration. */
@@ -927,6 +935,7 @@ export const restartTicket = (id: string, to?: TicketConfiguration) =>
           endpoint_id: to.endpointId,
           model: to.model,
           effort: to.effort,
+          codex_fast: to.codex_fast,
         }
       : {},
   );
