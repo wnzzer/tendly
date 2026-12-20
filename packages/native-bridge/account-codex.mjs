@@ -1,7 +1,7 @@
 // Codex accounts, through the official app-server account RPCs: sign-in,
 // logout, quota windows and earned rate-limit resets.
 import { AppServerCancelled, AppServerClient, AppServerError, AppServerTimeout } from './app-server.mjs';
-import { clean, numeric, RpcError } from './account-common.mjs';
+import { AccountTimeout, clean, numeric, RpcError } from './account-common.mjs';
 
 export function safeLoginUrl(value) {
   try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password && ['openai.com', 'chatgpt.com'].some(host => url.hostname === host || url.hostname.endsWith('.' + host)) ? url.href : undefined; } catch { return undefined; }
@@ -72,7 +72,7 @@ class RpcClient {
     catch (error) {
       if (error instanceof AppServerError) throw new RpcError(error.code);
       if (error instanceof AppServerCancelled) throw new Error('Account operation cancelled.');
-      if (error instanceof AppServerTimeout) throw new Error('Official account request timed out.');
+      if (error instanceof AppServerTimeout) throw new AccountTimeout();
       throw new Error('Native account process closed.');
     }
   }
@@ -104,7 +104,10 @@ async function readCodex(client, refresh, signal) {
       const limits = await client.request('account/rateLimits/read', {}, signal);
       view.limits = normalizeLimits(limits); view.capabilities.quota = true;
       view.capabilities.reset_quota = (view.limits.reset_credits ?? 0) > 0;
-    } catch { view.error = 'Official quota information is unavailable for this client or account.'; }
+      if (!view.limits.primary && !view.limits.secondary) view.error = 'Official quota information is unavailable for this client or account.';
+    } catch (cause) {
+      view.error = cause instanceof AccountTimeout ? cause.message : 'Official quota information is unavailable for this client or account.';
+    }
   }
   return view;
 }

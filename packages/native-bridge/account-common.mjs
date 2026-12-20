@@ -7,3 +7,8 @@ export const noCapabilities = () => ({ login: false, refresh_token: false, quota
 export class RpcError extends Error {
   constructor(code) { super(code === -32601 ? 'Installed client does not support this official account operation.' : 'Official account operation failed.'); this.code = code; }
 }
+
+// Only fixed messages can cross the bridge. Never forward native diagnostics.
+export class AccountTimeout extends Error {
+  constructor() { super('Official account request timed out.'); }
+}

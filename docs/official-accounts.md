@@ -68,6 +68,7 @@ agy 自己管理 Google 登录，可以使用 macOS 登录钥匙串。Tendly 通
 
 **现在。** 服务端自己查（`crates/server/src/accounts/refresh.rs`），不需要打开页面：
 
+- 后台最多同时查询 4 个账号。同一账号重叠的相同只读查询共用一次结果，包括失败。Gemini 的刷新状态和查询用量共用一次 agy 查询。Claude 的登录状态和限频用量查询分开处理。
 - 后台定时查询只覆盖用户在账号页打开了「自动查询剩余额度」的账号（偏好 `auto_refresh_accounts`，旧的 `official_auto_refresh:true` 仍表示全部）。间隔：agy 和 Codex（免费的账号读取）5 分钟，Claude（官方 usage 接口限频）15 分钟。重启后若缓存读数比一个间隔还新，不会立刻再查。
 - 失败退避：连续第 n 次失败后等「间隔 × 2^(n−1)」，最长 2 小时；接口给了 `retry_after` 时不少于它。成功后恢复正常间隔。手动点「查询用量」也计入同一套记录。
 - 会话收到额度/限流错误（如 agy 的 `Individual quota reached … Resets in 3h51m`、Codex 的 `usage limit … try again in …`、Claude 的 `usage limit reached|<epoch>`）时：额度类错误把账号标为**已用尽**，带上从错误里读出的重置时间；对开启了自动查询的账号立刻查一次（同一账号一分钟内最多一次）。带重置时间的标记持续到该时间（被拒的可能是界面不显示的模型组）；没带时间的，下次成功读数显示还有余量或经过两个刷新间隔就解除。当前读数里某个窗口用到 100% 且未到重置时间，同样算已用尽。

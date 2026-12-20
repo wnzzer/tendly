@@ -5,7 +5,7 @@ import { spawnNative as spawn } from './native-spawn.mjs';
 import { readFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
-import { clean, noCapabilities, numeric, RpcError } from './account-common.mjs';
+import { AccountTimeout, clean, noCapabilities, numeric, RpcError } from './account-common.mjs';
 
 // Claude Code publishes subscription usage to its status line command as a
 // documented JSON payload on stdin. The explicit usage action prefers the
@@ -149,6 +149,9 @@ async function fetchClaudeOAuthUsage(accessToken, userAgent, url = CLAUDE_OAUTH_
     const raw = await response.text();
     if (Buffer.byteLength(raw) > MAX_CLAUDE_CREDENTIAL_BYTES) throw Error('response too large');
     return JSON.parse(raw);
+  } catch (cause) {
+    if (controller.signal.aborted) throw new AccountTimeout();
+    throw cause;
   } finally { clearTimeout(timer); }
 }
 
@@ -202,7 +205,7 @@ async function claudeStatus(job, env) {
   if (job.action !== 'read' || job.refresh_token) throw new RpcError(-32601);
   const child = spawn(job.program || 'claude', ['auth', 'status', '--json'], { cwd: job.config_dir, env, stdio: ['ignore', 'pipe', 'ignore'] });
   const result = await new Promise((resolveStatus, rejectStatus) => {
-    let data = ''; const timer = setTimeout(() => { child.kill('SIGKILL'); rejectStatus(new Error('Status timed out.')); }, 15000);
+    let data = ''; const timer = setTimeout(() => { child.kill('SIGKILL'); rejectStatus(new AccountTimeout()); }, 15000);
     child.stdout.setEncoding('utf8'); child.stdout.on('data', chunk => { data += chunk; if (data.length > 65536) { child.kill('SIGKILL'); clearTimeout(timer); rejectStatus(new Error('Status response exceeds limit.')); } });
     child.once('error', () => { clearTimeout(timer); rejectStatus(new Error('Native Claude client is unavailable.')); });
     child.once('exit', () => { clearTimeout(timer); try { resolveStatus(JSON.parse(data)); } catch { rejectStatus(new RpcError(-32601)); } });
@@ -218,7 +221,7 @@ async function claudeStatus(job, env) {
 async function claudeUsage(job, env) {
   const view = await claudeStatus({ ...job, action: 'read' }, env);
   const credential = await readClaudeOAuthCredential(job);
-  let failure;
+  let failure, timeout;
   if (credential?.accessToken && view.status === 'signed_in') {
     const userAgent = await claudeUserAgent(job);
     // Profile failures must not hide official percentages or reuse a cached
@@ -246,6 +249,7 @@ async function claudeUsage(job, env) {
       // the page blank with nothing the user could act on. A local capture may
       // still be usable, so continue to the native status-line fallback below.
       failure = usageFailure(cause);
+      if (cause instanceof AccountTimeout) timeout = cause.message;
     }
   }
   const path = claudeStatusPath(job.config_dir, job.config_env);
@@ -259,6 +263,7 @@ async function claudeUsage(job, env) {
     return {
       ...view,
       limits: {},
+      ...(timeout ? { error: timeout } : {}),
       usage: {
         // A real query failure names itself. Only when no query ran do we fall
         // back to describing the missing credential or capture.

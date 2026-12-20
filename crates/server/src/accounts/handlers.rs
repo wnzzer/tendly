@@ -372,11 +372,7 @@ pub(super) async fn check_locked(
     usage: bool,
     guard: &mut Option<CompletedCheck>,
 ) -> Result<AccountView> {
-    let result = if usage {
-        usage_locked(state, record).await
-    } else {
-        read_locked(state, record).await
-    };
+    let result = run_check(state, record, usage).await;
     *guard = Some(CompletedCheck {
         usage,
         finished: std::time::Instant::now(),
@@ -385,25 +381,6 @@ pub(super) async fn check_locked(
     result
 }
 
-/// Read the account's state, which for Codex carries its quota, and note how
-/// the check went. The caller holds the account's operation lock.
-async fn read_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
-    let (id, provider) = (record.id, record.provider);
-    if let Err(error) = run_operation(
-        state,
-        record,
-        json!({"action":"read","refresh_token":false}),
-    )
-    .await
-    {
-        note_attempt(state, id, provider, Err(&error.message));
-        return Err(error);
-    }
-    let mut current = view(state, id)?;
-    note_attempt(state, id, provider, Ok(&current));
-    annotate(state, id, &mut current);
-    Ok(current)
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RenameAccount {
@@ -561,13 +538,52 @@ pub(super) async fn usage(
 ) -> Result<Json<AccountView>> {
     manual_check(&state, id, true).await.map(Json)
 }
-/// Ask the account's client for its usage, keep a good reading, and note how
-/// the check went. Used by an explicit check and by the background refresher
-/// (refresh.rs); the caller holds the account's operation lock.
-async fn usage_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
+/// The caller holds the per-account operation gate. A Claude status read
+/// spends no usage check and must not reset the provider's backoff.
+async fn run_check(state: &AppState, record: AccountRecord, usage: bool) -> Result<AccountView> {
     let (id, provider) = (record.id, record.provider);
+    let job = if usage {
+        json!({"action":"usage"})
+    } else {
+        json!({"action":"read","refresh_token":false})
+    };
+    if !usage && provider != ProviderKind::Codex {
+        run_operation(state, record, job).await?;
+        return view(state, id);
+    }
     let previous = view(state, id).ok();
-    if let Err(error) = run_operation(state, record, json!({"action":"usage"})).await {
+    let outcome = run_operation(state, record, job).await;
+    // Store retained windows in the manager too. A later list read must see
+    // the same timestamps even for Codex, which has no usage.json cache.
+    if let Some(current) = state
+        .accounts
+        .inner
+        .lock()
+        .expect("accounts lock")
+        .views
+        .get_mut(&id)
+    {
+        if outcome.is_err() {
+            // A bridge failure can leave the previous payload in place with a
+            // new checked_at. It is not a new observation.
+            current.limits = None;
+            current.usage = None;
+            current.capabilities.reset_quota = false;
+        }
+        if current.error.is_some() || current.status == "error" {
+            current.capabilities.usage |= usage;
+            current.usage.get_or_insert_with(|| UsageView {
+                availability: "query_failed".into(),
+                capture_path: None,
+                captured_at: None,
+                source: None,
+                retry_after_seconds: None,
+                retained_checked_at: None,
+            });
+        }
+        retain_previous_usage(current, previous);
+    }
+    if let Err(error) = outcome {
         note_attempt(state, id, provider, Err(&error.message));
         return Err(error);
     }
@@ -586,7 +602,8 @@ async fn usage_locked(state: &AppState, record: AccountRecord) -> Result<Account
     }
     // A reading the user spent an allowance on is persisted before anything
     // else can overwrite it, so it survives refreshes and restarts.
-    if plan(provider).is_some_and(|plan| succeeded(plan, &current))
+    if usage
+        && plan(provider).is_some_and(|plan| succeeded(plan, &current))
         && let Some(limits) = current.limits.clone()
         && let Some(checked_at) = figures_at(&current)
     {
@@ -604,28 +621,9 @@ async fn usage_locked(state: &AppState, record: AccountRecord) -> Result<Account
             },
         );
     }
-    retain_previous_usage(&mut current, previous.or_else(|| cached_view(state, id)));
     note_attempt(state, id, provider, Ok(&current));
     annotate(state, id, &mut current);
     Ok(current)
-}
-/// The stored reading as a stand-in previous view, so a refused query can fall
-/// back to it even when this process has never served a successful one.
-pub(super) fn cached_view(state: &AppState, id: Uuid) -> Option<AccountView> {
-    let cached = read_usage_cache(state, id)?;
-    let mut view = view(state, id).ok()?;
-    let availability = cached.availability(view.provider);
-    view.checked_at = Some(cached.checked_at);
-    view.limits = Some(cached.limits);
-    view.usage = Some(UsageView {
-        availability,
-        capture_path: None,
-        captured_at: None,
-        source: cached.source,
-        retry_after_seconds: None,
-        retained_checked_at: None,
-    });
-    Some(view)
 }
 /// The official endpoint rate-limits tightly, so pressing Check usage twice
 /// would otherwise wipe figures the user just fetched. On a failed attempt keep
@@ -637,19 +635,29 @@ pub(super) fn retain_previous_usage(current: &mut AccountView, previous: Option<
             .as_ref()
             .is_some_and(|value| value.primary.is_some() || value.secondary.is_some())
     };
-    if !current.usage.as_ref().is_some_and(|usage| {
-        matches!(
-            usage.availability.as_str(),
-            "rate_limited" | "query_failed" | "unauthorized"
-        )
-    }) || has_windows(&current.limits)
+    if current.status == "signed_out"
+        || !current.usage.as_ref().is_some_and(|usage| {
+            matches!(
+                usage.availability.as_str(),
+                "rate_limited" | "query_failed" | "unauthorized" | "not_reported"
+            )
+        })
+        || has_windows(&current.limits)
     {
         return;
     }
     let Some(previous) = previous.filter(|previous| has_windows(&previous.limits)) else {
         return;
     };
-    current.limits = previous.limits;
+    if matches!((&current.email, &previous.email), (Some(now), Some(then)) if now != then) {
+        return;
+    }
+    // Carry only the displayed percentages, never an old reset authorization.
+    if let Some(limits) = previous.limits {
+        let retained = current.limits.get_or_insert_with(Limits::default);
+        retained.primary = limits.primary;
+        retained.secondary = limits.secondary;
+    }
     if let Some(usage) = current.usage.as_mut() {
         // Provenance travels with the figures, not with the failed attempt, so
         // retained numbers are never relabelled as a different source.

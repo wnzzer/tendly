@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { executeAccount, isolatedEnvironment } from './account.mjs';
-import { RpcError } from './account-common.mjs';
+import { AccountTimeout, RpcError } from './account-common.mjs';
 import { claudeStatusPath, normalizeClaudeProfile, normalizeClaudeLimits, retryAfterSeconds, UsageQueryError, usageFailure } from './account-claude.mjs';
 import { normalizeLimits, safeLoginUrl } from './account-codex.mjs';
 
@@ -42,6 +42,14 @@ test('official account reads normalize only display fields and preserve epoch-se
   assert.ok(!JSON.stringify(f.events).includes('NEVER_RETURN_FAKE_TOKEN'));
   assert.deepEqual(f.calls.slice(0, 2).map(call => call.method), ['initialize', 'initialized']);
   assert.ok(f.closed);
+});
+test('quota timeouts keep a safe reason without passing through native diagnostics', async () => {
+  for (const cause of [new AccountTimeout(), Error('private native diagnostic')]) {
+    const f = fixture({ 'account/rateLimits/read': async () => { throw cause; } });
+    const view = await executeAccount({ ...job, action: 'read' }, f.options);
+    assert.equal(view.error, cause instanceof AccountTimeout ? 'Official account request timed out.' : 'Official quota information is unavailable for this client or account.');
+    assert.equal(view.capabilities.reset_quota, false);
+  }
 });
 test('device login holds the official app-server until login completion, without external token exchange', async () => {
   let complete;
@@ -257,6 +265,11 @@ test('a failed usage query reports why instead of silently showing nothing', asy
     // An expired credential needs a native sign-in, not a network check.
     globalThis.fetch = async () => new Response('{}', { status: 401 });
     assert.equal((await executeAccount(job, {})).usage.availability, 'unauthorized');
+
+    globalThis.fetch = async () => { throw new AccountTimeout(); };
+    const timeout = await executeAccount(job, {});
+    assert.equal(timeout.usage.availability, 'query_failed');
+    assert.equal(timeout.error, 'Official account request timed out.');
 
     // Anything else stays the generic transport failure.
     globalThis.fetch = async () => { throw Error('socket hang up'); };

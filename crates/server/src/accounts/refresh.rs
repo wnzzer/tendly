@@ -617,6 +617,8 @@ pub async fn reserve_quota(
             return None;
         }
     }
+    // A proxy edit or removal may have finished while we waited.
+    let record = super::record(state, id).ok()?;
     let checked = check_locked(state, record, plan.action == "usage", &mut guard)
         .await
         .ok()?;

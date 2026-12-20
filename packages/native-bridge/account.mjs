@@ -6,7 +6,7 @@
 // This is the entry point and dispatcher; each client's operations live in its
 // account adapter, named in clients.mjs.
 import { CLIENTS, clientFor } from './clients.mjs';
-import { noCapabilities, RpcError } from './account-common.mjs';
+import { AccountTimeout, noCapabilities, RpcError } from './account-common.mjs';
 import { realpath, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,7 +54,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         });
         await executeAccount(job, { emit, signal: controller.signal, authorizeReset });
       } catch (error) {
-        emit({ type: 'view', view: { status: error instanceof RpcError && error.code === -32601 ? 'unknown' : 'error', error: error instanceof RpcError ? error.message : 'Official account operation did not complete. Check native client availability and try again.', checked_at: new Date().toISOString(), capabilities: noCapabilities() } });
+        emit({ type: 'view', view: { status: error instanceof RpcError && error.code === -32601 ? 'unknown' : 'error', error: error instanceof RpcError || error instanceof AccountTimeout ? error.message : 'Official account operation did not complete. Check native client availability and try again.', checked_at: new Date().toISOString(), capabilities: noCapabilities() } });
       } finally { done = true; input.close(); process.stdin.destroy(); process.removeListener('SIGTERM', cancel); process.removeListener('SIGINT', cancel); }
     })();
   });

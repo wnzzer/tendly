@@ -1343,11 +1343,14 @@ async fn only_current_verified_quota_can_block_an_endpoint() {
 #[tokio::test]
 async fn slow_background_checks_overlap_and_manual_reads_share_only_the_in_flight_result() {
     let f = Fixture::new();
-    let slow = f.create(ProviderKind::Gemini).await;
-    let fast = f.create(ProviderKind::Gemini).await;
+    let mut accounts = Vec::new();
+    for _ in 0..5 {
+        accounts.push(f.create(ProviderKind::Gemini).await);
+    }
+    let ids: Vec<_> = accounts.iter().map(|account| account.id).collect();
     f.state
         .store
-        .set_preferences(&json!({"auto_refresh_accounts":[slow.id, fast.id]}))
+        .set_preferences(&json!({"auto_refresh_accounts":ids}))
         .unwrap();
     let bridge = f.root.join("native-bridge");
     fs::create_dir(&bridge).unwrap();
@@ -1369,14 +1372,24 @@ input.once('line', async () => {
   process.stdin.destroy();
 });
 "#).unwrap();
-    let slow_dir = Path::new(&slow.storage_path);
-    let fast_dir = Path::new(&fast.storage_path);
     let overlap = async {
-        while !slow_dir.join("checks").exists() || !fast_dir.join("checks").exists() {
+        let started =
+            |account: &&AccountView| Path::new(&account.storage_path).join("checks").exists();
+        while accounts.iter().filter(started).count() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        fs::write(fast_dir.join("release"), "").unwrap();
-        while view(&f.state, fast.id).unwrap().checked_at.is_none() {
+        // No process has been released: even a fifth *launch* is too many.
+        assert_eq!(f.state.accounts.inner.lock().unwrap().generations.len(), 4);
+        let slow = accounts.iter().find(started).unwrap();
+        let slow_dir = Path::new(&slow.storage_path);
+        for account in accounts.iter().filter(|a| a.id != slow.id) {
+            fs::write(Path::new(&account.storage_path).join("release"), "").unwrap();
+        }
+        while accounts
+            .iter()
+            .filter(|a| a.id != slow.id)
+            .any(|a| !quota_figures_fresh(&view(&f.state, a.id).unwrap()))
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(view(&f.state, slow.id).unwrap().checked_at.is_none());
@@ -1389,16 +1402,70 @@ input.once('line', async () => {
         let first = first.unwrap().0;
         assert_eq!(first.checked_at, second.unwrap().0.checked_at);
         assert_eq!(first.limits.unwrap().primary.unwrap().used_percent, 12.0);
+        slow
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(refresh_due(&f.state), overlap);
+    let ((), slow) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(refresh_due(&f.state), overlap)
     })
     .await
-    .expect("both checks must start before either is released");
+    .expect("all other checks must finish while one account is held");
+    let slow_dir = Path::new(&slow.storage_path);
     assert_eq!(fs::read(slow_dir.join("checks")).unwrap(), b"x");
     // A later explicit check still goes to the provider.
     let _ = usage(State(f.state.clone()), RoutePath(slow.id))
         .await
         .unwrap();
     assert_eq!(fs::read(slow_dir.join("checks")).unwrap(), b"xx");
+}
+
+#[tokio::test]
+async fn codex_quota_and_bridge_failures_keep_the_original_windows_but_never_reset_credits() {
+    let f = Fixture::new();
+    let account = f.create(ProviderKind::Codex).await;
+    let bridge = f.root.join("native-bridge");
+    fs::create_dir(&bridge).unwrap();
+    fs::write(bridge.join("history.mjs"), "").unwrap();
+    fs::write(
+        bridge.join("account.mjs"),
+        r#"
+import { existsSync } from 'node:fs';
+process.stdin.once('data', () => {
+  if (existsSync('crash')) process.exit(1);
+  const failed = existsSync('failed');
+  console.log(JSON.stringify({type:'view',view:{
+    status:'signed_in', checked_at:new Date().toISOString(),
+    error:failed ? 'Official account request timed out.' : null,
+    limits:failed ? null : {primary:{used_percent:42},reset_credits:1},
+    capabilities:{login:true, refresh_token:true, quota:!failed, reset_quota:!failed, logout:true}
+  }}));
+  process.stdin.destroy();
+});
+"#,
+    )
+    .unwrap();
+    let read = || {
+        refresh(
+            State(f.state.clone()),
+            RoutePath(account.id),
+            Json(Refresh {
+                refresh_token: false,
+            }),
+        )
+    };
+    let success = read().await.unwrap().0;
+    let original = figures_at(&success).unwrap();
+    assert!(quota_figures_fresh(&success));
+    for (attempt, flag) in ["failed", "crash"].into_iter().enumerate() {
+        fs::write(Path::new(&account.storage_path).join(flag), "").unwrap();
+        let result = read().await;
+        assert_eq!(result.is_err(), flag == "crash");
+        let retained = view(&f.state, account.id).unwrap();
+        assert_eq!(figures_at(&retained), Some(original));
+        assert!(!quota_figures_fresh(&retained));
+        assert_eq!(retained.quota_refresh.unwrap().failures, attempt as u32 + 1);
+        let limits = retained.limits.unwrap();
+        assert_eq!(limits.primary.unwrap().used_percent, 42.0);
+        assert!(limits.reset_credits.is_none());
+        assert!(!retained.capabilities.reset_quota);
+    }
 }
