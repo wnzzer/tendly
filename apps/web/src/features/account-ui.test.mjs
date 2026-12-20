@@ -294,6 +294,7 @@ test("a quota window past its reset reads as unused, not as the full figure it l
   const spent = { used_percent: 100, window_minutes: 300, resets_at: (now - 60_000) / 1000 };
   assert.equal(accountLimitExpired(spent, now), true);
   assert.equal(accountLimitPercent(spent, now), 0);
+  assert.equal(accountLimitPercent(spent, now, true), 100, "a stale reading keeps the percentage originally reported");
   const live = { ...spent, resets_at: (now + 60_000) / 1000 };
   assert.equal(accountLimitPercent(live, now), 100);
   assert.equal(accountLimitPercent({ used_percent: 40 }, now), 40, "no reset time: taken as reported");

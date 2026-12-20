@@ -356,6 +356,15 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Recent turns could not route to one or more models": "最近的回合无法路由到部分模型",
   "Retry availability": "重试可用性",
   "Old data": "旧数据",
+  "Could not load the account list. {error}": "账号列表读取失败。{error}",
+  "Could not load the allowance list. {error}": "额度列表读取失败。{error}",
+  "{provider} quota check failed. Check the server network or proxy.":
+    "{provider} 额度查询失败，请检查服务器网络或代理。",
+  "agy did not answer within 45 seconds; it may not be able to reach Google.":
+    "额度查询超时（45 秒），请检查能否通过当前网络或代理连接 Google。",
+  "Official account operation timed out": "官方账号操作超时。",
+  "Official account request timed out.": "官方账号请求超时。",
+  "Official quota information is unavailable for this client or account.": "该客户端或账号暂时无法提供官方额度。",
   "None of {provider}'s endpoints can be used now. Fix one, or add another, in Endpoint profiles.":
     "{provider} 的端点现在都不可用。请在端点配置里修好一个，或再添加一个。",
   "Choose an endpoint. There is no default; the one you used last is chosen next time.":

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { openBrowser, startGateway } from "./harness.mjs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openBrowser, startGateway, until } from "./harness.mjs";
 
 test("usage defaults to today on each visit and renders without waiting for allowance", async t => {
   const gateway = await startGateway();
@@ -147,4 +150,133 @@ test("an official check leaves other accounts usable and its cooldown stays on i
   await card(claude).locator(".quota-refresh small").waitFor();
   assert.ok(await card(gemini).locator(".quota-refresh").isEnabled());
   assert.ok(await card(codex).locator(".quota-refresh").isEnabled());
+});
+
+test("a held agy shares its failure across both pages while other accounts finish", {
+  skip: process.platform === "win32",
+}, async t => {
+  const bin = await mkdtemp(join(tmpdir(), "tendly-test-agy-"));
+  const agy = join(bin, "agy");
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  await writeFile(agy, `#!/usr/bin/env node
+const fs = require("node:fs");
+const dir = process.env.HOME + "/.gemini/";
+if (process.argv[2] !== "usage") process.exit(2);
+fs.appendFileSync(dir + "checks", "x");
+function respond() {
+  if (fs.existsSync(dir + "hold")) return setTimeout(respond, 25);
+  if (fs.existsSync(dir + "fail")) {
+    console.error("private fixture data");
+    process.exit(7);
+  }
+  const left = fs.existsSync(dir + "updated") ? "61%" : "75%";
+  console.log(["Gemini Models", "Five Hour Limit Remaining", left, new Date(Date.now() + 3600000).toISOString()].join("\\t"));
+}
+respond();
+`, { mode: 0o700 });
+  const gateway = await startGateway({ env: () => ({
+    TENDLY_GEMINI_BIN: agy,
+    // The development gateway needs the account entry point, not a directory.
+    ...(!process.env.TENDLY_E2E_SERVER && { TENDLY_ACCOUNT_BRIDGE: join(import.meta.dirname, "../../packages/native-bridge/account.mjs") }),
+  }) });
+  t.after(() => gateway.stop());
+  const browser = await openBrowser(gateway);
+  t.after(() => browser.close());
+  const seed = async name => {
+    const account = await browser.api("/accounts", { name, provider: "gemini" });
+    const view = await browser.api(`/accounts/${account.id}/usage`, {});
+    assert.equal(view.usage?.availability, "available", view.error);
+    await writeFile(join(view.storage_path, "updated"), "");
+    return view;
+  };
+  const [slow, fast, other] = await Promise.all(["A held", "B quick", "C quick"].map(seed));
+  const hold = join(slow.storage_path, "hold");
+  await writeFile(hold, "");
+  await writeFile(join(slow.storage_path, "fail"), "");
+  const results = () => readFile(join(slow.storage_path, "checks"), "utf8");
+  const settings = await browser.newPage(), usage = await browser.newPage();
+  await Promise.all([settings.goto(gateway.base + "/settings/accounts"), usage.goto(gateway.base + "/usage")]);
+  const card = account => usage.locator(".quota-card", { hasText: account.name });
+  const row = account => settings.locator(".account-choice", { hasText: account.name });
+  const check = account => card(account).locator(".quota-refresh");
+  const clickTwice = button => button.evaluate(node => { node.click(); node.click(); });
+  const status = settings.getByRole("button", { name: "刷新官方状态" });
+  const query = settings.getByRole("button", { name: "查询用量", exact: true });
+  await row(slow).click();
+  await clickTwice(status);
+  await until(async () => (await results()) === "xx", 5000, "agy starting");
+  assert.ok(await query.isDisabled());
+  await clickTwice(check(slow));
+  await card(slow).locator('[aria-busy="true"]').waitFor();
+  assert.ok(await check(slow).isDisabled());
+  await row(fast).click();
+  await query.click();
+  await check(other).click();
+  await row(fast).locator(".account-mini", { hasText: "61%" }).waitFor();
+  await card(other).locator(".quota-percent", { hasText: "61%" }).waitFor();
+  assert.equal(await row(slow).getAttribute("aria-busy"), "true");
+  assert.ok(await check(slow).isDisabled());
+
+  await rm(hold);
+  await card(slow).locator(".quota-notice", { hasText: "exited with 7" }).waitFor();
+  await row(slow).getByText("旧数据").waitFor();
+  assert.match(await settings.locator(".account-choice.selected").innerText(), /B quick/);
+  await row(slow).click();
+  for (const error of [settings.locator(".account-error"), card(slow).locator(".quota-notice")]) {
+    assert.match(await error.innerText(), /Gemini.*agy.*exited with 7/);
+    assert.doesNotMatch(await error.innerText(), /Claude|private fixture data/);
+  }
+  assert.ok(await status.isDisabled());
+  assert.ok(await check(slow).isDisabled());
+  assert.match(await row(slow).innerText(), /75%/);
+  assert.match(await card(slow).innerText(), /75%[\s\S]*旧数据/);
+  assert.equal(await results(), "xx", "one seed and one failed agy, with no retry");
+  const current = await browser.api(`/accounts/${slow.id}`);
+  assert.equal(current.quota_refresh.figures_checked_at, slow.quota_refresh.figures_checked_at);
+  assert.equal(current.quota_refresh.failures, 1);
+  assert.ok(current.quota_refresh.stale);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("quota timeouts and list failures are visible without replacing old figures", async t => {
+  const gateway = await startGateway();
+  const browser = await openBrowser(gateway);
+  t.after(async () => { await browser.close(); await gateway.stop(); });
+  const page = await browser.newPage();
+  const account = await browser.api("/accounts", { name: "Personal", provider: "gemini" });
+  const failed = {
+    ...account, status: "error", usage: { availability: "query_failed", source: "agy_quota" },
+    limits: { primary: { used_percent: 28, window_minutes: 300 } },
+    quota_refresh: { stale: true, failures: 1, figures_checked_at: new Date().toISOString() },
+  };
+  await page.route("**/api/accounts", route => route.fulfill({ json: [failed] }));
+  await page.route(`**/api/accounts/${account.id}/usage`, route => route.fulfill({ json: {
+    ...failed, error: "agy did not answer within 45 seconds; it may not be able to reach Google.",
+  } }));
+  await page.goto(gateway.base + "/settings/accounts");
+  const error = page.locator(".account-error");
+  await error.filter({ hasText: "Gemini" }).waitFor();
+  assert.doesNotMatch(await error.innerText(), /Claude/);
+  await page.getByRole("button", { name: "查询用量", exact: true }).click();
+  await error.filter({ hasText: /Gemini.*超时.*45/ }).waitFor();
+  await page.route("**/api/usage/allowance", route => route.fulfill({ json: [{
+    account_id: account.id, account: account.name, provider: "gemini", window: "primary",
+    window_minutes: 300, used_percent: 28, resets_at: null, estimated_remaining_tokens: null, used_tokens: 0,
+  }] }));
+  await page.goto(gateway.base + "/usage");
+  const notice = page.locator(".quota-notice");
+  await notice.filter({ hasText: "Gemini" }).waitFor();
+  assert.doesNotMatch(await notice.innerText(), /Claude/);
+  const fail = route => route.fulfill({ status: 503, json: { error: "fixture offline" } });
+  await page.route("**/api/usage/allowance", fail);
+  await page.locator(".quota-refresh").click();
+  await notice.filter({ hasText: /Gemini.*超时.*45/ }).waitFor();
+  await page.getByRole("alert").filter({ hasText: /额度列表读取失败.*fixture offline/ }).waitFor();
+  assert.match(await page.locator(".quota-card").innerText(), /72%[\s\S]*旧数据/);
+  await page.goto(gateway.base + "/settings/accounts");
+  await page.locator(".account-mini", { hasText: "72%" }).waitFor();
+  await page.route("**/api/accounts", fail);
+  await page.getByRole("button", { name: "刷新账号列表" }).click();
+  await page.getByRole("alert").filter({ hasText: /账号列表读取失败.*fixture offline/ }).waitFor();
+  assert.match(await page.locator(".account-mini").innerText(), /72%/);
 });

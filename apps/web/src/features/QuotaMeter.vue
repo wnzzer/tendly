@@ -20,7 +20,7 @@ import { useI18n } from "../i18n";
  * beside it says when it comes back — "resets in 2h 18m" rather than a
  * timestamp to subtract in one's head — and the colour turns as it runs low.
  */
-const props = defineProps<{ position: "primary" | "secondary"; limit?: AccountLimit }>();
+const props = defineProps<{ position: "primary" | "secondary"; limit?: AccountLimit; stale?: boolean }>();
 const { t, locale } = useI18n();
 const now = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -34,7 +34,7 @@ onBeforeUnmount(() => {
 });
 
 const expired = computed(() => accountLimitExpired(props.limit, now.value));
-const percent = computed(() => accountLimitPercent(props.limit, now.value));
+const percent = computed(() => accountLimitPercent(props.limit, now.value, props.stale));
 const level = computed(() => quotaLevel(percent.value));
 const title = computed(() => {
   const name = quotaWindowTitle(props.position, props.limit);
@@ -44,7 +44,9 @@ const resetsAt = computed(() => accountResetDate(props.limit?.resets_at));
 const until = computed(() => (resetsAt.value ? untilLabel(resetsAt.value.getTime() - now.value) : undefined));
 const resetLine = computed(() =>
   expired.value
-    ? t("Reset · starts again with your next message")
+    ? props.stale
+      ? t("Old data")
+      : t("Reset · starts again with your next message")
     : !until.value
       ? t("Reset time unavailable")
       : until.value.soon

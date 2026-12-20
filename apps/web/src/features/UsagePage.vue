@@ -62,6 +62,8 @@ const report = shallowRef<UsageReport>(),
   loading = ref(false),
   error = ref(""),
   unsupported = ref(false);
+const allowanceError = ref(""),
+  accountsError = ref("");
 let reportRequest: AbortController | undefined;
 let allowanceRequest: AbortController | undefined;
 let accountsRequest: AbortController | undefined;
@@ -99,16 +101,32 @@ async function loadAllowance() {
   allowanceRequest?.abort();
   const pending = new AbortController();
   allowanceRequest = pending;
-  const rows = await request<Allowance[]>("/usage/allowance", { signal: pending.signal }).catch(() => undefined);
-  if (rows && !pending.signal.aborted) allowance.value = rows;
+  try {
+    const rows = await request<Allowance[]>("/usage/allowance", { signal: pending.signal });
+    if (pending.signal.aborted) return;
+    allowance.value = rows;
+    allowanceError.value = "";
+  } catch (cause) {
+    if (!pending.signal.aborted)
+      allowanceError.value = t("Could not load the allowance list. {error}", { error: errorMessage(cause) });
+  }
 }
 
 async function loadAccounts() {
   accountsRequest?.abort();
   const pending = new AbortController();
   accountsRequest = pending;
-  const views = await request<AccountView[]>("/accounts", { signal: pending.signal }).catch(() => undefined);
-  if (views && !pending.signal.aborted) accountViews.value = views;
+  try {
+    const views = await request<AccountView[]>("/accounts", { signal: pending.signal });
+    if (pending.signal.aborted) return;
+    accountViews.value = views;
+    accountsError.value = "";
+  } catch (cause) {
+    if (!pending.signal.aborted)
+      accountsError.value = t("Could not load the account list. {error}", { error: errorMessage(cause) });
+  } finally {
+    if (accountsRequest === pending) accountsRequest = undefined;
+  }
 }
 
 function refresh() {
@@ -186,12 +204,21 @@ onBeforeUnmount(() => {
   resize?.disconnect();
 });
 
-const checks = useAccountChecks();
-const quotaNotice = reactive<Record<string, string>>({});
 const accountViews = ref<AccountView[]>([]);
+const checks = useAccountChecks(view => {
+  const index = accountViews.value.findIndex(item => item.id === view.id);
+  if (index >= 0) accountViews.value[index] = view;
+  // Supersede an older in-flight snapshot, including when a check started
+  // in the accounts dialog and finished after navigation.
+  if (index < 0 || accountsError.value || accountsRequest) void loadAccounts();
+  void loadAllowance();
+});
+const byId = computed(() => new Map(accountViews.value.map(view => [view.id, view])));
 function quotaSource(id: string) {
-  const view = accountViews.value.find(item => item.id === id);
-  return view && officialQuotaSource(view);
+  const view = byId.value.get(id);
+  // A failed Codex bridge startup reports no capabilities. Its ordinary
+  // read is still available, without enabling any account mutations.
+  return view && (officialQuotaSource(view) ?? (view.provider === "codex" ? "refresh" : undefined));
 }
 function quotaRefreshTitle(id: string): string {
   if (checks.pending.has(id)) return t("Checking usage…");
@@ -207,26 +234,30 @@ const QUOTA_NOTICES: Partial<Record<NonNullable<AccountView["usage"]>["availabil
   not_reported: "The official client did not report usage for this account. No estimate is shown.",
   credential_unavailable:
     "The official Claude OAuth credential could not be read from its native storage. Sign in with Claude Code, then query again.",
-  query_failed: "The official Claude usage endpoint could not be reached. Check the network, then query again.",
   unauthorized:
     "The official Claude usage endpoint rejected the stored credential. Sign in again with Claude Code, then query again.",
   rate_limited: "The official Claude usage endpoint is rate limited right now. Wait a moment, then query again.",
   stale: "This allowance reading is old. Check usage to get a current reading.",
 };
-async function refreshQuota(id: string) {
+function staleRow(row: Allowance) {
+  const view = byId.value.get(row.account_id);
+  return (
+    row.stale ||
+    !!allowanceError.value ||
+    (view && !!checks.requestError(view)) ||
+    (!row.observed_at && checks.isStale(view))
+  );
+}
+function quotaNotice(id: string) {
+  const view = byId.value.get(id);
+  if (!view || checks.pending.has(id)) return "";
+  const notice = view.usage && QUOTA_NOTICES[view.usage.availability];
+  return checks.failure(view) || (notice ? t(notice) : "");
+}
+function refreshQuota(id: string) {
+  const view = byId.value.get(id);
   const source = quotaSource(id);
-  if (!source || checks.pending.has(id) || checks.wait(id)) return;
-  delete quotaNotice[id];
-  try {
-    const view = await checks.check(id, source);
-    if (!view || !accountsRequest || accountsRequest.signal.aborted) return;
-    const availability = view.usage?.availability;
-    const notice = source === "usage" && availability && QUOTA_NOTICES[availability];
-    quotaNotice[id] = view.error || (notice ? t(notice) : t("Allowance updated for {name}.", { name: view.name }));
-    void loadAllowance();
-  } catch (cause) {
-    quotaNotice[id] = errorMessage(cause);
-  }
+  if (view && source) void checks.check(view, source);
 }
 const days = computed(() => report.value?.days ?? []);
 const stacks = computed(() => days.value.map(day => dayParts(day, dayMetric.value, shown)));
@@ -357,6 +388,8 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
       <p v-else-if="error" class="inline-error" role="alert">{{ error }}</p>
 
       <EndpointBalances v-if="backendCapabilities.customBalances" ref="endpointBalances" />
+      <p v-if="accountsError" class="inline-error" role="alert">{{ accountsError }}</p>
+      <p v-if="allowanceError" class="inline-error" role="alert">{{ allowanceError }}</p>
       <section v-if="accounts.length" class="quota-row" :aria-label="t('Subscription allowance')">
         <article v-for="account in accounts" :key="account.id" class="quota-card">
           <header>
@@ -392,7 +425,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
             <span class="quota-percent">{{ Math.max(0, 100 - Math.round(row.used_percent)) }}%</span>
             <span class="quota-bar"><i :style="{ width: Math.max(0, 100 - row.used_percent) + '%' }" /></span>
             <small class="quota-meta"
-              >{{ resetText(row) }}<template v-if="row.stale"> · {{ t("Old data") }}</template
+              >{{ resetText(row) }}<template v-if="staleRow(row)"> · {{ t("Old data") }}</template
               ><template v-if="row.low_confidence && row.estimated_remaining_tokens !== null">
                 · {{ t("rough estimate") }}</template
               ><template v-if="row.observed_at">
@@ -405,8 +438,8 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
               ></small
             >
           </div>
-          <p v-if="quotaNotice[account.id]" class="inline-notice quota-notice" role="status">
-            {{ quotaNotice[account.id] }}
+          <p v-if="quotaNotice(account.id)" class="inline-notice quota-notice" role="status">
+            {{ quotaNotice(account.id) }}
           </p>
         </article>
       </section>

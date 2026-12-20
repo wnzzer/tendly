@@ -134,10 +134,12 @@ export function accountLimitExpired(limit?: AccountLimit, now = Date.now()): boo
   const resets = accountResetDate(limit?.resets_at);
   return !!resets && resets.getTime() <= now;
 }
-export function accountLimitPercent(limit?: AccountLimit, now = Date.now()): number | undefined {
+export function accountLimitPercent(limit?: AccountLimit, now = Date.now(), stale = false): number | undefined {
   if (!limit || !Number.isFinite(limit.used_percent) || limit.used_percent < 0 || limit.used_percent > 100)
     return undefined;
-  return accountLimitExpired(limit, now) ? 0 : limit.used_percent;
+  // A failed check is not evidence that a reset happened. Match the usage
+  // page, which displays the original percentage on a stale reading.
+  return !stale && accountLimitExpired(limit, now) ? 0 : limit.used_percent;
 }
 export function accountResetCreditState(
   account: Pick<AccountView, "status" | "capabilities" | "limits">,

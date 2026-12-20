@@ -40,6 +40,7 @@ const supported = computed(
 );
 const accounts = ref<AccountView[]>([]),
   loading = ref(false),
+  listError = ref(""),
   mutation = ref(""),
   error = ref(""),
   unavailable = ref(false);
@@ -71,7 +72,14 @@ const confirmAction = ref<"logout" | "reset" | "remove">(),
   resetConfirmed = ref(false),
   resetVersion = ref(0);
 const selected = computed(() => accounts.value.find(account => account.id === selectedId.value));
-const checks = useAccountChecks();
+const checks = useAccountChecks(view => {
+  if (accounts.value.some(item => item.id === view.id)) upsert(view);
+  // Discard a list snapshot started before the check finished.
+  if (loading.value) void load();
+});
+function displayedPercent(view: AccountView, slot: "primary" | "secondary") {
+  return accountLimitPercent(view.limits?.[slot], Date.now(), checks.isStale(view));
+}
 const busy = computed(() => mutation.value || (!adding.value && checks.pending.get(selectedId.value)));
 const loginUrl = computed(() => selected.value && accountLoginUrl(selected.value));
 const signInActions = computed(() => selected.value && accountSignInActions(selected.value));
@@ -86,7 +94,8 @@ const resetStorageAvailable = computed(() => {
 });
 /** Quote the provider's own wait hint when it sent one; otherwise stay vague rather than invent a delay. */
 const usageRetryText = computed(() => {
-  const hint = usageRetryHint(selected.value?.usage?.retry_after_seconds);
+  if (selected.value?.provider !== "claude_code") return "";
+  const hint = usageRetryHint(selected.value.usage?.retry_after_seconds);
   if (!hint) return "";
   return hint.unit === "seconds"
     ? t("The official Claude usage endpoint is rate limited. Try again in about {n} seconds.").replace(
@@ -171,12 +180,15 @@ async function load() {
     const items = await request<AccountView[]>("/accounts", { signal: controller.signal });
     if (disposed || own !== revision) return;
     accounts.value = items;
+    listError.value = "";
     unavailable.value = false;
     if (!items.some(account => account.id === selectedId.value)) selectedId.value = items[0]?.id ?? "";
   } catch (cause) {
     if (!disposed && own === revision && !(cause instanceof Error && cause.name === "AbortError")) {
-      unavailable.value = cause instanceof ApiError && [404, 501].includes(cause.status);
-      error.value = unavailable.value ? "" : errorMessage(cause);
+      unavailable.value = !accounts.value.length && cause instanceof ApiError && [404, 501].includes(cause.status);
+      listError.value = unavailable.value
+        ? ""
+        : t("Could not load the account list. {error}", { error: errorMessage(cause) });
     }
   } finally {
     if (own === revision) loading.value = false;
@@ -431,49 +443,11 @@ async function checkAccount(action: "usage" | "refresh") {
   const account = selected.value;
   if (!account || busy.value || loading.value || (action === "usage" && !account.capabilities.usage)) return;
   error.value = "";
-  try {
-    const view = await checks.check(account.id, action);
-    if (disposed || !view) return;
-    upsert(view);
-    if (action === "refresh") emit("changed");
-    if (selectedId.value !== account.id || adding.value) return;
-    if (action === "refresh") {
-      confirmAction.value = undefined;
-      return;
-    }
-    if (view.error) return;
-    if (view.usage?.availability === "capture_disabled")
-      note(t("Usage capture is turned off, so nothing has been recorded."), "warn");
-    else if (view.usage?.availability === "capture_missing")
-      note(t("No local usage capture yet. Start an official Claude Code session once, then check again."), "warn");
-    else if (view.usage?.availability === "not_reported")
-      note(t("The official client did not report usage for this account. No estimate is shown."), "warn");
-    else if (view.usage?.availability === "credential_unavailable")
-      note(
-        t(
-          "The official Claude OAuth credential could not be read from its native storage. Sign in with Claude Code, then query again.",
-        ),
-        "warn",
-      );
-    else if (view.usage?.availability === "query_failed")
-      note(t("The official Claude usage endpoint could not be reached. Check the network, then query again."), "warn");
-    else if (view.usage?.availability === "unauthorized")
-      note(
-        t(
-          "The official Claude usage endpoint rejected the stored credential. Sign in again with Claude Code, then query again.",
-        ),
-        "warn",
-      );
-    else if (view.usage?.availability === "rate_limited")
-      note(
-        usageRetryText.value ||
-          t("The official Claude usage endpoint is rate limited right now. Wait a moment, then query again."),
-        "warn",
-      );
-    else if (view.usage?.availability === "stale")
-      note(t("This allowance reading is old. Check usage to get a current reading."), "warn");
-  } catch (cause) {
-    if (!disposed) error.value = account.name + " · " + errorMessage(cause);
+  const view = await checks.check(account, action);
+  if (disposed || !view) return;
+  if (action === "refresh") {
+    emit("changed");
+    if (selectedId.value === account.id && !adding.value) confirmAction.value = undefined;
   }
 }
 async function resetQuota() {
@@ -601,6 +575,7 @@ onBeforeUnmount(() => {
       </p>
     </div>
     <template v-else>
+      <div v-if="listError" class="account-error" role="alert">{{ listError }}</div>
       <div v-if="error" class="account-error" role="alert">{{ error }}</div>
       <div v-if="!accounts.length && !adding && !loading" class="accounts-first">
         <span class="accounts-first-marks"
@@ -641,11 +616,7 @@ onBeforeUnmount(() => {
           <div class="accounts-list-heading">
             <span
               >{{ t("Accounts") }} <small>{{ accounts.length }}</small></span
-            ><button
-              :aria-label="t('Refresh account list')"
-              :disabled="loading || !!mutation || checks.pending.size > 0"
-              @click="load"
-            >
+            ><button :aria-label="t('Refresh account list')" :disabled="loading || !!mutation" @click="load">
               <Icon name="refresh" :size="16" />
             </button>
           </div>
@@ -672,12 +643,12 @@ onBeforeUnmount(() => {
                 :title="t('Left in each quota window')"
                 ><template v-for="slot in ['primary', 'secondary'] as const" :key="slot"
                   ><span
-                    v-if="accountLimitPercent(account.limits?.[slot]) !== undefined"
-                    :class="quotaLevel(accountLimitPercent(account.limits?.[slot]))"
+                    v-if="displayedPercent(account, slot) !== undefined"
+                    :class="quotaLevel(displayedPercent(account, slot))"
                     >{{ shortTitle(slot, account.limits?.[slot]) }}
-                    <b>{{ Math.max(0, Math.round(100 - accountLimitPercent(account.limits?.[slot])!)) }}%</b></span
+                    <b>{{ Math.max(0, Math.round(100 - displayedPercent(account, slot)!)) }}%</b></span
                   ></template
-                ></span
+                ><span v-if="checks.isStale(account)">{{ t("Old data") }}</span></span
               ></span
             ><span :class="['account-dot', account.status]" />
           </button>
@@ -860,7 +831,7 @@ onBeforeUnmount(() => {
                   :disabled="loading || !!busy || usageCooldown > 0"
                   :aria-busy="busy === 'usage'"
                   :title="
-                    usageCooldown > 0
+                    usageCooldown > 0 && selected.provider === 'claude_code'
                       ? t(
                           'The official endpoint allows about one check per window. Waiting avoids spending the next allowance.',
                         )
@@ -893,7 +864,8 @@ onBeforeUnmount(() => {
                 }}
                 {{ selected.exhausted.reason }}
               </p>
-              <p v-if="!selected.capabilities.quota && !selected.capabilities.usage" class="account-quiet">
+              <p v-if="checks.failure(selected)" class="account-error" role="alert">{{ checks.failure(selected) }}</p>
+              <p v-else-if="!selected.capabilities.quota && !selected.capabilities.usage" class="account-quiet">
                 {{
                   t(
                     "This client does not expose account quota through a supported interface. No estimated percentage is shown.",
@@ -918,13 +890,6 @@ onBeforeUnmount(() => {
                   )
                 }}
               </p>
-              <p v-else-if="selected.usage?.availability === 'query_failed'" class="account-quiet">
-                {{
-                  t(
-                    "The official Claude usage endpoint could not be reached. Check the server network or proxy, then query again.",
-                  )
-                }}
-              </p>
               <p v-else-if="selected.usage?.availability === 'rate_limited'" class="account-quiet">
                 {{
                   usageRetryText ||
@@ -946,6 +911,9 @@ onBeforeUnmount(() => {
                   )
                 }}
               </p>
+              <p v-else-if="selected.usage?.availability === 'not_reported'" class="account-quiet">
+                {{ t("The official client did not report usage for this account. No estimate is shown.") }}
+              </p>
               <p v-else-if="selected.usage?.availability === 'stale'" class="account-quiet">
                 {{ t("The stored allowance reading is old.") }}
               </p>
@@ -956,6 +924,7 @@ onBeforeUnmount(() => {
                     :key="slot"
                     :position="slot"
                     :limit="selected.limits?.[slot]"
+                    :stale="checks.isStale(selected)"
                   />
                 </div>
                 <template v-if="showReset"
@@ -1070,14 +1039,14 @@ onBeforeUnmount(() => {
                   </p></template
                 ></template
               >
-              <template
-                v-else-if="selected.capabilities.usage && (selected.limits?.primary || selected.limits?.secondary)"
+              <template v-else-if="selected.limits?.primary || selected.limits?.secondary"
                 ><div class="account-limits">
                   <QuotaMeter
                     v-for="slot in ['primary', 'secondary'] as const"
                     :key="slot"
                     :position="slot"
                     :limit="selected.limits?.[slot]"
+                    :stale="checks.isStale(selected)"
                   />
                 </div>
                 <p v-if="selected.usage?.captured_at" class="account-checked">
@@ -1086,37 +1055,28 @@ onBeforeUnmount(() => {
                 <p v-if="selected.usage?.availability === 'cached'" class="account-checked" role="status">
                   {{ t("Cached from {time}", { time: resetTime(selected.usage.retained_checked_at) }) }}
                 </p>
-                <p v-else-if="selected.usage?.retained_checked_at" class="account-notice" role="status">
-                  {{
-                    t("Query failed; showing the earlier result from {time}.", {
-                      time: resetTime(selected.usage.retained_checked_at),
-                    })
-                  }}
-                  {{ usageRetryText || "" }}
-                </p>
-                <p v-if="selected.quota_refresh?.stale" class="account-notice" role="status">
-                  {{
-                    t("Out of date: the last successful check was {time}.", {
-                      time: resetTime(
-                        selected.quota_refresh.last_success_at ??
-                          selected.quota_refresh.figures_checked_at ??
-                          undefined,
-                      ),
-                    })
-                  }}
-                  {{
-                    selected.quota_refresh.last_error
-                      ? t("The last check failed: {error}", { error: selected.quota_refresh.last_error })
-                      : ""
-                  }}
-                </p>
                 <p v-if="selected.usage?.source === 'agy_quota'" class="account-quiet">
                   {{ t("Read from agy's own quota report for this Google account.") }}
                 </p>
-                <p v-else-if="selected.usage?.source !== 'claude_oauth_usage'" class="account-quiet">
+                <p v-else-if="selected.usage?.source === 'status_line_capture'" class="account-quiet">
                   {{ t("From the official client's own status-line snapshot.") }}
                 </p></template
               >
+              <p
+                v-if="checks.isStale(selected) && (selected.limits?.primary || selected.limits?.secondary)"
+                class="account-notice"
+                role="status"
+              >
+                {{
+                  t("Out of date: the last successful check was {time}.", {
+                    time: resetTime(
+                      selected.quota_refresh?.figures_checked_at ??
+                        selected.usage?.retained_checked_at ??
+                        selected.checked_at,
+                    ),
+                  })
+                }}
+              </p>
             </section>
             <label class="account-quota-toggle"
               ><input
@@ -1145,13 +1105,12 @@ onBeforeUnmount(() => {
                 </template>
               </p></template
             >
-            <div v-if="selected.error" class="account-error" role="alert">{{ selected.error }}</div>
             <section class="account-section">
               <div class="account-section-title">
                 <h4>{{ t("Sign-in and connection") }}</h4>
                 <button
                   class="small-button"
-                  :disabled="loading || !!busy"
+                  :disabled="loading || !!busy || (selected.provider === 'gemini' && usageCooldown > 0)"
                   :aria-busy="busy === 'refresh'"
                   @click="checkAccount('refresh')"
                 >
