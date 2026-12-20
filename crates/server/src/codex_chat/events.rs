@@ -21,7 +21,18 @@ impl Codex {
             .clone();
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "thread/tokenUsage/updated" {
-            self.count_usage(&p);
+            // thread/resume replays the previous turn's final reading before
+            // turn/started. Keep its cumulative baseline, but don't charge
+            // it to this turn or display its old window after a restart.
+            let replay = self.launch.as_ref().is_some_and(|l| l.resume.is_some())
+                && self
+                    .core
+                    .active
+                    .is_some_and(|turn| self.core.turns[turn].extra.native_turn.is_none());
+            self.count_usage(&p, replay);
+            if replay {
+                return;
+            }
         }
         if truthy(p.get("threadId"))
             && let Some(current) = &self.core.native_session_id
@@ -246,7 +257,7 @@ impl Codex {
     /// runs on a thread of its own, and its requests are this turn's spend --
     /// and each thread's total moves on even when no turn takes the growth, so
     /// nothing spent between turns lands in the next one.
-    pub(super) fn count_usage(&mut self, p: &Value) {
+    pub(super) fn count_usage(&mut self, p: &Value, replay: bool) {
         let Some(update) = p.get("tokenUsage").filter(|u| u.is_object()) else {
             return;
         };
@@ -262,6 +273,9 @@ impl Codex {
         let Some(turn) = self.core.active else {
             return;
         };
+        if replay {
+            return;
+        }
         // The session's own thread names the turn it belongs to; a report of
         // an earlier turn of it is not this one's.
         let own = match &self.core.native_session_id {

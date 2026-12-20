@@ -14,10 +14,17 @@ use tendly_runtime::SpawnSpec;
 /// Resolve the recorded checkout and build configuration away from async I/O.
 /// This prepares a launch without starting a process.
 pub async fn prepare(state: &AppState, session: &Session) -> Result<SpawnSpec, ApiError> {
+    Ok(prepare_with_window(state, session).await?.0)
+}
+
+pub async fn prepare_with_window(
+    state: &AppState,
+    session: &Session,
+) -> Result<(SpawnSpec, crate::model_limits::LaunchWindow), ApiError> {
     let cwd = crate::checkouts::session_cwd(state, session).await?;
     let state = state.clone();
     let session = session.clone();
-    tokio::task::spawn_blocking(move || build(&state, &session, cwd))
+    tokio::task::spawn_blocking(move || build_with_window(&state, &session, cwd))
         .await
         .map_err(ApiError::internal)?
 }
@@ -79,7 +86,16 @@ fn reopened(state: &AppState, source: &Session) -> Result<Session, ApiError> {
 }
 
 /// No profile/snapshot means native defaults in a fresh, persistent config dir.
+#[cfg(test)]
 pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnSpec, ApiError> {
+    Ok(build_with_window(state, session, cwd)?.0)
+}
+
+fn build_with_window(
+    state: &AppState,
+    session: &Session,
+    cwd: PathBuf,
+) -> Result<(SpawnSpec, crate::model_limits::LaunchWindow), ApiError> {
     crate::environment::validate(&session.environment)?;
     let mut spec = build_base(state, session, cwd)?;
     let role = state
@@ -98,6 +114,14 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
         spec.env_remove.retain(|removed| removed != CARGO_TARGET);
         spec.env
             .insert(CARGO_TARGET.into(), target.to_string_lossy().into_owned());
+    }
+    // All endpoint paths, including host and managed accounts, meet here.
+    // Global overrides must precede a terminal's resume subcommand.
+    let window = crate::model_limits::launch_window(state, session);
+    let main_context = window.configured.map(|setting| setting.tokens);
+    if let (Some(client), Some(tokens)) = (crate::adapters::adapter(session.provider), main_context)
+    {
+        spec.args.extend(client.context_args(tokens));
     }
     if session.native_source_id.is_none()
         && let Some(args) = resume_args(session)?
@@ -118,33 +142,18 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
         spec.args.extend(client.title_args(&session.title));
     }
     let main_model = session.endpoint_snapshot.as_ref().and_then(resolve_model);
-    // A host configuration names no model; its window is the one set for
-    // the model its catalog says it runs by default.
-    // With no model known at all, the endpoint's `default` window entry
-    // stands in for it (lookup only; no --model is added).
-    let window_model = crate::model_limits::window_key(
-        &state.state_dir,
-        session.endpoint_profile_id,
-        crate::model_limits::launch_model(state, session),
-    );
-    // Priority for CLAUDE_CODE_AUTO_COMPACT_WINDOW: a value the session or
-    // endpoint environment sets explicitly is applied after this injection
-    // by `environment::apply` and wins; context_windows only fills the gap.
-    let main_context = window_model.as_deref().and_then(|model| {
-        crate::model_limits::window_for(&state.state_dir, session.endpoint_profile_id, model)
-    });
-    // Claude Code compacts at the endpoint's window only when the person
-    // asked for it there (model_limits.rs). An explicit session value for the
-    // same variable, applied below, still wins.
-    if session.provider == ProviderKind::ClaudeCode
-        && let (Some(endpoint), Some(model)) =
-            (session.endpoint_profile_id, window_model.as_deref())
-        && let Some(window) =
-            crate::model_limits::auto_compact_window(&state.state_dir, endpoint, model)
-    {
-        let key = crate::model_limits::AUTO_COMPACT_VARIABLE;
-        spec.env_remove.retain(|removed| removed != key);
-        spec.env.insert(key.into(), window.to_string());
+    // HTTP and MCP edits can set a window without the editor's "follow
+    // model" row. Explicit environment values (including unset) still win.
+    if session.provider == ProviderKind::ClaudeCode {
+        for (key, tokens) in [
+            (crate::model_limits::MAX_CONTEXT_VARIABLE, main_context),
+            (crate::model_limits::AUTO_COMPACT_VARIABLE, window.compact),
+        ] {
+            if let Some(tokens) = tokens {
+                spec.env_remove.retain(|removed| removed != key);
+                spec.env.insert(key.into(), tokens.to_string());
+            }
+        }
     }
     crate::environment::apply(
         &mut spec,
@@ -200,7 +209,7 @@ pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnS
     // Last, so no session environment override can replace the session's own
     // identity with another's.
     crate::agent::equip(state, session, &mut spec)?;
-    Ok(spec)
+    Ok((spec, window))
 }
 
 /// The flags that reopen an already-existing conversation, for a session that

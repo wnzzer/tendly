@@ -54,6 +54,8 @@ impl ClientAdapter for ClaudeCode {
             "ANTHROPIC_DEFAULT_SONNET_MODEL",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL",
             "ANTHROPIC_SMALL_FAST_MODEL",
+            crate::model_limits::MAX_CONTEXT_VARIABLE,
+            crate::model_limits::AUTO_COMPACT_VARIABLE,
             // Headers, keys among them, belong to the profile.
             "ANTHROPIC_CUSTOM_HEADERS",
         ]

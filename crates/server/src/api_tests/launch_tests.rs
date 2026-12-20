@@ -848,3 +848,122 @@ async fn an_isolated_worker_on_a_host_account_endpoint_runs_unattended() {
         launch.args
     );
 }
+
+#[tokio::test]
+async fn codex_window_reaches_native_and_managed_brains_and_chats() {
+    let mut f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (source, home) = f.native_source(ProviderKind::Codex, vec![]);
+    let host = "model_context_window = 120000\nmodel_auto_compact_token_limit = 70000\n";
+    fs::write(home.join("config.toml"), host).unwrap();
+    let (_, profile) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles/import-native",
+        json!({"source_id":source, "name":"Codex host", "confirmed_shared_config":true}),
+    )
+    .await;
+    let native: EndpointProfile = serde_json::from_value(profile).unwrap();
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    for endpoint in [native.id, f.endpoint("codex")] {
+        let (status, _) = call(f.app(), "PATCH", &format!("/api/endpoint-profiles/{endpoint}"),
+            json!({"environment":{"WINDOW_PROBE":{"kind":"main_model_context"},"ENDPOINT_PROBE":{"kind":"literal","value":"alpha"}}})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(f.app(), "PUT", &format!("/api/endpoint-profiles/{endpoint}/context-windows"),
+            json!({"models":{"default":{"context_window":80000},"probe-model":{"context_window":96000}}})).await;
+        assert_eq!(status, StatusCode::OK);
+        // Fetching a catalog must not make the default entry disappear.
+        let profile = f
+            .state
+            .store
+            .get_endpoint_profile(endpoint)
+            .unwrap()
+            .unwrap();
+        for (warm, model, expected) in [
+            (false, None, "80000"),
+            (true, None, "80000"),
+            (true, Some("probe-model"), "96000"),
+        ] {
+            if warm {
+                let catalog = crate::model_catalog::parse_models(
+                    json!({"data":[{"id":"catalog-default","isDefault":true}]}),
+                    "fixture".into(),
+                )
+                .unwrap();
+                crate::model_catalog::remember(&f.state, &profile, catalog);
+            }
+            let ordinary = f
+                .state
+                .store
+                .create_session_with_configuration(
+                    workspace.id,
+                    ProviderKind::Codex,
+                    "ordinary",
+                    Some(endpoint),
+                    model.map(String::from),
+                    None,
+                    Default::default(),
+                    false,
+                )
+                .unwrap();
+            let brain = crate::orchestrator::new_brain(
+                &f.state,
+                ProviderKind::Codex,
+                Some(endpoint),
+                model.map(String::from),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let brain_id = brain.id;
+            for session in [ordinary, brain] {
+                let spec = crate::launch::prepare(&f.state, &session).await.unwrap();
+                assert_eq!(spec.env["ENDPOINT_PROBE"], "alpha");
+                assert_eq!(spec.env["WINDOW_PROBE"], expected);
+                let init = crate::conversations::chat_init(&spec, &session, None);
+                let launch = crate::codex_chat::codex_launch(&init).unwrap();
+                let windows: Vec<_> = launch
+                    .args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-c")
+                    .filter_map(|pair| pair[1].strip_prefix("model_context_window="))
+                    .collect();
+                assert_eq!(windows, [expected], "{}", session.title);
+                assert!(
+                    !launch
+                        .args
+                        .iter()
+                        .any(|s| s.starts_with("model_auto_compact_token_limit="))
+                );
+                assert_eq!(launch.thread.get("model").and_then(Value::as_str), model);
+                if session.id == brain_id {
+                    assert!(launch.args.iter().any(|s| s == "features.shell_tool=false"));
+                    assert!(!init.full_trust);
+                }
+            }
+        }
+        let other = crate::orchestrator::new_brain(
+            &f.state,
+            ProviderKind::Codex,
+            Some(endpoint),
+            Some("other-model".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let spec = crate::launch::prepare(&f.state, &other).await.unwrap();
+        assert!(!spec.env.contains_key("WINDOW_PROBE"));
+        assert!(
+            !spec
+                .args
+                .iter()
+                .any(|s| s.starts_with("model_context_window="))
+        );
+    }
+    assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(), host);
+}

@@ -56,12 +56,11 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
             load.detail()
         )));
     }
-    let spec = crate::launch::prepare(state, session).await?;
+    let (spec, window) = crate::launch::prepare_with_window(state, session).await?;
     // A ticket's worker or verifier brings its own permission policy: either
     // the unattended launch, or the stricter mode its endpoint chose.
     let policy = crate::preferences::worker_policy(state, session).await?;
     let init = chat_init(&spec, session, policy);
-    let window = super::restart::window(state, session);
     #[cfg(test)]
     if let Some(script) = &state.chat_fixture {
         let mut command = crate::bridge::node_command(&[], script);

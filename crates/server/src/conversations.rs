@@ -200,9 +200,12 @@ pub struct ChatRuntime {
     registered: Instant,
     /// The context window (and Claude Code's compaction window) it was
     /// launched with, to tell when the endpoint's setting has moved since.
-    launch_window: Mutex<Option<restart::Window>>,
+    launch_window: Mutex<Option<crate::model_limits::LaunchWindow>>,
 }
 impl ChatRuntime {
+    pub(crate) fn launch_window(&self) -> Option<crate::model_limits::LaunchWindow> {
+        *self.launch_window.lock().expect("launch window")
+    }
     /// Whether this conversation holds one of the limit's places: it is meant
     /// to be running, and the task that supervises it is still there.
     pub fn running(&self) -> bool {

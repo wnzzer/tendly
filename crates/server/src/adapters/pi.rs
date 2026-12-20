@@ -234,8 +234,35 @@ impl ClientAdapter for Pi {
                 .replacen("{key}", &format!("${{{KEY_VARIABLE}}}"), 1);
             provider["headers"] = json!({ header.name.clone(): value });
         }
-        let config = json!({ "providers": { PROVIDER: provider } });
-        crate::providers::write_private(&home.join("models.json"), &config.to_string())
+        // A restart reuses this private home to resume the conversation.
+        // Refresh only Tendly's provider, retaining any other Pi providers.
+        // Native accounts never enter configure().
+        let path = home.join("models.json");
+        let mut config: Value = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let bytes = std::fs::read(&path).map_err(ApiError::internal)?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| ApiError::bad("Invalid Pi models.json"))?
+            }
+            Ok(_) => return Err(ApiError::bad("Expected a regular Pi models.json file")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({"providers":{}}),
+            Err(error) => return Err(ApiError::internal(error)),
+        };
+        let providers = config
+            .get_mut("providers")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| ApiError::bad("Invalid Pi models.json providers"))?;
+        if providers.get(PROVIDER) == Some(&provider) {
+            return Ok(());
+        }
+        providers.insert(PROVIDER.into(), provider);
+        let temporary = home.join(format!(".models.{}.tmp", uuid::Uuid::new_v4()));
+        let result = crate::providers::write_private(&temporary, &config.to_string())
+            .and_then(|()| std::fs::rename(&temporary, &path).map_err(ApiError::internal));
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result
     }
 
     fn apis(&self) -> &'static [&'static str] {

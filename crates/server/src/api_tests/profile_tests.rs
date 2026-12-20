@@ -242,6 +242,37 @@ async fn a_pi_profile_becomes_a_provider_in_its_own_models_json() {
             "models":[{"id":"qwen-local"},{"id":"zai-org/GLM-5.3","contextWindow":40000}]})
     );
 
+    // Restart retains this conversation's private home. Refresh the provider
+    // there on both a change and a removal, keeping unrelated providers.
+    let mut config = config;
+    config["providers"]["extra"] = json!({"models":[]});
+    fs::write(home.join("models.json"), config.to_string()).unwrap();
+    for window in [Some(32000), None] {
+        let models = match window {
+            Some(tokens) => json!({"zai-org/glm-5.3":{"context_window":tokens}}),
+            None => json!({}),
+        };
+        assert_eq!(
+            call(
+                f.app(),
+                "PUT",
+                "/api/models/limits",
+                json!({"models":models})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        launch::build(&f.state, &session, f.path.join("repo")).unwrap();
+        let refreshed: Value =
+            serde_json::from_slice(&fs::read(home.join("models.json")).unwrap()).unwrap();
+        assert_eq!(
+            refreshed["providers"]["tendly"]["models"][1]["contextWindow"],
+            json!(window)
+        );
+        assert_eq!(refreshed["providers"]["extra"], json!({"models":[]}));
+    }
+
     // A profile can name the API its endpoint speaks; a client that speaks
     // only one has no API to name.
     let (status, _) = call(

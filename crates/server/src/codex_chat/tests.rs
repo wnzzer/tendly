@@ -458,3 +458,38 @@ fn codex_fast_requires_a_verified_protocol_and_the_selected_models_priority_tier
             .is_some_and(|message| message.contains("uses Standard"))
     }));
 }
+
+#[test]
+fn resumed_usage_is_a_baseline_until_the_new_turn_starts() {
+    let (mut codex, mut received) = in_a_turn();
+    codex.launch = Some(Launch {
+        args: vec![],
+        resume: Some("main".into()),
+        thread: Map::new(),
+    });
+    codex.core.turns[0].extra.native_turn = None;
+    spent(
+        &mut codex,
+        "main",
+        "old",
+        breakdown(100, 0, 4),
+        breakdown(100, 0, 4),
+    );
+    while let Ok(event) = received.try_recv() {
+        assert_ne!(event["type"], "usage");
+    }
+    codex.on_notification(
+        json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t1"}}}),
+    );
+    spent(
+        &mut codex,
+        "main",
+        "t1",
+        breakdown(200, 0, 8),
+        breakdown(300, 0, 12),
+    );
+    assert_eq!(
+        turn_usage(&mut codex, &mut received),
+        vec![json!({"input":200,"output":8,"cached":0})]
+    );
+}

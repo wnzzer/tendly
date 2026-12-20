@@ -87,6 +87,10 @@ pub trait ClientAdapter: Sync {
     fn model_args(&self, _profile: &EndpointProfile, model: &str) -> Vec<String> {
         vec!["--model".into(), model.to_owned()]
     }
+    /// Process-level context overrides also apply to shared native accounts.
+    fn context_args(&self, _window: u64) -> Vec<String> {
+        Vec::new()
+    }
     /// The flags that set a reasoning effort.
     fn effort_args(&self, effort: &str) -> Vec<String>;
     /// Whether a profile may launch it in plan mode.

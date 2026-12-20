@@ -6,7 +6,7 @@
 //! the client overrun what it actually has. Claude Code gets the user's window
 //! through `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, set as an environment value that
 //! follows the main model (environment.rs), Codex through
-//! `model_context_window` (providers.rs).
+//! `model_context_window` (adapters/codex.rs).
 //!
 //! A window can also be set for one endpoint's model: it wins over the
 //! model's own setting for sessions on that endpoint, and never exceeds the
@@ -28,6 +28,7 @@ use std::{
 use tendly_domain::{EndpointProfile, ProviderKind};
 use uuid::Uuid;
 
+pub const MAX_CONTEXT_VARIABLE: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
 /// The variable Claude Code reads the window it compacts at from.
 pub const AUTO_COMPACT_VARIABLE: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
@@ -81,24 +82,7 @@ pub fn load(state_dir: &Path) -> ModelLimits {
 /// The window for `model` on the endpoint `endpoint`: that endpoint's own,
 /// else the one set for the model. This is what a session there uses.
 pub fn window_for(state_dir: &Path, endpoint: Option<Uuid>, model: &str) -> Option<u64> {
-    let limits = load(state_dir);
-    let model = key(model);
-    endpoint
-        .and_then(|id| limits.endpoints.get(&id))
-        .and_then(|models| models.get(&model))
-        .map(|limit| limit.context_window)
-        .or_else(|| limits.models.get(&model).map(|limit| limit.context_window))
-}
-
-/// The window Claude Code should compact at on this endpoint's `model`,
-/// when the person asked for that; otherwise nothing is injected.
-pub fn auto_compact_window(state_dir: &Path, endpoint: Uuid, model: &str) -> Option<u64> {
-    load(state_dir)
-        .endpoints
-        .get(&endpoint)
-        .and_then(|models| models.get(&key(model)))
-        .filter(|limit| limit.auto_compact)
-        .map(|limit| limit.context_window)
+    configured_window(state_dir, endpoint, model).map(|value| value.tokens)
 }
 
 /// The windows set for one endpoint, by model.
@@ -168,7 +152,15 @@ pub fn launch_model(state: &AppState, session: &tendly_domain::Session) -> Optio
     session
         .endpoint_snapshot
         .as_ref()
-        .and_then(crate::providers::resolve_model)
+        .and_then(|profile| {
+            crate::providers::resolve_model(profile).or_else(|| {
+                // Pi selects the first offered model on a generated provider.
+                (profile.provider == ProviderKind::Pi
+                    && (profile.endpoint_url.is_some() || profile.secret_ref.is_some()))
+                .then(|| profile.models.first().cloned())
+                .flatten()
+            })
+        })
         .or_else(|| {
             let profile = state
                 .store
@@ -185,24 +177,6 @@ pub fn launch_model(state: &AppState, session: &tendly_domain::Session) -> Optio
 /// The key under which an endpoint's `context_windows` holds the window of
 /// "the endpoint's default model".
 pub const DEFAULT_KEY: &str = "default";
-
-/// The model key to look windows up by: the session's own model, else the
-/// endpoint's `default` entry when it has one. Only the lookup changes; no
-/// `--model` is added, the client keeps its own default model.
-pub fn window_key(
-    state_dir: &Path,
-    endpoint: Option<Uuid>,
-    model: Option<String>,
-) -> Option<String> {
-    model.or_else(|| {
-        let id = endpoint?;
-        load(state_dir)
-            .endpoints
-            .get(&id)?
-            .contains_key(DEFAULT_KEY)
-            .then(|| DEFAULT_KEY.to_owned())
-    })
-}
 
 /// Check one endpoint's windows: real model IDs, sane sizes, none above the
 /// model's own window, and compaction only for a client that does it.
@@ -289,7 +263,7 @@ pub struct Sourced {
 
 /// The variables Claude Code reads a context limit from, when set to a plain
 /// number in an endpoint's or a session's environment.
-const LIMIT_VARIABLES: [&str; 2] = [AUTO_COMPACT_VARIABLE, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"];
+const LIMIT_VARIABLES: [&str; 2] = [AUTO_COMPACT_VARIABLE, MAX_CONTEXT_VARIABLE];
 
 /// The smallest limit a Claude Code environment sets by a plain number.
 pub fn environment_window(environment: &tendly_domain::EnvironmentOverrides) -> Option<u64> {
@@ -333,10 +307,10 @@ pub fn setup_window(
     environment: Option<&tendly_domain::EnvironmentOverrides>,
 ) -> Option<Sourced> {
     let profile = profile.filter(|profile| profile.provider == ProviderKind::ClaudeCode)?;
-    let variables = environment
-        .and_then(environment_window)
-        .or_else(|| environment_window(&profile.environment))
-        .map(|tokens| Sourced {
+    // The persisted session map is already merged. An unset or deleted
+    // value must not bring the endpoint's old value back into the meter.
+    let variables =
+        environment_window(environment.unwrap_or(&profile.environment)).map(|tokens| Sourced {
             tokens,
             source: "environment",
         });
@@ -374,21 +348,79 @@ pub struct Context {
 
 /// The window set for `model`: this endpoint's own, else the model's.
 pub fn configured_window(state_dir: &Path, endpoint: Option<Uuid>, model: &str) -> Option<Sourced> {
-    let limits = load(state_dir);
-    let id = key(model);
-    endpoint
-        .and_then(|endpoint| limits.endpoints.get(&endpoint))
-        .and_then(|models| models.get(&id))
-        .map(|limit| Sourced {
-            tokens: limit.context_window,
-            source: "endpoint",
-        })
-        .or_else(|| {
-            limits.models.get(&id).map(|limit| Sourced {
-                tokens: limit.context_window,
-                source: "model",
-            })
-        })
+    load(state_dir).window(endpoint, Some(model)).configured
+}
+
+/// The values read together for one launch. Only explicit settings reach
+/// clients, never a published size or a value inferred from usage.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchWindow {
+    pub configured: Option<Sourced>,
+    pub compact: Option<u64>,
+}
+
+impl ModelLimits {
+    fn window(&self, endpoint: Option<Uuid>, model: Option<&str>) -> LaunchWindow {
+        self.window_with_fallback(endpoint, model, None)
+    }
+
+    fn window_with_fallback(
+        &self,
+        endpoint: Option<Uuid>,
+        model: Option<&str>,
+        fallback: Option<&str>,
+    ) -> LaunchWindow {
+        let id = model.map(key);
+        let own = endpoint
+            .and_then(|endpoint| self.endpoints.get(&endpoint))
+            .and_then(|windows| {
+                windows
+                    .get(id.as_deref().unwrap_or(DEFAULT_KEY))
+                    .or_else(|| windows.get(&key(fallback?)))
+            });
+        LaunchWindow {
+            configured: own
+                .map(|limit| Sourced {
+                    tokens: limit.context_window,
+                    source: "endpoint",
+                })
+                .or_else(|| {
+                    self.models.get(id.as_ref()?).map(|limit| Sourced {
+                        tokens: limit.context_window,
+                        source: "model",
+                    })
+                }),
+            compact: own
+                .filter(|limit| limit.auto_compact)
+                .map(|limit| limit.context_window),
+        }
+    }
+}
+
+pub fn launch_window(state: &AppState, session: &tendly_domain::Session) -> LaunchWindow {
+    let model = launch_model(state, session);
+    // A cached catalog can name the client's default. Prefer a specific
+    // entry for it, then the endpoint's "default" entry. A session that
+    // chose a model can fall back to its alias, never to "default".
+    let fallback = match session.provider {
+        ProviderKind::Codex | ProviderKind::ClaudeCode => Some(
+            session
+                .endpoint_snapshot
+                .as_ref()
+                .and_then(|p| p.model.as_deref())
+                .unwrap_or(DEFAULT_KEY),
+        ),
+        _ => None,
+    };
+    let mut window = load(&state.state_dir).window_with_fallback(
+        session.endpoint_profile_id,
+        model.as_deref(),
+        fallback,
+    );
+    if session.provider != ProviderKind::ClaudeCode {
+        window.compact = None;
+    }
+    window
 }
 
 /// What a session on `profile` (with `environment`, when it is one) has for
@@ -400,9 +432,22 @@ pub fn context(
     environment: Option<&tendly_domain::EnvironmentOverrides>,
     model: &str,
 ) -> Context {
+    context_with_window(
+        configured_window(state_dir, endpoint, model),
+        profile,
+        environment,
+        model,
+    )
+}
+
+fn context_with_window(
+    configured: Option<Sourced>,
+    profile: Option<&EndpointProfile>,
+    environment: Option<&tendly_domain::EnvironmentOverrides>,
+    model: &str,
+) -> Context {
     let listed = crate::price_list::list().lookup(model);
     let published = listed.and_then(|price| price.context_window);
-    let configured = configured_window(state_dir, endpoint, model);
     let setup = setup_window(profile, environment);
     let effective = [
         configured,
@@ -481,16 +526,24 @@ async fn get_context(
         (_, Some(id)) => crate::db(&state, move |s| s.get_endpoint_profile(id)).await?,
         _ => None,
     };
+    // Codex and Claude take one window per process. An endpoint edit is
+    // pending until restart, even if the pane is opened after the edit.
+    let launched = session
+        .as_ref()
+        .filter(|s| matches!(s.provider, ProviderKind::Codex | ProviderKind::ClaudeCode))
+        .and_then(|s| state.chats.get(s.id))
+        .filter(|runtime| runtime.running())
+        .and_then(|runtime| runtime.launch_window());
     let state_dir = state.state_dir.clone();
     let model = model.to_owned();
     let answer = tokio::task::spawn_blocking(move || {
-        context(
-            &state_dir,
-            endpoint,
-            profile.as_ref(),
-            session.as_ref().map(|session| &session.environment),
-            &model,
-        )
+        let environment = session.as_ref().map(|session| &session.environment);
+        match launched {
+            Some(window) => {
+                context_with_window(window.configured, profile.as_ref(), environment, &model)
+            }
+            None => context(&state_dir, endpoint, profile.as_ref(), environment, &model),
+        }
     })
     .await
     .map_err(ApiError::internal)?;
@@ -622,10 +675,13 @@ mod tests {
     }
 
     #[test]
-    fn the_default_entry_stands_in_only_when_no_model_is_known() {
+    fn a_lookup_without_a_model_uses_only_this_endpoints_default() {
         let dir = directory();
         let endpoint = Uuid::new_v4();
-        assert_eq!(window_key(&dir, Some(endpoint), None), None);
+        assert_eq!(
+            load(&dir).window(Some(endpoint), None),
+            LaunchWindow::default()
+        );
         let entry = |window| EndpointLimit {
             context_window: window,
             auto_compact: true,
@@ -640,12 +696,21 @@ mod tests {
             .into(),
         )
         .unwrap();
-        let key = window_key(&dir, Some(endpoint), None).unwrap();
-        assert_eq!(auto_compact_window(&dir, endpoint, &key), Some(150_000));
-        let named = window_key(&dir, Some(endpoint), Some("opus".into())).unwrap();
-        assert_eq!(auto_compact_window(&dir, endpoint, &named), Some(90_000));
-        assert_eq!(window_key(&dir, Some(Uuid::new_v4()), None), None);
-        assert_eq!(window_key(&dir, None, None), None);
+        let limits = load(&dir);
+        assert_eq!(limits.window(Some(endpoint), None).compact, Some(150_000));
+        assert_eq!(
+            limits.window(Some(endpoint), Some("Opus")).compact,
+            Some(90_000)
+        );
+        assert_eq!(
+            limits.window(Some(endpoint), Some("haiku")),
+            LaunchWindow::default()
+        );
+        assert_eq!(
+            limits.window(Some(Uuid::new_v4()), None),
+            LaunchWindow::default()
+        );
+        assert_eq!(limits.window(None, None), LaunchWindow::default());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -670,7 +735,10 @@ mod tests {
         assert_eq!(window_for(&dir, Some(endpoint), "Claude-X"), Some(150_000));
         assert_eq!(window_for(&dir, Some(other), "claude-x"), Some(200_000));
         assert_eq!(window_for(&dir, None, "claude-x"), Some(200_000));
-        assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), None);
+        assert_eq!(
+            load(&dir).window(Some(endpoint), Some("claude-x")).compact,
+            None
+        );
         assert_eq!(
             context(&dir, Some(endpoint), None, None, "claude-x").source,
             Some("endpoint")
@@ -690,7 +758,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            auto_compact_window(&dir, endpoint, "claude-x"),
+            load(&dir).window(Some(endpoint), Some("claude-x")).compact,
             Some(150_000)
         );
         // Replacing the per-model limits leaves an endpoint's own alone.
@@ -699,7 +767,10 @@ mod tests {
         assert_eq!(window_for(&dir, Some(other), "claude-x"), None);
         save_endpoint(&dir, endpoint, BTreeMap::new()).unwrap();
         assert!(endpoint_windows(&dir, endpoint).is_empty());
-        assert_eq!(auto_compact_window(&dir, endpoint, "claude-x"), None);
+        assert_eq!(
+            load(&dir).window(Some(endpoint), Some("claude-x")).compact,
+            None
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

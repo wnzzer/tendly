@@ -409,6 +409,7 @@ async fn an_endpoints_own_window_is_capped_by_the_model_and_compaction_is_inject
         !env.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
         "a window alone only counts the context"
     );
+    assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "150000");
     let (_, context) = call(
         f.app(),
         "GET",
@@ -461,6 +462,7 @@ async fn an_endpoints_own_window_is_capped_by_the_model_and_compaction_is_inject
     );
     let env = launch_env().await;
     assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "180000");
+    assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "180000");
 
     // Removing it leaves the endpoint as it was before.
     answered(
@@ -472,6 +474,7 @@ async fn an_endpoints_own_window_is_capped_by_the_model_and_compaction_is_inject
     .await;
     let env = launch_env().await;
     assert!(!env.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+    assert!(!env.contains_key("CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
     let (_, windows) = call(f.app(), "GET", &path, Value::Null).await;
     assert_eq!(windows["models"], json!({}));
 }
@@ -663,6 +666,7 @@ async fn a_host_configuration_endpoint_is_paused_and_configured_without_touching
         .unwrap()
         .env;
     assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "180000");
+    assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "180000");
 
     // The window in force is the smallest: the host's 150k under the
     // endpoint's 180k and the published 200k, and it says where it is from.

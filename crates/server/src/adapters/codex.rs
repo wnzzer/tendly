@@ -71,9 +71,12 @@ impl ClientAdapter for Codex {
     fn permission_modes(&self) -> &'static [&'static str] {
         &["ask", "danger"]
     }
+    fn context_args(&self, window: u64) -> Vec<String> {
+        vec!["-c".into(), format!("model_context_window={window}")]
+    }
     fn configure(&self, launch: EndpointLaunch<'_>) -> Result<(), ApiError> {
         let EndpointLaunch {
-            state,
+            state: _,
             profile,
             mode,
             secret,
@@ -93,15 +96,6 @@ impl ClientAdapter for Codex {
         }
         if let Some(effort) = profile.and_then(|p| p.effort.as_deref()) {
             args.extend(self.effort_args(effort));
-        }
-        // Only a window the user set (model_limits.rs): a published one may
-        // exceed what the account has.
-        if let Some(window) = profile.and_then(|profile| {
-            crate::providers::resolve_model(profile).and_then(|model| {
-                crate::model_limits::window_for(&state.state_dir, Some(profile.id), &model)
-            })
-        }) {
-            args.extend(["-c".into(), format!("model_context_window={window}")]);
         }
         if profile.is_some_and(|p| p.endpoint_url.is_some() || p.secret_ref.is_some()) {
             config.push_str("model_provider = \"tendly\"\n\n[model_providers.tendly]\nname = \"Tendly\"\nwire_api = \"responses\"\nrequires_openai_auth = false\n");
