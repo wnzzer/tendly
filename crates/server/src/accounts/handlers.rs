@@ -312,13 +312,15 @@ pub(super) async fn refresh(
     RoutePath(id): RoutePath<Uuid>,
     Json(input): Json<Refresh>,
 ) -> Result<Json<AccountView>> {
+    if !input.refresh_token {
+        return manual_check(&state, id, false).await.map(Json);
+    }
     let operation = state.accounts.operation(id);
     let _guard = operation.lock().await;
     let record = record(&state, id)?;
-    if input.refresh_token
-        && !crate::adapters::agent(record.provider)?
-            .account_operations()
-            .managed_login
+    if !crate::adapters::agent(record.provider)?
+        .account_operations()
+        .managed_login
     {
         return Err(ApiError::bad(format!(
             "{} token refresh is managed by its official CLI; this operation is unsupported",
@@ -326,30 +328,66 @@ pub(super) async fn refresh(
         )));
     }
     ensure_not_pending(&state, id)?;
-    let _maintenance = if input.refresh_token {
-        Some(begin_maintenance(&state, id).await?)
-    } else {
-        None
-    };
-    if input.refresh_token {
-        run_operation(
-            &state,
-            record,
-            json!({"action":"read","refresh_token":true}),
-        )
-        .await?;
-        return Ok(Json(view(&state, id)?));
-    }
-    read_locked(&state, record).await.map(Json)
+    let _maintenance = begin_maintenance(&state, id).await?;
+    run_operation(
+        &state,
+        record,
+        json!({"action":"read","refresh_token":true}),
+    )
+    .await?;
+    Ok(Json(view(&state, id)?))
 }
+
+async fn manual_check(state: &AppState, id: Uuid, usage: bool) -> Result<AccountView> {
+    let started = std::time::Instant::now();
+    let operation = state.accounts.operation(id);
+    let mut guard = operation.checks.lock().await;
+    let record = record(state, id)?;
+    if usage
+        && !crate::adapters::agent(record.provider)?
+            .account_operations()
+            .usage
+    {
+        return Err(ApiError::bad(format!(
+            "{} usage comes with the account itself; refresh the account instead",
+            record.provider.label()
+        )));
+    }
+    ensure_not_pending(state, id)?;
+    // Both Gemini buttons run the same agy command. Claude status alone
+    // must never stand in for an explicit, rationed usage check.
+    let usage = usage || record.provider == ProviderKind::Gemini;
+    if let Some(check) = guard.as_ref()
+        && check.usage == usage
+        && check.finished >= started
+    {
+        return check.result.clone();
+    }
+    check_locked(state, record, usage, &mut guard).await
+}
+
+pub(super) async fn check_locked(
+    state: &AppState,
+    record: AccountRecord,
+    usage: bool,
+    guard: &mut Option<CompletedCheck>,
+) -> Result<AccountView> {
+    let result = if usage {
+        usage_locked(state, record).await
+    } else {
+        read_locked(state, record).await
+    };
+    *guard = Some(CompletedCheck {
+        usage,
+        finished: std::time::Instant::now(),
+        result: result.clone(),
+    });
+    result
+}
+
 /// Read the account's state, which for Codex carries its quota, and note how
 /// the check went. The caller holds the account's operation lock.
-pub(super) async fn read_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
-    if record.provider == ProviderKind::Gemini {
-        // agy's read-only usage command is also its sign-in check. Save any
-        // figures it reports just as the explicit usage action does.
-        return usage_locked(state, record).await;
-    }
+async fn read_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
     let (id, provider) = (record.id, record.provider);
     if let Err(error) = run_operation(
         state,
@@ -521,25 +559,12 @@ pub(super) async fn usage(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<Uuid>,
 ) -> Result<Json<AccountView>> {
-    let operation = state.accounts.operation(id);
-    let _guard = operation.lock().await;
-    let record = record(&state, id)?;
-    if !crate::adapters::agent(record.provider)?
-        .account_operations()
-        .usage
-    {
-        return Err(ApiError::bad(format!(
-            "{} usage comes with the account itself; refresh the account instead",
-            record.provider.label()
-        )));
-    }
-    ensure_not_pending(&state, id)?;
-    usage_locked(&state, record).await.map(Json)
+    manual_check(&state, id, true).await.map(Json)
 }
 /// Ask the account's client for its usage, keep a good reading, and note how
 /// the check went. Used by an explicit check and by the background refresher
 /// (refresh.rs); the caller holds the account's operation lock.
-pub(super) async fn usage_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
+async fn usage_locked(state: &AppState, record: AccountRecord) -> Result<AccountView> {
     let (id, provider) = (record.id, record.provider);
     let previous = view(state, id).ok();
     if let Err(error) = run_operation(state, record, json!({"action":"usage"})).await {

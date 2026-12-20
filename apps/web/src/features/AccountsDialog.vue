@@ -13,12 +13,12 @@ import {
   canResetAccountQuota,
   quotaResetAttempts,
   quotaResetOutcomeNotice,
-  usageBackoffSeconds,
   usageRetryHint,
   QUOTA_RESET_STORAGE_WARNING,
   type AccountLimit,
   type AccountView,
 } from "./account-ui";
+import { useAccountChecks } from "./account-checks";
 import { backendCapabilities } from "./backend-capabilities";
 import { ApiError, errorMessage, json, providerLabel, request } from "./api";
 import ModalDialog from "./ModalDialog.vue";
@@ -40,7 +40,7 @@ const supported = computed(
 );
 const accounts = ref<AccountView[]>([]),
   loading = ref(false),
-  busy = ref(""),
+  mutation = ref(""),
   error = ref(""),
   unavailable = ref(false);
 // What an action did shows where every confirmation does, not in a banner at
@@ -71,6 +71,8 @@ const confirmAction = ref<"logout" | "reset" | "remove">(),
   resetConfirmed = ref(false),
   resetVersion = ref(0);
 const selected = computed(() => accounts.value.find(account => account.id === selectedId.value));
+const checks = useAccountChecks();
+const busy = computed(() => mutation.value || (!adding.value && checks.pending.get(selectedId.value)));
 const loginUrl = computed(() => selected.value && accountLoginUrl(selected.value));
 const signInActions = computed(() => selected.value && accountSignInActions(selected.value));
 const resetAttempt = computed(() => {
@@ -105,7 +107,7 @@ function upsert(account: AccountView) {
   else accounts.value[index] = account;
 }
 function choose(id: string) {
-  if (busy.value) return;
+  if (mutation.value) return;
   selectedId.value = id;
   renaming.value = false;
   adding.value = false;
@@ -117,7 +119,7 @@ function choose(id: string) {
 async function toggleQuotaBadge() {
   const account = selected.value;
   if (!account || busy.value) return;
-  busy.value = "quota-badge";
+  mutation.value = "quota-badge";
   error.value = "";
   try {
     const current = await loadPreferences(true);
@@ -131,7 +133,7 @@ async function toggleQuotaBadge() {
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
-    busy.value = "";
+    mutation.value = "";
   }
 }
 /** Off until turned on here: the provider rations the usage check (balance-model.ts). */
@@ -139,7 +141,7 @@ async function toggleAutoRefresh(event: Event) {
   const account = selected.value;
   if (!account || busy.value) return;
   const on = (event.target as HTMLInputElement).checked;
-  busy.value = "auto-refresh";
+  mutation.value = "auto-refresh";
   error.value = "";
   try {
     const current = await loadPreferences(true);
@@ -154,7 +156,7 @@ async function toggleAutoRefresh(event: Event) {
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
-    busy.value = "";
+    mutation.value = "";
   }
 }
 async function load() {
@@ -187,7 +189,7 @@ async function readAccount(id: string) {
 }
 async function create() {
   if (busy.value || !name.value.trim() || !supported.value) return;
-  busy.value = "create";
+  mutation.value = "create";
   error.value = "";
   try {
     const account = await request<AccountView>(
@@ -211,7 +213,7 @@ async function create() {
   } catch (cause) {
     if (!disposed) error.value = errorMessage(cause);
   } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) mutation.value = "";
   }
 }
 async function loadNativeSources() {
@@ -235,7 +237,7 @@ async function loadNativeSources() {
   }
 }
 function openImport() {
-  if (busy.value || !backendCapabilities.nativeConfig) return;
+  if (mutation.value || !backendCapabilities.nativeConfig) return;
   adding.value = true;
   importing.value = true;
   sharedConfirmed.value = false;
@@ -250,7 +252,7 @@ async function importNative() {
   }
   const source = selectedSource.value;
   if (!source?.available || !sharedConfirmed.value || busy.value) return;
-  busy.value = "import";
+  mutation.value = "import";
   error.value = "";
   try {
     const account = await request<AccountView>(
@@ -281,10 +283,10 @@ async function importNative() {
   } catch (cause) {
     if (!disposed) error.value = errorMessage(cause);
   } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) mutation.value = "";
   }
 }
-async function action(kind: "refresh" | "refresh-token" | "device" | "browser" | "cancel-login" | "logout") {
+async function action(kind: "refresh-token" | "device" | "browser" | "cancel-login" | "logout") {
   const account = selected.value;
   if (!account || busy.value) return;
   if (
@@ -293,7 +295,7 @@ async function action(kind: "refresh" | "refresh-token" | "device" | "browser" |
     (kind === "logout" && (!account.capabilities.logout || confirmAction.value !== "logout"))
   )
     return;
-  busy.value = kind;
+  mutation.value = kind;
   error.value = "";
   const route = kind === "refresh-token" ? "refresh" : kind === "device" || kind === "browser" ? "login" : kind;
   const body =
@@ -315,7 +317,7 @@ async function action(kind: "refresh" | "refresh-token" | "device" | "browser" |
   } catch (cause) {
     if (!disposed) error.value = errorMessage(cause);
   } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) mutation.value = "";
   }
 }
 function askReset() {
@@ -323,21 +325,7 @@ function askReset() {
   confirmAction.value = "reset";
   resetConfirmed.value = false;
 }
-/**
- * Explicit usage check. It runs only when the user clicks, and it reports the
- * official client's own capture: an absent capture stays "not captured yet"
- * rather than becoming an estimated percentage.
- */
-/**
- * The official endpoint allows roughly one check per window and answers 429 for
- * the rest of it. Without a cooldown every extra press spends the one allowance
- * the user is waiting on, which is why usage could look permanently unavailable.
- */
-const usageCooldownUntil = ref(0),
-  usageNow = ref(Date.now()),
-  usageRefusals = ref(0);
-let cooldownTimer: ReturnType<typeof setInterval> | undefined;
-const usageCooldown = computed(() => Math.max(0, Math.ceil((usageCooldownUntil.value - usageNow.value) / 1000)));
+const usageCooldown = computed(() => checks.wait(selectedId.value));
 const usageCooldownLabel = computed(() => {
   const hint = usageRetryHint(usageCooldown.value);
   if (!hint) return t("Check usage");
@@ -345,20 +333,6 @@ const usageCooldownLabel = computed(() => {
     ? t("Check again in {n}s", { n: hint.value })
     : t("Check again in {n} min", { n: hint.value });
 });
-function beginUsageCooldown(seconds: number) {
-  usageCooldownUntil.value = Date.now() + seconds * 1000;
-  usageNow.value = Date.now();
-  clearInterval(cooldownTimer);
-  cooldownTimer = setInterval(() => {
-    usageNow.value = Date.now();
-    if (usageCooldown.value <= 0) {
-      clearInterval(cooldownTimer);
-      cooldownTimer = undefined;
-    }
-  }, 1000);
-}
-onBeforeUnmount(() => clearInterval(cooldownTimer));
-
 const proxyDraft = ref("");
 watch(
   () => selected.value?.id,
@@ -387,7 +361,7 @@ async function saveName() {
     renaming.value = false;
     return;
   }
-  busy.value = "rename";
+  mutation.value = "rename";
   error.value = "";
   try {
     const view = await request<AccountView>(
@@ -402,13 +376,13 @@ async function saveName() {
   } catch (cause) {
     if (!disposed) error.value = errorMessage(cause);
   } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) mutation.value = "";
   }
 }
 async function removeAccount() {
   const account = selected.value;
   if (!account || busy.value || confirmAction.value !== "remove") return;
-  busy.value = "remove";
+  mutation.value = "remove";
   error.value = "";
   try {
     await request("/accounts/" + encodeURIComponent(account.id) + "/remove", json("POST", { confirmed: true }));
@@ -425,14 +399,14 @@ async function removeAccount() {
   } catch (cause) {
     if (!disposed) error.value = errorMessage(cause);
   } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) mutation.value = "";
   }
 }
 /** Saved when the field is left or Enter is pressed, like every other setting. */
 async function saveProxy() {
   const account = selected.value;
   if (!account || busy.value || proxyDraft.value.trim() === (account.proxy_url ?? "")) return;
-  busy.value = "proxy";
+  mutation.value = "proxy";
   error.value = "";
   try {
     const view = await request<AccountView>(
@@ -450,18 +424,24 @@ async function saveProxy() {
   } catch (cause) {
     if (!disposed) error.value = errorMessage(cause);
   } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) mutation.value = "";
   }
 }
-async function checkUsage() {
+async function checkAccount(action: "usage" | "refresh") {
   const account = selected.value;
-  if (!account || busy.value || !account.capabilities.usage || usageCooldown.value > 0) return;
-  busy.value = "usage";
+  if (!account || busy.value || loading.value || (action === "usage" && !account.capabilities.usage)) return;
   error.value = "";
   try {
-    const view = await request<AccountView>("/accounts/" + encodeURIComponent(account.id) + "/usage", json("POST", {}));
-    if (disposed) return;
+    const view = await checks.check(account.id, action);
+    if (disposed || !view) return;
     upsert(view);
+    if (action === "refresh") emit("changed");
+    if (selectedId.value !== account.id || adding.value) return;
+    if (action === "refresh") {
+      confirmAction.value = undefined;
+      return;
+    }
+    if (view.error) return;
     if (view.usage?.availability === "capture_disabled")
       note(t("Usage capture is turned off, so nothing has been recorded."), "warn");
     else if (view.usage?.availability === "capture_missing")
@@ -492,30 +472,15 @@ async function checkUsage() {
       );
     else if (view.usage?.availability === "stale")
       note(t("This allowance reading is old. Check usage to get a current reading."), "warn");
-    // Observed behaviour: repeated probing while refused does not recover, and
-    // appears to push the allowance further out. So each consecutive refusal
-    // doubles the wait instead of retrying on a fixed interval.
-    if (view.usage?.availability === "rate_limited") {
-      usageRefusals.value += 1;
-      beginUsageCooldown(usageBackoffSeconds(usageRefusals.value, view.usage.retry_after_seconds));
-    } else {
-      usageRefusals.value = 0;
-      beginUsageCooldown(usageBackoffSeconds(0));
-    }
   } catch (cause) {
-    if (!disposed) {
-      error.value = errorMessage(cause);
-      beginUsageCooldown(60);
-    }
-  } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) error.value = account.name + " · " + errorMessage(cause);
   }
 }
 async function resetQuota() {
   const account = selected.value;
   if (!account || busy.value || confirmAction.value !== "reset" || !resetConfirmed.value) return;
   let committed = false;
-  busy.value = "reset";
+  mutation.value = "reset";
   error.value = "";
   try {
     const attempt = quotaResetAttempts.begin(account, true);
@@ -553,7 +518,7 @@ async function resetQuota() {
         );
     }
   } finally {
-    if (!disposed) busy.value = "";
+    if (!disposed) mutation.value = "";
   }
 }
 function resetTime(value?: string | number) {
@@ -616,7 +581,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <ModalDialog :title="t('Official accounts')" wide :closable="!busy" :embedded="embedded" @close="emit('close')">
+  <ModalDialog :title="t('Official accounts')" wide :closable="!mutation" :embedded="embedded" @close="emit('close')">
     <p class="accounts-lead">
       {{
         t(
@@ -653,7 +618,7 @@ onBeforeUnmount(() => {
         <div>
           <button
             class="account-add"
-            :disabled="!!busy"
+            :disabled="!!mutation"
             @click="
               adding = true;
               importing = false;
@@ -664,7 +629,7 @@ onBeforeUnmount(() => {
             <Icon name="plus" :size="16" />{{ t("Add account") }}</button
           ><button
             class="account-add account-import"
-            :disabled="!!busy || !backendCapabilities.nativeConfig"
+            :disabled="!!mutation || !backendCapabilities.nativeConfig"
             @click="openImport"
           >
             <Icon name="folder" :size="16" />{{ t("Import existing configuration") }}
@@ -676,7 +641,11 @@ onBeforeUnmount(() => {
           <div class="accounts-list-heading">
             <span
               >{{ t("Accounts") }} <small>{{ accounts.length }}</small></span
-            ><button :aria-label="t('Refresh account list')" :disabled="loading || !!busy" @click="load">
+            ><button
+              :aria-label="t('Refresh account list')"
+              :disabled="loading || !!mutation || checks.pending.size > 0"
+              @click="load"
+            >
               <Icon name="refresh" :size="16" />
             </button>
           </div>
@@ -684,13 +653,16 @@ onBeforeUnmount(() => {
             v-for="account in accounts"
             :key="account.id"
             :class="['account-choice', { selected: selectedId === account.id && !adding }]"
-            :disabled="!!busy"
+            :disabled="!!mutation"
+            :aria-busy="checks.pending.has(account.id)"
             @click="choose(account.id)"
           >
             <span :class="['account-provider', account.provider]" :style="clientTone(account.provider)"
               ><ProviderIcon :provider="account.provider" :size="19" /></span
             ><span class="account-choice-text"
-              ><strong>{{ account.name }}</strong
+              ><strong
+                >{{ account.name
+                }}<template v-if="checks.pending.has(account.id)"> · {{ t("Checking…") }}</template></strong
               ><small
                 >{{ account.email ?? providerLabel(account.provider)
                 }}<template v-if="account.native_source_id"> · {{ t("Imported native config") }}</template></small
@@ -712,7 +684,7 @@ onBeforeUnmount(() => {
           <p v-if="loading" class="accounts-empty">{{ t("Loading accounts…") }}</p>
           <button
             class="account-add"
-            :disabled="!!busy"
+            :disabled="!!mutation"
             @click="
               adding = true;
               importing = false;
@@ -723,7 +695,7 @@ onBeforeUnmount(() => {
             <Icon name="plus" :size="16" />{{ t("Add account") }}</button
           ><button
             class="account-add account-import"
-            :disabled="!!busy || !backendCapabilities.nativeConfig"
+            :disabled="!!mutation || !backendCapabilities.nativeConfig"
             @click="openImport"
           >
             <Icon name="folder" :size="16" />{{ t("Import existing configuration") }}
@@ -885,7 +857,8 @@ onBeforeUnmount(() => {
                   v-if="selected.capabilities.usage"
                   type="button"
                   class="small-button"
-                  :disabled="!!busy || usageCooldown > 0"
+                  :disabled="loading || !!busy || usageCooldown > 0"
+                  :aria-busy="busy === 'usage'"
                   :title="
                     usageCooldown > 0
                       ? t(
@@ -893,7 +866,7 @@ onBeforeUnmount(() => {
                         )
                       : undefined
                   "
-                  @click="checkUsage"
+                  @click="checkAccount('usage')"
                 >
                   <Icon name="refresh" :size="13" />{{
                     busy === "usage" ? t("Checking usage…") : usageCooldown > 0 ? usageCooldownLabel : t("Check usage")
@@ -902,9 +875,10 @@ onBeforeUnmount(() => {
                   v-else-if="selected.capabilities.quota"
                   type="button"
                   class="small-button"
-                  :disabled="!!busy"
+                  :disabled="loading || !!busy"
+                  :aria-busy="busy === 'refresh'"
                   :title="t('Reported by client')"
-                  @click="action('refresh')"
+                  @click="checkAccount('refresh')"
                 >
                   <Icon name="refresh" :size="13" />{{
                     busy === "refresh" ? t("Checking usage…") : t("Check usage")
@@ -1175,8 +1149,15 @@ onBeforeUnmount(() => {
             <section class="account-section">
               <div class="account-section-title">
                 <h4>{{ t("Sign-in and connection") }}</h4>
-                <button class="small-button" :disabled="!!busy" @click="action('refresh')">
-                  <Icon name="refresh" :size="14" />{{ t("Refresh official status") }}
+                <button
+                  class="small-button"
+                  :disabled="loading || !!busy"
+                  :aria-busy="busy === 'refresh'"
+                  @click="checkAccount('refresh')"
+                >
+                  <Icon name="refresh" :size="14" />{{
+                    busy === "refresh" ? t("Checking…") : t("Refresh official status")
+                  }}
                 </button>
               </div>
               <p v-if="selected.checked_at" class="account-checked">

@@ -91,3 +91,60 @@ test("usage defaults to today on each visit and renders without waiting for allo
   assert.deepEqual(reports.at(-1), reports[0]);
   assert.equal(await selected.innerText(), "今天");
 });
+
+test("an official check leaves other accounts usable and its cooldown stays on its own card", async t => {
+  const gateway = await startGateway();
+  const browser = await openBrowser(gateway);
+  const slow = Promise.withResolvers();
+  t.after(async () => {
+    slow.resolve();
+    await browser.close();
+    await gateway.stop();
+  });
+  const page = await browser.newPage();
+  const claude = await browser.api("/accounts", { name: "Claude A", provider: "claude_code" });
+  const gemini = await browser.api("/accounts", { name: "Gemini B", provider: "gemini" });
+  const codex = await browser.api("/accounts", { name: "Codex C", provider: "codex" });
+  const accounts = [claude, gemini, codex];
+  const calls = [];
+  for (const account of accounts) {
+    const action = account === codex ? "refresh" : "usage";
+    await page.route(`**/api/accounts/${account.id}/${action}`, async route => {
+      calls.push(account.name);
+      if (account === gemini) await slow.promise;
+      await route.fulfill({ json: {
+        ...account, status: "signed_in",
+        limits: { primary: { used_percent: 28, window_minutes: 300 } },
+        usage: account === claude ? { availability: "rate_limited", retry_after_seconds: 420 } : undefined,
+      } });
+    });
+  }
+  await page.goto(gateway.base + "/settings/accounts");
+  const choose = account => page.locator(".account-choice", { hasText: account.name }).click();
+  const check = page.getByRole("button", { name: "查询用量", exact: true });
+  await choose(gemini);
+  await check.click();
+  await page.locator('.account-choice[aria-busy="true"]', { hasText: gemini.name }).waitFor();
+  await choose(claude);
+  await check.click();
+  await page.locator('.account-choice[aria-busy="false"]', { hasText: claude.name }).waitFor();
+  await choose(codex);
+  await page.getByRole("button", { name: "刷新官方状态" }).click();
+  await page.locator(".account-choice.selected .account-mini", { hasText: "72%" }).waitFor();
+  slow.resolve();
+  await page.locator(".account-choice", { hasText: gemini.name }).locator(".account-mini").waitFor();
+  assert.deepEqual(calls, [gemini.name, claude.name, codex.name]);
+  assert.match(await page.locator(".account-choice.selected").innerText(), /Codex C/);
+
+  await page.route("**/api/usage/allowance", route => route.fulfill({ json: accounts.map(account => ({
+    account_id: account.id, account: account.name, provider: account.provider,
+    window: "primary", window_minutes: 300, used_percent: 28, resets_at: null,
+    estimated_remaining_tokens: null, used_tokens: 0,
+  })) }));
+  await page.goto(gateway.base + "/usage");
+  const card = account => page.locator(".quota-card", { hasText: account.name });
+  await card(claude).locator(".quota-refresh").click();
+  await card(claude).locator(".quota-refresh small").waitFor();
+  assert.ok(await card(gemini).locator(".quota-refresh").isEnabled());
+  assert.ok(await card(codex).locator(".quota-refresh").isEnabled());
+});

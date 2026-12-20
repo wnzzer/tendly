@@ -44,7 +44,7 @@ pub(super) struct AppState {
     pub(super) unreported_escalation: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ApiError {
     pub(super) status: StatusCode,
     pub(super) message: String,

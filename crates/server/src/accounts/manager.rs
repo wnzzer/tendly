@@ -15,7 +15,7 @@ pub(super) struct ManagerState {
     pub(super) views: HashMap<Uuid, AccountView>,
     pub(super) generations: HashMap<Uuid, Uuid>,
     pub(super) pending: HashMap<Uuid, PendingLogin>,
-    operations: HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
+    operations: HashMap<Uuid, std::sync::Weak<AccountOperation>>,
     pub(super) maintenance: HashSet<Uuid>,
     /// How each account's quota checks went (refresh.rs).
     pub(super) refresh: HashMap<Uuid, RefreshState>,
@@ -28,18 +28,40 @@ pub(super) struct PendingLogin {
     pub(super) task: JoinHandle<()>,
 }
 
+/// Only overlapping callers hold this gate alive. A click queued behind the
+/// same read can use its exact result (including failure) without spending
+/// another check. Any intervening mutation invalidates the result.
+#[derive(Default)]
+pub(super) struct AccountOperation {
+    pub(super) checks: tokio::sync::Mutex<Option<CompletedCheck>>,
+}
+
+pub(super) struct CompletedCheck {
+    pub(super) usage: bool,
+    pub(super) finished: std::time::Instant,
+    pub(super) result: Result<AccountView>,
+}
+
+impl AccountOperation {
+    pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, Option<CompletedCheck>> {
+        let mut guard = self.checks.lock().await;
+        *guard = None;
+        guard
+    }
+}
+
 impl AccountManager {
     pub fn new() -> Self {
         Self::default()
     }
-    pub(super) fn operation(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner
-            .lock()
-            .expect("accounts lock")
-            .operations
-            .entry(id)
-            .or_default()
-            .clone()
+    pub(super) fn operation(&self, id: Uuid) -> Arc<AccountOperation> {
+        let mut inner = self.inner.lock().expect("accounts lock");
+        let slot = inner.operations.entry(id).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let operation = Arc::new(AccountOperation::default());
+            *slot = Arc::downgrade(&operation);
+            operation
+        })
     }
     pub(super) fn pending(&self, id: Uuid) -> bool {
         self.inner

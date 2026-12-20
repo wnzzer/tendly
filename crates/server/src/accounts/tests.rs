@@ -1339,3 +1339,66 @@ async fn only_current_verified_quota_can_block_an_endpoint() {
     note_attempt(&f.state, account.id, account.provider, Err("query failed"));
     check(true).await;
 }
+
+#[tokio::test]
+async fn slow_background_checks_overlap_and_manual_reads_share_only_the_in_flight_result() {
+    let f = Fixture::new();
+    let slow = f.create(ProviderKind::Gemini).await;
+    let fast = f.create(ProviderKind::Gemini).await;
+    f.state
+        .store
+        .set_preferences(&json!({"auto_refresh_accounts":[slow.id, fast.id]}))
+        .unwrap();
+    let bridge = f.root.join("native-bridge");
+    fs::create_dir(&bridge).unwrap();
+    fs::write(bridge.join("history.mjs"), "").unwrap();
+    fs::write(bridge.join("account.mjs"), r#"
+import { appendFileSync, existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const input = createInterface({input:process.stdin});
+input.once('line', async () => {
+  appendFileSync('checks', 'x');
+  while (!existsSync('release')) await new Promise(done => setTimeout(done, 10));
+  console.log(JSON.stringify({type:'view', view:{
+    status:'signed_in', checked_at:new Date().toISOString(),
+    limits:{primary:{used_percent:12}},
+    capabilities:{login:false, refresh_token:false, quota:false, reset_quota:false, logout:false, usage:true},
+    usage:{availability:'available',source:'agy_quota'}
+  }}));
+  input.close();
+  process.stdin.destroy();
+});
+"#).unwrap();
+    let slow_dir = Path::new(&slow.storage_path);
+    let fast_dir = Path::new(&fast.storage_path);
+    let overlap = async {
+        while !slow_dir.join("checks").exists() || !fast_dir.join("checks").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fs::write(fast_dir.join("release"), "").unwrap();
+        while view(&f.state, fast.id).unwrap().checked_at.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(view(&f.state, slow.id).unwrap().checked_at.is_none());
+        let (first, second, ()) = tokio::join!(
+            biased;
+            usage(State(f.state.clone()), RoutePath(slow.id)),
+            refresh(State(f.state.clone()), RoutePath(slow.id), Json(Refresh { refresh_token:false })),
+            async {fs::write(slow_dir.join("release"), "").unwrap()}
+        );
+        let first = first.unwrap().0;
+        assert_eq!(first.checked_at, second.unwrap().0.checked_at);
+        assert_eq!(first.limits.unwrap().primary.unwrap().used_percent, 12.0);
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(refresh_due(&f.state), overlap);
+    })
+    .await
+    .expect("both checks must start before either is released");
+    assert_eq!(fs::read(slow_dir.join("checks")).unwrap(), b"x");
+    // A later explicit check still goes to the provider.
+    let _ = usage(State(f.state.clone()), RoutePath(slow.id))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(slow_dir.join("checks")).unwrap(), b"xx");
+}

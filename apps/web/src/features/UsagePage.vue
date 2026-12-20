@@ -9,7 +9,9 @@ import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 import { formatDuration, levelFor } from "./system-format";
-import { usageBackoffSeconds, usageRetryHint, type AccountView } from "./account-ui";
+import { useAccountChecks } from "./account-checks";
+import { officialQuotaSource } from "./balance-model";
+import { usageRetryHint, type AccountView } from "./account-ui";
 import {
   cacheHitRate,
   failureRate,
@@ -182,52 +184,18 @@ onBeforeUnmount(() => {
   allowanceRequest?.abort();
   accountsRequest?.abort();
   resize?.disconnect();
-  clearInterval(quotaTimer);
 });
 
-/**
- * Asking the official endpoint for an account's allowance, from the card
- * that shows it. The endpoint answers roughly once per window and 429 for the
- * rest, so each account keeps its own cooldown, and a refusal doubles the wait
- * instead of spending the next allowance on a retry (see AccountsDialog).
- */
-const quotaBusy = ref(""),
-  quotaNotice = ref(""),
-  quotaNow = ref(Date.now());
-/**
- * Every account whose client can tell its allowance gets the button. Claude
- * has a usage check of its own, rationed by the provider; Codex reports its
- * limits whenever the account is refreshed, which costs no allowance.
- */
+const checks = useAccountChecks();
+const quotaNotice = reactive<Record<string, string>>({});
 const accountViews = ref<AccountView[]>([]);
-const quotaSource = (id: string): "usage" | "refresh" | undefined => {
+function quotaSource(id: string) {
   const view = accountViews.value.find(item => item.id === id);
-  // `quota` is only known after the account was refreshed once; a card read
-  // from the session log has its limits already, and the refresh reads them.
-  return view?.capabilities.usage
-    ? "usage"
-    : view?.capabilities.quota || view?.capabilities.refresh_token
-      ? "refresh"
-      : undefined;
-};
-const canRefreshQuota = (id: string) => quotaSource(id) !== undefined;
-const quotaCooldown = reactive<Record<string, number>>({}),
-  quotaRefusals = reactive<Record<string, number>>({});
-let quotaTimer: ReturnType<typeof setInterval> | undefined;
-function quotaWait(id: string): number {
-  return Math.max(0, Math.ceil(((quotaCooldown[id] ?? 0) - quotaNow.value) / 1000));
-}
-function beginQuotaCooldown(id: string, seconds: number) {
-  quotaCooldown[id] = Date.now() + seconds * 1000;
-  quotaNow.value = Date.now();
-  clearInterval(quotaTimer);
-  quotaTimer = setInterval(() => {
-    quotaNow.value = Date.now();
-    if (!Object.values(quotaCooldown).some(until => until > quotaNow.value)) clearInterval(quotaTimer);
-  }, 1000);
+  return view && officialQuotaSource(view);
 }
 function quotaRefreshTitle(id: string): string {
-  const hint = usageRetryHint(quotaWait(id));
+  if (checks.pending.has(id)) return t("Checking usage…");
+  const hint = usageRetryHint(checks.wait(id));
   if (!hint) return t("Refresh allowance");
   return hint.unit === "seconds"
     ? t("Check again in {n}s", { n: hint.value })
@@ -246,35 +214,18 @@ const QUOTA_NOTICES: Partial<Record<NonNullable<AccountView["usage"]>["availabil
   stale: "This allowance reading is old. Check usage to get a current reading.",
 };
 async function refreshQuota(id: string) {
-  if (quotaBusy.value || quotaWait(id) > 0) return;
-  quotaBusy.value = id;
-  quotaNotice.value = "";
+  const source = quotaSource(id);
+  if (!source || checks.pending.has(id) || checks.wait(id)) return;
+  delete quotaNotice[id];
   try {
-    if (quotaSource(id) === "refresh") {
-      const view = await request<AccountView>("/accounts/" + encodeURIComponent(id) + "/refresh", json("POST", {}));
-      quotaNotice.value = view.error || t("Allowance updated for {name}.", { name: view.name });
-      await loadAllowance();
-      return;
-    }
-    const view = await request<AccountView>("/accounts/" + encodeURIComponent(id) + "/usage", json("POST", {}));
+    const view = await checks.check(id, source);
+    if (!view || !accountsRequest || accountsRequest.signal.aborted) return;
     const availability = view.usage?.availability;
-    quotaNotice.value =
-      availability && QUOTA_NOTICES[availability]
-        ? t(QUOTA_NOTICES[availability]!)
-        : t("Allowance updated for {name}.", { name: view.name });
-    if (availability === "rate_limited") {
-      quotaRefusals[id] = (quotaRefusals[id] ?? 0) + 1;
-      beginQuotaCooldown(id, usageBackoffSeconds(quotaRefusals[id], view.usage?.retry_after_seconds));
-    } else {
-      quotaRefusals[id] = 0;
-      beginQuotaCooldown(id, usageBackoffSeconds(0));
-    }
-    await loadAllowance();
+    const notice = source === "usage" && availability && QUOTA_NOTICES[availability];
+    quotaNotice[id] = view.error || (notice ? t(notice) : t("Allowance updated for {name}.", { name: view.name }));
+    void loadAllowance();
   } catch (cause) {
-    quotaNotice.value = errorMessage(cause);
-    beginQuotaCooldown(id, 60);
-  } finally {
-    quotaBusy.value = "";
+    quotaNotice[id] = errorMessage(cause);
   }
 }
 const days = computed(() => report.value?.days ?? []);
@@ -412,18 +363,18 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
             <ProviderIcon :provider="account.provider" :size="15" /><strong>{{ account.name }}</strong
             ><span v-if="account.plan" class="plan">{{ account.plan }}</span
             ><button
-              v-if="canRefreshQuota(account.id)"
+              v-if="quotaSource(account.id)"
               type="button"
               class="icon-button quota-refresh"
-              :class="{ busy: quotaBusy === account.id }"
-              :disabled="!!quotaBusy || quotaWait(account.id) > 0"
+              :class="{ busy: checks.pending.has(account.id) }"
+              :aria-busy="checks.pending.has(account.id)"
+              :disabled="checks.pending.has(account.id) || checks.wait(account.id) > 0"
               :aria-label="quotaRefreshTitle(account.id)"
               :title="quotaRefreshTitle(account.id)"
               @click="refreshQuota(account.id)"
             >
-              <Icon name="refresh" :size="13" /><small v-if="quotaWait(account.id) > 0">{{
-                quotaWait(account.id)
-              }}</small>
+              <Icon name="refresh" :size="13" /><small v-if="checks.pending.has(account.id)">{{ t("Checking…") }}</small
+              ><small v-else-if="checks.wait(account.id) > 0">{{ checks.wait(account.id) }}</small>
             </button>
           </header>
           <div v-for="row in account.windows" :key="row.window" :class="['quota-line', level(row.used_percent)]">
@@ -454,9 +405,11 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
               ></small
             >
           </div>
+          <p v-if="quotaNotice[account.id]" class="inline-notice quota-notice" role="status">
+            {{ quotaNotice[account.id] }}
+          </p>
         </article>
       </section>
-      <p v-if="quotaNotice" class="inline-notice quota-notice" role="status">{{ quotaNotice }}</p>
 
       <div class="filters">
         <div class="filter-row">

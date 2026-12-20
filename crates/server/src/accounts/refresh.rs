@@ -477,61 +477,64 @@ fn session_account(state: &AppState, session: &tendly_domain::Session) -> Option
     })
 }
 
-/// Check every account that is due, one at a time.
+/// Each check launches a bridge and an official client. Bound the number of
+/// concurrent processes, but let a slow client run alongside other accounts.
 pub(super) async fn refresh_due(state: &AppState) {
+    use futures_util::StreamExt;
     let preferences = crate::preferences::load(state).await.unwrap_or_default();
-    for id in account_ids(state) {
-        let Ok(record) = record(state, id) else {
-            continue;
-        };
-        let Some(plan) = plan(record.provider) else {
-            continue;
-        };
-        if !automatic(&preferences, id) {
-            // Not checked automatically; a refusal still clears its own flag.
-            if let Some(entry) = state
-                .accounts
-                .inner
-                .lock()
-                .expect("accounts lock")
-                .refresh
-                .get_mut(&id)
-            {
-                entry.forced = false;
-            }
-            continue;
+    futures_util::stream::iter(account_ids(state))
+        .for_each_concurrent(4, |id| refresh_one(state, &preferences, id))
+        .await;
+}
+
+async fn refresh_one(state: &AppState, preferences: &crate::preferences::Preferences, id: Uuid) {
+    // Check eligibility under the same per-account gate as the read, so
+    // a manual refresh cannot race the due check or a proxy change.
+    let operation = state.accounts.operation(id);
+    let Ok(mut guard) = operation.checks.try_lock() else {
+        return;
+    };
+    let Ok(record) = record(state, id) else {
+        return;
+    };
+    let Some(plan) = plan(record.provider) else {
+        return;
+    };
+    if !automatic(preferences, id) {
+        // Not checked automatically; a refusal still clears its own flag.
+        if let Some(entry) = state
+            .accounts
+            .inner
+            .lock()
+            .expect("accounts lock")
+            .refresh
+            .get_mut(&id)
+        {
+            entry.forced = false;
         }
-        let (refresh, figures) = {
-            let current = view(state, id).ok();
-            let inner = state.accounts.inner.lock().expect("accounts lock");
-            (
-                inner.refresh.get(&id).cloned().unwrap_or_default(),
-                current.as_ref().and_then(figures_at),
-            )
-        };
-        if !due(&refresh, figures, plan.interval, Utc::now()) {
-            continue;
-        }
-        // An operation in progress -- a click, a sign-in, maintenance -- has
-        // the account; the next tick tries again.
-        let operation = state.accounts.operation(id);
-        let Ok(_guard) = operation.try_lock() else {
-            continue;
-        };
-        let busy = {
-            let inner = state.accounts.inner.lock().expect("accounts lock");
-            inner.pending.contains_key(&id) || inner.maintenance.contains(&id)
-        };
-        if busy {
-            continue;
-        }
-        let result = match plan.action {
-            "usage" => usage_locked(state, record).await.map(|_| ()),
-            _ => read_locked(state, record).await.map(|_| ()),
-        };
-        if let Err(error) = result {
-            tracing::debug!(account = %id, "automatic quota check failed: {}", error.message);
-        }
+        return;
+    }
+    let (refresh, figures) = {
+        let current = view(state, id).ok();
+        let inner = state.accounts.inner.lock().expect("accounts lock");
+        (
+            inner.refresh.get(&id).cloned().unwrap_or_default(),
+            current.as_ref().and_then(figures_at),
+        )
+    };
+    if !due(&refresh, figures, plan.interval, Utc::now()) {
+        return;
+    }
+    let busy = {
+        let inner = state.accounts.inner.lock().expect("accounts lock");
+        inner.pending.contains_key(&id) || inner.maintenance.contains(&id)
+    };
+    if busy {
+        return;
+    }
+    let result = check_locked(state, record, plan.action == "usage", &mut guard).await;
+    if let Err(error) = result {
+        tracing::debug!(account = %id, "automatic quota check failed: {}", error.message);
     }
 }
 
@@ -597,7 +600,7 @@ pub async fn reserve_quota(
         return None;
     }
     let operation = state.accounts.operation(id);
-    let _guard = operation.lock().await;
+    let mut guard = operation.checks.lock().await;
     let current = view(state, id).ok()?;
     if quota_figures_fresh(&current) {
         return Some(quota_windows(&current));
@@ -614,11 +617,9 @@ pub async fn reserve_quota(
             return None;
         }
     }
-    let checked = match plan.action {
-        "usage" => usage_locked(state, record).await,
-        _ => read_locked(state, record).await,
-    }
-    .ok()?;
+    let checked = check_locked(state, record, plan.action == "usage", &mut guard)
+        .await
+        .ok()?;
     quota_figures_fresh(&checked).then(|| quota_windows(&checked))
 }
 
