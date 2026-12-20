@@ -261,6 +261,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
   let turn: "idle" | "running" | "completed" | "failed" | "interrupted" = "idle";
   /** Where the current turn's items begin, so its cost finds its own reply. */
   let turnStart = 0;
+  let restartedAt: number | undefined;
   let ready = false,
     exited = false,
     commands: string[] = [],
@@ -447,13 +448,18 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
       usage = {};
     } else if (event.type === "error")
       items.push({ type: "error", id: "error:" + (event.seq ?? items.length), text: event.message });
-    else if (event.type === "restarted")
+    else if (event.type === "restarted") {
+      restartedAt = event.seq;
+      // The old process may have had a different budget. Keep the turn
+      // costs in history and wait for a reading from the restarted client.
+      usage = {};
       items.push({
         type: "restarted",
         id: "restarted:" + (event.seq ?? items.length),
         by: event.by ?? "person",
         changes: event.changes ?? [],
       });
+    }
     // Running, then done: the same card, in the place it first took.
     else if (event.type === "setup") {
       const key = "setup:" + event.id,
@@ -491,6 +497,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
     turn,
     ready,
     exited,
+    restartedAt,
     usage,
     commands,
     commandsAnnounced: announced,
@@ -556,7 +563,7 @@ function eventBytes(event: ChatEvent): number {
   return bytes;
 }
 /** The events whose latest of a kind is kept however old it is. */
-const CONTROL_TYPES = new Set(["ready", "turn", "exit", "configuration", "usage", "settings", "cleared"]);
+const CONTROL_TYPES = new Set(["ready", "turn", "exit", "configuration", "usage", "settings", "cleared", "restarted"]);
 /**
  * What a view keeps in memory: history is kept in full on the server and read
  * in pages, so this bounds only how much one view holds (older pages read again

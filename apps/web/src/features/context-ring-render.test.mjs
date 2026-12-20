@@ -88,3 +88,12 @@ test("a window the client assumed is marked, so it does not pass as the model's 
   assert.match(read, /89k\/1M/);
   assert.equal(read.includes("estimate"), false);
 });
+
+test("the tooltip distinguishes a client's reading from the configured window", async () => {
+  i18n.useI18n().setLocale("en");
+  const usage = { context_tokens: 3000, context_window: 91200 };
+  const codex = await render({ usage, reported: 91200, configured: 96000 });
+  assert.match(codex.replaceAll(",", ""), /91200 tokens · Configured window 96000 tokens/);
+  const claude = await render({ usage, reported: 200000, configured: 91200 });
+  assert.match(claude.replaceAll(",", ""), /91200 tokens · Client reports 200000 tokens/);
+});

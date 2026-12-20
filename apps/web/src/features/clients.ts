@@ -86,7 +86,7 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     modelSlots: true,
     contextWindow: {
       variable: "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-      help: "Claude Code is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS, listed with the environment variables below. Empty lets Claude Code decide.",
+      help: "Tendly sets CLAUDE_CODE_MAX_CONTEXT_TOKENS at launch. Claude Code may still report a different model window.",
     },
     autoCompact: true,
     proxyNote: "Claude Code does not support SOCKS.",
@@ -118,7 +118,9 @@ const CLIENTS: Record<AgentProviderKind, ClientInfo> = {
     profilePlan: false,
     effortLadder: false,
     modelSlots: false,
-    contextWindow: { help: "Codex is told it as model_context_window at launch. Empty lets Codex decide." },
+    contextWindow: {
+      help: "Codex reads model_context_window at launch. Use default when Codex selects the model. Its usable window can be smaller. Automatic compaction is separate.",
+    },
     nativeCatalog: {
       source: "codex://model/list",
       note: "Loaded from the native Codex catalog. Account access may differ.",

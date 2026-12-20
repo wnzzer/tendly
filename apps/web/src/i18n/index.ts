@@ -495,10 +495,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Published: {tokens} tokens": "公开数据：{tokens} token",
   "Unknown · the client decides": "未知 · 由客户端自行判断",
   "A context window is between 1,000 and 100,000,000 tokens.": "上下文上限需要在 1,000 到 100,000,000 token 之间。",
-  "Claude Code is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS, listed with the environment variables below. Empty lets Claude Code decide.":
-    "通过环境变量 CLAUDE_CODE_MAX_CONTEXT_TOKENS 告诉 Claude Code，会列在下方的环境变量里。留空则由 Claude Code 自行判断。",
-  "Codex is told it as model_context_window at launch. Empty lets Codex decide.":
-    "启动时以 model_context_window 告诉 Codex。留空则由 Codex 自行判断。",
+  "Tendly sets CLAUDE_CODE_MAX_CONTEXT_TOKENS at launch. Claude Code may still report a different model window.":
+    "启动时通过 CLAUDE_CODE_MAX_CONTEXT_TOKENS 传入。Claude Code 上报的模型窗口可能与设置值不同。",
+  "Codex reads model_context_window at launch. Use default when Codex selects the model. Its usable window can be smaller. Automatic compaction is separate.":
+    "Codex 启动时读取 model_context_window。由 Codex 选模型时，模型 ID 可填 default。可用窗口可能更小，自动压缩阈值单独设置。",
   "Use a server environment variable instead": "改用服务器环境变量",
   "Save the key in Tendly instead": "改为保存在 Tendly",
   "The server's environment also sets {name}, and that value is used until it is removed there.":
@@ -836,6 +836,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Context {percent}% · {used} of {window} tokens{estimate}":
     "上下文已用 {percent}% · {used}/{window} tokens{estimate}",
   " (the client's own estimate)": "（客户端自己的估算值）",
+  "Client reports {tokens} tokens": "客户端上报 {tokens} tokens",
+  "Configured window {tokens} tokens": "配置窗口为 {tokens} tokens",
   "Context not reported": "上下文未上报",
   "Attach files": "添加附件",
   "Attach files to this workspace": "上传附件到该工作区",
@@ -3571,7 +3573,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Its environment limits the context to {tokens} ({source}).": "上下文上限已被设为 {tokens}（来自{source}）。",
   "A session uses the smallest of this endpoint's or model's window, its environment and the published window.":
     "会话按端点或模型的窗口、环境变量和公布值中最小的那个生效。",
-  "In force: {tokens} ({source})": "生效：{tokens}（{source}）",
+  "Window: {tokens} ({source})": "窗口：{tokens}（{source}）",
   "endpoint setting": "端点设置",
   "model setting": "模型设置",
   "environment variable": "环境变量",

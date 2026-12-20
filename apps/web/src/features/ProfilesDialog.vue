@@ -1662,7 +1662,7 @@ onBeforeUnmount(() => {
                   <span class="window-model"
                     ><code>{{ model }}</code
                     ><small v-if="effectiveFor(String(model))">{{
-                      t("In force: {tokens} ({source})", {
+                      t("Window: {tokens} ({source})", {
                         tokens: compactTokens(effectiveFor(String(model))!.tokens),
                         source: t(windowSourceLabel(effectiveFor(String(model))!.source)),
                       })

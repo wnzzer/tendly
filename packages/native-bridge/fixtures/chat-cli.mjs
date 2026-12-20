@@ -12,13 +12,18 @@ assert.equal(process.env.TENDLY_CHAT_TEST_INHERITED,'kept');
 process.stderr.write(process.env.TENDLY_SECRET_TEST_CREDENTIAL+' diagnostic must not reach the host\n');
 log({event:'args',args:process.argv.slice(2)});
 
+// A synthetic budget distinct from the configured window. Only the
+// lifecycle test opts in, using non-sensitive environment sentinels.
+const probe = process.env.FIXTURE_WINDOW_PROBE;
+const windowArg = process.argv.find(arg => /^model_context_window=\d+$/.test(arg));
+if (probe) log({event:'window-probe',probe,follow:process.env.FIXTURE_FOLLOW,prior:!!process.env.FIXTURE_PRIOR,window:windowArg});
 function completed(status='completed') {
   if(codex){
     native('item/agentMessage/delta',{threadId:thread,turnId:activeTurn,itemId:'assistant-'+turn,delta:'Hello '});
     const line=Buffer.from(JSON.stringify({method:'item/agentMessage/delta',params:{threadId:thread,turnId:activeTurn,itemId:'assistant-'+turn,delta:'🦊'}})+'\n');
     const split=line.indexOf(Buffer.from('🦊'))+1;process.stdout.write(line.subarray(0,split));process.stdout.write(line.subarray(split));
     native('item/completed',{threadId:thread,turnId:activeTurn,item:{id:'assistant-'+turn,type:'agentMessage',text:'Hello 🦊'}});
-    native('thread/tokenUsage/updated',{threadId:thread,tokenUsage:{last:{inputTokens:12,outputTokens:4,totalTokens:16}}});
+    native('thread/tokenUsage/updated',{threadId:thread,tokenUsage:{last:{inputTokens:12,outputTokens:4,totalTokens:16},...(probe?{modelContextWindow:windowArg?Number(windowArg.split('=')[1])-4000:120000}:{})}});
     native('turn/completed',{threadId:thread,turn:{id:activeTurn,status}});
   }else{
     send({type:'stream_event',event:{type:'message_start',message:{id:'assistant-'+turn}}});

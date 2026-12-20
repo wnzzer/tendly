@@ -159,3 +159,16 @@ test("a window set by the environment or the host's settings is the one measured
     "published",
   );
 });
+
+test("the live client budget is distinct from the launch setting", () => {
+  const known = { context_window: 80_000, source: "endpoint", published: 120_000 };
+  const usage = { context_tokens: 38_000, context_window: 76_000 };
+  for (const provider of ["codex", "pi"]) {
+    const measured = measuredUsage(usage, known, provider);
+    assert.equal(contextMeter(measured).percent, 50);
+    assert.equal(measured.context_window_source, "client");
+    assert.equal(measured.context_window_estimated, undefined);
+  }
+  assert.equal(measuredUsage({ context_tokens: 100 }, known, "codex").context_window, 80_000);
+  assert.equal(measuredUsage({ context_tokens: 100 }, known, "gemini").context_window, undefined);
+});

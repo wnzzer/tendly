@@ -1,11 +1,4 @@
-/**
- * Share of the model's context window currently in use.
- *
- * The window size is only ever what the native client reported for the model it
- * actually ran. When the client did not state one, there is no share to show:
- * this returns `undefined` rather than dividing by an assumed window, so the
- * meter never turns a token count into a confident-looking percentage.
- */
+/** Live context usage with the source of the window used for the meter. */
 export interface ContextUsage {
   context_tokens?: number;
   context_window?: number;
@@ -15,7 +8,7 @@ export interface ContextUsage {
    * that default is not a window the endpoint ever stated.
    */
   context_window_estimated?: boolean;
-  /** Where the window came from (model-limits.ts `WindowSource`), when it is not the client's own. */
+  /** Where the window came from (model-limits.ts `WindowSource`). */
   context_window_source?: string;
 }
 export interface ContextMeter {
@@ -77,6 +70,7 @@ export function unreportedContext(usage?: ContextUsage): boolean {
 export interface KnownWindow {
   context_window: number | null;
   source: "endpoint" | "model" | "environment" | "host_settings" | "yours" | "published" | null;
+  configured?: { tokens: number; source: string } | null;
   /** The window the model is published with, for weighing a client's own figure. */
   published?: number | null;
 }
@@ -92,8 +86,16 @@ const SET = new Set(["endpoint", "model", "environment", "host_settings", "yours
 export function measuredUsage<T extends ContextUsage>(
   usage: T | undefined,
   known: KnownWindow | undefined,
+  provider?: string,
 ): T | undefined {
   if (!usage) return usage;
+  // Codex reports its usable budget after reserving space. Pi reports the
+  // active model's own window. Neither is an estimate of the published size.
+  if ((provider === "codex" || provider === "pi") && usage.context_window) {
+    return { ...usage, context_window_source: "client" };
+  }
+  // agy has no context override. Do not present a saved setting as active.
+  if (provider === "gemini") return usage;
   // A setting is in force: the server already took the smallest of it and
   // the published window, so that is the denominator, whatever the client
   // assumed.

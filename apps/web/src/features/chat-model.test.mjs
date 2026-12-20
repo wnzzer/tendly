@@ -1297,3 +1297,13 @@ test("a brain round trip retains signed replies and clears the old context meter
   assert.deepEqual(view.usage, {});
   assert.equal(view.permissionMode, undefined);
 });
+
+test("restarting clears the old process's context reading until the next turn", () => {
+  const history = [
+    { seq: 1, type: "usage", context_tokens: 2000, context_window: 114000 },
+    { seq: 2, type: "restarted", changes: ["context_window"] },
+  ];
+  assert.deepEqual(conversationView(history, true).usage, {});
+  const current = { seq: 3, type: "usage", context_tokens: 3000, context_window: 76000 };
+  assert.equal(conversationView([...history, current], true).usage.context_window, 76000);
+});

@@ -1033,8 +1033,19 @@ const currentModel = computed(() =>
   ),
 );
 watch(
-  currentModel,
-  async model => {
+  [
+    currentModel,
+    () => props.session.id,
+    () => props.session.endpoint_profile_id,
+    () => props.session.configuration_revision,
+    () => view.value.restartedAt,
+    running,
+  ],
+  async ([model], _previous, onCleanup) => {
+    let stale = false;
+    onCleanup(() => {
+      stale = true;
+    });
     modelContext.value = undefined;
     if (!model) return;
     try {
@@ -1045,7 +1056,7 @@ watch(
           `/models/context?model=${encodeURIComponent(model)}&session=${encodeURIComponent(props.session.id)}`,
         ),
       );
-      if (currentModel.value === model) modelContext.value = info;
+      if (!stale) modelContext.value = info;
     } catch {
       /* An older backend: the client's own figure stands. */
     }
@@ -1067,7 +1078,7 @@ const keyHint = computed(() =>
     ),
   ].join("\n"),
 );
-const ringUsage = computed(() => measuredUsage(view.value.usage, modelContext.value));
+const ringUsage = computed(() => measuredUsage(view.value.usage, modelContext.value, props.session.provider));
 const currentModelEntry = computed(() => models.value.find(entry => entry.id === currentModel.value));
 const canPickModel = computed(
   () =>
@@ -4080,9 +4091,13 @@ function keydown(event: KeyboardEvent) {
             />
           </div>
           <span class="chat-usage"
-            ><ContextRing :usage="ringUsage" /><span
-              v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined"
-              >{{ t("{count} context tokens", { count: view.usage.context_tokens }) }}</span
+            ><ContextRing
+              :usage="ringUsage"
+              :reported="view.usage.context_window"
+              :configured="modelContext?.configured?.tokens"
+            /><span v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined">{{
+              t("{count} context tokens", { count: view.usage.context_tokens })
+            }}</span
             ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
               t("{count} input tokens", { count: view.usage.input_tokens })
             }}</span

@@ -8,6 +8,9 @@ import { appendFileSync } from 'node:fs';
 const log=value=>{if(process.env.TENDLY_CHAT_TEST_LOG)appendFileSync(process.env.TENDLY_CHAT_TEST_LOG,JSON.stringify(value)+'\n');};
 const send=message=>process.stdout.write(JSON.stringify(message)+'\n');
 log({event:'args',args:process.argv.slice(2)});
+if (process.env.FIXTURE_WINDOW_PROBE) log({event:'window-probe',probe:process.env.FIXTURE_WINDOW_PROBE,
+  prior:!!process.env.FIXTURE_PRIOR,follow:process.env.FIXTURE_FOLLOW,
+  window:process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,compact:process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW});
 const session='claude-fixture-session';
 let turn=0,mode='',holding=false,pending,asked=0;
 

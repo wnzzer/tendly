@@ -5,7 +5,10 @@ import { windowSourceLabel } from "./model-limits";
 import { useI18n } from "../i18n";
 
 /** A ring showing how much of the model's context window is in use. */
-const props = withDefaults(defineProps<{ usage?: ContextUsage; size?: number }>(), { size: 14 });
+const props = withDefaults(
+  defineProps<{ usage?: ContextUsage; size?: number; reported?: number; configured?: number }>(),
+  { size: 14 },
+);
 const { t } = useI18n();
 const meter = computed(() => contextMeter(props.usage));
 /** A window the client filled in itself, not one the model publishes. */
@@ -22,20 +25,29 @@ const geometry = computed(() => {
   const circumference = 2 * Math.PI * radius;
   return { stroke, radius, circumference, center: props.size / 2 };
 });
-const label = computed(() =>
-  meter.value
-    ? t("Context {percent}% · {used} of {window} tokens{estimate}", {
-        percent: meter.value.percent,
-        used: compactTokens(meter.value.used),
-        window: (estimated.value ? "~" : "") + compactTokens(meter.value.window),
-        estimate: estimated.value
-          ? t(" (the client's own estimate)")
-          : source.value
-            ? " " + t("({source})", { source: source.value })
-            : "",
-      })
-    : "",
-);
+const label = computed(() => {
+  if (!meter.value) return "";
+  const { percent, used, window } = meter.value;
+  const compare = (props.reported && props.reported !== window) || (props.configured && props.configured !== window);
+  const format = (tokens: number) => (compare ? tokens.toLocaleString() : compactTokens(tokens));
+  const summary = t("Context {percent}% · {used} of {window} tokens{estimate}", {
+    percent,
+    used: format(used),
+    window: (estimated.value ? "~" : "") + format(window),
+    estimate: estimated.value
+      ? t(" (the client's own estimate)")
+      : source.value
+        ? " " + t("({source})", { source: source.value })
+        : "",
+  });
+  if (props.reported && props.reported !== window) {
+    return summary + " · " + t("Client reports {tokens} tokens", { tokens: props.reported.toLocaleString() });
+  }
+  if (props.configured && props.configured !== window) {
+    return summary + " · " + t("Configured window {tokens} tokens", { tokens: props.configured.toLocaleString() });
+  }
+  return summary;
+});
 </script>
 
 <template>
