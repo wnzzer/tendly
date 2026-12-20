@@ -3,16 +3,18 @@
 
 use super::*;
 
+mod codex;
+pub(crate) use codex::CodexReading;
+
+const RESET_DRIFT: u64 = 600;
+
 /// How much of a subscription window is likely left, in tokens and in what
 /// they would cost through the API.
 ///
-/// The provider reports only a percentage of the window used. Dividing what
-/// this host's logs show the account spent in the same window by that
-/// percentage gives the window's size -- too small when the account is also
-/// used elsewhere, since the percentage counts that use and the logs do not.
-/// Every such reading is therefore a lower bound, and the largest of the last
-/// few windows is the best one: it is remembered, and what is left is that
-/// size times the share not yet used, whoever used the rest.
+/// The provider reports a percentage of the window used. For Codex we pair
+/// its change with calls between the same two readings. Other devices can
+/// consume quota without leaving local logs, so we keep the largest recent
+/// estimate and scale it by the official unused share.
 #[derive(Serialize)]
 pub struct Allowance {
     pub account_id: String,
@@ -46,6 +48,7 @@ pub(crate) struct LoggedLimits {
     pub(crate) limits: crate::accounts::Limits,
     pub(crate) plan: Option<String>,
     pub(crate) observed_at: i64,
+    pub(crate) default_bucket: bool,
 }
 
 pub(super) fn epoch(value: &Value) -> Option<i64> {
@@ -166,7 +169,7 @@ pub(super) fn covered_by_reading(at: i64, from: i64, read_at: i64) -> bool {
 pub(super) fn learn(history: &mut Vec<Learned>, resets_at: i64, (tokens, cost): (u64, f64)) {
     match history
         .iter_mut()
-        .find(|seen| (seen.resets_at - resets_at).abs() < 600)
+        .find(|seen| seen.resets_at.abs_diff(resets_at) < RESET_DRIFT)
     {
         Some(seen) => {
             seen.tokens = seen.tokens.max(tokens);
@@ -258,10 +261,14 @@ pub(super) fn bound_by_longer(rows: &mut [Allowance]) {
 
 pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<Allowance>>> {
     let Json(accounts) = crate::accounts::list(State(state.clone())).await?;
-    let prices = load_prices(&state.state_dir);
+    let state_dir = &state.state_dir;
+    let prices = load_prices(state_dir);
     let now = Utc::now().timestamp();
-    let path = capacities_path(&state.state_dir);
-    let plans_path = plans_path(&state.state_dir);
+    let path = capacities_path(state_dir);
+    let plans_path = plans_path(state_dir);
+    // The old maxima have no interval provenance. Keep their plan hints
+    // and other providers' estimates, but never seed Codex with them.
+    let codex_path = state_dir.join("allowance-codex-v2.json");
     let rows = tokio::task::spawn_blocking(move || {
         // One request at a time reads, updates and writes the learned sizes.
         static LEARNING: Mutex<()> = Mutex::new(());
@@ -278,12 +285,17 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let plans_before = plans.clone();
+        let mut codex: HashMap<String, codex::Learning> = std::fs::read(&codex_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let codex_before = codex.clone();
         let mut rows = Vec::new();
         for account in accounts {
             let provider = account.provider;
             let checked = account
                 .limits
-                .clone()
+                .as_ref()
                 .filter(|limits| limits.primary.is_some() || limits.secondary.is_some());
             // A newer session reading supersedes the saved account check,
             // including its plan, so a downgrade cannot retain old capacity.
@@ -299,14 +311,13 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                 checked.is_none() || checked_at.is_none_or(|at| logged.observed_at > at)
             });
             let (limits, observed_at, logged_plan) = if prefer_logged {
-                let logged = logged.unwrap();
-                (logged.limits, Some(logged.observed_at), logged.plan)
+                let log = logged.as_ref().unwrap();
+                (&log.limits, Some(log.observed_at), log.plan.clone())
             } else if let Some(limits) = checked {
                 (limits, None, None)
             } else {
                 continue;
             };
-            let limits = &limits;
             let stale = observed_at.map_or_else(
                 || {
                     account
@@ -319,7 +330,6 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
             // When the percentage was read: use logged after it is not in it.
             let read_at = observed_at.or(checked_at).unwrap_or(now);
             let first_row = rows.len();
-            let calls = collect(&[(PathBuf::from(&account.storage_path), None)], ..=read_at);
             let plan = logged_plan.or_else(|| account.plan.clone());
             let tier = if provider == ProviderKind::ClaudeCode {
                 account.quota_tier.as_deref()
@@ -327,18 +337,50 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                 plan.as_deref()
             };
             let plan_since = tier.map_or(0, |tier| {
-                plan_since(
-                    &mut plans,
-                    &learned,
-                    &account.id.to_string(),
-                    tier,
-                    observed_at.or(checked_at).unwrap_or(now),
-                )
+                plan_since(&mut plans, &learned, &account.id.to_string(), tier, read_at)
             });
-            for (window, limit) in [
+            let codex_state = (provider == ProviderKind::Codex
+                && !stale
+                && observed_at.or(checked_at).is_some()
+                && read_at >= plan_since)
+                .then(|| codex.entry(account.id.to_string()).or_default());
+            let readings_from = codex_state.as_ref().map_or(i64::MAX, |state| {
+                state.last_at.saturating_add(1).max(plan_since)
+            });
+            let (calls, mut readings) = collect_for_allowance(
+                &[(PathBuf::from(&account.storage_path), None)],
+                ..=read_at,
+                readings_from,
+            );
+            let mut current = codex_state.map(|state| {
+                // Never borrow a plan from another observation to identify
+                // an unlabelled transcript or a retained account reading.
+                let checked_plan = account.plan.as_deref().filter(|_| {
+                    account
+                        .usage
+                        .as_ref()
+                        .is_none_or(|u| u.retained_checked_at.is_none())
+                });
+                let current = if prefer_logged {
+                    if let Some(at) = checked_at.filter(|at| *at >= readings_from)
+                        && let Some(checked) = checked
+                    {
+                        readings.push(CodexReading::new(at, checked_plan, checked));
+                    }
+                    CodexReading::from_log(logged.as_ref().unwrap())
+                } else {
+                    CodexReading::new(read_at, checked_plan, limits)
+                };
+                state.update(plan_since, readings, &current);
+                (state, current)
+            });
+            for (index, (window, limit)) in [
                 ("primary", &limits.primary),
                 ("secondary", &limits.secondary),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let Some(limit) = limit else { continue };
                 let (Some(minutes), Some(resets_at)) = (
                     // A window named but not measured is still a known length.
@@ -359,7 +401,7 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                     (resets_at, 0.0, None)
                 } else {
                     (
-                        resets_at - (minutes * 60.0) as i64,
+                        resets_at.saturating_sub((minutes * 60.0) as i64),
                         limit.used_percent,
                         Some(resets_at),
                     )
@@ -372,27 +414,32 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                     tokens += call.tokens.total();
                     cost += prices.cost(call).unwrap_or(0.0);
                 }
-                let history = learned
-                    .entry(format!("{}/{window}/{}", account.id, tier.unwrap_or("")))
-                    .or_default();
-                let can_estimate = !stale
-                    && (provider != ProviderKind::ClaudeCode
-                        || (tier.is_some()
-                            && account.usage.as_ref().is_some_and(|usage| {
-                                usage.availability == "available"
-                                    && usage.retained_checked_at.is_none()
-                            })));
-                if can_estimate
-                    && let (Some(resets_at), Some(size)) =
-                        (resets_at, window_size(used_percent, tokens, cost))
-                {
-                    learn(history, resets_at, size);
-                }
-                let (total, remaining, total_cost, remaining_cost, low) = if can_estimate {
-                    estimate(used_percent, tokens, cost, capacity(history))
-                } else {
-                    (None, None, None, None, true)
-                };
+                let (total, remaining, total_cost, remaining_cost, low) =
+                    if provider == ProviderKind::Codex {
+                        let size = current.as_mut().and_then(|(state, reading)| {
+                            state.size(reading, index, &calls, &prices)
+                        });
+                        estimate(used_percent, 0, 0.0, size)
+                    } else if !stale
+                        && (provider != ProviderKind::ClaudeCode
+                            || (tier.is_some()
+                                && account.usage.as_ref().is_some_and(|usage| {
+                                    usage.availability == "available"
+                                        && usage.retained_checked_at.is_none()
+                                })))
+                    {
+                        let history = learned
+                            .entry(format!("{}/{window}/{}", account.id, tier.unwrap_or("")))
+                            .or_default();
+                        if let (Some(resets_at), Some(size)) =
+                            (resets_at, window_size(used_percent, tokens, cost))
+                        {
+                            learn(history, resets_at, size);
+                        }
+                        estimate(used_percent, tokens, cost, capacity(history))
+                    } else {
+                        (None, None, None, None, true)
+                    };
                 rows.push(Allowance {
                     account_id: account.id.to_string(),
                     account: account.name.clone(),
@@ -415,6 +462,11 @@ pub(super) async fn allowance(State(state): State<AppState>) -> Result<Json<Vec<
                 });
             }
             bound_by_longer(&mut rows[first_row..]);
+        }
+        if codex != codex_before
+            && let Ok(bytes) = serde_json::to_vec(&codex)
+        {
+            let _ = std::fs::write(&codex_path, bytes);
         }
         learned.retain(|_, history| !history.is_empty());
         if learned != before

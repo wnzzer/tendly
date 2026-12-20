@@ -60,6 +60,7 @@ pub(crate) struct FileState {
     modified: Option<SystemTime>,
     offset: u64,
     pub(crate) calls: Vec<Call>,
+    pub(crate) codex_readings: Vec<CodexReading>,
     /// For a client that states its model, conversation and directory once,
     /// then counts: what it stated, and its running total.
     pub(crate) stated_model: Arc<str>,
@@ -175,6 +176,7 @@ fn new_state() -> FileState {
         modified: None,
         offset: 0,
         calls: Vec::new(),
+        codex_readings: Vec::new(),
         stated_model: empty(),
         stated_conversation: empty(),
         stated_cwd: empty(),
@@ -380,14 +382,31 @@ pub(super) fn collect_report(homes: &[Home], times: Range<i64>) -> Vec<Call> {
 
 /// Keep only the requested times, after choosing the first occurrence of each
 /// event. Copies from other transcripts may give the same event a different time.
+#[cfg(test)]
 pub(super) fn collect(homes: &[Home], times: impl RangeBounds<i64>) -> Vec<Call> {
+    collect_for_allowance(homes, times, i64::MAX).0
+}
+
+pub(super) fn collect_for_allowance(
+    homes: &[Home],
+    times: impl RangeBounds<i64>,
+    readings_from: i64,
+) -> (Vec<Call>, Vec<CodexReading>) {
     let sources = sources(homes);
     let mut cache = cache().lock().expect("usage cache");
     refresh_sources(&sources, &mut cache);
     let mut calls = Vec::new();
+    let mut readings = Vec::new();
     let mut seen = HashSet::new();
     for Source { provider, file, .. } in sources {
         let state = &cache.files[&(provider, file)];
+        readings.extend(
+            state
+                .codex_readings
+                .iter()
+                .filter(|reading| reading.at >= readings_from && times.contains(&reading.at))
+                .cloned(),
+        );
         for call in &state.calls {
             if let Some(key) = call.dedupe.as_deref()
                 && !seen.insert(key)
@@ -399,7 +418,7 @@ pub(super) fn collect(homes: &[Home], times: impl RangeBounds<i64>) -> Vec<Call>
             }
         }
     }
-    calls
+    (calls, readings)
 }
 
 /// A client home, and the Tendly session it belongs to when it is one's own.

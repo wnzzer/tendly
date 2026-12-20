@@ -4,7 +4,8 @@ use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch, encod
 use crate::ApiError;
 use crate::providers::{KEY_VARIABLE, KeyPlacement, key_placement, key_value};
 use crate::usage::{
-    Call, FileState, LoggedLimits, Outcome, Source, Tokens, jsonl_files, number, timestamp,
+    Call, CodexReading, FileState, LoggedLimits, Outcome, Source, Tokens, jsonl_files, number,
+    timestamp,
 };
 use serde_json::Value;
 use std::{
@@ -333,6 +334,11 @@ fn read_line(line: &str, source: &Source, state: &mut FileState) {
             });
         }
         Some("event_msg") if payload.get("type").and_then(Value::as_str) == Some("token_count") => {
+            // A quota update can repeat the running total or have no token
+            // info at all. Keep its timestamp independently of call counting.
+            if let Some(reading) = parse_limits(&value) {
+                state.codex_readings.push(CodexReading::from_log(&reading));
+            }
             let Some(info) = payload.get("info").filter(|info| !info.is_null()) else {
                 return;
             };
@@ -395,41 +401,46 @@ fn logged_limits(home: &Path) -> Option<LoggedLimits> {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            let Some(limits) = value
-                .pointer("/payload/rate_limits")
-                .filter(|v| v.is_object())
-            else {
-                continue;
-            };
-            let window = |key: &str| {
-                let entry = limits.get(key).filter(|v| v.is_object())?;
-                Some(crate::accounts::LimitWindow {
-                    used_percent: entry.get("used_percent")?.as_f64()?,
-                    window_minutes: entry.get("window_minutes").and_then(Value::as_f64),
-                    resets_at: entry.get("resets_at").cloned().filter(|v| !v.is_null()),
-                    window_kind: None,
-                    mapping_basis: None,
-                })
-            };
-            let (primary, secondary) = (window("primary"), window("secondary"));
-            if primary.is_none() && secondary.is_none() {
-                continue;
+            if let Some(reading) = parse_limits(&value) {
+                return Some(reading);
             }
-            return Some(LoggedLimits {
-                limits: crate::accounts::Limits {
-                    primary,
-                    secondary,
-                    reset_credits: None,
-                    reset_credits_source: None,
-                    reset_credit_details: None,
-                },
-                plan: limits
-                    .get("plan_type")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                observed_at: timestamp(&value)?,
-            });
         }
     }
     None
+}
+
+fn parse_limits(value: &Value) -> Option<LoggedLimits> {
+    let limits = value.pointer("/payload/rate_limits")?.as_object()?;
+    let window = |key: &str| {
+        let entry = limits.get(key)?;
+        Some(crate::accounts::LimitWindow {
+            used_percent: entry.get("used_percent")?.as_f64()?,
+            window_minutes: entry.get("window_minutes").and_then(Value::as_f64),
+            resets_at: entry.get("resets_at").cloned().filter(|v| !v.is_null()),
+            window_kind: None,
+            mapping_basis: None,
+        })
+    };
+    let (primary, secondary) = (window("primary"), window("secondary"));
+    if primary.is_none() && secondary.is_none() {
+        return None;
+    }
+    Some(LoggedLimits {
+        limits: crate::accounts::Limits {
+            primary,
+            secondary,
+            reset_credits: None,
+            reset_credits_source: None,
+            reset_credit_details: None,
+        },
+        plan: limits
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        observed_at: timestamp(value)?,
+        // Older transcripts omit the id for the default Codex bucket.
+        default_bucket: limits
+            .get("limit_id")
+            .is_none_or(|id| id == "codex" || id.is_null()),
+    })
 }
