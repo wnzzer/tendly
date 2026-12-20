@@ -30,11 +30,11 @@ function completed(status='completed') {
 for await(const line of createInterface({input:process.stdin})) {
   const message=JSON.parse(line);log(message);
   if(codex){
-    if(message.method==='initialize'){send({id:message.id,result:{}});continue;}
+    if(message.method==='initialize'){send({id:message.id,result:{userAgent:"tendly/0.167.0"}});continue;}
     if(message.method==='initialized')continue;
     // A real app-server publishes its models and the levels each one supports.
     // The real app-server answers with `data`, and marks some entries hidden.
-    if(message.method==='model/list'){send({id:message.id,result:{data:[{id:'gpt-fixture',displayName:'Fixture',isDefault:true,supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]},{id:'gpt-plain'},{id:'gpt-hidden',hidden:true}],nextCursor:null}});continue;}
+    if(message.method==='model/list'){send({id:message.id,result:{data:[{id:'gpt-fixture',displayName:'Fixture',isDefault:true,serviceTiers:[{id:"priority",name:"Fast"}],supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]},{id:'gpt-plain'},{id:'gpt-hidden',hidden:true}],nextCursor:null}});continue;}
     // A second thread/start is a new thread, as `/clear` asks for.
     if(message.method==='thread/start'||message.method==='thread/resume'){if(message.method==='thread/start'&&++started>1)thread='fixture-thread-'+started;else thread=message.params.threadId??thread;send({id:message.id,result:{thread:{id:thread},sandbox:{type:'readOnly'}}});continue;}
     // Steering joins the active turn; `review` is a turn that refuses it, like /review.

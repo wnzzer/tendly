@@ -97,6 +97,9 @@ pub(super) fn codex_models(result: &Value) -> Option<Vec<Value>> {
                             .unwrap_or(id)
                     ),
                 );
+                if crate::model_catalog::offers_fast(row) {
+                    entry.insert("codex_fast".into(), json!(true));
+                }
                 if object.get("isDefault") == Some(&Value::Bool(true)) {
                     entry.insert("isDefault".into(), json!(true));
                 }

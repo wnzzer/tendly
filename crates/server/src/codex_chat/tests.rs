@@ -422,3 +422,39 @@ fn a_total_that_falls_or_is_missing_leaves_only_the_last_request() {
     );
     assert_eq!(usage_step(None, &json!({})), Spent::default());
 }
+
+#[test]
+fn codex_fast_requires_a_verified_protocol_and_the_selected_models_priority_tier() {
+    let (mut codex, mut events) = in_a_turn();
+    codex.models = codex_models(&json!({"data":[
+        {"id":"gpt-6.3-astra","serviceTiers":[{"id":"priority","name":"Fast"}]},
+        {"id":"other","serviceTiers":[{"id":"ultra","name":"Ultrafast"}]}
+    ]}));
+    codex.default_model = Some("gpt-6.3-astra".into());
+    codex.core.turns[0].extra.fast = true;
+    for (version, supported) in [
+        ("unknown", false),
+        ("tendly/0.166.0", false),
+        ("tendly/0.167.0 (Linux)", true),
+    ] {
+        codex.per_turn_speed = speed::per_turn_speed(&json!({"userAgent":version}));
+        codex.update_speed_support();
+        let mut params = Map::new();
+        codex.turn_speed(0, &mut params);
+        assert_eq!(
+            params.get("serviceTierForTurn") == Some(&json!("priority")),
+            supported
+        );
+        assert_eq!(codex.speed.lock().unwrap().sent_fast, Some(supported));
+    }
+    codex.default_model = Some("other".into());
+    codex.update_speed_support();
+    let mut params = Map::new();
+    codex.turn_speed(0, &mut params);
+    assert_eq!(params["serviceTierForTurn"], "default");
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        event["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("uses Standard"))
+    }));
+}

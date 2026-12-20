@@ -22,6 +22,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}/conversation/approval", post(approval))
         .route("/api/sessions/{id}/conversation/model", post(select_model))
         .route(
+            "/api/sessions/{id}/conversation/speed",
+            get(speed::read).put(speed::set),
+        )
+        .route(
             "/api/sessions/{id}/conversation/permission",
             post(select_permission),
         )
@@ -445,6 +449,12 @@ pub(super) async fn send_now_locked(
         }
         MessageSubmission::Duplicate => return Ok(accepted(Some(&input.id), true)),
         MessageSubmission::New(event) => state.chats.publish(id, event),
+    }
+    if session.provider == ProviderKind::Codex && !crate::native_chat::is_clear(&input.content) {
+        let mut speed = runtime.speed.lock().expect("Codex speed");
+        speed.queued = Some(speed.fast);
+        speed.sent_fast = None;
+        speed.failed = false;
     }
     runtime.busy.store(true, Ordering::Release);
     // What the client is told ahead of the message, which is stored as sent.

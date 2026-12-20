@@ -23,6 +23,8 @@ use std::{
 mod approvals;
 mod events;
 mod launch;
+mod speed;
+pub(crate) use speed::{SharedSpeed, Speed};
 #[cfg(test)]
 mod tests;
 mod values;
@@ -42,6 +44,7 @@ struct Written {
 /// Per-turn steering, native turn ID, interrupt state and reported usage.
 #[derive(Default)]
 struct TurnExtra {
+    fast: bool,
     early: Vec<Written>,
     native_turn: Option<Value>,
     interrupt_sent: bool,
@@ -94,6 +97,10 @@ struct Codex {
     /// it was then, so a flood of small deltas is throttled (see
     /// [`should_emit_output`]).
     output_emits: HashMap<String, (Instant, usize)>,
+    speed: SharedSpeed,
+    per_turn_speed: bool,
+    listing: bool,
+    awaiting_models: Option<(usize, String)>,
     models: Option<Vec<Value>>,
     default_model: Option<String>,
     effort: Option<String>,
@@ -196,6 +203,7 @@ impl Codex {
         if let Some(effort) = effort.filter(|e| !e.is_empty()) {
             self.effort = Some(effort);
         }
+        self.update_speed_support();
         self.restate_settings();
     }
     fn choose_permission(&mut self, mode: &str) {
@@ -267,6 +275,11 @@ impl Codex {
         );
     }
     fn run_turn(&mut self, turn: usize, content: String) {
+        // Snapshot before thread/start or resume, including deferred steers.
+        self.core.turns[turn].extra.fast = {
+            let mut speed = self.speed.lock().expect("Codex speed");
+            speed.queued.take().unwrap_or(speed.fast)
+        };
         if self.core.native_session_id.is_none() {
             let launch = self.launch.clone().expect("launched");
             let mut params = launch.thread.clone();
@@ -307,6 +320,10 @@ impl Codex {
             self.core.finish("interrupted");
             return;
         }
+        if self.listing && self.core.turns[turn].extra.fast {
+            self.awaiting_models = Some((turn, content));
+            return;
+        }
         if self.models.is_some() {
             self.restate_settings();
         }
@@ -316,6 +333,7 @@ impl Codex {
         let mut params = Map::new();
         params.insert("threadId".into(), json!(self.core.native_session_id));
         params.insert("input".into(), json!(self.user_input(&content)));
+        self.turn_speed(turn, &mut params);
         if let Some(model) = self
             .launch
             .as_ref()
@@ -439,7 +457,9 @@ impl Codex {
     fn after(&mut self, then: Then, result: Result<Value, String>) {
         match then {
             Then::Initialize => match result {
-                Ok(_) => {
+                Ok(result) => {
+                    self.per_turn_speed = speed::per_turn_speed(&result);
+                    self.listing = true;
                     if let Err(message) =
                         self.core.send(json!({"method":"initialized","params":{}}))
                     {
@@ -475,15 +495,22 @@ impl Codex {
             Then::ModelList => {
                 if let Ok(result) = result {
                     self.models = codex_models(&result);
-                    self.default_model = self.models.as_ref().and_then(|models| {
-                        models
-                            .iter()
-                            .find(|m| m.get("isDefault") == Some(&Value::Bool(true)))
-                            .and_then(|m| m.get("id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
+                    self.default_model = self.default_model.take().or_else(|| {
+                        self.models.as_ref().and_then(|models| {
+                            models
+                                .iter()
+                                .find(|m| m.get("isDefault") == Some(&Value::Bool(true)))
+                                .and_then(|m| m.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
                     });
-                    self.restate_settings();
+                }
+                self.listing = false;
+                self.update_speed_support();
+                self.restate_settings();
+                if let Some((turn, content)) = self.awaiting_models.take() {
+                    self.start_turn(turn, content);
                 }
             }
             Then::OpenThread { turn, content } => {
@@ -501,6 +528,10 @@ impl Codex {
                     return self
                         .turn_failed(turn, "Codex did not return a usable native thread ID.");
                 };
+                if let Some(model) = result["model"].as_str() {
+                    self.default_model = Some(model.to_owned());
+                    self.update_speed_support();
+                }
                 if self.base_sandbox.is_none()
                     && let Some(sandbox) = result
                         .get("sandbox")
@@ -553,7 +584,12 @@ impl Codex {
                         }
                     }
                 }
-                Err(message) => self.turn_failed(turn, &message),
+                Err(message) => {
+                    if self.core.active == Some(turn) {
+                        self.failed_speed();
+                    }
+                    self.turn_failed(turn, &message);
+                }
             },
             Then::Steer {
                 turn,
@@ -585,7 +621,16 @@ impl Codex {
 }
 
 /// Codex, run in this process (see the module documentation).
+#[cfg(test)]
 pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeAdapter {
+    with_speed(env, env_remove, SharedSpeed::default())
+}
+
+pub(crate) fn with_speed(
+    env: &BTreeMap<String, String>,
+    env_remove: &[String],
+    speed: SharedSpeed,
+) -> NativeAdapter {
     NativeAdapter::new(
         env,
         env_remove,
@@ -597,7 +642,10 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             // Codex approves per command, so only the two ends of the range exist.
             permission_modes: Some(&["ask", "danger"]),
         },
-        client,
+        |core| Codex {
+            speed,
+            ..client(core)
+        },
     )
 }
 
@@ -610,6 +658,10 @@ fn client(core: Core<Then, Responder, TurnExtra>) -> Codex {
         deferred: Vec::new(),
         tools: IndexMap::new(),
         output_emits: HashMap::new(),
+        speed: SharedSpeed::default(),
+        per_turn_speed: false,
+        listing: false,
+        awaiting_models: None,
         models: None,
         default_model: None,
         effort: None,

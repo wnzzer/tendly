@@ -44,6 +44,7 @@ mod history;
 mod restart;
 pub(crate) mod routing;
 mod socket;
+mod speed;
 mod supervisor;
 #[cfg(test)]
 mod tests;
@@ -169,6 +170,7 @@ pub(crate) fn pending_permissions(state: &AppState, session: SessionId) -> Vec<V
 }
 
 pub struct ChatRuntime {
+    speed: crate::codex_chat::SharedSpeed,
     commands: mpsc::Sender<Value>,
     stop: Notify,
     changed: Notify,
@@ -552,6 +554,7 @@ impl ChatRuntime {
     pub(crate) fn for_test() -> Self {
         let (commands, _) = mpsc::channel(1);
         ChatRuntime {
+            speed: Default::default(),
             commands,
             stop: Notify::new(),
             changed: Notify::new(),

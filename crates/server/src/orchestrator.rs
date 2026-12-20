@@ -1593,7 +1593,7 @@ fn ticket_summary(
         "id": ticket.id, "ref": Ref::uuid(RefKind::Ticket, ticket.id), "requirement_id": ticket.requirement_id,
         "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
         "provider": ticket.provider, "endpoint_id": ticket.endpoint_id,
-        "model": ticket.model, "session_id": ticket.session_id,
+        "model": ticket.model, "codex_fast": ticket.codex_fast, "session_id": ticket.session_id,
         "review": ticket.review, "risk": ticket.tier(),
     });
     if ticket.integration {
@@ -2032,7 +2032,7 @@ async fn brain_call(
             "restarted": restarted.id, "key": restarted.key, "session_id": restarted.session_id,
             "requirement_id": restarted.requirement_id, "previous_session_id": ticket.session_id,
             "provider": restarted.provider, "endpoint_id": restarted.endpoint_id,
-            "model": restarted.model, "effort": restarted.effort, "stage": restarted.stage,
+            "model": restarted.model, "effort": restarted.effort, "codex_fast": restarted.codex_fast, "stage": restarted.stage,
             "warning": crate::quota_reserve::ticket_warning(state, &restarted).await,
         }));
     }

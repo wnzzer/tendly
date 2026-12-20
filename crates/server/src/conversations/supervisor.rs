@@ -80,13 +80,18 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         *runtime.launch_window.lock().expect("launch window") = Some(window);
         return Ok(runtime);
     }
+    let speed = crate::codex_chat::SharedSpeed::default();
+    if session.provider == ProviderKind::Codex {
+        let fast = db(state, move |store| store.codex_fast(id)).await?;
+        speed.lock().expect("Codex speed").fast = fast;
+    }
     let adapter = match session.provider {
         ProviderKind::Pi => crate::pi_chat::adapter(&spec.env, &spec.env_remove),
         ProviderKind::Gemini => crate::gemini_chat::adapter(&spec.env, &spec.env_remove),
         ProviderKind::ClaudeCode => crate::claude_chat::adapter(&spec.env, &spec.env_remove),
-        _ => crate::codex_chat::adapter(&spec.env, &spec.env_remove),
+        _ => crate::codex_chat::with_speed(&spec.env, &spec.env_remove, speed.clone()),
     };
-    let runtime = run_adapter(state, session, adapter, init).await?;
+    let runtime = supervise_adapter(state, session, adapter, init, speed).await?;
     *runtime.launch_window.lock().expect("launch window") = Some(window);
     Ok(runtime)
 }
@@ -109,17 +114,29 @@ pub(crate) fn chat_init(
     }
 }
 
-/// Record, supervise and initialize a conversation on `adapter`.
+#[cfg(test)]
 pub(crate) async fn run_adapter<A: ClientAdapter>(
     state: &AppState,
     session: &Session,
     adapter: A,
     init: ChatInit,
 ) -> Result<Arc<ChatRuntime>> {
+    supervise_adapter(state, session, adapter, init, Default::default()).await
+}
+
+/// Record, supervise and initialize a conversation on `adapter`.
+async fn supervise_adapter<A: ClientAdapter>(
+    state: &AppState,
+    session: &Session,
+    adapter: A,
+    init: ChatInit,
+    speed: crate::codex_chat::SharedSpeed,
+) -> Result<Arc<ChatRuntime>> {
     let id = session.id;
     let managed_permissions = pinned_permissions(state, session, &init).await?;
     let (commands, receiver) = mpsc::channel(8);
     let runtime = Arc::new(ChatRuntime {
+        speed,
         commands,
         stop: Notify::new(),
         changed: Notify::new(),

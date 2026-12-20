@@ -78,6 +78,9 @@ impl Codex {
                     Some("failed") => "failed",
                     _ => "completed",
                 };
+                if status == "failed" {
+                    self.failed_speed();
+                }
                 if let Some(spent) = self.core.turns[turn].extra.turn_usage.take() {
                     self.core
                         .emit(json!({"type":"usage","turn":spent.to_json()}));
