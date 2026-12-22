@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-19T09:12:10Z",
+  "updatedAt": "2026-12-22T10:11:59Z",
   "source": "LiteLLM model_prices_and_context_window.json, with data/prices-overrides.json",
   "models": {
     "claude-3-5-haiku": {
@@ -174,6 +174,15 @@
       "cacheWrite": 5,
       "cacheWrite1h": 8
     },
+    "claude-opus-5-6": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "contextWindow": 1000000,
+      "maxOutput": 128000,
+      "cacheWrite": 5,
+      "cacheWrite1h": 8
+    },
     "claude-sonnet-4": {
       "input": 3,
       "output": 15,
@@ -211,6 +220,15 @@
       "cacheWrite1h": 4
     },
     "claude-sonnet-5-5": {
+      "input": 2,
+      "output": 10,
+      "cacheRead": 0.1,
+      "contextWindow": 1000000,
+      "maxOutput": 128000,
+      "cacheWrite": 2.5,
+      "cacheWrite1h": 4
+    },
+    "claude-sonnet-5-6": {
       "input": 2,
       "output": 10,
       "cacheRead": 0.1,
@@ -410,13 +428,6 @@
       "input": 4,
       "output": 20,
       "cacheRead": 0.2,
-      "contextWindow": 1048576,
-      "maxOutput": 1048576
-    },
-    "gemini-4-helium-eap": {
-      "input": 1.5,
-      "output": 7.5,
-      "cacheRead": 0.075,
       "contextWindow": 1048576,
       "maxOutput": 1048576
     },
@@ -1129,6 +1140,14 @@
       "maxOutput": 128000,
       "cacheWrite": 10
     },
+    "gpt-6.2-cyber": {
+      "input": 40,
+      "output": 200,
+      "cacheRead": 2,
+      "contextWindow": 922000,
+      "maxOutput": 128000,
+      "cacheWrite": 50
+    },
     "gpt-6.2-sol": {
       "input": 2,
       "output": 10,
@@ -1154,6 +1173,14 @@
       "cacheWrite": 10
     },
     "gpt-6.3-astra-healthcare": {
+      "input": 8,
+      "output": 40,
+      "cacheRead": 0.4,
+      "contextWindow": 922000,
+      "maxOutput": 128000,
+      "cacheWrite": 10
+    },
+    "gpt-6.3-astra-law": {
       "input": 8,
       "output": 40,
       "cacheRead": 0.4,
