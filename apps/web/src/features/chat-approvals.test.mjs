@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalBody, approvalChoices, DECISION_LABEL } from "./chat-approvals.ts";
+import {
+  approvalBody,
+  approvalChoices,
+  approvalRecord,
+  approvalTarget,
+  approvalTitle,
+  APPROVAL_TITLES,
+  DECISION_LABEL,
+} from "./chat-approvals.ts";
+import { translate } from "../i18n/index.ts";
 import { pastedFileName } from "./attachment-state.ts";
 import { statusLabel } from "./chat-format.ts";
 
@@ -25,6 +34,41 @@ test("a request's JSON splits into the reason and the rest, and other text stays
   });
   assert.deepEqual(approvalBody('{"reason":"Only this"}'), { reason: "Only this", detail: undefined });
   for (const text of ["Run ls?", "[1,2]", "null", ""]) assert.equal(approvalBody(text), undefined, text);
+});
+
+test("a request's title says what allowing it does; a client's own words and unknown tools stay", () => {
+  assert.equal(approvalTitle("Allow Bash?"), "Allow this command to run?");
+  assert.equal(approvalTitle("Approve native command"), "Allow this command to run?");
+  assert.equal(approvalTitle("Allow Edit?"), "Allow changes to this file?");
+  assert.equal(translate(approvalTitle("Allow Bash?"), "zh-CN"), "允许执行这条命令？");
+  for (const own of ["Allow Bash to remove output?", "Allow Deploy?", "Allow mcp__docs__write?", "Allow toString?", ""])
+    assert.equal(approvalTitle(own), own);
+  for (const title of APPROVAL_TITLES) assert.notEqual(translate(title, "zh-CN"), title, title);
+});
+
+test("a request names its command, file or address, and nothing when it does not say", () => {
+  assert.equal(approvalTarget({ text: "{}", scope: { command: "rm -rf dist" } }), "rm -rf dist");
+  assert.equal(approvalTarget({ text: '{"input":{"file_path":"src/a.ts","content":"x"}}' }), "src/a.ts");
+  assert.equal(approvalTarget({ text: '{"input":{"url":"https://example.invalid"}}' }), "https://example.invalid");
+  assert.equal(approvalTarget({ text: '{"server":"docs","message":"Run search?"}' }), "Run search?");
+  for (const text of ['{"permissions":{"network":true}}', "Delete it?", "null", "[1]", ""])
+    assert.equal(approvalTarget({ text }), "", text);
+});
+
+test("the conversation's record of a request keeps what it was about, and never says it was allowed", () => {
+  const item = { title: "Allow Bash?", text: "{}", scope: { access: "execute", command: "rm -rf dist\n  .cache" } };
+  assert.deepEqual(approvalRecord({ ...item, resolved: false }), {
+    label: "Allow this command to run?",
+    target: "rm -rf dist .cache",
+  });
+  assert.deepEqual(approvalRecord({ ...item, resolved: true }), {
+    label: "Run a command",
+    target: "rm -rf dist .cache",
+  });
+  assert.deepEqual(approvalRecord({ title: "Allow Deploy?", text: "{}", resolved: true }), {
+    label: "Allow Deploy?",
+    target: "",
+  });
 });
 
 test("a pasted screenshot is named by when it was pasted; a named file keeps its name", () => {

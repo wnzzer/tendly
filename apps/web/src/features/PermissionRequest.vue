@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import { errorMessage } from "./api";
 import {
   approvalChoices,
+  approvalTitle,
   decidePermission,
   permissionLabel,
   permissionTarget,
@@ -33,7 +34,7 @@ async function decide(decision: ApprovalDecision) {
 <template>
   <div class="permission-request">
     <div v-if="!compact" class="permission-copy">
-      <strong>{{ [ticketKey, t(request.title)].filter(Boolean).join(" · ") }}</strong>
+      <strong>{{ [ticketKey, t(approvalTitle(request.title))].filter(Boolean).join(" · ") }}</strong>
       <code v-if="permissionTarget(request)">{{ permissionTarget(request) }}</code>
       <details v-if="request.text || request.scope?.outside?.length">
         <summary>{{ t("Details") }}</summary>

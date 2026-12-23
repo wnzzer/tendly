@@ -29,6 +29,85 @@ export const ACCESS_LABEL: Record<string, string> = {
   network: "Network access",
 };
 
+const COMMAND = "Allow this command to run?",
+  EDIT = "Allow changes to this file?",
+  READ = "Allow reading this file?",
+  SEARCH = "Allow searching these files?";
+/** What allowing each of Claude Code's own tools does. */
+const TOOL_TITLE: Record<string, string> = {
+  Bash: COMMAND,
+  Write: EDIT,
+  Edit: EDIT,
+  MultiEdit: EDIT,
+  NotebookEdit: EDIT,
+  Read: READ,
+  NotebookRead: READ,
+  Glob: SEARCH,
+  Grep: SEARCH,
+  LS: SEARCH,
+  WebFetch: "Allow opening this web page?",
+  WebSearch: "Allow this web search?",
+};
+/** The fixed titles Tendly's bridges give the requests of the other clients. */
+const NATIVE_TITLE: Record<string, string> = {
+  "Approve native command": COMMAND,
+  "Approve native file changes": "Allow these file changes?",
+  "Approve native permission request": "Allow these extra permissions?",
+  "Approve MCP tool call": "Allow this MCP tool call?",
+};
+/**
+ * A request's title as what allowing it does: an English sentence to
+ * translate. Only the titles Tendly itself writes are reworded; a title in the
+ * client's own words, or of a tool not known here, stays as it is.
+ */
+export function approvalTitle(title: string): string {
+  if (Object.hasOwn(NATIVE_TITLE, title)) return NATIVE_TITLE[title]!;
+  const tool = /^Allow (\w+)\?$/.exec(title)?.[1];
+  return tool && Object.hasOwn(TOOL_TITLE, tool) ? TOOL_TITLE[tool]! : title;
+}
+export const APPROVAL_TITLES: readonly string[] = [
+  ...new Set([...Object.values(TOOL_TITLE), ...Object.values(NATIVE_TITLE)]),
+  "Claude Code needs your input",
+  "Native client needs your input",
+];
+
+/** What exactly a request is about: its command, file, address or search; nothing when it does not say. */
+export function approvalTarget(request: { text: string; scope?: { command?: string } }): string {
+  if (request.scope?.command) return request.scope.command;
+  try {
+    const body = JSON.parse(request.text);
+    const params = body?.input ?? body;
+    return (
+      [
+        params?.command,
+        params?.file_path,
+        params?.path,
+        params?.target,
+        params?.notebook_path,
+        params?.url,
+        params?.query,
+        params?.pattern,
+        // An MCP server's request says what it is about in one sentence.
+        typeof body?.server === "string" ? body.message : undefined,
+      ].find(value => typeof value === "string" && value.trim()) ?? ""
+    );
+  } catch {
+    return "";
+  }
+}
+
+/** The one line the conversation keeps of a request: once decided, what it was about rather than the question. */
+export function approvalRecord(item: {
+  title: string;
+  text: string;
+  resolved: boolean;
+  scope?: { access?: string; command?: string };
+}): { label: string; target: string } {
+  const target = approvalTarget(item).replace(/\s+/g, " ").trim();
+  const done = item.resolved && target ? ACCESS_LABEL[item.scope?.access ?? ""] : undefined;
+  return { label: done ?? approvalTitle(item.title), target };
+}
+
 /**
  * A native request's text is usually the client's own JSON. Its reason reads
  * as a sentence; the rest is detail, folded away rather than shown raw. Text

@@ -30,7 +30,7 @@ import TicketAsk from "./TicketAsk.vue";
 import TicketInline from "./TicketInline.vue";
 import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
-import { permissionKey, permissionTarget } from "./chat-approvals";
+import { approvalTitle, permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
 import { runChipSaysRunning, tokensSummary } from "./ticket-run";
 import { ticketToastTarget } from "./ticket-notifications";
@@ -1453,7 +1453,7 @@ async function setUp() {
             <span class="att-toggle-label">{{ t("Waiting for you") }}</span>
             <b class="att-toggle-count">{{ waiting.length + brainPermissions.length }}</b>
             <span v-if="!attOpen && brainPermissions[0]" class="att-peek">
-              · {{ permissionTarget(brainPermissions[0]) || t(brainPermissions[0].title) }}
+              · {{ permissionTarget(brainPermissions[0]) || t(approvalTitle(brainPermissions[0].title)) }}
             </span>
             <span v-else-if="!attOpen && waiting[0]" class="att-peek">
               ·

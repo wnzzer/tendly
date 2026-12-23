@@ -12,7 +12,16 @@ import type { Session } from "@tendly/protocol";
 import Icon from "./Icon.vue";
 import { MarkdownContent } from "./MarkdownContent";
 import type { ApprovalAnswers, ApprovalItem } from "./approval-answers";
-import { ACCESS_LABEL, approvalBody, approvalChoices, DECISION_LABEL, type ApprovalDecision } from "./chat-approvals";
+import {
+  ACCESS_LABEL,
+  approvalBody,
+  approvalChoices,
+  approvalTarget,
+  approvalTitle,
+  DECISION_LABEL,
+  type ApprovalDecision,
+} from "./chat-approvals";
+import { agentClient } from "./clients";
 import { useMobile } from "./mobile";
 import { CHORDS, formatChord } from "./shortcuts";
 import { useI18n } from "../i18n";
@@ -38,6 +47,12 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const mobile = useMobile();
 const docked = computed(() => props.pending[props.index]);
+const agent = computed(() => agentClient(props.session.provider)?.shortLabel ?? "");
+/** What it is about, unless a path outside the workspace already says it. */
+const target = (item: ApprovalItem) => {
+  const named = approvalTarget(item);
+  return item.scope?.outside?.includes(named) ? "" : named;
+};
 /** Requests folded to their title line, to read the conversation above them. A new request arrives open. */
 const foldedApprovals = reactive(new Set<string>());
 function toggleApprovalFold(id: string) {
@@ -82,9 +97,13 @@ const acceptKey = formatChord(CHORDS.confirm),
           ><Icon :name="item.resolved ? 'check' : item.questions.length ? 'spark' : 'shield'" :size="15"
         /></span>
         <div class="chat-approval-heading">
-          <small>{{ t(item.questions.length ? "Question from the agent" : "Permission request") }}</small><strong>{{
-            item.title
-          }}</strong>
+          <strong>{{ t(approvalTitle(item.title)) }}</strong><small
+            ><template v-if="item.questions.length">{{ t("Question from the agent") }}</template
+            ><template v-else>{{ agent || t("Permission request") }}</template
+            ><span v-if="item.scope?.access" :class="['scope-access', item.scope.access]">{{
+              t(ACCESS_LABEL[item.scope.access]!)
+            }}</span></small
+          >
         </div>
         <span v-if="item.resolved" class="chat-approval-state">{{ t("Resolved") }}</span><button
           v-else
@@ -99,19 +118,22 @@ const acceptKey = formatChord(CHORDS.confirm),
         </button>
       </header>
       <div class="chat-approval-body">
-        <template v-if="approvalBody(item.text)"
-          ><p v-if="approvalBody(item.text)!.reason">{{ approvalBody(item.text)!.reason }}</p></template
-        ><MarkdownContent v-else :text="item.text" :open-file="openFile" />
-        <div v-if="item.scope" class="chat-approval-scope">
-          <span v-if="item.scope.access" :class="['scope-access', item.scope.access]">{{
-            t(ACCESS_LABEL[item.scope.access]!)
-          }}</span><template v-if="item.scope.outside?.length"
+        <div v-if="item.scope?.outside?.length || target(item)" class="chat-approval-scope">
+          <template v-if="item.scope?.outside?.length"
             ><strong class="scope-outside"><Icon name="info" :size="13" />{{ t("Outside the workspace") }}</strong
             ><code v-for="path in item.scope.outside" :key="path" class="scope-path">{{ path }}</code></template
           >
-          <pre v-if="item.scope.command" class="scope-command">{{ item.scope.command }}</pre>
+          <pre v-if="target(item)" class="scope-command">{{ target(item) }}</pre>
         </div>
-        <details v-if="approvalBody(item.text)?.detail" class="chat-approval-detail">
+        <template v-if="approvalBody(item.text)"
+          ><p v-if="approvalBody(item.text)!.reason">{{ approvalBody(item.text)!.reason }}</p></template
+        ><MarkdownContent v-else :text="item.text" :open-file="openFile" />
+        <!-- With nothing above that says what is asked, the request itself is what to read. -->
+        <details
+          v-if="approvalBody(item.text)?.detail"
+          class="chat-approval-detail"
+          :open="!approvalTarget(item) && !item.scope?.outside?.length"
+        >
           <summary>{{ t("Details") }}</summary>
           <pre>{{ approvalBody(item.text)!.detail }}</pre>
         </details>
@@ -248,17 +270,16 @@ const acceptKey = formatChord(CHORDS.confirm),
 }
 /* The card must not clip here: overflow!=visible would make the card its own
    scroll container and the sticky footer below would stick to the card (which
-   never scrolls) instead of the dock. Re-round the accent bar it used to clip. */
+   never scrolls) instead of the dock. The dock does clip, so the shadow has to
+   end within its few pixels of padding or it shows as a square. */
 .chat-approval-dock .chat-approval {
   flex-shrink: 0;
   margin: 0;
   max-width: none;
   overflow: visible;
-  box-shadow: var(--shadow-md), var(--shadow-card);
-}
-.chat-approval-dock .chat-approval::before {
-  border-top-left-radius: var(--radius-lg);
-  border-bottom-left-radius: var(--radius-lg);
+  box-shadow:
+    0 0 0 1px var(--approval-tone-line),
+    var(--shadow-sm);
 }
 /* Pin the actions to the bottom of the scrolling dock so Submit stays in view
    however short the pane is. Opaque background hides content scrolling under it. */
@@ -298,7 +319,6 @@ const acceptKey = formatChord(CHORDS.confirm),
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: var(--space-2);
 }
 .scope-access {
   padding: 1px 8px;
@@ -383,16 +403,16 @@ const acceptKey = formatChord(CHORDS.confirm),
   order: -1;
 }
 /* Approval and question cards: a calm surface with one coloured voice (amber
-   for a permission, teal for a question) on the icon and the left edge, so the
+   for a permission, teal for a question) on the icon and the outline, so the
    request reads as part of the conversation rather than a warning banner. */
 .chat-approval {
-  --approval-tone: var(--warn);
+  --approval-tone-line: color-mix(in srgb, var(--warn) 45%, transparent);
   --approval-tone-soft: var(--warn-soft);
   --approval-tone-ink: var(--warn-ink);
   position: relative;
   max-width: 48rem;
   margin: var(--space-4) auto;
-  padding: var(--space-4) var(--space-4) var(--space-4) calc(var(--space-4) + 3px);
+  padding: var(--space-4);
   background: var(--surface);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
@@ -401,20 +421,13 @@ const acceptKey = formatChord(CHORDS.confirm),
   overflow-wrap: anywhere;
   overflow: hidden;
 }
-.chat-approval::before {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 3px;
-  background: var(--approval-tone);
-}
 .chat-approval.is-question {
-  --approval-tone: var(--accent);
+  --approval-tone-line: color-mix(in srgb, var(--accent) 40%, transparent);
   --approval-tone-soft: var(--accent-soft);
   --approval-tone-ink: var(--accent-ink);
 }
 .chat-approval.resolved {
-  --approval-tone: var(--line-strong);
+  --approval-tone-line: var(--border);
   --approval-tone-soft: var(--fill);
   --approval-tone-ink: var(--muted);
   padding-block: var(--space-3);
@@ -474,10 +487,12 @@ const acceptKey = formatChord(CHORDS.confirm),
   gap: 2px;
 }
 .chat-approval-heading small {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--approval-tone-ink);
+  color: var(--muted);
 }
 .chat-approval-heading strong {
   font-size: var(--text-lg);
@@ -502,6 +517,12 @@ const acceptKey = formatChord(CHORDS.confirm),
   margin: var(--space-3) 0 0 calc(30px + var(--space-3));
   color: var(--ink-soft);
   line-height: 1.7;
+}
+.chat-approval.is-permission .chat-approval-body {
+  margin-left: 0;
+}
+.chat-approval-body > .chat-approval-scope:not(:last-child) {
+  margin-bottom: var(--space-2);
 }
 .chat-approval-body :deep(p) {
   margin: 0 0 var(--space-2);
@@ -753,7 +774,7 @@ const acceptKey = formatChord(CHORDS.confirm),
   color: var(--muted);
 }
 .chat-pane.is-phone .chat-approval {
-  padding: var(--space-3) var(--space-3) var(--space-3) calc(var(--space-3) + 3px);
+  padding: var(--space-3);
 }
 .chat-pane.is-phone .chat-approval-body,
 .chat-pane.is-phone .chat-question,
