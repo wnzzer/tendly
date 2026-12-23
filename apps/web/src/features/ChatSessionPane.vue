@@ -4188,6 +4188,9 @@ function keydown(event: KeyboardEvent) {
   background: var(--surface);
   color: var(--ink);
   container-type: inline-size;
+  /* The side margin the conversation, the composer and what docks between them
+     share, so their edges line up at every width. */
+  --chat-gutter: clamp(14px, 5cqw, 44px);
 }
 .chat-header {
   display: flex;
@@ -4292,7 +4295,7 @@ function keydown(event: KeyboardEvent) {
   flex: 1;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 20px clamp(14px, 5cqw, 44px);
+  padding: 20px var(--chat-gutter);
 }
 .chat-welcome {
   max-width: 470px;
@@ -5719,7 +5722,7 @@ function keydown(event: KeyboardEvent) {
   color: var(--muted);
 }
 .chat-pane:not(.is-phone) .subagent-dock {
-  margin-inline: max(16px, calc((100% - 860px) / 2));
+  margin-inline: max(var(--chat-gutter), calc((100% - 48rem) / 2));
 }
 .chat-pane.is-phone .subagent-dock {
   margin: 0 8px 6px;
@@ -7065,8 +7068,17 @@ function keydown(event: KeyboardEvent) {
 .chat-pane:not(.is-phone) .chat-tool-run + .chat-message {
   margin-top: 4px;
 }
-.chat-composer:not(.is-phone) {
-  margin-inline: max(16px, calc((100% - 860px) / 2));
+@container (min-width:480.02px) {
+  .chat-composer:not(.is-phone) {
+    width: calc(100% - 2 * var(--chat-gutter));
+    margin-inline: auto;
+  }
+  .chat-composer-wrap.has-dock > .chat-composer:not(.is-phone) {
+    margin-inline: auto;
+  }
+  .chat-pane:not(.is-phone) .chat-alert {
+    margin-inline: max(var(--chat-gutter), calc((100% - 48rem) / 2));
+  }
 }
 .chat-native-note {
   display: flex;
@@ -7134,7 +7146,8 @@ function keydown(event: KeyboardEvent) {
   max-height: min(58vh, 560px);
   overflow: auto;
   padding: 4px 6px 8px;
-  margin: 0 max(10px, calc((100% - 872px) / 2)) 2px;
+  /* Its cards sit 6px in from its own edge, and line up with the messages. */
+  margin: 0 max(calc(var(--chat-gutter) - 6px), calc((100% - 48rem) / 2 - 6px)) 2px;
   animation: dock-in var(--duration-normal) var(--ease-out);
 }
 @keyframes dock-in {
