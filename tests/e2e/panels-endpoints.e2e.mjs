@@ -41,6 +41,16 @@ test('a reload of the endpoints page opens the first endpoint, but never over a 
   await page.locator('.profile-card').first().waitFor();
   assert.equal(await name.inputValue(), '写到一半');
   assert.equal(await title.innerText(), '创建配置');
+
+  // A blank form that was asked for stays, though nothing has been typed in it.
+  release = Promise.withResolvers();
+  await page.reload();
+  await page.locator('.profiles-list > .secondary-button').click();
+  release.resolve();
+  await page.locator('.profile-card').first().waitFor();
+  assert.equal(await title.innerText(), '创建配置');
+  assert.equal(await name.inputValue(), '');
+  assert.equal(await page.locator('.profile-card.selected').count(), 0);
   assert.equal(browser.errors.join('\n'), '');
 });
 
