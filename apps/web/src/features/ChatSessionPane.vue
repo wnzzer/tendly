@@ -7151,9 +7151,14 @@ function keydown(event: KeyboardEvent) {
   .chat-composer-wrap.has-dock > .chat-composer:not(.is-phone) {
     margin-inline: auto;
   }
-  .chat-pane:not(.is-phone) .chat-alert {
+  .chat-pane:not(.is-phone) > .chat-alert {
     margin-inline: max(var(--chat-gutter), calc((100% - 48rem) / 2));
   }
+}
+/* The timeline's own padding is the gutter already. */
+.chat-timeline .chat-alert {
+  max-width: 48rem;
+  margin-inline: auto;
 }
 .chat-native-note {
   display: flex;
