@@ -148,6 +148,8 @@ export function useSessionMenuPosition(paneId: () => string | undefined, menu: R
     update();
     window.addEventListener("resize", schedule);
     window.addEventListener("scroll", scrolled, true);
+    // A pane slides in as it opens, and no resize says when the tab has settled.
+    window.addEventListener("animationend", scrolled, true);
     document.addEventListener("pointerdown", outside);
   });
   onBeforeUnmount(() => {
@@ -157,6 +159,7 @@ export function useSessionMenuPosition(paneId: () => string | undefined, menu: R
     if (frame !== undefined) cancelAnimationFrame(frame);
     window.removeEventListener("resize", schedule);
     window.removeEventListener("scroll", scrolled, true);
+    window.removeEventListener("animationend", scrolled, true);
     document.removeEventListener("pointerdown", outside);
   });
   return { tabStyle, panelStyle, positionMenu: schedule };

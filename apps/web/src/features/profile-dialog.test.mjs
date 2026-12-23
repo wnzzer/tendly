@@ -67,6 +67,30 @@ test("an unusable endpoint is greyed out with why and cannot be picked", async (
   assert.ok(html.includes("未完成配置 · 需单独登录"), "the reason, in the page language");
   assert.ok(/\bdisabled\b/.test(createButton(html)));
 });
+test("unusable endpoints fold into one line that gives a shared reason once", async () => {
+  const blank = { usable: false, reason: "incomplete" };
+  const ids = [firstId, "11111111-2222-4333-8444-666666666666", "11111111-2222-4333-8444-777777777777"];
+  const html = await render([
+    ...ids.map(id => ({ ...profile(id), ...blank })),
+    { ...profile(secondId), name: "Working" },
+  ]);
+  const fold = html.match(/<details\b[^>]*endpoint-picker-fold[\s\S]*?<\/details>/)?.[0];
+  assert.ok(fold && !/^<details\b[^>]*\bopen\b/.test(fold), "folded at first");
+  assert.match(fold.match(/<summary[\s\S]*?<\/summary>/)[0], /3 个暂不可用 · 未完成配置 · 需单独登录/);
+  for (const id of ids) assert.ok(fold.includes(id));
+  assert.ok(!fold.includes(secondId), "the one that works is outside");
+  const mixed = await render([
+    { ...profile(ids[0]), ...blank },
+    { ...profile(ids[1]), usable: false, reason: "no_key" },
+    profile(secondId),
+  ]);
+  assert.match(mixed, /2 个暂不可用<\/span>/, "different reasons are left to the rows");
+});
+test("with nothing usable the endpoints are listed outright, beside the way to the settings", async () => {
+  const html = await render([{ ...profile(firstId), usable: false, reason: "incomplete" }]);
+  assert.ok(!html.includes("endpoint-picker-fold"));
+  assert.ok(html.includes(firstId) && html.includes("endpoint-picker-none"));
+});
 test("a Claude import is not offered to Codex; with none, Codex points to the endpoint settings", async () => {
   const html = await render([profile(firstId)], "codex");
   assert.ok(!html.includes(firstId));

@@ -11,6 +11,12 @@ type PanelStorage = Pick<Storage, "getItem" | "setItem">;
 export interface PanelVisibility {
   sidebar: boolean;
   explorer: boolean;
+  /**
+   * The file panel while a super agent has the focus. It works across
+   * workspaces, so the files of whichever one was last in use say nothing
+   * about it: closed until opened there, and remembered apart.
+   */
+  brainExplorer: boolean;
 }
 export const PANEL_STORAGE_KEY = "tendly.panels.v1";
 
@@ -32,6 +38,7 @@ export function readPanelVisibility(storage: PanelStorage | undefined, fallback:
     return {
       sidebar: typeof entry.sidebar === "boolean" ? entry.sidebar : fallback.sidebar,
       explorer: typeof entry.explorer === "boolean" ? entry.explorer : fallback.explorer,
+      brainExplorer: typeof entry.brainExplorer === "boolean" ? entry.brainExplorer : fallback.brainExplorer,
     };
   } catch {
     return fallback;
@@ -41,7 +48,8 @@ export function readPanelVisibility(storage: PanelStorage | undefined, fallback:
 export function writePanelVisibility(storage: PanelStorage | undefined, value: PanelVisibility): boolean {
   if (!storage) return false;
   try {
-    storage.setItem(PANEL_STORAGE_KEY, JSON.stringify({ sidebar: value.sidebar, explorer: value.explorer }));
+    const { sidebar, explorer, brainExplorer } = value;
+    storage.setItem(PANEL_STORAGE_KEY, JSON.stringify({ sidebar, explorer, brainExplorer }));
     return true;
   } catch {
     return false;

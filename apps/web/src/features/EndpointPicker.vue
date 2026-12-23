@@ -3,13 +3,15 @@
  * The one way to choose an endpoint for a new session or super agent. There
  * is no default endpoint: every row is an explicit choice. A usable endpoint
  * shows what is left on it (balance or allowance); one that cannot start a
- * session is greyed out with why, and cannot be picked. With no usable
- * endpoint at all, it points to the endpoint settings instead.
+ * session is greyed out with why, and cannot be picked. Those are folded into
+ * one line, so they do not outweigh the ones that work. With no usable
+ * endpoint at all, they are listed and the endpoint settings pointed to.
  */
 import { serverText } from "./server-text";
 import { computed } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import BalanceBadge from "./BalanceBadge.vue";
+import Icon from "./Icon.vue";
 import type { QuotaReserve } from "./orchestrator";
 import { profileUsable, unusableReason } from "./profile-preferences";
 import { useI18n } from "../i18n";
@@ -27,6 +29,20 @@ const emit = defineEmits<{ "update:modelValue": [id: string]; manage: [] }>();
 const { t } = useI18n();
 
 const usable = computed(() => props.profiles.filter(profileUsable));
+const unusable = computed(() => props.profiles.filter(profile => !profileUsable(profile)));
+/** The rows to pick from, then the ones that cannot be: folded away while anything else is on offer. */
+const groups = computed(() =>
+  [
+    { key: "usable", profiles: usable.value, folded: false },
+    { key: "unusable", profiles: unusable.value, folded: usable.value.length > 0 },
+  ].filter(group => group.profiles.length),
+);
+/** "3 unavailable", with the reason when they all share it. */
+const foldedLabel = computed(() => {
+  const count = t("{count} unavailable", { count: unusable.value.length });
+  const reasons = new Set(unusable.value.map(note));
+  return reasons.size === 1 ? `${count} · ${[...reasons][0]}` : count;
+});
 function note(profile: EndpointProfile): string {
   if (!profileUsable(profile)) return t(unusableReason(profile));
   const reserve = (profile as EndpointProfile & { quota_reserve?: QuotaReserve }).quota_reserve;
@@ -50,28 +66,33 @@ function note(profile: EndpointProfile): string {
         {{ t("Open endpoint profiles") }}
       </button>
     </div>
-    <div v-if="profiles.length" class="endpoint-picker-list" role="radiogroup" :aria-label="t('Endpoint profile')">
-      <label
-        v-for="profile in profiles"
-        :key="profile.id"
-        :class="{ selected: modelValue === profile.id, unusable: !profileUsable(profile) }"
-        :title="serverText(profile.reason_text, t) || undefined"
-        ><input
-          type="radio"
-          :value="profile.id"
-          :checked="modelValue === profile.id"
-          :disabled="disabled || !profileUsable(profile)"
-          @change="emit('update:modelValue', profile.id)"
-        /><span class="endpoint-picker-text"
-          ><strong>{{ profile.name }}</strong
-          ><small>{{ note(profile) }}</small></span
-        ><BalanceBadge v-if="profileUsable(profile)" :profile-id="profile.id" compact /><span
-          v-else
-          class="endpoint-picker-tag"
-          >{{ t("Unavailable") }}</span
-        ></label
-      >
-    </div>
+    <component
+      :is="group.folded ? 'details' : 'div'"
+      v-for="group in groups"
+      :key="group.key"
+      :class="{ 'endpoint-picker-fold': group.folded }"
+    >
+      <summary v-if="group.folded">
+        <Icon name="chevron" :size="12" class="endpoint-picker-caret" /><span>{{ foldedLabel }}</span>
+      </summary>
+      <div class="endpoint-picker-list" role="radiogroup" :aria-label="t('Endpoint profile')">
+        <label
+          v-for="profile in group.profiles"
+          :key="profile.id"
+          :class="{ selected: modelValue === profile.id, unusable: !profileUsable(profile) }"
+          :title="serverText(profile.reason_text, t) || undefined"
+          ><input
+            type="radio"
+            :value="profile.id"
+            :checked="modelValue === profile.id"
+            :disabled="disabled || !profileUsable(profile)"
+            @change="emit('update:modelValue', profile.id)" /><span class="endpoint-picker-text"
+            ><strong>{{ profile.name }}</strong
+            ><small>{{ note(profile) }}</small></span
+          ><BalanceBadge v-if="profileUsable(profile)" :profile-id="profile.id" compact
+        /></label>
+      </div>
+    </component>
     <p v-if="usable.length && !profiles.some(p => p.id === modelValue)" class="endpoint-picker-hint">
       {{ t("Choose an endpoint. There is no default; the one you used last is chosen next time.") }}
     </p>
@@ -114,6 +135,8 @@ function note(profile: EndpointProfile): string {
 }
 .endpoint-picker-list label.unusable {
   cursor: not-allowed;
+}
+.endpoint-picker-list label.unusable :is(input, strong) {
   opacity: 0.55;
 }
 .endpoint-picker-list input {
@@ -142,16 +165,47 @@ function note(profile: EndpointProfile): string {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.endpoint-picker-list label.unusable small {
-  color: var(--danger-ink);
-}
-.endpoint-picker-tag {
-  flex: none;
-  padding: 1px 7px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-full);
+.endpoint-picker-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  list-style: none;
   font-size: var(--text-xs);
+  font-weight: 400;
   color: var(--muted);
+  cursor: pointer;
+}
+.endpoint-picker-fold > summary::-webkit-details-marker {
+  display: none;
+}
+.endpoint-picker-fold > summary:hover {
+  color: var(--ink-soft);
+}
+.endpoint-picker-fold > summary:focus-visible {
+  outline: 2px solid var(--focus);
+}
+.endpoint-picker-fold > summary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.endpoint-picker-fold[open] > summary {
+  margin-bottom: 4px;
+}
+.endpoint-picker-caret {
+  flex: none;
+  transition: transform var(--duration-fast, 0.12s);
+}
+.endpoint-picker-fold[open] .endpoint-picker-caret {
+  transform: rotate(90deg);
+}
+@media (pointer: coarse) {
+  .endpoint-picker-fold > summary {
+    min-height: 40px;
+  }
 }
 .endpoint-picker-hint {
   margin: 0;

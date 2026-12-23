@@ -60,6 +60,24 @@ export function changeLabel(value?: number): string {
   return value === undefined ? "" : `${value >= 0 ? "+" : ""}${value.toFixed(1)}%`;
 }
 
+/**
+ * What a change is measured against, in words: the server compares with the
+ * same length of time just before the range (`previous` in the report). For
+ * "today" that is not yesterday but the hours before midnight, so the length
+ * is named rather than a calendar day.
+ */
+export function comparedWith({ from, to }: Pick<UsageReport, "from" | "to">, t: Translate): string {
+  const hours = (to - from) / 3600;
+  if (hours <= 36) return t("vs. previous {count}h", { count: Math.max(1, Math.round(hours)) });
+  // Counted on the calendar: a day the clocks change is not 24 hours long.
+  const day = (seconds: number) => {
+    const date = new Date(seconds * 1000);
+    return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  };
+  // `to` is the exclusive end, so the last day covered is the one a second before it.
+  return t("vs. previous {count} days", { count: (day(to - 1) - day(from)) / 86_400_000 + 1 });
+}
+
 export interface UsageTile {
   key: string;
   label: string;
@@ -67,6 +85,8 @@ export interface UsageTile {
   change?: number;
   tone?: "cost" | "quiet" | "time";
   hint?: string;
+  /** One of the two figures the page is opened for, drawn large; the rest explain them. */
+  main?: boolean;
 }
 
 /** The ten figures: what it cost, what it was made of, and how much work it was. */
@@ -87,11 +107,18 @@ export function usageTiles(data: UsageReport, t: Translate): UsageTile[] {
       value: formatCost(now.cost),
       change: trend(now.cost, before.cost),
       tone: "cost",
+      main: true,
       hint: now.unpriced
         ? t("{tokens} tokens on unpriced models are not included", { tokens: formatTokens(now.unpriced) })
         : listPrices,
     },
-    { key: "total", label: "Total tokens", value: formatTokens(now.total), change: trend(now.total, before.total) },
+    {
+      key: "total",
+      label: "Total tokens",
+      value: formatTokens(now.total),
+      change: trend(now.total, before.total),
+      main: true,
+    },
     {
       key: "input",
       label: "Input tokens",
@@ -117,6 +144,13 @@ export function usageTiles(data: UsageReport, t: Translate): UsageTile[] {
       }),
     },
     {
+      key: "sessions",
+      label: "Sessions",
+      value: data.conversation_count.toLocaleString(),
+      change: undefined,
+      hint: undefined,
+    },
+    {
       key: "active",
       label: "Active time",
       value: formatHours(now.active_minutes),
@@ -130,13 +164,6 @@ export function usageTiles(data: UsageReport, t: Translate): UsageTile[] {
       value: formatHours(data.duration_seconds / 60),
       change: trend(data.duration_seconds, data.previous_duration_seconds),
       hint: t("Each session from its first event to its last"),
-    },
-    {
-      key: "sessions",
-      label: "Sessions",
-      value: data.conversation_count.toLocaleString(),
-      change: undefined,
-      hint: undefined,
     },
     {
       key: "messages",

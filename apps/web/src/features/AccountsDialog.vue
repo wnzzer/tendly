@@ -1359,8 +1359,7 @@ onBeforeUnmount(() => {
   min-height: 64px;
 }
 .account-choice.selected {
-  border-color: var(--accent-line);
-  background: var(--teal-soft);
+  background: var(--selected);
 }
 .account-provider {
   width: 35px;

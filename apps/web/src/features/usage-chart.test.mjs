@@ -4,6 +4,7 @@ import {
   allowanceCards,
   busiestHour,
   changeLabel,
+  comparedWith,
   dateLabel,
   dayParts,
   heatShade,
@@ -64,6 +65,29 @@ test("changes are signed to one decimal, and absent when there is nothing to com
   assert.equal(changeLabel(0), "+0.0%");
   assert.equal(changeLabel(-4), "-4.0%");
   assert.equal(changeLabel(undefined), "");
+});
+
+test("a change names the length of time it is measured against", () => {
+  const over = hours => comparedWith({ from: 0, to: hours * 3600 }, t);
+  assert.equal(over(0.2), "vs. previous 1h", "just after midnight");
+  assert.equal(over(16.4), "vs. previous 16h", "today so far, not all of yesterday");
+  assert.equal(over(24), "vs. previous 24h");
+  assert.equal(over(25), "vs. previous 25h", "a day the clocks went back");
+});
+
+test("days are counted on the calendar, across a clock change too", t_ => {
+  const zone = process.env.TZ;
+  t_.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  process.env.TZ = "America/New_York";
+  const between = (first, last) => comparedWith({ from: new Date(first) / 1000, to: new Date(last) / 1000 }, t);
+  // The clocks go back on 1 November 2026, and forward on 8 March.
+  assert.equal(between("2026-10-28T00:00", "2026-11-03T23:30"), "vs. previous 7 days", "with a 25 hour day");
+  assert.equal(between("2026-03-04T00:00", "2026-03-10T00:06"), "vs. previous 7 days", "with a 23 hour day");
+  assert.equal(between("2026-12-17T00:00", "2026-12-23T00:06"), "vs. previous 7 days", "just begun");
+  assert.equal(between("2026-12-17T00:00", "2026-12-24T00:00"), "vs. previous 7 days", "up to the last midnight");
 });
 
 test("a day stacks the token kinds shown, or cost or time alone", () => {
@@ -147,6 +171,13 @@ test("tiles and insights read from the report", () => {
   };
   const tiles = Object.fromEntries(usageTiles(report, t).map(tile => [tile.key, tile]));
   assert.equal(tiles.total.change, 100);
+  assert.deepEqual(
+    usageTiles(report, t)
+      .filter(tile => tile.main)
+      .map(tile => tile.key),
+    ["cost", "total"],
+  );
+  assert.equal(Object.keys(tiles).length, 10);
   assert.equal(tiles.cost.change, undefined, "no cost before, so no change to show");
   assert.equal(tiles.messages.value, "9");
   assert.equal(tiles.sessions.value, "2");

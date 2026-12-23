@@ -48,7 +48,7 @@ const ALL_SECTIONS = [
   { id: "usage", icon: "chart", label: "Usage" },
   { id: "system", icon: "monitor", label: "System" },
   { id: "remote", icon: "globe", label: "Remote access" },
-  { id: "machines", icon: "monitor", label: "Machines" },
+  { id: "machines", icon: "machines", label: "Machines" },
   { id: "updates", icon: "download", label: "Updates" },
 ] as const;
 /** An older server lacks some APIs, so it gets no page that would fail. */
@@ -127,7 +127,12 @@ function select(next: SettingsSection) {
           <strong>{{ t(entry.label) }}</strong>
         </button>
       </nav>
-      <div :class="['settings-page', { wide: section === 'usage' || section === 'system' }]">
+      <div
+        :class="[
+          'settings-page',
+          { wide: section === 'usage' || section === 'system', roomy: section === 'endpoints' },
+        ]"
+      >
         <PreferencesPanel v-if="section === 'preferences'" :profiles="profiles" />
         <AgentClientsPanel v-else-if="section === 'agents'" />
         <ProfilesDialog
@@ -217,6 +222,10 @@ function select(next: SettingsSection) {
 .settings-page {
   min-width: 0;
   max-width: 820px;
+}
+/* A list beside a form: the names in the list get their room without taking it from the form. */
+.settings-page.roomy {
+  max-width: 900px;
 }
 .settings-page.wide {
   max-width: none;

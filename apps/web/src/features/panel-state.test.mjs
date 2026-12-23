@@ -15,13 +15,14 @@ const memory = () => {
   const map = new Map();
   return { getItem: key => map.get(key) ?? null, setItem: (key, value) => map.set(key, value), map };
 };
-const fallback = { sidebar: true, explorer: false };
+const fallback = { sidebar: true, explorer: false, brainExplorer: false };
 
-test("panel visibility round-trips and stores only the two display flags", () => {
+test("panel visibility round-trips and stores only the display flags", () => {
   const storage = memory();
-  assert.equal(writePanelVisibility(storage, { sidebar: false, explorer: true }), true);
-  assert.deepEqual(readPanelVisibility(storage, fallback), { sidebar: false, explorer: true });
-  assert.deepEqual(JSON.parse(storage.map.get(PANEL_STORAGE_KEY)), { sidebar: false, explorer: true });
+  const chosen = { sidebar: false, explorer: true, brainExplorer: true };
+  assert.equal(writePanelVisibility(storage, chosen), true);
+  assert.deepEqual(readPanelVisibility(storage, fallback), chosen);
+  assert.deepEqual(JSON.parse(storage.map.get(PANEL_STORAGE_KEY)), chosen);
   // Nothing about workspaces, sessions or paths belongs in a display preference.
   assert.equal(storage.map.size, 1);
 });
@@ -47,7 +48,13 @@ test("unreadable, partial or hostile stored panel state falls back per panel", (
   // One unusable field must not discard a preference set for the other panel.
   const partial = memory();
   partial.setItem(PANEL_STORAGE_KEY, JSON.stringify({ explorer: true, sidebar: "yes" }));
-  assert.deepEqual(readPanelVisibility(partial, fallback), { sidebar: true, explorer: true });
+  assert.deepEqual(readPanelVisibility(partial, fallback), { sidebar: true, explorer: true, brainExplorer: false });
+});
+
+test("a file panel left open before super agents had their own answer stays closed beside one", () => {
+  const storage = memory();
+  storage.setItem(PANEL_STORAGE_KEY, JSON.stringify({ sidebar: true, explorer: true }));
+  assert.deepEqual(readPanelVisibility(storage, fallback), { sidebar: true, explorer: true, brainExplorer: false });
 });
 
 test("a drawer-width viewport never treats the sidebar as a collapsible rail", () => {
