@@ -27,6 +27,8 @@ const props = defineProps<{
    * then offers opening the session, where the approval is, as a pill.
    */
   approval?: boolean;
+  /** What is on its way for this ticket ("Accepting…"), said in place of its action. */
+  pending?: string;
 }>();
 const emit = defineEmits<{ act: [id: RowActionId] }>();
 const { t } = useI18n();
@@ -109,8 +111,9 @@ function run(action: RowAction) {
 <template>
   <span ref="root" :class="['tr-end', { quiet }]" @click.stop>
     <slot name="badge" />
+    <span v-if="pending" class="tr-pending" role="status">{{ t(pending) }}</span>
     <button
-      v-if="main"
+      v-else-if="main"
       type="button"
       :class="['small-button', 'tr-main', { primary: main.id === 'accept' }]"
       :data-action="main.id"
@@ -120,7 +123,7 @@ function run(action: RowAction) {
       {{ t(main.label) }}
     </button>
     <button
-      v-if="pill"
+      v-if="pill && !pending"
       type="button"
       :class="['tr-pill', pill === APPROVAL ? 'approval' : pill.id]"
       :data-action="pill.id"
@@ -184,6 +187,12 @@ function run(action: RowAction) {
 }
 .tr-main.primary {
   border-color: var(--accent);
+}
+.tr-pending {
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
 }
 .tr-pill {
   --icon-color: currentColor;
