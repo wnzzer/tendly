@@ -292,16 +292,26 @@ test('typing / offers the commands the client announced, and Tab completes one',
 });
 
 test('a failed turn says why, and the next message is answered', async () => {
-  const { session, page, pane } = await open('claude_code');
+  const { session, page, pane, input } = await open('claude_code');
   const alerts = pane.locator('.chat-timeline .chat-alert');
   for (const [scenario, said] of [['fail', /could not complete the turn/], ['fail-auth', /does not support this authentication mode/], ['fail-401', /HTTP 401[\s\S]*401 bad key/]]) {
     const before = await alerts.count();
     await sendMessage(page, 'chat', scenario);
     await alerts.nth(before).waitFor();
-    assert.match(await alerts.nth(before).innerText(), said, scenario);
+    // An endpoint's own words are folded under the sentence that sums them up.
+    assert.match(await alerts.nth(before).textContent(), said, scenario);
     await idle(pane);
     assert.equal(lastTurn(await stored(session)).status, 'failed', scenario);
   }
+  // Nothing ran in that turn, so its message can go again; what is being written stays.
+  const asked = pane.locator('article.chat-message.user').filter({ hasText: 'fail-401' });
+  await input.fill('half a thought');
+  assert.equal(await pane.locator('.chat-failure-actions').count(), 1, 'only the last failure offers a way on');
+  await alerts.last().getByRole('button', { name: /^(Retry|重试)$/ }).click();
+  await asked.nth(1).waitFor();
+  await alerts.nth(3).waitFor();
+  assert.equal(await input.inputValue(), 'half a thought');
+  await idle(pane);
   await sendMessage(page, 'chat', 'and now?');
   await pane.locator('article.chat-message.user').filter({ hasText: 'and now?' }).waitFor();
   await until(async () => lastTurn(await stored(session)).status === 'completed', 5000, 'the turn to complete');

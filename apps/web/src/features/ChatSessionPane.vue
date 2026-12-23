@@ -80,6 +80,7 @@ import { loadMessageDelivery, loadRecentRefs, withdrawBrainMessage } from "./orc
 import { loadPreferences } from "./preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
+import ChatFailure from "./ChatFailure.vue";
 import ChatApprovalDock from "./ChatApprovalDock.vue";
 import { useApprovalAnswers } from "./approval-answers";
 import TaskReviewDialog from "./TaskReviewDialog.vue";
@@ -112,6 +113,7 @@ import {
   type Attachment,
 } from "./attachment-state";
 import { approvalChoices, approvalRecord, submitApproval, type ApprovalDecision } from "./chat-approvals";
+import { lastFailure, retryMessage } from "./turn-failure";
 import { applyCommand, matchCommands, moveHighlight, slashQuery, unsupportedCommand } from "./slash-commands";
 import { MarkdownContent } from "./MarkdownContent";
 import { handoffArrivals, handoffChoices as handoffChoicesFor, handoffTitle, type HandoffChoice } from "./handoff";
@@ -950,7 +952,8 @@ const canSendIgnoringText = computed(
     streamState.value === "connected" &&
     !uploading.value,
 );
-const canSend = computed(
+/** The session would take a message now, whatever is in the composer. */
+const canDeliver = computed(
   () =>
     !isPreview.value &&
     supported.value &&
@@ -958,9 +961,10 @@ const canSend = computed(
     !loading.value &&
     !actionBusy.value &&
     !turnBusy.value &&
-    streamState.value === "connected" &&
-    !uploading.value &&
-    canSendMessage(draft.value.text, attachments.value),
+    streamState.value === "connected",
+);
+const canSend = computed(
+  () => canDeliver.value && !uploading.value && canSendMessage(draft.value.text, attachments.value),
 );
 const selectedEffort = ref("");
 /** A launch flag for this session only; it never rewrites a shared host configuration. */
@@ -2160,6 +2164,20 @@ async function send(queue = false) {
   error.value = "";
   await deliver(id, target);
 }
+const failureId = computed(() => lastFailure(view.value.items, view.value.turn));
+/** What the last turn was asked, when it failed before doing anything: the super agent's pane routes its own. */
+const retryText = computed(() => (orchestrator ? undefined : retryMessage(view.value.items, view.value.turn)));
+const canRetry = computed(() => !!retryText.value && canDeliver.value);
+/** Send the failed turn's message again, as a new one; what is being written in the composer stays. */
+async function retryTurn() {
+  const content = retryText.value;
+  if (!content || !canRetry.value) return;
+  const target = draft.value;
+  target.pending = pendingMessage(randomId(), content, content, props.session);
+  target.notice = undefined;
+  error.value = "";
+  await deliver(props.session.id, target);
+}
 async function pickAttachments(event: Event) {
   const input = event.target as HTMLInputElement;
   const files = [...(input.files ?? [])];
@@ -3118,7 +3136,7 @@ function keydown(event: KeyboardEvent) {
         :scroll-margin="rowsMargin"
         :estimate="rowHeight"
         :measured="rememberRowHeight"
-        :memo="[running, slowNow, locale]"
+        :memo="[running, slowNow, locale, failureId, canRetry, canOpenEndpoint]"
         @resize="onRowsResize"
         @range="onRowsRange"
       >
@@ -3380,7 +3398,14 @@ function keydown(event: KeyboardEvent) {
             }}
           </p>
         </div>
-        <p v-else-if="item.type === 'error'" class="chat-alert" role="alert">{{ item.text }}</p>
+        <ChatFailure
+          v-else-if="item.type === 'error'"
+          :text="item.text"
+          :retry="item.id === failureId && canRetry"
+          :endpoint="item.id === failureId && canOpenEndpoint"
+          @retry="retryTurn"
+          @endpoint="openEndpointChoices"
+        />
       </VirtualRows>
       <p v-if="waitingOnYou" class="chat-waiting" role="status"><i aria-hidden="true" />{{ t(waitingOnYou) }}</p>
       <div
