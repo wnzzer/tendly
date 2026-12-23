@@ -181,10 +181,24 @@ const explorerWorkspaceId = ref(""),
   explorerPinned = ref(false),
   canvasExplorerOpen = ref(panels.explorer),
   brainExplorerOpen = ref(panels.brainExplorer);
+/** The panel stays up over the file it opened, whatever is saved for that pane; never saved itself. */
+const explorerHeld = ref(false);
+watch(
+  () => focusedPane.value?.kind,
+  kind => {
+    if (kind !== "editor" && kind !== "file_preview") explorerHeld.value = false;
+  },
+);
 /** Whether the file panel is open where the focus is: a super agent keeps its own answer (`PanelVisibility`). */
 const explorerOpen = computed({
-  get: () => (focusedPane.value?.kind === "orchestrator" ? brainExplorerOpen.value : canvasExplorerOpen.value),
+  get: () =>
+    focusedPane.value?.kind === "orchestrator"
+      ? brainExplorerOpen.value
+      : explorerHeld.value || canvasExplorerOpen.value,
   set: open => {
+    // Asking for what is already shown must not turn a held panel into a saved choice.
+    if (open === explorerOpen.value) return;
+    explorerHeld.value = false;
     if (focusedPane.value?.kind === "orchestrator") brainExplorerOpen.value = open;
     else canvasExplorerOpen.value = open;
   },
@@ -787,13 +801,15 @@ function sessionEnvironmentSaved(session: Session) {
 }
 /** As an overlay the panel covers what was just opened, wherever the focus went. */
 function closeExplorers() {
-  canvasExplorerOpen.value = brainExplorerOpen.value = false;
+  explorerHeld.value = canvasExplorerOpen.value = brainExplorerOpen.value = false;
 }
 /** `checkout`: the worktree the file is in; without it, the workspace directory. */
 function openFile(id: string, file: FileEntry | string, checkout: string | null = null) {
   if (!workspaces.value.some(workspace => workspace.id === id)) return;
+  const open = explorerOpen.value;
   canvas.value?.openPane(filePane(id, typeof file === "string" ? file : file.path, checkout));
   if (window.innerWidth <= 1100) closeExplorers();
+  else explorerHeld.value = open;
 }
 /** A file or folder renamed from the explorer: open panes on it, or inside it, show it under its new name, drafts and all. */
 function fileMoved(id: string, checkout: string | null, from: string, to: string) {

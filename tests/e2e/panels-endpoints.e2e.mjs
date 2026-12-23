@@ -2,6 +2,8 @@
 // panel beside a session but not beside a super agent, unless it was opened there.
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { openBrowser, paneFor, row, seed, setLayout, startGateway, until } from './harness.mjs';
 
 let gateway, browser;
@@ -74,5 +76,24 @@ test('the file panel stays closed beside a super agent until it is opened there,
   await page.reload();
   await focus('brain'); await shown(true, 'remembered over a reload');
   await focus('shell'); await shown(false, 'and so is the other');
+
+  // Opening a file moves the focus to its pane, which is not the super agent's: the panel stays.
+  await writeFile(join(gateway.workspace, 'notes.txt'), 'notes\n');
+  await focus('brain'); await shown(true, 'open beside the super agent');
+  for (const file of ['README.md', 'notes.txt']) {
+    await panel.locator('.tree-row').filter({ hasText: file }).click();
+    await page.locator('[data-pane-tab-id][aria-selected="true"]').filter({ hasText: file }).waitFor();
+    assert.equal(await panel.count(), 1, `still open after opening ${file}`);
+  }
+  // Without rewriting what was chosen beside a session.
+  await focus('shell'); await shown(false, 'still closed beside the session');
+  await page.reload();
+  await focus('shell'); await shown(false, 'and saved that way');
+
+  // As an overlay it still makes way for the file it opened.
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await toggle.click(); await shown(true, 'opened as an overlay');
+  await panel.locator('.tree-row').filter({ hasText: 'README.md' }).click();
+  await shown(false, 'closed by opening a file');
   assert.equal(browser.errors.join('\n'), '');
 });
