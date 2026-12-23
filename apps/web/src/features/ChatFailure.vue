@@ -5,20 +5,25 @@
  */
 import { computed } from "vue";
 import { useI18n } from "../i18n";
-import { endpointStatus } from "./turn-failure";
+import { endpointReason, endpointStatus } from "./turn-failure";
 
 const props = defineProps<{ text: string; retry?: boolean; endpoint?: boolean }>();
 const emit = defineEmits<{ retry: []; endpoint: [] }>();
 const { t } = useI18n();
 const status = computed(() => endpointStatus(props.text));
+const summary = computed(() => {
+  if (!status.value) return props.text;
+  const reason = endpointReason(props.text);
+  return reason
+    ? t("Request failed: the endpoint returned {status} ({reason})", { status: status.value, reason })
+    : t("Request failed: the endpoint returned {status}", { status: status.value });
+});
 </script>
 
 <template>
   <div class="chat-alert chat-failure" role="alert">
     <div class="chat-failure-line">
-      <span class="chat-failure-text">{{
-        status ? t("Request failed: the endpoint returned {status}", { status }) : text
-      }}</span>
+      <span class="chat-failure-text">{{ summary }}</span>
       <span v-if="retry || endpoint" class="chat-failure-actions">
         <button v-if="retry" type="button" class="small-button" @click="emit('retry')">{{ t("Retry") }}</button>
         <button v-if="endpoint" type="button" class="small-button" @click="emit('endpoint')">

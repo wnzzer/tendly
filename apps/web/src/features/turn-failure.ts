@@ -7,9 +7,57 @@ function lastIndex(items: readonly ChatItem[], match: (item: ChatItem) => boolea
   return at;
 }
 
-/** The HTTP status an endpoint answered with, when the client's error names one. */
+/**
+ * How the clients say that the model endpoint refused a turn. Each opens the
+ * message, or the client's words quoted in it: a status in anything else, such
+ * as an MCP server's or a model list's, is not the endpoint's answer.
+ */
+const ENDPOINT_ERRORS = [
+  /^Claude Code could not complete the turn \(HTTP ([45]\d\d)\)/,
+  /^(?:.*\bsaid: )?(?:Failed to authenticate\. )?API Error:? ([45]\d\d)\b/i,
+  /^Antigravity refused: [^:]*\bHTTP ([45]\d\d)\)/,
+  /^(?:request failed:? )?HTTP(?: status)? ([45]\d\d)\b/i,
+  /^(?:stream error: |exceeded retry limit, last )?(?:unexpected )?status(?: code)?:? ([45]\d\d)\b/i,
+];
+
+/** The HTTP status the model endpoint answered with, when the client's error is about that. */
 export function endpointStatus(text: string): string | undefined {
-  return /\b(?:HTTP|API Error:?|status(?: code)?:?)\s*([45]\d\d)\b/i.exec(text)?.[1];
+  for (const said of ENDPOINT_ERRORS) {
+    const status = said.exec(text.trim())?.[1];
+    if (status) return status;
+  }
+  return undefined;
+}
+
+const MAX_REASON = 160;
+/**
+ * Why the endpoint refused, in its own words: for a 4xx, where the request, the
+ * key or the model is at fault and the number alone does not say which.
+ */
+export function endpointReason(text: string): string | undefined {
+  const status = endpointStatus(text);
+  if (!status?.startsWith("4")) return undefined;
+  // What follows the last time the status is given is the endpoint's; before it, the client's.
+  const given = [...text.matchAll(/\b(?:HTTP|API Error:?|status(?: code)?:?) ([45]\d\d)\b/gi)].at(-1);
+  const rest = given ? text.slice(given.index + given[0].length) : "";
+  // A long answer is cut, perhaps inside its message.
+  const quoted = /"message"\s*:\s*("(?:[^"\\]|\\.)*(?:"|$))/.exec(rest)?.[1];
+  let reason = rest;
+  if (quoted) {
+    try {
+      reason = JSON.parse(quoted) as string;
+    } catch {
+      reason = quoted.slice(1);
+    }
+  } else if (/^\W*[{[]/.test(rest)) return undefined;
+  const line = reason
+    .replace(/^[\s).:,–—-]+/, "")
+    .split("\n")[0]!
+    .replace(/, (?:url|request id): .*$/i, "")
+    .trim();
+  if (!/\p{L}/u.test(line)) return undefined;
+  const chars = Array.from(line);
+  return chars.length > MAX_REASON ? `${chars.slice(0, MAX_REASON - 1).join("")}…` : line;
 }
 
 /** The error the conversation ends on: only that one still has something to do about it. */

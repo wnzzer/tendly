@@ -6,7 +6,7 @@ import vue from "@vitejs/plugin-vue";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
 import { conversationView } from "./chat-model.ts";
-import { endpointStatus, lastFailure, retryMessage } from "./turn-failure.ts";
+import { endpointReason, endpointStatus, lastFailure, retryMessage } from "./turn-failure.ts";
 
 let server, ChatFailure, i18n;
 before(async () => {
@@ -37,6 +37,42 @@ test("the endpoint's status is read from the ways clients print it, and from not
   assert.equal(endpointStatus("unexpected status 401 Unauthorized"), "401");
   assert.equal(endpointStatus("the build used 502 files"), undefined);
   assert.equal(endpointStatus("HTTP 200"), undefined);
+  const claude = "Claude Code could not complete the turn (HTTP 401). Check the key.";
+  assert.equal(endpointStatus(claude), "401");
+  assert.equal(endpointStatus("Failed to authenticate. API Error: 401 bad key"), "401");
+  assert.equal(endpointStatus("exceeded retry limit, last status: 429 Too Many Requests"), "429");
+  assert.equal(endpointStatus("Antigravity refused: transport error (ResourceExhausted, HTTP 429): quota"), "429");
+  for (const other of [
+    "MCP server docs: HTTP 404",
+    "MCP server docs: API Error: 404",
+    "MCP client for `docs` failed to start: unexpected status 404 Not Found",
+    "Restart failed: Model list request failed (HTTP 404).",
+    "Balance endpoint returned HTTP 403",
+    "The tool said the page returned HTTP 500",
+  ])
+    assert.equal(endpointStatus(other), undefined, other);
+});
+
+test("a refused request says why in a few words; a failing endpoint, or no reason, only its status", () => {
+  const said =
+    'Claude Code could not complete the turn (HTTP 400). Check its settings. Claude Code said: API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"model \\"x\\" does not exist"}}';
+  for (const [text, reason] of [
+    [said, 'model "x" does not exist'],
+    ['API Error: 400 {"error":{"message":"at most 400 tokens"}}', "at most 400 tokens"],
+    ['API Error: 400 {"error":{"message":"the model is not', "the model is not"],
+    ['API Error: 400 {"error":"x"}', undefined],
+    ["HTTP 400: request body is too large", "request body is too large"],
+    [
+      "unexpected status 401 Unauthorized: Missing bearer, url: https://example.invalid/v1",
+      "Unauthorized: Missing bearer",
+    ],
+    ["Claude Code could not complete the turn (HTTP 404). Check the model name.", "Check the model name."],
+    ["API Error: 400", undefined],
+    ["request failed: HTTP 502 Bad Gateway", undefined],
+    ["MCP server docs: HTTP 404 not found", undefined],
+  ])
+    assert.equal(endpointReason(text), reason, text);
+  assert.equal(endpointReason(`HTTP 400: ${"x".repeat(500)}`).length, 160);
 });
 
 /** What a retry would send after these events, as the server stores them. */
@@ -116,6 +152,7 @@ test("an endpoint's error reads as a sentence with the original kept, any other 
   assert.match(html, /原文<\/summary><pre[^>]*>request failed: HTTP 502 Bad Gateway<\/pre>/);
   assert.match(html, />重试</);
   assert.match(html, />换端点</);
+  assert.match(await render({ text: "HTTP 400: body too large" }), /请求失败：端点返回 400（body too large）/);
   const plain = await render({ text: "the client went away" });
   assert.match(plain, /the client went away/);
   assert.doesNotMatch(plain, /<details|<button/);

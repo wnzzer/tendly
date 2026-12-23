@@ -3700,6 +3700,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Native client needs your input": "客户端需要你回答",
   "Endpoint {name}": "端点 {name}",
   "Request failed: the endpoint returned {status}": "请求失败：端点返回 {status}",
+  "Request failed: the endpoint returned {status} ({reason})": "请求失败：端点返回 {status}（{reason}）",
   "Have it fixed": "让它修",
   "Tell the worker what failed": "把没通过的检查告诉 worker",
   "{failed}. Please find out why, fix it and report again when it passes.":
