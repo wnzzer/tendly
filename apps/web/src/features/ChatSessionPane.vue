@@ -4149,6 +4149,7 @@ function keydown(event: KeyboardEvent) {
               :aria-label="t('Steer the running turn')"
               :title="t('Steer the running turn (Enter)')"
               :disabled="steering || composerTargetClosed"
+              @mousedown.prevent
               @click="send()"
             >
               ↪</button

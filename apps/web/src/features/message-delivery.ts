@@ -58,6 +58,7 @@ export function settleAccepted(draft: ChatDraft, messageId: string, content: str
  */
 export function settleFailed(draft: ChatDraft, messageId: string, content: string, cause: unknown) {
   if (draft.pending?.id !== messageId) return;
+  const { taken, text } = draft.pending;
   restoreSent(draft);
   if (deliveryUncertain(cause)) {
     draft.pending.state = "unknown";
@@ -65,6 +66,7 @@ export function settleFailed(draft: ChatDraft, messageId: string, content: strin
       "Delivery is uncertain. Your draft is kept; refresh the conversation before deciding what to do. It will not be sent again automatically.";
   } else {
     draft.pending = undefined;
-    if (!draft.text) draft.text = content;
+    // One taken from the composer has its files back as chips: never their wire header as text.
+    if (!draft.text) draft.text = taken === undefined ? content : text;
   }
 }

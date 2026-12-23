@@ -77,5 +77,20 @@ for (const [name, open] of [['a session', openSession], ['a super agent', openBr
     await until(async () => (await written(input)).startsWith('second'), 10000, 'the text to come back');
     assert.equal(await focused(input), false, 'the focus is not taken back');
     assert.deepEqual(await userMessages(), ['first']);
+
+    // While a turn runs, its own send button leaves the focus too, and goes away once pressed.
+    await page.unroute(/\/conversation\/(message|steer)$/);
+    await input.click();
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.type('hold');
+    await ready.waitFor();
+    await page.keyboard.press('Enter');
+    await pane.locator('.chat-stop').waitFor();
+    await page.keyboard.type('join');
+    await pane.locator('.chat-steer-send:not([disabled])').click();
+    await page.keyboard.type('after');
+    await until(async () => (await userMessages()).includes('join'), 10000, 'the steered message');
+    assert.equal(await focused(input), true, 'the steer button leaves the focus where it was');
+    assert.equal(await written(input), 'after');
   });
 }

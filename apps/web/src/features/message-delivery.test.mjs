@@ -140,3 +140,19 @@ test("an uncertain message comes back once, and only it leaves when its event ar
   assert.deepEqual(draft.references, [{ offset: 4, ref: other }]);
   assert.deepEqual(draft.attachments, []);
 });
+
+test("a refused message of files alone comes back as files, not as the header they were sent under", () => {
+  const header = "Attached file in this workspace:\n- .tendly-files/a.png";
+  const draft = taken("", { attachments: [file] });
+  settleFailed(draft, "m1", header, refused);
+  assert.equal(draft.text, "");
+  assert.deepEqual(draft.attachments, [file]);
+  assert.equal(draft.pending, undefined);
+
+  // Uncertain first, then refused when it is tried again.
+  const retried = taken("", { attachments: [file] });
+  settleFailed(retried, "m1", header, new ApiConnectionError("POST"));
+  settleFailed(retried, "m1", header, refused);
+  assert.equal(retried.text, "");
+  assert.deepEqual(retried.attachments, [file]);
+});
