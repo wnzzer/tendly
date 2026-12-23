@@ -2247,8 +2247,8 @@ onBeforeUnmount(() => {
   margin-bottom: 3px;
 }
 .profile-card.selected {
-  background: var(--teal-soft);
-  border-color: var(--teal-line);
+  background: var(--selected);
+  border-color: transparent;
 }
 .profile-card strong {
   font-size: var(--text-md);

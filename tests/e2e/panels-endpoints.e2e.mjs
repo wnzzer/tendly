@@ -59,6 +59,13 @@ test('the file panel stays closed beside a super agent until it is opened there,
   await page.goto(gateway.base);
   await focus('brain'); await shown(false, 'closed beside the super agent');
 
+  // Its menu is drawn over the tab, measured while the pane was still sliding in.
+  const menu = page.locator('[data-session-menu-pane="brain"] > summary'), slot = page.locator('#session-actions-brain');
+  await until(async () => {
+    const [a, b] = [await menu.boundingBox(), await slot.boundingBox()];
+    return a && b && Math.abs(a.y + a.height / 2 - b.y - b.height / 2) < 1;
+  }, 5000, 'the menu is level with its tab');
+
   await focus('shell'); await shown(true, 'open beside a session');
   await focus('brain'); await shown(false, 'closed again');
   await toggle.click(); await shown(true, 'opened by hand');

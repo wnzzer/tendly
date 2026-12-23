@@ -48,7 +48,7 @@ const ALL_SECTIONS = [
   { id: "usage", icon: "chart", label: "Usage" },
   { id: "system", icon: "monitor", label: "System" },
   { id: "remote", icon: "globe", label: "Remote access" },
-  { id: "machines", icon: "monitor", label: "Machines" },
+  { id: "machines", icon: "machines", label: "Machines" },
   { id: "updates", icon: "download", label: "Updates" },
 ] as const;
 /** An older server lacks some APIs, so it gets no page that would fail. */
