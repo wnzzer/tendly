@@ -73,8 +73,21 @@ test("a change names the length of time it is measured against", () => {
   assert.equal(over(16.4), "vs. previous 16h", "today so far, not all of yesterday");
   assert.equal(over(24), "vs. previous 24h");
   assert.equal(over(25), "vs. previous 25h", "a day the clocks went back");
-  assert.equal(over(6 * 24 + 0.1), "vs. previous 7 days", "seven calendar days, just begun");
-  assert.equal(over(6 * 24 + 23), "vs. previous 7 days");
+});
+
+test("days are counted on the calendar, across a clock change too", t_ => {
+  const zone = process.env.TZ;
+  t_.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  process.env.TZ = "America/New_York";
+  const between = (first, last) => comparedWith({ from: new Date(first) / 1000, to: new Date(last) / 1000 }, t);
+  // The clocks go back on 1 November 2026, and forward on 8 March.
+  assert.equal(between("2026-10-28T00:00", "2026-11-03T23:30"), "vs. previous 7 days", "with a 25 hour day");
+  assert.equal(between("2026-03-04T00:00", "2026-03-10T00:06"), "vs. previous 7 days", "with a 23 hour day");
+  assert.equal(between("2026-12-17T00:00", "2026-12-23T00:06"), "vs. previous 7 days", "just begun");
+  assert.equal(between("2026-12-17T00:00", "2026-12-24T00:00"), "vs. previous 7 days", "up to the last midnight");
 });
 
 test("a day stacks the token kinds shown, or cost or time alone", () => {

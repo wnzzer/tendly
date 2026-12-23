@@ -69,7 +69,13 @@ export function changeLabel(value?: number): string {
 export function comparedWith({ from, to }: Pick<UsageReport, "from" | "to">, t: Translate): string {
   const hours = (to - from) / 3600;
   if (hours <= 36) return t("vs. previous {count}h", { count: Math.max(1, Math.round(hours)) });
-  return t("vs. previous {count} days", { count: Math.ceil(hours / 24) });
+  // Counted on the calendar: a day the clocks change is not 24 hours long.
+  const day = (seconds: number) => {
+    const date = new Date(seconds * 1000);
+    return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  };
+  // `to` is the exclusive end, so the last day covered is the one a second before it.
+  return t("vs. previous {count} days", { count: (day(to - 1) - day(from)) / 86_400_000 + 1 });
 }
 
 export interface UsageTile {
