@@ -10,12 +10,14 @@ const log=value=>appendFileSync(process.env.TENDLY_CHAT_TEST_LOG,JSON.stringify(
 const send=message=>process.stdout.write(JSON.stringify(message)+'\n');
 const args=process.argv.slice(2);
 if(args[0]==='models'){
-  process.stdout.write('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n');
+  // `FIXTURE_AGY_PLAIN` lists first a model without depths.
+  process.stdout.write(`Fetching available models...\n${process.env.FIXTURE_AGY_PLAIN?'gemini-4-plain\tGemini 4 Plain\n':''}gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n`);
   process.exit(0);
 }
 log({event:'args',args});
 // An agy that no longer says it takes a system prompt.
 const takesPrompt=process.env.TENDLY_AGY_NO_SYSTEM_PROMPT!=='1';
+const chosen={model:'gemini-4-neon',thought_level:'high'};
 let sessions=0,asked=0,session,held;
 const waiting=new Map();
 const ask=(method,params)=>new Promise(resolve=>{const id=`agy-${++asked}`;waiting.set(id,resolve);send({jsonrpc:'2.0',id,method,params});});
@@ -24,8 +26,8 @@ const say=text=>update({sessionUpdate:'agent_message_chunk',content:{type:'text'
 const answer=(id,result)=>send({jsonrpc:'2.0',id,result});
 const usage={inputTokens:12,outputTokens:4,cachedReadTokens:30};
 const opened=()=>({sessionId:session,
-  configOptions:[{id:'model',currentValue:'gemini-4-neon',options:[{value:'gemini-4-neon',name:'Gemini 4 Neon'}]},
-    {id:'thought_level',currentValue:'high',options:[{value:'low'},{value:'high'}]},
+  configOptions:[{id:'model',currentValue:chosen.model,options:[{value:'gemini-4-neon',name:'Gemini 4 Neon'}]},
+    {id:'thought_level',currentValue:chosen.thought_level,options:[{value:'low'},{value:'high'}]},
     {id:'mode',currentValue:'default',options:[{value:'default'},{value:'accept-edits'},{value:'auto'},{value:'plan'}]}],
   models:{availableModels:[{modelId:'gemini-4-neon-high'},{modelId:'gemini-4-neon-low'}]}});
 const options=[{optionId:'allow',name:'Allow',kind:'allow_once'},{optionId:'deny',name:'Deny',kind:'reject_once'}];
@@ -72,6 +74,8 @@ createInterface({input:process.stdin}).on('line',line=>{
   else if(method==='session/resume'){session=params.sessionId;answer(id,opened());}
   // `FIXTURE_REFUSED_EFFORT` is a depth this agy turns down.
   else if(method==='session/set_config_option'&&params.configId==='thought_level'&&params.value===process.env.FIXTURE_REFUSED_EFFORT)send({jsonrpc:'2.0',id,error:{code:-32602,message:'Unsupported thought level'}});
+  // `FIXTURE_AGY_OPTIONS` is an option whose change is answered with all of them.
+  else if(method==='session/set_config_option'&&params.configId===process.env.FIXTURE_AGY_OPTIONS){chosen[params.configId]=params.value;answer(id,{configOptions:opened().configOptions});}
   else if(method==='session/set_mode'||method==='session/set_config_option')answer(id,{});
   else if(method==='session/cancel'){if(held){answer(held,{stopReason:'cancelled',usage});held=undefined;}}
   else if(method==='session/prompt'){

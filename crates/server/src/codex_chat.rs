@@ -105,6 +105,8 @@ struct Codex {
     speed: SharedSpeed,
     per_turn_speed: bool,
     listing: bool,
+    /// Requests for Codex's own configuration still to be answered.
+    reading: usize,
     awaiting_models: Option<(usize, String)>,
     models: Option<Vec<Value>>,
     default_model: Option<String>,
@@ -249,6 +251,7 @@ impl Codex {
     /// default is named: the one Codex's own configuration sets, else the
     /// model's.
     fn read_configuration(&mut self, chosen: bool) {
+        self.reading += 1;
         self.rpc(
             "config/read",
             json!({"includeLayers": true, "cwd": self.core.cwd}),
@@ -276,7 +279,10 @@ impl Codex {
     }
     /// At the default, a turn runs at what the default is for its model.
     fn settle_default(&mut self) {
+        // What the configuration says goes before the model's own, so it is
+        // waited for.
         if self.core.effort_default
+            && (self.endpoint_effort.is_some() || self.reading == 0)
             && let Some(level) = self.default_effort()
         {
             self.effort = Some(level);
@@ -401,7 +407,9 @@ impl Codex {
         let unsettled = self.core.effort_default
             && self.effort.is_none()
             && self.launch.as_ref().is_some_and(|l| l.resume.is_some());
-        if self.listing && (self.core.turns[turn].extra.fast || unsettled) {
+        if self.listing && self.core.turns[turn].extra.fast
+            || (self.listing || self.reading > 0) && unsettled
+        {
             self.awaiting_models = Some((turn, content));
             return;
         }
@@ -579,6 +587,7 @@ impl Codex {
                 }
             },
             Then::Configuration { chosen } => {
+                self.reading -= 1;
                 match result {
                     Ok(result) => self.configured_effort = configured_effort(&result),
                     Err(message) if chosen && self.default_wanted => {
@@ -588,13 +597,16 @@ impl Codex {
                     Err(_) => {}
                 }
                 // The model's own default comes with the list.
-                if self.default_wanted && !self.listing {
+                if self.default_wanted && !self.listing && self.reading == 0 {
                     self.take_default();
                 } else {
                     self.settle_default();
                 }
                 self.update_speed_support();
                 self.restate_settings();
+                if let Some((turn, content)) = self.awaiting_models.take() {
+                    self.start_turn(turn, content);
+                }
             }
             Then::ModelList => {
                 if let Ok(result) = result {
@@ -612,7 +624,8 @@ impl Codex {
                     });
                 }
                 self.listing = false;
-                if self.default_wanted {
+                // The configuration, still on its way, decides before the model.
+                if self.default_wanted && self.reading == 0 {
                     self.take_default();
                 } else {
                     self.settle_default();
@@ -780,6 +793,7 @@ fn client(core: Core<Then, Responder, TurnExtra>) -> Codex {
         speed: SharedSpeed::default(),
         per_turn_speed: false,
         listing: false,
+        reading: 0,
         awaiting_models: None,
         models: None,
         default_model: None,

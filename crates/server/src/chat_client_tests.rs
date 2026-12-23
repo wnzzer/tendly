@@ -2883,3 +2883,240 @@ async fn agy_goes_back_to_the_depth_it_starts_at() {
     .await;
     assert_eq!(last_settings(&run)["effort"], "high");
 }
+
+/// The settings changed on agy: each option and its value, in order.
+fn agy_options(run: &Run) -> Vec<(&str, &str)> {
+    frames(run, "session/set_config_option")
+        .into_iter()
+        .filter_map(|f| {
+            Some((
+                f["params"]["configId"].as_str()?,
+                f["params"]["value"].as_str()?,
+            ))
+        })
+        .collect()
+}
+const NEON: &str = "gemini-4-neon";
+
+/// Nothing says the depth is in effect before agy has taken it.
+#[tokio::test]
+async fn agy_a_depth_is_confirmed_only_by_its_own_answer() {
+    for (name, command, asked) in [
+        (
+            "agy-refused-depth",
+            json!({"type":"model","effort":"low"}),
+            &[("thought_level", "low")][..],
+        ),
+        (
+            "agy-refused-with-model",
+            json!({"type":"model","model":NEON,"effort":"low"}),
+            &[("model", NEON), ("thought_level", "low")][..],
+        ),
+    ] {
+        let run = depth_run(
+            &GEMINI,
+            name,
+            Launch {
+                env: &[("FIXTURE_REFUSED_EFFORT", "low")],
+                ..Launch::default()
+            },
+            vec![
+                Send(json!({"type":"message","id":"one","content":"hello"})),
+                Wait(|e| turn(e, "one", "completed")),
+                Send(command),
+                Wait(failed),
+                Sleep(100),
+            ],
+        )
+        .await;
+        assert_eq!(agy_options(&run), asked, "{name}");
+        assert!(!run.events.iter().any(|e| at_level(e, "low")), "{name}");
+        assert_eq!(last_settings(&run)["effort"], "high", "{name}");
+    }
+}
+
+/// The model's answer still names the depth from before.
+#[tokio::test]
+async fn agy_a_models_answer_does_not_undo_the_depth_asked_for_with_it() {
+    let run = depth_run(
+        &GEMINI,
+        "agy-model-options",
+        Launch {
+            env: &[("FIXTURE_AGY_OPTIONS", "model")],
+            ..Launch::default()
+        },
+        vec![
+            Send(json!({"type":"message","id":"one","content":"hello"})),
+            Wait(|e| turn(e, "one", "completed")),
+            Send(json!({"type":"model","model":NEON,"effort":"low"})),
+            Sleep(200),
+        ],
+    )
+    .await;
+    assert!(at_level(last_settings(&run), "low"), "{:?}", run.events);
+    // A model chosen while a depth is on its way is told that depth.
+    let run = depth_run(
+        &GEMINI,
+        "agy-depth-then-model",
+        Launch::default(),
+        vec![
+            Send(json!({"type":"message","id":"one","content":"hello"})),
+            Wait(|e| turn(e, "one", "completed")),
+            Send(json!({"type":"model","effort":"low"})),
+            Send(json!({"type":"model","model":NEON})),
+            Sleep(200),
+        ],
+    )
+    .await;
+    assert_eq!(
+        agy_options(&run).last(),
+        Some(&("thought_level", "low")),
+        "{:?}",
+        agy_options(&run)
+    );
+    assert!(at_level(last_settings(&run), "low"));
+}
+
+/// A default agy cannot name changes nothing, the model asked for included.
+#[tokio::test]
+async fn agy_a_refused_default_leaves_the_model_alone() {
+    let run = depth_run(
+        &GEMINI,
+        "agy-default-unknown",
+        Launch {
+            args: &["--model", NEON],
+            env: &[("FIXTURE_AGY_PLAIN", "1")],
+            ..Launch::default()
+        },
+        vec![
+            Wait(|e| e["type"] == "settings" && e["models"].is_array()),
+            Send(json!({"type":"model","model":"gemini-4-plain","effort":"default"})),
+            Wait(failed),
+            Send(json!({"type":"message","id":"one","content":"hello"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(agy_options(&run).first(), Some(&("model", NEON)));
+}
+
+#[tokio::test]
+async fn agy_the_launchs_model_outlives_a_list_that_names_no_depth() {
+    let run = depth_run(
+        &GEMINI,
+        "agy-launch-model",
+        Launch {
+            args: &["--model", NEON],
+            env: &[("FIXTURE_AGY_PLAIN", "1")],
+            effort_default: true,
+            ..Launch::default()
+        },
+        vec![
+            Wait(|e| e["type"] == "settings" && e["models"].is_array()),
+            Send(json!({"type":"message","id":"one","content":"hello"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(agy_options(&run), [("model", NEON)]);
+}
+
+#[tokio::test]
+async fn claude_a_refused_depth_leaves_a_session_at_the_default() {
+    let run = depth_run(
+        &CLAUDE,
+        "claude-default-kept",
+        Launch {
+            args: &["--effort", "high"],
+            env: &[("FIXTURE_REFUSED_EFFORT", "max")],
+            ..Launch::default()
+        },
+        vec![
+            default_depth(None),
+            Wait(|e| at_default(e) && e["effort"] == "medium"),
+            Send(json!({"type":"model","effort":"max"})),
+            Wait(failed),
+            WaitCount(at_default, 2),
+        ],
+    )
+    .await;
+    assert!(at_default(last_settings(&run)));
+    assert_eq!(last_settings(&run)["effort"], "medium");
+    let applied: Vec<Value> = run
+        .native
+        .iter()
+        .filter(|f| f["request"]["subtype"] == "apply_flag_settings")
+        .map(|f| f["request"]["settings"]["effortLevel"].clone())
+        .collect();
+    // The refused one does not stay behind in the client's settings.
+    assert_eq!(applied, [Value::Null, json!("max"), Value::Null]);
+}
+
+/// The model list comes first, and the configuration still decides.
+#[tokio::test]
+async fn codex_the_default_waits_for_the_configuration() {
+    const SLOW: &[(&str, &str)] = &[
+        ("FIXTURE_CODEX_EFFORT", "medium"),
+        ("FIXTURE_CODEX_LIST_DELAY", "150"),
+        ("FIXTURE_CODEX_CONFIG_DELAY", "400"),
+    ];
+    let run = depth_run(
+        &CODEX,
+        "codex-config-late",
+        Launch {
+            args: &["-c", "model_reasoning_effort=\"high\""],
+            env: SLOW,
+            ..Launch::default()
+        },
+        vec![
+            default_depth(None),
+            Wait(at_default),
+            Send(json!({"type":"message","id":"one","content":"simple"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(turn_efforts(&run), ["medium"]);
+    let shown: Vec<&Value> = run.events.iter().filter(|e| at_default(e)).collect();
+    assert!(shown.iter().all(|e| e["effort"] == "medium"), "{shown:?}");
+    // A resumed session at the default holds its first turn until it knows.
+    let run = depth_run(
+        &CODEX,
+        "codex-resume-config-late",
+        Launch {
+            resume: Some("fixture-thread"),
+            effort_default: true,
+            env: SLOW,
+            ..Launch::default()
+        },
+        vec![
+            Send(json!({"type":"message","id":"one","content":"simple"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(turn_efforts(&run), ["medium"]);
+}
+
+/// Restarted at the endpoint's default, a new model is told that level.
+#[tokio::test]
+async fn pi_a_restarted_default_keeps_the_endpoints_level_for_a_new_model() {
+    let run = depth_run(
+        &PI,
+        "pi-restart-endpoint",
+        Launch {
+            args: &["--thinking", "high"],
+            effort_default: true,
+            ..Launch::default()
+        },
+        vec![
+            Send(json!({"type":"model","model":"kunlun/zai-org/GLM-5.3"})),
+            Wait(|e| at_default(e) && e["model"] == "kunlun/zai-org/GLM-5.3"),
+            Sleep(200),
+        ],
+    )
+    .await;
+    let settings = last_settings(&run);
+    assert!(at_default(settings));
+    assert_eq!(settings["effort"], "high", "{settings}");
+}

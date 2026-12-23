@@ -135,6 +135,17 @@ fn text_of(content: Option<&Value>) -> String {
     }
 }
 
+/// The depth the launch names.
+fn launched_thinking(args: &[String]) -> Option<String> {
+    args.iter().enumerate().rev().find_map(|(at, arg)| {
+        if arg == "--thinking" {
+            args.get(at + 1).cloned()
+        } else {
+            arg.strip_prefix("--thinking=").map(str::to_owned)
+        }
+    })
+}
+
 /// What follows one of Pi's replies.
 enum Then {
     State,
@@ -245,6 +256,10 @@ impl Pi {
         };
         self.core.cwd = init.cwd.clone();
         self.core.effort_default = init.effort_default;
+        // At the default, a level at launch is the endpoint's.
+        if init.effort_default {
+            self.endpoint_effort = launched_thinking(&args);
+        }
         self.program = init.program.clone();
         self.core.initializing = true;
         let program = self.program.clone();

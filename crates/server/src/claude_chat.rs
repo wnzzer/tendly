@@ -91,6 +91,15 @@ fn control_reply(message: &Value) -> Option<(Value, Result<Value, Value>)> {
     Some((id, Ok(result)))
 }
 
+/// The depth `get_settings` says the client runs at.
+fn applied_effort(settings: Result<Value, String>) -> Option<String> {
+    settings
+        .ok()?
+        .pointer("/applied/effort")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// What follows the answer to one of this client's requests.
 enum Then {
     Initialize,
@@ -106,6 +115,10 @@ enum Then {
     Applied {
         depth: Depth,
     },
+    /// The setting from before a depth that was not applied is back.
+    Restore,
+    /// What the client runs at with it.
+    Restored,
     SetPermission {
         mode: &'static str,
     },
@@ -140,6 +153,8 @@ struct Claude {
     effort: Option<String>,
     /// Neither the session nor its endpoint sets a depth: the client's own.
     client_depth: bool,
+    /// Depth changes the client has not finished answering.
+    changing: usize,
     /// The id of the assistant message being written, as the client gave it.
     assistant_id: Option<Value>,
     /// Whether the turn has a complete assistant reply.
@@ -294,6 +309,7 @@ impl Claude {
     /// `effort` without a word and goes on at the old one (seen in 2.1.356).
     /// `null` drops the setting and the launch's `--effort` with it.
     fn set_depth(&mut self, depth: Depth) {
+        self.changing += 1;
         self.rpc(
             "apply_flag_settings",
             json!({"settings": {"effortLevel": depth.level()}}),
@@ -309,10 +325,18 @@ impl Claude {
             self.core.raw_error(&format!(
                 "Claude Code kept the thinking depth at {kept}; {asked} was not applied."
             ));
-            self.core.effort_default = false;
-            self.client_depth = false;
-            self.effort = applied;
-            return self.report();
+            // The client keeps the setting it did not honour, so the one from
+            // before is put back, unless a newer one is on its way.
+            if self.changing == 0 {
+                let before = self.effort.as_ref().filter(|_| !self.client_depth);
+                return self.rpc(
+                    "apply_flag_settings",
+                    json!({"settings": {"effortLevel": before}}),
+                    Then::Restore,
+                    false,
+                );
+            }
+            return;
         }
         self.core.effort_default = depth.is_default();
         self.client_depth = depth.level().is_none();
@@ -475,19 +499,25 @@ impl Claude {
             Then::SetDepth { depth } => match result {
                 Ok(_) => self.rpc("get_settings", json!({}), Then::Applied { depth }, true),
                 Err(message) => {
+                    self.changing -= 1;
                     self.core.raw_error(&message);
                     self.report();
                 }
             },
             // A client that cannot say is taken at its word.
             Then::Applied { depth } => {
-                let applied = result.ok().and_then(|settings| {
-                    settings
-                        .pointer("/applied/effort")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
-                self.depth_applied(depth, applied);
+                self.changing -= 1;
+                self.depth_applied(depth, applied_effort(result));
+            }
+            Then::Restore => {
+                if let Err(message) = result {
+                    self.core.raw_error(&message);
+                }
+                self.rpc("get_settings", json!({}), Then::Restored, true);
+            }
+            Then::Restored => {
+                self.effort = applied_effort(result).or(self.effort.take());
+                self.report();
             }
             Then::SetPermission { mode } => match result {
                 Ok(result) => {
@@ -522,6 +552,7 @@ fn client(core: Core<Then, Responder, ()>) -> Claude {
         model: None,
         effort: None,
         client_depth: false,
+        changing: 0,
         assistant_id: None,
         final_assistant: false,
         tools: IndexMap::new(),

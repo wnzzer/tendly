@@ -201,12 +201,16 @@ fn tendly_tools(env: &BTreeMap<String, String>) -> Vec<Value> {
 
 // --- the conversation --------------------------------------------------------
 
-/// Which setting of an open conversation was asked for, and what it was.
+/// Which setting of an open conversation was asked for, and the value.
 #[derive(Debug)]
 enum Choice {
-    Model(Option<String>),
+    Model {
+        model: String,
+        /// A depth was asked for with it, and is answered next.
+        more: bool,
+    },
     Depth {
-        before: Option<String>,
+        level: String,
         /// The level asked for is the default one.
         default: bool,
     },
@@ -276,6 +280,9 @@ struct Gemini {
     effort: Option<String>,
     /// The depth agy starts a conversation at, once it has said.
     starting_effort: Option<String>,
+    /// The depth an open conversation was last asked for and has not answered,
+    /// and whether it is the default one.
+    asked_depth: Option<(String, bool)>,
     /// The mode agy runs in, in Tendly's words.
     mode: Option<String>,
     /// Settings chosen before the conversation opened, applied as it does.
@@ -506,7 +513,7 @@ impl Gemini {
             // goes on at its last one otherwise.
             if self.core.effort_default && self.effort.is_none() {
                 self.effort = effort.clone();
-                self.pending_model = effort.is_some();
+                self.pending_model |= effort.is_some();
             }
             if self.model.is_none() {
                 self.model = Some(model);
@@ -813,41 +820,42 @@ impl Gemini {
                 .raw_error("Wait for the current turn to finish before changing the model.");
             return;
         }
-        let before = (self.model.clone(), self.effort.clone());
-        if let Some(model) = model {
-            // A depth belongs to a model: one the new model is not offered
-            // at is left to agy.
-            self.model = Some(model);
-        }
-        let default = effort
-            .as_ref()
-            .map_or(self.core.effort_default, Depth::is_default);
-        if let Some(depth) = effort {
-            // agy takes only a level it offers, never none, so its default is
-            // the one it starts a conversation at.
-            let Some(level) = depth
-                .level()
-                .map(str::to_owned)
-                .or_else(|| self.starting_effort.clone())
-            else {
-                self.core.raw_error("Antigravity has not said which thinking depth it starts at, so the default cannot be restored here. Choose a level instead.");
-                return;
-            };
-            if self.session().is_some() && option(&self.options, "thought_level").is_none() {
-                self.core
-                    .raw_error("Antigravity offers no thinking depth for this model.");
-                return;
+        // agy takes only a level it offers, never none, so its default is the
+        // one it starts a conversation at.
+        let depth = match effort {
+            Some(depth) => {
+                let default = depth.is_default();
+                let Some(level) = depth
+                    .level()
+                    .map(str::to_owned)
+                    .or_else(|| self.starting_effort.clone())
+                else {
+                    self.core.raw_error("Antigravity has not said which thinking depth it starts at, so the default cannot be restored here. Choose a level instead.");
+                    return;
+                };
+                if self.session().is_some() && option(&self.options, "thought_level").is_none() {
+                    self.core
+                        .raw_error("Antigravity offers no thinking depth for this model.");
+                    return;
+                }
+                Some((level, default))
             }
+            None => None,
+        };
+        if self.session().is_some() {
+            // An open conversation answers for itself (`Then::Setting`): what
+            // is asked for is not what it runs at before it has.
+            return self.ask_model(model, depth);
+        }
+        if model.is_some() {
+            self.model = model;
+        }
+        if let Some((level, default)) = depth {
             self.effort = Some(level);
+            self.core.effort_default = default;
         }
         self.pending_model = true;
-        if self.session().is_some() {
-            // An open conversation answers for itself (`Then::Setting`).
-            self.apply_now(before, default);
-        } else {
-            self.core.effort_default = default;
-            self.report();
-        }
+        self.report();
     }
     fn choose_permission(&mut self, mode: String) {
         if agy_mode(&mode).is_none() {
@@ -861,39 +869,47 @@ impl Gemini {
         }
         self.report();
     }
-    /// What is still to be applied, with nothing newly chosen.
-    fn settle(&mut self) {
-        let before = (self.model.clone(), self.effort.clone());
-        self.apply_now(before, self.core.effort_default);
+    /// Asks an open conversation for a model, a depth or both.
+    fn ask_model(&mut self, model: Option<String>, depth: Option<(String, bool)>) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        // A new model is told the depth the session is at, or on its way to.
+        let depth = depth.or_else(|| {
+            model.as_ref()?;
+            option(&self.options, "thought_level")?;
+            self.asked_depth
+                .clone()
+                .or_else(|| Some((self.effort.clone()?, self.core.effort_default)))
+        });
+        if let Some(model) = model {
+            self.rpc(
+                "session/set_config_option",
+                json!({"sessionId": session, "configId": "model", "value": model}),
+                Then::Setting(Choice::Model {
+                    model,
+                    more: depth.is_some(),
+                }),
+                false,
+            );
+        }
+        if let Some((level, default)) = depth {
+            self.asked_depth = Some((level.clone(), default));
+            self.rpc(
+                "session/set_config_option",
+                json!({"sessionId": session, "configId": "thought_level", "value": level}),
+                Then::Setting(Choice::Depth { level, default }),
+                false,
+            );
+        }
     }
-    /// Settings changed between turns reach an open conversation at once.
-    /// `before` is the model and depth to go back to if agy refuses.
-    fn apply_now(&mut self, before: (Option<String>, Option<String>), default: bool) {
+    /// Settings chosen while no conversation could take them, applied now.
+    fn settle(&mut self) {
         let Some(session) = self.session() else {
             return;
         };
         if std::mem::take(&mut self.pending_model) {
-            if let Some(model) = self.model.clone() {
-                self.rpc(
-                    "session/set_config_option",
-                    json!({"sessionId": session, "configId": "model", "value": model}),
-                    Then::Setting(Choice::Model(before.0)),
-                    false,
-                );
-            }
-            if let Some(effort) = self.effort.clone()
-                && option(&self.options, "thought_level").is_some()
-            {
-                self.rpc(
-                    "session/set_config_option",
-                    json!({"sessionId": session, "configId": "thought_level", "value": effort}),
-                    Then::Setting(Choice::Depth {
-                        before: before.1,
-                        default,
-                    }),
-                    false,
-                );
-            }
+            self.ask_model(self.model.clone(), None);
         }
         if std::mem::take(&mut self.pending_mode)
             && let Some(mode) = self.mode.as_deref().and_then(agy_mode)
@@ -1013,24 +1029,38 @@ impl Gemini {
                 }
                 self.continue_deferred();
             }
-            Then::Setting(choice) => match result {
-                Ok(result) => {
-                    if let Choice::Depth { default, .. } = choice {
-                        self.core.effort_default = default;
+            Then::Setting(choice) => {
+                if let Choice::Depth { level, default } = &choice
+                    && self.asked_depth.as_ref() == Some(&(level.clone(), *default))
+                {
+                    self.asked_depth = None;
+                }
+                let more = matches!(choice, Choice::Model { more: true, .. });
+                match result {
+                    Ok(result) => {
+                        match choice {
+                            Choice::Model { model, .. } => self.model = Some(model),
+                            Choice::Depth { level, default } => {
+                                self.effort = Some(level);
+                                self.core.effort_default = default;
+                            }
+                            Choice::Mode => {}
+                        }
+                        // Its own account, where it gives one, stands.
+                        self.adopt(&result);
                     }
-                    self.adopt(&result);
+                    Err(message) => {
+                        self.core.error(&message);
+                        if matches!(choice, Choice::Mode) {
+                            return;
+                        }
+                    }
+                }
+                // With a depth still to be answered, that answer reports both.
+                if !more {
                     self.report();
                 }
-                Err(message) => {
-                    self.core.error(&message);
-                    match choice {
-                        Choice::Model(before) => self.model = before,
-                        Choice::Depth { before, .. } => self.effort = before,
-                        Choice::Mode => return,
-                    }
-                    self.report();
-                }
-            },
+            }
         }
     }
 
@@ -1472,6 +1502,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             model: None,
             effort: None,
             starting_effort: None,
+            asked_depth: None,
             mode: None,
             pending_model: false,
             pending_mode: false,

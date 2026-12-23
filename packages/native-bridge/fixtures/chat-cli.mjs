@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 const codex=process.argv.includes('app-server');
 const log=value=>appendFileSync(process.env.TENDLY_CHAT_TEST_LOG,JSON.stringify(value)+'\n');
 const send=message=>process.stdout.write(JSON.stringify(message)+'\n');
+// Answers at once, or after the milliseconds a test asks for.
+const later=(delay,message)=>delay?setTimeout(()=>send(message),Number(delay)):send(message);
 const native=(method,params)=>send({method,params});
 let turn=0,thread='fixture-thread',mode='',activeTurn,requestId,started=0;
 assert.equal(process.env.TENDLY_CHAT_TEST_INHERITED,'kept');
@@ -39,12 +41,12 @@ for await(const line of createInterface({input:process.stdin})) {
     if(message.method==='initialized')continue;
     // A real app-server publishes its models and the levels each one supports.
     // The real app-server answers with `data`, and marks some entries hidden.
-    if(message.method==='model/list'){send({id:message.id,result:{data:[{id:'gpt-fixture',displayName:'Fixture',isDefault:true,defaultReasoningEffort:'low',serviceTiers:[{id:"priority",name:"Fast"}],supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]},{id:'gpt-plain'},{id:'gpt-hidden',hidden:true}],nextCursor:null}});continue;}
+    if(message.method==='model/list'){later(process.env.FIXTURE_CODEX_LIST_DELAY,{id:message.id,result:{data:[{id:'gpt-fixture',displayName:'Fixture',isDefault:true,defaultReasoningEffort:'low',serviceTiers:[{id:"priority",name:"Fast"}],supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]},{id:'gpt-plain'},{id:'gpt-hidden',hidden:true}],nextCursor:null}});continue;}
     // The launch's own flags are a layer beside the person's file, which
     // `FIXTURE_CODEX_EFFORT` stands for.
     if(message.method==='config/read'){
       const file=process.env.FIXTURE_CODEX_EFFORT;
-      send({id:message.id,result:{config:{},origins:{},layers:[{name:{type:'sessionFlags'},config:{model_reasoning_effort:'high'}},{name:{type:'user'},config:file?{model_reasoning_effort:file}:{}}]}});continue;
+      later(process.env.FIXTURE_CODEX_CONFIG_DELAY,{id:message.id,result:{config:{},origins:{},layers:[{name:{type:'sessionFlags'},config:{model_reasoning_effort:'high'}},{name:{type:'user'},config:file?{model_reasoning_effort:file}:{}}]}});continue;
     }
     // A second thread/start is a new thread, as `/clear` asks for.
     if(message.method==='thread/start'||message.method==='thread/resume'){if(message.method==='thread/start'&&++started>1)thread='fixture-thread-'+started;else thread=message.params.threadId??thread;send({id:message.id,result:{thread:{id:thread},sandbox:{type:'readOnly'}}});continue;}
