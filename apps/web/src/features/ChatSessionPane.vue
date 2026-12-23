@@ -46,6 +46,7 @@ import {
 } from "./chat-model";
 import ProviderIcon from "./ProviderIcon.vue";
 import ChatReferenceEditor from "./ChatReferenceEditor.vue";
+import { useChipFit } from "./chip-fit";
 import { composerDocument, composerMentions, type ComposerReference } from "./composer-references";
 import Icon from "./Icon.vue";
 import ContextMenu from "./ContextMenu.vue";
@@ -267,6 +268,9 @@ const viewport = ref<HTMLElement>(),
 const confirmEnd = ref(false);
 const sessionMenu = ref<HTMLDetailsElement>();
 const composerInput = ref<HTMLTextAreaElement>();
+const chipRow = ref<HTMLElement>(),
+  chipStrip = ref<HTMLElement>();
+useChipFit(chipRow, chipStrip);
 const referenceEditor = ref<InstanceType<typeof ChatReferenceEditor>>();
 const composing = ref(false);
 const {
@@ -1087,6 +1091,14 @@ const keyHint = computed(() =>
     ),
   ].join("\n"),
 );
+/** What the client says of its context when no window is known to measure it against. */
+const usageText = computed(() => {
+  const usage = view.value.usage;
+  if (usage.context_window !== undefined) return "";
+  if (usage.context_tokens !== undefined) return t("{count} context tokens", { count: usage.context_tokens });
+  if (usage.input_tokens !== undefined) return t("{count} input tokens", { count: usage.input_tokens });
+  return unreportedContext(usage) ? t("Context not reported") : "";
+});
 const ringUsage = computed(() => measuredUsage(view.value.usage, modelContext.value, props.session.provider));
 const currentModelEntry = computed(() => models.value.find(entry => entry.id === currentModel.value));
 const canPickModel = computed(
@@ -4011,7 +4023,7 @@ function keydown(event: KeyboardEvent) {
             </button>
           </div>
         </Transition>
-        <div class="chat-composer-controls">
+        <div ref="chipRow" class="chat-composer-controls">
           <input
             ref="fileInput"
             class="sr-only"
@@ -4029,7 +4041,7 @@ function keydown(event: KeyboardEvent) {
           >
             <Icon name="plus" :size="18" />
           </button>
-          <div class="chat-chip-strip">
+          <div ref="chipStrip" class="chat-chip-strip">
             <BrainTargetChip
               v-if="orchestrator && !isPreview"
               :targets="composerTargets"
@@ -4058,7 +4070,6 @@ function keydown(event: KeyboardEvent) {
               :caption="t('Endpoint profile')"
               :label="endpointName"
               :disabled="!canOpenEndpoint"
-              :title="t('Endpoint profile')"
               @opened="refreshEndpointChoices"
               ><template #mark><ProviderIcon :provider="session.provider" :size="14" /></template
               ><template #badge
@@ -4145,15 +4156,9 @@ function keydown(event: KeyboardEvent) {
               :usage="ringUsage"
               :reported="view.usage.context_window"
               :configured="modelContext?.configured?.tokens"
-            /><span v-if="view.usage.context_window === undefined && view.usage.context_tokens !== undefined">{{
-              t("{count} context tokens", { count: view.usage.context_tokens })
-            }}</span
-            ><span v-else-if="view.usage.context_window === undefined && view.usage.input_tokens !== undefined">{{
-              t("{count} input tokens", { count: view.usage.input_tokens })
-            }}</span
-            ><span v-else-if="unreportedContext(view.usage)" class="chat-usage-unknown">{{
-              t("Context not reported")
-            }}</span></span
+            /><span v-if="usageText" class="chat-usage-text" :title="usageText"
+              ><Icon name="chart" :size="14" /><span>{{ usageText }}</span></span
+            ></span
           ><template v-if="view.turn === 'running' && canQueue"
             ><button
               type="button"
@@ -5113,14 +5118,8 @@ function keydown(event: KeyboardEvent) {
   min-width: 0;
 } /* The chips themselves are ChipMenu; what stays here is only what goes
    inside their panels. */
-.chat-endpoint {
-  max-width: min(72%, 320px);
-}
 .chat-endpoint > summary > .balance-badge {
   flex-shrink: 0;
-}
-.chat-endpoint:has(.balance-badge) :deep(.chip-menu-label) {
-  min-width: 3em;
 }
 /* Wide enough for the line it holds, not for the chip it hangs from: these
    panels shrink-to-fit inside a chip barely a hundred pixels across, which is
@@ -5246,9 +5245,6 @@ function keydown(event: KeyboardEvent) {
     padding: 10px 10px max(7px, env(safe-area-inset-bottom));
     border-radius: var(--radius-lg);
   }
-  .chat-endpoint {
-    max-width: 52%;
-  }
   .chat-message :deep(.chat-markdown) {
     font-size: var(--text-base);
   }
@@ -5299,8 +5295,8 @@ function keydown(event: KeyboardEvent) {
 .chat-composer-controls > .chat-usage:has(*) ~ .chat-send {
   margin-left: 0;
 }
-.chat-usage-unknown {
-  color: var(--faint);
+.chat-usage-text {
+  display: inline-flex;
 }
 .chat-composer.is-phone .chat-usage {
   display: none;
@@ -6043,10 +6039,6 @@ function keydown(event: KeyboardEvent) {
   .chat-composer > textarea:placeholder-shown {
     field-sizing: content;
   }
-
-  .chat-endpoint {
-    max-width: 52%;
-  }
 }
 
 /* Touch targets follow the pointing device, so a phone or tablet gets 44px at
@@ -6733,8 +6725,7 @@ function keydown(event: KeyboardEvent) {
 }
 
 /* The composer's controls sit in one row that scrolls sideways when the pane
-   is too narrow for them, at any width, instead of squeezing until none is
-   readable. Their menus are fixed to the window (ChipMenu), so the row's
+   is too narrow even for their marks. Their menus are fixed to the window (ChipMenu), so the row's
    scrolling never clips them. */
 .chat-chip-strip {
   display: flex;
@@ -6754,43 +6745,58 @@ function keydown(event: KeyboardEvent) {
 .chat-chip-strip > * {
   flex: none;
 }
-/* Names give up room before the row scrolls: a shortened name still says which
-   it is, while a control cut off at the edge says nothing. */
-.chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-endpoint, .chat-model, .chat-branch, .brain-target) {
+/* Every chip says all it has to say while there is room. Where there is not,
+   useChipFit takes the steps below one at a time, so the secondary controls
+   become marks before the model or the client is shortened at all. */
+.chat-composer .chat-chip-strip > * {
+  max-width: none;
+}
+.chat-composer-controls[data-fit~="long"] .chat-chip-strip > :is(.brain-target, .chat-branch) {
+  max-width: 160px;
+}
+.chat-composer-controls[data-fit~="usage"] .chat-usage :deep(.context-ring-scale),
+.chat-composer-controls[data-fit~="usage"] .chat-usage-text > span,
+.chat-composer-controls:not([data-fit~="usage"]) .chat-usage-text > svg,
+.chat-composer-controls[data-fit~="usage"] .chat-usage > .context-ring ~ .chat-usage-text,
+.chat-composer-controls[data-fit~="ring"] .chat-usage :deep(.context-ring-text),
+.chat-composer-controls[data-fit~="ring"] .chat-endpoint :deep(.balance-badge),
+.chat-composer-controls[data-fit~="caret"] .chat-chip-strip :deep(.chip-menu-caret),
+.chat-composer-controls[data-fit~="effort"] .chat-effort :deep(:is(.chip-menu-label, .chip-menu-caret)),
+.chat-composer-controls[data-fit~="speed"] .chat-speed :deep(:is(.chip-menu-label, .chip-menu-caret)),
+.chat-composer-controls[data-fit~="permission"] .chat-permission :deep(:is(.chip-menu-label, .chip-menu-caret)),
+.chat-composer-controls[data-fit~="context"] :is(.brain-target, .chat-branch) :deep(.chip-menu-label),
+.chat-composer-controls[data-fit~="endpoint"] .chat-endpoint :deep(.chip-menu-label),
+.chat-composer-controls[data-fit~="model"] .chat-model :deep(.chip-menu-label) {
+  display: none;
+}
+.chat-composer-controls[data-fit~="caret"] .chat-chip-strip {
+  gap: 2px;
+}
+@media (pointer: fine) {
+  .chat-composer:not(.is-phone) .chat-composer-controls[data-fit~="ring"] .chat-chip-strip :deep(.chip-menu > summary) {
+    padding-inline: 5px;
+  }
+}
+/* Shortened, a name keeps about ten letters: enough to tell which it is. One
+   shorter than that keeps its own width, where the browser can say so. */
+.chat-composer-controls[data-fit~="names"] .chat-chip-strip > :is(.chat-endpoint, .chat-model) {
+  --name-room: 100px;
   flex: 0 1 auto;
-  min-width: 72px;
+  min-width: var(--name-room);
+  min-width: calc-size(max-content, min(size, var(--name-room)));
 }
-/* A model's ID is the longest and reads from its start, so it gives way first,
-   and the others only once it has nothing left to give: with a smaller factor
-   they lose a fraction of a pixel, which is enough to cut a name short. */
-.chat-composer:not(.is-phone) .chat-chip-strip > .chat-model {
-  flex-shrink: 1000000;
+.chat-composer-controls[data-fit~="names"] .chat-chip-strip > .chat-endpoint:has(.balance-badge) {
+  --name-room: 136px;
 }
-/* With little room the depth is its mark alone; its title says the level. */
-@container (max-width:640px) {
-  .chat-composer:not(.is-phone) .chat-chip-strip:has(> :nth-child(4)) > .chat-effort :deep(.chip-menu-label) {
-    display: none;
-  }
+.chat-composer.is-phone .chat-composer-controls[data-fit~="names"] .chat-chip-strip > .chat-model {
+  --name-room: 112px;
 }
-@container (max-width:420px) {
-  .chat-composer:not(.is-phone) .chat-chip-strip > .chat-effort :deep(.chip-menu-label),
-  .chat-composer:not(.is-phone) .chat-chip-strip :deep(.chip-menu-caret) {
-    display: none;
-  }
-  .chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-endpoint, .chat-model, .chat-branch, .brain-target) {
-    min-width: 56px;
-  }
-  .chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-branch, .brain-target) {
-    min-width: 62px;
-  }
+.chat-composer-controls[data-fit~="endpoint"] .chat-chip-strip > .chat-endpoint,
+.chat-composer-controls[data-fit~="model"] .chat-chip-strip > .chat-model {
+  flex: none;
+  min-width: 0;
 }
 @container (max-width:480px) {
-  .chat-chip-strip > * {
-    max-width: 150px !important;
-  }
-  .chat-chip-strip > .chat-endpoint:has(.balance-badge) {
-    max-width: 230px !important;
-  }
   .chat-composer-controls > .chat-send {
     margin-left: 0;
   }
@@ -6882,10 +6888,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer.is-phone .chat-chip-strip {
   flex: 0 1 auto;
   gap: 2px;
-  overflow: visible;
-}
-.chat-composer.is-phone .chat-chip-strip > * {
-  max-width: none !important;
 }
 /* The chips read as quiet controls in the row, not as filled pills. */
 .chat-composer.is-phone .chat-chip-strip :deep(.chip-menu > summary) {
@@ -6906,26 +6908,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer.is-phone .chat-chip-strip :deep(.chip-menu-caret) {
   width: 10px;
   height: 10px;
-}
-
-/* With speed in the phone row, keep room for the model even alongside a
-   long branch or ticket title. The compact controls keep their full cards. */
-@container (max-width: 480px) {
-  .chat-composer.is-phone
-    .chat-chip-strip:has(.chat-speed)
-    :deep(:is(.chat-branch, .brain-target, .chat-effort) > summary) {
-    width: 34px;
-    padding: 0;
-    justify-content: center;
-  }
-  .chat-composer.is-phone
-    .chat-chip-strip:has(.chat-speed)
-    :deep(:is(.chat-branch, .brain-target, .chat-effort) > summary :is(.chip-menu-caret, .chip-menu-label)) {
-    display: none;
-  }
-  .chat-composer.is-phone .chat-chip-strip:has(.chat-speed) :deep(.chat-model > summary) {
-    padding-inline: 4px;
-  }
 }
 
 /* A control's card on a phone: the pane's width, choices at thumb height. Deep,

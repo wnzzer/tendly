@@ -83,7 +83,6 @@ defineExpose({ toggle: () => menu.value?.toggle() });
     :active="value !== ''"
     :tone="unavailable ? 'danger' : undefined"
     :disabled="disabled"
-    :title="t('Send to') + ' · ' + label"
     @opened="opened"
     ><template #mark><Icon :name="iconOf(current)" :size="13" /></template>
     <div class="brain-target-body">
@@ -154,9 +153,6 @@ defineExpose({ toggle: () => menu.value?.toggle() });
 </template>
 
 <style scoped>
-.brain-target {
-  max-width: min(260px, 46cqw);
-}
 .brain-target :deep(summary) {
   border-color: var(--line);
   background: var(--surface);

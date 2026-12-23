@@ -24,6 +24,7 @@ import { useMobile } from "./mobile";
 const props = defineProps<{
   /** The chip's own text. Truncated rather than wrapped: the row is one line. */
   label: string;
+  /** Said under the caption and label; one that starts with the caption stands in their place. */
   title?: string;
   /** Marks the control as carrying a deliberate, non-default choice. */
   active?: boolean;
@@ -40,6 +41,15 @@ const props = defineProps<{
 /** Opened: a panel whose choices come from the host can fetch them fresh. */
 const emit = defineEmits<{ opened: [] }>();
 const mobile = useMobile();
+/** What the control is and what it is set to, in full: the chip may show it shortened, or as a mark alone. */
+const described = computed(() => [...new Set([props.caption, props.label])].filter(Boolean).join(" · "));
+/** A title that names the control itself, rather than adding to its caption and label. */
+const named = computed(() => (props.caption && props.title?.startsWith(props.caption) ? props.title : undefined));
+const hint = computed(() => {
+  const { title, caption } = props;
+  if (!title || title === caption) return described.value;
+  return named.value ?? (described.value ? described.value + "\n" + title : title);
+});
 const root = ref<HTMLDetailsElement>();
 const panel = ref<HTMLElement>();
 /** Measured when it opens rather than guessed at from the chip's position: how
@@ -248,7 +258,8 @@ onBeforeUnmount(() => {
     "
   >
     <summary
-      :title="title ?? label"
+      :title="hint"
+      :aria-label="caption ? (named ?? described) : undefined"
       :aria-disabled="disabled ? 'true' : undefined"
       @click="guard"
       @mouseenter="revealLabel"

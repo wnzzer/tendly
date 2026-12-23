@@ -88,7 +88,7 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
     :title="
       configurable
         ? `${t('Thinking depth')} · ${effortSetting}`
-        : t('Wait for the current turn and approvals to finish before changing this.')
+        : `${t('Thinking depth')} · ${effortSetting}\n${t('Wait for the current turn and approvals to finish before changing this.')}`
     "
     ><template #mark><Icon :name="effortVivid ? 'spark' : 'gauge'" :size="12" /></template>
     <div class="chat-effort-body">
@@ -145,9 +145,6 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   .chat-pane * {
     scroll-behavior: auto;
   }
-}
-.chat-effort {
-  max-width: 132px;
 }
 .chat-effort :deep(.chip-menu-panel) {
   padding: 13px 14px 10px;
@@ -316,9 +313,6 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
     height: 28px;
     margin: -14px 0 0 -14px;
   }
-}
-.chat-composer.is-phone .chat-effort :deep(.chip-menu-label) {
-  max-width: 4.5em;
 }
 /* Depth: the slider at full width, sized for a thumb. */
 .chat-composer.is-phone .chat-effort-body {

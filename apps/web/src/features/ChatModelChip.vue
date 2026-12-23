@@ -99,7 +99,6 @@ function pickCustomModel() {
     :label="tunable ? modelName : endpointName"
     :active="tunable && !modelDefault"
     :disabled="mobile ? !pickable && !openable : !pickable"
-    :title="pickable ? t('Model') : t('Model: {model}', { model: modelName })"
     @opened="emit('opened')"
     ><template #mark
       ><ProviderIcon v-if="mobile" :provider="session.provider" :size="13" /><Icon
@@ -191,9 +190,6 @@ function pickCustomModel() {
   .chat-pane * {
     scroll-behavior: auto;
   }
-}
-.chat-model {
-  max-width: min(34%, 170px);
 }
 .chat-model :deep(.chip-menu-panel) {
   min-width: 190px;
@@ -293,13 +289,6 @@ function pickCustomModel() {
   line-height: 1.5;
   color: var(--muted);
   white-space: normal;
-}
-.chat-composer.is-phone .chat-model {
-  min-width: 0;
-  flex: 0 1 auto;
-}
-.chat-composer.is-phone .chat-model :deep(.chip-menu-label) {
-  max-width: 30vw;
 }
 /* The model's card: find a model first, then its models, then the endpoints they come from. */
 .chat-composer.is-phone .chat-model :deep(.chip-menu-panel) {
