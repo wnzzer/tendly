@@ -3213,6 +3213,7 @@ function keydown(event: KeyboardEvent) {
               ><em v-if="quietLine(tool)" class="chat-tool-stalled">{{ quietLine(tool) }}</em
               ><Icon class="chat-tool-chevron" name="chevron" :size="14" />
             </summary>
+            <code v-if="shownTool(tool.name) !== tool.name" class="chat-tool-raw">{{ tool.name }}</code>
             <pre v-if="tool.activity" class="tool-activity">{{ tool.activity }}</pre>
             <div v-if="tool.children?.length" class="chat-tool-children">
               <details
@@ -7124,6 +7125,13 @@ function keydown(event: KeyboardEvent) {
   margin: 0;
   box-shadow: none;
   border-radius: 0;
+}
+.chat-tool-raw {
+  display: block;
+  padding: 6px 13px 0;
+  color: var(--muted);
+  font: var(--text-xs) var(--mono);
+  overflow-wrap: anywhere;
 }
 .chat-pane .chat-tool summary strong.in-words {
   font-family: var(--font-ui);

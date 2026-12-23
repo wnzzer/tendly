@@ -1538,7 +1538,7 @@ onBeforeUnmount(() => {
                   ><select v-if="effortOptions.length" v-model="form.effort">
                     <option value="">{{ t("Automatic · provider default") }}</option>
                     <option v-for="effort in effortOptions" :key="effort" :value="effort">
-                      {{ effortLabel(effort) }}
+                      {{ t(effortLabel(effort)) }}
                     </option>
                   </select></label
                 >

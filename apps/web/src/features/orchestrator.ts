@@ -4,6 +4,7 @@
  * Everything here is computed by the server or derived from what it sent;
  * nothing is read out of the brain's replies.
  */
+import { serverText } from "./server-text";
 import type { EndpointProfile, ProviderKind, Session } from "@tendly/protocol";
 import { computed, ref } from "vue";
 import { json, request } from "./api";
@@ -203,7 +204,10 @@ const RECOVERY_LABEL = {
 } as const;
 
 export function recoveryText(recovery: StallRecovery, t: (text: string, args?: Record<string, string>) => string) {
-  return t("{action}: {reason}", { action: t(RECOVERY_LABEL[recovery.action]), reason: t(recovery.reason) });
+  return t("{action}: {reason}", {
+    action: t(RECOVERY_LABEL[recovery.action]),
+    reason: serverText(recovery.reason, t).text,
+  });
 }
 
 /** Why a started ticket is held up: its worker ran out of quota, failed a turn or exited. */
@@ -1030,6 +1034,23 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   return undefined;
 }
 
+/** What a ticket needs, translated when they are the server's words; a worker's own stay as written. */
+export function attentionText(
+  ticket: Ticket,
+  need: { text: string } | undefined,
+  t: (source: string) => string,
+): string {
+  if (!need?.text) return "";
+  const server = [
+    ticket.start_error,
+    ticket.blocked,
+    ticket.stall?.reason,
+    ticket.quota_reserve?.message,
+    ticket.watchdog_warning,
+  ];
+  return server.includes(need.text) ? serverText(need.text, t).text : need.text;
+}
+
 /** A ticket's tier, or none from a server older than tiers. */
 export const ticketTier = (ticket: Pick<Ticket, "risk">): RiskTier | undefined => ticket.risk?.tier ?? undefined;
 const tierRank = (tier: RiskTier) => RISK_TIERS.indexOf(tier);
@@ -1514,10 +1535,13 @@ export function ticketBranches(ticket: Ticket, t: (source: string, values?: Reco
 }
 
 /** The line under a ticket: what needs the person, else what its worker last said. */
-export function ticketNote(ticket: Ticket): string {
-  if (ticket.start_error) return oneLine(ticket.start_error);
-  if (ticket.stall?.pending_failover) return oneLine([ticket.stall.reason, ticket.blocked].filter(Boolean).join("\n"));
-  return oneLine(ticketAttention(ticket)?.text ?? ticket.last_report?.summary);
+export function ticketNote(ticket: Ticket, t: (source: string) => string = source => source): string {
+  const said = (text: string | null | undefined) => serverText(text, t).text;
+  if (ticket.start_error) return oneLine(said(ticket.start_error));
+  if (ticket.stall?.pending_failover)
+    return oneLine([said(ticket.stall.reason), said(ticket.blocked)].filter(Boolean).join("\n"));
+  const need = ticketAttention(ticket);
+  return oneLine(need ? attentionText(ticket, need, t) : ticket.last_report?.summary);
 }
 
 export function attention(views: readonly RequirementView[]): AttentionItem[] {

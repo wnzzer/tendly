@@ -90,7 +90,7 @@ const who = (ticket: Ticket) => {
     executor.model,
     reviewDeferredText(ticket, t),
     props.after(ticket),
-    ticket.stall?.pending_failover ? ticketNote(ticket) : "",
+    ticket.stall?.pending_failover ? ticketNote(ticket, t) : "",
     requirement.value.status === "draft" && fallback
       ? t("Fallback endpoints: {endpoints}", { endpoints: fallback })
       : "",

@@ -461,7 +461,7 @@ const dirty = computed(
               >{{ t("Thinking depth")
               }}<select v-model="effort">
                 <option value="">{{ t("Automatic · provider default") }}</option>
-                <option v-for="level in effortOptions" :key="level" :value="level">{{ effortLabel(level) }}</option>
+                <option v-for="level in effortOptions" :key="level" :value="level">{{ t(effortLabel(level)) }}</option>
               </select></label
             >
           </template>

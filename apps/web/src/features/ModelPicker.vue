@@ -117,7 +117,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onOutside));
           ><code>{{ entry.id }}</code></span
         >
         <span v-if="entry.efforts?.length" class="model-picker-efforts">{{
-          entry.efforts.map(effortLabel).join(" · ")
+          entry.efforts.map(level => t(effortLabel(level))).join(" · ")
         }}</span>
       </button>
       <p v-if="!options.length">{{ t("No matching models. You can still enter a model ID.") }}</p>

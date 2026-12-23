@@ -932,7 +932,7 @@ test("what a ticket still lacks says whose turn it is, and only a failure is a f
   const hint = (...conditions) => acceptanceHint(conditions, tZh);
   assert.deepEqual(hint(met), { failed: "", rest: "" });
   assert.deepEqual(hint(met, person), { failed: "", rest: "请你确认：看过截图" });
-  assert.deepEqual(hint(failed, person), { failed: "检查失败：pnpm test", rest: "另有 1 项待你确认" });
+  assert.deepEqual(hint(failed, person), { failed: "检查失败「pnpm test」", rest: "另有 1 项待你确认" });
   assert.deepEqual(hint(review), { failed: "", rest: "还差：交叉审查" });
   assert.deepEqual(hint(review, person), { failed: "", rest: "还差：交叉审查 · 另有 1 项待你确认" });
   assert.deepEqual(hint({ ...failed, status: "running" }), { failed: "", rest: "正在检查验收：pnpm test" });

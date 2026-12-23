@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "../i18n";
+import { toolName } from "./tool-labels";
 import type { Ticket } from "./orchestrator";
 import { elapsedText, ticketRun, ticketTokensText, tokensSummary, type TicketTokens } from "./ticket-run";
 
@@ -45,7 +46,7 @@ onBeforeUnmount(() => clearInterval(timer));
 const what = computed(() => {
   switch (run.value?.kind) {
     case "working":
-      return run.value.tool ?? t("Turn in progress");
+      return run.value.tool ? toolName(run.value.tool, t) : t("Turn in progress");
     case "starting":
       return t("Worker starting");
     case "approval":

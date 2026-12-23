@@ -51,10 +51,10 @@ const effortIndex = computed(() => heldEffort.value ?? restingStop(effortStops.v
 const effortStop = computed(() =>
   heldEffort.value === undefined ? props.live : (effortStops.value[heldEffort.value] ?? ""),
 );
-const effortName = computed(() => (effortStop.value ? effortLabel(effortStop.value) : t("Thinking depth")));
+const effortName = computed(() => (effortStop.value ? t(effortLabel(effortStop.value)) : t("Thinking depth")));
 /** Inside the panel there is room to say what the chip cannot: that nothing has
  * been chosen and the client is deciding. */
-const effortSetting = computed(() => (effortStop.value ? effortLabel(effortStop.value) : t("Client default")));
+const effortSetting = computed(() => (effortStop.value ? t(effortLabel(effortStop.value)) : t("Client default")));
 const effortFill = computed(() => effortFillFor(effortStops.value, effortIndex.value));
 function dragEffort(event: Event) {
   heldEffort.value = Number((event.target as HTMLInputElement).value);

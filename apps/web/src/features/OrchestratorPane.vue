@@ -6,6 +6,7 @@
  * State stays in compact rows the conversation cannot wash away.
  */
 import { SESSION_ACTIONS } from "./session-actions-context";
+import { serverText, serverTip } from "./server-text";
 import RiskBadge from "./RiskBadge.vue";
 import RiskDialog from "./RiskDialog.vue";
 import TicketDetails from "./TicketDetails.vue";
@@ -54,6 +55,7 @@ import {
   checkTicket,
   createBrain,
   acceptanceHint,
+  attentionText,
   hasAutoChecks,
   hasFailedChecks,
   isPillAction,
@@ -978,6 +980,9 @@ const DELIVERABLE: Record<Deliverable, string> = {
 /** What a waiting item is called in one line. */
 const itemTitle = (item: AttentionItem) =>
   item.ticket ? `${item.ticket.key} ${item.ticket.title}` : item.requirement.title;
+const itemText = (item: AttentionItem) => (item.ticket ? attentionText(item.ticket, item, t) : item.text);
+/** Its text in full, and the error it sums up. */
+const itemTip = (item: AttentionItem) => [...new Set([itemText(item), item.text])].join("\n");
 /** What a queued ticket still waits on, as secondary text. */
 function afterOf(ticket: Ticket) {
   const blockers = ticket.stage === "queued" ? waitingOn(ticket, allTickets.value) : [];
@@ -994,8 +999,12 @@ const ticketTip = (ticket: Ticket) =>
     `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`,
     branchOf(ticket),
     ticketBranches(ticket, t),
-    workerAsleep(ticket) && ticket.worker_stop_reason,
-    ticket.verifier_activity === "stopped" && ticket.verifier_stop_reason,
+    // The error behind a hint that only sums it up.
+    ...[ticket.held_endpoint?.reason, ticket.start_error, ticket.stall?.reason].map(
+      reason => serverText(reason, t).original,
+    ),
+    workerAsleep(ticket) && serverTip(ticket.worker_stop_reason, t),
+    ticket.verifier_activity === "stopped" && serverTip(ticket.verifier_stop_reason, t),
   ]
     .filter(Boolean)
     .join("\n");
@@ -1019,7 +1028,7 @@ function automaticSwitchNote(ticket: Ticket) {
   const move = ticketSwitches(ticket).at(-1);
   if (!move) return "";
   const endpoint = props.profiles.find(profile => profile.id === move.endpoint_id)?.name ?? move.endpoint_id;
-  return t("Automatically switched to {endpoint}: {reason}", { endpoint, reason: move.reason });
+  return t("Automatically switched to {endpoint}: {reason}", { endpoint, reason: serverText(move.reason, t).text });
 }
 /** The row's hover. */
 function rowTip(ticket: Ticket) {
@@ -1047,7 +1056,7 @@ function cancelledNote(ticket: Ticket) {
  */
 function rowHint(ticket: Ticket) {
   if (ticket.approvals?.length) return "";
-  if (ticket.stall?.pending_failover) return ticketNote(ticket);
+  if (ticket.stall?.pending_failover) return ticketNote(ticket, t);
   if (ticket.stage === "delivered" && reviewEndable(ticket)) {
     const review = ticketReviewState(ticket, t, now.value);
     if (review && (review.kind === "failed" || review.kind === "waiting")) return review.tip;
@@ -1058,8 +1067,8 @@ function rowHint(ticket: Ticket) {
   }
   return (
     cancelledNote(ticket) ||
-    ticket.held_endpoint?.reason ||
-    oneLine(ticket.start_error || (ticket.stall?.kind === "no_progress" ? t(ticket.stall.reason) : need?.text)) ||
+    serverText(ticket.held_endpoint?.reason, t).text ||
+    oneLine(serverText(ticket.start_error, t).text || attentionText(ticket, need, t)) ||
     (ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "") ||
     automaticSwitchNote(ticket) ||
     afterOf(ticket)
@@ -1552,7 +1561,7 @@ async function setUp() {
                   >{{ workspaceLabel(item.ticket.workspace_id) }}</span
                 >
               </span>
-              <span class="att-what" :title="item.text">
+              <span class="att-what" :title="itemTip(item)">
                 <span :class="['att-state', ATTENTION[item.kind].tone]">{{
                   item.kind === "plan"
                     ? t("Plan to approve: {count} tickets", { count: Number(item.text) })
@@ -1562,12 +1571,12 @@ async function setUp() {
                           : item.kind === "stuck" && item.ticket?.stall?.kind === "exited"
                             ? "Stuck (worker exited)"
                             : item.kind === "watchdog"
-                              ? item.text
+                              ? itemText(item)
                               : ATTENTION[item.kind].label,
                       )
                 }}</span><template v-if="item.kind !== 'plan' && item.kind !== 'watchdog' && item.text">
                   ·
-                  <InlineFileText :text="oneLine(item.text)" :open-file="refFor(item.ticket)" /></template
+                  <InlineFileText :text="oneLine(itemText(item))" :open-file="refFor(item.ticket)" /></template
               ></span>
               <span class="att-actions">
                 <template v-if="item.kind === 'plan'">
