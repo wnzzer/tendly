@@ -6876,7 +6876,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer.is-phone .chat-chip-strip {
   flex: 0 1 auto;
   gap: 2px;
-  overflow: visible;
 }
 /* The chips read as quiet controls in the row, not as filled pills. */
 .chat-composer.is-phone .chat-chip-strip :deep(.chip-menu > summary) {

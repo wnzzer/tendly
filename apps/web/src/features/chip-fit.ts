@@ -37,7 +37,8 @@ export function useChipFit(row: Ref<HTMLElement | undefined>, strip: Ref<HTMLEle
   const fit = () => {
     const host = row.value,
       box = strip.value;
-    if (!host || !box?.clientWidth) return;
+    // The row's width says whether it is on screen: its neighbours can squeeze the strip itself to nothing.
+    if (!host?.clientWidth || !box) return;
     fitSteps(
       steps => (host.dataset.fit = steps),
       () => box.scrollWidth <= box.clientWidth,
