@@ -126,6 +126,8 @@ test("a pending approval is announced on the first answer, and again when its su
   const approval = { id: "ask", session_id: "worker", title: "Bash", options: [] };
   const asking = brain([{ ...ticket, approvals: [approval] }], past);
   const tracker = createTicketUpdateTracker();
+  // The page is ready first; the history beside the approval stays quiet.
+  assert.deepEqual(tracker.take([]), []);
   assert.deepEqual(
     tracker.take([asking]).map(update => update.kind),
     ["approval"],
