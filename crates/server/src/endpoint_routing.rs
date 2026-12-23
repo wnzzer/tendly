@@ -1,6 +1,10 @@
 //! Shared worker and cross-review endpoint eligibility and recent outcomes.
 
-use crate::{ApiError, AppState, db, scheduler::Settings};
+use crate::{
+    ApiError, AppState, db,
+    scheduler::Settings,
+    slots::{Due, Holder, Work},
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use std::{cmp::Reverse, collections::HashMap};
@@ -86,18 +90,32 @@ fn health(outcomes: Vec<EndpointOutcome>) -> HashMap<Uuid, Health> {
     all
 }
 
+/// What a slot is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// A review or a repair: it takes any free slot.
+    Review,
+    /// A new ticket, or one that moves: it leaves room for reviews and
+    /// repairs that are due.
+    New,
+}
+
 pub(crate) struct Pool {
     pub(crate) profiles: Vec<EndpointProfile>,
-    pub(crate) running: Vec<Ticket>,
+    /// The slots taken, reviewers and repairs included (crate::slots).
+    pub(crate) running: Vec<Holder>,
+    /// Reviews and repairs a new ticket leaves room for.
+    pub(crate) due: Vec<Due>,
     pub(crate) health: HashMap<Uuid, Health>,
 }
 
 impl Pool {
     pub(crate) async fn load(state: &AppState) -> Result<Self, ApiError> {
-        let (profiles, running, outcomes) = db(state, |store| {
+        let running = crate::slots::holders(state).await?;
+        let due = crate::slots::due(state, &running).await?;
+        let (profiles, outcomes) = db(state, |store| {
             Ok((
                 store.list_endpoint_profiles()?,
-                store.tickets_in_stage(TicketStage::Running)?,
                 store.endpoint_outcomes(
                     (Utc::now() - TimeDelta::days(1)).timestamp(),
                     Utc::now().timestamp(),
@@ -108,6 +126,7 @@ impl Pool {
         Ok(Self {
             profiles,
             running,
+            due,
             health: health(outcomes),
         })
     }
@@ -122,24 +141,80 @@ impl Pool {
                 }))
     }
 
+    /// How many of these endpoints are the profile, and how many share its
+    /// account.
+    fn matching(
+        &self,
+        profile: &EndpointProfile,
+        endpoints: impl Iterator<Item = Uuid>,
+    ) -> (usize, usize) {
+        endpoints.fold((0, 0), |(endpoint, account), id| {
+            let same_account = self
+                .profiles
+                .iter()
+                .any(|other| other.id == id && Self::same_account(profile, other));
+            (
+                endpoint + usize::from(id == profile.id),
+                account + usize::from(same_account),
+            )
+        })
+    }
+
     fn count(&self, profile: &EndpointProfile, exclude: Option<Uuid>) -> (usize, usize) {
-        self.running
+        self.matching(
+            profile,
+            self.running
+                .iter()
+                .filter(|holder| Some(holder.id) != exclude)
+                .filter_map(|holder| holder.endpoint_id),
+        )
+    }
+
+    /// Whether the total and the requirement have a slot free. What is new
+    /// also leaves one to each review and repair that is due.
+    pub(crate) fn room(
+        &self,
+        limits: &Settings,
+        requirement: Uuid,
+        start: Start,
+    ) -> Result<(), Box<Waiting>> {
+        let total = self.running.len();
+        if total >= limits.slots {
+            return Err(Waiting::slots(
+                "global_slots",
+                format!("all worker slots are busy ({total}/{})", limits.slots),
+                total,
+                limits.slots,
+            )
+            .into());
+        }
+        let used = self
+            .running
             .iter()
-            .filter_map(|ticket| {
-                (Some(ticket.id) != exclude && crate::scheduler::takes_slot(ticket))
-                    .then_some(ticket.endpoint_id)
-                    .flatten()
-            })
-            .fold((0, 0), |(endpoint, account), id| {
-                let same_account = self
-                    .profiles
-                    .iter()
-                    .any(|other| other.id == id && Self::same_account(profile, other));
-                (
-                    endpoint + usize::from(id == profile.id),
-                    account + usize::from(same_account),
-                )
-            })
+            .filter(|holder| holder.requirement_id == requirement)
+            .count();
+        let limit = limits.per_requirement.unwrap_or(limits.slots);
+        if used >= limit {
+            return Err(Waiting::slots(
+                "requirement_slots",
+                format!("the requirement's worker slots are busy ({used}/{limit})"),
+                used,
+                limit,
+            )
+            .into());
+        }
+        if start == Start::New {
+            let any = self.due.iter().filter(|due| due.wants_any()).count();
+            let here = self
+                .due
+                .iter()
+                .filter(|due| due.wants_requirement(requirement))
+                .count();
+            if total + any >= limits.slots || used + here >= limit {
+                return Err(Waiting::review_first().into());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn blocked_by_health(&self, profile: &EndpointProfile) -> Option<String> {
@@ -165,24 +240,30 @@ impl Pool {
         })
     }
 
-    fn capacity(
+    /// Whether the endpoint and its account have a slot free, counted as
+    /// [`Pool::room`] counts. `exclude` is a ticket being moved.
+    pub(crate) fn capacity(
         &self,
         profile: &EndpointProfile,
         limits: &Settings,
         exclude: Option<Uuid>,
-    ) -> Result<(), Waiting> {
+        start: Start,
+    ) -> Result<(), Box<Waiting>> {
         let (used, account_used) = self.count(profile, exclude);
-        if let Some(limit) = limits.per_endpoint.get(&profile.id)
-            && used >= *limit
+        let endpoint_limit = limits.per_endpoint.get(&profile.id).copied();
+        if let Some(limit) = endpoint_limit
+            && used >= limit
         {
             return Err(Waiting::slots(
                 "endpoint_slots",
                 format!("endpoint concurrency is full ({used}/{limit})"),
                 used,
-                *limit,
-            ));
+                limit,
+            )
+            .into());
         }
-        if let Some(limit) = account_limit(profile, limits)
+        let account_limit = account_limit(profile, limits);
+        if let Some(limit) = account_limit
             && account_used >= limit
         {
             return Err(Waiting::slots(
@@ -192,7 +273,20 @@ impl Pool {
                 ),
                 account_used,
                 limit,
-            ));
+            ).into());
+        }
+        if start == Start::New {
+            let (due, account_due) = self.matching(
+                profile,
+                self.due
+                    .iter()
+                    .flat_map(|due| due.endpoints.iter().copied()),
+            );
+            if endpoint_limit.is_some_and(|limit| used + due >= limit)
+                || account_limit.is_some_and(|limit| account_used + account_due >= limit)
+            {
+                return Err(Waiting::review_first().into());
+            }
         }
         Ok(())
     }
@@ -209,6 +303,13 @@ impl Pool {
                     id: profile.id,
                     name: &profile.name,
                     running,
+                    reviewing: self
+                        .running
+                        .iter()
+                        .filter(|holder| {
+                            holder.work == Work::Review && holder.endpoint_id == Some(profile.id)
+                        })
+                        .count(),
                     soft_limit: endpoint_limit(profile, settings),
                     account_running: profile.native_config.is_some().then_some(account_running),
                     account_limit: account_limit(profile, settings),
@@ -227,6 +328,8 @@ pub(crate) struct EndpointLoad<'a> {
     id: Uuid,
     name: &'a str,
     running: usize,
+    /// Of `running`, reviewers.
+    reviewing: usize,
     soft_limit: usize,
     account_running: Option<usize>,
     account_limit: Option<usize>,
@@ -326,7 +429,8 @@ pub(crate) async fn eligibility(
 #[derive(Clone, Serialize, Debug, PartialEq)]
 pub struct Waiting {
     /// `endpoint_slots`, `account_slots`, `global_slots`, `requirement_slots`, `native_chat_slots`,
-    /// `switch_slot` or `quota_reserve`.
+    /// `switch_slot`, `review_first` (the free slots go to reviews and
+    /// repairs that are due) or `quota_reserve`.
     pub kind: &'static str,
     /// The endpoint it waits on, when it waits on one.
     pub endpoint: Option<String>,
@@ -336,6 +440,9 @@ pub struct Waiting {
     pub reason: String,
     /// Place in the line of waiting tickets, from 1; set by the scheduler pass.
     pub position: Option<usize>,
+    /// Every endpoint a waiting review could use and found full.
+    #[serde(skip)]
+    pub endpoints: Vec<Uuid>,
 }
 
 impl Waiting {
@@ -347,6 +454,7 @@ impl Waiting {
             limit: None,
             reason,
             position: None,
+            endpoints: Vec::new(),
         }
     }
 
@@ -358,7 +466,14 @@ impl Waiting {
         }
     }
 
-    fn on(mut self, endpoint: &str) -> Self {
+    fn review_first() -> Self {
+        Self::new(
+            "review_first",
+            "free slots go to waiting reviews and repairs first".into(),
+        )
+    }
+
+    pub(crate) fn on(mut self, endpoint: &str) -> Self {
         self.endpoint = Some(endpoint.to_owned());
         self.reason = format!("{endpoint}: {}", self.reason);
         self
@@ -486,8 +601,8 @@ pub(crate) async fn select(
         let model = (Some(id) == ticket.endpoint_id)
             .then_some(ticket.model.as_deref())
             .flatten();
-        let unmet = match pool.capacity(profile, limits, Some(ticket.id)) {
-            Err(wait) => Some(Unmet::Waiting(wait)),
+        let unmet = match pool.capacity(profile, limits, Some(ticket.id), Start::New) {
+            Err(wait) => Some(Unmet::Waiting(*wait)),
             Ok(()) => unmet(state, pool, profile, limits, model, true).await?,
         };
         if let Some(unmet) = unmet {

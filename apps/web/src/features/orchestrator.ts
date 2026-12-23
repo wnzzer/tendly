@@ -269,6 +269,7 @@ export interface Waiting {
     | "requirement_slots"
     | "native_chat_slots"
     | "switch_slot"
+    | "review_first"
     | "quota_reserve";
   endpoint?: string | null;
   used?: number | null;
@@ -280,6 +281,10 @@ export interface Waiting {
 }
 
 type Translate = (source: string, values?: Record<string, string>) => string;
+
+/** What a ticket in review waits for: its review, or the repair after one, queues for a slot like a new ticket does. */
+export const reviewWaiting = (ticket: Pick<Ticket, "stage" | "waiting_for">) =>
+  ticket.stage === "review" || ticket.stage === "delivered" ? (ticket.waiting_for ?? undefined) : undefined;
 
 /** What a queued ticket waits for, in a sentence: "Waiting for a free slot on claude code max (3/3)". */
 export function waitingText(waiting: Waiting, t: Translate): string {
@@ -298,6 +303,8 @@ export function waitingText(waiting: Waiting, t: Translate): string {
       return t("Waiting for a free client process slot") + count;
     case "switch_slot":
       return t("Waiting for a worker slot to switch endpoints");
+    case "review_first":
+      return t("Free slots go to waiting reviews and repairs first");
     case "quota_reserve":
       return t("Waiting for {endpoint} quota to reset", { endpoint });
   }
@@ -650,35 +657,51 @@ export interface SchedulerSettings {
    * run at once. The same count a refused start names. Never sent back. */
   native_chats?: NativeChats;
   /** Read-only: the slots taken now across every super agent, as the
-   * scheduler counts them, and of those how many run on each endpoint. */
-  slots_in_use?: { total: number; by_endpoint: Record<string, number>; tickets?: SlotHolder[] };
+   * scheduler counts them, how many of them are reviews and repairs, and how
+   * many run on each endpoint. */
+  slots_in_use?: {
+    total: number;
+    reviews?: number;
+    repairs?: number;
+    by_endpoint: Record<string, number>;
+    tickets?: SlotHolder[];
+  };
   endpoint_load?: EndpointLoad[];
 }
-/** A ticket whose worker holds a slot, as the scheduler counts it (any super agent's). */
+/** A worker or reviewer that holds a slot, by its ticket, as the scheduler counts it (any super agent's). */
 export interface SlotHolder {
   id: string;
   key: string;
   title: string;
   requirement_id: string;
+  /** The endpoint it works on: a reviewer's own. */
   endpoint_id: string | null;
+  /** Absent from a server that counts workers only. */
+  work?: "worker" | "review" | "repair";
 }
+/** What a holder does, when that is not simply its ticket's work. */
+export const SLOT_WORK_TEXT = { worker: "", review: "reviewing", repair: "repairing or answering" } as const;
 /** Why a worker that is in a turn holds no slot. */
 export type SlotlessReason = "review" | "stalled" | "finished";
 /** What the panel's hover and slots' panel say for each reason. */
 export const SLOTLESS_REASON_TEXT: Record<SlotlessReason, string> = {
-  review: "in review, repairing or answering",
+  review: "in review",
   stalled: "held up",
   finished: "work handed over",
 };
 /**
- * Workers in a turn that hold no slot, and why. Slots count only running
- * tickets that are not held up (`scheduler::takes_slot`): a ticket in review
- * keeps its worker -- it repairs what a review blocked, or answers the brain
- * -- without holding a slot, and so do held-up and finished ones. Without
- * this the line reads "2 working" beside "1/8" and looks wrong.
+ * Workers in a turn that hold no slot, and why. The server names the holders
+ * (crates/server/src/slots.rs): a worker that just handed its ticket over is
+ * still finishing its turn without one, and so are held-up and finished ones.
+ * Without this the line reads "2 working" beside "1/8" and looks wrong.
  */
-export function workingWithoutSlot(tickets: readonly Ticket[]): { ticket: Ticket; reason: SlotlessReason }[] {
+export function workingWithoutSlot(
+  tickets: readonly Ticket[],
+  holders: readonly SlotHolder[] = [],
+): { ticket: Ticket; reason: SlotlessReason }[] {
+  const held = new Set(holders.filter(holder => holder.work !== "review").map(holder => holder.id));
   return tickets.flatMap(ticket => {
+    if (held.has(ticket.id)) return [];
     if (!ticket.session_id || ticket.activity !== "working" || ticket.stage === "cancelled") return [];
     const reason: SlotlessReason | null =
       ticket.stage === "review"
@@ -695,6 +718,8 @@ export interface EndpointLoad {
   id: string;
   name: string;
   running: number;
+  /** Of `running`, reviewers. */
+  reviewing?: number;
   soft_limit: number;
   account_running: number | null;
   account_limit: number | null;

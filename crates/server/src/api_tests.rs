@@ -20,6 +20,7 @@ mod profile_tests;
 mod pty_tests;
 mod restart_tests;
 mod session_tests;
+mod slot_tests;
 mod task_tests;
 mod verifier_tests;
 mod workflow_tests;
@@ -106,6 +107,7 @@ impl Fixture {
             endpoint_health: Default::default(),
             reserve_notices: Default::default(),
             brain_notices: Default::default(),
+            slots: Default::default(),
             security: security::Security::for_test(address, token),
             tailnet: crate::tailscale::Tailnet::disabled(),
             peers: crate::peers::Peers::new(&path.join("state")),

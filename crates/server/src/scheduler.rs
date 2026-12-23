@@ -3,12 +3,14 @@
 //! free, moves a ticket to review when its worker reports it ready, and
 //! hands the brain its workers' reports in batches, when it is idle.
 //!
-//! Slots limit worker sessions running at once, not tickets: a requirement
-//! may have any number, and the rest wait their turn. Sessions the person
-//! starts are not counted, so handed-out work never stands in their way.
+//! Slots limit the workers and reviewers working at once (crate::slots), not
+//! tickets: a requirement may have any number, and the rest wait their turn.
+//! Reviews and repairs come before new tickets. Sessions the person starts
+//! are not counted, so handed-out work never stands in their way.
 
-use crate::endpoint_routing::{self, Pool, Waiting};
+use crate::endpoint_routing::{self, Pool, Start, Waiting};
 use crate::orchestrator::CHANGES;
+use crate::slots::{Holder, Work};
 use crate::{ApiError, AppState, db};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -69,7 +71,8 @@ fn default_review_max_duration_secs() -> u64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Worker sessions running at once, across every requirement.
+    /// Workers and reviewers working at once, across every requirement
+    /// (crate::slots).
     pub slots: usize,
     /// At most this many of them for one requirement; none means `slots`.
     #[serde(default)]
@@ -415,7 +418,12 @@ fn hold(ticket: TicketId, wait: Option<Waiting>, blocked: String) {
     }
 }
 
-fn release(ticket: TicketId) {
+/// A review or a repair waits for a slot: a place in the queue, not a failure.
+pub(crate) fn wait_for_slot(ticket: TicketId, wait: Waiting) {
+    hold(ticket, Some(wait), String::new());
+}
+
+pub(crate) fn release(ticket: TicketId) {
     blocked_map(|all| all.remove(&ticket));
     waiting_map(|all| all.remove(&ticket));
 }
@@ -505,6 +513,11 @@ pub async fn pass(state: &AppState) -> Duration {
             error.message
         );
     }
+    // Before anything new starts: reviews and repairs finish work that is
+    // nearly done, so a free slot goes to them first.
+    if let Err(error) = crate::verifier::retry_reviews(state).await {
+        tracing::warn!("scheduler could not retry reviews: {}", error.message);
+    }
     if let Err(error) = rebalance(state).await {
         tracing::warn!("scheduler could not rebalance workers: {}", error.message);
     }
@@ -517,17 +530,13 @@ pub async fn pass(state: &AppState) -> Duration {
     if let Err(error) = start_ready(state).await {
         tracing::warn!("scheduler could not start tickets: {}", error.message);
     }
-    let next = match deliver(state).await {
+    match deliver(state).await {
         Ok(next) => next,
         Err(error) => {
             tracing::warn!("scheduler could not deliver reports: {}", error.message);
             PERIOD
         }
-    };
-    if let Err(error) = crate::verifier::retry_reviews(state).await {
-        tracing::warn!("scheduler could not retry reviews: {}", error.message);
     }
-    next
 }
 
 async fn start_ready(state: &AppState) -> Result<(), ApiError> {
@@ -556,32 +565,8 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
                 loaded = Some(Pool::load(state).await?);
             }
             let pool = loaded.as_ref().expect("pool loaded");
-            let (total, by_requirement) = slots(&pool.running, id);
-            if total >= limits.slots {
-                line.wait(
-                    ticket.id,
-                    Waiting::slots(
-                        "global_slots",
-                        format!("all worker slots are busy ({total}/{})", limits.slots),
-                        total,
-                        limits.slots,
-                    ),
-                );
-                continue;
-            }
-            let per_requirement = limits.per_requirement.unwrap_or(limits.slots);
-            if by_requirement >= per_requirement {
-                line.wait(
-                    ticket.id,
-                    Waiting::slots(
-                        "requirement_slots",
-                        format!(
-                            "the requirement's worker slots are busy ({by_requirement}/{per_requirement})"
-                        ),
-                        by_requirement,
-                        per_requirement,
-                    ),
-                );
+            if let Err(wait) = pool.room(&limits, id, Start::New) {
+                line.wait(ticket.id, *wait);
                 continue;
             }
             if failed(|all| {
@@ -593,8 +578,28 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
             let selected =
                 endpoint_routing::select(state, ticket, &limits, pool, &preferred, None).await?;
             if let Some(profile) = selected.profile {
+                // A review may have taken the slot while the endpoint was chosen.
+                let admission = state.slots.admission().await;
+                let pool = loaded.insert(Pool::load(state).await?);
+                if let Err(wait) = pool.room(&limits, id, Start::New) {
+                    line.wait(ticket.id, *wait);
+                    continue;
+                }
+                if let Err(wait) = pool.capacity(&profile, &limits, Some(ticket.id), Start::New) {
+                    line.wait(ticket.id, wait.on(&profile.name));
+                    continue;
+                }
                 release(ticket.id);
-                if start(state, &requirement, ticket, &profile, selected.reason).await? {
+                if start(
+                    state,
+                    &requirement,
+                    ticket,
+                    &profile,
+                    selected.reason,
+                    admission,
+                )
+                .await?
+                {
                     loaded = None;
                 }
             } else if let Some(wait) = selected.waiting {
@@ -617,24 +622,6 @@ impl Line {
         wait.position = Some(self.0);
         hold(ticket, Some(wait), String::new());
     }
-}
-
-/// Whether a ticket holds a worker slot: its worker runs and is not held up.
-/// A ticket in review does not, even while its worker repairs what a review
-/// blocked or answers the brain; nor does the brain, a reviewer or a session
-/// the person started. The one rule the scheduler and the panel count by.
-pub(crate) fn takes_slot(ticket: &Ticket) -> bool {
-    ticket.stage == TicketStage::Running && ticket.stall.is_none()
-}
-
-fn slots(running: &[Ticket], requirement: uuid::Uuid) -> (usize, usize) {
-    let active = running.iter().filter(|ticket| takes_slot(ticket));
-    (
-        active.clone().count(),
-        active
-            .filter(|ticket| ticket.requirement_id == requirement)
-            .count(),
-    )
 }
 
 pub(crate) const AUTO_SWITCH_LIMIT: usize = 3;
@@ -707,11 +694,14 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
             };
             warning
         };
+        // A held-up ticket has no slot: it takes one for the switch.
+        let mut reservation = None;
         let profile = if pending.is_some() {
+            let _admission = state.slots.admission().await;
             let pool = Pool::load(state).await?;
-            let (total, by_requirement) = slots(&pool.running, ticket.requirement_id);
-            if total >= limits.slots
-                || by_requirement >= limits.per_requirement.unwrap_or(limits.slots)
+            if pool
+                .room(&limits, ticket.requirement_id, Start::New)
+                .is_err()
             {
                 let wait = Waiting::new(
                     "switch_slot",
@@ -739,6 +729,11 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
                     crate::stall::publish_blocked(state, ticket, &selected.reason).await?;
                 }
             }
+            reservation = selected.profile.as_ref().map(|profile| {
+                state
+                    .slots
+                    .reserve(Holder::new(ticket, Work::Worker, Some(profile.id)))
+            });
             selected.profile
         } else {
             next_worker_endpoint(state, ticket, &limits, ticket.endpoint_id).await?
@@ -778,6 +773,7 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
             continue;
         }
         release(ticket.id);
+        drop(reservation);
     }
     Ok(())
 }
@@ -790,13 +786,15 @@ pub fn endpoint_held(ticket: &Ticket) -> Option<crate::stall::Hold> {
 /// Start one ticket's worker. True when it claimed the ticket and tried to
 /// launch it, started or not: what is running or which endpoint is healthy
 /// may have changed. False when it left the ticket as it was (no longer
-/// queued, dispatch paused, or a dependency not yet delivered).
+/// queued, dispatch paused, or a dependency not yet delivered). `admission`
+/// is let go once the claim is saved: from then on the ticket itself counts.
 async fn start(
     state: &AppState,
     requirement: &Requirement,
     before: &Ticket,
     profile: &tendly_domain::EndpointProfile,
     switch_reason: String,
+    admission: tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<bool, ApiError> {
     let id = before.id;
     let dependencies = before.depends_on.clone();
@@ -849,6 +847,7 @@ async fn start(
         db(state, move |store| store.update_ticket(&claimed)).await?;
         ticket
     };
+    drop(admission);
     let (started, blocked) = if ticket.session_id.is_some() {
         (
             crate::orchestrator::resume_restart(state, &ticket).await,
@@ -1365,6 +1364,7 @@ pub(crate) async fn ready_transition(
     ticket.stage = TicketStage::Review;
     ticket.updated_at = Utc::now();
     let id = ticket.id;
+    state.slots.handing_over(id);
     db(state, move |store| store.update_ticket(&ticket)).await?;
     Ok(Some(id))
 }
@@ -1381,6 +1381,7 @@ pub async fn reported(
     if let Some(ticket_id) = ready_ticket {
         crate::orchestrator::evaluate_ticket(state, ticket_id, true).await?;
         crate::verifier::review(state, ticket_id).await;
+        state.slots.handed_over(ticket_id);
     }
     wake();
     Ok(())

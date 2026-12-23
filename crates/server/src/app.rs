@@ -24,6 +24,8 @@ pub(super) struct AppState {
     pub(super) endpoint_health: endpoint_health::Health,
     pub(super) reserve_notices: crate::quota_reserve::Notices,
     pub(super) brain_notices: crate::scheduler::BrainNotices,
+    /// Slots about to be used, and the lock they are given out under.
+    pub(super) slots: crate::slots::Slots,
     pub(super) accounts: accounts::AccountManager,
     pub(super) security: security::Security,
     /// Publishing to a tailnet (`tailscale.rs`).

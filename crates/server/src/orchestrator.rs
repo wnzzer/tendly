@@ -1148,13 +1148,15 @@ fn ticket_view(
         .then(|| crate::scheduler::blocked(ticket.id))
         .flatten()
     );
-    // Queued only for a resource (a free slot, quota to come back): a queue
-    // state, not a failure. Never part of `blocked`, `start_error` or the
+    // Queued only for a resource (a free slot, quota to come back), or in
+    // review with the review or repair waiting for a slot: a queue state, not
+    // a failure. Never part of `blocked`, `start_error` or the
     // person's list.
     view["waiting_for"] = json!(
         (ticket.stage == TicketStage::Queued || ticket.stall.is_some())
             .then(|| crate::scheduler::waiting_for(ticket.id))
             .flatten()
+            .or_else(|| crate::slots::waiting(&ticket))
     );
     view["base_error"] = json!(
         (ticket.stage == TicketStage::Queued)
@@ -5477,39 +5479,11 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
         .map_err(ApiError::internal)?;
     view["native_chats"] = json!(crate::conversations::chat_load(&state));
     view["native_chats"]["idle_stop"] = json!(crate::idle_stop::summary(&state).await);
-    view["slots_in_use"] = slots_in_use(&state).await?;
+    // One count for both, the one the scheduler decides by.
     let pool = crate::endpoint_routing::Pool::load(&state).await?;
     view["endpoint_load"] = json!(pool.telemetry(&crate::scheduler::settings(&state)));
+    view["slots_in_use"] = json!(crate::slots::InUse::new(pool.running, true));
     Ok(Json(view))
-}
-
-/// The slots taken now, across every super agent, counted as the scheduler
-/// counts them (`scheduler::takes_slot`): running tickets that are not held
-/// up, how many run on each endpoint, and which tickets they are, so the
-/// panel can name them beside workers that work without holding one.
-async fn slots_in_use(state: &AppState) -> Result<Value, ApiError> {
-    let running = db(state, |store| store.tickets_in_stage(TicketStage::Running)).await?;
-    let mut by_endpoint = serde_json::Map::new();
-    let mut tickets = Vec::new();
-    for ticket in running
-        .iter()
-        .filter(|ticket| crate::scheduler::takes_slot(ticket))
-    {
-        if let Some(endpoint) = ticket.endpoint_id {
-            let count = by_endpoint
-                .entry(endpoint.to_string())
-                .or_insert_with(|| json!(0));
-            *count = json!(count.as_u64().unwrap_or(0) + 1);
-        }
-        tickets.push(json!({
-            "id": ticket.id,
-            "key": ticket.key,
-            "title": ticket.title,
-            "requirement_id": ticket.requirement_id,
-            "endpoint_id": ticket.endpoint_id,
-        }));
-    }
-    Ok(json!({ "total": tickets.len(), "by_endpoint": by_endpoint, "tickets": tickets }))
 }
 
 async fn put_settings(

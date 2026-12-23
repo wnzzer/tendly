@@ -1048,6 +1048,10 @@ test("a full endpoint or slot is a place in the queue, not a failure", () => {
     "Waiting for a free worker slot (4/4)",
   );
   assert.equal(
+    waitingText({ kind: "review_first", reason: "" }, t),
+    "Free slots go to waiting reviews and repairs first",
+  );
+  assert.equal(
     waitingText({ kind: "quota_reserve", endpoint: "codex", reason: "" }, t),
     "Waiting for codex quota to reset",
   );

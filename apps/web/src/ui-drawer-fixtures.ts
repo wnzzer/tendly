@@ -792,9 +792,12 @@ const slotHolders = requirements
     title: item.title,
     requirement_id: item.requirement_id,
     endpoint_id: item.endpoint_id,
+    work: "worker",
   }));
 const slotsInUse = {
   total: slotHolders.length,
+  reviews: 0,
+  repairs: 0,
   by_endpoint: slotHolders.reduce<Record<string, number>>((all, item) => {
     if (item.endpoint_id) all[item.endpoint_id] = (all[item.endpoint_id] ?? 0) + 1;
     return all;

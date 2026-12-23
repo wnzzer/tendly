@@ -11,6 +11,7 @@ import {
   nativeChatsWarningText,
   schedulerReady,
   schedulerSettings,
+  SLOT_WORK_TEXT,
   SLOTLESS_REASON_TEXT,
   workingWithoutSlot,
   type Ticket,
@@ -88,6 +89,7 @@ const slots = computed(() => {
   const markers = Math.min(limit, 8);
   return {
     used,
+    reviews: schedulerReady.value ? (settings.slots_in_use?.reviews ?? 0) : 0,
     limit,
     full: used !== undefined && used >= limit,
     paused: !!settings.paused,
@@ -103,7 +105,7 @@ const slots = computed(() => {
  * beside "1/8" is then read, not guessed at.
  */
 const holders = computed(() => (schedulerReady.value ? schedulerSettings.value.slots_in_use?.tickets : undefined));
-const slotless = computed(() => workingWithoutSlot(props.tickets));
+const slotless = computed(() => workingWithoutSlot(props.tickets, holders.value));
 const slotlessById = computed(() => new Map(slotless.value.map(entry => [entry.ticket.id, entry.reason])));
 const slotlessLine = computed(() =>
   slotless.value.length
@@ -131,12 +133,20 @@ const nativeTitle = computed(() =>
 const slotTitle = computed(() =>
   [
     `${t("Slots")} ${slots.value.used ?? "—"}/${slots.value.limit}`,
+    slots.value.reviews ? t("{count} of them reviews", { count: String(slots.value.reviews) }) : "",
     holders.value?.length
-      ? t("Holding a slot: {keys}", { keys: holders.value.map(holder => holder.key).join(t(", ")) })
+      ? t("Holding a slot: {keys}", {
+          keys: holders.value
+            .map(holder => {
+              const work = SLOT_WORK_TEXT[holder.work ?? "worker"];
+              return work ? t("{key} ({reason})", { key: holder.key, reason: t(work) }) : holder.key;
+            })
+            .join(t(", ")),
+        })
       : "",
     slotlessLine.value,
-    t("Worker sessions running at once; your own sessions do not count"),
-    t("Super agents, reviewers and workers of tickets in review hold no slot"),
+    t("Workers and reviewers working at once; your own sessions do not count"),
+    t("Super agents hold no slot; nor does a worker or reviewer that is idle or waits for you"),
     slots.value.full ? t("All slots are taken: queued tickets wait for one") : "",
     slots.value.paused ? t("Dispatch paused") : "",
   ]

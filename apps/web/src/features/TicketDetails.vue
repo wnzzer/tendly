@@ -28,6 +28,7 @@ import {
   ticketSwitches,
   ticketStatus,
   ticketStatusText,
+  reviewWaiting,
   waitingText,
   type ProgressNote,
   type Ticket,
@@ -183,12 +184,14 @@ const notes = computed(() => {
   const ticket = props.ticket;
   const need = ticketAttention(ticket);
   const reserve = ticket.quota_reserve;
+  const slotWait = reviewWaiting(ticket);
   const server = (text: string | null | undefined) => serverText(text, t);
   const plain = (text: string) => ({ text, original: undefined });
   const own = need ? attentionText(ticket, need, t) : "";
   const said: { text: string; original?: string }[] = [
     server(ticket.start_error),
     plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : ""),
+    plain(slotWait ? waitingText(slotWait, t) : ""),
     server(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
     server(ticket.stall?.pending_failover ? ticket.blocked : ""),
     need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)

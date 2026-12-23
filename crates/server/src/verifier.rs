@@ -11,7 +11,9 @@
 //! another client and can fall back to another endpoint on the same client.
 
 use crate::agent::{Caller, text, tool};
+use crate::endpoint_routing::{Pool, Start, Waiting};
 use crate::orchestrator::CHANGES;
+use crate::slots::{Holder, Work};
 use crate::{ApiError, AppState, db};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
@@ -35,6 +37,7 @@ const ISSUE_LIMIT: usize = 2_000;
 /// condition: a verdict on code that changed meanwhile is refused.
 mod repair;
 pub(crate) use repair::{preserve_after_delivery, worker_reported};
+pub(crate) use repair::{repair_due, repair_message};
 
 static SNAPSHOTS: Mutex<Option<HashMap<(TicketId, usize), u64>>> = Mutex::new(None);
 
@@ -1001,6 +1004,36 @@ fn waiting_for_reviewer(condition: &Acceptance) -> bool {
             .is_none_or(|at| Utc::now() - at >= REVIEW_RETRY_DELAY)
 }
 
+/// A review asked for, or due another try, that no reviewer has yet.
+pub(crate) fn review_due(ticket: &Ticket) -> bool {
+    reviewing(ticket)
+        && !ticket.acceptance.iter().any(is_running_review)
+        && ticket
+            .acceptance
+            .iter()
+            .any(|c| requested_review(c) || waiting_for_reviewer(c))
+}
+
+/// Whether a ticket just handed over will ask for a review.
+pub(crate) fn review_undecided(ticket: &Ticket) -> bool {
+    reviewing(ticket)
+        && ticket.acceptance.iter().any(needs_review)
+        && !ticket.acceptance.iter().any(is_running_review)
+}
+
+/// The reviewer of the round under way, if there is one.
+pub(crate) async fn active_reviewer(state: &AppState, ticket: &Ticket) -> Option<SessionId> {
+    if !reviewing(ticket) {
+        return None;
+    }
+    let running = ticket.acceptance.iter().find(|c| is_running_review(c))?;
+    match running.review_retry.as_ref().and_then(|retry| retry.round) {
+        Some(round) => Some(round.reviewer),
+        // Older running reviews have no round.
+        None => session_of(state, ticket, AgentRole::Reviewer).await,
+    }
+}
+
 fn legacy_skipped(condition: &Acceptance) -> bool {
     condition.check == AcceptanceCheck::Review
         && !condition.manual
@@ -1583,10 +1616,14 @@ async fn dispatch_review(
         Ok(worker) => worker,
         Err(reason) => return unavailable(state, &ticket, &indices, reason).await,
     };
-    let pool = match crate::endpoint_routing::Pool::load(state).await {
+    let pool = match Pool::load(state).await {
         Ok(pool) => pool,
         Err(error) => return unavailable(state, &ticket, &indices, error.message).await,
     };
+    let settings = crate::scheduler::settings(state);
+    if let Err(wait) = pool.room(&settings, ticket.requirement_id, Start::Review) {
+        return wait_for_slot(state, &ticket, &indices, *wait).await;
+    }
     let mut profiles: Vec<_> = pool
         .profiles
         .iter()
@@ -1613,7 +1650,8 @@ async fn dispatch_review(
     };
     let mut reasons = Vec::new();
     let mut failures = Vec::new();
-    let settings = crate::scheduler::settings(state);
+    // The first endpoint that is only full, and with it every other such one.
+    let mut full: Option<Waiting> = None;
     let round = Uuid::new_v4();
     let mut prepared_job = None;
     let mut active_head = None;
@@ -1651,6 +1689,10 @@ async fn dispatch_review(
         if let Err(reason) = review_endpoint_eligible(state, profile, &settings, &pool, true).await
         {
             reasons.push(format!("{label}: {reason}"));
+            continue;
+        }
+        if let Err(wait) = pool.capacity(profile, &settings, None, Start::Review) {
+            endpoint_full(&mut full, &mut reasons, profile, *wait);
             continue;
         }
         let (job, effort) = match &prepared_job {
@@ -1697,6 +1739,23 @@ async fn dispatch_review(
                         .is_some_and(|effort| matches!(effort, "high" | "xhigh" | "max"))
                 })
         });
+        // Count again under the lock and hold the slot until the round is
+        // recorded: another start may have taken it meanwhile.
+        let _reservation = {
+            let _admission = state.slots.admission().await;
+            let now = Pool::load(state).await?;
+            if let Err(wait) = now.room(&settings, ticket.requirement_id, Start::Review) {
+                full = Some(*wait);
+                break;
+            }
+            if let Err(wait) = now.capacity(profile, &settings, None, Start::Review) {
+                endpoint_full(&mut full, &mut reasons, profile, *wait);
+                continue;
+            }
+            state
+                .slots
+                .reserve(Holder::new(&ticket, Work::Review, Some(profile.id)))
+        };
         let at = Utc::now();
         let result = if let Some(session) = reuse {
             // Unlike launch, sending to a running session has no endpoint check.
@@ -1804,14 +1863,20 @@ async fn dispatch_review(
             }
         }
     }
-    if reasons.is_empty() {
-        reasons.push("no agent endpoint profiles are configured".into());
-    }
     snapshots(|all| {
         for index in &indices {
             all.remove(&(ticket_id, *index));
         }
     });
+    // An endpoint that failed just now is recorded first; the next try waits.
+    if failures.is_empty()
+        && let Some(wait) = full
+    {
+        return wait_for_slot(state, &ticket, &indices, wait).await;
+    }
+    if reasons.is_empty() {
+        reasons.push("no agent endpoint profiles are configured".into());
+    }
     record_review(
         state,
         &ticket,
@@ -1824,6 +1889,60 @@ async fn dispatch_review(
         },
     )
     .await
+}
+
+fn endpoint_full(
+    full: &mut Option<Waiting>,
+    reasons: &mut Vec<String>,
+    profile: &EndpointProfile,
+    wait: Waiting,
+) {
+    let wait = wait.on(&profile.name);
+    reasons.push(wait.reason.clone());
+    full.get_or_insert(wait).endpoints.push(profile.id);
+}
+
+/// Every slot the review could use is taken: it stays asked for, and each
+/// scheduler pass tries again. Not a failure: no retry is counted and nobody
+/// is told.
+async fn wait_for_slot(
+    state: &AppState,
+    ticket: &Ticket,
+    indices: &[usize],
+    wait: Waiting,
+) -> Result<(), ApiError> {
+    let id = ticket.id;
+    {
+        let _change = CHANGES.lock().await;
+        let mut current = crate::orchestrator::ticket_record(state, id).await?;
+        let mut changed = false;
+        for &index in indices {
+            let Some(condition) = current.acceptance.get_mut(index).filter(|condition| {
+                needs_review(condition) && condition.id == ticket.acceptance[index].id
+            }) else {
+                continue;
+            };
+            // An earlier "unavailable" no longer says why it waits.
+            if condition
+                .output
+                .as_deref()
+                .is_some_and(|output| output.starts_with(REVIEW_UNAVAILABLE))
+            {
+                condition.output = None;
+                changed = true;
+            }
+            let retry = condition.review_retry.get_or_insert_default();
+            if !retry.requested && !retry.paused && retry.ended.is_none() {
+                retry.requested = true;
+                changed = true;
+            }
+        }
+        if changed {
+            crate::orchestrator::save_ticket(state, current).await?;
+        }
+    }
+    crate::scheduler::wait_for_slot(id, wait);
+    Ok(())
 }
 
 fn review_label(profile: &EndpointProfile) -> String {
@@ -1878,6 +1997,8 @@ async fn record_review(
     outcome: ReviewOutcome,
 ) -> Result<(), ApiError> {
     let ticket_id = ticket.id;
+    // Started, or held up by something other than a slot.
+    crate::scheduler::release(ticket_id);
     let alternatives = if matches!(outcome, ReviewOutcome::Waiting { .. })
         && (!failures.is_empty()
             || indices.iter().any(|&index| {

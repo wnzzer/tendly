@@ -11,6 +11,8 @@ for await (const line of createInterface({input:process.stdin})) {
     if(said.includes('SIMULATE_STALL_BEFORE_TURN')) continue;
     emit({type:'turn',id:turn,status:'running'});
     heldReview=said.startsWith('Review ticket ') && said.includes('SIMULATE_REVIEW_HOLD');
+    // A reviewer that stays in its turn until it is interrupted.
+    if(said.startsWith('Review ticket ') && said.includes('SIMULATE_REVIEW_BUSY')) continue;
     if(said.includes('SIMULATE_QUOTA')) {emit({type:'message',id:'answer-'+turn,role:'assistant',text:'⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h51m26s.',delta:false});emit({type:'turn',id:turn,status:'completed'});}
     else if(said.includes('SIMULATE_FAIL')) {emit({type:'error',message:'The model crashed'});emit({type:'turn',id:turn,status:'failed'});}
     else if(said.includes('SIMULATE_EXIT')) {emit({type:'turn',id:turn,status:'interrupted'});process.exit(3);}

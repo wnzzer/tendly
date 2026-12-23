@@ -34,6 +34,7 @@ impl Fixture {
             endpoint_health: Default::default(),
             model_catalog: crate::model_catalog::catalog_cache(),
             brain_notices: Default::default(),
+            slots: Default::default(),
             security: crate::security::Security::for_test("127.0.0.1:8787".parse().unwrap(), None),
             tailnet: crate::tailscale::Tailnet::disabled(),
             peers: crate::peers::Peers::default(),

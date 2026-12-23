@@ -13,6 +13,7 @@ import {
   nativeChatsWarningText,
   schedulerReady,
   schedulerSettings,
+  SLOT_WORK_TEXT,
   SLOTLESS_REASON_TEXT,
   workingWithoutSlot,
   type Ticket,
@@ -40,11 +41,12 @@ const { t } = useI18n();
 const slots = computed(() => {
   const settings = schedulerSettings.value;
   const used = schedulerReady.value ? settings.slots_in_use?.total : undefined;
-  return { full: used !== undefined && used >= settings.slots, paused: !!settings.paused };
+  const reviews = schedulerReady.value ? (settings.slots_in_use?.reviews ?? 0) : 0;
+  return { reviews, full: used !== undefined && used >= settings.slots, paused: !!settings.paused };
 });
 /** Who holds the slots now (any super agent's), and this panel's workers in a turn that hold none. */
 const holders = computed(() => (schedulerReady.value ? (schedulerSettings.value.slots_in_use?.tickets ?? []) : []));
-const slotless = computed(() => workingWithoutSlot(props.tickets ?? []));
+const slotless = computed(() => workingWithoutSlot(props.tickets ?? [], holders.value));
 const endpointName = (id: string) => props.profiles?.find(profile => profile.id === id)?.name ?? id.slice(0, 8);
 /** Each endpoint with a limit of its own, and how many of its workers run now. */
 const endpoints = computed(() => {
@@ -92,11 +94,15 @@ const idleStop = computed(() => {
       <span class="pop-label">{{ t("Running at once") }}</span>
       <SlotStepper />
     </div>
-    <p class="pop-note">{{ t("Worker sessions running at once; your own sessions do not count") }}</p>
+    <p class="pop-note">{{ t("Workers and reviewers working at once; your own sessions do not count") }}</p>
+    <p v-if="slots.reviews" class="pop-note" data-reviews>
+      {{ t("{count} of them reviews", { count: String(slots.reviews) }) }}
+    </p>
     <ul v-if="holders.length || slotless.length" class="holder-list" :aria-label="t('Holding a slot')" data-holders>
-      <li v-for="holder in holders" :key="holder.id" :title="holder.title">
+      <li v-for="holder in holders" :key="`${holder.id} ${holder.work}`" :title="holder.title">
         <b>{{ holder.key }}</b>
         <span class="holder-title">{{ holder.title }}</span>
+        <small v-if="SLOT_WORK_TEXT[holder.work ?? 'worker']">{{ t(SLOT_WORK_TEXT[holder.work ?? "worker"]) }}</small>
         <small v-if="holder.endpoint_id">{{ endpointName(holder.endpoint_id) }}</small>
       </li>
       <li v-for="{ ticket, reason } in slotless" :key="ticket.id" class="slotless" :title="ticket.title" data-slotless>
@@ -105,7 +111,9 @@ const idleStop = computed(() => {
         <small>{{ t("no slot") }} · {{ t(SLOTLESS_REASON_TEXT[reason]) }}</small>
       </li>
     </ul>
-    <p class="pop-note">{{ t("Super agents, reviewers and workers of tickets in review hold no slot") }}</p>
+    <p class="pop-note">
+      {{ t("Super agents hold no slot; nor does a worker or reviewer that is idle or waits for you") }}
+    </p>
     <p v-if="slots.paused" class="pop-note">{{ t("Dispatch paused") }}</p>
     <p v-else-if="slots.full" class="pop-note warn">{{ t("All slots are taken: queued tickets wait for one") }}</p>
     <template v-if="endpoints.length">

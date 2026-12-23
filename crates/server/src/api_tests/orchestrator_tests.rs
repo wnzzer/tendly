@@ -1032,8 +1032,8 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
         1,
         "{settings}"
     );
-    // Its worker keeps working once the ticket is in review (repairing what a
-    // review blocked, answering the brain), but holds no slot: the scheduler
+    // Once the ticket is in review its worker holds a slot only while it
+    // repairs or answers (slot_tests); this one is idle, and the scheduler
     // and the panel both leave it out.
     let b_id: Uuid = b["id"].as_str().unwrap().parse().unwrap();
     let running_b = f.state.store.ticket(b_id).unwrap().unwrap();
@@ -7087,12 +7087,21 @@ async fn account_slots_count_other_profiles_of_the_same_sign_in_only_when_config
     // Model two profiles sharing one sign-in without creating duplicate native imports.
     let mut alias = pool.profiles.iter().find(|p| p.id == id).unwrap().clone();
     alias.id = Uuid::new_v4();
-    for endpoint in [id, id, alias.id] {
+    // A reviewer on the account counts like a worker.
+    for (endpoint, work) in [
+        (id, crate::slots::Work::Worker),
+        (id, crate::slots::Work::Review),
+        (alias.id, crate::slots::Work::Worker),
+    ] {
         let mut running = queued.clone();
         running.id = Uuid::new_v4();
         running.stage = TicketStage::Running;
         running.endpoint_id = Some(endpoint);
-        pool.running.push(running);
+        pool.running.push(crate::slots::Holder::new(
+            &running,
+            work,
+            running.endpoint_id,
+        ));
     }
     pool.profiles.push(alias);
     let settings = crate::scheduler::settings(&f.state);

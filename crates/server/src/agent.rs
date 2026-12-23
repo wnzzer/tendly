@@ -752,6 +752,7 @@ async fn status(state: &AppState, caller: Caller, arguments: &Value) -> Result<V
             "account_soft_limit": settings.account_soft_limit,
             "native_chat_limit": settings.native_chat_limit,
             "quota_reserve_percent": settings.quota_reserve_percent,
+            "slots_in_use": crate::slots::InUse::new(crate::slots::holders(state).await?, false),
         });
     }
     Ok(result)

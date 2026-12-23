@@ -11,7 +11,7 @@ const REAL_FAILURE: &str = "echo 'assertion failed: left == right' >&2; exit 3";
 #[cfg(windows)]
 const REAL_FAILURE: &str = "[Console]::Error.WriteLine('assertion failed: left == right'); exit 3";
 
-async fn claude_profile(f: &Fixture) -> Uuid {
+pub(super) async fn claude_profile(f: &Fixture) -> Uuid {
     let (status, profile) = call(
         f.app(),
         "POST",
@@ -605,7 +605,7 @@ async fn unavailable_review_waits_and_retries_when_a_slot_opens() {
     f.state.chats.shutdown().await;
 }
 
-async fn wait_reviewer_idle(f: &Fixture, reviewer: Uuid) {
+pub(super) async fn wait_reviewer_idle(f: &Fixture, reviewer: Uuid) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !f.state.chats.get(reviewer).is_some_and(|chat| chat.idle()) {
             tokio::time::sleep(Duration::from_millis(10)).await;

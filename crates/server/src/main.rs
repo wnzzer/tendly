@@ -78,6 +78,7 @@ mod sensors;
 mod service;
 mod session_routes;
 mod settings;
+mod slots;
 mod stall;
 mod tailscale;
 mod tasks;
@@ -406,6 +407,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         endpoint_health: Default::default(),
         reserve_notices: Default::default(),
         brain_notices: Default::default(),
+        slots: Default::default(),
         state_dir,
         roots,
         host_grants: host_grants::HostGrants::default(),

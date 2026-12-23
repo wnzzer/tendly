@@ -263,3 +263,16 @@ test("a row's state word stands down whenever its review badge says running, fai
   const failed = ticketReviewState(ticket("delivered", { acceptance: [review({ status: "failed" })] }), tEn, now);
   if (failed) assert.equal(reviewHidesRowWord(failed), failed.kind !== "passed");
 });
+
+test("a review or repair that queues for a slot says so and is no failure", () => {
+  const waiting_for = { kind: "endpoint_slots", endpoint: "Claude", used: 1, limit: 1, reason: "" };
+  const waiting = condition => ticket("review", { waiting_for, acceptance: [condition] });
+  const queued = waiting(review({ review_retry: { requested: true } }));
+  const state = ticketReviewState(queued, tEn, now);
+  assert.equal(state?.kind, "waiting");
+  assert.equal(state?.label, "Review queued for a slot");
+  assert.match(state?.tip ?? "", /Waiting for a free slot on Claude \(1\/1\)/);
+  assert.equal(ticketReviewState(queued, tZh, now)?.label, "复审等槽位");
+  const blocked = waiting(review({ status: "failed", review_retry: { rounds: [] } }));
+  assert.equal(ticketReviewState(blocked, tEn, now)?.label, "Repair queued for a slot");
+});

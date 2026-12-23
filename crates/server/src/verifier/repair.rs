@@ -41,6 +41,64 @@ pub(super) fn repairing(ticket: &Ticket) -> bool {
         && control(ticket).is_none_or(|retry| retry.repair_stopped.is_none())
 }
 
+/// The repair message on its way to the worker or being worked on.
+pub(crate) fn repair_message(ticket: &Ticket) -> Option<Uuid> {
+    (ticket.stage == TicketStage::Review)
+        .then(|| control(ticket)?.repair_message)
+        .flatten()
+}
+
+/// Blockers that automatic repair has yet to send to the worker.
+pub(crate) fn repair_due(ticket: &Ticket) -> bool {
+    ticket.stage == TicketStage::Review
+        && repairing(ticket)
+        && repair_message(ticket).is_none()
+        && ticket.deliverable == Deliverable::Code
+        && control(ticket).map_or(0, |retry| retry.repair_attempts) < ticket.tier().repair_limit()
+        && !review_open(ticket)
+}
+
+/// A review that runs or is still to run comes before any repair.
+fn review_open(ticket: &Ticket) -> bool {
+    ticket.acceptance.iter().any(|c| {
+        is_running_review(c)
+            || requested_review(c)
+            || (needs_review(c) && c.status == AcceptanceStatus::Pending)
+    })
+}
+
+/// Why the worker cannot begin its repair yet, if every slot it could use is
+/// taken. One that is already in a turn has its slot.
+async fn no_slot(state: &AppState, ticket: &Ticket) -> Result<Option<Waiting>, ApiError> {
+    let pool = Pool::load(state).await?;
+    if pool
+        .running
+        .iter()
+        .any(|holder| holder.id == ticket.id && holder.work == Work::Repair)
+    {
+        return Ok(None);
+    }
+    let limits = crate::scheduler::settings(state);
+    if let Err(wait) = pool.room(&limits, ticket.requirement_id, Start::Review) {
+        return Ok(Some(*wait));
+    }
+    let Some(profile) = pool
+        .profiles
+        .iter()
+        .find(|profile| Some(profile.id) == ticket.endpoint_id)
+    else {
+        return Ok(None);
+    };
+    Ok(pool
+        .capacity(profile, &limits, None, Start::Review)
+        .err()
+        .map(|wait| {
+            let mut wait = wait.on(&profile.name);
+            wait.endpoints.push(profile.id);
+            wait
+        }))
+}
+
 fn summaries(ticket: &Ticket) -> String {
     ticket
         .acceptance
@@ -165,6 +223,8 @@ async fn escalate(state: &AppState, mut ticket: Ticket, reason: String) -> Resul
 }
 
 pub(super) async fn reconcile(state: &AppState, id: TicketId) -> Result<(), ApiError> {
+    // Held until the message is queued: from then on the repair counts.
+    let _admission = state.slots.admission().await;
     let _change = CHANGES.lock().await;
     let mut ticket = crate::orchestrator::ticket_record(state, id).await?;
     if ticket.stage != TicketStage::Review {
@@ -173,11 +233,7 @@ pub(super) async fn reconcile(state: &AppState, id: TicketId) -> Result<(), ApiE
     let issues = blockers(&ticket);
     if issues.is_empty()
         || control(&ticket).is_some_and(|retry| retry.repair_stopped.is_some())
-        || ticket.acceptance.iter().any(|c| {
-            is_running_review(c)
-                || requested_review(c)
-                || (needs_review(c) && c.status == AcceptanceStatus::Pending)
-        })
+        || review_open(&ticket)
     {
         return Ok(());
     }
@@ -233,6 +289,12 @@ pub(super) async fn reconcile(state: &AppState, id: TicketId) -> Result<(), ApiE
         )
         .await;
     }
+    // Like a review, a repair queues for a slot; no attempt is spent on it.
+    if let Some(wait) = no_slot(state, &ticket).await? {
+        crate::scheduler::wait_for_slot(id, wait);
+        return Ok(());
+    }
+    crate::scheduler::release(id);
     let job = repair_job(&ticket, &issues);
     let message = Uuid::new_v4();
     let retry = control_mut(&mut ticket);

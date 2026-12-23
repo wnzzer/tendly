@@ -320,7 +320,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
       <div class="preference-row">
         <span>
           <strong>{{ t("Concurrent workers") }}</strong>
-          <small>{{ t("Reducing the limit lets running workers finish.") }}</small>
+          <small>{{ t("Reviews count too. Reducing the limit lets running work finish.") }}</small>
         </span>
         <SlotStepper />
       </div>

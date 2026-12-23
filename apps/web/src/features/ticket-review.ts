@@ -6,6 +6,8 @@ import {
   reviewEndable,
   reviewFailure,
   reviewFailureReason,
+  reviewWaiting,
+  waitingText,
   type Acceptance,
   type Ticket,
   type Verdict,
@@ -62,13 +64,20 @@ function clip(text: string, limit = 200): string {
 function classifyCondition(
   ticket: Pick<
     Ticket,
-    "stage" | "activity" | "verifier_activity" | "verifier_stop_reason" | "reviewer" | "review_report_confirmed"
+    | "stage"
+    | "waiting_for"
+    | "activity"
+    | "verifier_activity"
+    | "verifier_stop_reason"
+    | "reviewer"
+    | "review_report_confirmed"
   >,
   condition: Acceptance,
   t: Translate,
   now: number,
 ): TicketReviewState | undefined {
   const retry = condition.review_retry;
+  const slotWait = reviewWaiting(ticket);
   const postDelivery = ticket.stage === "delivered" && !!retry?.post_delivery;
 
   // 1. Running review (before delivery, or post-delivery).
@@ -100,6 +109,16 @@ function classifyCondition(
       .filter(Boolean)
       .join(" · ");
     return { kind: "running", badgeKind: "review", live, label, tip, postDelivery };
+  }
+
+  // Queued for a slot: neither a failure nor a missing endpoint.
+  if (slotWait && condition.kind === "review" && (!condition.met || postDelivery)) {
+    const tip = [postDelivery ? t("Delivered") : "", waitingText(slotWait, t)].filter(Boolean).join(" · ");
+    const label =
+      condition.status === "failed" && !retry?.requested
+        ? t("Repair queued for a slot")
+        : t("Review queued for a slot");
+    return { kind: "waiting", badgeKind: "waiting", live: false, label, tip, postDelivery };
   }
 
   // 2. Open / unmet review (or post-delivery retry/failure).
