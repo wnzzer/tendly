@@ -2462,7 +2462,7 @@ async fn wait_told(f: &Fixture, brain: Uuid, words: &str) {
     .unwrap_or_else(|_| panic!("the brain is told {words:?}"));
 }
 
-async fn wait_for_worker_idle(f: &Fixture, worker: Uuid) {
+pub(super) async fn wait_for_worker_idle(f: &Fixture, worker: Uuid) {
     // The terminal event is persisted before the runtime becomes idle.
     tokio::time::timeout(Duration::from_secs(5), async {
         while crate::agent_sessions::activity(&f.state, worker) != "idle" {
@@ -2473,7 +2473,7 @@ async fn wait_for_worker_idle(f: &Fixture, worker: Uuid) {
     .unwrap_or_else(|_| panic!("worker {worker} becomes idle"));
 }
 
-async fn wait_for_message_delivery(f: &Fixture, message: Uuid) {
+pub(super) async fn wait_for_message_delivery(f: &Fixture, message: Uuid) {
     let reference = tendly_domain::Ref::uuid(tendly_domain::RefKind::Message, message);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -4746,7 +4746,7 @@ pub(super) async fn set_paused(f: &Fixture, paused: bool) {
         .unwrap();
 }
 
-async fn stop_idle(f: &Fixture, id: Uuid) {
+pub(super) async fn stop_idle(f: &Fixture, id: Uuid) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while crate::conversations::stop_if_idle(&f.state, id)
             .await

@@ -645,7 +645,14 @@ function pillHint(ticket: Ticket) {
 const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
 type Place = "drawer" | "att" | "req" | "details";
 /** Where a row opened its one line to answer, nudge or move a ticket, if one is open. */
-const inline = ref<{ place: Place; ticketId: string; kind: "swap" | "message" | "answer"; parked?: boolean }>();
+const inline = ref<{
+  place: Place;
+  ticketId: string;
+  kind: "swap" | "message" | "answer";
+  parked?: boolean;
+  /** The stopped worker the parked reply is to be taken over from. */
+  stopped?: string;
+}>();
 const inlineError = ref("");
 /** The line a ticket's details opened goes with them. */
 watch(ticketDetailId, () => {
@@ -787,7 +794,13 @@ async function sendInline(ticket: Ticket, text: string, place?: Place) {
     if (step.error) inlineError.value = step.error;
     else if (step.skip) inlineError.value = t("It has no running worker to tell");
     else if (step.parked) {
-      inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true };
+      inline.value = {
+        place: targetPlace,
+        ticketId: ticket.id,
+        kind: targetKind,
+        parked: true,
+        stopped: ticket.session_id ?? undefined,
+      };
       inlineError.value = t(
         "The worker session is no longer running; your reply was parked and has not been delivered yet.",
       );
@@ -802,11 +815,12 @@ async function sendInline(ticket: Ticket, text: string, place?: Place) {
 }
 /** Park the reply if not sent yet, then restart the ticket so the new worker receives it. */
 async function restartAndDeliverInline(ticket: Ticket, text?: string, place?: Place) {
+  if (busy.value) return;
   busy.value = `restart:${ticket.id}`;
   inlineError.value = "";
   const targetPlace = place ?? inline.value?.place ?? "drawer";
   const targetKind = inline.value?.kind === "message" ? "message" : "answer";
-  let parkedNow = inline.value?.parked ?? false;
+  const stopped = inline.value?.stopped ?? ticket.session_id ?? undefined;
   try {
     if (text !== undefined) {
       const [step] = await runBatch(batchPlan("send", [ticket]), text);
@@ -818,16 +832,23 @@ async function restartAndDeliverInline(ticket: Ticket, text?: string, place?: Pl
         inlineError.value = t("It has no running worker to tell");
         return;
       }
-      if (step.parked) parkedNow = true;
+      // A worker is there after all and has it: nothing to restart.
+      if (!step.parked) {
+        inline.value = undefined;
+        if (step.queued) showBatchOutcome([step]);
+        await refresh();
+        return;
+      }
     }
-    await restartTicket(ticket.id);
+    await restartTicket(ticket.id, undefined, stopped);
     inline.value = undefined;
     await refresh();
   } catch (error) {
-    if (parkedNow) {
-      inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true };
-    }
-    inlineError.value = errorMessage(error);
+    // Only a kept message gets this far, so it stays there to try again.
+    inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true, stopped };
+    inlineError.value = t("The worker was not restarted; your message is kept. {reason}", {
+      reason: serverTip(errorMessage(error), t),
+    });
   } finally {
     busy.value = "";
   }

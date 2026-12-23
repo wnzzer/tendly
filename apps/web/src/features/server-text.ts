@@ -7,10 +7,24 @@ const HAN = /[\u3400-\u9fff]/;
 /** A sentence in English, not a name, a model ID or a path on its own. */
 const isEnglish = (text: string) => !HAN.test(text) && /[A-Za-z]{2,}\S*\s+\S*[A-Za-z]/.test(text);
 
+/** The server's refusal of an endpoint, which names it and why. */
+const ENDPOINT_REFUSED =
+  "Endpoint {endpoint} cannot be used: {reason}. Choose another endpoint, or fix it in Settings → Endpoint profiles.";
+const REFUSED =
+  /^Endpoint (.+?) cannot be used: (.+)\. Choose another endpoint, or fix it in Settings → Endpoint profiles\.$/;
+
 /** The part after the server's own "…：" is what a client said, so it is looked up on its own. */
 function line(text: string, t: Translate): { text: string; unknown: boolean } {
   const known = t(text);
   if (known !== text) return { text: known, unknown: false };
+  const refused = REFUSED.exec(text);
+  if (refused && t(ENDPOINT_REFUSED) !== ENDPOINT_REFUSED) {
+    const reason = line(refused[2]!, t);
+    const said = t(ENDPOINT_REFUSED)
+      .replace("{endpoint}", () => refused[1]!)
+      .replace("{reason}", () => reason.text);
+    return { text: said, unknown: reason.unknown };
+  }
   const at = text.indexOf("：");
   if (at >= 0) {
     const said = line(text.slice(at + 1).trim(), t);

@@ -3192,6 +3192,18 @@ export const zhCN: Readonly<Record<string, string>> = {
     "当前 worker 会话已不在，重启后会将你的回复送达新 worker。",
   "The worker session is no longer running; your reply was parked and has not been delivered yet.":
     "当前 worker 会话已不在，你的回复已暂存但尚未送达。",
+  "The worker was not restarted; your message is kept. {reason}": "worker 没有重启，消息已保留。{reason}",
+  "The ticket is waiting for acceptance; only the person sends it back to a stopped worker.":
+    "工单在等验收，只有你能把它退回给已停止的 worker。",
+  "The ticket's worker is still running; send it a message instead of restarting it.":
+    "工单的 worker 还在运行，直接给它发消息即可，不用重启。",
+  "The ticket is not started yet or is queued; there is no worker to restart.":
+    "工单还没开工或正在排队，没有可重启的 worker。",
+  "The ticket is already delivered or cancelled; its worker is not restarted.": "工单已交付或已取消，不再重启 worker。",
+  "The ticket changed while restarting": "重启期间工单有变化，请再试一次。",
+  "Endpoint {endpoint} cannot be used: {reason}. Choose another endpoint, or fix it in Settings → Endpoint profiles.":
+    "端点 {endpoint} 不可用：{reason}。请换一个端点，或到「设置 → 端点配置」里修复。",
+  "That ticket is being restarted already": "这张工单正在重启，请稍等。",
   Queued: "排队",
   Running: "运行",
   "In review": "待验收",

@@ -16,6 +16,25 @@ test("a fixed sentence is translated, alone or after the server's own words", ()
   });
 });
 
+test("the reasons a ticket is not restarted are said in the page's language", () => {
+  assert.deepEqual(
+    serverText(
+      "Endpoint Spare cannot be used: The model catalog rejected its credentials or account. Choose another endpoint, or fix it in Settings → Endpoint profiles.",
+      zh,
+    ),
+    { text: "端点 Spare 不可用：模型目录拒绝了此端点的凭证或账号。请换一个端点，或到「设置 → 端点配置」里修复。" },
+  );
+  for (const reason of [
+    "The ticket is waiting for acceptance; only the person sends it back to a stopped worker.",
+    "The ticket's worker is still running; send it a message instead of restarting it.",
+    "The ticket is not started yet or is queued; there is no worker to restart.",
+    "The ticket is already delivered or cancelled; its worker is not restarted.",
+    "The ticket changed while restarting",
+    "That ticket is being restarted already",
+  ])
+    assert.match(serverText(reason, zh).text, /工单/);
+});
+
 test("an unknown English error becomes a summary that keeps the original", () => {
   const source = "备用端点 回合失败：request failed: HTTP 502 Bad Gateway";
   assert.deepEqual(serverText(source, zh), { text: `备用端点 回合失败：${zh(UNKNOWN_ERROR)}`, original: source });
