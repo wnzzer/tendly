@@ -64,10 +64,10 @@ function open(event: Event, ticketId: string) {
         v-if="!compact && view.requirement.status === 'draft'"
         type="button"
         class="small-button primary"
-        :disabled="chat?.busy.value === `approve:${view.requirement.id}`"
+        :disabled="!!chat?.pendingLabel?.(view.requirement.id)"
         @click="chat?.approve(view.requirement.id)"
       >
-        {{ t("Approve start") }}
+        {{ t(chat?.pendingLabel?.(view.requirement.id) ?? "Approve start") }}
       </button>
     </div>
     <ul class="plan-rows">

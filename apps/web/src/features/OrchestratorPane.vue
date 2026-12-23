@@ -125,6 +125,7 @@ import {
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { withMentionAction } from "./brain-mentions";
 import { reuseUnchanged } from "./ledger-views";
+import { createLedgerActions, PENDING_LABEL, type PendingKind } from "./ledger-actions";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
 import EndpointPicker from "./EndpointPicker.vue";
@@ -331,6 +332,7 @@ watch(
     views.value = [];
     fullViews.value = {};
     ticketTokens.value = {};
+    actionErrors.value = {};
     void refresh();
   },
 );
@@ -351,6 +353,53 @@ async function act(key: string, action: () => Promise<unknown>) {
     busy.value = "";
   }
 }
+/** What is on its way for one ticket or plan: it holds back that one, not the page. */
+const {
+  pending,
+  mark: markPending,
+  run: runAction,
+} = createLedgerActions({
+  views,
+  fullViews,
+  invalidate: () => {
+    refreshRevision++;
+    fullRevision++;
+  },
+  refresh,
+});
+const pendingLabel = (id: string) => {
+  const kind = pending.value.get(id);
+  return kind && PENDING_LABEL[kind];
+};
+const locked = (id: string) => !!busy.value || pending.value.has(id);
+/** Why the last action on a ticket or plan was refused, kept until it is tried again or dismissed. */
+const actionErrors = ref<Record<string, string>>({});
+function setActionError(id: string, text = "") {
+  const { [id]: _, ...rest } = actionErrors.value;
+  actionErrors.value = text ? { ...rest, [id]: text } : rest;
+}
+/** Each refusal with the name of what it is about, for the lines above the conversation. */
+const actionErrorLines = computed(() =>
+  Object.entries(actionErrors.value).map(([id, text]) => ({
+    id,
+    text,
+    name:
+      allTickets.value.find(ticket => ticket.id === id)?.key ??
+      views.value.find(view => view.requirement.id === id)?.requirement.title ??
+      "",
+  })),
+);
+/** Run an action on one ticket or plan; its answer, unless it was refused or is already on its way. */
+async function actOn(id: string, requirementId: string, kind: PendingKind, action: () => Promise<RequirementView>) {
+  if (locked(id)) return;
+  setActionError(id);
+  try {
+    return await runAction({ id, requirementId, kind }, action);
+  } catch (error) {
+    setActionError(id, errorMessage(error));
+  }
+}
+const approvePlan = (id: string) => void actOn(id, id, "approve", () => approveRequirement(id));
 const ticketDetailId = ref("");
 const restartingTicket = ref(false);
 const ticketDetailError = ref("");
@@ -492,27 +541,33 @@ function openRiskAction(action: RiskAction) {
 async function submitRiskAction(reason: string, tier?: RiskTier) {
   const action = riskAction.value;
   if (!action || busy.value) return;
+  const target = action.kind === "emergency" ? action.view.requirement.id : action.ticket.id;
+  if (pending.value.has(target)) return;
   busy.value = "risk";
+  setActionError(target);
+  const requirementId = action.kind === "emergency" ? target : action.ticket.requirement_id;
+  const send = (kind: PendingKind, request: () => Promise<RequirementView>) =>
+    runAction({ id: target, requirementId, kind }, request);
   try {
-    let view: RequirementView;
+    let view: RequirementView | undefined;
     if (action.kind === "emergency") {
-      view = await emergencyRelease(
-        action.view.requirement.id,
-        reason,
-        action.tickets.map(ticket => ticket.id),
+      view = await send("accept", () =>
+        emergencyRelease(
+          action.view.requirement.id,
+          reason,
+          action.tickets.map(ticket => ticket.id),
+        ),
       );
     } else if (action.kind === "force") {
-      view = await acceptTicket(action.ticket, true, reason);
+      view = await send("accept", () => acceptTicket(action.ticket, true, reason));
     } else if (action.kind === "settle") {
-      view = await settleTicket(action.ticket.id, reason);
+      view = await send("settle", () => settleTicket(action.ticket.id, reason));
     } else {
       if (!tier) return;
-      view = await setTicketRisk(action.ticket.id, tier, reason);
+      view = await send("check", () => setTicketRisk(action.ticket.id, tier, reason));
     }
-    refreshRevision++;
-    views.value = views.value.map(current => (current.requirement.id === view.requirement.id ? view : current));
+    if (!view) return;
     riskAction.value = undefined;
-    await refresh();
   } catch (error) {
     riskError.value = errorMessage(error);
   } finally {
@@ -524,7 +579,7 @@ async function submitRiskAction(reason: string, tier?: RiskTier) {
  * the same dialog as an override. A delivered ticket has its review ended.
  */
 function handleSettle(ticket: Ticket) {
-  if (busy.value) return;
+  if (locked(ticket.id)) return;
   if (reviewEndable(ticket)) {
     void endTicketReviews([ticket]);
     return;
@@ -534,14 +589,15 @@ function handleSettle(ticket: Ticket) {
     openRiskAction({ kind: "settle", ticket });
     return;
   }
-  void act(`settle:${ticket.id}`, () => settleTicket(ticket.id));
+  void actOn(ticket.id, ticket.requirement_id, "settle", () => settleTicket(ticket.id));
 }
 /** End the reviews going on after delivery; what was left out shows in the drawer's line. */
 async function endTicketReviews(tickets: readonly Ticket[]) {
-  if (busy.value || !tickets.length) return;
-  busy.value = "end-review";
+  const ids = tickets.map(ticket => ticket.id).filter(id => !pending.value.has(id));
+  if (busy.value || !ids.length) return;
+  markPending(ids, "end_review");
   try {
-    const result = await endReviews(tickets.map(ticket => ticket.id));
+    const result = await endReviews(ids);
     endedLine.value = [
       result.ended.length
         ? t("Review ended for {keys}", { keys: result.ended.map(entry => entry.key).join(", ") })
@@ -554,12 +610,13 @@ async function endTicketReviews(tickets: readonly Ticket[]) {
     endedTimer = setTimeout(() => (endedLine.value = ""), 8000);
     const ended = new Set(result.ended.map(entry => entry.ticket_id));
     picked.value = new Set([...picked.value].filter(id => !ended.has(id)));
+    // It answers with keys, not with the ledger: these stay held until the list says so.
     refreshRevision++;
     await refresh();
   } catch (error) {
-    loadError.value = errorMessage(error);
+    for (const id of ids) setActionError(id, errorMessage(error));
   } finally {
-    busy.value = "";
+    markPending(ids);
   }
 }
 const endedLine = ref("");
@@ -570,29 +627,21 @@ function openEmergency(view: RequirementView) {
   if (tickets.length) openRiskAction({ kind: "emergency", view, tickets });
 }
 async function handleAccept(ticket: Ticket, force = false) {
-  if (busy.value || !ticketAcceptanceActions(ticket)) return;
+  if (locked(ticket.id) || !ticketAcceptanceActions(ticket)) return;
   if (force && !forceOffered(ticket)) return;
   if (force && forcePolicy(ticket) === "needs_reason") {
     openRiskAction({ kind: "force", ticket });
     return;
   }
-  busy.value = `accept:${ticket.id}`;
-  try {
-    const view = await acceptTicket(ticket, force);
-    refreshRevision++;
-    views.value = views.value.map(current => (current.requirement.id === view.requirement.id ? view : current));
-    const updated = view.tickets.find(item => item.id === ticket.id);
-    if (updated && updated.stage !== "delivered") {
-      acceptBlocked.value = updated.id;
-      showTicket(updated.id);
-    } else if (acceptBlocked.value === ticket.id) {
-      acceptBlocked.value = null;
-    }
-    await refresh();
-  } catch (error) {
-    loadError.value = errorMessage(error);
-  } finally {
-    busy.value = "";
+  const view = await actOn(ticket.id, ticket.requirement_id, "accept", () => acceptTicket(ticket, force));
+  const updated = view?.tickets.find(item => item.id === ticket.id);
+  if (!updated) return;
+  if (updated.stage !== "delivered") {
+    acceptBlocked.value = updated.id;
+    // Its page shows what is left, unless the person has gone on to something else meanwhile.
+    if (!ticketDetailId.value && !detailId.value && !riskAction.value && !confirming.value) showTicket(updated.id);
+  } else if (acceptBlocked.value === ticket.id) {
+    acceptBlocked.value = null;
   }
 }
 /** What a ticket that cannot be delivered yet still lacks, for the one line under it. */
@@ -608,7 +657,7 @@ function showAttentionChecks(ticket: Ticket): boolean {
 }
 function primary(item: AttentionItem) {
   if (busy.value) return;
-  if (item.kind === "plan") void act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id));
+  if (item.kind === "plan") approvePlan(item.requirement.id);
   else if (item.ticket) {
     // A row with no main action of its own (waiting on an approval) opens its session.
     const main = rowActions(item.ticket).primary;
@@ -682,7 +731,7 @@ function ask(choice: NonNullable<typeof confirming.value>) {
 }
 
 function perform(ticket: Ticket, id: RowActionId, place: Place) {
-  if (busy.value) return;
+  if (locked(ticket.id)) return;
   switch (id) {
     case "retry":
       void act(`retry:${ticket.id}`, () => retryTicket(ticket.id));
@@ -949,7 +998,8 @@ provide(ORCHESTRATOR_CHAT, {
     emit("changed");
     emit("brainCreated", session);
   },
-  approve: id => void act(`approve:${id}`, () => approveRequirement(id)),
+  approve: approvePlan,
+  pendingLabel,
   openTicket: id => {
     const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
     if (ticket) openTicket(ticket);
@@ -1319,7 +1369,7 @@ function toggleCondition(
 ) {
   if ("ticket" in item) {
     const { ticket, index } = item;
-    void act(`check:ticket:${ticket.id}:${index}`, () => checkTicket(ticket, index, checked));
+    void actOn(ticket.id, ticket.requirement_id, "check", () => checkTicket(ticket, index, checked));
   } else {
     const { requirementId, index } = item;
     void act(`check:requirement:${requirementId}:${index}`, () => checkRequirement(requirementId, index, checked));
@@ -1586,10 +1636,10 @@ async function setUp() {
                 <template v-if="item.kind === 'plan'">
                   <button
                     class="orch-btn ok"
-                    :disabled="!!busy"
-                    @click="act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id))"
+                    :disabled="locked(item.requirement.id)"
+                    @click="approvePlan(item.requirement.id)"
                   >
-                    {{ t("Approve start") }}
+                    {{ t(pendingLabel(item.requirement.id) ?? "Approve start") }}
                   </button>
                   <button class="orch-btn" @click="showRequirement(item.requirement.id)">
                     {{ t("Plan") }}
@@ -1599,7 +1649,8 @@ async function setUp() {
                   v-else-if="item.ticket"
                   :ticket-key="item.ticket.key"
                   :actions="rowActions(item.ticket)"
-                  :disabled="!!busy"
+                  :disabled="locked(item.ticket.id)"
+                  :pending="pendingLabel(item.ticket.id)"
                   @act="id => perform(item.ticket!, id, 'att')"
                 />
               </span>
@@ -1646,14 +1697,14 @@ async function setUp() {
                   v-if="hasAutoChecks(item.ticket.acceptance)"
                   type="button"
                   class="orch-link"
-                  :disabled="!!busy"
+                  :disabled="locked(item.ticket.id)"
                   @click="act(`recheck:${item.ticket!.id}`, () => recheckTicket(item.ticket!.id))"
                 >
                   {{ t("Recheck") }}
                 </button>
                 <TicketAcceptanceButton
                   :ticket="item.ticket"
-                  :disabled="!!busy"
+                  :disabled="locked(item.ticket.id)"
                   force
                   @accept="handleAccept(item.ticket, true)"
                 />
@@ -1671,6 +1722,12 @@ async function setUp() {
           </template>
         </section>
         <p v-if="loadError" class="orch-error">{{ loadError }}</p>
+        <p v-for="line in actionErrorLines" :key="line.id" class="orch-error" role="alert">
+          <b v-if="line.name">{{ line.name }}: </b>{{ line.text }}
+          <button type="button" class="ac-dismiss" :aria-label="t('Dismiss')" @click="setActionError(line.id)">
+            ×
+          </button>
+        </p>
 
         <div class="orch-chat">
           <SessionPane
@@ -1853,10 +1910,10 @@ async function setUp() {
               <button
                 v-else
                 class="small-button primary gh-approve"
-                :disabled="!!busy"
-                @click="act(`approve:${view.requirement.id}`, () => approveRequirement(view.requirement.id))"
+                :disabled="locked(view.requirement.id)"
+                @click="approvePlan(view.requirement.id)"
               >
-                {{ t("Approve start") }}
+                {{ t(pendingLabel(view.requirement.id) ?? "Approve start") }}
               </button>
               <TicketRowActions
                 class="gh-more-actions"
@@ -1948,7 +2005,8 @@ async function setUp() {
                     :hint="pillHint(ticket)"
                     :ticket-key="ticket.key"
                     :actions="withMentionAction(rowActions(ticket))"
-                    :disabled="!!busy"
+                    :disabled="locked(ticket.id)"
+                    :pending="pendingLabel(ticket.id)"
                     @act="id => perform(ticket, id, 'drawer')"
                   >
                     <!-- The badge slot picks up whatever the chip found: the activity of a running
@@ -2108,7 +2166,8 @@ async function setUp() {
       :key="selected.requirement.id"
       :view="selected"
       :profiles="profiles"
-      :busy="!!busy"
+      :busy="locked(selected.requirement.id)"
+      :pending="pendingLabel"
       :now="now"
       :focus-id="detailTicketId"
       :can-recheck="canRecheckSelectedRequirement"
@@ -2120,7 +2179,7 @@ async function setUp() {
       @emergency="openEmergency(selected)"
       @act="(ticket, id) => perform(ticket, id, 'req')"
       @cancel="ask({ kind: 'requirement', view: selected! })"
-      @approve="act(`approve:${selected.requirement.id}`, () => approveRequirement(selected!.requirement.id))"
+      @approve="approvePlan(selected.requirement.id)"
       @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
     >
       <template #summary>
@@ -2161,8 +2220,8 @@ async function setUp() {
       :profiles="profiles"
       :destinations="destinations"
       :restarting="restartingTicket"
-      :busy="!!busy"
-      :error="ticketDetailError || loadError"
+      :busy="locked(ticketDetail.id)"
+      :error="ticketDetailError || actionErrors[ticketDetail.id] || loadError"
       :now="now"
       :checkout="checkoutOf(ticketDetail)"
       :branch="branchOf(ticketDetail)"
@@ -2201,7 +2260,7 @@ async function setUp() {
           :key="index"
           :condition="condition"
           :editable="condition.kind === 'person' && ticketAcceptanceActions(ticketDetail) !== undefined"
-          :busy="!!busy"
+          :busy="locked(ticketDetail.id)"
           :now="now"
           :open-file="refFor(ticketDetail, condition.workspace)"
           :can-switch-endpoint="ticketDetail.stage === 'review' || ticketDetail.stage === 'delivered'"
@@ -2214,16 +2273,21 @@ async function setUp() {
         />
       </template>
       <template #actions>
-        <TicketAcceptanceButton :ticket="ticketDetail" :disabled="!!busy" @accept="handleAccept(ticketDetail)" />
+        <TicketAcceptanceButton
+          :ticket="ticketDetail"
+          :disabled="locked(ticketDetail.id)"
+          :pending="pendingLabel(ticketDetail.id)"
+          @accept="handleAccept(ticketDetail)"
+        />
         <button
           v-if="reviewEndable(ticketDetail)"
           type="button"
           class="small-button primary"
-          :disabled="!!busy"
+          :disabled="locked(ticketDetail.id)"
           :title="t('Stop the review still going on after delivery: no more retries or failure notices')"
           @click="handleSettle(ticketDetail)"
         >
-          {{ t("End review") }}
+          {{ t(pendingLabel(ticketDetail.id) ?? "End review") }}
         </button>
       </template>
       <template #menu>
@@ -2231,14 +2295,14 @@ async function setUp() {
           v-if="settleable(ticketDetail)"
           type="button"
           role="menuitem"
-          :disabled="!!busy"
+          :disabled="locked(ticketDetail.id)"
           @click="handleSettle(ticketDetail)"
         >
           {{ t(ticketDetail.settle?.confirm ? "Settle as done…" : "Settle as done") }}
         </button>
         <TicketAcceptanceButton
           :ticket="ticketDetail"
-          :disabled="!!busy"
+          :disabled="locked(ticketDetail.id)"
           force
           role="menuitem"
           @accept="handleAccept(ticketDetail, true)"
@@ -2247,7 +2311,7 @@ async function setUp() {
           v-if="ticketAcceptanceActions(ticketDetail) && hasAutoChecks(ticketDetail.acceptance)"
           type="button"
           role="menuitem"
-          :disabled="!!busy"
+          :disabled="locked(ticketDetail.id)"
           @click="recheck(ticketDetail.id)"
         >
           {{ t("Recheck") }}

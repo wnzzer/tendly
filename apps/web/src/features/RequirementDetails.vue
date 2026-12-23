@@ -39,6 +39,8 @@ const props = defineProps<{
   view: RequirementView;
   profiles: readonly EndpointProfile[];
   busy: boolean;
+  /** What is on its way for the requirement or one of its tickets, as words for the button. */
+  pending?: (id: string) => string | undefined;
   now: number;
   /** The ticket it was opened for: its row is marked and scrolled to. */
   focusId?: string;
@@ -247,7 +249,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             :disabled="busy"
             @click="emit('approve')"
           >
-            {{ t("Approve start") }}
+            {{ t(pending?.(requirement.id) ?? "Approve start") }}
           </button>
         </span>
       </div>
@@ -309,7 +311,8 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
                 "
                 :ticket-key="ticket.key"
                 :actions="rowActions(ticket)"
-                :disabled="busy"
+                :disabled="busy || !!pending?.(ticket.id)"
+                :pending="pending?.(ticket.id)"
                 @act="id => emit('act', ticket, id)"
               />
             </span>

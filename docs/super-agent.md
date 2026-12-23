@@ -194,7 +194,7 @@
 
 验收条件也用通用格式：命令退出码（`command`）、文件存在（`file`）、你来确认（`person`）、审查确认（`review`）。
 
-- **判定时机**：worker 报告 `ready`（工单进入 `review`）时，Tendly 自动判定一次；你点「验收」时，会对尚未满足的 `command`/`file` 再判定一次；界面也提供「重新检查」随时重跑。需求级别的 `command`/`file` 条件在所有未取消工单都已交付后，按工作区目录自动判定，同样支持重新检查。
+- **判定时机**：worker 报告 `ready`（工单进入 `review`）时，Tendly 自动判定一次；你点「验收」时，会对尚未满足的 `command`/`file` 再判定一次；点下后该工单立即显示「正在验收…」，服务器确认前不改阶段，也不影响其他工单的操作，被拒绝时恢复原状并显示原因；界面也提供「重新检查」随时重跑。需求级别的 `command`/`file` 条件在所有未取消工单都已交付后，按工作区目录自动判定，同样支持重新检查。
 - **`command`**：在工单 worker 的 checkout（隔离工单为其 worktree；非隔离为工作区目录）里用 shell 后台执行，环境变量与工作目录和 worker 会话一致（去除 Tendly 自身密钥与宿主机 `GIT_*`），退出码为 0 即通过；Unix 上用你的 shell（`TENDLY_SHELL`，否则 `$SHELL`）以登录 + 交互方式运行（bash/zsh/fish 带 `-l -i`，和工作树初始化命令、你在终端里一样读取 profile 与 rc），所以 Tendly 以 systemd/launchd 服务启动、`PATH` 很精简时，nvm、pnpm、cargo 等写在 shell 配置里的工具也能找到；Windows 保持原样（PowerShell `-Command`，`cmd.exe` 用 `/C`）。不针对某个工具打补丁（原先给 pnpm/yarn 追加的 corepack 垫片已去掉）：仍缺的工具、依赖由验收 agent 分诊（见下）。命令以退出码 127 失败（找不到命令）时，失败说明会提示这多半是运行环境的问题；验收 agent 的条件 `run_as` 非空时运行的是它提议的等价命令；同一工单不并发跑两次；默认超时 15 分钟（`check_timeout_secs`，默认 `900`，可配置，超时会回收整个进程组）；保留输出末尾一段供界面查看，失败时连同哪条条件失败一起报给大脑。
 - **`file`**：按该工单的 checkout 解析相对路径，拒绝绝对路径、`..` 遍历及指向 checkout 外的符号链接，存在即通过。
 - **`review`**：新建代码工单默认附加一条「交叉审查」，已有 `review` 条件的工单沿用原条件。工单可设 `review: false` 关闭，也可在首选项关闭「代码工单交叉审查」来改变新单默认行为。`external`、`conclusion`、`release` 等无代码提交的工单不自动附加代码交叉复审；即使计划中带有 `review` 条件，worker 交单时若相对基线没有代码提交（或 `deliverable: "release"`），Tendly 会自动跳过代码复审并在条件上注明跳过原因（例如 `"Skipped code cross-review: non-code deliverable has no code commits relative to baseline."`），不派发复审会话。若集成工单（`integration: true`）通过 `depends_on` 依赖普通代码工单：R0/R1 组成单（且未显式指定 `review: true`）交单后跳过独立交叉复审，工单行显示「将在集成单 X 中复审」并在命令/文件条件通过后交付；R2/R3 组成单（含汇报时命中工作区「敏感路径」升档至 R2 的工单）仍保留独立交叉复审。集成单被取消时，未受其他有效集成单覆盖的 R0/R1 组成单恢复交叉复审。

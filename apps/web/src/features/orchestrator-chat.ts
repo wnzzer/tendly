@@ -179,6 +179,8 @@ export interface OrchestratorChat {
     reportCheckout?: string | null,
   ) => void;
   busy: Ref<string>;
+  /** What is on its way for a requirement or ticket, as words for its button. */
+  pendingLabel?: (id: string) => string | undefined;
   /** The endpoints a ticket's executor may be given. */
   profiles: Ref<readonly EndpointProfile[]>;
   showTicket: (ticketId: string) => void;
