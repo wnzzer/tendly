@@ -8,9 +8,9 @@
 //! across a wait. Turn indexes ensure replies belong to the active turn.
 use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use crate::native_chat::{
-    Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, approval_scope,
-    clear_command, clip, clip_value, count, is_clear, js_string, json_rpc_frame, native_id,
-    resolve, stringify, take_resume, truthy, valid_init,
+    Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, clear_command, clip,
+    clip_value, count, is_clear, js_string, json_rpc_frame, native_id, resolve, stringify,
+    take_resume, truthy, valid_init,
 };
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};

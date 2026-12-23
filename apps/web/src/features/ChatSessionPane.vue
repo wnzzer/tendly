@@ -81,6 +81,7 @@ import { loadMessageDelivery, loadRecentRefs, withdrawBrainMessage } from "./orc
 import { loadPreferences } from "./preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
+import ChatFailure from "./ChatFailure.vue";
 import ChatApprovalDock from "./ChatApprovalDock.vue";
 import { useApprovalAnswers } from "./approval-answers";
 import TaskReviewDialog from "./TaskReviewDialog.vue";
@@ -113,7 +114,8 @@ import {
   pastedFile,
   type Attachment,
 } from "./attachment-state";
-import { approvalChoices, submitApproval, type ApprovalDecision } from "./chat-approvals";
+import { approvalChoices, approvalRecord, submitApproval, type ApprovalDecision } from "./chat-approvals";
+import { lastFailure, retryMessage } from "./turn-failure";
 import { applyCommand, matchCommands, moveHighlight, slashQuery, unsupportedCommand } from "./slash-commands";
 import { MarkdownContent } from "./MarkdownContent";
 import { handoffArrivals, handoffChoices as handoffChoicesFor, handoffTitle, type HandoffChoice } from "./handoff";
@@ -700,7 +702,10 @@ const latestBottom = ref<number>();
 /** Whether the timeline has more than it shows: with nothing to scroll there is no "latest" to go to. */
 const overflowing = ref(false);
 const measureOverflow = (el: HTMLElement) => (overflowing.value = el.scrollHeight > el.clientHeight + 1);
-/** How far below the timeline's end the button sits: of its 24px, only 4 overlap the timeline. */
+/**
+ * How far below the timeline's end the button sits: of its 24px, only 4 overlap the timeline.
+ * With a request docked right there it sits above that instead, so it never covers the card.
+ */
 const LATEST_DROP = 20;
 watch(
   viewport,
@@ -968,7 +973,8 @@ const canSendIgnoringText = computed(
     streamState.value === "connected" &&
     !uploading.value,
 );
-const canSend = computed(
+/** The session would take a message now, whatever is in the composer. */
+const canDeliver = computed(
   () =>
     !isPreview.value &&
     supported.value &&
@@ -976,9 +982,10 @@ const canSend = computed(
     !loading.value &&
     !actionBusy.value &&
     !turnBusy.value &&
-    streamState.value === "connected" &&
-    !uploading.value &&
-    canSendMessage(draft.value.text, attachments.value),
+    streamState.value === "connected",
+);
+const canSend = computed(
+  () => canDeliver.value && !uploading.value && canSendMessage(draft.value.text, attachments.value),
 );
 const selectedEffort = ref("");
 /** A launch flag for this session only; it never rewrites a shared host configuration. */
@@ -2222,6 +2229,23 @@ async function send(queue = false) {
   error.value = "";
   await deliver(id, target);
 }
+const failureId = computed(() => lastFailure(view.value.items, view.value.turn));
+/** What the last turn was asked, when it failed before doing anything: the super agent's pane routes its own. */
+const retryText = computed(() =>
+  orchestrator ? undefined : retryMessage(view.value.items, view.value.turn, view.value.turnError),
+);
+const canRetry = computed(() => !!retryText.value && canDeliver.value);
+/** Send the failed turn's message again, as a new one; what is being written in the composer stays. */
+async function retryTurn() {
+  const content = retryText.value;
+  if (!content || !canRetry.value) return;
+  const target = draft.value;
+  target.pending = pendingMessage(randomId(), content, content, props.session);
+  target.pending.again = true;
+  target.notice = undefined;
+  error.value = "";
+  await deliver(props.session.id, target);
+}
 async function pickAttachments(event: Event) {
   const input = event.target as HTMLInputElement;
   const files = [...(input.files ?? [])];
@@ -2657,6 +2681,14 @@ const pendingApprovals = computed(() =>
 const approvalIndex = ref(0);
 const dockedIndex = computed(() => Math.max(0, Math.min(approvalIndex.value, pendingApprovals.value.length - 1)));
 const dockedApproval = computed(() => pendingApprovals.value[dockedIndex.value]);
+/** A turn stopped at a request is waiting for the person, not working. */
+const waitingOnYou = computed(() =>
+  !dockedApproval.value
+    ? ""
+    : dockedApproval.value.questions.length
+      ? "Waiting for your answer"
+      : "Waiting for your approval",
+);
 const findKey = formatChord(CHORDS.find);
 async function approve(item: Extract<ChatItem, { type: "approval" }>, decision: ApprovalDecision) {
   if (
@@ -3165,7 +3197,7 @@ function keydown(event: KeyboardEvent) {
         :scroll-margin="rowsMargin"
         :estimate="rowHeight"
         :measured="rememberRowHeight"
-        :memo="[running, slowNow, locale, requirementNames]"
+        :memo="[running, slowNow, locale, requirementNames, failureId, view.turnError, canRetry, canOpenEndpoint]"
         @resize="onRowsResize"
         @range="onRowsRange"
       >
@@ -3284,7 +3316,8 @@ function keydown(event: KeyboardEvent) {
               <summary>
                 <span :class="['tool-indicator', tool.status]">{{ toolIndicator(tool) }}</span><strong
                   :title="tipOf(tool.name)"
-                  >{{ toolName(tool.name) }}<span v-if="hintOf(tool.name)" class="sr-only"> {{ hintOf(tool.name) }} </span
+                  >{{ toolName(tool.name)
+                  }}<span v-if="hintOf(tool.name)" class="sr-only"> {{ hintOf(tool.name) }} </span
                   ><template v-if="tool.label"> · {{ tool.label }}</template></strong
                 ><small>{{
                   tool.activity && tool.status === "running"
@@ -3364,7 +3397,10 @@ function keydown(event: KeyboardEvent) {
           :class="['chat-approval-record', { pending: !item.resolved }]"
           :title="item.automatic ? t(AUTO_APPROVED_NOTE) : undefined"
         >
-          <Icon :name="item.resolved ? 'check' : 'shield'" :size="13" /><span>{{ item.title }}</span
+          <Icon :name="item.resolved ? 'check' : 'shield'" :size="13" /><span>{{ t(approvalRecord(item).label) }}</span
+          ><code v-if="approvalRecord(item).target" :title="approvalRecord(item).target">{{
+            approvalRecord(item).target
+          }}</code
           ><small>{{
             t(item.automatic ? "Auto-approved" : item.resolved ? "Resolved" : "Waiting for you below")
           }}</small>
@@ -3425,10 +3461,18 @@ function keydown(event: KeyboardEvent) {
             }}
           </p>
         </div>
-        <p v-else-if="item.type === 'error'" class="chat-alert" role="alert">{{ item.text }}</p>
+        <ChatFailure
+          v-else-if="item.type === 'error'"
+          :text="item.text"
+          :retry="item.id === view.turnError && canRetry"
+          :endpoint="item.id === failureId && canOpenEndpoint"
+          @retry="retryTurn"
+          @endpoint="openEndpointChoices"
+        />
       </VirtualRows>
+      <p v-if="waitingOnYou" class="chat-waiting" role="status"><i aria-hidden="true" />{{ t(waitingOnYou) }}</p>
       <div
-        v-if="view.turn === 'running'"
+        v-else-if="view.turn === 'running'"
         class="chat-working"
         :data-motion="workingMotion"
         :style="clientTone(session.provider)"
@@ -3608,7 +3652,11 @@ function keydown(event: KeyboardEvent) {
     <button
       v-if="!mobile && !followBottom && overflowing"
       class="chat-latest"
-      :style="latestBottom !== undefined ? { bottom: latestBottom + 'px' } : undefined"
+      :style="
+        latestBottom !== undefined
+          ? { bottom: latestBottom + (dockedApproval ? LATEST_DROP + 6 : 0) + 'px' }
+          : undefined
+      "
       @click="scrollToLatest(true)"
     >
       ↓ {{ t("Latest message") }}
@@ -4671,6 +4719,22 @@ function keydown(event: KeyboardEvent) {
   margin: 12px auto;
   max-width: 48rem;
   animation: chat-working-in var(--duration-normal) var(--ease-out);
+}
+.chat-waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 48rem;
+  margin: 8px auto 12px;
+  color: var(--warn-ink);
+  font-size: var(--text-sm);
+}
+.chat-waiting > i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warn);
 }
 @keyframes chat-working-in {
   from {
@@ -7261,8 +7325,18 @@ function keydown(event: KeyboardEvent) {
   color: var(--muted);
 }
 .chat-approval-record > span {
+  flex: none;
+  max-width: 100%;
   color: var(--ink-soft);
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-approval-record > code {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font: var(--text-xs) var(--mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

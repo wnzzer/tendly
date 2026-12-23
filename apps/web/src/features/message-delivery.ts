@@ -54,11 +54,12 @@ export function settleAccepted(draft: ChatDraft, messageId: string, content: str
 
 /**
  * The send failed. One that may have arrived stays pending, marked uncertain;
- * one that was refused is over. Either way its words are back in the composer.
+ * one that was refused is over. Either way its words are back in the composer,
+ * unless they were sent again from the conversation, which still has them.
  */
 export function settleFailed(draft: ChatDraft, messageId: string, content: string, cause: unknown) {
   if (draft.pending?.id !== messageId) return;
-  const { taken, text } = draft.pending;
+  const { again, taken, text } = draft.pending;
   restoreSent(draft);
   if (deliveryUncertain(cause)) {
     draft.pending.state = "unknown";
@@ -67,6 +68,6 @@ export function settleFailed(draft: ChatDraft, messageId: string, content: strin
   } else {
     draft.pending = undefined;
     // One taken from the composer has its files back as chips: never their wire header as text.
-    if (!draft.text) draft.text = taken === undefined ? content : text;
+    if (!draft.text && !again) draft.text = taken === undefined ? content : text;
   }
 }

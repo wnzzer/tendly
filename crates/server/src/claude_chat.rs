@@ -7,8 +7,8 @@
 //! `can_use_tool` requests and are answered on the same channel.
 use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use crate::native_chat::{
-    Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, approval_scope, clip,
-    clip_value, js_string, native_id, safe_integer, stringify, take_resume, truthy, valid_init,
+    Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, clip, clip_value, js_string,
+    native_id, safe_integer, stringify, take_resume, truthy, valid_init,
 };
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};

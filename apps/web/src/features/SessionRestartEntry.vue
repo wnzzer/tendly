@@ -20,7 +20,7 @@ const mode = computed(() => {
   if (!props.status?.supported) return "unavailable";
   return props.busy ? "busy" : "idle";
 });
-const reason = computed(() => serverText(props.status?.reason, t).text);
+const reason = computed(() => serverText(props.status?.reason, t));
 const menu = ref<HTMLDetailsElement>();
 // A turn ending or starting swaps the menu for the button and back.
 watch(mode, () => {

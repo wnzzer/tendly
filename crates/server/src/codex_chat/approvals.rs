@@ -67,7 +67,6 @@ impl Codex {
                 "Native request does not belong to the active turn.",
             );
         }
-        let cwd = self.core.cwd.clone();
         match method.as_str() {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let mut body = Map::new();
@@ -83,7 +82,7 @@ impl Codex {
                         body.insert(key.into(), value.clone());
                     }
                 }
-                let text = stringify(&Value::Object(body));
+                let text = self.core.request_text(body);
                 if text.len() > MAX_TEXT {
                     return self
                         .reject(&message, "Native approval is too large to display safely.");
@@ -139,7 +138,9 @@ impl Codex {
                     )),
                     other => other.cloned(),
                 };
-                let scope = approval_scope(&cwd, Some(access), &paths, shown.as_ref());
+                let scope = self
+                    .core
+                    .approval_scope(Some(access), &paths, shown.as_ref());
                 let mut description = Map::new();
                 description.insert(
                     "title".into(),
@@ -257,7 +258,7 @@ impl Codex {
                 } else {
                     "read"
                 };
-                let scope = approval_scope(&cwd, Some(access), &paths, None);
+                let scope = self.core.approval_scope(Some(access), &paths, None);
                 let mut body = Map::new();
                 if let Some(reason) = p.get("reason") {
                     body.insert("reason".into(), reason.clone());

@@ -312,7 +312,7 @@ export const zhCN: Readonly<Record<string, string>> = {
     "Claude 无界面模式会跳过交互式工作区信任提示。请仅向可信目录发送消息；受支持的工具权限确认仍由原生客户端提供。",
   "Conversation with {provider}": "与 {provider} 对话",
   "Loading conversation…": "正在加载对话…",
-  "Waiting for your approval": "等待你的确认",
+  "Waiting for your approval": "等你批准",
   "Agent is working": "Agent 正在工作",
   "{agent} is working": "{agent} 正在工作",
   "{path} is outside this workspace.": "{path} 不在这个工作区里。",
@@ -3629,6 +3629,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   proxy: "代理",
   "endpoint address or key": "端点地址或密钥",
   ", ": "、",
+  "Original message": "原文",
+  "The command is not shown in full: its end is missing here.": "命令未显示完整：结尾部分没有显示。",
+  "Long command: scroll to read it to the end.": "命令较长：向下滚动看完整内容。",
   "It is disabled": "已停用",
   "Its key is not saved or set": "密钥未保存或未设置",
   "It is not configured: no host configuration, key or account, so it would need a separate sign-in":
@@ -3676,6 +3679,26 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Show in the Tendly window": "在 Tendly 窗口中展示",
   "Read or change settings": "查看或修改设置",
   "The canvas": "画布",
+
+  // What a request waiting for the person asks to allow.
+  "Allow this command to run?": "允许执行这条命令？",
+  "Allow changes to this file?": "允许修改这个文件？",
+  "Allow these file changes?": "允许这些文件改动？",
+  "Allow reading this file?": "允许读取这个文件？",
+  "Allow searching these files?": "允许搜索这些文件？",
+  "Allow opening this web page?": "允许打开这个网页？",
+  "Allow this web search?": "允许这次网页搜索？",
+  "Allow these extra permissions?": "允许这些额外权限？",
+  "Allow this MCP tool call?": "允许这次 MCP 工具调用？",
+  "Claude Code needs your input": "Claude Code 需要你回答",
+  "Native client needs your input": "客户端需要你回答",
+  "Endpoint {name}": "端点 {name}",
+  "Request failed: the endpoint returned {status}": "请求失败：端点返回 {status}",
+  "Request failed: the endpoint returned {status} ({reason})": "请求失败：端点返回 {status}（{reason}）",
+  "Have it fixed": "让它修",
+  "Tell the worker what failed": "把没通过的检查告诉 worker",
+  "{failed}. Please find out why, fix it and report again when it passes.":
+    "{failed}。请查明原因并修好，通过后重新汇报。",
 };
 
 export function normalizeLocale(value: unknown): Locale {

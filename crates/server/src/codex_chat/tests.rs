@@ -105,7 +105,7 @@ fn launch_arguments_translate_as_the_bridge_translates_them() {
 #[cfg(unix)]
 #[test]
 fn scopes_report_access_and_what_lies_outside_the_workspace() {
-    let scope = approval_scope(
+    let scope = crate::native_chat::approval_scope(
         "/work",
         Some("write"),
         &[
@@ -121,7 +121,10 @@ fn scopes_report_access_and_what_lies_outside_the_workspace() {
         scope,
         json!({"access":"write","outside":["/etc/passwd","/tmp/x"]})
     );
-    assert_eq!(approval_scope("/work", Some("teleport"), &[], None), None);
+    assert_eq!(
+        crate::native_chat::approval_scope("/work", Some("teleport"), &[], None),
+        None
+    );
 }
 
 #[test]

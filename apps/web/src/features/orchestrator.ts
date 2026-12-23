@@ -1089,6 +1089,38 @@ export function attentionText(
   return server.includes(need.text) ? serverText(need.text, t) : need.text;
 }
 
+/**
+ * What a waiting row says under its title: the question or the reason itself,
+ * and for work to accept what it still lacks, a failed check apart. `state`
+ * asks for the state in words as well, where the text alone would not say it.
+ */
+export function attentionLine(
+  item: Pick<AttentionItem, "kind" | "ticket" | "text">,
+  t: (source: string, values?: Record<string, string>) => string,
+): { state: boolean; failed: string; text: string } {
+  if (item.kind === "plan" || item.kind === "watchdog") return { state: true, failed: "", text: "" };
+  if (item.kind === "ready" && item.ticket) {
+    const { failed, rest } = acceptanceHint(item.ticket.acceptance, t);
+    if (failed || rest) return { state: false, failed, text: rest };
+  }
+  const text = oneLine(item.ticket ? attentionText(item.ticket, item, t) : item.text);
+  return { state: !text || !["question", "stuck", "ready"].includes(item.kind), failed: "", text };
+}
+
+/** All the client said when its worker stopped, when the one-line reason leaves some of it out. */
+export function stallDetail(ticket: Pick<Ticket, "stall">): string | undefined {
+  const detail = ticket.stall?.detail?.trim();
+  return detail && !ticket.stall!.reason.includes(oneLine(detail)) ? detail : undefined;
+}
+
+/** A failed check on work to accept is the worker's to fix; without a session there is nobody to ask. */
+export const fixable = (ticket: Ticket) =>
+  !!ticket.session_id &&
+  ticketAttention(ticket)?.kind === "ready" &&
+  !!ticketAcceptanceActions(ticket) &&
+  !reviewInProgress(ticket) &&
+  hasFailedChecks(ticket.acceptance);
+
 /** A ticket's tier, or none from a server older than tiers. */
 export const ticketTier = (ticket: Pick<Ticket, "risk">): RiskTier | undefined => ticket.risk?.tier ?? undefined;
 const tierRank = (tier: RiskTier) => RISK_TIERS.indexOf(tier);

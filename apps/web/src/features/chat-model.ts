@@ -263,6 +263,14 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
   let turn: "idle" | "running" | "completed" | "failed" | "interrupted" = "idle";
   /** Where the current turn's items begin, so its cost finds its own reply. */
   let turnStart = 0;
+  /**
+   * The error the latest turn failed with, when that turn was one message's.
+   * Errors said outside a turn are not it, nor is that of a turn the client
+   * opened by itself or that answered several messages at once.
+   */
+  let turnError: string | undefined;
+  /** The turn that took several unread steers together: only the first gives it its id. */
+  let joinedTurn: string | undefined;
   let restartedAt: number | undefined;
   let ready = false,
     exited = false,
@@ -377,11 +385,27 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
       if (at !== undefined && held?.type === "message" && held.steered) {
         items.splice(at, 1);
         for (const [other, index] of indexes) if (index > at) indexes.set(other, index - 1);
+        // Steers left unread after it: Codex and Antigravity send them along.
+        joinedTurn = items.slice(at).some(item => item.type === "message" && item.steered) ? event.id : undefined;
         const { steered: _steered, ...unsteered } = held;
         indexes.set(key, items.length);
         items.push(unsteered);
       }
       if (event.status === "running") turnStart = items.length;
+      // A client says why a turn failed, then ends it; a dispatch that failed
+      // never started one. So the reason is the last error under its message,
+      // whose id every client gives the turn it opens.
+      turnError = undefined;
+      if (event.status === "failed" && event.id !== joinedTurn) {
+        let reason: string | undefined;
+        for (let i = items.length - 1; i >= 0; i--) {
+          const item = items[i];
+          if (item.type === "error") reason ??= item.id;
+          if (item.type !== "message" || item.role !== "user") continue;
+          if (item.id === event.id) turnError = reason;
+          break;
+        }
+      }
       turn = event.status;
     } else if (event.type === "ready") {
       ready = true;
@@ -449,6 +473,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
     else if (event.type === "cleared") {
       items.length = 0;
       turnStart = 0;
+      turnError = undefined;
       indexes.clear();
       nested.clear();
       childrenOf.clear();
@@ -502,6 +527,8 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
   return {
     items,
     turn,
+    /** Kept across a change of endpoint, which leaves the turn idle. */
+    turnError,
     ready,
     exited,
     restartedAt,
@@ -893,6 +920,8 @@ export interface ChatDraft {
     mentions?: ObjectRef[];
     /** A message released from the local queue does not consume the draft being edited. */
     fromQueue?: boolean;
+    /** A failed turn's message sent again from the conversation, where it still stands: never in the composer. */
+    again?: boolean;
     steer?: boolean;
     /** The message left the composer when it was sent, with these, so what is there now was typed since. */
     taken?: boolean;
@@ -917,7 +946,7 @@ export function createChatDraftStore() {
 export const chatDrafts = createChatDraftStore();
 export function clearSentDraft(draft: ChatDraft, text: string) {
   const pending = draft.pending;
-  if (pending?.fromQueue || pending?.taken) return;
+  if (pending?.fromQueue || pending?.again || pending?.taken) return;
   if (pending?.attachments?.length) {
     const sent = new Set(pending.attachments.map(file => file.path));
     draft.attachments = draft.attachments?.filter(file => !sent.has(file.path));

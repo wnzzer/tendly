@@ -22,6 +22,7 @@ import {
   reviewBudgetSummary,
   reviewDeferredText,
   since,
+  stallDetail,
   ticketAcceptanceActions,
   ticketAttention,
   ticketFallbacks,
@@ -186,21 +187,36 @@ const notes = computed(() => {
   const reserve = ticket.quota_reserve;
   const slotWait = reviewWaiting(ticket);
   const server = (text: string | null | undefined) => serverText(text, t);
-  const said = [
-    server(ticket.start_error),
-    ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "",
-    slotWait ? waitingText(slotWait, t) : "",
-    server(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
-    server(ticket.stall?.pending_failover ? ticket.blocked : ""),
-    need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
-      ? attentionText(ticket, need, t)
-      : "",
+  const plain = (text: string) => ({ text });
+  // A reason is one line and may be clipped; what the client said in full is behind it.
+  const stalled = (reason: string) => ({ text: server(reason), original: stallDetail(ticket) });
+  // What is wrong with its endpoint reads as one line that says whose problem it is.
+  const endpointState = [
     server(selected.value?.usable === false ? selected.value.reason_text : ""),
-    reserve?.message ? server(reserve.message) : reserve?.unknown ? t("Quota unknown") : "",
-    ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : "",
-    ...(ticket.stall_recoveries ?? []).map(recovery => recoveryText(recovery, t)),
+    !reserve?.message && reserve?.unknown ? t("Quota unknown") : "",
+  ].filter(Boolean);
+  const said: { text: string; original?: string }[] = [
+    plain(server(ticket.start_error)),
+    plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : ""),
+    plain(slotWait ? waitingText(slotWait, t) : ""),
+    stalled(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
+    plain(server(ticket.stall?.pending_failover ? ticket.blocked : "")),
+    need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
+      ? need.text === ticket.stall?.reason
+        ? stalled(need.text)
+        : plain(attentionText(ticket, need, t))
+      : plain(""),
+    plain(
+      endpointState.length
+        ? [t("Endpoint {name}", { name: executor.value.endpoint }), ...endpointState].join(" · ")
+        : "",
+    ),
+    plain(server(reserve?.message)),
+    plain(ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : ""),
+    ...(ticket.stall_recoveries ?? []).map(recovery => plain(recoveryText(recovery, t))),
   ];
-  return [...new Set(said.filter(Boolean))];
+  // Once each, by what it says.
+  return said.filter((note, index) => note.text && said.findIndex(other => other.text === note.text) === index);
 });
 /** One quiet list of label and value; what is empty is left out. */
 const properties = computed(() => {
@@ -434,16 +450,20 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           <slot v-else name="actions" />
         </span>
       </div>
-      <template v-for="note in notes" :key="note">
-        <details v-if="isLongText(note)" class="td-note td-long">
+      <template v-for="note in notes" :key="note.text">
+        <details v-if="isLongText(note.text)" class="td-note td-long">
           <summary>
-            <span class="td-clamp">{{ note }}</span><span class="td-more"
+            <span class="td-clamp">{{ note.text }}</span><span class="td-more"
               ><span class="td-closed">{{ t("Expand") }}</span
               ><span class="td-opened">{{ t("Collapse") }}</span></span
             >
           </summary>
         </details>
-        <p v-else class="td-note">{{ note }}</p>
+        <p v-else class="td-note">{{ note.text }}</p>
+        <details v-if="note.original" class="td-note td-original" open>
+          <summary>{{ t("Original message") }}</summary>
+          <pre>{{ note.original }}</pre>
+        </details>
       </template>
       <slot name="permissions" />
       <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
@@ -867,6 +887,20 @@ h2 {
 .td-long:not([open]) .td-opened,
 .td-long[open] .td-closed {
   display: none;
+}
+.td-original > summary {
+  width: fit-content;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.td-original > pre {
+  max-height: 12em;
+  margin: var(--space-1) 0 0;
+  overflow: auto;
+  font: var(--text-xs) / 1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .td-body {
   display: grid;

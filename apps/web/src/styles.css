@@ -1031,6 +1031,7 @@ svg {
 .primary-button:hover:not(:disabled),
 .small-button.primary:hover:not(:disabled) {
   background: var(--accent-hover);
+  color: var(--on-accent);
 }
 /* Everything else is quiet: no ground and no edge until the pointer is on it. */
 .secondary-button,
