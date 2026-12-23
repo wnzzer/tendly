@@ -2343,6 +2343,16 @@ onBeforeUnmount(() => {
   top: 0;
   align-self: start;
 }
+/* On a narrow screen the list wraps its entries: each takes a line of its own,
+   so the switches line up at the right edge whatever the names' lengths. */
+@media (max-width: 760px) {
+  .profiles-list > .secondary-button,
+  .profiles-list > .profile-card-row,
+  .profiles-list > .profile-renaming {
+    flex: 0 0 100%;
+    width: 100%;
+  }
+}
 .form-stack :deep(.model-picker-input > input) {
   width: auto;
   flex: 1 1 0;
