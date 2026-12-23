@@ -890,6 +890,7 @@ function insertReference(reference: ObjectRef, range?: { from: number; to: numbe
 }
 /** A referenced object, shown where the ledger keeps it. */
 function showMention(mention: Pick<MessageMention, "ref">) {
+  if (isPreview.value) return;
   if (mention.ref.kind === "ticket") orchestrator?.showTicket(mention.ref.id);
   else orchestrator?.showRequirement?.(mention.ref.id);
 }
@@ -3111,7 +3112,7 @@ function keydown(event: KeyboardEvent) {
             <li v-for="mention in item.mentions" :key="mention.ref.kind + ':' + mention.ref.id" class="chat-ref">
               <button
                 type="button"
-                :disabled="!orchestrator || isPreview"
+                :aria-disabled="!orchestrator || isPreview ? 'true' : undefined"
                 :title="mentionLabel(mention) + ' · ' + t(targetState(mention.state))"
                 @click="showMention(mention)"
               >
@@ -5433,7 +5434,10 @@ function keydown(event: KeyboardEvent) {
 .chat-message-refs {
   margin: 0 0 4px;
 }
+/* As wide as the title needs, up to the bubble; past that the title is cut. */
 .chat-message-refs .chat-ref {
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
 }
 .chat-message-refs .chat-ref > button {
@@ -5441,7 +5445,9 @@ function keydown(event: KeyboardEvent) {
   align-items: center;
   gap: 4px;
   width: auto;
-  height: 22px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 22px;
   padding: 0 8px;
   color: var(--ink-soft);
   font: inherit;
@@ -5453,8 +5459,17 @@ function keydown(event: KeyboardEvent) {
 .chat-message-refs .chat-ref > button:hover {
   background: var(--surface);
 }
-.chat-message-refs .chat-ref > button:disabled {
+.chat-message-refs .chat-ref > button > svg {
+  flex: none;
+}
+.chat-message-refs .chat-ref > button[aria-disabled="true"] {
   cursor: default;
+}
+/* The keyboard has no hover to read a cut title from, so focus spells it out. */
+.chat-message-refs .chat-ref > button:focus-visible > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 .chat-ref-picker small {
   direction: ltr;
@@ -7029,10 +7044,18 @@ function keydown(event: KeyboardEvent) {
     opacity: 1;
   }
   .chat-pane:not(.is-phone) .chat-message.user .chat-message-actions {
+    /* Beside the bubble, not below it: a row paints nothing outside itself. */
     position: absolute;
-    right: 4px;
-    bottom: -26px;
+    right: 100%;
+    bottom: 4px;
     margin: 0;
+    padding-right: 4px;
+  }
+  /* The copy button has left the foot, which holds nothing else until the
+     message was sent somewhere. */
+  .chat-pane:not(.is-phone) .chat-message.user:not(.has-sent) .chat-message-foot {
+    min-height: 0;
+    margin-top: 0;
   }
   .chat-pane:not(.is-phone) .chat-message.user {
     position: relative;

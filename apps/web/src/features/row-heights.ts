@@ -13,7 +13,7 @@ export function estimateRowHeight(item: DisplayItem, width: number): number {
     user = item.role === "user";
   // About 7.5px a character at the body size; a user's bubble is narrower and padded.
   const chars = Math.max(20, Math.floor(((user ? width * 0.8 : Math.min(width, 820)) - (user ? 34 : 0)) / 7.5));
-  let height = user ? 46 : 58,
+  let height = user ? 32 : 58,
     fence = false;
   for (const line of text.split("\n")) {
     if (line.trimStart().startsWith("```")) {
