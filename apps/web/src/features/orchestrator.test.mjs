@@ -9,6 +9,7 @@ import {
   isPillAction,
   attention,
   attentionLine,
+  stallDetail,
   conditionJudge,
   counts,
   hasAutoChecks,
@@ -968,6 +969,15 @@ test("a row to accept says what is still missing, a failed check apart, and else
   });
   assert.deepEqual(line([person]), { state: false, failed: "", text: "请你确认：看过截图" });
   assert.deepEqual(line([]), { state: false, failed: "", text: "做完了" });
+});
+
+test("the full words of a stalled worker are kept only when the one line leaves some out", () => {
+  const stall = (reason, detail) => stallDetail({ stall: { kind: "failed", reason, detail } });
+  const full = "API Error: 502 Bad Gateway\nupstream connect error";
+  assert.equal(stall("A turn failed: API Error: 5…", full), full);
+  assert.equal(stall("A turn failed: API Error: 502 Bad Gateway", "API Error: 502 Bad Gateway"), undefined);
+  assert.equal(stall("额度用尽", null), undefined);
+  assert.equal(stallDetail({ stall: null }), undefined);
 });
 
 test("a ticket with no session offers no way to open it, and a cancelled one nothing at all", () => {

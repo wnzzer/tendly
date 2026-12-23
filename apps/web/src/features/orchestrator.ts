@@ -1107,6 +1107,12 @@ export function attentionLine(
   return { state: !text || !["question", "stuck", "ready"].includes(item.kind), failed: "", text };
 }
 
+/** All the client said when its worker stopped, when the one-line reason leaves some of it out. */
+export function stallDetail(ticket: Pick<Ticket, "stall">): string | undefined {
+  const detail = ticket.stall?.detail?.trim();
+  return detail && !ticket.stall!.reason.includes(oneLine(detail)) ? detail : undefined;
+}
+
 /** A ticket's tier, or none from a server older than tiers. */
 export const ticketTier = (ticket: Pick<Ticket, "risk">): RiskTier | undefined => ticket.risk?.tier ?? undefined;
 const tierRank = (tier: RiskTier) => RISK_TIERS.indexOf(tier);

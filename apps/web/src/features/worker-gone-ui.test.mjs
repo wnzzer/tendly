@@ -139,3 +139,30 @@ test("TicketInline warns and offers Restart and deliver when replying on a waiti
   assert.match(parkedHtml, /role="alert"[^>]*>The worker session is no longer running; your reply was parked/);
   assert.match(parkedHtml, />Restart and deliver</);
 });
+
+const details = (ticket, profile = profiles[0]) =>
+  renderToString(
+    createSSRApp(TicketDetails, {
+      ticket: { ...baseTicket, ...ticket },
+      profiles: [profile],
+      destinations: [profile],
+      restarting: false,
+      busy: false,
+      error: "",
+      now: Date.parse("2026-12-07T00:05:00Z"),
+    }),
+  );
+
+test("TicketDetails keeps all the client said behind a clipped reason", async () => {
+  const html = await details({
+    stall: {
+      kind: "failed",
+      reason: "Codex main turn failed: API Error: 5…",
+      detail: "API Error: 502 Bad Gateway\nupstream connect error",
+      session_id: "s-1",
+      since: "2026-12-07T00:00:00Z",
+    },
+  });
+  assert.match(html, /API Error: 5…/);
+  assert.match(html, /Original message<\/summary><pre[^>]*>API Error: 502 Bad Gateway\nupstream connect error<\/pre>/);
+});

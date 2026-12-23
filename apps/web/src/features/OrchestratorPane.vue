@@ -108,6 +108,7 @@ import {
   reviewEndable,
   settleable,
   settleNotes,
+  stallDetail,
   settleTicket,
   endReviews,
   waitingOn,
@@ -999,6 +1000,7 @@ const itemTip = (item: AttentionItem) =>
       itemState(item),
       item.ticket && item.kind === "ready" ? unmetText(item.ticket) : "",
       ...(item.kind === "plan" ? [] : [itemText(item), item.text]),
+      item.ticket ? stallDetail(item.ticket) : "",
     ]),
   ]
     .filter(Boolean)
@@ -1028,6 +1030,7 @@ const ticketTip = (ticket: Ticket) =>
     ...[ticket.held_endpoint?.reason, ticket.start_error, ticket.stall?.reason].map(
       reason => serverText(reason, t).original,
     ),
+    stallDetail(ticket),
     workerAsleep(ticket) && serverTip(ticket.worker_stop_reason, t),
     ticket.verifier_activity === "stopped" && serverTip(ticket.verifier_stop_reason, t),
   ]

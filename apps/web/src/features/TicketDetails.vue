@@ -22,6 +22,7 @@ import {
   reviewBudgetSummary,
   reviewDeferredText,
   since,
+  stallDetail,
   ticketAcceptanceActions,
   ticketAttention,
   ticketFallbacks,
@@ -188,16 +189,24 @@ const notes = computed(() => {
   const server = (text: string | null | undefined) => serverText(text, t);
   const plain = (text: string) => ({ text, original: undefined });
   const own = need ? attentionText(ticket, need, t) : "";
-  const said: { text: string; original?: string }[] = [
+  // A reason is one line and may be clipped; what the client said in full is behind it.
+  const stalled = (reason: string) => {
+    const said = server(reason);
+    const detail = stallDetail(ticket);
+    return { text: said.text, original: detail ?? said.original, open: !!detail };
+  };
+  const said: { text: string; original?: string; open?: boolean }[] = [
     server(ticket.start_error),
     plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : ""),
     plain(slotWait ? waitingText(slotWait, t) : ""),
-    server(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
+    stalled(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
     server(ticket.stall?.pending_failover ? ticket.blocked : ""),
     need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
-      ? own === need.text
-        ? plain(own)
-        : server(need.text)
+      ? need.text === ticket.stall?.reason
+        ? stalled(need.text)
+        : own === need.text
+          ? plain(own)
+          : server(need.text)
       : plain(""),
     server(selected.value?.usable === false ? selected.value.reason_text : ""),
     reserve?.message ? server(reserve.message) : plain(reserve?.unknown ? t("Quota unknown") : ""),
@@ -435,7 +444,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
       </div>
       <div v-for="note in notes" :key="note.text" class="td-note">
         {{ note.text }}
-        <details v-if="note.original" class="td-original">
+        <details v-if="note.original" class="td-original" :open="note.open">
           <summary>{{ t("Original message") }}</summary>
           <pre>{{ note.original }}</pre>
         </details>
