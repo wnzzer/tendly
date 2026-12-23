@@ -1,5 +1,17 @@
 <script setup lang="ts">
-import { computed, h, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from "vue";
+import {
+  computed,
+  h,
+  inject,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+  type Ref,
+} from "vue";
 import { WORKSPACE_GIT } from "./workspace-git";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import {
@@ -212,7 +224,7 @@ const supported = computed(() => isPreview.value || capabilities.structuredChat 
 const mode = ref<"structured" | "pty" | undefined>(props.previewSnapshot?.mode),
   running = ref(props.previewSnapshot?.running ?? false),
   truncated = ref(!!props.previewSnapshot?.truncated),
-  events = ref<ChatEvent[]>(props.previewSnapshot?.events ?? []);
+  events = shallowRef<ChatEvent[]>(props.previewSnapshot?.events ?? []);
 const legacyAvailable = computed(
   () =>
     !isPreview.value &&
