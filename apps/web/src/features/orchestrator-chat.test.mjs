@@ -9,6 +9,7 @@ import {
   parseReportBatch,
   plannedRequirement,
 } from "./orchestrator-chat.ts";
+import { toolRuns } from "./tool-runs.ts";
 
 const B = "11111111-2222-3333-4444-555555555555";
 const C = "66666666-7777-8888-9999-000000000000";
@@ -247,6 +248,72 @@ test("a plan is found in the result of the brain's tendly_ticket call, under any
   assert.equal(plannedRequirement({ name: "mcp__tendly__tendly_ticket", text, status: "failed" }), undefined);
   assert.equal(plannedRequirement({ name: "mcp__tendly__tendly_list", text }), undefined);
   assert.equal(plannedRequirement({ name: "mcp__tendly__tendly_ticket", text: '{"requirements":[]}' }), undefined);
+});
+
+test("only a plan's answer is a plan: other actions name a requirement too", () => {
+  const claude = value =>
+    plannedRequirement({
+      name: "mcp__tendly__tendly_ticket",
+      status: "completed",
+      text: JSON.stringify(value, null, 2),
+    });
+  assert.equal(claude({ requirement_id: B, status: "draft", warnings: [], tickets: [], next: "A draft" }), B);
+  // get, with fields and without; add; update; restart; settle; list.
+  assert.equal(claude({ requirement_id: B, brain_session_id: B, ticket_id: B, task: "Do it" }), undefined);
+  assert.equal(
+    claude({ requirement: { id: B, status: "draft" }, tickets: [{ id: B, requirement_id: B, stage: "draft" }] }),
+    undefined,
+  );
+  assert.equal(claude({ added: B, key: "B", stage: "draft", progress: {} }), undefined);
+  assert.equal(claude({ updated: B, stage: "draft", warning: null }), undefined);
+  assert.equal(claude({ restarted: B, key: "A", requirement_id: B, stage: "running" }), undefined);
+  assert.equal(claude({ requirements: [{ id: B, tickets: [{ requirement_id: B }] }] }), undefined);
+});
+
+test("a plan is told apart by its arguments where the client shows them", () => {
+  const plan = { action: "plan", title: 'Fix "it"', tickets: [{ key: "A", title: "Other", task: "a\nb" }] };
+  const result = JSON.stringify({ requirement_id: B, status: "draft", tickets: [] }, null, 2);
+  // Pi: the arguments, then the result.
+  const pi = (args, text) =>
+    plannedRequirement({ name: "tendly_ticket", status: "completed", text: `${JSON.stringify(args)}\n${text}` });
+  assert.equal(pi(plan, result), B);
+  assert.equal(pi({ action: "add", requirement_id: B, ticket: {} }, `{"added":"${B}"}`), undefined);
+  // Codex: the arguments alone, so the plan is looked up by its title.
+  const requirements = [
+    { id: "old", title: 'Fix "it"', created_at: "2026-12-01T00:00:00Z" },
+    { id: "new", title: 'Fix "it"', created_at: "2026-12-02T00:00:00Z" },
+    { id: "other", title: "Other", created_at: "2026-12-03T00:00:00Z" },
+  ];
+  const codex = (text, status = "completed") =>
+    plannedRequirement({ name: "tendly / tendly_ticket", status, text }, requirements);
+  const args = JSON.stringify(plan);
+  assert.equal(codex(args), "new");
+  assert.equal(codex(`${args.slice(0, -20)}\n[truncated]`), "new");
+  assert.equal(codex(args, "running"), undefined);
+  assert.equal(codex(args, "failed"), undefined);
+  assert.equal(codex(JSON.stringify({ ...plan, title: "Not there yet" })), undefined);
+  assert.equal(codex(JSON.stringify({ action: "get", requirement_id: B })), undefined);
+  assert.equal(codex(JSON.stringify({ action: "cancel", requirement_id: B })), undefined);
+});
+
+test("a run that holds a plan still folds: only a failed call stands apart", () => {
+  const call = (id, status = "completed") => ({
+    type: "tool",
+    id,
+    name: "mcp__tendly__tendly_ticket",
+    status,
+    text: id === "plan" ? `{"requirement_id":"${B}","status":"draft"}` : "{}",
+  });
+  const runs = toolRuns([call("list"), call("plan"), call("get"), call("bad", "failed")]);
+  assert.deepEqual(
+    runs.map(run => run.tools.map(tool => tool.id)),
+    [["list", "plan", "get"], ["bad"]],
+  );
+  assert.deepEqual(runs[0].tools.map(tool => plannedRequirement(tool)).filter(Boolean), [B]);
+  // The pane folds by count alone and keeps the plan's card beside the fold, not inside it.
+  const pane = readFileSync(new URL("./ChatSessionPane.vue", import.meta.url), "utf8");
+  assert.match(pane, /:is="item\.tools\.length > 1 \? 'details' : 'div'"/);
+  assert.match(pane, /<\/component>\s*(?:<!--.*?-->\s*)?<OrchestratorPlan v-for="id in plannedIn\(item\)"/);
 });
 
 test("only the conversation keeps what the person and the brain said", () => {

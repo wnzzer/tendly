@@ -42,6 +42,11 @@ export function estimateRowHeight(item: DisplayItem, width: number): number {
   return Math.round(height);
 }
 
+/** A plan's card (OrchestratorPlan.vue): its head and a row a ticket; nothing without tickets. */
+export function estimatePlanHeight(tickets: number): number {
+  return tickets ? 130 + 63 * tickets : 0;
+}
+
 /**
  * The heights rows were measured at, by session, row and width: a tab that
  * comes back, or a view rebuilt, lays its rows out at their real size at once.

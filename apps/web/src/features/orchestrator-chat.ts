@@ -152,13 +152,52 @@ export function batchTitle(
   return parts.join(" · ") || t("Tendly notice");
 }
 
+/** How the server answers `plan`, and no other action: the new requirement's id, then its draft status. */
+const PLAN_RESULT = /\{\s*"requirement_id"\s*:\s*"([0-9a-f-]{36})"\s*,\s*"status"\s*:\s*"draft"/;
+/** A plan's arguments cut short before they end: its title comes before its tickets. */
+const PLAN_START = /^\{\s*"action"\s*:\s*"plan"\s*,\s*"title"\s*:\s*("(?:[^"\\]|\\.)*")/;
+
+/** What a call's text says it was asked, when the client shows the arguments (on the first line). */
+function ticketCall(text: string): { action: string; title?: string } | undefined {
+  const line = text.split("\n", 1)[0]!;
+  if (!line.startsWith('{"')) return undefined;
+  try {
+    const { action, title } = JSON.parse(line) as Record<string, unknown>;
+    if (typeof action !== "string") return undefined;
+    return { action, ...(typeof title === "string" ? { title } : {}) };
+  } catch {
+    const title = PLAN_START.exec(line)?.[1];
+    try {
+      return title ? { action: "plan", title: JSON.parse(title) as string } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 /**
- * The requirement a `tendly_ticket` call planned, read from its result. The
- * name carries the client's MCP prefix (`mcp__tendly__tendly_ticket`, …).
+ * The requirement a `tendly_ticket` call planned: only `plan` makes one, though
+ * other actions name one too. The tool's name carries the client's MCP prefix
+ * (`mcp__tendly__tendly_ticket`, …). What the call's text holds is also the
+ * client's: Claude Code and Gemini show the result, Pi the arguments and then
+ * the result, Codex the arguments alone, so there the plan is found among
+ * `requirements` by its title (the newest, should two share it).
  */
-export function plannedRequirement(tool: { name: string; text?: string; status?: string }): string | undefined {
+export function plannedRequirement(
+  tool: { name: string; text?: string; status?: string },
+  requirements: readonly { id: string; title: string; created_at: string }[] = [],
+): string | undefined {
   if (!/tendly_ticket$/.test(tool.name) || tool.status === "failed" || !tool.text) return undefined;
-  return /"requirement_id"\s*:\s*"([0-9a-f-]{36})"/.exec(tool.text)?.[1];
+  const asked = ticketCall(tool.text);
+  if (asked && asked.action !== "plan") return undefined;
+  const planned = PLAN_RESULT.exec(tool.text)?.[1];
+  if (planned || !asked || tool.status === "running") return planned;
+  return requirements
+    .filter(requirement => requirement.title === asked.title)
+    .reduce<(typeof requirements)[number] | undefined>(
+      (newest, one) => (newest && Date.parse(newest.created_at) >= Date.parse(one.created_at) ? newest : one),
+      undefined,
+    )?.id;
 }
 
 /** What the super agent's pane offers the brain's conversation inside it. */
