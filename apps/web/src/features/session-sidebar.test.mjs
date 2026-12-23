@@ -432,3 +432,41 @@ test("reviewer sessions in the sidebar are distinguished from ordinary sessions 
     orchestrator.knownBrains.value = previous;
   }
 });
+
+test("the sidebar draws no session until it is known which are the super agent's, and all if that cannot be read", async t => {
+  const orchestrator = await server.ssrLoadModule("/src/features/orchestrator.ts");
+  const recent = { created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+  const props = sidebarProps({ sessions: [session("current", recent), session("worker", recent)] });
+  const saved = globalThis.fetch;
+  let answer;
+  globalThis.fetch = () => new Promise(resolve => (answer = resolve));
+  t.after(() => {
+    globalThis.fetch = saved;
+    orchestrator.knownBrains.value = [];
+  });
+
+  const failing = orchestrator.refreshBrains();
+  const waiting = (await render(Sidebar, props)).html;
+  assert.doesNotMatch(waiting, /Fixture (current|worker)/);
+  assert.doesNotMatch(waiting, /No sessions in this workspace/, "not known to be empty either");
+  answer(new Response("{}", { status: 404 }));
+  await assert.rejects(failing);
+  const without = (await render(Sidebar, props)).html;
+  assert.match(without, /Fixture current/);
+  assert.match(without, /Fixture worker/, "a server without super agents lists every session");
+
+  const reading = orchestrator.refreshBrains();
+  assert.equal(orchestrator.brainsPending.value, true);
+  const brain = { session: session("brain"), running: 0, waiting: 0, worker_session_ids: ["worker"] };
+  answer(Response.json({ brains: [brain] }));
+  await reading;
+  assert.equal(orchestrator.brainsPending.value, false);
+  const known = (await render(Sidebar, props)).html;
+  assert.match(known, /Fixture current/);
+  assert.doesNotMatch(known, /Fixture worker/);
+
+  const later = orchestrator.refreshBrains();
+  assert.equal(orchestrator.brainsPending.value, false, "only the first answer is waited for");
+  answer(Response.json({ brains: [brain] }));
+  await later;
+});

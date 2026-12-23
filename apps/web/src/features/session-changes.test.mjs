@@ -1,11 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { nextTick, ref, shallowRef } from "vue";
 import {
   asksBeforeDiscard,
   deletableSessions,
   isAlreadyGone,
   opensOnArrival,
   replaceSession,
+  useSessionChanges,
 } from "./session-changes.ts";
 import { ApiConnectionError, ApiError } from "./api.ts";
 
@@ -93,4 +95,62 @@ test("the server's copy of a session replaces only that one", () => {
     ["a", "b"],
     "the list passed in is left as it was",
   );
+});
+
+test("a discard prompt goes with its session or its pane, and without one no poll walks the sessions", async () => {
+  let reads = 0;
+  const counted = value =>
+    new Proxy(value, {
+      get(target, key, receiver) {
+        reads++;
+        return Reflect.get(target, key, receiver);
+      },
+      ownKeys(target) {
+        reads++;
+        return Reflect.ownKeys(target);
+      },
+    });
+  const poll = () => [
+    counted(session("temporary", { ephemeral: true, status: "running", workspace_id: "w" })),
+    ...Array.from({ length: 50 }, (_, index) => counted(session(`ticket-${index}`))),
+  ];
+  const pane = {
+    type: "pane",
+    id: "p1",
+    kind: "agent_chat",
+    title: "",
+    metadata: { session_id: "temporary", workspace_id: "w" },
+  };
+  const empty = { type: "pane", id: "p2", kind: "empty", title: "" };
+  const sessions = shallowRef(poll()),
+    layout = ref({ version: 1, root: pane });
+  const changes = useSessionChanges({
+    sessions,
+    layout,
+    canvas: ref(undefined),
+    report: cause => assert.fail(String(cause)),
+    t: key => key,
+    touch: () => {},
+  });
+  sessions.value = poll();
+  await nextTick();
+  layout.value = { version: 1, root: { ...pane } };
+  await nextTick();
+  assert.equal(reads, 0, "nothing is read while no question is asked");
+
+  assert.equal(await changes.confirmClosePane(pane), false);
+  assert.equal(changes.discardPrompt.value?.paneId, "p1");
+  sessions.value = poll();
+  await nextTick();
+  assert.equal(changes.discardPrompt.value?.paneId, "p1", "a poll that still has the session keeps the question");
+  sessions.value = poll().slice(1);
+  await nextTick();
+  assert.equal(changes.discardPrompt.value, undefined, "the session is gone");
+
+  sessions.value = poll();
+  assert.equal(await changes.confirmClosePane(pane), false);
+  await nextTick();
+  layout.value = { version: 1, root: empty };
+  await nextTick();
+  assert.equal(changes.discardPrompt.value, undefined, "the pane is gone");
 });

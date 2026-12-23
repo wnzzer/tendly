@@ -133,7 +133,9 @@ import "./styles.css";
 
 const { t, locale, setLocale } = useI18n();
 const workspaces = ref<Workspace[]>([]),
-  sessions = ref<Session[]>([]),
+  // Shallow: always replaced whole, never changed in place. Every ticket has a session, and
+  // a proxy for each object of each poll cost more than all that is drawn from them.
+  sessions = shallowRef<Session[]>([]),
   profiles = ref<EndpointProfile[]>([]);
 const selectedWorkspaceId = ref(""),
   selectedPaneId = ref<string>();
@@ -1681,6 +1683,8 @@ async function bootstrap() {
       request<BackendHealth>("/health"),
     ]);
     loaded.catch(() => {});
+    // The session list needs to know which are a super agent's before it draws them.
+    void refreshBrains().catch(() => undefined);
     const auth = await asked;
     authViaTailnet.value = !!auth.via_tailnet;
     if (auth.required && !auth.authenticated) {

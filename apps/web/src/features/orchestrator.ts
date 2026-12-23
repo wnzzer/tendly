@@ -5,7 +5,7 @@
  * nothing is read out of the brain's replies.
  */
 import type { EndpointProfile, ProviderKind, Session } from "@tendly/protocol";
-import { computed, ref } from "vue";
+import { computed, ref, shallowRef } from "vue";
 import { json, request } from "./api";
 import { permissionTarget, type PermissionRequest } from "./chat-approvals";
 import { profileUsable } from "./profile-preferences";
@@ -572,15 +572,24 @@ export const withdrawBrainMessage = (brainId: string, messageId: string) =>
 /**
  * The brains as last read, shared: the sidebar keeps it fresh, and opening a
  * session asks it whether that session is a brain, which opens in the super
- * agent's pane rather than as a plain conversation.
+ * agent's pane rather than as a plain conversation. Shallow: replaced whole,
+ * with an entry for every ticket's session.
  */
-export const knownBrains = ref<BrainSummary[]>([]);
+export const knownBrains = shallowRef<BrainSummary[]>([]);
 /** The ticket a session belongs to and its part in it, for the sidebar row's mark. */
 export const ticketMarks = computed(() => ticketSessionMarks(knownBrains.value));
 export const archivedBrainIds = ref<string[]>([]);
 export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
+/**
+ * The first answer is still to come: which sessions are a super agent's is not
+ * known yet. The session list waits for it instead of drawing a row for every
+ * ticket's session and taking them all out again; a failed read ends the wait.
+ */
+export const brainsPending = ref(false);
+let brainsRead = false;
 let refreshingBrains: Promise<BrainSummary[]> | undefined;
 export function refreshBrains(): Promise<BrainSummary[]> {
+  if (!brainsRead) brainsPending.value = true;
   return (refreshingBrains ??= request<{
     brains: BrainSummary[];
     archived_brain_ids?: string[];
@@ -589,9 +598,13 @@ export function refreshBrains(): Promise<BrainSummary[]> {
     .then(({ brains, archived_brain_ids, managed_session_ids }) => {
       archivedBrainIds.value = archived_brain_ids ?? [];
       managedTicketSessions.value = new Set(managed_session_ids ?? brains.flatMap(brain => brain.worker_session_ids));
+      brainsRead = true;
       return (knownBrains.value = brains);
     })
-    .finally(() => (refreshingBrains = undefined)));
+    .finally(() => {
+      refreshingBrains = undefined;
+      brainsPending.value = false;
+    }));
 }
 export const isBrain = (sessionId: string) =>
   archivedBrainIds.value.includes(sessionId) || knownBrains.value.some(brain => brain.session.id === sessionId);

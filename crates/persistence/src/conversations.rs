@@ -786,12 +786,18 @@ impl Store {
     pub fn carried_transcript(&self, id: SessionId, budget: usize) -> Result<Option<String>> {
         let conn = self.connection.lock().expect("sqlite lock");
         let session = id.to_string();
+        // Asked before every message. `append` keeps the latest configuration
+        // event among the anchors, so its place is read from there: looking
+        // for it among the events reads the whole history, which on a long
+        // conversation held the store for hundreds of milliseconds a message.
         let Some(boundary) = conn
             .query_row(
-                "SELECT max(seq) FROM conversation_events WHERE session_id=?1 AND json_extract(event_json,'$.type')='configuration'",
+                "SELECT json_extract(anchors,'$.configuration.seq') FROM conversation_meta WHERE session_id=?1",
                 [&session],
                 |r| r.get::<_, Option<i64>>(0),
-            )?
+            )
+            .optional()?
+            .flatten()
         else {
             return Ok(None);
         };
@@ -1433,6 +1439,49 @@ mod tests {
         assert!(
             both.contains("It is 50 ms") && both.contains("now add a test\n\nAssistant:\nAdded.")
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Asked before every message, so its cost must not grow with the history.
+    /// A row no JSON function can read stands in for the history: a query
+    /// that goes through it fails.
+    #[test]
+    fn what_a_message_carries_is_decided_without_reading_the_history() {
+        let path = std::env::temp_dir().join(format!("tendly-carried-{}.db", Uuid::new_v4()));
+        let store = Store::open(&path).unwrap();
+        let workspace = store.create_workspace("Fixture", "/fixture").unwrap();
+        let id = store
+            .create_session(workspace.id, ProviderKind::ClaudeCode, "Claude session")
+            .unwrap()
+            .id;
+        let append = |event: Value| store.append_conversation_event(id, event).unwrap();
+        assert_eq!(store.carried_transcript(id, 4096).unwrap(), None);
+        let old = append(json!({"type":"message","id":"u","role":"user","text":"an old one"}));
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversation_events SET event_json='not JSON' WHERE session_id=?1 AND seq=?2",
+                params![id.to_string(), old["seq"].as_u64()],
+            )
+            .unwrap();
+        // Beyond what storing a finished message looks back over.
+        for call in 0..=DELTA_REACH {
+            append(json!({"type":"tool","id":call.to_string(),"name":"Bash","status":"completed"}));
+        }
+        assert_eq!(store.carried_transcript(id, 4096).unwrap(), None);
+
+        assert!(store.switch_session_configuration(id, None, None).unwrap());
+        // What follows the boundary keeps its place, a client's exit included.
+        append(json!({"type":"ready"}));
+        append(json!({"type":"exit"}));
+        assert!(
+            store.carried_transcript(id, 4096).is_err(),
+            "the first message after a change does read what came before it"
+        );
+        append(json!({"type":"message","id":"n","role":"user","text":"next"}));
+        assert_eq!(store.carried_transcript(id, 4096).unwrap(), None);
         let _ = std::fs::remove_file(path);
     }
 
