@@ -302,9 +302,8 @@ async function refresh() {
         .then(tokens => {
           if (tokenRequest === tokensRevision) ticketTokens.value = tokens;
         })
-        .catch(() => {
-          if (tokenRequest === tokensRevision) ticketTokens.value = {};
-        });
+        // The last sums stand until they can be read again.
+        .catch(() => undefined);
     }
     void listEndpointHolds()
       .then(holds => (endpointHolds.value = holds))
@@ -341,8 +340,13 @@ watch(
     ++refreshRevision;
     views.value = [];
     fullViews.value = {};
-    ticketDetailId.value = "";
     ticketTokens.value = {};
+    // What was open or said is about the other super agent's tickets.
+    ticketDetailId.value = "";
+    riskAction.value = undefined;
+    confirming.value = undefined;
+    endedLine.value = "";
+    batchOutcome.value = [];
     actionErrors.value = {};
     void refresh();
   },
@@ -469,27 +473,30 @@ function showTicket(id: string, restart = false) {
 async function saveTicketConfiguration(configuration: TicketConfiguration) {
   const ticket = ticketDetail.value;
   if (!ticket || busy.value) return;
+  const shown = sameBrain();
+  const open = () => shown() && ticketDetailId.value === ticket.id;
   busy.value = `executor:${ticket.id}`;
   ticketDetailError.value = "";
   try {
     await (restartingTicket.value ? restartTicket : setExecutor)(ticket.id, configuration);
-    ticketDetailId.value = "";
+    if (open()) ticketDetailId.value = "";
     await refresh();
   } catch (error) {
-    ticketDetailError.value = errorMessage(error);
+    if (open()) ticketDetailError.value = errorMessage(error);
   } finally {
     busy.value = "";
   }
 }
 async function restartTicketNow(ticket: Ticket) {
   if (busy.value) return;
+  const shown = sameBrain();
   busy.value = `restart:${ticket.id}`;
   ticketDetailError.value = "";
   try {
     await restartTicket(ticket.id);
     await refresh();
   } catch (error) {
-    ticketDetailError.value = errorMessage(error);
+    if (shown() && ticketDetailId.value === ticket.id) ticketDetailError.value = errorMessage(error);
   } finally {
     busy.value = "";
   }
@@ -849,7 +856,9 @@ function mention(reference: ObjectRef) {
 const requirementActions = (view: RequirementView): RowActions =>
   withMentionAction(requirementCancellable(view.requirement) ? REQUIREMENT_ACTIONS : { menu: [] });
 async function runInterrupt(ticket: Ticket) {
-  showBatchOutcome(await runBatch(batchPlan("interrupt", [ticket]), ""));
+  const shown = sameBrain();
+  const outcome = await runBatch(batchPlan("interrupt", [ticket]), "");
+  if (shown()) showBatchOutcome(outcome);
 }
 async function interrupt(ticket: Ticket) {
   busy.value = `interrupt:${ticket.id}`;
@@ -862,12 +871,14 @@ async function interrupt(ticket: Ticket) {
 }
 /** Said to one worker: sent when it is between turns, steered while it is in one. */
 async function sendInline(ticket: Ticket, text: string, place?: Place) {
+  const shown = sameBrain();
   busy.value = `send:${ticket.id}`;
   inlineError.value = "";
   const targetPlace = place ?? inline.value?.place ?? "drawer";
   const targetKind = inline.value?.kind === "message" ? "message" : "answer";
   try {
     const [step] = await runBatch(batchPlan(inTurn(ticket) ? "steer" : "send", [ticket]), text);
+    if (!shown()) return;
     if (step.error) inlineError.value = step.error;
     else if (step.skip) inlineError.value = t("It has no running worker to tell");
     else if (step.parked) {
@@ -893,6 +904,7 @@ async function sendInline(ticket: Ticket, text: string, place?: Place) {
 /** Park the reply if not sent yet, then restart the ticket so the new worker receives it. */
 async function restartAndDeliverInline(ticket: Ticket, text?: string, place?: Place) {
   if (busy.value) return;
+  const shown = sameBrain();
   busy.value = `restart:${ticket.id}`;
   inlineError.value = "";
   const targetPlace = place ?? inline.value?.place ?? "drawer";
@@ -902,15 +914,16 @@ async function restartAndDeliverInline(ticket: Ticket, text?: string, place?: Pl
     if (text !== undefined) {
       const [step] = await runBatch(batchPlan("send", [ticket]), text);
       if (step.error) {
-        inlineError.value = step.error;
+        if (shown()) inlineError.value = step.error;
         return;
       }
       if (step.skip) {
-        inlineError.value = t("It has no running worker to tell");
+        if (shown()) inlineError.value = t("It has no running worker to tell");
         return;
       }
       // A worker is there after all and has it: nothing to restart.
       if (!step.parked) {
+        if (!shown()) return;
         inline.value = undefined;
         if (step.queued) showBatchOutcome([step]);
         await refresh();
@@ -918,9 +931,11 @@ async function restartAndDeliverInline(ticket: Ticket, text?: string, place?: Pl
       }
     }
     await restartTicket(ticket.id, undefined, stopped);
+    if (!shown()) return;
     inline.value = undefined;
     await refresh();
   } catch (error) {
+    if (!shown()) return;
     // Only a kept message gets this far, so it stays there to try again.
     inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true, stopped };
     inlineError.value = t("The worker was not restarted; your message is kept. {reason}", {
@@ -938,14 +953,16 @@ async function swapInline(ticket: Ticket, configuration: TicketConfiguration) {
   await moveTicket(ticket, configuration);
 }
 async function moveTicket(ticket: Ticket, configuration: TicketConfiguration) {
+  const shown = sameBrain();
   busy.value = `executor:${ticket.id}`;
   inlineError.value = "";
   try {
     await (ticket.stage === "running" ? restartTicket : setExecutor)(ticket.id, configuration);
+    if (!shown()) return;
     inline.value = undefined;
     await refresh();
   } catch (error) {
-    inlineError.value = errorMessage(error);
+    if (shown()) inlineError.value = errorMessage(error);
   } finally {
     busy.value = "";
   }
@@ -953,6 +970,7 @@ async function moveTicket(ticket: Ticket, configuration: TicketConfiguration) {
 async function confirmed() {
   const choice = confirming.value;
   if (!choice || confirmLocked.value) return;
+  const shown = sameBrain();
   busy.value = "confirm";
   confirmError.value = "";
   try {
@@ -961,12 +979,13 @@ async function confirmed() {
     else if (choice.kind === "interrupt") await runInterrupt(choice.ticket);
     else {
       await restartTicket(choice.ticket.id, choice.configuration);
-      inline.value = undefined;
+      if (shown()) inline.value = undefined;
     }
-    confirming.value = undefined;
+    // Unless another was asked since, for the super agent shown now.
+    if (confirming.value === choice) confirming.value = undefined;
     await refresh();
   } catch (error) {
-    confirmError.value = errorMessage(error);
+    if (confirming.value === choice) confirmError.value = errorMessage(error);
   } finally {
     busy.value = "";
   }
@@ -981,6 +1000,10 @@ const pickedTickets = computed(() =>
 );
 const pickedWorkers = computed(() => pickedTickets.value.filter(reachable));
 const pickedReviews = computed(() => pickedTickets.value.filter(reviewEndable));
+/** Those already ending are left out of the request, so only when all are is there nothing to ask for. */
+const endReviewLocked = computed(
+  () => !!busy.value || pickedReviews.value.every(ticket => pending.value.has(ticket.id)),
+);
 function pick(ticket: Ticket, on: boolean) {
   const next = new Set(picked.value);
   if (on) next.add(ticket.id);
@@ -999,9 +1022,11 @@ function showBatchOutcome(outcome: BatchOutcome[]) {
 async function batch(action: BatchAction) {
   const content = batchText.value.trim();
   if ((action !== "interrupt" && !content) || anyLocked(pickedWorkers.value)) return;
+  const shown = sameBrain();
   busy.value = `batch:${action}`;
   try {
     const outcome = await runBatch(batchPlan(action, pickedWorkers.value), content);
+    if (!shown()) return;
     showBatchOutcome(outcome);
     if (action !== "interrupt" && outcome.some(step => step.call && !step.error)) batchText.value = "";
     // Done with them: the bar goes, and what happened shows for a moment in the drawer's head.
@@ -2189,7 +2214,7 @@ async function setUp() {
               <span class="orch-bar-note">{{
                 t("{count} delivered with a review still open", { count: pickedReviews.length })
               }}</span>
-              <button type="button" :disabled="anyLocked(pickedReviews)" @click="endTicketReviews(pickedReviews)">
+              <button type="button" :disabled="endReviewLocked" @click="endTicketReviews(pickedReviews)">
                 {{ t("End review") }}
               </button>
             </div>

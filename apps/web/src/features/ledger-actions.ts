@@ -9,7 +9,7 @@
  * shown at once; the list is read again behind it, for what the answer does
  * not cover (a ticket it unblocked, once the scheduler takes it).
  */
-import { shallowRef, type Ref } from "vue";
+import { getCurrentScope, onScopeDispose, shallowRef, type Ref } from "vue";
 import type { RequirementView } from "./orchestrator";
 
 export type PendingKind = "accept" | "settle" | "end_review" | "check" | "approve";
@@ -44,6 +44,13 @@ export function createLedgerActions(options: {
   const pending = shallowRef<ReadonlyMap<string, PendingKind>>(new Map());
   const running = new Set<{ requirementId: string; overlapped: boolean }>();
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The pane is gone: an answer still on its way has no list to read again. */
+  let disposed = false;
+  if (getCurrentScope())
+    onScopeDispose(() => {
+      disposed = true;
+      clearTimeout(refreshTimer);
+    });
 
   function mark(ids: readonly string[], kind?: PendingKind) {
     const next = new Map(pending.value);
@@ -77,6 +84,7 @@ export function createLedgerActions(options: {
   /** Requests that end together read the list once, after the last; a slow one keeps it waiting only so long. */
   function settle(id: string) {
     mark([id]);
+    if (disposed) return;
     if (running.size) {
       refreshTimer ??= setTimeout(reread, REFRESH_DELAY);
       return;

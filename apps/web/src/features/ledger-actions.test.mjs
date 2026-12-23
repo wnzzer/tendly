@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { shallowRef } from "vue";
+import { effectScope, shallowRef } from "vue";
 import { createLedgerActions } from "./ledger-actions.ts";
 
 const ticket = (id, stage = "review") => ({ id, stage });
@@ -167,4 +167,19 @@ test("an answer for a super agent no longer shown leaves the reads of this one a
   const book = ledger([]);
   await book.run(accept("a"), async () => view("r", [ticket("a", "delivered")]));
   assert.equal(book.calls.invalidate, 0);
+});
+
+test("nothing is read again once the pane is gone", async () => {
+  const scope = effectScope();
+  const book = scope.run(() => ledger([view("r", [ticket("a"), ticket("b")])]));
+  const [one, two] = [deferred(), deferred()];
+  const first = book.run(accept("a"), () => one.promise);
+  const second = book.run(accept("b"), () => two.promise);
+  one.resolve(view("r", [ticket("a", "delivered"), ticket("b")]));
+  await first; // Its read now waits for the other.
+  scope.stop();
+  await new Promise(done => setTimeout(done, 350));
+  two.resolve(view("r", [ticket("a", "delivered"), ticket("b", "delivered")]));
+  await second;
+  assert.equal(book.calls.refresh, 0);
 });

@@ -229,3 +229,101 @@ test("an acceptance answered from before another ticket's retry does not undo it
   await settled();
   assert.deepEqual([shown("a1").stage, shown("a2").stage], ["delivered", "running"]);
 });
+
+for (const [name, send] of [
+  ["restarting a ticket", (state, item) => state.restartTicketNow(item)],
+  ["saving its endpoint", state => state.saveTicketConfiguration({ endpoint_id: "e" })],
+])
+  for (const end of ["answer", "refuse"])
+    test(`${name} leaves the page open for another super agent alone, on ${end}`, async () => {
+      const { state, held, show, shown } = await openPane();
+      state.showTicket("a1");
+      void send(state, shown("a1"));
+      assert.equal(held.length, 1);
+      await show("B");
+      state.showTicket("b1");
+      held[0][end](end === "answer" ? view("r-a", [ticket("a1")]) : "The worker is still running");
+      await settled();
+      assert.equal(state.ticketDetailId, "b1");
+      assert.equal(state.ticketDetailError, "");
+      assert.equal(state.busy, "");
+    });
+
+for (const [name, send] of [
+  ["a message", (state, item) => state.sendInline(item, "Go on", "drawer")],
+  ["an interrupt", (state, item) => state.interrupt(item)],
+  [
+    "a batch",
+    (state, item) => {
+      state.pick(item, true);
+      state.batchText = "Go on";
+      return state.batch("send");
+    },
+  ],
+])
+  test(`${name} refused after another super agent is shown says nothing there`, async () => {
+    const running = { stage: "running", activity: "working", session_id: "s-a1" };
+    const { state, held, ledgers, show, shown } = await openPane();
+    ledgers.A = [view("r-a", [ticket("a1", running), ticket("a2")])];
+    await show("B");
+    await show("A");
+    void send(state, shown("a1"));
+    await settled();
+    assert.equal(held.length, 1);
+    await show("B");
+    state.inline = { place: "drawer", ticketId: "b1", kind: "message" };
+    held[0].refuse("The session is gone");
+    await settled();
+    assert.equal(state.inline?.ticketId, "b1");
+    assert.equal(state.inlineError, "");
+    assert.deepEqual(state.batchOutcome, []);
+    assert.equal(state.busy, "");
+  });
+
+test("what was open or said for one super agent goes when another is shown", async () => {
+  const { state, show, shown } = await openPane();
+  state.showTicket("a1");
+  state.openRiskAction({ kind: "force", ticket: shown("a1") });
+  state.confirming = { kind: "ticket", ticket: shown("a1") };
+  state.endedLine = "Review ended for A1";
+  state.showBatchOutcome([{ ticket: shown("a1"), call: "send" }]);
+  await show("B");
+  assert.equal(state.ticketDetailId, "");
+  assert.equal(state.riskAction, undefined);
+  assert.equal(state.confirming, undefined);
+  assert.equal(state.endedLine, "");
+  assert.deepEqual(state.batchOutcome, []);
+});
+
+test("token sums stay as last read when they cannot be read again", async () => {
+  const { state } = await openPane();
+  const read = globalThis.fetch;
+  let failed = 0;
+  state.ticketTokens = { a1: { total: 1 } };
+  globalThis.fetch = (input, init) => {
+    if (!String(input).includes("/usage?")) return read(input, init);
+    failed++;
+    return Promise.resolve(new Response("{}", { status: 500 }));
+  };
+  state.tokensAt = 0;
+  await state.refresh();
+  await settled();
+  assert.equal(failed, 1);
+  assert.deepEqual(state.ticketTokens, { a1: { total: 1 } });
+});
+
+test("the picked reviews can be ended while one of them already is, and are held once all are", async () => {
+  const { state, held, ledgers, show, shown } = await openPane();
+  const reviewed = { stage: "delivered", settle: { action: "end_review" } };
+  ledgers.A = [view("r-a", [ticket("a1", reviewed), ticket("a2", reviewed)])];
+  await show("B");
+  await show("A");
+  state.pick(shown("a1"), true);
+  state.pick(shown("a2"), true);
+  assert.equal(state.pickedReviews.length, 2);
+  void state.endTicketReviews([shown("a1")]);
+  assert.equal(state.endReviewLocked, false);
+  void state.endTicketReviews(state.pickedReviews);
+  assert.equal(held.length, 2);
+  assert.equal(state.endReviewLocked, true);
+});
