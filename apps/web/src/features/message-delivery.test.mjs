@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ApiConnectionError, ApiError } from "./api.ts";
+import { acknowledgeDraft, restoreSent, takeSent } from "./chat-model.ts";
 import { deliveryUncertain, pendingMessage, settleAccepted, settleFailed } from "./message-delivery.ts";
 
 const session = { endpoint_profile_id: "work", configuration_revision: 3 };
@@ -75,4 +76,67 @@ test("a failure for a message already replaced changes nothing", () => {
   settleFailed(draft, "other", "hello", new ApiError("Bad request", 400));
   assert.equal(draft.pending.id, "m1");
   assert.equal(draft.pending.state, "sending");
+});
+
+/** Sent from the pane: the composer is empty and open while the message is on its way. */
+const taken = (text = "hello", more = {}) => {
+  const draft = { ...sending(text), ...more };
+  takeSent(draft);
+  return draft;
+};
+const ticket = { kind: "ticket", id: "t1" },
+  other = { kind: "ticket", id: "t2" };
+const file = { path: ".tendly-files/a.png", name: "a.png", bytes: 1 };
+const refused = new ApiError("Bad request", 400);
+
+test("sending empties the composer, and what is typed meanwhile survives the acceptance", () => {
+  const draft = taken("hello", { references: [{ offset: 5, ref: ticket }], attachments: [file] });
+  assert.equal(draft.text, "");
+  assert.equal(draft.references, undefined);
+  assert.deepEqual(draft.attachments, []);
+  // Even the very same words: they are a message of their own.
+  draft.text = "hello";
+  settleAccepted(draft, "m1", "hello", { accepted: true, id: "m1" });
+  assert.equal(draft.text, "hello");
+  assert.equal(draft.pending, undefined);
+  const streamed = taken();
+  streamed.text = "hello";
+  acknowledgeDraft(streamed, [{ type: "message", id: "m1", role: "user", text: "hello" }]);
+  assert.equal(streamed.text, "hello");
+});
+
+test("a refused message comes back whole, above what was typed since", () => {
+  const alone = taken("hello", { references: [{ offset: 5, ref: ticket }], attachments: [file] });
+  settleFailed(alone, "m1", "wire content", refused);
+  assert.equal(alone.text, "hello");
+  assert.deepEqual(alone.references, [{ offset: 5, ref: ticket }]);
+  assert.deepEqual(alone.attachments, [file]);
+
+  const draft = taken("hello", { references: [{ offset: 5, ref: ticket }] });
+  draft.text = "next";
+  draft.references = [
+    { offset: 0, ref: ticket },
+    { offset: 4, ref: other },
+  ];
+  settleFailed(draft, "m1", "hello", refused);
+  assert.equal(draft.text, "hello\nnext");
+  assert.deepEqual(draft.references, [
+    { offset: 5, ref: ticket },
+    { offset: 10, ref: other },
+  ]);
+  assert.equal(draft.pending, undefined);
+});
+
+test("an uncertain message comes back once, and only it leaves when its event arrives", () => {
+  const draft = taken("hello", { references: [{ offset: 5, ref: ticket }], attachments: [file] });
+  draft.text = "next";
+  draft.references = [{ offset: 4, ref: other }];
+  settleFailed(draft, "m1", "hello", new ApiConnectionError("POST"));
+  restoreSent(draft);
+  assert.equal(draft.text, "hello\nnext");
+  assert.equal(draft.pending.state, "unknown");
+  assert.equal(acknowledgeDraft(draft, [{ type: "message", id: "m1", role: "user", text: "hello" }]), true);
+  assert.equal(draft.text, "next");
+  assert.deepEqual(draft.references, [{ offset: 4, ref: other }]);
+  assert.deepEqual(draft.attachments, []);
 });

@@ -5,7 +5,7 @@
  */
 import type { Session } from "@tendly/protocol";
 import { ApiConnectionError } from "./api";
-import { acknowledgeReceipt, clearSentDraft, type ChatDraft } from "./chat-model";
+import { acknowledgeReceipt, clearSentDraft, restoreSent, type ChatDraft } from "./chat-model";
 
 type Pending = NonNullable<ChatDraft["pending"]>;
 
@@ -54,10 +54,11 @@ export function settleAccepted(draft: ChatDraft, messageId: string, content: str
 
 /**
  * The send failed. One that may have arrived stays pending, marked uncertain;
- * one that was refused goes back into an empty composer.
+ * one that was refused is over. Either way its words are back in the composer.
  */
 export function settleFailed(draft: ChatDraft, messageId: string, content: string, cause: unknown) {
   if (draft.pending?.id !== messageId) return;
+  restoreSent(draft);
   if (deliveryUncertain(cause)) {
     draft.pending.state = "unknown";
     draft.notice =

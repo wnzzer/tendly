@@ -884,6 +884,10 @@ export interface ChatDraft {
     /** A message released from the local queue does not consume the draft being edited. */
     fromQueue?: boolean;
     steer?: boolean;
+    /** The message left the composer when it was sent, with these, so what is there now was typed since. */
+    taken?: boolean;
+    references?: ComposerReference[];
+    attachments?: Attachment[];
   };
   notice?: string;
 }
@@ -902,9 +906,53 @@ export function createChatDraftStore() {
 }
 export const chatDrafts = createChatDraftStore();
 export function clearSentDraft(draft: ChatDraft, text: string) {
-  if (draft.pending?.fromQueue || draft.text !== text) return;
+  const pending = draft.pending;
+  if (pending?.fromQueue || pending?.taken) return;
+  if (pending?.attachments?.length) {
+    const sent = new Set(pending.attachments.map(file => file.path));
+    draft.attachments = draft.attachments?.filter(file => !sent.has(file.path));
+  }
+  if (draft.text === text) {
+    draft.text = "";
+    draft.references = undefined;
+  } else if ((text || pending?.references?.length) && draft.text.startsWith(text + "\n")) {
+    // Put back above what was typed meanwhile (restoreSent): only that goes.
+    const start = text.length + 1;
+    draft.text = draft.text.slice(start);
+    draft.references = draft.references
+      ?.filter(({ offset }) => offset >= start)
+      .map(({ offset, ref }) => ({ offset: offset - start, ref }));
+  }
+}
+/**
+ * Sending empties the composer at once: it stays open while the message is on
+ * its way, and what is typed then is the next message. The sent one waits in
+ * the pending record, in case it has to come back.
+ */
+export function takeSent(draft: ChatDraft) {
+  if (!draft.pending) return;
+  draft.pending.taken = true;
+  if (draft.references?.length) draft.pending.references = draft.references;
+  if (draft.attachments?.length) draft.pending.attachments = draft.attachments;
   draft.text = "";
   draft.references = undefined;
+  draft.attachments = [];
+}
+/** Puts a message that did not go through back, above anything typed since. */
+export function restoreSent(draft: ChatDraft) {
+  const pending = draft.pending;
+  if (!pending?.taken) return;
+  pending.taken = false;
+  const { text, references: sent = [], attachments = [] } = pending;
+  const typed = draft.references ?? [];
+  const more = !!draft.text || typed.length > 0;
+  const prefix = more && (text || sent.length) ? text + "\n" : text;
+  // An object is referenced once in a message.
+  const added = typed.filter(({ ref }) => !sent.some(item => item.ref.kind === ref.kind && item.ref.id === ref.id));
+  const references = [...sent, ...added.map(({ offset, ref }) => ({ offset: prefix.length + offset, ref }))];
+  draft.text = prefix + draft.text;
+  draft.references = references.length ? references : undefined;
+  if (attachments.length) draft.attachments = [...attachments, ...(draft.attachments ?? [])];
 }
 export function acknowledgeDraft(draft: ChatDraft, events: readonly ChatEvent[]): boolean {
   const pending = draft.pending;

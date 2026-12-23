@@ -31,7 +31,9 @@ import {
   parseConversationSnapshot,
   pendingMessageRetry,
   pruneChatEvents,
+  restoreSent,
   sessionConfigurationPayload,
+  takeSent,
   type ChatDraft,
   type ChatEvent,
   type ChatItem,
@@ -1534,7 +1536,8 @@ const canConfigure = computed(
 const structuredSession = computed(
   () => mode.value === "structured" || (mode.value === undefined && props.session.interaction_mode === "structured"),
 );
-const composerDisabled = computed(() => !supported.value || !structuredSession.value || !!draft.value.pending);
+// Not while a message is on its way: a disabled field drops the focus, and the words typed next with it.
+const composerDisabled = computed(() => !supported.value || !structuredSession.value);
 const referenceRequests = orchestrator?.referenceRequests;
 if (referenceRequests) {
   watch(
@@ -2139,7 +2142,6 @@ async function send(queue = false) {
   // Attachment paths travel with the text, so an accepted receipt covers both.
   const typed = target.text;
   const content = composeMessage(typed, target.attachments ?? [], !!orchestrator);
-  target.attachments = [];
   target.pending = pendingMessage(messageId, content, typed, props.session);
   target.pending.targetRef = composerTarget.value?.ref;
   if (orchestrator) target.pending.mentions = mentionedRefs.value;
@@ -2147,6 +2149,7 @@ async function send(queue = false) {
   if (!queue && (composerTarget.value?.ref.kind === "ticket" || canQueue.value)) {
     target.pending.steer = true;
   }
+  takeSent(target);
   target.notice = undefined;
   error.value = "";
   await deliver(id, target);
@@ -2231,6 +2234,22 @@ async function retryDelivery() {
     error.value = t(errorMessage(cause));
   }
 }
+/**
+ * Putting text into a composer an input method is composing in would lose one
+ * or the other, so a message that comes back waits for the word to be finished.
+ */
+async function compositionOver(id: string) {
+  const busy = () => mounted.value && composing.value && props.session.id === id;
+  if (!busy()) return;
+  await new Promise<void>(done => {
+    const stop = watch([mounted, composing, () => props.session.id], () => {
+      if (busy()) return;
+      stop();
+      // The editor takes in the finished word just after the event that ends it.
+      setTimeout(done);
+    });
+  });
+}
 /** `requeue` is given for a message released from the queue: refused outright,
  * it goes back where the user put it rather than into the composer (which it
  * was never in), the way the Steer actions restore theirs. */
@@ -2266,9 +2285,12 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
       }),
     );
     if (receipt.delivery === "closed") {
+      if (!requeue) {
+        await compositionOver(id);
+        restoreSent(target);
+      }
       target.pending = undefined;
       if (requeue) requeue();
-      else if (!target.text) target.text = pending.text;
       if (routed) {
         if (props.session.id === id)
           recordReceipt(messageId, { ...routed, delivery: "closed", reason: receipt.reason });
@@ -2309,7 +2331,10 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
         target.notice = undefined;
       }
       requeue();
-    } else settleFailed(target, messageId, content, cause);
+    } else {
+      await compositionOver(id);
+      settleFailed(target, messageId, content, cause);
+    }
     if (routed && !deliveryUncertain(cause)) {
       if (props.session.id === id)
         recordReceipt(messageId, { ...routed, delivery: "failed", reason: errorMessage(cause) });
@@ -4176,6 +4201,7 @@ function keydown(event: KeyboardEvent) {
             type="submit"
             :aria-label="t('Send message')"
             :disabled="!canSend || composerTargetClosed"
+            @mousedown.prevent
           >
             ↑
           </button>
