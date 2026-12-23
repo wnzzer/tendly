@@ -55,13 +55,12 @@ import {
   checkTicket,
   createBrain,
   acceptanceHint,
+  attentionLine,
   attentionText,
   hasAutoChecks,
-  hasFailedChecks,
   isPillAction,
   RISK_TIER_LABEL,
   riskBadge,
-  isAcceptanceRunning,
   oneLine,
   recheckRequirement,
   recheckTicket,
@@ -601,11 +600,6 @@ const unmetText = (ticket: Ticket) => {
   const { failed, rest } = unmetHint(ticket);
   return [failed, rest].filter(Boolean).join(" · ");
 };
-function showAttentionChecks(ticket: Ticket): boolean {
-  return (
-    acceptBlocked.value === ticket.id || hasFailedChecks(ticket.acceptance) || isAcceptanceRunning(ticket.acceptance)
-  );
-}
 function primary(item: AttentionItem) {
   if (busy.value) return;
   if (item.kind === "plan") void act(`approve:${item.requirement.id}`, () => approveRequirement(item.requirement.id));
@@ -983,8 +977,37 @@ const DELIVERABLE: Record<Deliverable, string> = {
 const itemTitle = (item: AttentionItem) =>
   item.ticket ? `${item.ticket.key} ${item.ticket.title}` : item.requirement.title;
 const itemText = (item: AttentionItem) => (item.ticket ? attentionText(item.ticket, item, t) : item.text);
-/** Its text in full, and the error it sums up. */
-const itemTip = (item: AttentionItem) => [...new Set([itemText(item), item.text])].join("\n");
+/** Its state in words: what its mark stands for. */
+const itemState = (item: AttentionItem) =>
+  item.kind === "plan"
+    ? t("Plan to approve: {count} tickets", { count: Number(item.text) })
+    : item.kind === "watchdog"
+      ? itemText(item)
+      : t(
+          item.kind === "held" && item.ticket?.base_error
+            ? "Base unavailable"
+            : item.kind === "stuck" && item.ticket?.stall?.kind === "exited"
+              ? "Stuck (worker exited)"
+              : ATTENTION[item.kind].label,
+        );
+/** What a waiting row says under its title. */
+const itemLine = (item: AttentionItem) => attentionLine(item, t);
+/** The line in full with its state, and what the client itself said behind a reason that sums it up. */
+const itemTip = (item: AttentionItem) =>
+  [
+    ...new Set([
+      itemState(item),
+      item.ticket && item.kind === "ready" ? unmetText(item.ticket) : "",
+      ...(item.kind === "plan" ? [] : [itemText(item), item.text]),
+    ]),
+  ]
+    .filter(Boolean)
+    .join("\n");
+/** A waiting row's title in full, its requirement and, with several about, its workspace. */
+const whoTip = (item: AttentionItem) =>
+  item.ticket
+    ? [item.ticket.title, item.requirement.title, workspaceLabel(item.ticket.workspace_id)].filter(Boolean).join(" · ")
+    : item.requirement.title;
 /** What a queued ticket still waits on, as secondary text. */
 function afterOf(ticket: Ticket) {
   const blockers = ticket.stage === "queued" ? waitingOn(ticket, allTickets.value) : [];
@@ -1546,42 +1569,27 @@ async function setUp() {
             <div
               v-else
               :ref="row => (attRows[index] = row as HTMLElement | null)"
-              :class="['att-row', { first: index === current }]"
+              class="att-row"
               tabindex="0"
               @focus="current = index"
               @keydown.enter.self.prevent="primary(item)"
             >
-              <span :class="['att-mark', ATTENTION[item.kind].tone]">{{ ATTENTION[item.kind].mark }}</span>
-              <span class="att-who" :title="item.ticket ? `${item.ticket.title} · ${item.requirement.title}` : ''">
+              <span
+                :class="['att-mark', ATTENTION[item.kind].tone]"
+                role="img"
+                :title="itemState(item)"
+                :aria-label="itemState(item)"
+                >{{ ATTENTION[item.kind].mark }}</span
+              >
+              <span class="att-who" :title="whoTip(item)">
                 <template v-if="item.ticket"
                   ><ProviderIcon :provider="item.ticket.provider" :size="13" /><span class="att-who-text"
-                    >{{ item.ticket.key }} {{ item.ticket.title }}</span
+                    ><b>{{ item.ticket.key }}</b> {{ item.ticket.title }}</span
                   ></template
-                ><span v-else class="att-who-text">{{ item.requirement.title }}</span>
-                <span
-                  v-if="item.ticket && workspaceLabel(item.ticket.workspace_id)"
-                  class="orch-workspace-label"
-                  :title="workspaceName(item.ticket.workspace_id)"
-                  >{{ workspaceLabel(item.ticket.workspace_id) }}</span
+                ><span v-else class="att-who-text"
+                  ><b>{{ t("Plan") }}</b> {{ item.requirement.title }}</span
                 >
               </span>
-              <span class="att-what" :title="itemTip(item)">
-                <span :class="['att-state', ATTENTION[item.kind].tone]">{{
-                  item.kind === "plan"
-                    ? t("Plan to approve: {count} tickets", { count: Number(item.text) })
-                    : t(
-                        item.kind === "held" && item.ticket?.base_error
-                          ? "Base unavailable"
-                          : item.kind === "stuck" && item.ticket?.stall?.kind === "exited"
-                            ? "Stuck (worker exited)"
-                            : item.kind === "watchdog"
-                              ? itemText(item)
-                              : ATTENTION[item.kind].label,
-                      )
-                }}</span><template v-if="item.kind !== 'plan' && item.kind !== 'watchdog' && item.text">
-                  ·
-                  <InlineFileText :text="oneLine(itemText(item))" :open-file="refFor(item.ticket)" /></template
-              ></span>
               <span class="att-actions">
                 <template v-if="item.kind === 'plan'">
                   <button
@@ -1603,9 +1611,18 @@ async function setUp() {
                   @act="id => perform(item.ticket!, id, 'att')"
                 />
               </span>
+              <span :class="['att-what', { question: item.kind === 'question' }]" :title="itemTip(item)">
+                <template v-for="line in [itemLine(item)]" :key="item.kind"
+                  ><span v-if="line.state" :class="['att-state', ATTENTION[item.kind].tone]">{{ itemState(item) }}</span
+                  ><span v-if="line.failed" class="att-failed">{{ line.failed }}</span
+                  ><template v-if="line.text && (line.state || line.failed)"> · </template
+                  ><InlineFileText v-if="line.text" :text="line.text" :open-file="refFor(item.ticket)"
+                /></template>
+              </span>
             </div>
             <TicketAsk
               v-if="item.ticket && item.kind === 'question'"
+              class="att-ask"
               :ticket="item.ticket"
               :busy="!!busy"
               @reply="text => sendInline(item.ticket!, text, 'att')"
@@ -1628,46 +1645,6 @@ async function setUp() {
               @swap="configuration => swapInline(item.ticket!, configuration)"
               @restart-and-deliver="text => restartAndDeliverInline(item.ticket!, text, 'att')"
             />
-            <!-- One line: what keeps it from being delivered. The conditions and their output are in the drawer. -->
-            <div
-              v-if="attOpen && item.kind === 'ready' && item.ticket && showAttentionChecks(item.ticket)"
-              class="att-checks"
-            >
-              <span class="att-checks-msg" :title="unmetText(item.ticket)"
-                ><b v-if="unmetHint(item.ticket).failed">{{ unmetHint(item.ticket).failed }}</b
-                ><template v-if="unmetHint(item.ticket).failed && unmetHint(item.ticket).rest"> · </template
-                >{{ unmetHint(item.ticket).rest }}</span
-              >
-              <span class="att-checks-act">
-                <button type="button" class="orch-link" @click="showTicket(item.ticket.id)">
-                  {{ t("Details") }}
-                </button>
-                <button
-                  v-if="hasAutoChecks(item.ticket.acceptance)"
-                  type="button"
-                  class="orch-link"
-                  :disabled="!!busy"
-                  @click="act(`recheck:${item.ticket!.id}`, () => recheckTicket(item.ticket!.id))"
-                >
-                  {{ t("Recheck") }}
-                </button>
-                <TicketAcceptanceButton
-                  :ticket="item.ticket"
-                  :disabled="!!busy"
-                  force
-                  @accept="handleAccept(item.ticket, true)"
-                />
-                <button
-                  v-if="acceptBlocked === item.ticket.id"
-                  type="button"
-                  class="ac-dismiss"
-                  :aria-label="t('Dismiss')"
-                  @click="acceptBlocked = null"
-                >
-                  ×
-                </button>
-              </span>
-            </div>
           </template>
         </section>
         <p v-if="loadError" class="orch-error">{{ loadError }}</p>
@@ -2602,7 +2579,7 @@ async function setUp() {
   border-radius: var(--radius-sm);
   background: var(--surface);
 }
-/* waiting for you, opened out: a row each, its summary one line */
+/* waiting for you, opened out: a row each, what it asks on its own line under the title */
 /* A block in the column, not a card over the conversation: the conversation
    starts below it, and no shadow suggests it floats. */
 .orch-att {
@@ -2624,16 +2601,12 @@ async function setUp() {
 }
 .att-row {
   display: grid;
-  grid-template-columns: 20px minmax(0, 200px) minmax(0, 1fr) auto;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 4px 8px;
+  column-gap: 8px;
+  padding: 6px 8px;
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
-}
-.att-row.first {
-  background: var(--elevated);
 }
 .att-mark {
   display: grid;
@@ -2661,20 +2634,38 @@ async function setUp() {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-weight: 600;
   white-space: nowrap;
+}
+.att-who-text > b {
+  font-weight: 600;
 }
 .att-who-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Read in place: a question in full unless it runs very long, any other reason in two lines. */
 .att-what {
+  display: -webkit-box;
+  grid-column: 2 / -1;
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.att-what.question {
+  color: var(--ink);
+  -webkit-line-clamp: 6;
+}
+.att-failed {
+  color: var(--danger-ink);
+}
+/* Its quick replies line up with the question above them. */
+.att-ask {
+  margin: 2px 8px 8px 36px;
 }
 .att-state {
   font-weight: 600;
@@ -2814,14 +2805,7 @@ async function setUp() {
   background: var(--line-strong);
 }
 .narrow .att-row {
-  grid-template-columns: 20px minmax(0, 1fr) auto;
-  row-gap: 0;
   padding: 6px 6px 6px 8px;
-}
-.narrow .att-what {
-  grid-column: 2 / -1;
-  grid-row: 2;
-  font-size: var(--text-xs);
 }
 .narrow .orch-btn {
   height: 36px;
@@ -2889,60 +2873,6 @@ async function setUp() {
   min-height: 0;
   overflow: auto;
   padding-bottom: 10px;
-}
-.ac-dismiss {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  cursor: pointer;
-}
-.att-checks {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 0 8px 4px 36px;
-  font-size: var(--text-xs);
-}
-.att-checks-msg {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.att-checks-msg > b {
-  color: var(--danger-ink);
-  font-weight: inherit;
-}
-.att-checks-act {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-}
-.orch-link {
-  height: 24px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--accent-ink);
-  font: inherit;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.orch-link:hover:not(:disabled) {
-  background: var(--fill);
-}
-.orch-link:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.narrow .orch-link {
-  height: 36px;
 }
 .grp {
   padding: 8px 10px 2px;

@@ -8,6 +8,7 @@ import {
   acceptanceSummary,
   isPillAction,
   attention,
+  attentionLine,
   conditionJudge,
   counts,
   hasAutoChecks,
@@ -936,6 +937,37 @@ test("what a ticket still lacks says whose turn it is, and only a failure is a f
   assert.deepEqual(hint(review), { failed: "", rest: "还差：交叉审查" });
   assert.deepEqual(hint(review, person), { failed: "", rest: "还差：交叉审查 · 另有 1 项待你确认" });
   assert.deepEqual(hint({ ...failed, status: "running" }), { failed: "", rest: "正在检查验收：pnpm test" });
+});
+
+test("a waiting row says the question or the reason itself, and names its state only when the text does not", () => {
+  const tZh = formatWith(zhCN);
+  const line = (kind, text, over = {}) => attentionLine({ kind, text, ticket: ticket("A", "running", over) }, tZh);
+  const question = "积分最多抵扣多少？\n现有代码写的是 50%，需求里没有提到上限。";
+  assert.deepEqual(line("question", question), {
+    state: false,
+    failed: "",
+    text: "积分最多抵扣多少？ 现有代码写的是 50%，需求里没有提到上限。",
+  });
+  assert.equal(line("stuck", "额度已用完").state, false);
+  assert.equal(line("stuck", "").state, true, "with no reason to read, the state is what is left to say");
+  assert.equal(line("held", "额度已用完").state, true, "why a queued ticket waits needs its state");
+  assert.deepEqual(line("watchdog", "20 分钟没有进展"), { state: true, failed: "", text: "" });
+  assert.deepEqual(attentionLine({ kind: "plan", text: "4" }, tZh), { state: true, failed: "", text: "" });
+});
+
+test("a row to accept says what is still missing, a failed check apart, and else what was handed over", () => {
+  const tZh = formatWith(zhCN);
+  const person = { kind: "person", label: "看过截图", status: "pending", met: false };
+  const failed = { kind: "command", label: "pnpm test", status: "failed", met: false };
+  const line = acceptance =>
+    attentionLine({ kind: "ready", text: "做完了", ticket: ticket("A", "review", { acceptance }) }, tZh);
+  assert.deepEqual(line([failed, person]), {
+    state: false,
+    failed: "检查失败「pnpm test」",
+    text: "另有 1 项待你确认",
+  });
+  assert.deepEqual(line([person]), { state: false, failed: "", text: "请你确认：看过截图" });
+  assert.deepEqual(line([]), { state: false, failed: "", text: "做完了" });
 });
 
 test("a ticket with no session offers no way to open it, and a cancelled one nothing at all", () => {
