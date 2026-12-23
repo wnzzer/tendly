@@ -5,7 +5,7 @@
 //! `stream_event` and `result` messages out, with `control_response`s answering
 //! requests either way. Tool approvals arrive as the client's own
 //! `can_use_tool` requests and are answered on the same channel.
-use crate::chat_adapter::{Answers, ChatInit, Decision};
+use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use crate::native_chat::{
     Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, approval_scope, clip,
     clip_value, js_string, native_id, safe_integer, stringify, take_resume, truthy, valid_init,
@@ -96,7 +96,15 @@ enum Then {
     Initialize,
     SetModel {
         model: String,
-        effort: Option<String>,
+        effort: Option<Depth>,
+    },
+    /// The depth was taken; what the client runs at now is asked next.
+    SetDepth {
+        depth: Depth,
+    },
+    /// The client's own account of its settings after a depth change.
+    Applied {
+        depth: Depth,
     },
     SetPermission {
         mode: &'static str,
@@ -130,6 +138,8 @@ struct Claude {
     models: Option<Vec<Value>>,
     model: Option<String>,
     effort: Option<String>,
+    /// Neither the session nor its endpoint sets a depth: the client's own.
+    client_depth: bool,
     /// The id of the assistant message being written, as the client gave it.
     assistant_id: Option<Value>,
     /// Whether the turn has a complete assistant reply.
@@ -209,6 +219,7 @@ impl Claude {
             }
         };
         self.core.cwd = init.cwd.clone();
+        self.core.effort_default = init.effort_default;
         self.core.initializing = true;
         if init.full_trust {
             self.full_trust = true;
@@ -256,35 +267,57 @@ impl Claude {
         });
         // The depth it was launched with is the one in force.
         self.effort = launch.effort.clone();
+        self.client_depth = self.core.effort_default && self.effort.is_none();
         self.report();
         self.core.initializing = false;
         self.core.initialized = true;
     }
 
-    fn choose_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn choose_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         if self.core.active.is_some() {
             self.core
                 .raw_error("Wait for the current turn to finish before changing the model.");
             return;
         }
-        // A depth-only change keeps the current model: the client has no
-        // separate control for it, and guessing one would switch the user's.
-        let Some(model) = model.or_else(|| self.model.clone()) else {
-            self.core.raw_error("Claude Code has not reported which model this session uses yet. Send a message first, then adjust the thinking depth.");
-            return;
-        };
-        let effort = effort.filter(|e| !e.is_empty());
-        let mut params = Map::new();
-        params.insert("model".into(), json!(model));
-        if let Some(effort) = &effort {
-            params.insert("effort".into(), json!(effort));
+        match (model, effort) {
+            (Some(model), effort) => self.rpc(
+                "set_model",
+                json!({"model": model}),
+                Then::SetModel { model, effort },
+                false,
+            ),
+            (None, Some(depth)) => self.set_depth(depth),
+            (None, None) => {}
         }
+    }
+    /// The depth is one of the client's flag settings: `set_model` takes an
+    /// `effort` without a word and goes on at the old one (seen in 2.1.356).
+    /// `null` drops the setting and the launch's `--effort` with it.
+    fn set_depth(&mut self, depth: Depth) {
         self.rpc(
-            "set_model",
-            Value::Object(params),
-            Then::SetModel { model, effort },
+            "apply_flag_settings",
+            json!({"settings": {"effortLevel": depth.level()}}),
+            Then::SetDepth { depth },
             false,
         );
+    }
+    /// A depth change is over: `applied` is what the client says it runs at.
+    fn depth_applied(&mut self, depth: Depth, applied: Option<String>) {
+        if let (Some(asked), Some(kept)) = (depth.level(), &applied)
+            && asked != kept
+        {
+            self.core.raw_error(&format!(
+                "Claude Code kept the thinking depth at {kept}; {asked} was not applied."
+            ));
+            self.core.effort_default = false;
+            self.client_depth = false;
+            self.effort = applied;
+            return self.report();
+        }
+        self.core.effort_default = depth.is_default();
+        self.client_depth = depth.level().is_none();
+        self.effort = depth.level().map(str::to_owned).or(applied);
+        self.report();
     }
 
     fn choose_permission(&mut self, mode: String) {
@@ -428,13 +461,34 @@ impl Claude {
             Then::SetModel { model, effort } => match result {
                 Ok(_) => {
                     self.model = Some(model);
-                    if effort.is_some() {
-                        self.effort = effort;
+                    // Its default depth is the new model's now, not yet known.
+                    if self.client_depth {
+                        self.effort = None;
                     }
-                    self.report();
+                    match effort {
+                        Some(depth) => self.set_depth(depth),
+                        None => self.report(),
+                    }
                 }
                 Err(message) => self.core.raw_error(&message),
             },
+            Then::SetDepth { depth } => match result {
+                Ok(_) => self.rpc("get_settings", json!({}), Then::Applied { depth }, true),
+                Err(message) => {
+                    self.core.raw_error(&message);
+                    self.report();
+                }
+            },
+            // A client that cannot say is taken at its word.
+            Then::Applied { depth } => {
+                let applied = result.ok().and_then(|settings| {
+                    settings
+                        .pointer("/applied/effort")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                self.depth_applied(depth, applied);
+            }
             Then::SetPermission { mode } => match result {
                 Ok(result) => {
                     // The answer comes back in the client's vocabulary; one this
@@ -467,6 +521,7 @@ fn client(core: Core<Then, Responder, ()>) -> Claude {
         models: None,
         model: None,
         effort: None,
+        client_depth: false,
         assistant_id: None,
         final_assistant: false,
         tools: IndexMap::new(),
@@ -515,7 +570,7 @@ impl NativeClient for Claude {
     fn interrupt(&mut self) {
         self.interrupt_turn();
     }
-    fn select_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn select_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         self.choose_model(model, effort);
     }
     fn set_permission_mode(&mut self, mode: String) {

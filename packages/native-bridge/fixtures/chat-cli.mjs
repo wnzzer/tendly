@@ -39,7 +39,13 @@ for await(const line of createInterface({input:process.stdin})) {
     if(message.method==='initialized')continue;
     // A real app-server publishes its models and the levels each one supports.
     // The real app-server answers with `data`, and marks some entries hidden.
-    if(message.method==='model/list'){send({id:message.id,result:{data:[{id:'gpt-fixture',displayName:'Fixture',isDefault:true,serviceTiers:[{id:"priority",name:"Fast"}],supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]},{id:'gpt-plain'},{id:'gpt-hidden',hidden:true}],nextCursor:null}});continue;}
+    if(message.method==='model/list'){send({id:message.id,result:{data:[{id:'gpt-fixture',displayName:'Fixture',isDefault:true,defaultReasoningEffort:'low',serviceTiers:[{id:"priority",name:"Fast"}],supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]},{id:'gpt-plain'},{id:'gpt-hidden',hidden:true}],nextCursor:null}});continue;}
+    // The launch's own flags are a layer beside the person's file, which
+    // `FIXTURE_CODEX_EFFORT` stands for.
+    if(message.method==='config/read'){
+      const file=process.env.FIXTURE_CODEX_EFFORT;
+      send({id:message.id,result:{config:{},origins:{},layers:[{name:{type:'sessionFlags'},config:{model_reasoning_effort:'high'}},{name:{type:'user'},config:file?{model_reasoning_effort:file}:{}}]}});continue;
+    }
     // A second thread/start is a new thread, as `/clear` asks for.
     if(message.method==='thread/start'||message.method==='thread/resume'){if(message.method==='thread/start'&&++started>1)thread='fixture-thread-'+started;else thread=message.params.threadId??thread;send({id:message.id,result:{thread:{id:thread},sandbox:{type:'readOnly'}}});continue;}
     // Steering joins the active turn; `review` is a turn that refuses it, like /review.
@@ -109,7 +115,7 @@ for await(const line of createInterface({input:process.stdin})) {
     }
     send({type:'control_response',response:{subtype:'success',request_id:message.request_id,response}});
     if(message.request.subtype==='interrupt')completed('interrupted');
-    else assert.ok(['initialize','set_model'].includes(message.request.subtype));
+    else assert.ok(['initialize','set_model','apply_flag_settings','get_settings'].includes(message.request.subtype));
     continue;
   }
   if(message.type==='user'){

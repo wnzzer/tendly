@@ -3198,6 +3198,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Ticket details": "工单详情",
   "Endpoint model": "端点配置模型",
   "The worker ignored the requested thinking depth.": "当前 worker 已忽略指定的思考深度。",
+  "Thinking depth was not changed: {reason}": "思考深度没有改变：{reason}",
+  "The client has not confirmed the new thinking depth. The depth shown is the last one it reported.":
+    "客户端还没有确认新的思考深度，现在显示的是它上次报告的深度。",
   "Thinking depth is unavailable for this model.": "此模型没有可选的思考深度。",
   "Choose an available model.": "请选择一个可用模型。",
   "Continue on another endpoint": "换端点续做",

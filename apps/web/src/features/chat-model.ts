@@ -51,6 +51,8 @@ export type ChatEvent = { seq?: number } & (
       type: "settings";
       model?: string;
       effort?: string;
+      /** The session runs at the default depth; `effort` is then what that is, where known. */
+      effort_default?: boolean;
       models?: NativeModel[];
       permission_mode?: string;
       permission_modes?: string[];
@@ -269,6 +271,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
     models: NativeModel[] = [],
     model: string | undefined,
     effort: string | undefined,
+    effortDefault = false,
     permissionMode: string | undefined,
     permissionModes: string[] = [],
     usage: { input_tokens?: number; output_tokens?: number; context_tokens?: number; context_window?: number } = {};
@@ -388,7 +391,10 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
     } else if (event.type === "settings") {
       if (event.models?.length) models = event.models;
       if (event.model) model = event.model;
-      if (event.effort) effort = event.effort;
+      if (event.effort || event.effort_default) {
+        effort = event.effort;
+        effortDefault = !!event.effort_default;
+      }
       if (event.permission_mode) permissionMode = event.permission_mode;
       if (event.permission_modes?.length) permissionModes = event.permission_modes;
     }
@@ -433,6 +439,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
       models = [];
       model = undefined;
       effort = undefined;
+      effortDefault = false;
       permissionMode = undefined;
       permissionModes = [];
     }
@@ -504,6 +511,8 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
     models,
     model,
     effort,
+    /** No depth of the session's own: `effort`, if known, is what the default comes to. */
+    effortDefault,
     permissionMode,
     permissionModes,
     awaitingApproval: items.some(item => item.type === "approval" && !item.resolved),
@@ -642,6 +651,7 @@ export function isChatEvent(value: unknown): value is ChatEvent {
       return (
         (v.model === undefined || text("model")) &&
         (v.effort === undefined || text("effort")) &&
+        (v.effort_default === undefined || typeof v.effort_default === "boolean") &&
         (v.permission_mode === undefined || text("permission_mode")) &&
         (v.permission_modes === undefined ||
           (Array.isArray(v.permission_modes) &&

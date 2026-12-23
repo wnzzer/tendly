@@ -534,6 +534,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
                 inline-panel
                 :choices="efforts"
                 :live="effort"
+                :inherited="profile.effort ?? undefined"
                 :manual="!profile.native_config"
                 :configurable="!busy"
                 :adjustable="!busy"

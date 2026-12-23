@@ -197,6 +197,7 @@ impl Store {
                 secret_ref: None,
                 proxy_url: None,
                 effort: None,
+                effort_default: false,
                 model_aliases: Default::default(),
                 models: Vec::new(),
                 api: None,
@@ -526,6 +527,37 @@ impl Store {
                 snapshot.id.to_string()
             ],
         )? == 1)
+    }
+
+    /// Keep the depth a session's client was moved to for its next launch.
+    /// `default` when it is the endpoint's, or the client's own, rather than
+    /// one chosen for the session. A session without an endpoint has nowhere
+    /// to keep one; its client starts as it does by itself.
+    pub fn set_session_effort(
+        &self,
+        id: SessionId,
+        effort: Option<&str>,
+        default: bool,
+    ) -> Result<bool> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction()?;
+        let session = tx.query_row(
+            &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id=?1"),
+            [id.to_string()],
+            session_row,
+        )?;
+        let Some(mut snapshot) = session.endpoint_snapshot else {
+            return Ok(false);
+        };
+        snapshot.effort = effort.map(str::to_owned);
+        snapshot.effort_default = default;
+        let encoded = serde_json::to_string(&snapshot).map_err(conversion_error)?;
+        tx.execute(
+            "UPDATE sessions SET endpoint_snapshot=?1 WHERE id=?2",
+            params![encoded, id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn set_session_status(&self, id: SessionId, status: SessionStatus) -> Result<bool> {

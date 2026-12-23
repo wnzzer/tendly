@@ -9,6 +9,7 @@ log({event:'args',args:process.argv.slice(2)});
 let model={provider:'tendly',id:'qwen-local',contextWindow:40000},holding=false,asked;
 // Like Pi: `isStreaming` is true from a prompt's answer until its run settles,
 // and a thinking level the model cannot use is clamped to `off`, silently.
+// Choosing a model gives it the depth Pi's settings name, or keeps the current one.
 let running=false,session=1;
 const clamp=level=>model.provider==='kunlun'?level:'off';
 let level=clamp(process.argv.includes('--thinking')?process.argv[process.argv.indexOf('--thinking')+1]:'off');
@@ -26,7 +27,7 @@ for await(const line of createInterface({input:process.stdin})){
   else if(command.type==='new_session'){session++;respond(command,{cancelled:false});}
   else if(command.type==='get_commands')respond(command,{commands:[{name:'skill:review',source:'skill'}]});
   else if(command.type==='get_available_models')respond(command,{models:[model,{provider:'kunlun',id:'zai-org/GLM-5.3',name:'GLM',reasoning:true}]});
-  else if(command.type==='set_model'){model={provider:command.provider,id:command.modelId,contextWindow:128000};level=clamp(level);respond(command,model);}
+  else if(command.type==='set_model'){model={provider:command.provider,id:command.modelId,contextWindow:128000};level=clamp(process.env.FIXTURE_PI_DEFAULT??level);respond(command,model);}
   else if(command.type==='set_thinking_level'){level=clamp(command.level);respond(command);}
   else if(command.type==='steer')respond(command);
   // An extension command is handled by the extension: Pi answers the prompt

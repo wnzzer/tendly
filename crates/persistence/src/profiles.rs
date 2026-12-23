@@ -80,6 +80,7 @@ impl Store {
             secret_ref: None,
             proxy_url: None,
             effort: None,
+            effort_default: false,
             model_aliases: Default::default(),
             models: Vec::new(),
             api: None,

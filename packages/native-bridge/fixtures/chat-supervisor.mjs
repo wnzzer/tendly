@@ -32,6 +32,11 @@ for await (const line of createInterface({input:process.stdin})) {
     if(failed) emit({type:'error',message:'model_not_found in active round'});
     emit({type:'turn',id:turn,status:failed?'failed':'completed'});
   }
+  // `max` is a depth this client turns down.
+  if(job.type==='model') {
+    if(job.effort==='max') emit({type:'error',message:'max is not offered'});
+    else emit({type:'settings',...(job.model?{model:job.model}:{}),...(job.effort&&job.effort!=='default'?{effort:job.effort}:{}),...(job.effort_default?{effort_default:true}:{})});
+  }
   if(job.type==='interrupt') {emit({type:'approval_resolved',id:'fixture-approval'});emit({type:'turn',id:turn,status:'interrupted'});}
   if(job.type==='shutdown') {emit({type:'exit'});break;}
 }

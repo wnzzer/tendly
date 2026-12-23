@@ -115,6 +115,49 @@ pub(super) fn codex_models(result: &Value) -> Option<Vec<Value>> {
     )
 }
 
+/// Each listed model's own default depth.
+pub(super) fn default_efforts(result: &Value) -> HashMap<String, String> {
+    let rows = result.get("data").or_else(|| result.get("models"));
+    rows.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row.get("id").or_else(|| row.get("model"))?.as_str()?;
+            let effort = row.get("defaultReasoningEffort")?.as_str()?;
+            Some((id.to_owned(), effort.to_owned()))
+        })
+        .collect()
+}
+
+/// The depth Codex's configuration files set, from `config/read` with its
+/// layers, highest first. The launch's own flags are this session's, not a
+/// default of the client's.
+pub(super) fn configured_effort(result: &Value) -> Option<String> {
+    result
+        .get("layers")?
+        .as_array()?
+        .iter()
+        .filter(|layer| {
+            layer.pointer("/name/type").and_then(Value::as_str) != Some("sessionFlags")
+                && layer.get("disabledReason").is_none_or(Value::is_null)
+        })
+        .find_map(|layer| {
+            layer
+                .pointer("/config/model_reasoning_effort")?
+                .as_str()
+                .map(str::to_owned)
+        })
+}
+
+/// The depth the launch's `-c model_reasoning_effort="…"` names.
+pub(super) fn launched_effort(args: &[String]) -> Option<String> {
+    args.iter()
+        .filter_map(|arg| arg.strip_prefix("model_reasoning_effort="))
+        .next_back()
+        .map(|value| value.trim().trim_matches('"').to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 pub(super) fn item_status(item: &Value) -> &'static str {
     let status = item.get("status").and_then(Value::as_str);
     if matches!(status, Some("failed" | "declined" | "cancelled"))

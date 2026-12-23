@@ -255,6 +255,7 @@ fn init(dir: &std::path::Path, args: &[&str]) -> ChatInit {
 }
 fn init_for(client: &Client, dir: &std::path::Path, args: &[&str]) -> ChatInit {
     ChatInit {
+        effort_default: false,
         full_trust: false,
         provider: client.provider.into(),
         // Execute the checked-in fixture. On Unix a concurrent fork can inherit
@@ -2018,6 +2019,7 @@ async fn real_claude_a_turn_and_an_interrupt() {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let init = ChatInit {
+            effort_default: false,
             full_trust: false,
             provider: "claude_code".into(),
             program: program.into(),
@@ -2541,4 +2543,343 @@ async fn agy_an_ordinary_session_still_asks_the_person() {
             .any(|e| e["type"] == "error"
                 && e["message"].as_str().unwrap().contains("super agent"))
     );
+}
+
+// --- the thinking depth, and back to the default -----------------------------
+
+/// How a run under test starts: what the session keeps for its next launch.
+#[derive(Default)]
+struct Launch<'a> {
+    args: &'a [&'a str],
+    resume: Option<&'a str>,
+    env: &'a [(&'a str, &'a str)],
+    effort_default: bool,
+}
+async fn depth_run(client: &Client, name: &str, launch: Launch<'_>, steps: Vec<Step>) -> Run {
+    let dir = scenario_dir(name);
+    let log = dir.join("native.jsonl");
+    let mut env = environment(&log);
+    for (key, value) in launch.env {
+        env.insert((*key).to_owned(), (*value).to_owned());
+    }
+    let mut init = init_for(client, &dir, launch.args);
+    init.resume_id = launch.resume.map(str::to_owned);
+    init.effort_default = launch.effort_default;
+    let steps: Vec<Step> = std::iter::once(Wait(|e| e["type"] == "ready"))
+        .chain(steps)
+        .collect();
+    let run = drive((client.adapter)(&env, &[]), init, &steps, &log).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    run
+}
+fn at_default(event: &Value) -> bool {
+    event["type"] == "settings" && event["effort_default"] == true
+}
+fn at_level(event: &Value, level: &str) -> bool {
+    event["type"] == "settings" && event["effort"] == level && event.get("effort_default").is_none()
+}
+fn failed(event: &Value) -> bool {
+    event["type"] == "error"
+}
+fn errors(run: &Run) -> Vec<&str> {
+    run.events
+        .iter()
+        .filter(|e| failed(e))
+        .filter_map(|e| e["message"].as_str())
+        .collect()
+}
+fn last_settings(run: &Run) -> &Value {
+    run.events
+        .iter()
+        .rfind(|e| e["type"] == "settings")
+        .expect("settings")
+}
+/// The depth each turn told Codex to run at.
+fn turn_efforts(run: &Run) -> Vec<Value> {
+    frames(run, "turn/start")
+        .into_iter()
+        .map(|f| f["params"]["effort"].clone())
+        .collect()
+}
+fn default_depth(endpoint: Option<&str>) -> Step {
+    let mut command = json!({"type":"model","effort":"default"});
+    if let Some(level) = endpoint {
+        command["endpoint_effort"] = json!(level);
+    }
+    Send(command)
+}
+
+#[tokio::test]
+async fn claude_depths_are_flag_settings_and_the_default_clears_them() {
+    let run = depth_run(
+        &CLAUDE,
+        "claude-default",
+        Launch {
+            args: &["--effort", "high"],
+            ..Launch::default()
+        },
+        vec![
+            Send(json!({"type":"model","effort":"low"})),
+            Wait(|e| at_level(e, "low")),
+            default_depth(None),
+            Wait(|e| at_default(e) && e["effort"] == "medium"),
+            default_depth(Some("high")),
+            Wait(|e| at_default(e) && e["effort"] == "high"),
+            // One of its own again: no longer the default.
+            Send(json!({"type":"model","effort":"low"})),
+            WaitCount(|e| at_level(e, "low"), 2),
+        ],
+    )
+    .await;
+    let applied: Vec<Value> = run
+        .native
+        .iter()
+        .filter(|f| f["request"]["subtype"] == "apply_flag_settings")
+        .map(|f| f["request"]["settings"]["effortLevel"].clone())
+        .collect();
+    assert_eq!(
+        applied,
+        [json!("low"), Value::Null, json!("high"), json!("low")]
+    );
+    // `set_model` takes an effort and ignores it: nothing may rely on it.
+    assert!(
+        !run.native
+            .iter()
+            .any(|f| f["request"]["subtype"] == "set_model")
+    );
+    assert!(errors(&run).is_empty(), "{:?}", errors(&run));
+}
+
+#[tokio::test]
+async fn claude_a_depth_it_did_not_take_is_said_and_the_real_one_shown() {
+    let run = depth_run(
+        &CLAUDE,
+        "claude-kept",
+        Launch {
+            args: &["--effort", "high"],
+            env: &[("FIXTURE_REFUSED_EFFORT", "low")],
+            ..Launch::default()
+        },
+        vec![
+            Send(json!({"type":"model","effort":"low"})),
+            Wait(failed),
+            WaitCount(|e| at_level(e, "high"), 2),
+        ],
+    )
+    .await;
+    assert!(errors(&run)[0].contains("kept the thinking depth at high"));
+}
+
+#[tokio::test]
+async fn codex_names_its_default_since_a_thread_cannot_forget_a_depth() {
+    // The person's own configuration names it; the launch's flag is this
+    // session's own depth and not a default.
+    let run = depth_run(
+        &CODEX,
+        "codex-default-config",
+        Launch {
+            args: &["-c", "model_reasoning_effort=\"high\""],
+            env: &[("FIXTURE_CODEX_EFFORT", "medium")],
+            ..Launch::default()
+        },
+        vec![
+            Send(json!({"type":"message","id":"one","content":"simple"})),
+            Wait(|e| turn(e, "one", "completed")),
+            default_depth(None),
+            Wait(|e| at_default(e) && e["effort"] == "medium"),
+            Send(json!({"type":"message","id":"two","content":"simple"})),
+            Wait(|e| turn(e, "two", "completed")),
+            default_depth(Some("low")),
+            Wait(|e| at_default(e) && e["effort"] == "low"),
+            Send(json!({"type":"message","id":"three","content":"simple"})),
+            Wait(|e| turn(e, "three", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(turn_efforts(&run), ["high", "medium", "low"]);
+    // Nothing configured: the model's own.
+    let run = depth_run(
+        &CODEX,
+        "codex-default-model",
+        Launch::default(),
+        vec![
+            Send(json!({"type":"model","effort":"high"})),
+            Wait(|e| at_level(e, "high")),
+            default_depth(None),
+            Wait(|e| at_default(e) && e["effort"] == "low"),
+            Send(json!({"type":"message","id":"one","content":"simple"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(turn_efforts(&run), ["low"]);
+}
+
+#[tokio::test]
+async fn codex_a_default_it_cannot_name_is_refused_and_the_depth_stays() {
+    let run = depth_run(
+        &CODEX,
+        "codex-default-unknown",
+        Launch::default(),
+        vec![
+            Send(json!({"type":"model","model":"gpt-plain","effort":"high"})),
+            Wait(|e| at_level(e, "high") && e["model"] == "gpt-plain"),
+            default_depth(None),
+            Wait(failed),
+            Send(json!({"type":"message","id":"one","content":"simple"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert!(errors(&run)[0].contains("cannot be restored here"));
+    assert!(!run.events.iter().any(at_default));
+    assert_eq!(turn_efforts(&run), ["high"]);
+}
+
+/// The newest choice wins although the answer to the one before comes later.
+#[tokio::test]
+async fn codex_a_level_chosen_while_the_default_is_asked_for_stands() {
+    let run = depth_run(
+        &CODEX,
+        "codex-default-overtaken",
+        Launch {
+            env: &[("FIXTURE_CODEX_EFFORT", "medium")],
+            ..Launch::default()
+        },
+        vec![
+            default_depth(None),
+            Send(json!({"type":"model","effort":"high"})),
+            Sleep(300),
+            Send(json!({"type":"message","id":"one","content":"simple"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ],
+    )
+    .await;
+    assert_eq!(turn_efforts(&run), ["high"]);
+    assert!(at_level(last_settings(&run), "high"));
+}
+
+/// `thread/resume` ignores the launch's depth, so the first turn says it.
+#[tokio::test]
+async fn codex_a_resumed_thread_is_told_the_depth_or_the_default() {
+    let once = || {
+        vec![
+            Send(json!({"type":"message","id":"one","content":"simple"})),
+            Wait(|e| turn(e, "one", "completed")),
+        ]
+    };
+    let run = depth_run(
+        &CODEX,
+        "codex-resume-depth",
+        Launch {
+            args: &["-c", "model_reasoning_effort=\"high\""],
+            resume: Some("fixture-thread"),
+            ..Launch::default()
+        },
+        once(),
+    )
+    .await;
+    assert_eq!(turn_efforts(&run), ["high"]);
+    let run = depth_run(
+        &CODEX,
+        "codex-resume-default",
+        Launch {
+            resume: Some("fixture-thread"),
+            effort_default: true,
+            ..Launch::default()
+        },
+        once(),
+    )
+    .await;
+    assert_eq!(turn_efforts(&run), ["low"]);
+    assert!(at_default(last_settings(&run)));
+}
+
+#[tokio::test]
+async fn pi_goes_back_to_what_it_would_have_chosen_itself() {
+    const GLM: &str = "kunlun/zai-org/GLM-5.3";
+    // Its settings name no depth: Pi's own level. They name one: that.
+    for (name, env, level) in [
+        ("pi-default-plain", &[][..], "medium"),
+        (
+            "pi-default-set",
+            &[("FIXTURE_PI_DEFAULT", "low")][..],
+            "low",
+        ),
+    ] {
+        let run = depth_run(
+            &PI,
+            name,
+            Launch {
+                env,
+                ..Launch::default()
+            },
+            vec![
+                Send(json!({"type":"model","model":GLM,"effort":"high"})),
+                Wait(|e| at_level(e, "high") && e["model"] == GLM),
+                default_depth(None),
+                Wait(at_default),
+            ],
+        )
+        .await;
+        let settings = last_settings(&run);
+        assert_eq!(settings["effort"], level, "{name}: {settings}");
+        assert_eq!(settings["model"], GLM);
+        assert!(errors(&run).is_empty(), "{:?}", errors(&run));
+    }
+    let run = depth_run(
+        &PI,
+        "pi-default-endpoint",
+        Launch::default(),
+        vec![
+            Send(json!({"type":"model","model":GLM,"effort":"high"})),
+            Wait(|e| at_level(e, "high")),
+            default_depth(Some("low")),
+            Wait(|e| at_default(e) && e["effort"] == "low"),
+        ],
+    )
+    .await;
+    assert!(errors(&run).is_empty());
+}
+
+#[tokio::test]
+async fn agy_goes_back_to_the_depth_it_starts_at() {
+    let run = depth_run(
+        &GEMINI,
+        "agy-default",
+        Launch::default(),
+        vec![
+            Send(json!({"type":"message","id":"one","content":"hello"})),
+            Wait(|e| turn(e, "one", "completed")),
+            Send(json!({"type":"model","effort":"low"})),
+            Wait(|e| at_level(e, "low")),
+            default_depth(None),
+            Wait(|e| at_default(e) && e["effort"] == "high"),
+        ],
+    )
+    .await;
+    let levels: Vec<&Value> = frames(&run, "session/set_config_option")
+        .into_iter()
+        .filter(|f| f["params"]["configId"] == "thought_level")
+        .map(|f| &f["params"]["value"])
+        .collect();
+    assert_eq!(levels, ["low", "high"]);
+    // Refused: the reason, and still the depth it had.
+    let run = depth_run(
+        &GEMINI,
+        "agy-refused",
+        Launch {
+            env: &[("FIXTURE_REFUSED_EFFORT", "low")],
+            ..Launch::default()
+        },
+        vec![
+            Send(json!({"type":"message","id":"one","content":"hello"})),
+            Wait(|e| turn(e, "one", "completed")),
+            Send(json!({"type":"model","effort":"low"})),
+            Wait(failed),
+            Sleep(100),
+        ],
+    )
+    .await;
+    assert_eq!(last_settings(&run)["effort"], "high");
 }

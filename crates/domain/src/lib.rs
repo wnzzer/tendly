@@ -468,6 +468,10 @@ pub struct EndpointProfile {
     /// reports the selected model supports that level.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Only in a session's snapshot: the person put the depth back to the
+    /// default, so `effort` is the endpoint's own and follows it on a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub effort_default: bool,
     #[serde(default)]
     pub model_aliases: std::collections::BTreeMap<String, String>,
     /// The endpoint models a session's menu offers, chosen from what the

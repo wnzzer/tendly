@@ -170,6 +170,11 @@ function begin(text){
   }
 }
 
+// The depth is a flag setting: `--effort` or the last one applied, and the
+// client's own where neither names one. `set_model` takes an effort and
+// ignores it, as Claude Code does.
+const effortFlag=process.argv.indexOf('--effort');
+let effort=effortFlag<0?null:process.argv[effortFlag+1]||null;
 for await(const line of createInterface({input:process.stdin})){
   const message=JSON.parse(line);log(message);
   if(message.type==='control_request'){
@@ -179,6 +184,13 @@ for await(const line of createInterface({input:process.stdin})){
     // The status that follows comes a moment later: written in the same chunk,
     // the bridge reads it before its awaited answer and reports the mode twice.
     if(request.subtype==='set_permission_mode'){success(message,{mode:request.mode});setTimeout(()=>send({type:'system',subtype:'status',permissionMode:request.mode}),50);continue;}
+    if(request.subtype==='apply_flag_settings'){
+      // `FIXTURE_REFUSED_EFFORT` is a level this client keeps out, silently.
+      const level=request.settings.effortLevel;
+      if(level!==process.env.FIXTURE_REFUSED_EFFORT)effort=level;
+      success(message);continue;
+    }
+    if(request.subtype==='get_settings'){success(message,{applied:{effort:effort??'medium'}});continue;}
     if(request.subtype==='interrupt'){success(message);if(holding){holding=false;result('error_during_execution');}continue;}
     refuse(message,'Unknown control request');continue;
   }

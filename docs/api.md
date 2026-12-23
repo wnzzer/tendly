@@ -153,6 +153,7 @@ GET  /api/sessions/:id/conversation/speed -> {fast,supported,sent_fast,failed,bu
 PUT  /api/sessions/:id/conversation/speed {fast,configuration_revision,ticket_id?}
 POST /api/sessions/:id/conversation/message {id,content,configuration_revision?,target_ref?,mentions?}
 POST /api/sessions/:id/conversation/interrupt
+POST /api/sessions/:id/conversation/model {model?,effort?}   (202; the client's answer follows as a `settings` or an `error` event)
 POST /api/sessions/:id/conversation/approval {request_id,decision,answers?}
 PATCH /api/sessions/:id/configuration {endpoint_profile_id,model?,effort?,confirmed:true}
 WS   /api/sessions/:id/chat/ws
@@ -167,6 +168,8 @@ A native client does not exit when its turn ends, so helpers whose work is over 
 `message` requires a UUID `id` and 1–32768 bytes of nonblank text without NUL. It returns **202 Accepted**, not a guarantee that a model completed or even received the request. The UUID/content-hash receipt and user event are committed atomically before dispatch. An identical retry returns 202 without re-dispatch, including after restart or configuration switch; the same ID with different text returns 409. Dispatch failures remain visible and never cause automatic input replay. A caller must inspect the outcome before explicitly submitting different work with a new UUID. Only one active turn is allowed.
 
 Structured Codex chats start at Standard. The `speed` route changes the session's requested speed (`fast`) for the next new turn. A worker shares this setting with its current ticket. Pass `ticket_id` to reject a write if the ticket has moved. The ticket's `codex_fast` boolean can also be set during planning, editing and restart. A change of client or endpoint resets it unless explicitly selected for the destination. A same-endpoint restart keeps it. Reviewers, new chats and follow-up tickets start separately.
+
+`conversation/model` changes the running client. `effort` is a level, or an empty string to take the session's own depth away: the session goes back to its endpoint's `effort` as it is now, or to the client's own default where the endpoint sets none. The `settings` event that confirms it has `effort_default: true`, with the level in effect as `effort` when the client says it, and the session's `endpoint_snapshot` keeps the choice (`effort_default: true`), so a restart follows the default as well. A session that was started with its endpoint's depth and never changed has no `effort_default`.
 
 Fast requires a client with verified per-turn support (Codex 0.167 or later) and a model advertising the Fast priority tier. The active client checks its own catalog before sending `turn/start` with `serviceTierForTurn` set to `priority` or `default`. Steering leaves the running turn alone. While checking, `supported` can be null. The `sent_fast` field describes the latest turn request in this process and is null before dispatch. A failed Fast turn sets `failed`. Codex does not report actual billing in this reply. [Fast can use more allowance or credits](https://developers.openai.com/codex/speed/) and is independent of reasoning effort.
 

@@ -623,6 +623,7 @@ struct PermissionInput {
 struct ModelInput {
     #[serde(default)]
     model: Option<String>,
+    /// Empty puts the session back to the default depth.
     #[serde(default)]
     effort: Option<String>,
 }
@@ -638,7 +639,7 @@ async fn select_model(
     Json(input): Json<ModelInput>,
 ) -> Result<CommandAck> {
     let _guard = state.operations.lock().await;
-    session_record(&state, id).await?;
+    let session = session_record(&state, id).await?;
     let model = input
         .model
         .map(|m| m.trim().to_owned())
@@ -649,11 +650,26 @@ async fn select_model(
         return Err(ApiError::bad("Choose a model the client offers."));
     }
     if let Some(effort) = input.effort.as_deref()
+        && !effort.is_empty()
         && !providers::EFFORT_LEVELS.contains(&effort)
     {
         return Err(ApiError::bad("Unsupported reasoning effort."));
     }
-    if model.is_none() && input.effort.is_none() {
+    // As when the session was made: no depth of its own means the endpoint's,
+    // as it is set now, and the client's where the endpoint sets none.
+    let depth = match input.effort {
+        Some(effort) if effort.is_empty() => {
+            let endpoint = match session.endpoint_profile_id {
+                Some(profile) => {
+                    db(&state, move |store| store.get_endpoint_profile(profile)).await?
+                }
+                None => None,
+            };
+            Some(Depth::Default(endpoint.and_then(|p| p.effort)))
+        }
+        effort => effort.map(Depth::Level),
+    };
+    if model.is_none() && depth.is_none() {
         return Err(ApiError::bad("Choose a model or a thinking depth."));
     }
     let runtime = state
@@ -661,8 +677,11 @@ async fn select_model(
         .get(id)
         .filter(|r| r.running())
         .ok_or_else(|| ApiError::conflict("Start the session before choosing a model"))?;
+    if depth.is_some() {
+        *runtime.depth.lock().expect("chosen depth") = depth.clone();
+    }
     runtime
-        .send(model_command(model.as_deref(), input.effort.as_deref()))
+        .send(model_command(model.as_deref(), depth.as_ref()))
         .await?;
     Ok(accepted(None, false))
 }
@@ -704,13 +723,20 @@ async fn select_permission(
 
 /// Absent means "leave the depth as it is". A `null` would reach the bridge as a
 /// present-but-unusable value and be rejected, so the field is omitted entirely.
-pub(super) fn model_command(model: Option<&str>, effort: Option<&str>) -> Value {
+pub(super) fn model_command(model: Option<&str>, depth: Option<&Depth>) -> Value {
     let mut command = json!({"type": "model"});
     if let Some(model) = model {
         command["model"] = Value::from(model);
     }
-    if let Some(effort) = effort {
-        command["effort"] = Value::from(effort);
+    match depth {
+        Some(Depth::Level(level)) => command["effort"] = Value::from(level.as_str()),
+        Some(Depth::Default(endpoint)) => {
+            command["effort"] = Value::from("default");
+            if let Some(level) = endpoint {
+                command["endpoint_effort"] = Value::from(level.as_str());
+            }
+        }
+        None => {}
     }
     command
 }

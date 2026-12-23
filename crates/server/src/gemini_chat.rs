@@ -20,7 +20,7 @@
 //! `_meta.antigravity.systemPrompt.append`, never with a resumed one, which
 //! keeps the one it began with: a second would be added to it, not replace it.
 use crate::adapters::gemini::{GEMINI_DIR, ROLE_PROMPT};
-use crate::chat_adapter::{Answers, ChatInit, Decision};
+use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use crate::native_chat::{
     Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, approval_scope,
     clear_command, clip, count, is_clear, native_id, stringify, take_resume, truthy, valid_init,
@@ -201,6 +201,18 @@ fn tendly_tools(env: &BTreeMap<String, String>) -> Vec<Value> {
 
 // --- the conversation --------------------------------------------------------
 
+/// Which setting of an open conversation was asked for, and what it was.
+#[derive(Debug)]
+enum Choice {
+    Model(Option<String>),
+    Depth {
+        before: Option<String>,
+        /// The level asked for is the default one.
+        default: bool,
+    },
+    Mode,
+}
+
 /// A message that waits for the running turn.
 #[derive(Debug, Clone)]
 struct Written {
@@ -229,7 +241,7 @@ enum Then {
         turn: usize,
     },
     /// A setting changed between turns.
-    Setting,
+    Setting(Choice),
 }
 
 /// How a permission request is answered: agy's request id, and the option
@@ -262,6 +274,8 @@ struct Gemini {
     variants: Vec<String>,
     model: Option<String>,
     effort: Option<String>,
+    /// The depth agy starts a conversation at, once it has said.
+    starting_effort: Option<String>,
     /// The mode agy runs in, in Tendly's words.
     mode: Option<String>,
     /// Settings chosen before the conversation opened, applied as it does.
@@ -344,6 +358,15 @@ impl Gemini {
                 .collect();
         }
     }
+    /// A new conversation, before anything was chosen for it, runs at agy's
+    /// own depth.
+    fn started_at(&mut self, result: &Value) {
+        if let Some(options) = result.get("configOptions").and_then(Value::as_array)
+            && let Some(level) = current(options, "thought_level")
+        {
+            self.starting_effort = Some(level);
+        }
+    }
     fn announce(&mut self) {
         let session = self.session();
         let mut commands = self.commands.clone();
@@ -399,6 +422,7 @@ impl Gemini {
             self.pending_mode = true;
         }
         self.core.cwd = init.cwd.clone();
+        self.core.effort_default = init.effort_default;
         self.program = init.program.clone();
         self.core.initializing = true;
         let (program, args) = (self.program.clone(), self.launch.args.clone());
@@ -474,12 +498,21 @@ impl Gemini {
             return;
         }
         self.listed = Some(rows);
-        if self.model.is_none()
-            && let Some((model, effort)) = crate::adapters::gemini::listed_default(output)
-        {
-            self.model = Some(model);
-            if self.effort.is_none() {
-                self.effort = effort;
+        if let Some((model, effort)) = crate::adapters::gemini::listed_default(output) {
+            if self.starting_effort.is_none() {
+                self.starting_effort = effort.clone();
+            }
+            // At the default, a resumed conversation is told the level too: it
+            // goes on at its last one otherwise.
+            if self.core.effort_default && self.effort.is_none() {
+                self.effort = effort.clone();
+                self.pending_model = effort.is_some();
+            }
+            if self.model.is_none() {
+                self.model = Some(model);
+                if self.effort.is_none() {
+                    self.effort = effort;
+                }
             }
         }
         self.report();
@@ -774,23 +807,47 @@ impl Gemini {
 
     // -- settings --
 
-    fn choose_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn choose_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         if self.core.active.is_some() {
             self.core
                 .raw_error("Wait for the current turn to finish before changing the model.");
             return;
         }
+        let before = (self.model.clone(), self.effort.clone());
         if let Some(model) = model {
             // A depth belongs to a model: one the new model is not offered
             // at is left to agy.
             self.model = Some(model);
         }
-        if let Some(effort) = effort {
-            self.effort = Some(effort);
+        let default = effort
+            .as_ref()
+            .map_or(self.core.effort_default, Depth::is_default);
+        if let Some(depth) = effort {
+            // agy takes only a level it offers, never none, so its default is
+            // the one it starts a conversation at.
+            let Some(level) = depth
+                .level()
+                .map(str::to_owned)
+                .or_else(|| self.starting_effort.clone())
+            else {
+                self.core.raw_error("Antigravity has not said which thinking depth it starts at, so the default cannot be restored here. Choose a level instead.");
+                return;
+            };
+            if self.session().is_some() && option(&self.options, "thought_level").is_none() {
+                self.core
+                    .raw_error("Antigravity offers no thinking depth for this model.");
+                return;
+            }
+            self.effort = Some(level);
         }
         self.pending_model = true;
-        self.apply_now();
-        self.report();
+        if self.session().is_some() {
+            // An open conversation answers for itself (`Then::Setting`).
+            self.apply_now(before, default);
+        } else {
+            self.core.effort_default = default;
+            self.report();
+        }
     }
     fn choose_permission(&mut self, mode: String) {
         if agy_mode(&mode).is_none() {
@@ -800,12 +857,18 @@ impl Gemini {
         self.mode = Some(mode);
         self.pending_mode = true;
         if self.core.active.is_none() {
-            self.apply_now();
+            self.settle();
         }
         self.report();
     }
+    /// What is still to be applied, with nothing newly chosen.
+    fn settle(&mut self) {
+        let before = (self.model.clone(), self.effort.clone());
+        self.apply_now(before, self.core.effort_default);
+    }
     /// Settings changed between turns reach an open conversation at once.
-    fn apply_now(&mut self) {
+    /// `before` is the model and depth to go back to if agy refuses.
+    fn apply_now(&mut self, before: (Option<String>, Option<String>), default: bool) {
         let Some(session) = self.session() else {
             return;
         };
@@ -814,7 +877,7 @@ impl Gemini {
                 self.rpc(
                     "session/set_config_option",
                     json!({"sessionId": session, "configId": "model", "value": model}),
-                    Then::Setting,
+                    Then::Setting(Choice::Model(before.0)),
                     false,
                 );
             }
@@ -824,7 +887,10 @@ impl Gemini {
                 self.rpc(
                     "session/set_config_option",
                     json!({"sessionId": session, "configId": "thought_level", "value": effort}),
-                    Then::Setting,
+                    Then::Setting(Choice::Depth {
+                        before: before.1,
+                        default,
+                    }),
                     false,
                 );
             }
@@ -835,7 +901,7 @@ impl Gemini {
             self.rpc(
                 "session/set_mode",
                 json!({"sessionId": session, "modeId": mode}),
-                Then::Setting,
+                Then::Setting(Choice::Mode),
                 false,
             );
         }
@@ -899,6 +965,9 @@ impl Gemini {
                         .turn_failed(turn, "Antigravity did not return a usable conversation ID.");
                 };
                 self.core.native_session_id = Some(id);
+                if self.launch.resume.is_none() {
+                    self.started_at(&result);
+                }
                 self.adopt(&result);
                 self.announce();
                 self.report();
@@ -918,6 +987,7 @@ impl Gemini {
             Then::Clear { turn } => {
                 let id = match result {
                     Ok(result) => {
+                        self.started_at(&result);
                         self.adopt(&result);
                         result
                             .get("sessionId")
@@ -936,19 +1006,30 @@ impl Gemini {
                 self.core.replaced(Some(&id), Some(commands));
                 self.pending_model = self.model.is_some();
                 self.pending_mode = self.mode.is_some();
-                self.apply_now();
+                self.settle();
                 self.report();
                 if self.core.active == Some(turn) {
                     self.core.finish("completed");
                 }
                 self.continue_deferred();
             }
-            Then::Setting => match result {
+            Then::Setting(choice) => match result {
                 Ok(result) => {
+                    if let Choice::Depth { default, .. } = choice {
+                        self.core.effort_default = default;
+                    }
                     self.adopt(&result);
                     self.report();
                 }
-                Err(message) => self.core.error(&message),
+                Err(message) => {
+                    self.core.error(&message);
+                    match choice {
+                        Choice::Model(before) => self.model = before,
+                        Choice::Depth { before, .. } => self.effort = before,
+                        Choice::Mode => return,
+                    }
+                    self.report();
+                }
             },
         }
     }
@@ -1390,6 +1471,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             variants: Vec::new(),
             model: None,
             effort: None,
+            starting_effort: None,
             mode: None,
             pending_model: false,
             pending_mode: false,
@@ -1430,7 +1512,7 @@ impl NativeClient for Gemini {
     fn interrupt(&mut self) {
         self.interrupt_turn();
     }
-    fn select_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn select_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         self.choose_model(model, effort);
     }
     fn set_permission_mode(&mut self, mode: String) {
@@ -1464,6 +1546,7 @@ mod tests {
 
     fn init(args: &[&str], resume: Option<&str>) -> ChatInit {
         ChatInit {
+            effort_default: false,
             full_trust: false,
             provider: "gemini".into(),
             program: "agy".into(),

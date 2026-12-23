@@ -105,6 +105,7 @@ fn launch_arguments_are_walked_like_a_command_line() {
 #[test]
 fn a_launch_is_valid_only_with_a_program_an_absolute_directory_and_sane_arguments() {
     let base = ChatInit {
+        effort_default: false,
         full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),
@@ -162,7 +163,7 @@ impl NativeClient for Unanswerable {
     fn message(&mut self, _: String, _: String) {}
     fn steer(&mut self, _: String, _: String) {}
     fn interrupt(&mut self) {}
-    fn select_model(&mut self, _: Option<String>, _: Option<String>) {}
+    fn select_model(&mut self, _: Option<String>, _: Option<crate::chat_adapter::Depth>) {}
     fn set_permission_mode(&mut self, _: String) {}
     fn notification(&mut self, _: Value) {}
     fn settle(&mut self, _: (), _: Result<Value, String>) {}

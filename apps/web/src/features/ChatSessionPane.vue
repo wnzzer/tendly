@@ -100,6 +100,7 @@ import ContextRing from "./ContextRing.vue";
 import BalanceBadge from "./BalanceBadge.vue";
 import { accountFor, balanceFor, refreshBalanceIfStale } from "./balance-store";
 import { measuredUsage, unreportedContext, type KnownWindow } from "./context-meter";
+import { createEffortCommit } from "./effort-commit";
 import { modelEfforts } from "./reasoning-effort";
 import {
   attachmentError,
@@ -1112,11 +1113,46 @@ const effortChoices = computed(() => {
     manualEffort.value,
   );
 });
-const liveEffort = computed(() => view.value.effort ?? selectedEffort.value);
-/** A level let go on in the depth chip (ChatEffortChip): "" leaves it to the client, so nothing is sent. */
+/** The depth in effect, as the client reports it; "" is the default. */
+const reportedEffort = computed(() => (view.value.effortDefault ? "" : (view.value.effort ?? selectedEffort.value)));
+/**
+ * Thinking depth applies in place, exactly like the model. Routing it through
+ * the endpoint change would restart the bridge — and an official account refuses
+ * a model or depth on that path at all, because those belong to its own client.
+ *
+ * It does not mark the pane busy: that would lock the slider under the hand
+ * that is still moving it. What is on its way is kept in order instead.
+ */
+const effortCommit = createEffortCommit({
+  send: effort => request(`${sessionPath(props.session.id)}/conversation/model`, json("POST", { effort })),
+  current: () => reportedEffort.value,
+  done: stop => {
+    selectedEffort.value = stop;
+  },
+  failed: cause => {
+    if (!mounted.value) return;
+    error.value =
+      cause === undefined
+        ? t("The client has not confirmed the new thinking depth. The depth shown is the last one it reported.")
+        : t("Thinking depth was not changed: {reason}", { reason: errorMessage(cause) });
+  },
+});
+/** What the endpoint sets now: the session's snapshot has the session's own depth in its place. */
+const endpointEffort = computed(
+  () => matchingProfiles.value.find(profile => profile.id === props.session.endpoint_profile_id)?.effort ?? undefined,
+);
+const liveEffort = computed(() => effortCommit.wanted.value ?? reportedEffort.value);
+watch(reportedEffort, () => effortCommit.changed());
+watch(
+  () => props.session.id,
+  () => effortCommit.reset(),
+);
+onBeforeUnmount(() => effortCommit.reset());
+/** A level let go on in the depth chip (ChatEffortChip): "" takes the session back to the default. */
 function pickEffort(stop: string) {
-  selectedEffort.value = stop;
-  if (stop) void applyEffort(stop);
+  if (!canPickModel.value) return;
+  error.value = "";
+  effortCommit.pick(stop);
 }
 const endpointMenu = ref<InstanceType<typeof ChipMenu>>();
 const modelMenu = ref<InstanceType<typeof ChatModelChip>>();
@@ -1701,6 +1737,7 @@ function attach(id: string, own: number) {
         running.value = false;
         emit("changed");
       }
+      if (message.type === "error") effortCommit.refused(message.message);
       if (message.type === "error" && brainHandoff.value?.switch_pending) void refreshBrainHandoff();
       if (message.type === "approval_resolved") approvalAnswers.clear(message.id);
       if (message.type === "configuration" || message.type === "exit") approvalAnswers.clear();
@@ -2274,6 +2311,8 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
       }
     : undefined;
   try {
+    // The turn runs at the depth the slider shows.
+    await effortCommit.settled();
     const receipt = await request<RoutingReceipt>(
       `${sessionPath(id)}/conversation/${pending.steer ? "steer" : "message"}`,
       json("POST", {
@@ -2642,15 +2681,6 @@ async function configure() {
 }
 function chooseEndpoint() {
   endpointConfirm.value = selectedProfile.value !== (props.session.endpoint_profile_id ?? "") || !!selectedEffort.value;
-}
-/** Thinking depth applies in place, exactly like the model. Routing it through
- * the endpoint change would restart the bridge — and an official account refuses
- * a model or depth on that path at all, because those belong to its own client. */
-async function applyEffort(level: string) {
-  if (!canPickModel.value) return;
-  await runAction(async session => {
-    await request(`${sessionPath(session)}/conversation/model`, json("POST", { effort: level }));
-  });
 }
 function updateCaret(position: number) {
   caret.value = position;
@@ -4116,6 +4146,8 @@ function keydown(event: KeyboardEvent) {
               v-if="effortChoices.length"
               :choices="effortChoices"
               :live="liveEffort"
+              :inherited="endpointEffort"
+              :resolved="view.effortDefault ? view.effort : undefined"
               :manual="manualEffort"
               :configurable="canConfigure"
               :adjustable="canPickModel"

@@ -70,6 +70,8 @@ createInterface({input:process.stdin}).on('line',line=>{
   if(method==='initialize')answer(id,{protocolVersion:1,agentCapabilities:{loadSession:true,_meta:{antigravity:{tier:true,...(takesPrompt?{systemPrompt:{append:true}}:{})}}},authMethods:[]});
   else if(method==='session/new'){session=`agy-session-${++sessions}`;answer(id,opened());}
   else if(method==='session/resume'){session=params.sessionId;answer(id,opened());}
+  // `FIXTURE_REFUSED_EFFORT` is a depth this agy turns down.
+  else if(method==='session/set_config_option'&&params.configId==='thought_level'&&params.value===process.env.FIXTURE_REFUSED_EFFORT)send({jsonrpc:'2.0',id,error:{code:-32602,message:'Unsupported thought level'}});
   else if(method==='session/set_mode'||method==='session/set_config_option')answer(id,{});
   else if(method==='session/cancel'){if(held){answer(held,{stopReason:'cancelled',usage});held=undefined;}}
   else if(method==='session/prompt'){
