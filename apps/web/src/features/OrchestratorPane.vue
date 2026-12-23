@@ -124,7 +124,7 @@ import {
 } from "./orchestrator";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { withMentionAction } from "./brain-mentions";
-import { reuseUnchanged } from "./ledger-views";
+import { clockDue, reuseUnchanged } from "./ledger-views";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
 import EndpointPicker from "./EndpointPicker.vue";
@@ -181,6 +181,7 @@ const viewText = new WeakMap<object, string>();
 function takeViews(next: RequirementView[]) {
   const merged = reuseUnchanged(views.value, next, viewText);
   if (merged.changed) views.value = merged.views;
+  return merged.changed;
 }
 /** Requirements read in full for a page open on them (the list is brief). */
 const fullViews = shallowRef<Record<string, RequirementView>>({});
@@ -278,10 +279,11 @@ async function refresh() {
   const brain = props.brainSessionId;
   if (!brain) return;
   const revision = ++refreshRevision;
+  let changed = false;
   try {
     const next = await listRequirements(brain, true);
     if (revision !== refreshRevision) return;
-    takeViews(next);
+    changed = takeViews(next);
     listedRevision.value = revision;
     void loadFullViews();
     loadError.value = "";
@@ -308,7 +310,8 @@ async function refresh() {
     if (revision !== refreshRevision) return;
     loadError.value = errorMessage(error);
   }
-  now.value = Date.now();
+  // The whole pane reads the clock, so a poll that brought nothing new leaves it until it is due.
+  if (clockDue(now.value, changed)) now.value = Date.now();
 }
 onMounted(() => {
   void refresh();

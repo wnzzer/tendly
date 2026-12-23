@@ -32,3 +32,9 @@ export function reuseUnchanged<View extends Keyed>(
   });
   return { views, changed };
 }
+
+/** The panel's times count minutes: while nothing else changes they may be this far behind. */
+export const CLOCK_EVERY = 15_000;
+
+/** Whether the panel's clock, last set to `shown`, is to be set again: with new data at once, else now and then. */
+export const clockDue = (shown: number, changed: boolean, now = Date.now()) => changed || now - shown >= CLOCK_EVERY;
