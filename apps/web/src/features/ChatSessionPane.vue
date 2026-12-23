@@ -136,7 +136,7 @@ import { useOlderHistory } from "./older-history";
 import { useSubagentDock } from "./subagent-dock";
 import type { Virtualizer } from "@tanstack/vue-virtual";
 import VirtualRows from "./VirtualRows.vue";
-import { estimateRowHeight, rowHeights } from "./row-heights";
+import { estimatePlanHeight, estimateRowHeight, rowHeights } from "./row-heights";
 import { followsAfterScroll, PERSON_WINDOW_MS, UPWARD_KEYS } from "./scroll-follow";
 import { filterModels, mergeModels, resolveModel, offeredModels, sessionModel } from "./model-choices";
 import { openLightbox } from "./image-lightbox";
@@ -149,6 +149,7 @@ import {
   toolRunNames,
   toolIndicator,
   toolRunStatus,
+  type DisplayItem,
   type ToolRun,
 } from "./tool-runs";
 import {
@@ -553,9 +554,23 @@ const displayItems = computed(() => {
   if (orchestrator) items = withBrainReceipts(items, sentReceipts.value);
   return toolRuns(items);
 });
-/** The requirement a run of tool calls planned, when this is a brain in the super agent's pane. */
-const plannedIn = (run: { tools: readonly { name: string; text?: string; status?: string }[] }) =>
-  orchestrator ? run.tools.map(plannedRequirement).filter(Boolean).pop() : undefined;
+const requirements = computed(() => orchestrator?.views.value.map(view => view.requirement) ?? []);
+/** Changes when a requirement is added or renamed: a plan's card may only then be found (Codex; see plannedRequirement). */
+const requirementNames = computed(() => requirements.value.map(({ id, title }) => `${id} ${title}`).join("\n"));
+/** The requirements a run of tool calls planned, when this is a brain in the super agent's pane. */
+const plannedIn = (run: ToolRun): string[] => {
+  if (!orchestrator) return [];
+  const planned = run.tools.map(tool => plannedRequirement(tool, requirements.value));
+  return [...new Set(planned.filter(id => id !== undefined))];
+};
+/** The room the plan cards under a run take, before they are measured. */
+const plansHeight = (item: DisplayItem) =>
+  item.type === "tool_run"
+    ? plannedIn(item).reduce((height, id) => {
+        const view = orchestrator?.views.value.find(one => one.requirement.id === id);
+        return height + estimatePlanHeight(view?.tickets.length ?? 0);
+      }, 0)
+    : 0;
 const reportBatch = (item: { role: string; text: string }) =>
   !!orchestrator && item.role === "user" && !!parseReportBatch(item.text);
 // Rows keep their identity while unchanged (stable-items.ts), so with v-memo a
@@ -578,7 +593,7 @@ const rowHeight = (index: number) => {
     item = rows.value.rows[index];
   return (
     (key ? rowHeights.get(props.session.id, key, timelineWidth.value) : undefined) ??
-    (item ? estimateRowHeight(item, timelineWidth.value) : 160)
+    (item ? estimateRowHeight(item, timelineWidth.value) + plansHeight(item) : 160)
   );
 };
 const rememberRowHeight = (index: number, height: number) => {
@@ -3120,7 +3135,7 @@ function keydown(event: KeyboardEvent) {
         :scroll-margin="rowsMargin"
         :estimate="rowHeight"
         :measured="rememberRowHeight"
-        :memo="[running, slowNow, locale]"
+        :memo="[running, slowNow, locale, requirementNames]"
         @resize="onRowsResize"
         @range="onRowsRange"
       >
@@ -3224,94 +3239,96 @@ function keydown(event: KeyboardEvent) {
             >
           </div>
         </article>
-        <component
-          :is="item.type === 'tool_run' && item.tools.length > 1 && !plannedIn(item) ? 'details' : 'div'"
-          v-else-if="item.type === 'tool_run'"
-          :class="item.tools.length > 1 ? ['chat-tool-run', toolRunStatus(item)] : 'chat-tool-solo'"
-          ><summary v-if="item.tools.length > 1 && !plannedIn(item)">
-            <span :class="['tool-indicator', toolRunStatus(item)]">{{
-              toolIndicator({ status: toolRunStatus(item) })
-            }}</span><strong>{{ t("{count} tool calls", { count: item.tools.length }) }}</strong
-            ><small>{{ toolRunStatus(item) === "running" ? runningLine(item) : shownTools(item) }}</small
-            ><Icon class="chat-tool-chevron" name="chevron" :size="14" />
-          </summary>
-          <details v-for="tool in item.tools" :key="tool.id" class="chat-tool" :data-tool-id="tool.id">
-            <summary>
-              <span :class="['tool-indicator', tool.status]">{{ toolIndicator(tool) }}</span><strong
-                :title="tipOf(tool.name)"
-                >{{ toolName(tool.name) }}<span v-if="hintOf(tool.name)" class="sr-only"> {{ hintOf(tool.name) }} </span
-                ><template v-if="tool.label"> · {{ tool.label }}</template></strong
-              ><small>{{
-                tool.activity && tool.status === "running"
-                  ? lastLine(tool.activity)
-                  : t(
-                      tool.status === "running"
-                        ? running && !tool.ended
-                          ? "Working…"
-                          : "Session ended"
-                        : tool.status === "failed"
-                          ? "Failed"
-                          : "Completed",
-                    )
-              }}</small
-              ><span v-if="tool.stats" class="chat-tool-stats">{{ statsLine(tool.stats) }}</span
-              ><span
-                v-else-if="sizeWorthShowing(tool)"
-                class="chat-tool-stats"
-                :title="t('Its result added about {count} tokens to the context', { count: tool.result_tokens! })"
-                >≈ {{ t("{count} tokens", { count: compactCount(tool.result_tokens!) }) }}</span
-              ><em v-if="quietLine(tool)" class="chat-tool-stalled">{{ quietLine(tool) }}</em
+        <template v-else-if="item.type === 'tool_run'">
+          <component
+            :is="item.tools.length > 1 ? 'details' : 'div'"
+            :class="item.tools.length > 1 ? ['chat-tool-run', toolRunStatus(item)] : 'chat-tool-solo'"
+            ><summary v-if="item.tools.length > 1">
+              <span :class="['tool-indicator', toolRunStatus(item)]">{{
+                toolIndicator({ status: toolRunStatus(item) })
+              }}</span><strong>{{ t("{count} tool calls", { count: item.tools.length }) }}</strong
+              ><small>{{ toolRunStatus(item) === "running" ? runningLine(item) : shownTools(item) }}</small
               ><Icon class="chat-tool-chevron" name="chevron" :size="14" />
             </summary>
-            <pre v-if="tool.activity" class="tool-activity">{{ tool.activity }}</pre>
-            <div v-if="tool.children?.length" class="chat-tool-children">
-              <details
-                v-for="entry in descendants(tool)"
-                :key="entry.tool.id"
-                class="chat-tool-nested"
-                :style="{ '--depth': entry.depth }"
-                :data-tool-id="entry.tool.id"
-              >
-                <summary>
-                  <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
-                    :title="tipOf(entry.tool.name)"
-                    >{{ toolName(entry.tool.name)
-                    }}<span v-if="hintOf(entry.tool.name)" class="sr-only"> {{ hintOf(entry.tool.name) }} </span
-                    ><template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
-                  ><small>{{
-                    entry.tool.activity && entry.tool.status === "running"
-                      ? lastLine(entry.tool.activity)
-                      : t(
-                          entry.tool.status === "running"
-                            ? running && !entry.tool.ended
-                              ? "Working…"
-                              : "Session ended"
-                            : entry.tool.status === "failed"
-                              ? "Failed"
-                              : "Completed",
-                        )
-                  }}</small
-                  ><span v-if="entry.tool.stats" class="chat-tool-stats">{{ statsLine(entry.tool.stats) }}</span
-                  ><span
-                    v-else-if="sizeWorthShowing(entry.tool)"
-                    class="chat-tool-stats"
-                    :title="
-                      t('Its result added about {count} tokens to the context', { count: entry.tool.result_tokens! })
-                    "
-                    >≈ {{ t("{count} tokens", { count: compactCount(entry.tool.result_tokens!) }) }}</span
-                  ><em v-if="quietLine(entry.tool)" class="chat-tool-stalled">{{ quietLine(entry.tool) }}</em>
-                </summary>
-                <pre v-if="entry.tool.activity" class="tool-activity">{{ entry.tool.activity }}</pre>
-                <pre v-if="entry.tool.text">{{ entry.tool.text }}</pre>
-              </details>
-            </div>
-            <pre v-if="tool.text">{{ tool.text }}</pre>
-            <p v-else-if="!tool.activity && !tool.children?.length">
-              {{ t("The client did not provide tool output.") }}
-            </p>
-          </details>
-          <OrchestratorPlan v-if="plannedIn(item)" :requirement-id="plannedIn(item)!"
-        /></component>
+            <details v-for="tool in item.tools" :key="tool.id" class="chat-tool" :data-tool-id="tool.id">
+              <summary>
+                <span :class="['tool-indicator', tool.status]">{{ toolIndicator(tool) }}</span><strong
+                  :title="tipOf(tool.name)"
+                  >{{ toolName(tool.name) }}<span v-if="hintOf(tool.name)" class="sr-only"> {{ hintOf(tool.name) }} </span
+                  ><template v-if="tool.label"> · {{ tool.label }}</template></strong
+                ><small>{{
+                  tool.activity && tool.status === "running"
+                    ? lastLine(tool.activity)
+                    : t(
+                        tool.status === "running"
+                          ? running && !tool.ended
+                            ? "Working…"
+                            : "Session ended"
+                          : tool.status === "failed"
+                            ? "Failed"
+                            : "Completed",
+                      )
+                }}</small
+                ><span v-if="tool.stats" class="chat-tool-stats">{{ statsLine(tool.stats) }}</span
+                ><span
+                  v-else-if="sizeWorthShowing(tool)"
+                  class="chat-tool-stats"
+                  :title="t('Its result added about {count} tokens to the context', { count: tool.result_tokens! })"
+                  >≈ {{ t("{count} tokens", { count: compactCount(tool.result_tokens!) }) }}</span
+                ><em v-if="quietLine(tool)" class="chat-tool-stalled">{{ quietLine(tool) }}</em
+                ><Icon class="chat-tool-chevron" name="chevron" :size="14" />
+              </summary>
+              <pre v-if="tool.activity" class="tool-activity">{{ tool.activity }}</pre>
+              <div v-if="tool.children?.length" class="chat-tool-children">
+                <details
+                  v-for="entry in descendants(tool)"
+                  :key="entry.tool.id"
+                  class="chat-tool-nested"
+                  :style="{ '--depth': entry.depth }"
+                  :data-tool-id="entry.tool.id"
+                >
+                  <summary>
+                    <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
+                      :title="tipOf(entry.tool.name)"
+                      >{{ toolName(entry.tool.name)
+                      }}<span v-if="hintOf(entry.tool.name)" class="sr-only"> {{ hintOf(entry.tool.name) }} </span
+                      ><template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
+                    ><small>{{
+                      entry.tool.activity && entry.tool.status === "running"
+                        ? lastLine(entry.tool.activity)
+                        : t(
+                            entry.tool.status === "running"
+                              ? running && !entry.tool.ended
+                                ? "Working…"
+                                : "Session ended"
+                              : entry.tool.status === "failed"
+                                ? "Failed"
+                                : "Completed",
+                          )
+                    }}</small
+                    ><span v-if="entry.tool.stats" class="chat-tool-stats">{{ statsLine(entry.tool.stats) }}</span
+                    ><span
+                      v-else-if="sizeWorthShowing(entry.tool)"
+                      class="chat-tool-stats"
+                      :title="
+                        t('Its result added about {count} tokens to the context', { count: entry.tool.result_tokens! })
+                      "
+                      >≈ {{ t("{count} tokens", { count: compactCount(entry.tool.result_tokens!) }) }}</span
+                    ><em v-if="quietLine(entry.tool)" class="chat-tool-stalled">{{ quietLine(entry.tool) }}</em>
+                  </summary>
+                  <pre v-if="entry.tool.activity" class="tool-activity">{{ entry.tool.activity }}</pre>
+                  <pre v-if="entry.tool.text">{{ entry.tool.text }}</pre>
+                </details>
+              </div>
+              <pre v-if="tool.text">{{ tool.text }}</pre>
+              <p v-else-if="!tool.activity && !tool.children?.length">
+                {{ t("The client did not provide tool output.") }}
+              </p>
+            </details>
+          </component>
+          <!-- Beside the fold, not in it: the person approves the plan here. -->
+          <OrchestratorPlan v-for="id in plannedIn(item)" :key="id" class="chat-plan" :requirement-id="id" />
+        </template>
         <p
           v-else-if="item.type === 'approval'"
           :class="['chat-approval-record', { pending: !item.resolved }]"
@@ -6380,6 +6397,11 @@ function keydown(event: KeyboardEvent) {
 /* A run of tool calls: one card whose body is the calls themselves. */
 .chat-tool-solo {
   display: contents;
+}
+/* A plan's card keeps the column of the calls it follows. */
+.chat-pane .chat-plan {
+  max-width: 48rem;
+  margin-inline: auto;
 }
 /* One row of the conversation: its own margins stay inside it, so its measured
    height is the room it takes. Only the rows near the view are in the page (the

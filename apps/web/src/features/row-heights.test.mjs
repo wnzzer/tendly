@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createRowHeights, estimateRowHeight } from "./row-heights.ts";
+import { createRowHeights, estimatePlanHeight, estimateRowHeight } from "./row-heights.ts";
 
 const reply = text => ({ type: "message", id: "a", role: "assistant", text });
 
@@ -29,4 +29,10 @@ test("measured heights are kept by session, row and width, and bounded", () => {
   assert.equal(heights.get("s", "message:a", 800), undefined, "the oldest goes first");
   heights.remember("s", "zero", 800, 0);
   assert.equal(heights.get("s", "zero", 800), undefined);
+});
+
+test("a plan's card is given room for its tickets, and none while it shows nothing", () => {
+  assert.equal(estimatePlanHeight(0), 0);
+  // Six tickets measured 473 to 513px, with 16px of margins.
+  assert.ok(Math.abs(estimatePlanHeight(6) - 510) < 40);
 });
