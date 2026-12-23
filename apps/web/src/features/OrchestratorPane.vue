@@ -269,7 +269,7 @@ const runningCount = computed(() =>
 
 let timer: ReturnType<typeof setInterval> | undefined;
 let refreshRevision = 0;
-const TOKENS_EVERY = 12_000;
+const TOKENS_EVERY = 30_000;
 let tokensAt = 0;
 let tokensRevision = 0;
 const ticketTokens = shallowRef<Record<string, TicketTokens>>({});
