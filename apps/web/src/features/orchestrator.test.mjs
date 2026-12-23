@@ -9,6 +9,7 @@ import {
   isPillAction,
   attention,
   attentionLine,
+  fixable,
   stallDetail,
   conditionJudge,
   counts,
@@ -978,6 +979,17 @@ test("the full words of a stalled worker are kept only when the one line leaves 
   assert.equal(stall("A turn failed: API Error: 502 Bad Gateway", "API Error: 502 Bad Gateway"), undefined);
   assert.equal(stall("额度用尽", null), undefined);
   assert.equal(stallDetail({ stall: null }), undefined);
+});
+
+test("only a failed check on work to accept is the worker's to fix", () => {
+  const failed = { kind: "command", label: "pnpm test", status: "failed", met: false };
+  const person = { kind: "person", label: "看过截图", status: "pending", met: false };
+  const review = (acceptance, over = {}) => ticket("A", "review", { acceptance, session_id: "s", ...over });
+  assert.equal(fixable(review([failed, person])), true);
+  assert.equal(fixable(review([person])), false);
+  assert.equal(fixable(review([failed], { session_id: null })), false, "nobody to ask");
+  assert.equal(fixable(review([failed], { activity: "working" })), false, "already at it");
+  assert.equal(fixable(ticket("A", "delivered", { acceptance: [failed], session_id: "s" })), false);
 });
 
 test("a ticket with no session offers no way to open it, and a cancelled one nothing at all", () => {

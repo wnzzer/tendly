@@ -195,6 +195,11 @@ const notes = computed(() => {
     const detail = stallDetail(ticket);
     return { text: said.text, original: detail ?? said.original, open: !!detail };
   };
+  // What is wrong with its endpoint reads as one line that says whose problem it is.
+  const unusable = server(selected.value?.usable === false ? selected.value.reason_text : "");
+  const endpointState = [unusable.text, !reserve?.message && reserve?.unknown ? t("Quota unknown") : ""].filter(
+    Boolean,
+  );
   const said: { text: string; original?: string; open?: boolean }[] = [
     server(ticket.start_error),
     plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : ""),
@@ -208,8 +213,13 @@ const notes = computed(() => {
           ? plain(own)
           : server(need.text)
       : plain(""),
-    server(selected.value?.usable === false ? selected.value.reason_text : ""),
-    reserve?.message ? server(reserve.message) : plain(reserve?.unknown ? t("Quota unknown") : ""),
+    {
+      text: endpointState.length
+        ? [t("Endpoint {name}", { name: executor.value.endpoint }), ...endpointState].join(" · ")
+        : "",
+      original: unusable.original,
+    },
+    server(reserve?.message),
     plain(ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : ""),
     ...(ticket.stall_recoveries ?? []).map(recovery => plain(recoveryText(recovery, t))),
   ];

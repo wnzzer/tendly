@@ -1113,6 +1113,14 @@ export function stallDetail(ticket: Pick<Ticket, "stall">): string | undefined {
   return detail && !ticket.stall!.reason.includes(oneLine(detail)) ? detail : undefined;
 }
 
+/** A failed check on work to accept is the worker's to fix; without a session there is nobody to ask. */
+export const fixable = (ticket: Ticket) =>
+  !!ticket.session_id &&
+  ticketAttention(ticket)?.kind === "ready" &&
+  !!ticketAcceptanceActions(ticket) &&
+  !reviewInProgress(ticket) &&
+  hasFailedChecks(ticket.acceptance);
+
 /** A ticket's tier, or none from a server older than tiers. */
 export const ticketTier = (ticket: Pick<Ticket, "risk">): RiskTier | undefined => ticket.risk?.tier ?? undefined;
 const tierRank = (tier: RiskTier) => RISK_TIERS.indexOf(tier);

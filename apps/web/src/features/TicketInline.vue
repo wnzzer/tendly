@@ -75,7 +75,7 @@ function swap() {
     class="inline"
     :aria-label="label"
     @submit.prevent="kind === 'swap' ? swap() : parked || workerStopped ? restartAndDeliver() : send()"
-    @keydown.esc.stop="emit('close')"
+    @keydown.esc.stop.prevent="emit('close')"
   >
     <template v-if="kind === 'swap'">
       <select v-if="destinations.length" ref="field" v-model="endpoint" :aria-label="label" :disabled="busy">

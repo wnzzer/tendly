@@ -166,3 +166,12 @@ test("TicketDetails keeps all the client said behind a clipped reason", async ()
   assert.match(html, /API Error: 5…/);
   assert.match(html, /Original message<\/summary><pre[^>]*>API Error: 502 Bad Gateway\nupstream connect error<\/pre>/);
 });
+
+test("TicketDetails says what is wrong with the endpoint in one line that names it", async () => {
+  const html = await details(
+    { quota_reserve: { unknown: true } },
+    { ...profiles[0], usable: false, reason_text: "Its sign-in expired" },
+  );
+  assert.match(html, /Endpoint Codex main · Its sign-in expired · Quota unknown/);
+  assert.equal(html.match(/Quota unknown/g).length, 1);
+});

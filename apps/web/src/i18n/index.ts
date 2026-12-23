@@ -3696,6 +3696,11 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Allow this MCP tool call?": "允许这次 MCP 工具调用？",
   "Claude Code needs your input": "Claude Code 需要你回答",
   "Native client needs your input": "客户端需要你回答",
+  "Endpoint {name}": "端点 {name}",
+  "Have it fixed": "让它修",
+  "Tell the worker what failed": "把没通过的检查告诉 worker",
+  "{failed}. Please find out why, fix it and report again when it passes.":
+    "{failed}。请查明原因并修好，通过后重新汇报。",
 };
 
 export function normalizeLocale(value: unknown): Locale {

@@ -40,6 +40,7 @@ import {
   acceptTicket,
   emergencyCandidates,
   emergencyRelease,
+  fixable,
   forceOffered,
   forcePolicy,
   setTicketRisk,
@@ -642,10 +643,14 @@ function pillHint(ticket: Ticket) {
   return pill?.id === "accept" ? t("Open the details to check the work and accept it") : "";
 }
 const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
-type Place = "drawer" | "att" | "req";
+type Place = "drawer" | "att" | "req" | "details";
 /** Where a row opened its one line to answer, nudge or move a ticket, if one is open. */
 const inline = ref<{ place: Place; ticketId: string; kind: "swap" | "message" | "answer"; parked?: boolean }>();
 const inlineError = ref("");
+/** The line a ticket's details opened goes with them. */
+watch(ticketDetailId, () => {
+  if (inline.value?.place === "details") inline.value = undefined;
+});
 const inlineOf = (place: Place, ticket: Ticket) =>
   inline.value?.place === place && inline.value.ticketId === ticket.id ? inline.value.kind : undefined;
 const inlineParked = (place: Place, ticket: Ticket) =>
@@ -656,6 +661,9 @@ const swapStart = (ticket: Ticket) =>
   swapDefault(ticket, swapChoices(), preferenceFor(ticket.provider)?.last_endpoint_profile_id);
 const nudge = (ticket: Ticket) =>
   (ticket.unreported && !isWorking(ticket)) || ticket.watchdog_warning ? t("Please report your progress") : "";
+/** Asks the worker to fix what failed: the usual message to it, written out and still the person's to change. */
+const fixRequest = (ticket: Ticket) =>
+  t("{failed}. Please find out why, fix it and report again when it passes.", { failed: unmetHint(ticket).failed });
 /** What is asked before it is done: only what cannot be undone, or stops a turn in progress. */
 const confirming = ref<
   | { kind: "ticket"; ticket: Ticket }
@@ -2163,6 +2171,23 @@ async function setUp() {
           :ticket-key="ticketDetail.key"
           @decided="refreshApprovals"
         />
+        <TicketInline
+          v-if="inlineOf('details', ticketDetail)"
+          class="orch-fix"
+          :ticket="ticketDetail"
+          kind="message"
+          :destinations="[]"
+          initial=""
+          :steer="inTurn(ticketDetail)"
+          :worker-stopped="workerStopped(ticketDetail)"
+          :parked="inlineParked('details', ticketDetail)"
+          :prefill="fixRequest(ticketDetail)"
+          :busy="!!busy"
+          :error="inlineError"
+          @close="inline = undefined"
+          @send="text => sendInline(ticketDetail!, text, 'details')"
+          @restart-and-deliver="text => restartAndDeliverInline(ticketDetail!, text, 'details')"
+        />
       </template>
       <template #acceptance>
         <p v-if="ticketDetail.follow_up_to">
@@ -2194,7 +2219,19 @@ async function setUp() {
         />
       </template>
       <template #actions>
-        <TicketAcceptanceButton :ticket="ticketDetail" :disabled="!!busy" @accept="handleAccept(ticketDetail)" />
+        <template v-if="fixable(ticketDetail)">
+          <button
+            v-if="!inlineOf('details', ticketDetail)"
+            type="button"
+            class="small-button primary"
+            :disabled="!!busy"
+            :title="t('Tell the worker what failed')"
+            @click="perform(ticketDetail, 'message', 'details')"
+          >
+            {{ t("Have it fixed") }}
+          </button>
+        </template>
+        <TicketAcceptanceButton v-else :ticket="ticketDetail" :disabled="!!busy" @accept="handleAccept(ticketDetail)" />
         <button
           v-if="reviewEndable(ticketDetail)"
           type="button"
@@ -2665,6 +2702,10 @@ async function setUp() {
 }
 .att-failed {
   color: var(--danger-ink);
+}
+/* In the details it lines up with the head it opens in. */
+.orch-fix {
+  margin: 0;
 }
 /* Its quick replies line up with the question above them. */
 .att-ask {
