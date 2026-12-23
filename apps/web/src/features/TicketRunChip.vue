@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "../i18n";
-import { toolName } from "./tool-labels";
+import { toolHint, toolName } from "./tool-labels";
 import type { Ticket } from "./orchestrator";
 import { elapsedText, ticketRun, ticketTokensText, tokensSummary, type TicketTokens } from "./ticket-run";
 
@@ -46,7 +46,7 @@ onBeforeUnmount(() => clearInterval(timer));
 const what = computed(() => {
   switch (run.value?.kind) {
     case "working":
-      return run.value.tool ? toolName(run.value.tool, t) : t("Turn in progress");
+      return run.value.tool ? toolName(run.value.tool) : t("Turn in progress");
     case "starting":
       return t("Worker starting");
     case "approval":
@@ -72,8 +72,12 @@ const tokenTitle = computed(() => tokensSummary(props.tokens, t));
  */
 const showRun = computed(() => !!run.value && (!props.compact || run.value.kind === "working"));
 const showTokens = computed(() => !!spent.value && !props.compact);
+/** The running tool in words: only in the hover and the accessible name. */
+const hint = computed(() => (run.value?.kind === "working" && run.value.tool ? toolHint(run.value.tool, t) : ""));
 const label = computed(() =>
-  [run.value && [what.value, elapsed.value].filter(Boolean).join(" · "), tokenTitle.value].filter(Boolean).join(" — "),
+  [run.value && [what.value, hint.value, elapsed.value].filter(Boolean).join(" · "), tokenTitle.value]
+    .filter(Boolean)
+    .join(" — "),
 );
 </script>
 

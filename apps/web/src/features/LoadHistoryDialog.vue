@@ -280,7 +280,7 @@ onBeforeUnmount(() => {
           ><small>{{ item.id }} · {{ new Date(item.updated_at).toLocaleString() }}</small
           ><small v-if="item.model" class="history-model" :title="t('Model this history last ran with')"
             ><Icon name="spark" :size="11" />{{ item.model
-            }}<template v-if="item.effort"> · {{ t(effortLabel(item.effort)) }}</template></small
+            }}<template v-if="item.effort"> · {{ effortLabel(item.effort) }}</template></small
           ><small>{{ item.cwd }}</small></span
         ><small v-if="item.imported_session_id">{{ t("Already loaded") }}</small>
       </button>

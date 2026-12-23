@@ -264,6 +264,8 @@ export function useConversationSearch(options: ConversationSearchOptions) {
       const inCurrent = Number(row.dataset.index) === searchRow;
       const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        // Words only a screen reader gets are not on the page to mark.
+        if (node.parentElement?.closest(".sr-only")) continue;
         for (const [start, end] of occurrences(node.textContent ?? "", query)) {
           const range = new Range();
           range.setStart(node, start);

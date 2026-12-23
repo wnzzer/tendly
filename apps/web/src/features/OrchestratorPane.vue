@@ -6,7 +6,7 @@
  * State stays in compact rows the conversation cannot wash away.
  */
 import { SESSION_ACTIONS } from "./session-actions-context";
-import { serverText, serverTip } from "./server-text";
+import { serverText } from "./server-text";
 import RiskBadge from "./RiskBadge.vue";
 import RiskDialog from "./RiskDialog.vue";
 import TicketDetails from "./TicketDetails.vue";
@@ -981,7 +981,7 @@ const DELIVERABLE: Record<Deliverable, string> = {
 const itemTitle = (item: AttentionItem) =>
   item.ticket ? `${item.ticket.key} ${item.ticket.title}` : item.requirement.title;
 const itemText = (item: AttentionItem) => (item.ticket ? attentionText(item.ticket, item, t) : item.text);
-/** Its text in full, and the error it sums up. */
+/** Its text in full, and the server's own words where they are shown translated. */
 const itemTip = (item: AttentionItem) => [...new Set([itemText(item), item.text])].join("\n");
 /** What a queued ticket still waits on, as secondary text. */
 function afterOf(ticket: Ticket) {
@@ -999,12 +999,10 @@ const ticketTip = (ticket: Ticket) =>
     `${t("Deliverable")}: ${t(DELIVERABLE[ticket.deliverable])}`,
     branchOf(ticket),
     ticketBranches(ticket, t),
-    // The error behind a hint that only sums it up.
-    ...[ticket.held_endpoint?.reason, ticket.start_error, ticket.stall?.reason].map(
-      reason => serverText(reason, t).original,
-    ),
-    workerAsleep(ticket) && serverTip(ticket.worker_stop_reason, t),
-    ticket.verifier_activity === "stopped" && serverTip(ticket.verifier_stop_reason, t),
+    // In full: the row's hint is one line of it.
+    ...[ticket.start_error, ticket.stall?.reason].map(reason => serverText(reason, t)),
+    workerAsleep(ticket) && serverText(ticket.worker_stop_reason, t),
+    ticket.verifier_activity === "stopped" && serverText(ticket.verifier_stop_reason, t),
   ]
     .filter(Boolean)
     .join("\n");
@@ -1028,7 +1026,7 @@ function automaticSwitchNote(ticket: Ticket) {
   const move = ticketSwitches(ticket).at(-1);
   if (!move) return "";
   const endpoint = props.profiles.find(profile => profile.id === move.endpoint_id)?.name ?? move.endpoint_id;
-  return t("Automatically switched to {endpoint}: {reason}", { endpoint, reason: serverText(move.reason, t).text });
+  return t("Automatically switched to {endpoint}: {reason}", { endpoint, reason: serverText(move.reason, t) });
 }
 /** The row's hover. */
 function rowTip(ticket: Ticket) {
@@ -1067,8 +1065,8 @@ function rowHint(ticket: Ticket) {
   }
   return (
     cancelledNote(ticket) ||
-    serverText(ticket.held_endpoint?.reason, t).text ||
-    oneLine(serverText(ticket.start_error, t).text || attentionText(ticket, need, t)) ||
+    serverText(ticket.held_endpoint?.reason, t) ||
+    oneLine(serverText(ticket.start_error, t) || attentionText(ticket, need, t)) ||
     (ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "") ||
     automaticSwitchNote(ticket) ||
     afterOf(ticket)

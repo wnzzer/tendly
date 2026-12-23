@@ -206,7 +206,7 @@ const RECOVERY_LABEL = {
 export function recoveryText(recovery: StallRecovery, t: (text: string, args?: Record<string, string>) => string) {
   return t("{action}: {reason}", {
     action: t(RECOVERY_LABEL[recovery.action]),
-    reason: serverText(recovery.reason, t).text,
+    reason: serverText(recovery.reason, t),
   });
 }
 
@@ -1061,7 +1061,7 @@ export function attentionText(
     ticket.quota_reserve?.message,
     ticket.watchdog_warning,
   ];
-  return server.includes(need.text) ? serverText(need.text, t).text : need.text;
+  return server.includes(need.text) ? serverText(need.text, t) : need.text;
 }
 
 /** A ticket's tier, or none from a server older than tiers. */
@@ -1549,7 +1549,7 @@ export function ticketBranches(ticket: Ticket, t: (source: string, values?: Reco
 
 /** The line under a ticket: what needs the person, else what its worker last said. */
 export function ticketNote(ticket: Ticket, t: (source: string) => string = source => source): string {
-  const said = (text: string | null | undefined) => serverText(text, t).text;
+  const said = (text: string | null | undefined) => serverText(text, t);
   if (ticket.start_error) return oneLine(said(ticket.start_error));
   if (ticket.stall?.pending_failover)
     return oneLine([said(ticket.stall.reason), said(ticket.blocked)].filter(Boolean).join("\n"));

@@ -734,7 +734,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
             @change="pick(provider, 'effort')($event)"
           >
             <option value="">{{ t("Automatic · provider default") }}</option>
-            <option v-for="level in REASONING_EFFORTS" :key="level" :value="level">{{ t(effortLabel(level)) }}</option>
+            <option v-for="level in REASONING_EFFORTS" :key="level" :value="level">{{ effortLabel(level) }}</option>
           </select>
         </label>
         <label v-if="clientInfo(provider).permissionModes.length" class="preference-row">
