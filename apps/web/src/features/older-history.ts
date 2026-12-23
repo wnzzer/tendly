@@ -31,6 +31,8 @@ export interface OlderHistoryOptions {
   viewport: Ref<HTMLElement | undefined>;
   windowed: () => Virtualizer<HTMLElement, Element> | undefined;
   rowKeys: () => readonly string[];
+  /** Whether a search is moving the view: only then is its scroll to a row ended as rows are put in front. */
+  searching: () => boolean;
   /** Called once rows were put in front, as what sits above the rows may have changed. */
   measured: () => void;
   failed: (message: string) => void;
@@ -82,16 +84,17 @@ export function useOlderHistory(options: OlderHistoryOptions) {
         }
         if (!current() || options.sessionId() !== id || !options.mounted()) return false;
       } while (!failed && cursor !== undefined && further?.(cursor));
-      // What was read before a page failed is kept. Pages that no longer meet
-      // what the view holds, as it let go of its oldest meanwhile, are not.
-      if (!pages.length || older.value !== before) return false;
+      // What was read before a page failed is kept. A jump's pages that no longer
+      // meet what the view holds, as it let go of its oldest meanwhile, are not.
+      if (!pages.length) throw Error("No page was read.");
+      if (further && older.value !== before) return false;
       const anchor = anchorRow(windowed()?.getVirtualItems() ?? [], el.scrollTop);
       events.value = prependChatEvents(pages.flat(), events.value);
       older.value = cursor;
       await nextTick();
       // A scroll to a row still being corrected names it by an index that is now another row's.
       const list = windowed() as unknown as { scrollState?: unknown } | undefined;
-      if (list?.scrollState) list.scrollState = null;
+      if (options.searching() && list?.scrollState) list.scrollState = null;
       const index = anchor ? options.rowKeys().indexOf(anchor.key) : -1;
       if (anchor && index >= 0) {
         const start = windowed()?.getOffsetForIndex(index, "start")?.[0];
@@ -107,8 +110,7 @@ export function useOlderHistory(options: OlderHistoryOptions) {
       }
     }
     // A short page may leave the top still in reach.
-    if (current() && !failed && older.value !== undefined && el.scrollTop < OLDER_MARGIN)
-      queueMicrotask(() => void loadOlder());
+    if (current() && older.value !== undefined && el.scrollTop < OLDER_MARGIN) queueMicrotask(() => void loadOlder());
     return cursor !== before;
   }
   let olderObserver: IntersectionObserver | undefined;

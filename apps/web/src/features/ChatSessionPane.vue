@@ -639,6 +639,7 @@ const { older, loadingOlder, olderSentinel, holds, loadOlder } = useOlderHistory
   viewport,
   windowed,
   rowKeys: () => rows.value.keys,
+  searching: () => searchOpen.value,
   measured: measureRowsMargin,
   failed: message => {
     notice.value = message;
