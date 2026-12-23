@@ -93,12 +93,13 @@ export async function startGateway({ host = '127.0.0.1', env = () => ({}) } = {}
 /**
  * A headless browser signed in to `gateway`. It never takes a window: the
  * suite runs while the person keeps working. `TENDLY_E2E_CHROME` names
- * another Chrome-compatible executable.
+ * another Chrome-compatible executable. `launch` and `context` add to
+ * Playwright's own options (scrollbars shown, a touch screen).
  */
-export async function openBrowser(gateway, viewport = { width: 1600, height: 1000 }) {
+export async function openBrowser(gateway, viewport = { width: 1600, height: 1000 }, { launch = {}, context: contextOptions = {} } = {}) {
   const executablePath = process.env.TENDLY_E2E_CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  const browser = await chromium.launch({ headless: true, executablePath });
-  const context = await browser.newContext({ viewport, locale: 'zh-CN' });
+  const browser = await chromium.launch({ headless: true, executablePath, ...launch });
+  const context = await browser.newContext({ viewport, locale: 'zh-CN', ...contextOptions });
   const errors = [];
   const headers = { 'X-Tendly-Client': 'web' };
   const login = await context.request.post(gateway.base + '/api/auth', { headers, data: { token: gateway.token } });
