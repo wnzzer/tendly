@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   acceptanceDetail,
   acceptanceStatus,
+  acceptanceHint,
   acceptanceSummary,
+  isPillAction,
   attention,
   conditionJudge,
   counts,
@@ -875,6 +878,17 @@ test("each state's row offers one main action that follows it, and a short menu 
     [
       "ready, a person must confirm",
       ticket("A", "review", { acceptance: [{ kind: "person", met: false }] }),
+      "accept",
+      ["force", "message", "cancel"],
+    ],
+    [
+      "ready, a review still to come beside the person's own check",
+      ticket("A", "review", {
+        acceptance: [
+          { kind: "person", met: false },
+          { kind: "review", status: "pending", met: false },
+        ],
+      }),
       "conditions",
       ["force", "message", "cancel"],
     ],
@@ -888,6 +902,40 @@ test("each state's row offers one main action that follows it, and a short menu 
     ["cancelled", ticket("A", "cancelled"), undefined, ["open"]],
   ];
   for (const [name, t, main, menu] of cases) assert.deepEqual(rowFor(t), { primary: main, menu }, name);
+});
+
+test("a list row's pill is what the person must do: accepting, or seeing what failed", () => {
+  const main = acceptance => ticketRowActions(ticket("A", "review", { acceptance }), { session: true }).primary;
+  const person = { kind: "person", label: "Looks right", met: false };
+  const failed = { kind: "command", label: "pnpm test", status: "failed", met: false };
+  const pending = { kind: "review", label: "Cross-review", status: "pending", met: false };
+  assert.deepEqual(main([]), { id: "accept", label: "Accept" });
+  assert.deepEqual(main([person]), { id: "accept", label: "Accept" });
+  assert.deepEqual(main([person, failed]), { id: "conditions", label: "See failure" });
+  assert.deepEqual(main([person, pending]), { id: "conditions", label: "View conditions" });
+  assert.deepEqual([[person], [failed], [pending]].map(main).map(isPillAction), [true, true, false]);
+});
+
+test("a list never accepts a ticket itself: accepting there opens its details", () => {
+  const source = readFileSync(new URL("./OrchestratorPane.vue", import.meta.url), "utf8");
+  const perform = source.slice(source.indexOf("function perform("), source.indexOf("function performRequirement("));
+  assert.match(perform, /case "accept":\s+case "conditions":\s+showTicket\(ticket\.id\);\s+break;/);
+  assert.doesNotMatch(perform, /handleAccept\(ticket\);/);
+});
+
+test("what a ticket still lacks says whose turn it is, and only a failure is a failure", () => {
+  const tZh = formatWith(zhCN);
+  const person = { kind: "person", label: "看过截图", met: false };
+  const failed = { kind: "command", label: "pnpm test", status: "failed", met: false };
+  const review = { kind: "review", label: "Cross-review", status: "pending", met: false };
+  const met = { kind: "file", label: "notes.md", status: "passed", met: true };
+  const hint = (...conditions) => acceptanceHint(conditions, tZh);
+  assert.deepEqual(hint(met), { failed: "", rest: "" });
+  assert.deepEqual(hint(met, person), { failed: "", rest: "请你确认：看过截图" });
+  assert.deepEqual(hint(failed, person), { failed: "检查失败「pnpm test」", rest: "另有 1 项待你确认" });
+  assert.deepEqual(hint(review), { failed: "", rest: "还差：交叉审查" });
+  assert.deepEqual(hint(review, person), { failed: "", rest: "还差：交叉审查 · 另有 1 项待你确认" });
+  assert.deepEqual(hint({ ...failed, status: "running" }), { failed: "", rest: "正在检查验收：pnpm test" });
 });
 
 test("a ticket with no session offers no way to open it, and a cancelled one nothing at all", () => {

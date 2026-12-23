@@ -98,6 +98,29 @@ export function tokensReason(reason: TokensText["reason"]): string {
     : "a worker whose client has not reported a finished turn yet";
 }
 
+/** What a ticket has spent, spelled out: for a tooltip, where there is room for it. */
+export function tokensSummary(
+  tokens: TicketTokens | undefined,
+  t: (source: string, values?: Record<string, string | number>) => string,
+): string {
+  if (!tokens) return "";
+  const reason = t(tokensReason(tokens.unmeasured[0]?.reason));
+  if (!tokens.available) return t("Tokens unavailable: {reason}", { reason });
+  const counted = t("Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} session(s)", {
+    input: formatTokens(tokens.input),
+    cached: formatTokens(tokens.cached),
+    output: formatTokens(tokens.output),
+    sessions: tokens.sessions,
+  });
+  const review = tokens.review;
+  const base = review?.sessions
+    ? `${counted} · ${t("of which review {review} ({n} session(s))", { review: formatTokens(review.total), n: review.sessions })}`
+    : counted;
+  return tokens.unmeasured.length
+    ? `${base} · ${t("Excludes {n} session(s) with no count: {reason}", { n: tokens.unmeasured.length, reason })}`
+    : base;
+}
+
 export interface TokensText {
   /** "12k", or "—" when no worker of the ticket could be measured. */
   text: string;

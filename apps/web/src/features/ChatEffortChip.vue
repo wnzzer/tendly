@@ -51,10 +51,10 @@ const effortIndex = computed(() => heldEffort.value ?? restingStop(effortStops.v
 const effortStop = computed(() =>
   heldEffort.value === undefined ? props.live : (effortStops.value[heldEffort.value] ?? ""),
 );
-const effortName = computed(() => (effortStop.value ? effortLabel(effortStop.value) : t("Thinking depth")));
+const effortName = computed(() => (effortStop.value ? t(effortLabel(effortStop.value)) : t("Thinking depth")));
 /** Inside the panel there is room to say what the chip cannot: that nothing has
  * been chosen and the client is deciding. */
-const effortSetting = computed(() => (effortStop.value ? effortLabel(effortStop.value) : t("Client default")));
+const effortSetting = computed(() => (effortStop.value ? t(effortLabel(effortStop.value)) : t("Client default")));
 const effortFill = computed(() => effortFillFor(effortStops.value, effortIndex.value));
 function dragEffort(event: Event) {
   heldEffort.value = Number((event.target as HTMLInputElement).value);
@@ -86,7 +86,9 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
     :active="!!live"
     :disabled="!configurable"
     :title="
-      configurable ? t('Thinking depth') : t('Wait for the current turn and approvals to finish before changing this.')
+      configurable
+        ? `${t('Thinking depth')} · ${effortSetting}`
+        : t('Wait for the current turn and approvals to finish before changing this.')
     "
     ><template #mark><Icon :name="effortVivid ? 'spark' : 'gauge'" :size="12" /></template>
     <div class="chat-effort-body">
@@ -133,7 +135,6 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   opacity: 0.5;
 }
 .chat-pane button:focus-visible,
-.chat-pane summary:focus-visible,
 .chat-pane select:focus-visible,
 .chat-pane input:focus-visible,
 .chat-pane textarea:focus-visible {

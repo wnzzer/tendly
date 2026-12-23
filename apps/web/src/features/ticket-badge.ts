@@ -1,4 +1,4 @@
-import { isWorking, ticketAttention, workingAfterDelivery, type Ticket } from "./orchestrator";
+import { acceptanceStatus, isWorking, ticketAttention, workingAfterDelivery, type Ticket } from "./orchestrator";
 
 /**
  * The corner mark a ticket row puts on its worker's client icon: the ticket's
@@ -55,6 +55,11 @@ const badge = (kind: TicketBadgeKind, live = false): TicketBadge => ({ kind, lab
 const verifierWorking = (ticket: Ticket) =>
   ticket.verifier_activity === "working" || ticket.verifier_activity === "starting";
 
+const reviewPending = (ticket: Ticket) =>
+  !!ticket.acceptance?.some(
+    condition => condition.kind === "review" && !condition.met && acceptanceStatus(condition) !== "failed",
+  );
+
 export function ticketBadge(ticket: Ticket): TicketBadge {
   if (ticket.stage === "cancelled") return badge("cancelled");
   if (ticket.stage === "draft") return badge("draft");
@@ -74,8 +79,11 @@ export function ticketBadge(ticket: Ticket): TicketBadge {
     case "stuck":
       return badge("blocked");
     case "ready":
-      // Handed over: a verifier on another client may still be reading it.
-      return badge("review", verifierWorking(ticket));
+      // Handed over: in review while a verifier on another client reads it or
+      // is still to, else what is left is the person's.
+      return verifierWorking(ticket) || reviewPending(ticket)
+        ? badge("review", verifierWorking(ticket))
+        : badge("waiting");
     case "watchdog":
       // A quiet worker is the watchdog's to name; the mark still says whether it is in a turn.
       return isWorking(ticket) ? badge("running", true) : badge("waiting");

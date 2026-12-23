@@ -6,6 +6,7 @@
  * session is greyed out with why, and cannot be picked. With no usable
  * endpoint at all, it points to the endpoint settings instead.
  */
+import { serverTip } from "./server-text";
 import { computed } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import BalanceBadge from "./BalanceBadge.vue";
@@ -54,7 +55,7 @@ function note(profile: EndpointProfile): string {
         v-for="profile in profiles"
         :key="profile.id"
         :class="{ selected: modelValue === profile.id, unusable: !profileUsable(profile) }"
-        :title="profile.reason_text ?? undefined"
+        :title="serverTip(profile.reason_text, t) || undefined"
         ><input
           type="radio"
           :value="profile.id"

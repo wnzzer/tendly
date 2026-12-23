@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "../i18n";
+import { toolName } from "./tool-labels";
 import type { Ticket } from "./orchestrator";
-import { elapsedText, formatTokens, ticketRun, ticketTokensText, tokensReason, type TicketTokens } from "./ticket-run";
+import { elapsedText, ticketRun, ticketTokensText, tokensSummary, type TicketTokens } from "./ticket-run";
 
 /**
  * Whether a ticket's worker is running, and what it has spent: the top-right
@@ -45,7 +46,7 @@ onBeforeUnmount(() => clearInterval(timer));
 const what = computed(() => {
   switch (run.value?.kind) {
     case "working":
-      return run.value.tool ?? t("Turn in progress");
+      return run.value.tool ? toolName(run.value.tool, t) : t("Turn in progress");
     case "starting":
       return t("Worker starting");
     case "approval":
@@ -63,33 +64,14 @@ const elapsed = computed(() => {
   return since === undefined ? "" : elapsedText(now.value - since);
 });
 
-const tokenTitle = computed(() => {
-  const view = spent.value;
-  const tokens = props.tokens;
-  if (!view || !tokens) return "";
-  const reason = t(tokensReason(view.reason));
-  if (!tokens.available) return t("Tokens unavailable: {reason}", { reason });
-  const counted = t("Tokens: {input} in (of which {cached} cached) · {output} out · {sessions} session(s)", {
-    input: formatTokens(tokens.input),
-    cached: formatTokens(tokens.cached),
-    output: formatTokens(tokens.output),
-    sessions: tokens.sessions,
-  });
-  const review = tokens.review;
-  const base = review?.sessions
-    ? `${counted} · ${t("of which review {review} ({n} session(s))", { review: formatTokens(review.total), n: review.sessions })}`
-    : counted;
-  return view.partial
-    ? `${base} · ${t("Excludes {n} session(s) with no count: {reason}", { n: tokens.unmeasured.length, reason })}`
-    : base;
-});
+const tokenTitle = computed(() => tokensSummary(props.tokens, t));
 /**
- * A list row says only what moves and what was counted: the turn in progress
- * and a real sum. A worker between turns is the icon's to say, and a count no
- * client reported is left out (the row's tooltip says why) rather than a dash.
+ * A list row leaves its room to the title: it says only how long the turn in
+ * progress has run, or what it is in when no time is known. The tokens and the
+ * tool are in the row's tooltip and the ticket's details.
  */
 const showRun = computed(() => !!run.value && (!props.compact || run.value.kind === "working"));
-const showTokens = computed(() => !!spent.value && (!props.compact || !!props.tokens?.available));
+const showTokens = computed(() => !!spent.value && !props.compact);
 const label = computed(() =>
   [run.value && [what.value, elapsed.value].filter(Boolean).join(" · "), tokenTitle.value].filter(Boolean).join(" — "),
 );
@@ -105,7 +87,7 @@ const label = computed(() =>
   >
     <template v-if="showRun">
       <i v-if="dot" class="run-dot" aria-hidden="true" />
-      <span class="run-what" aria-hidden="true">{{ what }}</span>
+      <span v-if="!compact || !elapsed" class="run-what" aria-hidden="true">{{ what }}</span>
       <span v-if="elapsed" class="run-time" aria-hidden="true">{{ elapsed }}</span>
     </template>
     <span v-if="showTokens && spent" class="run-tokens" aria-hidden="true"
@@ -171,14 +153,8 @@ const label = computed(() =>
   color: var(--faint);
   font-size: inherit;
 }
-/* A narrow row keeps the dot, the time and the count; the tool's name is in the tooltip and the details. */
 .run-chip.compact .run-what {
   max-width: 7em;
-}
-@media (max-width: 640px) {
-  .run-chip.compact .run-what {
-    display: none;
-  }
 }
 @media (prefers-reduced-motion: reduce) {
   .run-chip.working .run-dot {

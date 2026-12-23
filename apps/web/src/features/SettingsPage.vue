@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile, Session, Workspace } from "@tendly/protocol";
 import PageShell from "./PageShell.vue";
 import Icon from "./Icon.vue";
@@ -64,6 +64,24 @@ const SECTIONS = computed(() =>
 const section = computed(() =>
   SECTIONS.value.some(entry => entry.id === props.section) ? props.section : "preferences",
 );
+const nav = ref<HTMLElement>();
+/**
+ * On a narrow screen the sections are one row that scrolls sideways. The one
+ * in use is brought into it, with part of the next still showing to say there
+ * is more. Only the row scrolls: `scrollIntoView` would move the page as well.
+ */
+function revealSection() {
+  const row = nav.value;
+  const item = row?.querySelector<HTMLElement>('[aria-current="page"]');
+  if (!row || !item || row.scrollWidth <= row.clientWidth) return;
+  const box = row.getBoundingClientRect();
+  const at = item.getBoundingClientRect();
+  const peek = 40;
+  if (at.left < box.left + peek) row.scrollLeft -= box.left + peek - at.left;
+  else if (at.right > box.right - peek) row.scrollLeft += at.right - (box.right - peek);
+}
+onMounted(revealSection);
+watch(section, revealSection, { flush: "post" });
 const route = useRoute();
 watch(
   [section, () => route.hash],
@@ -96,7 +114,7 @@ function select(next: SettingsSection) {
 <template>
   <PageShell named-above :title="t('Settings')" @back="emit('back')">
     <div class="settings-layout">
-      <nav class="settings-nav" data-arrow-nav :aria-label="t('Settings sections')">
+      <nav ref="nav" class="settings-nav" data-arrow-nav :aria-label="t('Settings sections')">
         <button
           v-for="entry in SECTIONS"
           :key="entry.id"

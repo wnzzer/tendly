@@ -95,17 +95,13 @@ test("a ticket that is not in flight shows only its tokens, and nothing when it 
   assert.doesNotMatch(queued, /run-chip/);
 });
 
-test("in a list row only a turn in progress and a real count show; a missing count is left to the tooltip", async () => {
-  const gone = { session_id: "x", provider: "codex", reason: "terminal_session" };
-  const idle = await render({
-    compact: true,
-    ticket: ticket({ activity: "stopped", run: null }),
-    tokens: tokens({ available: false, total: 0, measured_sessions: 0, unmeasured: [gone] }),
-  });
-  assert.doesNotMatch(idle, /run-chip/);
+test("a list row shows only how long the turn has run; tokens and the tool are its tooltip's", async () => {
   const counted = await render({ compact: true, ticket: ticket({ activity: "idle", run: null }), tokens: tokens() });
-  assert.doesNotMatch(counted, /Worker idle<\/span>/);
-  assert.match(counted, /13k<small/);
+  assert.doesNotMatch(counted, /run-chip/);
   const working = await render({ compact: true, ticket: ticket(), tokens: tokens() });
-  assert.match(working, /Bash/);
+  assert.match(working, /class="run-time"[^>]*>2m 0\ds</);
+  assert.doesNotMatch(working, /class="run-(what|tokens)"/);
+  assert.match(working, /title="Bash · 2m 0\ds — Tokens: 12k in/);
+  const untimed = await render({ compact: true, ticket: ticket({ run: { tool: "Bash" } }), tokens: tokens() });
+  assert.match(untimed, /class="run-what"[^>]*>Bash</);
 });

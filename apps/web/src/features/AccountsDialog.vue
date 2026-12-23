@@ -576,7 +576,7 @@ onBeforeUnmount(() => {
     </div>
     <template v-else>
       <div v-if="listError" class="account-error" role="alert">{{ listError }}</div>
-      <div v-if="error" class="account-error" role="alert">{{ error }}</div>
+      <div v-if="error" class="account-error" role="alert">{{ t(error) }}</div>
       <div v-if="!accounts.length && !adding && !loading" class="accounts-first">
         <span class="accounts-first-marks"
           ><span

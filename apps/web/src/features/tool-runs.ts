@@ -39,10 +39,10 @@ export function toolRuns(items: readonly ChatItem[]): DisplayItem[] {
   return out;
 }
 
-/** "Bash ×3 · Read ×2", in the order the tools were first used. */
-export function toolRunNames(run: ToolRun): string {
+/** "Bash ×3 · Read ×2", in the order the tools were first used, each under the name `shown` gives it. */
+export function toolRunNames(run: ToolRun, shown = (name: string) => name): string {
   const counts = new Map<string, number>();
-  for (const tool of run.tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+  for (const tool of run.tools) counts.set(shown(tool.name), (counts.get(shown(tool.name)) ?? 0) + 1);
   return [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(" · ");
 }
 

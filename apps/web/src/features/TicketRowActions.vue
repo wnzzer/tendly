@@ -7,7 +7,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import type { RowAction, RowActionId, RowActions } from "./orchestrator";
+import { isPillAction, type RowAction, type RowActionId, type RowActions } from "./orchestrator";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{
@@ -15,7 +15,7 @@ const props = defineProps<{
   actions: RowActions;
   disabled?: boolean;
   /**
-   * A list row: only what the person must do (answer, accept) stays out, as a
+   * A list row: only what the person must do (answer, accept, see a failure) stays out, as a
    * small pill; any other main action joins the top of the menu, since the row
    * itself opens the ticket.
    */
@@ -44,7 +44,7 @@ const APPROVAL: RowAction = { id: "open", label: "Approve…" };
 const pill = computed(() => {
   if (!props.quiet) return undefined;
   const primary = props.actions.primary;
-  if (primary && PILL[primary.id]) return primary;
+  if (primary && isPillAction(primary)) return primary;
   const opens = primary?.id === "open" || props.actions.menu.some(action => action.id === "open");
   return props.approval && opens ? APPROVAL : undefined;
 });
@@ -128,7 +128,7 @@ function run(action: RowAction) {
       :title="hint || t(pill.label)"
       @click="emit('act', pill.id)"
     >
-      <Icon :name="pillIcon!" :size="12" />{{ t(pill.label) }}
+      <Icon v-if="pill.id !== 'conditions'" :name="pillIcon!" :size="12" />{{ t(pill.label) }}
     </button>
     <span v-if="menuActions.length" class="tr-more">
       <button
@@ -202,6 +202,18 @@ function run(action: RowAction) {
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+}
+/* Accepting is a step, not an alarm: outlined, so a list of them stays calm. */
+.tr-pill.accept {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  background: var(--elevated);
+  color: var(--ink);
+}
+.tr-pill.conditions {
+  padding: 0 8px;
+  box-shadow: inset 0 0 0 1px var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
 }
 .tr-pill.answer {
   box-shadow: inset 0 0 0 1px var(--info-line);

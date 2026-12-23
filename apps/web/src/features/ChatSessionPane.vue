@@ -168,6 +168,7 @@ import type { SearchHit } from "./file-search";
 import { useI18n } from "../i18n";
 import { pendingFind, takeFind } from "./conversation-finds";
 import { managedTicketSessions, type ObjectRef, type RoutingReceipt } from "./orchestrator";
+import { toolInWords, toolName } from "./tool-labels";
 import { ORCHESTRATOR_CHAT, isConversation, parseReportBatch, plannedRequirement } from "./orchestrator-chat";
 import OrchestratorReports from "./OrchestratorReports.vue";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
@@ -714,8 +715,10 @@ const openReference = (reference: { path: string; line?: number }) =>
 /** While a run is going, its summary names the call in progress. */
 function runningLine(run: ToolRun) {
   const current = [...run.tools].reverse().find(tool => tool.status === "running");
-  return current ? (current.activity ? lastLine(current.activity) : current.name) : toolRunNames(run);
+  return current ? (current.activity ? lastLine(current.activity) : shownTool(current.name)) : shownTools(run);
 }
+const shownTool = (name: string) => toolName(name, t);
+const shownTools = (run: ToolRun) => toolRunNames(run, name => toolName(name, t, true));
 const entry = computed(() => (isPreview.value ? { epoch: 0 } : sessionConnections.get(props.session.id)));
 const matchingProfiles = computed(() => props.profiles.filter(profile => profile.provider === props.session.provider));
 const endpointMenuProfiles = ref<EndpointProfile[]>();
@@ -890,6 +893,7 @@ function insertReference(reference: ObjectRef, range?: { from: number; to: numbe
 }
 /** A referenced object, shown where the ledger keeps it. */
 function showMention(mention: Pick<MessageMention, "ref">) {
+  if (isPreview.value) return;
   if (mention.ref.kind === "ticket") orchestrator?.showTicket(mention.ref.id);
   else orchestrator?.showRequirement?.(mention.ref.id);
 }
@@ -3111,7 +3115,7 @@ function keydown(event: KeyboardEvent) {
             <li v-for="mention in item.mentions" :key="mention.ref.kind + ':' + mention.ref.id" class="chat-ref">
               <button
                 type="button"
-                :disabled="!orchestrator || isPreview"
+                :aria-disabled="!orchestrator || isPreview ? 'true' : undefined"
                 :title="mentionLabel(mention) + ' · ' + t(targetState(mention.state))"
                 @click="showMention(mention)"
               >
@@ -3178,13 +3182,15 @@ function keydown(event: KeyboardEvent) {
             <span :class="['tool-indicator', toolRunStatus(item)]">{{
               toolIndicator({ status: toolRunStatus(item) })
             }}</span><strong>{{ t("{count} tool calls", { count: item.tools.length }) }}</strong
-            ><small>{{ toolRunStatus(item) === "running" ? runningLine(item) : toolRunNames(item) }}</small
+            ><small>{{ toolRunStatus(item) === "running" ? runningLine(item) : shownTools(item) }}</small
             ><Icon class="chat-tool-chevron" name="chevron" :size="14" />
           </summary>
           <details v-for="tool in item.tools" :key="tool.id" class="chat-tool" :data-tool-id="tool.id">
             <summary>
               <span :class="['tool-indicator', tool.status]">{{ toolIndicator(tool) }}</span><strong
-                >{{ tool.name }}<template v-if="tool.label"> · {{ tool.label }}</template></strong
+                :class="{ 'in-words': toolInWords(tool.name) }"
+                :title="tool.name"
+                >{{ shownTool(tool.name) }}<template v-if="tool.label"> · {{ tool.label }}</template></strong
               ><small>{{
                 tool.activity && tool.status === "running"
                   ? lastLine(tool.activity)
@@ -3207,6 +3213,7 @@ function keydown(event: KeyboardEvent) {
               ><em v-if="quietLine(tool)" class="chat-tool-stalled">{{ quietLine(tool) }}</em
               ><Icon class="chat-tool-chevron" name="chevron" :size="14" />
             </summary>
+            <code v-if="shownTool(tool.name) !== tool.name" class="chat-tool-raw">{{ tool.name }}</code>
             <pre v-if="tool.activity" class="tool-activity">{{ tool.activity }}</pre>
             <div v-if="tool.children?.length" class="chat-tool-children">
               <details
@@ -3218,7 +3225,10 @@ function keydown(event: KeyboardEvent) {
               >
                 <summary>
                   <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
-                    >{{ entry.tool.name }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
+                    :class="{ 'in-words': toolInWords(entry.tool.name) }"
+                    :title="entry.tool.name"
+                    >{{ shownTool(entry.tool.name)
+                    }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
                   ><small>{{
                     entry.tool.activity && entry.tool.status === "running"
                       ? lastLine(entry.tool.activity)
@@ -3466,7 +3476,10 @@ function keydown(event: KeyboardEvent) {
               >
                 <summary>
                   <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
-                    >{{ entry.tool.name }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
+                    :class="{ 'in-words': toolInWords(entry.tool.name) }"
+                    :title="entry.tool.name"
+                    >{{ shownTool(entry.tool.name)
+                    }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
                   ><small>{{
                     entry.tool.activity && entry.tool.status === "running"
                       ? lastLine(entry.tool.activity)
@@ -4188,6 +4201,9 @@ function keydown(event: KeyboardEvent) {
   background: var(--surface);
   color: var(--ink);
   container-type: inline-size;
+  /* The side margin the conversation, the composer and what docks between them
+     share, so their edges line up at every width. */
+  --chat-gutter: clamp(14px, 5cqw, 44px);
 }
 .chat-header {
   display: flex;
@@ -4292,7 +4308,7 @@ function keydown(event: KeyboardEvent) {
   flex: 1;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 20px clamp(14px, 5cqw, 44px);
+  padding: 20px var(--chat-gutter);
 }
 .chat-welcome {
   max-width: 470px;
@@ -5430,7 +5446,10 @@ function keydown(event: KeyboardEvent) {
 .chat-message-refs {
   margin: 0 0 4px;
 }
+/* As wide as the title needs, up to the bubble; past that the title is cut. */
 .chat-message-refs .chat-ref {
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
 }
 .chat-message-refs .chat-ref > button {
@@ -5438,7 +5457,9 @@ function keydown(event: KeyboardEvent) {
   align-items: center;
   gap: 4px;
   width: auto;
-  height: 22px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 22px;
   padding: 0 8px;
   color: var(--ink-soft);
   font: inherit;
@@ -5450,8 +5471,17 @@ function keydown(event: KeyboardEvent) {
 .chat-message-refs .chat-ref > button:hover {
   background: var(--surface);
 }
-.chat-message-refs .chat-ref > button:disabled {
+.chat-message-refs .chat-ref > button > svg {
+  flex: none;
+}
+.chat-message-refs .chat-ref > button[aria-disabled="true"] {
   cursor: default;
+}
+/* The keyboard has no hover to read a cut title from, so focus spells it out. */
+.chat-message-refs .chat-ref > button:focus-visible > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 .chat-ref-picker small {
   direction: ltr;
@@ -5719,7 +5749,7 @@ function keydown(event: KeyboardEvent) {
   color: var(--muted);
 }
 .chat-pane:not(.is-phone) .subagent-dock {
-  margin-inline: max(16px, calc((100% - 860px) / 2));
+  margin-inline: max(var(--chat-gutter), calc((100% - 48rem) / 2));
 }
 .chat-pane.is-phone .subagent-dock {
   margin: 0 8px 6px;
@@ -6685,6 +6715,36 @@ function keydown(event: KeyboardEvent) {
 .chat-chip-strip > * {
   flex: none;
 }
+/* Names give up room before the row scrolls: a shortened name still says which
+   it is, while a control cut off at the edge says nothing. */
+.chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-endpoint, .chat-model, .chat-branch, .brain-target) {
+  flex: 0 1 auto;
+  min-width: 72px;
+}
+/* A model's ID is the longest and reads from its start, so it gives way first,
+   and the others only once it has nothing left to give: with a smaller factor
+   they lose a fraction of a pixel, which is enough to cut a name short. */
+.chat-composer:not(.is-phone) .chat-chip-strip > .chat-model {
+  flex-shrink: 1000000;
+}
+/* With little room the depth is its mark alone; its title says the level. */
+@container (max-width:640px) {
+  .chat-composer:not(.is-phone) .chat-chip-strip:has(> :nth-child(4)) > .chat-effort :deep(.chip-menu-label) {
+    display: none;
+  }
+}
+@container (max-width:420px) {
+  .chat-composer:not(.is-phone) .chat-chip-strip > .chat-effort :deep(.chip-menu-label),
+  .chat-composer:not(.is-phone) .chat-chip-strip :deep(.chip-menu-caret) {
+    display: none;
+  }
+  .chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-endpoint, .chat-model, .chat-branch, .brain-target) {
+    min-width: 56px;
+  }
+  .chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-branch, .brain-target) {
+    min-width: 62px;
+  }
+}
 @container (max-width:480px) {
   .chat-chip-strip > * {
     max-width: 150px !important;
@@ -6996,10 +7056,18 @@ function keydown(event: KeyboardEvent) {
     opacity: 1;
   }
   .chat-pane:not(.is-phone) .chat-message.user .chat-message-actions {
+    /* Beside the bubble, not below it: a row paints nothing outside itself. */
     position: absolute;
-    right: 4px;
-    bottom: -26px;
+    right: 100%;
+    bottom: 4px;
     margin: 0;
+    padding-right: 4px;
+  }
+  /* The copy button has left the foot, which holds nothing else until the
+     message was sent somewhere. */
+  .chat-pane:not(.is-phone) .chat-message.user:not(.has-sent) .chat-message-foot {
+    min-height: 0;
+    margin-top: 0;
   }
   .chat-pane:not(.is-phone) .chat-message.user {
     position: relative;
@@ -7058,6 +7126,16 @@ function keydown(event: KeyboardEvent) {
   box-shadow: none;
   border-radius: 0;
 }
+.chat-tool-raw {
+  display: block;
+  padding: 6px 13px 0;
+  color: var(--muted);
+  font: var(--text-xs) var(--mono);
+  overflow-wrap: anywhere;
+}
+.chat-pane .chat-tool summary strong.in-words {
+  font-family: var(--font-ui);
+}
 .chat-pane:not(.is-phone) .chat-tool-run > .chat-tool > summary {
   padding-left: 22px;
 }
@@ -7065,8 +7143,22 @@ function keydown(event: KeyboardEvent) {
 .chat-pane:not(.is-phone) .chat-tool-run + .chat-message {
   margin-top: 4px;
 }
-.chat-composer:not(.is-phone) {
-  margin-inline: max(16px, calc((100% - 860px) / 2));
+@container (min-width:480.02px) {
+  .chat-composer:not(.is-phone) {
+    width: calc(100% - 2 * var(--chat-gutter));
+    margin-inline: auto;
+  }
+  .chat-composer-wrap.has-dock > .chat-composer:not(.is-phone) {
+    margin-inline: auto;
+  }
+  .chat-pane:not(.is-phone) > .chat-alert {
+    margin-inline: max(var(--chat-gutter), calc((100% - 48rem) / 2));
+  }
+}
+/* The timeline's own padding is the gutter already. */
+.chat-timeline .chat-alert {
+  max-width: 48rem;
+  margin-inline: auto;
 }
 .chat-native-note {
   display: flex;
@@ -7134,7 +7226,8 @@ function keydown(event: KeyboardEvent) {
   max-height: min(58vh, 560px);
   overflow: auto;
   padding: 4px 6px 8px;
-  margin: 0 max(10px, calc((100% - 872px) / 2)) 2px;
+  /* Its cards sit 6px in from its own edge, and line up with the messages. */
+  margin: 0 max(calc(var(--chat-gutter) - 6px), calc((100% - 48rem) / 2 - 6px)) 2px;
   animation: dock-in var(--duration-normal) var(--ease-out);
 }
 @keyframes dock-in {

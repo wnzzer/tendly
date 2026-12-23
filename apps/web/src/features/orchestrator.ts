@@ -4,6 +4,7 @@
  * Everything here is computed by the server or derived from what it sent;
  * nothing is read out of the brain's replies.
  */
+import { serverText } from "./server-text";
 import type { EndpointProfile, ProviderKind, Session } from "@tendly/protocol";
 import { computed, ref, shallowRef } from "vue";
 import { json, request } from "./api";
@@ -203,7 +204,10 @@ const RECOVERY_LABEL = {
 } as const;
 
 export function recoveryText(recovery: StallRecovery, t: (text: string, args?: Record<string, string>) => string) {
-  return t("{action}: {reason}", { action: t(RECOVERY_LABEL[recovery.action]), reason: t(recovery.reason) });
+  return t("{action}: {reason}", {
+    action: t(RECOVERY_LABEL[recovery.action]),
+    reason: serverText(recovery.reason, t).text,
+  });
 }
 
 /** Why a started ticket is held up: its worker ran out of quota, failed a turn or exited. */
@@ -1043,6 +1047,23 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   return undefined;
 }
 
+/** What a ticket needs, translated when they are the server's words; a worker's own stay as written. */
+export function attentionText(
+  ticket: Ticket,
+  need: { text: string } | undefined,
+  t: (source: string) => string,
+): string {
+  if (!need?.text) return "";
+  const server = [
+    ticket.start_error,
+    ticket.blocked,
+    ticket.stall?.reason,
+    ticket.quota_reserve?.message,
+    ticket.watchdog_warning,
+  ];
+  return server.includes(need.text) ? serverText(need.text, t).text : need.text;
+}
+
 /** A ticket's tier, or none from a server older than tiers. */
 export const ticketTier = (ticket: Pick<Ticket, "risk">): RiskTier | undefined => ticket.risk?.tier ?? undefined;
 const tierRank = (tier: RiskTier) => RISK_TIERS.indexOf(tier);
@@ -1150,6 +1171,7 @@ const ROW = {
   answer: { id: "answer", label: "Answer" },
   accept: { id: "accept", label: "Accept" },
   conditions: { id: "conditions", label: "View conditions" },
+  failure: { id: "conditions", label: "See failure" },
   force: { id: "force", label: "Accept anyway" },
   recheck: { id: "recheck", label: "Recheck" },
   adopt: { id: "adopt", label: "Adopt as delivery report" },
@@ -1158,6 +1180,11 @@ const ROW = {
   interrupt: { id: "interrupt", label: "Interrupt", danger: true },
   cancel: { id: "cancel", label: "Cancel ticket", danger: true },
 } as const satisfies Record<string, RowAction>;
+
+/** The main actions a list row keeps out as a pill: those that are the person's to do. */
+const PILL_ACTIONS: readonly RowAction[] = [ROW.answer, ROW.accept, ROW.failure, ROW.restart, ROW.endReview];
+export const isPillAction = (action: RowAction): boolean =>
+  PILL_ACTIONS.some(pill => pill.id === action.id && pill.label === action.label);
 
 /**
  * What a ticket's row offers in the drawer, the requirement page and the
@@ -1209,8 +1236,15 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
       if (!acceptance.force) return rows(ROW.accept, ...open);
       // Settling is the ordinary way to call it done: at every tier, right after the conditions.
       // "Accept anyway" stays for R0-R2; an R3 ticket is not forced from its row.
+      // Only the person's own confirmation left: that is accepting it, which a row opens the details for.
+      const unmet = unmetConditions(ticket.acceptance);
+      const main = hasFailedChecks(ticket.acceptance)
+        ? ROW.failure
+        : unmet.every(entry => entry.condition.kind === "person")
+          ? ROW.accept
+          : ROW.conditions;
       return rows(
-        ROW.conditions,
+        main,
         settle,
         hasAutoChecks(ticket.acceptance) ? ROW.recheck : undefined,
         forcePolicy(ticket) === "emergency_only" ? undefined : ROW.force,
@@ -1514,10 +1548,13 @@ export function ticketBranches(ticket: Ticket, t: (source: string, values?: Reco
 }
 
 /** The line under a ticket: what needs the person, else what its worker last said. */
-export function ticketNote(ticket: Ticket): string {
-  if (ticket.start_error) return oneLine(ticket.start_error);
-  if (ticket.stall?.pending_failover) return oneLine([ticket.stall.reason, ticket.blocked].filter(Boolean).join("\n"));
-  return oneLine(ticketAttention(ticket)?.text ?? ticket.last_report?.summary);
+export function ticketNote(ticket: Ticket, t: (source: string) => string = source => source): string {
+  const said = (text: string | null | undefined) => serverText(text, t).text;
+  if (ticket.start_error) return oneLine(said(ticket.start_error));
+  if (ticket.stall?.pending_failover)
+    return oneLine([said(ticket.stall.reason), said(ticket.blocked)].filter(Boolean).join("\n"));
+  const need = ticketAttention(ticket);
+  return oneLine(need ? attentionText(ticket, need, t) : ticket.last_report?.summary);
 }
 
 export function attention(views: readonly RequirementView[]): AttentionItem[] {
@@ -1774,6 +1811,42 @@ export function unmetConditions(conditions: readonly Acceptance[]): UnmetConditi
     if (!condition.met) unmet.push({ condition, index, status: acceptanceStatus(condition) });
   }
   return unmet;
+}
+
+/**
+ * What keeps a ticket from being delivered, in words that say whose turn it
+ * is: a check that failed, one still running or to come, or the person's own
+ * confirmation. `failed` is apart so only it reads as trouble.
+ */
+export function acceptanceHint(
+  conditions: readonly Acceptance[],
+  t: (source: string, values?: Record<string, string>) => string,
+): { failed: string; rest: string } {
+  const unmet = unmetConditions(conditions);
+  const failed = unmet.filter(entry => entry.status === "failed");
+  const running = unmet.filter(entry => entry.status === "running");
+  const waiting = unmet.filter(entry => !failed.includes(entry) && !running.includes(entry));
+  const person = waiting.filter(entry => entry.condition.kind === "person");
+  const other = waiting.filter(entry => entry.condition.kind !== "person");
+  const labels = (entries: readonly UnmetCondition[]) =>
+    entries
+      .map(({ condition }) => (condition.label === "Cross-review" ? t("Cross-review") : condition.label))
+      .join(t(", "));
+  const alone = person.length === unmet.length;
+  return {
+    failed: failed.length ? t("Check failed: {labels}", { labels: labels(failed) }) : "",
+    rest: [
+      running.length ? t("Checking acceptance: {labels}", { labels: labels(running) }) : "",
+      other.length ? t("Still needed: {labels}", { labels: labels(other) }) : "",
+      !person.length
+        ? ""
+        : alone
+          ? t("Please confirm: {labels}", { labels: labels(person) })
+          : t("{count} more for you to confirm", { count: String(person.length) }),
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
 }
 
 /** Aggregate acceptance state counts and blocking conditions for UI display. */

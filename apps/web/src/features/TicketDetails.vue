@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { serverText } from "./server-text";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
@@ -12,7 +13,9 @@ import Icon from "./Icon.vue";
 import { REPORT_STATE_LABEL } from "./orchestrator-chat";
 import {
   acceptanceSummary,
+  attentionText,
   hasAutoChecks,
+  RISK_TIER_LABEL,
   latestReviewBudget,
   pushTargets,
   recoveryText,
@@ -180,25 +183,26 @@ const notes = computed(() => {
   const ticket = props.ticket;
   const need = ticketAttention(ticket);
   const reserve = ticket.quota_reserve;
-  return [
-    ...new Set(
-      [
-        ticket.start_error,
-        ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "",
-        ticket.stall?.pending_failover ? ticket.stall.reason : "",
-        ticket.stall?.pending_failover ? ticket.blocked : "",
-        need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
-          ? need.text === ticket.watchdog_warning || ticket.stall?.kind === "no_progress"
-            ? t(need.text)
-            : need.text
-          : "",
-        selected.value?.usable === false ? selected.value.reason_text : "",
-        reserve?.message || (reserve?.unknown ? t("Quota unknown") : ""),
-        ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : "",
-        ...(ticket.stall_recoveries ?? []).map(recovery => recoveryText(recovery, t)),
-      ].filter((note): note is string => !!note),
-    ),
+  const server = (text: string | null | undefined) => serverText(text, t);
+  const plain = (text: string) => ({ text, original: undefined });
+  const own = need ? attentionText(ticket, need, t) : "";
+  const said: { text: string; original?: string }[] = [
+    server(ticket.start_error),
+    plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : ""),
+    server(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
+    server(ticket.stall?.pending_failover ? ticket.blocked : ""),
+    need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
+      ? own === need.text
+        ? plain(own)
+        : server(need.text)
+      : plain(""),
+    server(selected.value?.usable === false ? selected.value.reason_text : ""),
+    reserve?.message ? server(reserve.message) : plain(reserve?.unknown ? t("Quota unknown") : ""),
+    plain(ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : ""),
+    ...(ticket.stall_recoveries ?? []).map(recovery => plain(recoveryText(recovery, t))),
   ];
+  // Once each, by what it says.
+  return said.filter((note, index) => note.text && said.findIndex(other => other.text === note.text) === index);
 });
 /** One quiet list of label and value; what is empty is left out. */
 const properties = computed(() => {
@@ -214,6 +218,7 @@ const properties = computed(() => {
           [t("Model"), who.model],
           [t("Thinking depth"), who.effort],
         ]),
+    [t("Risk tier"), ticket.risk ? `${ticket.risk.tier} · ${t(RISK_TIER_LABEL[ticket.risk.tier])}` : ""],
     [
       t("Reviewer"),
       reviewer
@@ -234,7 +239,11 @@ const latestReviewNote = computed(() => {
   const review = props.ticket.acceptance.find(condition => condition.kind === "review");
   return review?.review_retry?.rounds?.at(-1) ?? review?.verifier ?? null;
 });
-const switches = computed(() => ticketSwitches(props.ticket).reverse());
+const switches = computed(() =>
+  ticketSwitches(props.ticket)
+    .reverse()
+    .map(move => ({ ...move, reason: serverText(move.reason, t) })),
+);
 const fallbackList = computed(() => ticketFallbacks(props.ticket));
 function endpointName(id: string) {
   return props.profiles.find(profile => profile.id === id)?.name ?? id;
@@ -421,7 +430,13 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           <slot v-else name="actions" />
         </span>
       </div>
-      <p v-for="note in notes" :key="note" class="td-note">{{ note }}</p>
+      <div v-for="note in notes" :key="note.text" class="td-note">
+        {{ note.text }}
+        <details v-if="note.original" class="td-original">
+          <summary>{{ t("Original message") }}</summary>
+          <pre>{{ note.original }}</pre>
+        </details>
+      </div>
       <slot name="permissions" />
       <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
     </header>
@@ -436,14 +451,18 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
 
       <section v-if="switches.length" class="td-sec">
         <h3>{{ t("Endpoint switches") }}</h3>
-        <p v-for="move in switches" :key="move.at" class="td-text" :title="new Date(move.at).toLocaleString()">
+        <div v-for="move in switches" :key="move.at" class="td-text" :title="new Date(move.at).toLocaleString()">
           {{
             t("Automatically switched to {endpoint}: {reason}", {
               endpoint: endpointName(move.endpoint_id),
-              reason: move.reason,
+              reason: move.reason.text,
             })
           }}
-        </p>
+          <details v-if="move.reason.original" class="td-original">
+            <summary>{{ t("Original message") }}</summary>
+            <pre>{{ move.reason.original }}</pre>
+          </details>
+        </div>
       </section>
 
       <section v-if="report" class="td-sec">
@@ -813,6 +832,20 @@ h2 {
   margin: 0;
   color: var(--ink-soft);
   line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.td-original > summary {
+  width: fit-content;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.td-original > pre {
+  max-height: 12em;
+  margin: var(--space-1) 0 0;
+  overflow: auto;
+  font: var(--text-xs) / 1.6 var(--mono);
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .td-body {

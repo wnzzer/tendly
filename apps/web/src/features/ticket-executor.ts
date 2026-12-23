@@ -27,6 +27,6 @@ export function ticketExecutor(
     client: providerLabel(ticket.provider),
     endpoint: profile?.name ?? t(ticket.endpoint_id ? "Unknown endpoint" : "No endpoint chosen"),
     model: ticket.effective_model ?? ticket.model ?? profile?.model ?? t("Endpoint model"),
-    effort: effort ? effortLabel(effort) : t("Client default"),
+    effort: effort ? t(effortLabel(effort)) : t("Client default"),
   };
 }

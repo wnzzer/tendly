@@ -1538,7 +1538,7 @@ onBeforeUnmount(() => {
                   ><select v-if="effortOptions.length" v-model="form.effort">
                     <option value="">{{ t("Automatic · provider default") }}</option>
                     <option v-for="effort in effortOptions" :key="effort" :value="effort">
-                      {{ effortLabel(effort) }}
+                      {{ t(effortLabel(effort)) }}
                     </option>
                   </select></label
                 >
@@ -2342,6 +2342,16 @@ onBeforeUnmount(() => {
   position: sticky;
   top: 0;
   align-self: start;
+}
+/* On a narrow screen the list wraps its entries: each takes a line of its own,
+   so the switches line up at the right edge whatever the names' lengths. */
+@media (max-width: 760px) {
+  .profiles-list > .secondary-button,
+  .profiles-list > .profile-card-row,
+  .profiles-list > .profile-renaming {
+    flex: 0 0 100%;
+    width: 100%;
+  }
 }
 .form-stack :deep(.model-picker-input > input) {
   width: auto;

@@ -2,17 +2,19 @@
 /**
  * A ticket's risk tier as a small badge: R1, R2 or R3 (R0 reads as nothing
  * special and stays hidden), and when one of Tendly's rules raised it for a
- * sensitive path the worker touched, a hint naming those paths.
+ * sensitive path the worker touched, a hint naming those paths. A list row
+ * leaves the ordinary tier, R1, to its tooltip (`quiet`).
  */
 import { computed } from "vue";
 import { useI18n } from "../i18n";
 import { RISK_SOURCE_LABEL, RISK_TIER_LABEL, riskBadge, sensitivePaths, type Ticket } from "./orchestrator";
 
-const props = defineProps<{ ticket: Pick<Ticket, "risk">; editable?: boolean; showZero?: boolean }>();
+const props = defineProps<{ ticket: Pick<Ticket, "risk">; editable?: boolean; showZero?: boolean; quiet?: boolean }>();
 const emit = defineEmits<{ edit: [] }>();
 const { t } = useI18n();
 const tier = computed(() => (props.showZero ? props.ticket.risk?.tier : riskBadge(props.ticket)));
 const paths = computed(() => sensitivePaths(props.ticket));
+const shown = computed(() => !(props.quiet && tier.value === "R1"));
 const title = computed(() => {
   const risk = props.ticket.risk;
   if (!risk || !tier.value) return "";
@@ -29,9 +31,10 @@ const title = computed(() => {
 </script>
 
 <template>
-  <span v-if="tier" class="risk-badge-wrap">
+  <span v-if="tier && (shown || paths.length)" class="risk-badge-wrap">
     <component
       :is="editable ? 'button' : 'span'"
+      v-if="shown"
       :type="editable ? 'button' : undefined"
       :class="['risk-badge', tier.toLowerCase(), { editable }]"
       :title="title"
