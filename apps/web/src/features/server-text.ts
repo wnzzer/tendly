@@ -1,46 +1,28 @@
 type Translate = (key: string) => string;
 
-/** Stands in for an error whose words this page has no translation for. */
-export const UNKNOWN_ERROR = "The client or endpoint reported an error; see the original message";
-
-const HAN = /[\u3400-\u9fff]/;
-/** A sentence in English, not a name, a model ID or a path on its own. */
-const isEnglish = (text: string) => !HAN.test(text) && /[A-Za-z]{2,}\S*\s+\S*[A-Za-z]/.test(text);
-
 /** The part after the server's own "…：" is what a client said, so it is looked up on its own. */
-function line(text: string, t: Translate): { text: string; unknown: boolean } {
-  const known = t(text);
-  if (known !== text) return { text: known, unknown: false };
+function line(text: string, t: Translate): string {
+  const known = t(text.trim());
+  if (known !== text.trim()) return known;
   const at = text.indexOf("：");
-  if (at >= 0) {
-    const said = line(text.slice(at + 1).trim(), t);
-    return { text: text.slice(0, at + 1) + said.text, unknown: said.unknown };
-  }
-  // In English there is nothing to translate into, so the original stands.
-  if (isEnglish(text) && t(UNKNOWN_ERROR) !== UNKNOWN_ERROR) return { text: t(UNKNOWN_ERROR), unknown: true };
-  return { text, unknown: false };
+  return at < 0 ? text : text.slice(0, at + 1) + line(text.slice(at + 1).trim(), t);
 }
 
 /**
- * What the server says about a ticket or an endpoint, in the page's language.
- * It writes fixed sentences in English and passes on what clients print. A
- * known sentence is translated; an unknown one becomes a short summary, with
- * `original` for a tooltip or the details. Only for the server's words: a
- * worker's report or question is shown as written.
+ * What the server says about a ticket or an endpoint. It writes fixed sentences
+ * in English and passes on what clients print: a known sentence is shown in the
+ * page's language, anything else exactly as written. Only for the server's
+ * words; a worker's report or question is never looked up.
  */
-export function serverText(source: string | null | undefined, t: Translate): { text: string; original?: string } {
-  if (!source) return { text: "" };
+export function serverText(source: string | null | undefined, t: Translate): string {
+  if (!source) return "";
   const whole = t(source);
-  if (whole !== source) return { text: whole };
-  const lines = source
+  if (whole !== source) return whole;
+  return source
     .split("\n")
-    .filter(entry => entry.trim())
-    .map(entry => line(entry.trim(), t));
-  const text = [...new Set(lines.map(entry => entry.text))].join("\n");
-  return lines.some(entry => entry.unknown) ? { text, original: source } : { text };
+    .map(entry => line(entry, t))
+    .join("\n");
 }
-/** The same for a tooltip, which has room for the original too. */
-export function serverTip(source: string | null | undefined, t: Translate): string {
-  const { text, original } = serverText(source, t);
-  return [text, original].filter(Boolean).join("\n");
-}
+
+/** Too long to show whole under a ticket's title, so it folds after its first lines. */
+export const isLongText = (text: string) => text.length > 320 || text.split("\n").length > 5;

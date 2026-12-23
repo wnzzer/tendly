@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { serverText } from "./server-text";
+import { isLongText, serverText } from "./server-text";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
@@ -186,26 +186,21 @@ const notes = computed(() => {
   const reserve = ticket.quota_reserve;
   const slotWait = reviewWaiting(ticket);
   const server = (text: string | null | undefined) => serverText(text, t);
-  const plain = (text: string) => ({ text, original: undefined });
-  const own = need ? attentionText(ticket, need, t) : "";
-  const said: { text: string; original?: string }[] = [
+  const said = [
     server(ticket.start_error),
-    plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : ""),
-    plain(slotWait ? waitingText(slotWait, t) : ""),
+    ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "",
+    slotWait ? waitingText(slotWait, t) : "",
     server(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
     server(ticket.stall?.pending_failover ? ticket.blocked : ""),
     need && need.kind !== "ready" && !(need.kind === "approval" && ticket.approvals?.length)
-      ? own === need.text
-        ? plain(own)
-        : server(need.text)
-      : plain(""),
+      ? attentionText(ticket, need, t)
+      : "",
     server(selected.value?.usable === false ? selected.value.reason_text : ""),
-    reserve?.message ? server(reserve.message) : plain(reserve?.unknown ? t("Quota unknown") : ""),
-    plain(ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : ""),
-    ...(ticket.stall_recoveries ?? []).map(recovery => plain(recoveryText(recovery, t))),
+    reserve?.message ? server(reserve.message) : reserve?.unknown ? t("Quota unknown") : "",
+    ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : "",
+    ...(ticket.stall_recoveries ?? []).map(recovery => recoveryText(recovery, t)),
   ];
-  // Once each, by what it says.
-  return said.filter((note, index) => note.text && said.findIndex(other => other.text === note.text) === index);
+  return [...new Set(said.filter(Boolean))];
 });
 /** One quiet list of label and value; what is empty is left out. */
 const properties = computed(() => {
@@ -245,7 +240,13 @@ const latestReviewNote = computed(() => {
 const switches = computed(() =>
   ticketSwitches(props.ticket)
     .reverse()
-    .map(move => ({ ...move, reason: serverText(move.reason, t) })),
+    .map(move => ({
+      at: move.at,
+      text: t("Automatically switched to {endpoint}: {reason}", {
+        endpoint: endpointName(move.endpoint_id),
+        reason: serverText(move.reason, t),
+      }),
+    })),
 );
 const fallbackList = computed(() => ticketFallbacks(props.ticket));
 function endpointName(id: string) {
@@ -433,13 +434,17 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           <slot v-else name="actions" />
         </span>
       </div>
-      <div v-for="note in notes" :key="note.text" class="td-note">
-        {{ note.text }}
-        <details v-if="note.original" class="td-original">
-          <summary>{{ t("Original message") }}</summary>
-          <pre>{{ note.original }}</pre>
+      <template v-for="note in notes" :key="note">
+        <details v-if="isLongText(note)" class="td-note td-long">
+          <summary>
+            <span class="td-clamp">{{ note }}</span><span class="td-more"
+              ><span class="td-closed">{{ t("Expand") }}</span
+              ><span class="td-opened">{{ t("Collapse") }}</span></span
+            >
+          </summary>
         </details>
-      </div>
+        <p v-else class="td-note">{{ note }}</p>
+      </template>
       <slot name="permissions" />
       <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
     </header>
@@ -454,18 +459,17 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
 
       <section v-if="switches.length" class="td-sec">
         <h3>{{ t("Endpoint switches") }}</h3>
-        <div v-for="move in switches" :key="move.at" class="td-text" :title="new Date(move.at).toLocaleString()">
-          {{
-            t("Automatically switched to {endpoint}: {reason}", {
-              endpoint: endpointName(move.endpoint_id),
-              reason: move.reason.text,
-            })
-          }}
-          <details v-if="move.reason.original" class="td-original">
-            <summary>{{ t("Original message") }}</summary>
-            <pre>{{ move.reason.original }}</pre>
+        <template v-for="move in switches" :key="move.at">
+          <details v-if="isLongText(move.text)" class="td-text td-long" :title="new Date(move.at).toLocaleString()">
+            <summary>
+              <span class="td-clamp">{{ move.text }}</span><span class="td-more"
+                ><span class="td-closed">{{ t("Expand") }}</span
+                ><span class="td-opened">{{ t("Collapse") }}</span></span
+              >
+            </summary>
           </details>
-        </div>
+          <p v-else class="td-text" :title="new Date(move.at).toLocaleString()">{{ move.text }}</p>
+        </template>
       </section>
 
       <section v-if="report" class="td-sec">
@@ -835,21 +839,33 @@ h2 {
   margin: 0;
   color: var(--ink-soft);
   line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-.td-original > summary {
-  width: fit-content;
-  color: var(--muted);
-  font-size: var(--text-xs);
-  cursor: pointer;
-}
-.td-original > pre {
-  max-height: 12em;
-  margin: var(--space-1) 0 0;
-  overflow: auto;
-  font: var(--text-xs) / 1.6 var(--mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+/* A long reason shows its first lines and unfolds in place. */
+.td-long > summary {
+  display: block;
+  white-space: normal;
+  cursor: pointer;
+}
+.td-clamp {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: pre-wrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+.td-long[open] .td-clamp {
+  display: block;
+}
+.td-more {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-decoration: underline;
+}
+.td-long:not([open]) .td-opened,
+.td-long[open] .td-closed {
+  display: none;
 }
 .td-body {
   display: grid;

@@ -30,8 +30,9 @@ export function modelEfforts(
   return [...new Set(values)];
 }
 
+/** A level is shown as the value commands and configuration take. */
 export function effortLabel(value: string): string {
-  return value === "xhigh" ? "X-high" : value[0].toUpperCase() + value.slice(1);
+  return value;
 }
 
 /**

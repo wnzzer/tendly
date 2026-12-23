@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { effortFill, effortStops, effortVivid, modelEfforts, restingStop } from "./reasoning-effort.ts";
+import {
+  effortFill,
+  effortLabel,
+  effortStops,
+  effortVivid,
+  modelEfforts,
+  REASONING_EFFORTS,
+  restingStop,
+} from "./reasoning-effort.ts";
+import { zhCN } from "../i18n/index.ts";
 
 test("Claude exposes its native effort vocabulary without requiring a guessed model catalog", () => {
   assert.deepEqual(modelEfforts("claude_code", "claude-sonnet", undefined), ["low", "medium", "high", "xhigh", "max"]);
@@ -74,4 +83,11 @@ test("custom endpoints permit manual effort without model metadata, but honor ad
   };
   assert.deepEqual(modelEfforts("codex", "custom", catalog, undefined, true), ["low", "high"]);
   assert.deepEqual(modelEfforts("codex", "custom", undefined), []);
+});
+
+test("a level is named as commands and configuration write it, in either language", () => {
+  for (const level of REASONING_EFFORTS) {
+    assert.equal(effortLabel(level), level);
+    assert.ok(!Object.hasOwn(zhCN, level), level);
+  }
 });

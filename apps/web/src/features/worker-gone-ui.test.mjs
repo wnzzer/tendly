@@ -74,7 +74,7 @@ test("TicketDetails shows a primary Restart button when the worker exited and ke
   assert.match(html, /role="menuitem"[^>]*>Continue on another endpoint<\/button>/);
 });
 
-test("TicketDetails gives the reason of an endpoint switch in the page's language, with an unknown one's original", async () => {
+test("TicketDetails gives the reason of an endpoint switch in the page's language, with an unknown one as written", async () => {
   const { setLocale } = (await server.ssrLoadModule("/src/i18n/index.ts")).useI18n();
   const move = (reason, at) => ({ by: "automatic", to_endpoint_id: "ep-1", reason, at });
   setLocale("zh-CN");
@@ -98,8 +98,7 @@ test("TicketDetails gives the reason of an endpoint switch in the page's languag
     );
     assert.match(html, /Codex main[^<]*Worker 会话已不在运行。/);
     assert.doesNotMatch(html, /The worker session is no longer running/);
-    assert.match(html, /Codex main[^<]*详见原文/);
-    assert.match(html, /<pre[^>]*>upstream closed the stream<\/pre>/);
+    assert.match(html, /Codex main[^<]*upstream closed the stream/);
   } finally {
     setLocale("en");
   }

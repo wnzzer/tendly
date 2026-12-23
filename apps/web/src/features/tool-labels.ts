@@ -1,53 +1,56 @@
 type Translate = (key: string) => string;
 
-/** What each of Tendly's own tools does, in words: an English label to translate. */
+/** What each of Tendly's own tools is for: an English phrase to translate. One
+ * tool both reads and changes, so the phrase names its subject, not one action. */
 const OWN: Record<string, string> = {
-  tendly_ticket: "Update tickets",
-  tendly_report: "Report progress",
-  tendly_status: "Check status",
-  tendly_session: "Manage sessions",
-  tendly_list: "List sessions and tickets",
+  tendly_ticket: "Plan, view or change tickets",
+  tendly_report: "Report to Tendly",
+  tendly_status: "This session's details",
+  tendly_session: "Follow or manage sessions",
+  tendly_list: "List workspaces, sessions, endpoints or clients",
   tendly_spawn: "Start a session",
-  tendly_note: "Project notes",
-  tendly_show: "Show files",
+  tendly_note: "Remembered notes",
+  tendly_show: "Show in the Tendly window",
   tendly_verdict: "Give a review verdict",
   tendly_review_diff: "Read the diff under review",
-  tendly_endpoint: "Manage endpoints",
+  tendly_endpoint: "Endpoint profiles",
   tendly_usage: "Check usage",
-  tendly_preferences: "Preferences for agents",
-  tendly_canvas: "Update the canvas",
-  tendly_machines: "List machines",
+  tendly_preferences: "Read or change settings",
+  tendly_canvas: "The canvas",
+  tendly_machines: "Paired machines",
   tendly_balance: "Check balances",
-  tendly_workspace: "Manage workspaces",
+  tendly_workspace: "Workspaces",
 };
-/** Names Tendly itself gives a client's unnamed calls; every other name is the client's own. */
+/** Names Tendly itself gives a client's unnamed calls. */
 const GIVEN = new Set(["Command", "File changes", "Native tool"]);
 
 /** `tendly_x`, however the client spells a tool of the server named tendly. */
 const ownTool = (name: string) => /^(?:mcp__tendly__|mcp_tendly_|tendly \/ )?(tendly_[a-z_]+)$/.exec(name)?.[1];
-/** Another MCP server's tool: Claude Code writes `mcp__server__tool`, Codex `server / tool`. */
-function mcpTool(name: string) {
-  const match = /^mcp__(.+?)__(.+)$/.exec(name) ?? /^([\w.-]+) \/ ([\w.-]+)$/.exec(name);
-  return match ? { server: match[1]!, tool: match[2]! } : undefined;
-}
 
 /**
- * A tool call's name as the conversation shows it: Tendly's own tools say what
- * they do, another MCP server's tool comes before its server, and a client's
- * own tools keep the name the client gives them. `brief` leaves the server
- * out, for a list of names that is itself separated by dots. For display only: whatever
- * matches on a tool matches on its raw name.
+ * A tool call's name as the conversation shows it: the tool's own name, never
+ * translated. An MCP tool loses the client's `mcp__server__` spelling but keeps
+ * its server in front, unless its name already starts with it. For display
+ * only: whatever matches on a tool matches on its raw name.
  */
-export function toolName(name: string, t: Translate, brief = false): string {
+export function toolName(name: string): string {
   const own = ownTool(name);
-  if (own) return Object.hasOwn(OWN, own) ? t(OWN[own]!) : own;
-  const mcp = mcpTool(name);
-  if (mcp) return brief ? mcp.tool : `${mcp.tool} · ${mcp.server}`;
-  return GIVEN.has(name) ? t(name) : name;
+  if (own) return own;
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (!mcp) return name;
+  const [, server, tool] = mcp;
+  return tool!.startsWith(`${server}_`) ? tool! : `${server} / ${tool}`;
 }
-/** Shown as words rather than as a name in code. */
-export const toolInWords = (name: string) => {
+
+/** The call in words, for a hover and a screen reader; empty when there is nothing to add to the name. */
+export function toolHint(name: string, t: Translate): string {
   const own = ownTool(name);
-  return (!!own && Object.hasOwn(OWN, own)) || GIVEN.has(name);
-};
+  const phrase = own && Object.hasOwn(OWN, own) ? OWN[own] : GIVEN.has(name) ? name : undefined;
+  const words = phrase ? t(phrase) : "";
+  return words === name ? "" : words;
+}
+
+/** A hover: the words, then the name as the client wrote it. */
+export const toolTip = (name: string, t: Translate) => [toolHint(name, t), name].filter(Boolean).join("\n");
+
 export const TOOL_LABELS: readonly string[] = [...Object.values(OWN), ...GIVEN];
