@@ -31,6 +31,7 @@ import {
 import {
   allowanceCards,
   changeLabel,
+  comparedWith,
   dateLabel,
   dayParts,
   heatShade,
@@ -46,7 +47,8 @@ import {
 
 /**
  * Where the tokens went, laid out as a dashboard: the subscription windows
- * first, then ten figures with their change, then when the work happened.
+ * first, then cost and tokens with eight smaller figures that explain them,
+ * then when the work happened.
  * Everything comes from the clients' own logs on this host.
  */
 const props = defineProps<{ sessions: Session[]; workspaces: Workspace[]; embedded?: boolean }>();
@@ -169,7 +171,16 @@ const estimateHint = (row: Allowance) =>
 
 /** The ten figures: what it cost, what it was made of, and how much work it was. */
 const tiles = computed(() => (report.value ? usageTiles(report.value, t) : []));
+const mainTiles = computed(() => tiles.value.filter(tile => tile.main));
+const otherTiles = computed(() => tiles.value.filter(tile => !tile.main));
 const changeText = changeLabel;
+const comparison = computed(() => (report.value ? comparedWith(report.value, t) : ""));
+/** The exact stretch the changes are measured against. */
+const comparisonHint = computed(() => {
+  if (!report.value) return undefined;
+  const { from, to } = report.value;
+  return t("Compared with {from} – {to}", { from: when(from - (to - from)), to: when(from) });
+});
 
 /** Daily trend: stacked by kind, each kind switchable, in token, cost or time. */
 const METRICS = ["tokens", "cost", "time"] as const;
@@ -501,14 +512,24 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
       </div>
       <template v-if="report">
         <div class="tiles">
-          <article v-for="tile in tiles" :key="tile.key" :class="['tile', tile.tone]" :title="tile.hint">
+          <article v-for="tile in mainTiles" :key="tile.key" :class="['tile', 'main', tile.tone]" :title="tile.hint">
             <header>
-              <span>{{ t(tile.label) }}</span><small v-if="tile.change !== undefined">{{
-                changeText(tile.change)
-              }}</small>
+              <span>{{ t(tile.label) }}</span>
             </header>
             <strong>{{ tile.value }}</strong>
+            <small v-if="tile.change !== undefined" :title="comparisonHint"
+              >{{ comparison }} <b>{{ changeText(tile.change) }}</b></small
+            >
           </article>
+          <div class="tile-table">
+            <article v-for="tile in otherTiles" :key="tile.key" :class="['tile', tile.tone]" :title="tile.hint">
+              <header>
+                <span>{{ t(tile.label) }}</span>
+              </header>
+              <strong>{{ tile.value }}</strong>
+              <small v-if="tile.change !== undefined" :title="comparisonHint">{{ changeText(tile.change) }}</small>
+            </article>
+          </div>
         </div>
 
         <div class="charts">
@@ -994,39 +1015,58 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 }
 .tiles {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
 }
-.tile {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
+/* Two large figures, and one card with the eight that explain them. */
+.tile.main,
+.tile-table {
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-shadow: var(--shadow-card);
-  min-width: 0;
 }
-/* A label keeps to one line ("预估费用", not "预估费/用"); the change moves under it when the tile is narrow. */
-.tile header {
+.tile-table {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-4);
+  padding: 14px 16px;
+}
+.tile {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
   align-items: baseline;
-  gap: 2px 8px;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.tile.main {
+  gap: 4px 12px;
+  padding: 16px;
+}
+/* A label has the line above the figure to itself, so it never wraps ("预估费用", not "预估费/用"). */
+.tile header {
+  flex: 0 0 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-xs);
   color: var(--muted);
 }
-.tile header span {
+.tile.main header {
+  font-size: var(--text-sm);
+}
+.tile small {
+  font-size: var(--text-xs);
+  color: var(--muted);
   white-space: nowrap;
 }
-.tile header small {
-  font-size: var(--text-xs);
-  color: var(--muted);
+.tile :is(small b, small:not(:has(b))) {
   font-family: var(--mono);
+  font-weight: 400;
 }
 .tile strong {
-  font-size: var(--text-2xl);
+  min-width: 0;
+  font-size: var(--text-lg);
   font-weight: 600;
   letter-spacing: -0.4px;
   color: var(--ink);
@@ -1036,6 +1076,10 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 }
 .tile.quiet strong {
   color: var(--muted);
+}
+.tile.main strong {
+  font-size: var(--text-3xl);
+  line-height: 1.2;
 }
 .charts {
   display: grid;
@@ -1385,16 +1429,13 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   font-family: var(--mono);
 }
 @media (max-width: 1100px) {
-  .tiles {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
   .charts,
   .lists {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 760px) {
-  .tiles {
+  .tile-table {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .filter-label {
