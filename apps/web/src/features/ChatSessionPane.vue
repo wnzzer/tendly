@@ -168,6 +168,7 @@ import type { SearchHit } from "./file-search";
 import { useI18n } from "../i18n";
 import { pendingFind, takeFind } from "./conversation-finds";
 import { managedTicketSessions, type ObjectRef, type RoutingReceipt } from "./orchestrator";
+import { toolInWords, toolName } from "./tool-labels";
 import { ORCHESTRATOR_CHAT, isConversation, parseReportBatch, plannedRequirement } from "./orchestrator-chat";
 import OrchestratorReports from "./OrchestratorReports.vue";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
@@ -714,8 +715,10 @@ const openReference = (reference: { path: string; line?: number }) =>
 /** While a run is going, its summary names the call in progress. */
 function runningLine(run: ToolRun) {
   const current = [...run.tools].reverse().find(tool => tool.status === "running");
-  return current ? (current.activity ? lastLine(current.activity) : current.name) : toolRunNames(run);
+  return current ? (current.activity ? lastLine(current.activity) : shownTool(current.name)) : shownTools(run);
 }
+const shownTool = (name: string) => toolName(name, t);
+const shownTools = (run: ToolRun) => toolRunNames(run, name => toolName(name, t, true));
 const entry = computed(() => (isPreview.value ? { epoch: 0 } : sessionConnections.get(props.session.id)));
 const matchingProfiles = computed(() => props.profiles.filter(profile => profile.provider === props.session.provider));
 const endpointMenuProfiles = ref<EndpointProfile[]>();
@@ -3179,13 +3182,15 @@ function keydown(event: KeyboardEvent) {
             <span :class="['tool-indicator', toolRunStatus(item)]">{{
               toolIndicator({ status: toolRunStatus(item) })
             }}</span><strong>{{ t("{count} tool calls", { count: item.tools.length }) }}</strong
-            ><small>{{ toolRunStatus(item) === "running" ? runningLine(item) : toolRunNames(item) }}</small
+            ><small>{{ toolRunStatus(item) === "running" ? runningLine(item) : shownTools(item) }}</small
             ><Icon class="chat-tool-chevron" name="chevron" :size="14" />
           </summary>
           <details v-for="tool in item.tools" :key="tool.id" class="chat-tool" :data-tool-id="tool.id">
             <summary>
               <span :class="['tool-indicator', tool.status]">{{ toolIndicator(tool) }}</span><strong
-                >{{ tool.name }}<template v-if="tool.label"> · {{ tool.label }}</template></strong
+                :class="{ 'in-words': toolInWords(tool.name) }"
+                :title="tool.name"
+                >{{ shownTool(tool.name) }}<template v-if="tool.label"> · {{ tool.label }}</template></strong
               ><small>{{
                 tool.activity && tool.status === "running"
                   ? lastLine(tool.activity)
@@ -3219,7 +3224,9 @@ function keydown(event: KeyboardEvent) {
               >
                 <summary>
                   <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
-                    >{{ entry.tool.name }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
+                    :class="{ 'in-words': toolInWords(entry.tool.name) }"
+                    :title="entry.tool.name"
+                    >{{ shownTool(entry.tool.name) }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
                   ><small>{{
                     entry.tool.activity && entry.tool.status === "running"
                       ? lastLine(entry.tool.activity)
@@ -3467,7 +3474,9 @@ function keydown(event: KeyboardEvent) {
               >
                 <summary>
                   <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
-                    >{{ entry.tool.name }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
+                    :class="{ 'in-words': toolInWords(entry.tool.name) }"
+                    :title="entry.tool.name"
+                    >{{ shownTool(entry.tool.name) }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
                   ><small>{{
                     entry.tool.activity && entry.tool.status === "running"
                       ? lastLine(entry.tool.activity)
@@ -7113,6 +7122,9 @@ function keydown(event: KeyboardEvent) {
   margin: 0;
   box-shadow: none;
   border-radius: 0;
+}
+.chat-pane .chat-tool summary strong.in-words {
+  font-family: var(--font-ui);
 }
 .chat-pane:not(.is-phone) .chat-tool-run > .chat-tool > summary {
   padding-left: 22px;
