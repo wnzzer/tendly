@@ -899,6 +899,8 @@ export interface ChatDraft {
     mentions?: ObjectRef[];
     /** A message released from the local queue does not consume the draft being edited. */
     fromQueue?: boolean;
+    /** A failed turn's message sent again from the conversation, where it still stands: never in the composer. */
+    again?: boolean;
     steer?: boolean;
     /** The message left the composer when it was sent, with these, so what is there now was typed since. */
     taken?: boolean;
@@ -923,7 +925,7 @@ export function createChatDraftStore() {
 export const chatDrafts = createChatDraftStore();
 export function clearSentDraft(draft: ChatDraft, text: string) {
   const pending = draft.pending;
-  if (pending?.fromQueue || pending?.taken) return;
+  if (pending?.fromQueue || pending?.again || pending?.taken) return;
   if (pending?.attachments?.length) {
     const sent = new Set(pending.attachments.map(file => file.path));
     draft.attachments = draft.attachments?.filter(file => !sent.has(file.path));

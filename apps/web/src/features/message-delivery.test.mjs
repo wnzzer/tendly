@@ -156,3 +156,34 @@ test("a refused message of files alone comes back as files, not as the header th
   assert.equal(retried.text, "");
   assert.deepEqual(retried.attachments, [file]);
 });
+
+test("a failed turn's message sent again never touches the composer", () => {
+  const wire = "Attached file in this workspace:\n- .tendly-files/a.png\n\nlook";
+  const again = (text = "") => ({ text, pending: { ...pendingMessage("m1", wire, wire, session), again: true } });
+  const cleared = again();
+  settleFailed(cleared, "m1", wire, refused);
+  assert.equal(cleared.text, "", "the header it was sent under is not put in as text");
+  assert.equal(cleared.pending, undefined);
+  // Uncertain first, then refused when it is tried again.
+  const uncertain = again();
+  settleFailed(uncertain, "m1", wire, new ApiConnectionError("POST"));
+  assert.equal(uncertain.text, "");
+  assert.equal(uncertain.pending.state, "unknown");
+  settleFailed(uncertain, "m1", wire, refused);
+  assert.equal(uncertain.text, "");
+
+  // What is being written stays, even when it is the same words or begins with them.
+  for (const text of ["half a thought", wire, `${wire}\nand more`]) {
+    const draft = again(text);
+    settleAccepted(draft, "m1", wire, { accepted: true, id: "m1" });
+    assert.equal(draft.text, text);
+    assert.equal(draft.pending, undefined);
+    const other = again(text);
+    settleAccepted(other, "m1", wire, { accepted: true, id: "older" });
+    acknowledgeDraft(other, [{ type: "message", id: "m1", role: "user", text: wire }]);
+    assert.equal(other.text, text);
+    const failed = again(text);
+    settleFailed(failed, "m1", wire, refused);
+    assert.equal(failed.text, text);
+  }
+});

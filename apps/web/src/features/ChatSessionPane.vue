@@ -2176,6 +2176,7 @@ async function retryTurn() {
   if (!content || !canRetry.value) return;
   const target = draft.value;
   target.pending = pendingMessage(randomId(), content, content, props.session);
+  target.pending.again = true;
   target.notice = undefined;
   error.value = "";
   await deliver(props.session.id, target);
