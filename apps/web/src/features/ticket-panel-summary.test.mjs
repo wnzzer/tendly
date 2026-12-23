@@ -72,7 +72,7 @@ const text = html =>
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
 
-test("it counts the workers in a turn and names only the tool each is calling", async () => {
+test("it names the tool each worker in a turn is calling, and only that", async () => {
   const html = await render({
     tickets: [
       ticket("a", { activity: "working", run: { tool: "Bash" } }),
@@ -83,7 +83,6 @@ test("it counts the workers in a turn and names only the tool each is calling", 
     tokens: { a: tokens(2_000, 500), b: tokens(1_000, 1_000), c: tokens(0, 0) },
   });
   const words = text(html);
-  assert.match(words, / 2 Active workers /);
   assert.match(words, / A Bash /);
   assert.match(words, / B — /);
   assert.doesNotMatch(words, /Edit/);
@@ -95,7 +94,6 @@ test("it counts the workers in a turn and names only the tool each is calling", 
 test("with nothing reported it leaves the sums and the empty state out, and estimates nothing", async () => {
   const html = await render({ tickets: [ticket("a")], tokens: {} });
   const words = text(html);
-  assert.match(words, / 0 Active workers /);
   assert.doesNotMatch(words, /tok|Today|—\s*$/);
   assert.doesNotMatch(words, /No active workers/);
   // No worker in a turn: no list of tools, not an empty one.
@@ -121,7 +119,7 @@ test("the line is one row of text with no card around it, and the details stay o
   });
   const html = await render({ tickets: [ticket("a")], tokens: {}, profiles: [{ id: endpoint, name: "Claude max" }] });
   const words = text(html);
-  assert.match(words, /Slots 2\/2 Full/);
+  assert.match(words, /At work 2\/2 Full/);
   // The stepper, the endpoint limits and the native processes are behind the slots, not on the panel.
   assert.match(html, /<button[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"[^>]*data-slots/);
   assert.doesNotMatch(html, /slot-stepper|role="dialog"/);
@@ -194,98 +192,162 @@ test("the slots' panel says how many idle helpers sleep, and when", async () => 
   assert.doesNotMatch(await mount(Popover, {}), /data-idle-stop/);
 });
 
-test("two workers in a turn beside one slot taken: the line and the slots' panel say which holds it and why the other does not", async () => {
+const slotTitleOf = html => html.match(/title="([^"]*)"[^>]*data-slots/)?.[1] ?? "";
+const slotLabelOf = html => html.match(/aria-label="([^"]*)"[^>]*data-slots/)?.[1] ?? "";
+const extraOf = html => html.match(/<button[^>]*data-slotless-extra[^]*?<\/button>/)?.[0] ?? "";
+const rowsOf = html => (html.match(/<li[^>]*data-holder[ >]/g) ?? []).length;
+const holder = (id, work, endpoint_id = null) => ({
+  id,
+  key: id.toUpperCase(),
+  title: `Ticket ${id}`,
+  requirement_id: "r",
+  endpoint_id,
+  work,
+});
+/** The slots as the server counts them: the total is the number of holders it names. */
+const inUse = holders => ({
+  total: holders.length,
+  reviews: holders.filter(({ work }) => work === "review").length,
+  repairs: holders.filter(({ work }) => work === "repair").length,
+  by_endpoint: {},
+  tickets: holders,
+});
+
+test("only workers: the one number is the slots taken, a starting worker with it", async () => {
+  settle({ slots: 8, slots_in_use: inUse([holder("a", "worker"), holder("b", "worker")]) });
+  const tickets = [ticket("a", { activity: "working", run: { tool: "Bash" } }), ticket("b", { activity: "starting" })];
+  const html = await render({ tickets, tokens: {} });
+  assert.match(text(html), /^ At work 2\/8 A Bash $/);
+  assert.equal(slotLabelOf(html), "At work 2/8");
+  assert.match(slotTitleOf(html), /Holding a slot: A \(working\), B \(working\)/);
+  assert.equal(extraOf(html), "");
+  const popover = await mount(Popover, { tickets });
+  assert.equal(rowsOf(popover), 2);
+  assert.match(text(popover), /Holding a slot 2\/8 A Ticket a working B Ticket b working/);
+  assert.doesNotMatch(text(popover), /Other super agents|without a slot/);
+});
+
+test("a worker still in a turn after its ticket left its hands is beside the number, not in it, with why", async () => {
   const kunlun = "7d3feae3-0000-0000-0000-000000000000";
-  const max = "a07e2b31-0000-0000-0000-000000000000";
-  // SC-IPWL runs on kunlun Codex; UI-MAIN's worker ends the turn in which it
-  // handed its ticket over. The scheduler counts one.
+  // SC runs; UI's worker ends the turn in which it handed its ticket over;
+  // DONE's was delivered meanwhile. The scheduler counts one.
+  const { work: _, ...older } = holder("sc", "worker", kunlun);
   settle({
     slots: 8,
     per_endpoint: { [kunlun]: 2 },
-    slots_in_use: {
-      total: 1,
-      by_endpoint: { [kunlun]: 1 },
-      tickets: [{ id: "sc", key: "SC-IPWL", title: "Ticket sc", requirement_id: "r", endpoint_id: kunlun }],
-    },
+    slots_in_use: { total: 1, by_endpoint: { [kunlun]: 1 }, tickets: [older] },
   });
   const tickets = [
-    ticket("sc", { key: "SC-IPWL", activity: "working", endpoint_id: kunlun, run: { tool: "Bash" } }),
-    ticket("ui", {
-      key: "UI-MAIN",
-      stage: "review",
-      acceptance: [],
-      activity: "working",
-      endpoint_id: max,
-      run: { tool: "Edit" },
-    }),
-    ticket("old", { key: "OLD", stage: "running", stall: { kind: "quota" }, activity: "working", run: {} }),
+    ticket("sc", { activity: "working", run: { tool: "Bash" } }),
+    ticket("ui", { stage: "review", acceptance: [], activity: "working", run: { tool: "Edit" } }),
+    ticket("old", { stall: { kind: "quota" }, activity: "working", run: {} }),
+    ticket("done", { stage: "delivered", acceptance: [], activity: "working", run: { tool: "Read" } }),
   ];
-  assert.deepEqual(
-    orchestrator.workingWithoutSlot(tickets).map(({ ticket, reason }) => [ticket.key, reason]),
-    [
-      ["UI-MAIN", "review"],
-      ["OLD", "stalled"],
-    ],
-  );
   const html = await render({ tickets, tokens: {} });
-  const words = text(html);
-  assert.match(words, / 3 Active workers /);
-  assert.match(words, /Slots 1\/8 /);
-  // The slots' hover names the holder and the workers that hold none, with why.
-  const slotTitle = html.match(/title="([^"]*)"[^>]*data-slots/)?.[1] ?? "";
-  assert.match(slotTitle, /Holding a slot: SC-IPWL/);
-  assert.match(slotTitle, /Working without a slot: UI-MAIN \(in review\), OLD \(held up\)/);
-  assert.match(slotTitle, /Super agents hold no slot; nor does a worker or reviewer that is idle or waits for you/);
+  assert.match(text(html), /^ At work 1\/8 \+3 no slot /);
+  assert.equal(slotLabelOf(html), "At work 1/8");
+  const why = /Working without a slot: UI \(in review\), OLD \(held up\), DONE \(work handed over\)/;
+  assert.match(slotTitleOf(html), why);
+  // Its hover and its name to a screen reader say which tickets, and it opens the same panel.
+  assert.match(extraOf(html).match(/ title="([^"]*)"/)[1], why);
+  assert.match(extraOf(html).match(/aria-label="([^"]*)"/)[1], why);
+  assert.match(extraOf(html), /aria-haspopup="dialog"/);
   // Under the line, each worker in a turn without a slot says so.
-  assert.match(words, / SC-IPWL Bash UI-MAIN Edit no slot OLD — no slot/);
-  const popover = text(await mount(Popover, { tickets, profiles: [{ id: kunlun, name: "kunlun Codex" }] }));
-  assert.match(popover, /SC-IPWL Ticket sc kunlun Codex/);
-  assert.match(popover, /UI-MAIN Ticket ui no slot · in review/);
-  assert.match(popover, /kunlun Codex 1\/2/);
+  assert.match(text(html), / SC Bash UI Edit no slot OLD — no slot DONE Read no slot/);
+  const popover = await mount(Popover, { tickets, profiles: [{ id: kunlun, name: "kunlun Codex" }] });
+  assert.equal(rowsOf(popover), 1);
+  assert.match(text(popover), /SC Ticket sc working kunlun Codex/);
+  assert.match(
+    text(popover),
+    /At work without a slot \+3 UI Ticket ui in review OLD Ticket old held up DONE Ticket done work handed over/,
+  );
+  assert.match(text(popover), /kunlun Codex 1\/2/);
 });
 
-test("reviews and repairs that hold a slot are counted and named as such", async () => {
-  const codex = "7d3feae3-0000-0000-0000-000000000000";
+test("reviews, repairs and other super agents' tickets are in the number, and each is a row that says so", async () => {
   const claude = "a07e2b31-0000-0000-0000-000000000000";
-  const holder = (id, work, endpoint_id) => ({
-    id,
-    key: id.toUpperCase(),
-    title: `Ticket ${id}`,
-    requirement_id: "r",
-    endpoint_id,
-    work,
-  });
-  const holders = [holder("a", "worker", codex), holder("b", "review", claude), holder("c", "repair", codex)];
-  settle({
-    slots: 3,
-    slots_in_use: { total: 3, reviews: 1, repairs: 1, by_endpoint: { [codex]: 2, [claude]: 1 }, tickets: holders },
-  });
-  const reviewing = id => ticket(id, { key: id.toUpperCase(), stage: "review", acceptance: [], activity: "working" });
-  const tickets = [ticket("a", { key: "A", activity: "working" }), reviewing("b"), reviewing("c")];
+  const holders = [
+    holder("x", "worker"),
+    holder("a", "worker"),
+    holder("b", "review", claude),
+    holder("c", "repair"),
+    holder("y", "review"),
+  ];
+  settle({ slots: 8, slots_in_use: inUse(holders) });
+  const reviewing = id => ticket(id, { stage: "review", acceptance: [], activity: "working" });
+  const tickets = [ticket("a", { activity: "working" }), reviewing("b"), reviewing("c")];
   // B's slot is its reviewer's, not its worker's; C's worker has its own.
   assert.deepEqual(
     orchestrator.workingWithoutSlot(tickets, holders).map(({ ticket }) => ticket.key),
     ["B"],
   );
-  const slotTitle = (await render({ tickets, tokens: {} })).match(/title="([^"]*)"[^>]*data-slots/)?.[1] ?? "";
-  assert.match(slotTitle, /Slots 3\/3/);
-  assert.match(slotTitle, /1 of them reviews/);
-  assert.match(slotTitle, /Holding a slot: A, B \(reviewing\), C \(repairing or answering\)/);
-  const popover = text(await mount(Popover, { tickets, profiles: [{ id: claude, name: "Claude" }] }));
-  assert.match(popover, /1 of them reviews/);
-  assert.match(popover, /B Ticket b reviewing Claude/);
-  assert.match(popover, /C Ticket c repairing or answering/);
+  const html = await render({ tickets, tokens: {} });
+  assert.match(text(html), /^ At work 5\/8 \+1 no slot /);
+  assert.match(
+    slotTitleOf(html),
+    /Holding a slot: X \(working · another super agent\), A \(working\), B \(reviewing\), C \(repairing or answering\), Y \(reviewing · another super agent\)/,
+  );
+  const popover = await mount(Popover, { tickets, profiles: [{ id: claude, name: "Claude" }] });
+  // As many rows as the number says; this panel's first, the others' under a head of their own.
+  assert.equal(rowsOf(popover), 5);
+  assert.match(
+    text(popover),
+    /Holding a slot 5\/8 A Ticket a working B Ticket b reviewing Claude C Ticket c repairing or answering Other super agents 2 X Ticket x working Y Ticket y reviewing/,
+  );
 });
 
-test("slots not yet counted by the server show a dash, and a paused dispatch says so", async () => {
-  settle({ slots: 4, paused: true });
-  const words = text(await render({ tickets: [ticket("a")], tokens: {} }));
-  assert.match(words, /Slots —\/4 Paused/);
-  assert.doesNotMatch(words, /Native chats/);
-  settle({ slots: 4, slots_in_use: { total: 1, by_endpoint: {} } });
-  const counted = text(await render({ tickets: [ticket("a")], tokens: {} }));
-  assert.match(counted, /Slots 1\/4 /);
-  assert.doesNotMatch(counted, /Full|Paused/);
+test("a panel with no worker of its own still shows the slots others hold", async () => {
+  settle({ slots: 8, slots_in_use: inUse([holder("x", "worker")]) });
+  assert.match(text(await render({ tickets: [ticket("a")], tokens: {} })), /^ At work 1\/8 $/);
+  const popover = await mount(Popover, { tickets: [ticket("a")] });
+  assert.equal(rowsOf(popover), 1);
+  assert.match(text(popover), /Holding a slot 1\/8 Other super agents 1 X Ticket x working/);
+});
+
+test("slots not counted by the server show a dash, never this panel's own count", async () => {
+  const tickets = [
+    ticket("a", { activity: "working", run: { tool: "Bash" } }),
+    ticket("b", { stage: "delivered", acceptance: [], activity: "working", run: { tool: "Edit" } }),
+  ];
+  const unknown = async () => {
+    const html = await render({ tickets, tokens: {} });
+    assert.match(text(html), /^ At work —\/8 /);
+    assert.equal(slotLabelOf(html), "At work —/8");
+    // Who holds none is not known either.
+    assert.doesNotMatch(text(html), /no slot/);
+    assert.doesNotMatch(html, /class="used"/);
+    const popover = await mount(Popover, { tickets });
+    assert.equal(rowsOf(popover), 0);
+    assert.match(text(popover), /Holding a slot —\/8/);
+    assert.doesNotMatch(text(popover), /without a slot/);
+  };
+  // An older server without the count, and one that has not answered yet.
+  settle({ slots: 8 });
+  await unknown();
+  settle({ slots: 8, slots_in_use: inUse([holder("a", "worker")]) });
+  orchestrator.schedulerReady.value = false;
+  await unknown();
+});
+
+test("full and paused stay beside the number and in its name", async () => {
+  const look = async settings => {
+    settle(settings);
+    const html = await render({ tickets: [ticket("a")], tokens: {} });
+    return [text(html).trim(), slotLabelOf(html)];
+  };
+  const slots_in_use = inUse([holder("a", "worker"), holder("b", "review")]);
+  assert.deepEqual(await look({ slots: 2, slots_in_use }), ["At work 2/2 Full", "At work 2/2 · Full"]);
+  assert.deepEqual(await look({ slots: 4, paused: true, slots_in_use }), [
+    "At work 2/4 Paused",
+    "At work 2/4 · Paused",
+  ]);
+  assert.deepEqual(await look({ slots: 2, paused: true, slots_in_use }), [
+    "At work 2/2 Paused",
+    "At work 2/2 · Paused",
+  ]);
+  // The limit was lowered under what runs.
+  assert.deepEqual(await look({ slots: 1, slots_in_use }), ["At work 2/1 Full", "At work 2/1 · Full"]);
+  assert.deepEqual(await look({ slots: 4, slots_in_use }), ["At work 2/4", "At work 2/4"]);
 });
 
 test("the account cap stays visible at a single endpoint and clearing it updates both limits immediately", async () => {

@@ -993,7 +993,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "just now": "刚刚",
   "Last progress {n} min ago": "最后进展 {n} 分钟前",
   "Turn in progress": "回合进行中",
-  "Active workers": "工作中",
+  "At work": "工作中",
   "Current tools": "正在调用的工具",
   "Reported tokens of workers and their reviewers across all tickets. + indicates incomplete data.":
     "该超级 agent 下所有工单的 worker 及其复审已上报的 Token，+ 表示统计不完整。",
@@ -3339,9 +3339,12 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Show more ({count} left)": "显示更多（剩余 {count}）",
   "Workers and reviewers working at once; your own sessions do not count":
     "同时干活的 worker 和复审员数；你自己的会话不算",
-  "{count} of them reviews": "其中复审 {count}",
-  reviewing: "复审中",
+  working: "干活",
+  reviewing: "复审",
   "repairing or answering": "返工或答复",
+  "another super agent": "其他超级 agent",
+  "Other super agents": "其他超级 agent",
+  "At work without a slot": "工作中但不占槽",
   "Holding a slot": "占槽",
   "Holding a slot: {keys}": "占槽：{keys}",
   "Working without a slot: {workers}": "工作中但不占槽：{workers}",

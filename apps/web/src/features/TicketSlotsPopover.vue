@@ -20,7 +20,8 @@ import {
 } from "./orchestrator";
 
 /**
- * What the slots on the panel's status line open: the limit to change, each
+ * What the count on the panel's status line opens: who holds the slots, one row
+ * for each it counts, and who works without one; the limit to change, each
  * endpoint's own limit, and the native processes -- the one place they are
  * counted, with a sentence on what they are. All of it is rarely needed, so
  * none of it stays on the panel. The token sums are here too, as the line
@@ -29,7 +30,7 @@ import {
  */
 const props = defineProps<{
   profiles?: readonly EndpointProfile[];
-  /** The panel's tickets, to name its workers in a turn that hold no slot. */
+  /** The panel's tickets: a holder that is none of them is another super agent's. */
   tickets?: readonly Ticket[];
   /** Tokens across all tickets and since local midnight; one nobody reported is left out. */
   total?: string;
@@ -41,12 +42,25 @@ const { t } = useI18n();
 const slots = computed(() => {
   const settings = schedulerSettings.value;
   const used = schedulerReady.value ? settings.slots_in_use?.total : undefined;
-  const reviews = schedulerReady.value ? (settings.slots_in_use?.reviews ?? 0) : 0;
-  return { reviews, full: used !== undefined && used >= settings.slots, paused: !!settings.paused };
+  return {
+    used,
+    limit: settings.slots,
+    full: used !== undefined && used >= settings.slots,
+    paused: !!settings.paused,
+  };
 });
-/** Who holds the slots now (any super agent's), and this panel's workers in a turn that hold none. */
-const holders = computed(() => (schedulerReady.value ? (schedulerSettings.value.slots_in_use?.tickets ?? []) : []));
-const slotless = computed(() => workingWithoutSlot(props.tickets ?? [], holders.value));
+/** Who holds the slots now, this panel's first: as many rows as the count says, whosever they are. */
+const holders = computed(() => (schedulerReady.value ? schedulerSettings.value.slots_in_use?.tickets : undefined));
+const holderGroups = computed(() => {
+  const own = new Set(props.tickets?.map(ticket => ticket.id));
+  const all = holders.value ?? [];
+  return [
+    { other: false, holders: all.filter(holder => own.has(holder.id)) },
+    { other: true, holders: all.filter(holder => !own.has(holder.id)) },
+  ].filter(group => group.holders.length);
+});
+/** This panel's workers in a turn that hold none; unknown without the server's names. */
+const slotless = computed(() => (holders.value ? workingWithoutSlot(props.tickets ?? [], holders.value) : []));
 const endpointName = (id: string) => props.profiles?.find(profile => profile.id === id)?.name ?? id.slice(0, 8);
 /** Each endpoint with a limit of its own, and how many of its workers run now. */
 const endpoints = computed(() => {
@@ -95,22 +109,51 @@ const idleStop = computed(() => {
       <SlotStepper />
     </div>
     <p class="pop-note">{{ t("Workers and reviewers working at once; your own sessions do not count") }}</p>
-    <p v-if="slots.reviews" class="pop-note" data-reviews>
-      {{ t("{count} of them reviews", { count: String(slots.reviews) }) }}
-    </p>
-    <ul v-if="holders.length || slotless.length" class="holder-list" :aria-label="t('Holding a slot')" data-holders>
-      <li v-for="holder in holders" :key="`${holder.id} ${holder.work}`" :title="holder.title">
-        <b>{{ holder.key }}</b>
-        <span class="holder-title">{{ holder.title }}</span>
-        <small v-if="SLOT_WORK_TEXT[holder.work ?? 'worker']">{{ t(SLOT_WORK_TEXT[holder.work ?? "worker"]) }}</small>
-        <small v-if="holder.endpoint_id">{{ endpointName(holder.endpoint_id) }}</small>
-      </li>
-      <li v-for="{ ticket, reason } in slotless" :key="ticket.id" class="slotless" :title="ticket.title" data-slotless>
-        <b>{{ ticket.key }}</b>
-        <span class="holder-title">{{ ticket.title }}</span>
-        <small>{{ t("no slot") }} · {{ t(SLOTLESS_REASON_TEXT[reason]) }}</small>
-      </li>
-    </ul>
+    <h4 class="pop-row" data-holding>
+      <span>{{ t("Holding a slot") }}</span><b :class="{ warn: slots.full && !slots.paused }"
+        >{{ slots.used ?? "—" }}/{{ slots.limit }}</b
+      >
+    </h4>
+    <template v-for="group in holderGroups" :key="group.other ? 'other' : 'own'">
+      <p v-if="group.other" class="pop-row pop-group">
+        <span>{{ t("Other super agents") }}</span><span>{{ group.holders.length }}</span>
+      </p>
+      <ul
+        class="holder-list"
+        :aria-label="group.other ? t('Other super agents') : t('Holding a slot')"
+        :data-holders="group.other ? 'other' : 'own'"
+      >
+        <li
+          v-for="holder in group.holders"
+          :key="`${holder.id} ${holder.work}`"
+          :title="[holder.title, holder.endpoint_id && endpointName(holder.endpoint_id)].filter(Boolean).join('\n')"
+          data-holder
+        >
+          <b>{{ holder.key }}</b>
+          <span class="holder-title">{{ holder.title }}</span>
+          <small>{{ t(SLOT_WORK_TEXT[holder.work ?? "worker"]) }}</small>
+          <small v-if="holder.endpoint_id" class="holder-endpoint">{{ endpointName(holder.endpoint_id) }}</small>
+        </li>
+      </ul>
+    </template>
+    <template v-if="slotless.length">
+      <h4 class="pop-row">
+        <span>{{ t("At work without a slot") }}</span><b>+{{ slotless.length }}</b>
+      </h4>
+      <ul class="holder-list" :aria-label="t('At work without a slot')">
+        <li
+          v-for="{ ticket, reason } in slotless"
+          :key="ticket.id"
+          class="slotless"
+          :title="ticket.title"
+          data-slotless
+        >
+          <b>{{ ticket.key }}</b>
+          <span class="holder-title">{{ ticket.title }}</span>
+          <small>{{ t(SLOTLESS_REASON_TEXT[reason]) }}</small>
+        </li>
+      </ul>
+    </template>
     <p class="pop-note">
       {{ t("Super agents hold no slot; nor does a worker or reviewer that is idle or waits for you") }}
     </p>
@@ -229,6 +272,11 @@ h4 b {
 b.warn {
   color: var(--warn-ink);
 }
+.pop-group {
+  margin: 0;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
 .pop-row :deep(.slot-stepper button) {
   min-width: 28px;
   min-height: 26px;
@@ -239,7 +287,7 @@ b.warn {
   margin: 0;
   padding: 0;
   list-style: none;
-  max-height: 8rem;
+  max-height: 10rem;
   overflow: auto;
 }
 .holder-list li {
@@ -255,6 +303,16 @@ b.warn {
   flex: 1;
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.holder-list small {
+  flex: none;
+}
+.holder-list .holder-endpoint {
+  max-width: 7rem;
+  overflow: hidden;
+  color: var(--faint);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
