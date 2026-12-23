@@ -66,6 +66,7 @@ test("important outcomes have short translated copy and actions matched to their
     action: "查看",
     icon: "check",
     tone: "ok",
+    clipped: false,
   });
   assert.equal(ticketNoticeCopy({ ...done, requirementTitle: "界".repeat(90) }, t).subtitle, "界".repeat(71) + "…");
 });
@@ -151,6 +152,23 @@ test("approval copy names the native command and requirement instead of the brai
 
   const [main] = ticketUpdates([{ ...brain([]), approvals: [approval] }]);
   assert.equal(ticketNoticeCopy(main, t).title, "超级 Agent 等你审批：git push origin feat/x");
+});
+
+test("approval copy says when the command is cut in it", () => {
+  const notice = (text, scope) =>
+    ticketNoticeCopy(
+      states({
+        approvals: [{ session_id: "w", id: "1", title: "Run", text, scope, choices: ["accept", "decline"] }],
+      })[0],
+      t,
+    );
+  const long = "echo " + "x".repeat(115);
+  assert.equal(notice(long, { command: long }).clipped, false);
+  assert.ok(notice(long, { command: long }).title.endsWith(long));
+  assert.equal(notice(long, { command: `${long}y && rm -rf build` }).clipped, true);
+  // Already cut by the server, with nothing to restore it from.
+  assert.equal(notice("not json", { command: `${"y".repeat(400)}…` }).clipped, true);
+  assert.equal(ticketBatchCopy(states({ stage: "review" }), t).clipped, false);
 });
 
 test("a worker approval is shown in ordinary chat and hidden when its super agent is in view", () => {

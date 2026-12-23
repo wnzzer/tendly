@@ -10,7 +10,7 @@ export async function notifyDesktopApproval(
 ) {
   const approval = update.approval;
   if (!approval || !desktopNotifications.value || notificationSupport() !== "granted") return;
-  const { title, subtitle } = ticketNoticeCopy(update, t);
+  const { title, subtitle, clipped } = ticketNoticeCopy(update, t);
   const tag = `tendly-permission-${update.id}`;
   const openPanel = () => notifyDesktop(title, subtitle, tag, open);
   if (!navigator.serviceWorker) return openPanel();
@@ -41,7 +41,7 @@ export async function notifyDesktopApproval(
         href: `/session/${encodeURIComponent(update.brainId)}?${query}`,
       },
       actions: approvalChoices(approval)
-        .filter(action => action === "accept" || action === "decline")
+        .filter(action => (action === "accept" && !clipped) || action === "decline")
         .map(action => ({ action, title: t(permissionLabel(action)) })),
     } as NotificationOptions);
   } catch {

@@ -1260,6 +1260,18 @@ watch(toastAnchor, node => {
 onBeforeUnmount(() => {
   if (layer && layer.value === toastAnchor.value) layer.value = undefined;
 });
+/** A notice about an approval opens its whole card, not only the row that waits for it. */
+async function showApproval() {
+  const asked = detailTicketId.value;
+  const waits = () =>
+    !!asked &&
+    detailTicketId.value === asked &&
+    !!selected.value?.tickets.find(ticket => ticket.id === asked)?.approvals?.length;
+  if (!asked || !selected.value) return;
+  // The list on screen may be from before the approval.
+  if (!waits()) await refresh();
+  if (waits()) showTicket(asked);
+}
 useRequirementNotice(
   () => ({ brain: props.brainSessionId, requirement: props.requirementId, ticket: props.ticketId }),
   {
@@ -1269,7 +1281,10 @@ useRequirementNotice(
     },
     hide: () => (detailId.value = undefined),
     // After the mount settles: the canvas that holds the pane may not be bound yet.
-    taken: () => void nextTick(() => emit("requirementTaken")),
+    taken: () => {
+      void nextTick(() => emit("requirementTaken"));
+      void showApproval();
+    },
     rendered: () => selected.value?.requirement.id,
     asked: () => detailId.value,
     requested: () => refreshRevision,

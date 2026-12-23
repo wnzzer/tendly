@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "../i18n";
 import PermissionRequest from "./PermissionRequest.vue";
 import Icon from "./Icon.vue";
@@ -10,6 +10,28 @@ const emit = defineEmits<{ dismiss: []; open: [update: TicketUpdate]; decided: [
 const { t } = useI18n();
 const approval = computed(() => props.updates.find(update => update.approval));
 const notice = computed(() => ticketBatchCopy(approval.value ? [approval.value] : props.updates, t));
+/** The title is one line on a phone: what does not fit there cannot be read, so it is not allowed from here. */
+const title = ref<HTMLElement>();
+const overflows = ref(false);
+const measure = () => {
+  // Kept until the title changes: the one button that takes over leaves more room.
+  if (title.value && title.value.scrollWidth > title.value.clientWidth) overflows.value = true;
+};
+const resized = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+watch(
+  [title, () => notice.value.title],
+  ([element], [before]) => {
+    if (element !== before) {
+      resized?.disconnect();
+      if (element) resized?.observe(element);
+    }
+    overflows.value = false;
+    measure();
+  },
+  { flush: "post" },
+);
+onBeforeUnmount(() => resized?.disconnect());
+const clipped = computed(() => !!approval.value && (notice.value.clipped || overflows.value));
 let swipeStart: { id: number; x: number; y: number } | undefined;
 function startSwipe(event: TouchEvent) {
   const touch = event.touches.length === 1 ? event.touches[0] : undefined;
@@ -41,17 +63,22 @@ function finishSwipe(event: TouchEvent) {
         >
           <Icon :name="notice.icon" :size="18" class="ticket-toast-icon" />
           <div class="ticket-toast-copy" role="status">
-            <strong :title="notice.title">{{ notice.title }}</strong>
+            <strong ref="title" :title="notice.title">{{ notice.title }}</strong>
             <span v-if="notice.subtitle" :title="notice.subtitle">{{ notice.subtitle }}</span>
           </div>
-          <button type="button" v-if="!approval" class="ticket-toast-action" @click="emit('open', updates[0]!)">
+          <button
+            type="button"
+            v-if="!approval || clipped"
+            class="ticket-toast-action"
+            @click="emit('open', approval ?? updates[0]!)"
+          >
             {{ notice.action }}
           </button>
           <button type="button" class="ticket-toast-close" :aria-label="t('Dismiss')" @click="emit('dismiss')">
             <Icon name="close" :size="14" />
           </button>
           <PermissionRequest
-            v-if="approval?.approval"
+            v-if="approval?.approval && !clipped"
             :key="approval.id"
             class="ticket-toast-permission"
             :request="approval.approval"
@@ -125,6 +152,10 @@ function finishSwipe(event: TouchEvent) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ticket-toast-host:not(.mobile) .ticket-toast.permission strong {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
 .ticket-toast-copy span {
   color: var(--muted);
   font-size: var(--text-xs);
@@ -163,6 +194,8 @@ function finishSwipe(event: TouchEvent) {
 .ticket-toast-host.mobile {
   inset: env(safe-area-inset-top) var(--mobile-topbar-gutter) auto;
   display: grid;
+  /* A long title gives way to the buttons rather than pushing them off the screen. */
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
   width: auto;
   height: var(--mobile-topbar-height);
