@@ -71,11 +71,10 @@ export const APPROVAL_TITLES: readonly string[] = [
   "Native client needs your input",
 ];
 
-/** Where the server cuts a scope's command (`approval_scope` in native_chat/launch.rs), its "…" included. */
-const SCOPE_COMMAND_LIMIT = 600;
-
 /**
- * The command a request would run. The server cuts the scope's copy, so the end
+ * The command a request would run. The server cuts the scope's copy
+ * (`approval_scope` in native_chat/launch.rs) and marks it with a "…"; its
+ * length says nothing, since a secret in it may be hidden after that. So the end
  * of a long one is read from the client's own request; `clipped` when that does
  * not hold it either, and what is returned is only its beginning.
  */
@@ -84,9 +83,9 @@ export function approvalCommand(request: { text: string; scope?: { command?: str
   clipped: boolean;
 } {
   const text = request.scope?.command ?? "";
-  if (text.length < SCOPE_COMMAND_LIMIT || !text.endsWith("…")) return { text, clipped: false };
+  if (!text.endsWith("…")) return { text, clipped: false };
   // The cut can fall inside a surrogate pair, which leaves one broken character before the "…".
-  const start = text.slice(0, SCOPE_COMMAND_LIMIT - 2);
+  const start = text.slice(0, -1).replace(/\uFFFD$/, "");
   try {
     const body = JSON.parse(request.text);
     const whole = [body?.input?.CommandLine, body?.input?.command, body?.command]

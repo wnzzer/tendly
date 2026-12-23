@@ -403,3 +403,42 @@ fn secrets_are_the_values_of_secret_looking_names_longest_first() {
         json!({"text":"key [redacted]!"})
     );
 }
+
+#[test]
+fn a_request_is_redacted_before_its_command_is_cut_or_encoded() {
+    let (events, _events) = mpsc::unbounded_channel();
+    let (inputs, _inputs) = mpsc::unbounded_channel();
+    let protocol = Protocol {
+        frame: json_rpc_frame,
+        reply: |_| None,
+        client_name: "Fixture",
+        exited: "Fixture exited.",
+        permission_modes: None,
+    };
+    let secret = "fake-key-0123456789\n\"fake-key-end";
+    let core = Core::<(), (), ()>::new(
+        &BTreeMap::from([("FIXTURE_API_KEY".to_owned(), secret.to_owned())]),
+        &[],
+        &protocol,
+        events,
+        inputs,
+        Arc::new(std::sync::Mutex::new(None)),
+    );
+    // The cut at 600 falls inside the secret.
+    let command = json!(format!("{}{secret} && rm -rf x", "a".repeat(590)));
+    let scope = core
+        .approval_scope(Some("execute"), &[], Some(&command))
+        .unwrap();
+    let shown = scope["command"].as_str().unwrap();
+    assert!(!shown.contains("fake-key"), "{shown}");
+    assert!(shown.ends_with('…') && shown.encode_utf16().count() == 600);
+    let text = core.request_text(json!({"command": command}).as_object().unwrap().clone());
+    assert!(!text.contains("fake-key"), "{text}");
+    let whole: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        whole["command"]
+            .as_str()
+            .unwrap()
+            .starts_with(shown.trim_end_matches('…'))
+    );
+}

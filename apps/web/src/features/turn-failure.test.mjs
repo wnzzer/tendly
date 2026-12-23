@@ -42,7 +42,23 @@ test("the endpoint's status is read from the ways clients print it, and from not
   assert.equal(endpointStatus("Failed to authenticate. API Error: 401 bad key"), "401");
   assert.equal(endpointStatus("exceeded retry limit, last status: 429 Too Many Requests"), "429");
   assert.equal(endpointStatus("Antigravity refused: transport error (ResourceExhausted, HTTP 429): quota"), "429");
+  for (const [text, status] of [
+    ['429 {"type":"error","error":{"message":"slow down"}}', "429"],
+    ["401 Unauthorized", "401"],
+    ["401 Incorrect API key provided", "401"],
+    ["404 404 page not found", "404"],
+    ["429 status code (no body)", "429"],
+    ["OpenAI API error (429): limited", "429"],
+    ["Azure OpenAI API error (503): down", "503"],
+    ["API Error: Request rejected (429)", "429"],
+  ])
+    assert.equal(endpointStatus(text), status, text);
   for (const other of [
+    "500 files could not be read",
+    "404",
+    "MCP server docs: 404 Not Found",
+    "MCP server docs: API Error: Request rejected (404)",
+    "MCP docs API error (404): gone",
     "MCP server docs: HTTP 404",
     "MCP server docs: API Error: 404",
     "MCP client for `docs` failed to start: unexpected status 404 Not Found",
@@ -68,11 +84,42 @@ test("a refused request says why in a few words; a failing endpoint, or no reaso
     ],
     ["Claude Code could not complete the turn (HTTP 404). Check the model name.", "Check the model name."],
     ["API Error: 400", undefined],
+    ['429 {"error":{"message":"slow down"}}', "slow down"],
+    ["401 Unauthorized", "Unauthorized"],
+    ["429 status code (no body)", undefined],
+    ["OpenAI API error (429): 429 Rate limit reached", "Rate limit reached"],
+    ["OpenAI API error (429): 429 status code (no body)", undefined],
+    ["API Error: Request rejected (429)", undefined],
+    ["API Error: Request rejected (429) · try later", "try later"],
     ["request failed: HTTP 502 Bad Gateway", undefined],
     ["MCP server docs: HTTP 404 not found", undefined],
   ])
     assert.equal(endpointReason(text), reason, text);
   assert.equal(endpointReason(`HTTP 400: ${"x".repeat(500)}`).length, 160);
+});
+
+test("a reason never repeats the key the endpoint quoted, and keeps the names it needs", () => {
+  for (const key of [
+    "sk-proj-fakeFAKE0123456789fakeFAKE",
+    "sk-fake********************1234",
+    "sk-fak...1234",
+    "fake0123456789abcdef0123456789",
+    "eyJfakeFAKE.eyJfake0123.fake_FAKE-01",
+  ]) {
+    assert.equal(
+      endpointReason(`HTTP 401: Incorrect API key provided: ${key}. Check it.`),
+      "Incorrect API key provided: [redacted]. Check it.",
+    );
+    // Cut short after it is hidden, not before.
+    const late = endpointReason(`HTTP 401: ${"no ".repeat(48)}${key}`);
+    assert.doesNotMatch(late, /fake|1234|eyJ/i, late);
+  }
+  for (const reason of [
+    "model claude-sonnet-4-5-20250929 does not exist",
+    "request 3f2b8c1e-0a4d-4c55-9b1e-1234567890ab was refused",
+    "invalid_request_error: max_completion_tokens is not supported",
+  ])
+    assert.equal(endpointReason(`HTTP 400: ${reason}`), reason);
 });
 
 /** What a retry would send after these events, as the server stores them. */
@@ -118,6 +165,28 @@ test("a failed turn's message can go again, also once its endpoint was switched"
   );
   assert.equal(retried(failed("one"), asks("two")), undefined, "already going on");
   assert.equal(retried(failed("one"), { type: "cleared" }), undefined);
+});
+
+test("a turn the client opened by itself never offers the message before it", () => {
+  // Claude Code carries on when a background command ends; Pi runs a follow-up. Neither turn is the message's.
+  for (const own of ["background-7d1c", "pi-1766480000000-1"]) {
+    const turn = [{ type: "turn", id: own, status: "running" }, says("API Error: 429 limited"), ends(own, "failed")];
+    assert.equal(retried(answered("hi"), turn), undefined, own);
+    assert.equal(retried(asks("hi"), ends("hi", "completed"), turn), undefined, `${own}, after a turn without a reply`);
+    assert.equal(retried(answered("hi"), turn, failed("again")), "again", `${own}, then a message of its own failed`);
+  }
+});
+
+test("messages written while a turn ran go again only when they were a turn of their own", () => {
+  const steers = id => ({ type: "message", id, role: "user", text: id, steered: true });
+  const opens = id => ({ type: "turn", id, status: "running" });
+  const fails = id => [says("HTTP 429"), ends(id, "failed")];
+  const during = (...ids) => [...asks("one"), ...ids.map(steers), answer("one"), ends("one", "completed")];
+  assert.equal(retried(during("two"), opens("two"), fails("two")), "two");
+  // Codex and Antigravity send them all as one turn, under the first one's id.
+  assert.equal(retried(during("two", "three"), opens("two"), fails("two")), undefined);
+  // One read by the turn it was written in is not part of the next.
+  assert.equal(retried(during("read"), failed("two")), "two");
 });
 
 test("the error that offers it is the failed turn's own", () => {

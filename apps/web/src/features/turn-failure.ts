@@ -13,6 +13,10 @@ function lastIndex(items: readonly ChatItem[], match: (item: ChatItem) => boolea
  * as an MCP server's or a model list's, is not the endpoint's answer.
  */
 const ENDPOINT_ERRORS = [
+  // The SDKs' own errors, which Pi passes on: a status, then the answer or its reason.
+  /^([45]\d\d):? (?=[{["\p{Lu}\p{Lo}]|\1 |status code\b)/u,
+  /^(?:(?:Azure )?OpenAI |Anthropic |Mistral |Google )?API error \(([45]\d\d)\)/i,
+  /^(?:.*\bsaid: )?API Error:? Request rejected \(([45]\d\d)\)/i,
   /^Claude Code could not complete the turn \(HTTP ([45]\d\d)\)/,
   /^(?:.*\bsaid: )?(?:Failed to authenticate\. )?API Error:? ([45]\d\d)\b/i,
   /^Antigravity refused: [^:]*\bHTTP ([45]\d\d)\)/,
@@ -29,6 +33,19 @@ export function endpointStatus(text: string): string | undefined {
   return undefined;
 }
 
+/** How a key starts, whatever its length; other secrets are told by a long run of letters and digits mixed. */
+const KEY_START = /^(?:(?:sk|pk|rk|ak|xox[a-z]|gh[a-z]|glpat|github_pat)[-_]|AIza|eyJ)/;
+/** What an endpoint quotes back of a key, whole or in part, hidden. Model names and request ids stay. */
+function hideKeys(text: string): string {
+  return text.replace(/[\w*+/=.~…-]{6,}(?<![.…])/g, word =>
+    KEY_START.test(word) ||
+    word.includes("***") ||
+    word.split(/[^A-Za-z0-9]+/).some(run => run.length >= 16 && /\d/.test(run) && /[A-Za-z]/.test(run))
+      ? "[redacted]"
+      : word,
+  );
+}
+
 const MAX_REASON = 160;
 /**
  * Why the endpoint refused, in its own words: for a 4xx, where the request, the
@@ -38,8 +55,15 @@ export function endpointReason(text: string): string | undefined {
   const status = endpointStatus(text);
   if (!status?.startsWith("4")) return undefined;
   // What follows the last time the status is given is the endpoint's; before it, the client's.
-  const given = [...text.matchAll(/\b(?:HTTP|API Error:?|status(?: code)?:?) ([45]\d\d)\b/gi)].at(-1);
-  const rest = given ? text.slice(given.index + given[0].length) : "";
+  const given = [
+    ...text.matchAll(
+      /^\s*[45]\d\d\b|\b(?:HTTP|API Error:?|status(?: code)?:?) [45]\d\d\b|\bAPI Error:? (?:Request rejected )?\([45]\d\d\)/gi,
+    ),
+  ].at(-1);
+  // An SDK's error may give it once more.
+  const rest = given
+    ? text.slice(given.index + given[0].length).replace(/^[\s:]*(?:[45]\d\d\b)?\s*(?:status code \(no body\))?/, "")
+    : "";
   // A long answer is cut, perhaps inside its message.
   const quoted = /"message"\s*:\s*("(?:[^"\\]|\\.)*(?:"|$))/.exec(rest)?.[1];
   let reason = rest;
@@ -50,11 +74,13 @@ export function endpointReason(text: string): string | undefined {
       reason = quoted.slice(1);
     }
   } else if (/^\W*[{[]/.test(rest)) return undefined;
-  const line = reason
-    .replace(/^[\s).:,–—-]+/, "")
-    .split("\n")[0]!
-    .replace(/, (?:url|request id): .*$/i, "")
-    .trim();
+  const line = hideKeys(
+    reason
+      .replace(/^[\s).:,·–—-]+/, "")
+      .split("\n")[0]!
+      .replace(/, (?:url|request id): .*$/i, "")
+      .trim(),
+  );
   if (!/\p{L}/u.test(line)) return undefined;
   const chars = Array.from(line);
   return chars.length > MAX_REASON ? `${chars.slice(0, MAX_REASON - 1).join("")}…` : line;
@@ -74,8 +100,8 @@ export function lastFailure(items: readonly ChatItem[], turn: string): string | 
  * (conversationView's `turnError`): an error said after a turn that completed,
  * such as a refused model change, leaves nothing to send. Only when nothing was
  * done in that turn: a tool that ran, or was asked about, could otherwise run
- * twice. A turn steered midway was more than one message, so it is not offered
- * either.
+ * twice. A turn steered midway, or opened with several messages, was more than
+ * one message, so it is not offered either.
  */
 export function retryMessage(items: readonly ChatItem[], turn: string, failed: string | undefined): string | undefined {
   if (turn === "running" || !failed) return undefined;

@@ -22,8 +22,8 @@
 use crate::adapters::gemini::{GEMINI_DIR, ROLE_PROMPT};
 use crate::chat_adapter::{Answers, ChatInit, Decision};
 use crate::native_chat::{
-    Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, approval_scope,
-    clear_command, clip, count, is_clear, native_id, stringify, take_resume, truthy, valid_init,
+    Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, clear_command, clip, count,
+    is_clear, native_id, stringify, take_resume, truthy, valid_init,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -1239,7 +1239,7 @@ impl Gemini {
         if let Some(input) = call.get("rawInput") {
             body.insert("input".into(), input.clone());
         }
-        let text = stringify(&Value::Object(body));
+        let text = self.core.request_text(body);
         let mut choices: Vec<&str> = ["accept", "accept_session", "decline"]
             .into_iter()
             .filter(|c| responder.options.contains_key(c))
@@ -1249,8 +1249,10 @@ impl Gemini {
         description.insert("title".into(), json!(title));
         description.insert("text".into(), json!(clip(&text, MAX_TEXT)));
         description.insert("choices".into(), json!(choices));
-        let cwd = self.core.cwd.clone();
-        if let Some(scope) = approval_scope(&cwd, Some(access), &paths, command.as_ref()) {
+        if let Some(scope) = self
+            .core
+            .approval_scope(Some(access), &paths, command.as_ref())
+        {
             description.insert("scope".into(), scope);
         }
         let key = format!("acp:{}", stringify(&responder.id));

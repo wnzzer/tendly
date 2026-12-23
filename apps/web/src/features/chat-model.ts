@@ -261,8 +261,14 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
   let turn: "idle" | "running" | "completed" | "failed" | "interrupted" = "idle";
   /** Where the current turn's items begin, so its cost finds its own reply. */
   let turnStart = 0;
-  /** The error the latest turn failed with. Errors said outside a turn are not it. */
+  /**
+   * The error the latest turn failed with, when that turn was one message's.
+   * Errors said outside a turn are not it, nor is that of a turn the client
+   * opened by itself or that answered several messages at once.
+   */
   let turnError: string | undefined;
+  /** The turn that took several unread steers together: only the first gives it its id. */
+  let joinedTurn: string | undefined;
   let restartedAt: number | undefined;
   let ready = false,
     exited = false,
@@ -376,22 +382,27 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
       if (at !== undefined && held?.type === "message" && held.steered) {
         items.splice(at, 1);
         for (const [other, index] of indexes) if (index > at) indexes.set(other, index - 1);
+        // Steers left unread after it: Codex and Antigravity send them along.
+        joinedTurn = items.slice(at).some(item => item.type === "message" && item.steered) ? event.id : undefined;
         const { steered: _steered, ...unsteered } = held;
         indexes.set(key, items.length);
         items.push(unsteered);
       }
       if (event.status === "running") turnStart = items.length;
       // A client says why a turn failed, then ends it; a dispatch that failed
-      // never started one. So the reason is the last error under its message.
+      // never started one. So the reason is the last error under its message,
+      // whose id every client gives the turn it opens.
       turnError = undefined;
-      if (event.status === "failed")
+      if (event.status === "failed" && event.id !== joinedTurn) {
+        let reason: string | undefined;
         for (let i = items.length - 1; i >= 0; i--) {
           const item = items[i];
-          if (item.type === "message" && item.role === "user") break;
-          if (item.type !== "error") continue;
-          turnError = item.id;
+          if (item.type === "error") reason ??= item.id;
+          if (item.type !== "message" || item.role !== "user") continue;
+          if (item.id === event.id) turnError = reason;
           break;
         }
+      }
       turn = event.status;
     } else if (event.type === "ready") {
       ready = true;

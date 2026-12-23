@@ -83,8 +83,23 @@ test("a long command the request does not hold whole is said to be cut", () => {
     '{"command":"other"}',
   ])
     assert.deepEqual(approvalCommand({ text, scope }), { text: scope.command, clipped: true }, text);
-  assert.deepEqual(approvalCommand({ text: "{}", scope: { command: "echo …" } }), { text: "echo …", clipped: false });
+  assert.deepEqual(approvalCommand({ text: "{}", scope: { command: "echo …" } }), { text: "echo …", clipped: true });
+  // One that ends in "…" itself is whole when the request says the same.
+  const own = { text: '{"input":{"command":"echo …"}}', scope: { command: "echo …" } };
+  assert.deepEqual(approvalCommand(own), { text: "echo …", clipped: false });
   assert.deepEqual(approvalCommand({ text: "{}" }), { text: "", clipped: false });
+});
+
+test("a command cut before its key was hidden is shorter than the cut, and still read whole or said to be cut", () => {
+  const key = "fake-key-0123456789-0123456789-0123456789";
+  const hide = text => text.replaceAll(key, "[redacted]");
+  const command = `KEY=${key} ${long}`;
+  const scope = { access: "execute", command: hide(cut(command)) };
+  assert.ok(scope.command.length < 600 && !scope.command.includes("rm -rf"));
+  const request = { text: hide(JSON.stringify({ input: { command } })), scope };
+  assert.deepEqual(approvalCommand(request), { text: hide(command), clipped: false });
+  assert.equal(permissionTarget(request), hide(command));
+  assert.deepEqual(approvalCommand({ text: "{}", scope }), { text: scope.command, clipped: true });
 });
 
 test("a request names its command, file or address, and nothing when it does not say", () => {

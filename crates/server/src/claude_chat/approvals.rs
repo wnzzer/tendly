@@ -63,7 +63,7 @@ impl Claude {
             shown.insert("reason".into(), reason.clone());
         }
         shown.insert("input".into(), input.clone());
-        let text = stringify(&Value::Object(shown));
+        let text = self.core.request_text(shown);
         if text.len() > MAX_TEXT {
             self.reject(message, "Native approval is too large to display safely.");
             return;
@@ -105,8 +105,7 @@ impl Claude {
             field(input.get("notebook_path")),
         ];
         let command = input.get("command").filter(|c| c.is_string());
-        let cwd = self.core.cwd.clone();
-        let scope = approval_scope(&cwd, access, &paths, command);
+        let scope = self.core.approval_scope(access, &paths, command);
         let choices: Vec<&str> = if suggestions.is_empty() {
             vec!["accept", "decline", "cancel"]
         } else {

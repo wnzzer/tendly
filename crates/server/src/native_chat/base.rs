@@ -192,6 +192,24 @@ impl<T, R, X: Default> Core<T, R, X> {
 
     // -- emitting --
 
+    /// `approval_scope` of a request in this conversation. The command is
+    /// redacted before it is cut: half a secret would no longer be found.
+    pub fn approval_scope(
+        &self,
+        access: Option<&str>,
+        paths: &[Value],
+        command: Option<&Value>,
+    ) -> Option<Value> {
+        let command = command.map(|command| scrub(command.clone(), &self.secrets));
+        approval_scope(&self.cwd, access, paths, command.as_ref())
+    }
+
+    /// A request as the JSON it is shown as. Redacted before it is encoded,
+    /// since a secret JSON escapes (a quote, a line break) is not found after.
+    pub fn request_text(&self, request: Map<String, Value>) -> String {
+        stringify(&scrub(Value::Object(request), &self.secrets))
+    }
+
     /// Emit a redacted event within the line size limit.
     pub fn emit(&mut self, event: Value) {
         if self.finished {
