@@ -1,9 +1,20 @@
 type Translate = (key: string) => string;
 
+/** The server's refusal of an endpoint, which names it and why. */
+const ENDPOINT_REFUSED =
+  "Endpoint {endpoint} cannot be used: {reason}. Choose another endpoint, or fix it in Settings → Endpoint profiles.";
+const REFUSED =
+  /^Endpoint (.+?) cannot be used: (.+)\. Choose another endpoint, or fix it in Settings → Endpoint profiles\.$/;
+
 /** The part after the server's own "…：" is what a client said, so it is looked up on its own. */
 function line(text: string, t: Translate): string {
   const known = t(text.trim());
   if (known !== text.trim()) return known;
+  const refused = REFUSED.exec(text.trim());
+  if (refused && t(ENDPOINT_REFUSED) !== ENDPOINT_REFUSED)
+    return t(ENDPOINT_REFUSED)
+      .replace("{endpoint}", () => refused[1]!)
+      .replace("{reason}", () => line(refused[2]!, t));
   const at = text.indexOf("：");
   return at < 0 ? text : text.slice(0, at + 1) + line(text.slice(at + 1).trim(), t);
 }

@@ -967,8 +967,12 @@ export const setExecutor = (id: string, to: TicketConfiguration) =>
     }),
   );
 
-/** Continue in the same worktree and branch on the ticket's or chosen configuration. */
-export const restartTicket = (id: string, to?: TicketConfiguration) =>
+/**
+ * Continue in the same worktree and branch on the ticket's or chosen
+ * configuration. `stopped` is the worker the person saw stopped: once another
+ * has taken over, asking again starts nothing.
+ */
+export const restartTicket = (id: string, to?: TicketConfiguration, stopped?: string) =>
   post(
     `/tickets/${encodeURIComponent(id)}/restart`,
     to
@@ -979,7 +983,9 @@ export const restartTicket = (id: string, to?: TicketConfiguration) =>
           effort: to.effort,
           codex_fast: to.codex_fast,
         }
-      : {},
+      : stopped
+        ? { session_id: stopped }
+        : {},
   );
 /** Endpoints that get no new tickets now, and until when. */
 export const listEndpointHolds = () =>

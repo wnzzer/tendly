@@ -689,6 +689,51 @@ fn reset_review_gate(acceptance: &mut [Acceptance]) {
     }
 }
 
+/// A handed-over ticket goes back to its worker for changes: nothing decided
+/// about the version it handed over counts for the next one. A check the
+/// person overrode by hand stays theirs, as it does in a recheck. Past review
+/// rounds stay, so the next one reads only what changed since; so does the
+/// count of automatic repairs.
+fn reopen_for_rework(ticket: &mut Ticket) {
+    for condition in &mut ticket.acceptance {
+        if condition.manual && condition.check != AcceptanceCheck::Review {
+            continue;
+        }
+        condition.met = false;
+        condition.met_at = None;
+        condition.status = AcceptanceStatus::Pending;
+        condition.checked_at = None;
+        condition.output = None;
+        condition.manual = false;
+        condition.judged_by = None;
+        condition.verifier = None;
+        condition.reruns = 0;
+        condition.review_retry =
+            condition
+                .review_retry
+                .take()
+                .map(|retry| tendly_domain::ReviewRetry {
+                    rounds: retry.rounds,
+                    reviewed_head: retry.reviewed_head,
+                    repair_attempts: retry.repair_attempts,
+                    ..Default::default()
+                });
+    }
+    // An override of a condition that is open again is no longer one.
+    if let Some(forced) = &mut ticket.forced {
+        forced.unmet.retain(|label| {
+            ticket
+                .acceptance
+                .iter()
+                .any(|condition| condition.manual && condition.label == *label)
+        });
+        if forced.unmet.is_empty() {
+            ticket.forced = None;
+        }
+    }
+    ticket.routing.work_phase = None;
+}
+
 /// A reason as given, trimmed, `None` when empty.
 fn risk_reason(reason: Option<String>) -> Result<Option<String>, ApiError> {
     let reason = reason
@@ -2019,6 +2064,7 @@ async fn brain_call(
             model,
             effort,
             codex_fast,
+            session_id: None,
         };
         let ticket = ticket_record(state, ticket_id).await?;
         owned(state, brain, ticket.requirement_id).await?;
@@ -3233,6 +3279,10 @@ pub(crate) struct RestartInput {
     model: Option<String>,
     effort: Option<String>,
     codex_fast: Option<bool>,
+    /// The worker the person saw stopped. When the ticket has another one by
+    /// now, an earlier click already did this and nothing more is started.
+    #[serde(default)]
+    session_id: Option<SessionId>,
 }
 
 /// Tickets being restarted now: one restart of a ticket at a time.
@@ -3274,6 +3324,7 @@ pub(crate) async fn resume_restart(
             model: ticket.model.clone(),
             effort: ticket.effort.clone(),
             codex_fast: None,
+            session_id: None,
         },
         "scheduler",
         RestartMode::Queued,
@@ -3337,6 +3388,7 @@ pub(crate) async fn check_restart(
             model: current.model.clone(),
             effort: current.effort.clone(),
             codex_fast: None,
+            session_id: None,
         }
     } else {
         let limits = crate::scheduler::settings(state);
@@ -3354,6 +3406,7 @@ pub(crate) async fn check_restart(
             model: None,
             effort: None,
             codex_fast: None,
+            session_id: None,
         }
     };
     restart(
@@ -3383,6 +3436,7 @@ pub(crate) async fn automatic_restart(
             model: None,
             effort: None,
             codex_fast: None,
+            session_id: None,
         },
         "automatic",
         RestartMode::Automatic {
@@ -3391,6 +3445,29 @@ pub(crate) async fn automatic_restart(
         },
     )
     .await
+}
+
+/// What a worker is told of the work it takes over when the person sent it
+/// back. Their own message reaches it as its next turn.
+fn rework_brief(ticket: &Ticket, message_waits: bool) -> String {
+    let mut text = " The person sent the work back for changes, so that ready report, its review and its confirmations no longer count: report ready again when the changes are made and committed, and the checks and the review run again.".to_owned();
+    let blockers: Vec<&str> = ticket
+        .acceptance
+        .iter()
+        .filter_map(|condition| condition.review_retry.as_ref()?.rounds.last())
+        .filter(|round| round.verdict == tendly_domain::Verdict::Blocking)
+        .flat_map(|round| round.issues.iter().map(String::as_str))
+        .collect();
+    if !blockers.is_empty() {
+        text.push_str(&format!(
+            "\nThe last review found these blocking items:\n- {}",
+            blockers.join("\n- ")
+        ));
+    }
+    if message_waits {
+        text.push_str("\nThe person's message saying what to change is your next message. In this turn only look at where the work stands: change nothing, do not report ready, report progress and end the turn.");
+    }
+    text
 }
 
 async fn restart(
@@ -3414,12 +3491,53 @@ async fn restart(
         }
         RestartClaim(id)
     };
+    // A review being dispatched must not start on work that is sent back.
+    let review_dispatch = if by == "person" {
+        Some(crate::verifier::ReviewDispatch::wait(id).await)
+    } else {
+        None
+    };
     let ticket = ticket_record(state, id).await?;
-    if ticket.stage != TicketStage::Running {
-        return Err(ApiError::conflict(format!(
-            "Ticket {} has not started or is past its work; only a running or held-up ticket is restarted",
-            ticket.key
-        )));
+    // The person sends handed-over work back to a worker that has stopped;
+    // one that still runs takes their message as it is.
+    let rework = ticket.stage == TicketStage::Review;
+    // Fixed sentences: the page translates them.
+    match ticket.stage {
+        TicketStage::Running => {}
+        TicketStage::Review if by != "person" => {
+            return Err(ApiError::conflict(
+                "The ticket is waiting for acceptance; only the person sends it back to a stopped worker.",
+            ));
+        }
+        TicketStage::Review
+            if to
+                .session_id
+                .is_none_or(|seen| Some(seen) == ticket.session_id)
+                && ticket
+                    .session_id
+                    .is_some_and(|session| crate::agent::live(state, session)) =>
+        {
+            return Err(ApiError::conflict(
+                "The ticket's worker is still running; send it a message instead of restarting it.",
+            ));
+        }
+        TicketStage::Review => {}
+        TicketStage::Draft | TicketStage::Queued => {
+            return Err(ApiError::conflict(
+                "The ticket is not started yet or is queued; there is no worker to restart.",
+            ));
+        }
+        TicketStage::Delivered | TicketStage::Cancelled => {
+            return Err(ApiError::conflict(
+                "The ticket is already delivered or cancelled; its worker is not restarted.",
+            ));
+        }
+    }
+    if to
+        .session_id
+        .is_some_and(|seen| Some(seen) != ticket.session_id)
+    {
+        return Ok(ticket);
     }
     let (automatic, check_reason) = match mode {
         RestartMode::Automatic { expected, reason } => {
@@ -3467,7 +3585,7 @@ async fn restart(
                 .await?,
         )
     };
-    let queue = reserve
+    let mut queue = reserve
         .as_ref()
         .is_some_and(|reserve| reserve.below_reserve);
     if let Some(hold) = hold
@@ -3506,6 +3624,34 @@ async fn restart(
             "The ticket changed before automatic restart",
         ));
     }
+    // A ticket in review with no worker holds no slot. Like a repair it takes
+    // any free one, held until the ticket itself counts, or it queues.
+    let reservation = if rework && !queue {
+        let _admission = state.slots.admission().await;
+        let pool = crate::endpoint_routing::Pool::load(state).await?;
+        let limits = crate::scheduler::settings(state);
+        let start = crate::endpoint_routing::Start::Review;
+        if pool.room(&limits, ticket.requirement_id, start).is_ok()
+            && pool.capacity(&profile, &limits, None, start).is_ok()
+        {
+            Some(state.slots.reserve(crate::slots::Holder::new(
+                &ticket,
+                crate::slots::Work::Worker,
+                Some(endpoint),
+            )))
+        } else {
+            queue = true;
+            None
+        }
+    } else {
+        None
+    };
+    // It reviews what is about to change, and its verdict no longer counts.
+    let reviewer = if rework {
+        crate::verifier::session_of(state, &ticket, AgentRole::Reviewer).await
+    } else {
+        None
+    };
     // One worker in a checkout at a time: the last one stops, if it runs.
     if let Some(old) = &previous
         && crate::agent::live(state, old.id)
@@ -3515,8 +3661,11 @@ async fn restart(
     if queue {
         let _change = CHANGES.lock().await;
         let mut current = ticket_record(state, id).await?;
-        if current.stage != TicketStage::Running || current.session_id != ticket.session_id {
+        if current.stage != ticket.stage || current.session_id != ticket.session_id {
             return Err(ApiError::conflict("The ticket changed while restarting"));
+        }
+        if rework {
+            reopen_for_rework(&mut current);
         }
         current.stage = TicketStage::Queued;
         current.provider = provider;
@@ -3526,6 +3675,9 @@ async fn restart(
         current.codex_fast = codex_fast;
         current.stall = None;
         let queued = save_ticket(state, current).await?;
+        drop(_change);
+        drop(review_dispatch);
+        settling::stop_reviewer_session(state, &ticket, reviewer).await;
         crate::scheduler::wake();
         return Ok(queued);
     }
@@ -3551,8 +3703,36 @@ async fn restart(
     // (its session was removed, or its worktree was): the new worker starts in
     // a fresh worktree, so the earlier uncommitted changes are not there.
     let checkout_lost = reused.is_none() && ticket.isolated;
+    // Only a ticket sent back has a worker that reported ready; one that was
+    // queued on the way still tells by it.
+    let (handed_over, message_waits) = match ticket.session_id {
+        Some(session) => {
+            db(state, move |store| {
+                let ready =
+                    store.last_report_in_state(session, tendly_domain::ReportState::Ready)?;
+                let target = Ref::uuid(RefKind::Ticket, id);
+                let waits = store
+                    .pending_messages(Some(&target), 4096)?
+                    .iter()
+                    .any(|message| message.refs.source_ref == Ref::person());
+                Ok((ready.is_some(), waits))
+            })
+            .await?
+        }
+        None => (false, false),
+    };
+    let sent_back = if handed_over {
+        rework_brief(&ticket, message_waits)
+    } else {
+        String::new()
+    };
     let continuation = format!(
-        "\n\nYou take over this ticket from an earlier worker that stopped before it was done{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.",
+        "\n\nYou take over this ticket from an earlier worker that {}{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.{sent_back}",
+        if handed_over {
+            "handed it over as ready and has stopped since"
+        } else {
+            "stopped before it was done"
+        },
         reason
             .as_deref()
             .map(|reason| format!(" ({reason})"))
@@ -3624,7 +3804,7 @@ async fn restart(
             .await?;
             let _change = CHANGES.lock().await;
             let mut current = ticket_record(state, id).await?;
-            if current.stage != TicketStage::Running
+            if current.stage != ticket.stage
                 || current.session_id != from.0
                 || (by == "automatic" && current != ticket)
             {
@@ -3642,6 +3822,10 @@ async fn restart(
                 reason,
                 at: Utc::now(),
             });
+            if rework {
+                reopen_for_rework(&mut current);
+                current.stage = TicketStage::Running;
+            }
             current.session_id = Some(session);
             current.provider = provider;
             current.endpoint_id = Some(endpoint);
@@ -3650,6 +3834,10 @@ async fn restart(
             current.codex_fast = codex_fast;
             current.stall = None;
             save_ticket(state, current).await?;
+            drop(_change);
+            drop(review_dispatch);
+            drop(reservation);
+            settling::stop_reviewer_session(state, &ticket, reviewer).await;
             Ok(())
         },
     )

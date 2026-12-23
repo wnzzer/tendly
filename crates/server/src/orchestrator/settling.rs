@@ -87,8 +87,17 @@ pub(super) async fn stop_reviewer(state: &AppState, id: TicketId) {
     let Ok(ticket) = ticket_record(state, id).await else {
         return;
     };
-    let Some(reviewer) = crate::verifier::session_of(state, &ticket, AgentRole::Reviewer).await
-    else {
+    let reviewer = crate::verifier::session_of(state, &ticket, AgentRole::Reviewer).await;
+    stop_reviewer_session(state, &ticket, reviewer).await;
+}
+
+/// The same for a reviewer looked up before the ticket moved to another worker.
+pub(super) async fn stop_reviewer_session(
+    state: &AppState,
+    ticket: &Ticket,
+    reviewer: Option<SessionId>,
+) {
+    let Some(reviewer) = reviewer else {
         return;
     };
     if !crate::agent::live(state, reviewer) {
@@ -96,7 +105,7 @@ pub(super) async fn stop_reviewer(state: &AppState, id: TicketId) {
     }
     let _guard = state.operations.lock().await;
     if let Err(error) = crate::session_routes::stop_session_locked(state, reviewer).await {
-        tracing::warn!(session = %reviewer, ticket = %ticket.key, "could not stop the reviewer of a settled ticket: {}", error.message);
+        tracing::warn!(session = %reviewer, ticket = %ticket.key, "could not stop the reviewer of a ticket: {}", error.message);
     }
 }
 

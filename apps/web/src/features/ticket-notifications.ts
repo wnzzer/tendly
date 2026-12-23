@@ -1,5 +1,5 @@
 import { shallowRef, type InjectionKey, type Ref } from "vue";
-import { permissionKey, permissionTarget, type PermissionRequest } from "./chat-approvals";
+import { approvalCommand, permissionKey, permissionTarget, type PermissionRequest } from "./chat-approvals";
 import type { BrainSummary, ReportState, RequirementStatus, StallKind, TicketStage } from "./orchestrator";
 
 export interface TicketNoticeState {
@@ -193,7 +193,8 @@ export function ticketNoticeCopy(update: TicketUpdate, t: Translate) {
   const request = update.approval;
   const target = request && permissionTarget(request).replace(/\s+/g, " ").trim();
   const targetChars = Array.from(target ?? "");
-  const shortTarget = targetChars.length > 120 ? `${targetChars.slice(0, 119).join("")}…` : target;
+  const long = targetChars.length > 120;
+  const shortTarget = long ? `${targetChars.slice(0, 119).join("")}…` : target;
   return {
     title: t(title, {
       key: update.key ?? (request ? t("Super agent") : ""),
@@ -203,6 +204,8 @@ export function ticketNoticeCopy(update: TicketUpdate, t: Translate) {
     action: t(action),
     icon,
     tone,
+    /** Not all of what is to be allowed is in the title, so it is not allowed from here. */
+    clipped: !!request && (long || approvalCommand(request).clipped),
   };
 }
 
@@ -214,6 +217,7 @@ export function ticketBatchCopy(updates: readonly TicketUpdate[], t: Translate) 
     action: t("View"),
     icon: "clipboard",
     tone: updates.some(update => copy[update.kind].tone === "danger") ? "danger" : "wait",
+    clipped: false,
   };
 }
 
