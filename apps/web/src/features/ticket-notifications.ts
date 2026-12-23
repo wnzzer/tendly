@@ -147,6 +147,43 @@ export function newTicketUpdates(
   return ticketUpdatesOutsideBrain(after, watchedBrain).filter(update => previous.get(update.id) !== update.kind);
 }
 
+/**
+ * What became news since each super agent was last seen. One seen for the
+ * first time brings its whole history (every finished requirement), so only
+ * its pending approvals are news: the page may be ready before the first
+ * answer. One missing from an answer (archived, a short read) is remembered,
+ * so its history is not announced again when it comes back.
+ */
+export function createTicketUpdateTracker() {
+  const seen = new Map<string, TicketUpdate[]>();
+  let current: TicketUpdate[] = [];
+  return {
+    current: (): readonly TicketUpdate[] => current,
+    take(brains: readonly Snapshot[], watchedBrain?: string) {
+      current = ticketUpdates(brains);
+      const updates = newTicketUpdates([...seen.values()].flat(), current, watchedBrain).filter(
+        update => update.approval || seen.has(update.brainId),
+      );
+      // An approval still pending when its super agent comes back needs its toast again.
+      for (const [id, before] of seen)
+        seen.set(
+          id,
+          before.filter(update => !update.approval),
+        );
+      for (const { session } of brains)
+        seen.set(
+          session.id,
+          current.filter(update => update.brainId === session.id),
+        );
+      return updates;
+    },
+    reset() {
+      seen.clear();
+      current = [];
+    },
+  };
+}
+
 type Translate = (key: string, values?: Record<string, string | number>) => string;
 
 export function ticketNoticeCopy(update: TicketUpdate, t: Translate) {

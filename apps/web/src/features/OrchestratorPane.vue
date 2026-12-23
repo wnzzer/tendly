@@ -330,6 +330,7 @@ watch(
     ++refreshRevision;
     views.value = [];
     fullViews.value = {};
+    ticketDetailId.value = "";
     ticketTokens.value = {};
     void refresh();
   },
