@@ -4,7 +4,7 @@ import type { LayoutNode, LeafPaneKind, PaneNode, SplitDirection } from "@tendly
 import type { ProviderKind } from "@tendly/protocol";
 import { isPaneNode, normalizeRatio, snapRatio, SPLIT_GAP, type DockPosition } from "../layout/layout-engine";
 import { dockPosition, keyedRatio, keyedTab, splitGrid, tabsAround } from "../features/layout-node";
-import { paneDisplayTitle, paneString } from "../features/pane-context";
+import { paneDisplayTitle, paneString, paneMenuSessionId } from "../features/pane-context";
 import { useI18n } from "../i18n";
 import TabIcon from "../features/TabIcon.vue";
 import { shortcutHint } from "../features/palette-items";
@@ -111,8 +111,8 @@ async function openSessionActions(pane: PaneNode) {
 
 const sessionActions = inject(SESSION_ACTIONS, null);
 const menuSession = computed(() => {
-  const id = tabMenu.value?.pane.metadata?.session_id;
-  return typeof id === "string" ? sessionActions?.session(id) : undefined;
+  const id = paneMenuSessionId(tabMenu.value?.pane);
+  return id ? sessionActions?.session(id) : undefined;
 });
 const menuTabs = computed(() =>
   tabMenu.value ? tabsAround(tabs.value, tabMenu.value.pane.id) : { left: [], right: [], others: [] },
@@ -652,7 +652,7 @@ onBeforeUnmount(() => {
                tab activation during layout updates; removing its target in
                that frame causes Vue to patch a null vnode. -->
           <span
-            v-if="pane.metadata?.session_id || pane.metadata?.remote_session_id"
+            v-if="paneMenuSessionId(pane) || pane.metadata?.remote_session_id"
             class="dock-tab-session-actions"
             :id="`session-actions-${pane.id}`"
           />
@@ -694,11 +694,7 @@ onBeforeUnmount(() => {
             </button>
             <hr />
           </template>
-          <button
-            v-else-if="tabMenu.pane.metadata?.session_id"
-            role="menuitem"
-            @click="openSessionActions(tabMenu.pane)"
-          >
+          <button v-else-if="paneMenuSessionId(tabMenu.pane)" role="menuitem" @click="openSessionActions(tabMenu.pane)">
             <Icon name="more" :size="14" />{{ t("Session actions") }}
           </button>
           <MenuFlyout :label="t('Close tab')" icon="close" :width="180" @activate="closePanes([tabMenu!.pane])">

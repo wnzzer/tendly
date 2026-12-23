@@ -931,7 +931,9 @@ const batchLine = computed(() => {
 
 // The brain's conversation reads the ledger too: plans as tables, reports folded.
 const conversationOnly = ref(false);
+const restartSlot = ref<HTMLElement>();
 provide(ORCHESTRATOR_CHAT, {
+  restartSlot,
   views,
   focusedRequirement: detailId,
   workspaceLabel,
@@ -1465,6 +1467,8 @@ async function setUp() {
           </button>
           <span v-else class="orch-calm">{{ t("Nothing waits for you") }}</span>
           <span class="orch-spacer" />
+          <!-- The brain's conversation puts its restart here (SessionRestartEntry). -->
+          <div ref="restartSlot" class="orch-restart" />
           <button
             v-if="!drawerOpen && !narrow"
             type="button"

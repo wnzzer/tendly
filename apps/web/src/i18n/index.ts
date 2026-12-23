@@ -3590,11 +3590,21 @@ export const zhCN: Readonly<Record<string, string>> = {
   client: "客户端",
   "({source})": "（{source}）",
   // Restarting a session on its endpoint's current settings (session-restart.ts).
-  "Restart (apply latest endpoint settings)": "重启（套用最新端点配置）",
-  "Restart after this turn (apply latest endpoint settings)": "本轮结束后重启（套用最新端点配置）",
-  "Restart now (interrupts this turn)": "立即重启（打断当前轮）",
-  "Ends the client and starts it again on the endpoint's current settings; the conversation continues":
-    "结束客户端进程，再按端点当前配置重新拉起；对话历史接续",
+  "Restart now (interrupts this reply)": "立即重启（会打断当前回复）",
+  "Applies the latest endpoint settings; the conversation continues": "会套用最新端点配置，对话会继续",
+  "Waiting to restart": "等待重启",
+  "A restart is not available right now": "现在无法重启",
+  // Why the server will not restart a session (conversations/restart.rs).
+  "Only chat sessions can be restarted; end this terminal session and start it again":
+    "只有对话会话可以重启；请结束这个终端会话后重新启动",
+  "End the session's native terminal before restarting it": "请先结束该会话的原生终端，再重启",
+  "The client has not named its native session for this conversation, so a restarted client could not continue it":
+    "客户端还没有给出这段对话的原生会话标识，重启后的客户端无法接着对话",
+  "This session's endpoint no longer exists; switch it to another endpoint instead":
+    "这个会话的端点已经不存在，请改为切换到其他端点",
+  "This session's endpoint is now for another client": "这个会话的端点现在属于另一个客户端",
+  "The endpoint now uses another client configuration, where this conversation cannot be resumed; switch the session's endpoint instead, which starts a new conversation":
+    "端点现在使用另一套客户端配置，无法在那里续接这段对话；请改为切换会话端点（会开始新对话）",
   "Endpoint settings changed; they take effect after a restart": "端点配置已变更，重启后生效",
   "Restart after this turn": "本轮结束后重启",
   "Restarts on the latest endpoint settings when this turn ends": "本轮结束后将按最新端点配置重启",

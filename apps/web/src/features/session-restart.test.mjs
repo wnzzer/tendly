@@ -66,9 +66,8 @@ test("every change and every restart string has Chinese copy", () => {
   ]);
   for (const label of Object.values(RESTART_CHANGE_LABELS)) assert.ok(zhCN[label], label);
   for (const key of [
-    "Restart (apply latest endpoint settings)",
-    "Restart after this turn (apply latest endpoint settings)",
-    "Restart now (interrupts this turn)",
+    "Restart now (interrupts this reply)",
+    "Applies the latest endpoint settings; the conversation continues",
     "Endpoint settings changed; they take effect after a restart",
     "Restart after this turn",
     "Restart",

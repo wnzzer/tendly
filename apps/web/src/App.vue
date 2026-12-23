@@ -104,6 +104,7 @@ import {
   changesPane,
   sessionPane,
   orchestratorPane,
+  paneMenuSessionId,
   withoutRequirementNotice,
   ORCHESTRATOR_PANE_ID,
   renameSessionPanes,
@@ -1885,7 +1886,7 @@ onUnmounted(() => {
         <Icon name="chevron" :size="14" class="mobile-title-chevron" />
       </button>
       <span
-        v-if="mobile && focusedPane?.metadata?.session_id"
+        v-if="mobile && focusedPane && paneMenuSessionId(focusedPane)"
         v-show="!page"
         class="mobile-session-actions"
         :id="`session-actions-${focusedPane.id}`"

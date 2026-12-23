@@ -94,6 +94,7 @@ import {
   restartOffered,
   type RestartStatus,
 } from "./session-restart";
+import SessionRestartEntry from "./SessionRestartEntry.vue";
 import { useMobile } from "./mobile";
 import { describeModel, resolvedDefaultName } from "./model-description";
 import ContextRing from "./ContextRing.vue";
@@ -228,6 +229,8 @@ const terminalReopenAvailable = computed(
 const terminalReopenOffered = computed(
   () =>
     !isPreview.value &&
+    // The super agent's conversation stays with its tools, not in a terminal.
+    !orchestrator &&
     mode.value === "structured" &&
     capabilities.sessionTerminalEscape === true &&
     props.session.provider !== "terminal",
@@ -2870,7 +2873,10 @@ function keydown(event: KeyboardEvent) {
               </button></slot
             >
           </div>
-          <hr v-if="legacyAvailable || terminalReopenOffered || capabilities.agentTools" class="chat-menu-divider" />
+          <hr
+            v-if="legacyAvailable || terminalReopenOffered || (capabilities.agentTools && !orchestrator)"
+            class="chat-menu-divider"
+          />
           <button
             v-if="legacyAvailable"
             @click="
@@ -2895,38 +2901,39 @@ function keydown(event: KeyboardEvent) {
             "
           >
             <Icon name="terminal" :size="14" />{{ t("Open this session in a terminal") }}</button
-          ><AgentToolsSwitch v-if="capabilities.agentTools" :session-id="session.id" />
-          <hr v-if="running || restartOffered(restartStatus)" class="chat-menu-divider" />
+          ><AgentToolsSwitch v-if="capabilities.agentTools && !orchestrator" :session-id="session.id" />
+          <hr v-if="(running && !orchestrator) || restartOffered(restartStatus)" class="chat-menu-divider" />
           <button
             v-if="restartOffered(restartStatus)"
             class="chat-restart-button"
             :disabled="actionBusy"
-            :title="
-              t('Ends the client and starts it again on the endpoint\'s current settings; the conversation continues')
-            "
+            :title="t('Applies the latest endpoint settings; the conversation continues')"
             @click="restartSession(false)"
           >
-            <Icon name="refresh" :size="14" />{{
-              t(
-                restartBusy
-                  ? "Restart after this turn (apply latest endpoint settings)"
-                  : "Restart (apply latest endpoint settings)",
-              )
-            }}</button
+            <Icon name="refresh" :size="14" />{{ t(restartBusy ? "Restart after this turn" : "Restart") }}</button
           ><button
             v-if="restartOffered(restartStatus) && restartBusy"
             class="chat-restart-now-button"
             :disabled="actionBusy"
             @click="restartSession(true)"
           >
-            <Icon name="refresh" :size="14" />{{ t("Restart now (interrupts this turn)") }}
+            <Icon name="refresh" :size="14" />{{ t("Restart now (interrupts this reply)") }}
           </button>
-          <button v-if="running" class="chat-end-button" :disabled="actionBusy" @click="requestEnd">
+          <button v-if="running && !orchestrator" class="chat-end-button" :disabled="actionBusy" @click="requestEnd">
             <Icon name="stop" :size="14" />{{ t("End session…") }}
           </button>
         </nav>
       </details></Teleport
     >
+    <Teleport v-if="!isPreview && orchestrator?.restartSlot?.value" :to="orchestrator.restartSlot.value">
+      <SessionRestartEntry
+        :status="restartStatus"
+        :busy="restartBusy"
+        :working="actionBusy"
+        @restart="restartSession"
+        @cancel="cancelPendingRestart"
+      />
+    </Teleport>
     <div v-if="!supported" class="chat-notice">
       {{ t("Structured conversation requires an updated backend. Your native session is unchanged.")
       }}<button v-if="legacyAvailable" class="chat-link" @click="emit('legacy')">
@@ -2946,7 +2953,12 @@ function keydown(event: KeyboardEvent) {
         {{ t(restartBusy ? "Restart after this turn" : "Restart") }}
       </button>
     </div>
-    <div v-else-if="restartBannerKind === 'pending'" class="chat-notice chat-restart-notice" role="status">
+    <!-- In the super agent's pane the top line says it and cancels it. -->
+    <div
+      v-else-if="restartBannerKind === 'pending' && !orchestrator"
+      class="chat-notice chat-restart-notice"
+      role="status"
+    >
       {{ t("Restarts on the latest endpoint settings when this turn ends")
       }}<button class="chat-link" :disabled="actionBusy" @click="cancelPendingRestart">
         {{ t("Cancel restart") }}

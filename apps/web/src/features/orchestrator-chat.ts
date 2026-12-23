@@ -163,6 +163,8 @@ export function plannedRequirement(tool: { name: string; text?: string; status?:
 
 /** What the super agent's pane offers the brain's conversation inside it. */
 export interface OrchestratorChat {
+  /** Where the top line of the super agent's pane takes the brain's restart entry. */
+  restartSlot?: Ref<HTMLElement | undefined>;
   views: Ref<RequirementView[]>;
   focusedRequirement?: Ref<string | undefined>;
   workspaceLabel: (id: string) => string;

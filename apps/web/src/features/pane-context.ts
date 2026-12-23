@@ -125,6 +125,11 @@ export function withoutDiscardedPanes(root: LayoutNode, sessions: readonly Sessi
   for (const pane of gone) root = closePane(root, pane.id);
   return root;
 }
+/** The session a pane's "⋯" session menu acts on: the super agent's pane names its brain apart. */
+export function paneMenuSessionId(pane: PaneNode | undefined): string | undefined {
+  if (!pane) return undefined;
+  return paneString(pane, pane.kind === "orchestrator" ? "brain_session_id" : "session_id");
+}
 /**
  * A brain's conversation lives in the super agent's pane: a plain session tab
  * on it, left from before or opened elsewhere, is closed, since the pane
