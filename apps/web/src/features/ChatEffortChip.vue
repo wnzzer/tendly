@@ -86,7 +86,9 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
     :active="!!live"
     :disabled="!configurable"
     :title="
-      configurable ? t('Thinking depth') : t('Wait for the current turn and approvals to finish before changing this.')
+      configurable
+        ? `${t('Thinking depth')} · ${effortSetting}`
+        : t('Wait for the current turn and approvals to finish before changing this.')
     "
     ><template #mark><Icon :name="effortVivid ? 'spark' : 'gauge'" :size="12" /></template>
     <div class="chat-effort-body">
@@ -133,7 +135,6 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   opacity: 0.5;
 }
 .chat-pane button:focus-visible,
-.chat-pane summary:focus-visible,
 .chat-pane select:focus-visible,
 .chat-pane input:focus-visible,
 .chat-pane textarea:focus-visible {

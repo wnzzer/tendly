@@ -314,6 +314,11 @@ onBeforeUnmount(() => {
   background: var(--fill);
   color: var(--ink);
 }
+/* Inside its edge: the composer's row clips what is drawn outside a chip. */
+.chip-menu > summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
 .chip-menu[open] > summary {
   background: var(--fill-hover);
   color: var(--ink);

@@ -181,7 +181,6 @@ function pickCustomModel() {
   opacity: 0.5;
 }
 .chat-pane button:focus-visible,
-.chat-pane summary:focus-visible,
 .chat-pane select:focus-visible,
 .chat-pane input:focus-visible,
 .chat-pane textarea:focus-visible {

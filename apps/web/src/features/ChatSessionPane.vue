@@ -6688,6 +6688,36 @@ function keydown(event: KeyboardEvent) {
 .chat-chip-strip > * {
   flex: none;
 }
+/* Names give up room before the row scrolls: a shortened name still says which
+   it is, while a control cut off at the edge says nothing. */
+.chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-endpoint, .chat-model, .chat-branch, .brain-target) {
+  flex: 0 1 auto;
+  min-width: 72px;
+}
+/* A model's ID is the longest and reads from its start, so it gives way first,
+   and the others only once it has nothing left to give: with a smaller factor
+   they lose a fraction of a pixel, which is enough to cut a name short. */
+.chat-composer:not(.is-phone) .chat-chip-strip > .chat-model {
+  flex-shrink: 1000000;
+}
+/* With little room the depth is its mark alone; its title says the level. */
+@container (max-width:640px) {
+  .chat-composer:not(.is-phone) .chat-chip-strip:has(> :nth-child(4)) > .chat-effort :deep(.chip-menu-label) {
+    display: none;
+  }
+}
+@container (max-width:420px) {
+  .chat-composer:not(.is-phone) .chat-chip-strip > .chat-effort :deep(.chip-menu-label),
+  .chat-composer:not(.is-phone) .chat-chip-strip :deep(.chip-menu-caret) {
+    display: none;
+  }
+  .chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-endpoint, .chat-model, .chat-branch, .brain-target) {
+    min-width: 56px;
+  }
+  .chat-composer:not(.is-phone) .chat-chip-strip > :is(.chat-branch, .brain-target) {
+    min-width: 62px;
+  }
+}
 @container (max-width:480px) {
   .chat-chip-strip > * {
     max-width: 150px !important;
