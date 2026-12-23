@@ -955,7 +955,8 @@ fn live(ticket: &Ticket) -> bool {
 /// How far a requirement is, from its tickets and conditions.
 pub fn progress(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     let counted: Vec<&Ticket> = tickets.iter().filter(|t| live(t)).collect();
-    let mut stages: HashMap<&'static str, usize> = HashMap::new();
+    // Ordered: the page tells an unchanged view by its JSON text.
+    let mut stages: BTreeMap<&'static str, usize> = BTreeMap::new();
     for ticket in &counted {
         let name = match ticket.stage {
             TicketStage::Draft => "draft",

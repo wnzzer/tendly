@@ -662,6 +662,53 @@ async fn the_brief_list_cuts_long_text_and_skips_finished_lookups() {
     assert!(page["tickets"][0].get("fallback_options").is_some());
 }
 
+/// The panel keeps what it has drawn when a poll's text is the same, so an
+/// unchanged requirement must be written the same way every time.
+#[tokio::test]
+async fn the_brief_list_writes_an_unchanged_requirement_the_same_way() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (brain, token) = brain_with_token(&f).await;
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan", "title": "Mixed",
+                "tickets": (0..5).map(|n| ticket(&f, &format!("T{n}"), &[], "external")).collect::<Vec<_>>(),
+            }),
+        )
+        .await,
+    );
+    for (index, stage) in [
+        TicketStage::Review,
+        TicketStage::Delivered,
+        TicketStage::Running,
+        TicketStage::Queued,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set_stage(&f, &planned["tickets"][index]["id"], stage);
+    }
+    let path = format!(
+        "/api/orchestrator/requirements?brain_session_id={}&brief=true",
+        brain.id
+    );
+    let (_, first) = call(f.app(), "GET", &path, Value::Null).await;
+    let stages: Vec<&String> = first["requirements"][0]["progress"]["stages"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(
+        stages,
+        ["delivered", "draft", "queued", "review", "running"]
+    );
+    let (_, second) = call(f.app(), "GET", &path, Value::Null).await;
+    assert_eq!(first.to_string(), second.to_string());
+}
+
 pub(super) fn git(repo: &std::path::Path, args: &[&str]) {
     assert!(
         Command::new("git")
