@@ -171,11 +171,24 @@ const activeSessions = computed(() =>
 const sessionProviders = computed(() =>
   Object.fromEntries(sessions.value.map(session => [session.id, session.provider])),
 );
-const panels = readPanelVisibility(browserStorage(), { sidebar: true, explorer: window.innerWidth > 1100 });
+const panels = readPanelVisibility(browserStorage(), {
+  sidebar: true,
+  explorer: window.innerWidth > 1100,
+  brainExplorer: false,
+});
 const explorerWorkspaceId = ref(""),
   explorerCheckout = ref<string | null>(null),
   explorerPinned = ref(false),
-  explorerOpen = ref(panels.explorer);
+  canvasExplorerOpen = ref(panels.explorer),
+  brainExplorerOpen = ref(panels.brainExplorer);
+/** Whether the file panel is open where the focus is: a super agent keeps its own answer (`PanelVisibility`). */
+const explorerOpen = computed({
+  get: () => (focusedPane.value?.kind === "orchestrator" ? brainExplorerOpen.value : canvasExplorerOpen.value),
+  set: open => {
+    if (focusedPane.value?.kind === "orchestrator") brainExplorerOpen.value = open;
+    else canvasExplorerOpen.value = open;
+  },
+});
 const sidebarExpanded = ref(panels.sidebar),
   sidebarRail = ref(sidebarIsRail(window.innerWidth));
 /** A drawer-width viewport ignores the stored collapse without overwriting it. */
@@ -772,11 +785,15 @@ function sessionEnvironmentSaved(session: Session) {
   environmentSessionId.value = undefined;
   // Updating metadata is not an open gesture: never requestOpen or start here.
 }
+/** As an overlay the panel covers what was just opened, wherever the focus went. */
+function closeExplorers() {
+  canvasExplorerOpen.value = brainExplorerOpen.value = false;
+}
 /** `checkout`: the worktree the file is in; without it, the workspace directory. */
 function openFile(id: string, file: FileEntry | string, checkout: string | null = null) {
   if (!workspaces.value.some(workspace => workspace.id === id)) return;
   canvas.value?.openPane(filePane(id, typeof file === "string" ? file : file.path, checkout));
-  if (window.innerWidth <= 1100) explorerOpen.value = false;
+  if (window.innerWidth <= 1100) closeExplorers();
 }
 /** A file or folder renamed from the explorer: open panes on it, or inside it, show it under its new name, drafts and all. */
 function fileMoved(id: string, checkout: string | null, from: string, to: string) {
@@ -1726,7 +1743,7 @@ async function bootstrap() {
 function adaptDrawers() {
   const desktop = window.innerWidth > 1100;
   if (wasDesktop && !desktop) {
-    explorerOpen.value = false;
+    closeExplorers();
     sidebarOpen.value = false;
   }
   wasDesktop = desktop;
@@ -1741,7 +1758,9 @@ function toggleSidebar() {
 }
 // Persist wherever the panels change, including opening the explorer by
 // revealing a file, so the shell reopens the way the user left it.
-watch([sidebarExpanded, explorerOpen], ([sidebar, explorer]) => writePanelVisibility(storage, { sidebar, explorer }));
+watch([sidebarExpanded, canvasExplorerOpen, brainExplorerOpen], ([sidebar, explorer, brainExplorer]) =>
+  writePanelVisibility(storage, { sidebar, explorer, brainExplorer }),
+);
 function beforeUnload(event: BeforeUnloadEvent) {
   if (
     hasUnsavedWork({

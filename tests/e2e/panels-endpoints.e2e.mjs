@@ -1,7 +1,8 @@
-// What opens by itself: the endpoints page on the first endpoint.
+// What opens by itself: the endpoints page on the first endpoint, and the file
+// panel beside a session but not beside a super agent, unless it was opened there.
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openBrowser, startGateway } from './harness.mjs';
+import { openBrowser, paneFor, row, seed, setLayout, startGateway, until } from './harness.mjs';
 
 let gateway, browser;
 before(async () => { gateway = await startGateway(); browser = await openBrowser(gateway); });
@@ -38,5 +39,33 @@ test('a reload of the endpoints page opens the first endpoint, but never over a 
   await page.locator('.profile-card').first().waitFor();
   assert.equal(await name.inputValue(), '写到一半');
   assert.equal(await title.innerText(), '创建配置');
+  assert.equal(browser.errors.join('\n'), '');
+});
+
+test('the file panel stays closed beside a super agent until it is opened there, and is remembered apart', async () => {
+  const { sessions: [shell] } = await seed(browser.api, gateway, ['terminal']);
+  const profile = await endpoint('大脑端点');
+  const brain = await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
+  await setLayout(browser.api, row(
+    { type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } },
+    paneFor('shell', shell),
+  ));
+  const page = await browser.newPage();
+  // The fixture endpoint has no model catalog to ask.
+  await page.route('**/api/endpoint-profiles/*/models', route => route.fulfill({ json: { models: [] } }));
+  const panel = page.locator('.explorer-panel'), toggle = page.locator('.topbar button[aria-pressed]').last();
+  const shown = async (expected, what) => until(async () => (await panel.count() > 0) === expected, 5000, what);
+  const focus = id => page.locator(`[data-pane-tab-id="${id}"]`).click();
+  await page.goto(gateway.base);
+  await focus('brain'); await shown(false, 'closed beside the super agent');
+
+  await focus('shell'); await shown(true, 'open beside a session');
+  await focus('brain'); await shown(false, 'closed again');
+  await toggle.click(); await shown(true, 'opened by hand');
+  await focus('shell'); await toggle.click(); await shown(false, 'closed beside the session');
+  await focus('brain'); await shown(true, 'still open beside the super agent');
+  await page.reload();
+  await focus('brain'); await shown(true, 'remembered over a reload');
+  await focus('shell'); await shown(false, 'and so is the other');
   assert.equal(browser.errors.join('\n'), '');
 });
