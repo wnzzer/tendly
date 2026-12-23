@@ -266,7 +266,7 @@ let refreshRevision = 0;
 const TOKENS_EVERY = 12_000;
 let tokensAt = 0;
 let tokensRevision = 0;
-const ticketTokens = ref<Record<string, TicketTokens>>({});
+const ticketTokens = shallowRef<Record<string, TicketTokens>>({});
 /** The request (by `refreshRevision`) whose requirement list came last; older and other brains' never land. */
 const listedRevision = ref(0);
 async function refresh() {

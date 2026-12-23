@@ -55,6 +55,18 @@ export function replaceSession(list: readonly Session[], updated: Session): Sess
   return list.map(item => (item.id === updated.id ? updated : item));
 }
 
+/** Whether what a discard prompt asks about is gone: its session's record, or the pane it was asked for. */
+export function promptOutlived(
+  prompt: { paneId: string; session: Session },
+  sessions: readonly Session[],
+  layout: LayoutDocument,
+): boolean {
+  return (
+    !sessions.some(item => item.id === prompt.session.id) ||
+    !flattenPanes(layout.root).some(pane => pane.id === prompt.paneId)
+  );
+}
+
 export interface SessionChangesOptions {
   sessions: Ref<Session[]>;
   layout: Ref<LayoutDocument>;
@@ -78,18 +90,13 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
     discarding = new Set<string>();
   // A prompt outlives neither its pane nor its record: a poll that already removed
   // the session, or a pane closed elsewhere, must not leave a stale question.
+  // Without a prompt nothing is read: the list has a session for every ticket and
+  // is replaced by every poll, too much to walk for a question seldom asked.
   watch(
-    [sessions, layout],
-    () => {
-      const prompt = discardPrompt.value;
-      if (
-        prompt &&
-        (!sessions.value.some(item => item.id === prompt.session.id) ||
-          !flattenPanes(layout.value.root).some(pane => pane.id === prompt.paneId))
-      )
-        discardPrompt.value = undefined;
+    () => !!discardPrompt.value && promptOutlived(discardPrompt.value, sessions.value, layout.value),
+    outlived => {
+      if (outlived) discardPrompt.value = undefined;
     },
-    { deep: true },
   );
   /** What just happened, as a toast that goes away by itself; `sessionNotice` keeps the last one for the record. */
   function notice(message: string, values?: Record<string, number>, action?: ToastAction) {

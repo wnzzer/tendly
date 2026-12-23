@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
-import { isBrain } from "./orchestrator";
+import { brainsPending, isBrain } from "./orchestrator";
 import SuperAgentNav from "./SuperAgentNav.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ComponentPublicInstance } from "vue";
@@ -103,10 +103,12 @@ const persistenceKey = computed(() =>
 /** The super agent's own sessions, listed under it rather than here; the focused one stays findable. */
 const superAgentHidden = ref<Set<string>>(new Set());
 const listedSessions = computed(() =>
-  props.sessions.filter(
-    session =>
-      !isBrain(session.id) && (!superAgentHidden.value.has(session.id) || session.id === props.selectedSessionId),
-  ),
+  brainsPending.value
+    ? []
+    : props.sessions.filter(
+        session =>
+          !isBrain(session.id) && (!superAgentHidden.value.has(session.id) || session.id === props.selectedSessionId),
+      ),
 );
 const groups = computed(() =>
   groupWorkspaces(props.workspaces, listedSessions.value, {
@@ -573,7 +575,7 @@ defineExpose({ revealSession });
               @keep="keepSession"
             />
           </template>
-          <li v-if="!group.sessions.length" class="workspace-group-empty">
+          <li v-if="!group.sessions.length && !brainsPending" class="workspace-group-empty">
             <p>{{ t("No sessions in this workspace.") }}</p>
             <button class="text-button" @click="quick(group.workspace.id, quickProvider)">
               <Icon name="plus" :size="12" />{{ t("New {provider} session", { provider: quickLabel }) }}
