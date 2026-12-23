@@ -1318,6 +1318,16 @@ async fn a_conversation_is_searched_through_its_whole_history() {
         Value::Null,
     )
     .await;
+    // The calls are searched only when asked for.
+    assert_eq!(limited["hits"], json!([]));
+    let (_, limited) = call(
+        fixture.app(),
+        "GET",
+        &format!("/api/sessions/{id}/conversation/search?q=hay&limit=5&tools=true"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(limited["hits"][0]["count"], 1);
     assert_eq!(limited["hits"].as_array().unwrap().len(), 5);
     assert_eq!(limited["more"], true);
     let long = "x".repeat(201);

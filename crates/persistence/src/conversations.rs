@@ -103,8 +103,8 @@ pub struct ConversationPage {
     /// start was trimmed away.
     pub truncated: bool,
 }
-/// One place a search found: the event, what it belongs to, and the words
-/// around the match.
+/// One message or call a search found, how often the words show in it, and
+/// the words around the first of them.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub seq: u64,
@@ -112,6 +112,8 @@ pub struct SearchHit {
     pub kind: String,
     /// The message's or the call's id: the row it is shown in.
     pub id: String,
+    /// How many times it shows the words, once its Markdown is laid out.
+    pub count: usize,
     pub snippet: String,
 }
 
@@ -137,6 +139,97 @@ fn like_pattern(query: &str) -> String {
         })
         .collect();
     format!("%{escaped}%")
+}
+
+/// A message as the page shows it (markdown-model.ts): without the marks around
+/// code and emphasis, link targets, and what opens a line, so words are found
+/// across `code` and **bold**, and an address nobody sees is not a match. Close
+/// rather than exact: the page counts again what it shows when it gets there.
+fn shown_text(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut fenced = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") && !trimmed[3..].contains('`') {
+            fenced = !fenced;
+        } else if fenced {
+            shown.push_str(line);
+        } else {
+            let table = trimmed.starts_with('|');
+            let body = trimmed
+                .strip_prefix('>')
+                .or_else(|| {
+                    ["- ", "* ", "+ "]
+                        .iter()
+                        .find_map(|m| trimmed.strip_prefix(m))
+                })
+                .unwrap_or_else(|| match trimmed.trim_start_matches('#') {
+                    rest if rest.starts_with(' ') => rest,
+                    _ => trimmed,
+                });
+            push_inline(&mut shown, body, table);
+        }
+        shown.push('\n');
+    }
+    shown
+}
+/// One line's words without the marks around them.
+fn push_inline(shown: &mut String, line: &str, table: bool) {
+    /// What sits between `open` and the next `close`, if it is not empty, and what follows.
+    fn between<'a>(rest: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a str)> {
+        let (inner, after) = rest.strip_prefix(open)?.split_once(close)?;
+        (!inner.is_empty()).then_some((inner, after))
+    }
+    let mut rest = line;
+    while let Some(next) = rest.chars().next() {
+        let marked = match next {
+            '`' => between(rest, "`", "`"),
+            '*' => between(rest, "**", "**")
+                .or_else(|| between(rest, "*", "*"))
+                .filter(|(inner, _)| !inner.contains('*')),
+            '[' | '!' => between(rest.strip_prefix('!').unwrap_or(rest), "[", "]").and_then(
+                |(label, after)| {
+                    let (target, after) = between(after, "(", ")")?;
+                    (!target.contains(char::is_whitespace)).then_some((label, after))
+                },
+            ),
+            _ => None,
+        };
+        if let Some((inner, after)) = marked {
+            shown.push_str(inner);
+            rest = after;
+        } else {
+            // Words do not run from one cell into the next.
+            shown.push(if table && next == '|' { '\n' } else { next });
+            rest = &rest[next.len_utf8()..];
+        }
+    }
+}
+/// What a call's card says it does, from its input, as the page words it
+/// (toolLabel in chat-model.ts): it stays when the result replaces the input.
+fn tool_label(input: &str) -> Option<String> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    let text = |key: &str| {
+        let text = input[key].as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let file = |path: String| {
+        let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        parts[parts.len().saturating_sub(2)..].join("/")
+    };
+    let path = text("file_path")
+        .or_else(|| text("notebook_path"))
+        .or_else(|| text("path"));
+    let label = match (text("description").or_else(|| text("command")), path) {
+        (Some(words), _) => words,
+        (None, path) => match (text("pattern"), path) {
+            (Some(pattern), Some(path)) => format!("{pattern} · {}", file(path)),
+            (Some(pattern), None) => pattern,
+            (None, Some(path)) => file(path),
+            (None, None) => text("query").or_else(|| text("url"))?,
+        },
+    };
+    Some(label.lines().next()?.chars().take(79).collect())
 }
 
 /// The match with a little on either side, on one line, cut on characters.
@@ -552,62 +645,187 @@ impl Store {
             truncated,
         })
     }
-    /// Where `query` appears in the whole history -- what was said, and the
-    /// calls made and what they answered -- newest first, once per message or
-    /// call, at most `limit`. Streamed pieces are not searched: the finished
-    /// message holds the same words. The query is matched as written, not as
-    /// a pattern, and without regard to case for Latin letters.
+    /// Where `query` appears in the whole history, newest first, one hit per
+    /// message or call with how often it shows there, at most `limit`: what was
+    /// said, and with `tools` the calls made and what they answered. The query
+    /// is matched as written, not as a pattern, without regard to case, against
+    /// what the page shows: a message without its Markdown marks, a call's
+    /// latest text rather than the input that text replaced.
+    ///
+    /// The rows are read a batch at a time and matched between batches, so a
+    /// long history never keeps the connection from everyone else.
     pub fn search_conversation(
         &self,
         id: SessionId,
         query: &str,
+        tools: bool,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        let query = query.trim();
-        if query.is_empty() || limit == 0 {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let pattern = like_pattern(query);
-        let conn = self.connection.lock().expect("sqlite lock");
-        let mut stmt = conn.prepare(
-            "SELECT seq,event_json FROM conversation_events WHERE session_id=?1 \
-             AND json_extract(event_json,'$.type') IN ('message','tool') \
-             AND coalesce(json_extract(event_json,'$.delta'),0)=0 \
-             AND (json_extract(event_json,'$.text') LIKE ?2 ESCAPE '\\' \
-               OR json_extract(event_json,'$.activity') LIKE ?2 ESCAPE '\\' \
-               OR json_extract(event_json,'$.name') LIKE ?2 ESCAPE '\\') \
-             ORDER BY seq DESC",
-        )?;
-        let mut rows = stmt.query(params![id.to_string(), pattern])?;
-        let mut seen = std::collections::HashSet::new();
+        let mut hits = self.search_messages(id, query, &needle, limit)?;
+        if tools {
+            hits.extend(self.search_tools(id, query, &needle)?);
+            hits.sort_by_key(|hit| std::cmp::Reverse(hit.seq));
+            hits.truncate(limit);
+        }
+        Ok(hits)
+    }
+    fn search_messages(
+        &self,
+        id: SessionId,
+        query: &str,
+        needle: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        const BATCH: usize = 500;
         let mut hits = Vec::new();
-        while let Some(row) = rows.next()? {
-            let seq: u64 = row.get(0)?;
-            let event: Value =
-                serde_json::from_str(&row.get::<_, String>(1)?).map_err(conversion_error)?;
-            let (Some(kind), Some(owner)) = (event["type"].as_str(), event["id"].as_str()) else {
-                continue;
+        let mut seen = std::collections::HashSet::new();
+        let mut before = i64::MAX;
+        loop {
+            let rows: Vec<(i64, String, Option<String>)> = {
+                let conn = self.connection.lock().expect("sqlite lock");
+                let mut stmt = conn.prepare_cached(
+                    "SELECT t.seq,t.text,json_extract(e.event_json,'$.id') FROM conversation_text t \
+                     JOIN conversation_events e ON e.session_id=t.session_id AND e.seq=t.seq \
+                     WHERE t.session_id=?1 AND t.seq<?2 ORDER BY t.seq DESC LIMIT ?3",
+                )?;
+                stmt.query_map(params![id.to_string(), before, BATCH as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<_>>()?
             };
-            if !seen.insert((kind.to_owned(), owner.to_owned())) {
-                continue;
+            let last = rows.len() < BATCH;
+            for (seq, text, owner) in rows {
+                before = seq;
+                // A message said again under its id shows only what it said last.
+                let Some(owner) = owner.filter(|owner| seen.insert(owner.clone())) else {
+                    continue;
+                };
+                let shown = shown_text(&text);
+                let count = shown.to_lowercase().matches(needle).count();
+                if count == 0 {
+                    continue;
+                }
+                hits.push(SearchHit {
+                    seq: seq as u64,
+                    kind: "message".into(),
+                    id: owner,
+                    count,
+                    snippet: snippet_of(&shown, query),
+                });
+                if hits.len() >= limit {
+                    return Ok(hits);
+                }
             }
-            let lowered = query.to_lowercase();
-            let text = ["text", "activity", "name"]
-                .iter()
-                .filter_map(|field| event[*field].as_str())
-                .find(|text| text.to_lowercase().contains(&lowered))
-                .unwrap_or_default();
-            hits.push(SearchHit {
-                seq,
-                kind: kind.to_owned(),
-                id: owner.to_owned(),
-                snippet: snippet_of(text, query),
-            });
-            if hits.len() >= limit {
+            if last {
+                return Ok(hits);
+            }
+        }
+    }
+    /// The calls whose card shows the words. Each is placed at its first
+    /// event, where its card is.
+    fn search_tools(&self, id: SessionId, query: &str, needle: &str) -> Result<Vec<SearchHit>> {
+        const BATCH: u64 = 1000;
+        #[derive(Default)]
+        struct Card {
+            seq: u64,
+            named: usize,
+            labelled: Option<usize>,
+            activity: usize,
+            text: usize,
+            snippet: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Event<'a> {
+            #[serde(borrow)]
+            id: std::borrow::Cow<'a, str>,
+            #[serde(borrow, default)]
+            name: std::borrow::Cow<'a, str>,
+            #[serde(borrow, default)]
+            status: std::borrow::Cow<'a, str>,
+            #[serde(borrow, default)]
+            text: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default)]
+            activity: Option<std::borrow::Cow<'a, str>>,
+        }
+        let count = |text: &str| text.to_lowercase().matches(needle).count();
+        let mut cards: std::collections::HashMap<String, Card> = std::collections::HashMap::new();
+        let mut after = 0;
+        loop {
+            // By place, not by row count: finding the calls reads every row between.
+            let (rows, end): (Vec<(u64, String)>, Option<u64>) = {
+                let conn = self.connection.lock().expect("sqlite lock");
+                let mut stmt = conn.prepare_cached(
+                    "SELECT seq,event_json FROM conversation_events \
+                     WHERE session_id=?1 AND seq>?2 AND seq<=?3 \
+                     AND instr(event_json,'\"type\":\"tool\"')>0 ORDER BY seq",
+                )?;
+                let rows = stmt
+                    .query_map(
+                        params![id.to_string(), after as i64, (after + BATCH) as i64],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?
+                    .collect::<Result<_>>()?;
+                let end = conn
+                    .prepare_cached("SELECT max(seq) FROM conversation_events WHERE session_id=?1")?
+                    .query_row([id.to_string()], |r| r.get(0))?;
+                (rows, end)
+            };
+            for (seq, json) in rows {
+                // A message quoting such JSON is not a call: it has no name.
+                let Ok(event) = serde_json::from_str::<Event>(&json) else {
+                    continue;
+                };
+                if event.name.is_empty() {
+                    continue;
+                }
+                let card = match cards.get_mut(event.id.as_ref()) {
+                    Some(card) => card,
+                    None => cards.entry(event.id.to_string()).or_insert(Card {
+                        seq,
+                        ..Card::default()
+                    }),
+                };
+                let mut found = |text: &str| {
+                    let count = count(text);
+                    if count > 0 {
+                        card.snippet = Some(snippet_of(text, query));
+                    }
+                    count
+                };
+                card.named = found(&event.name);
+                if let Some(activity) = &event.activity {
+                    card.activity += found(activity);
+                }
+                if let Some(text) = &event.text {
+                    card.text = found(text);
+                    if card.labelled.is_none() && event.status == "running" {
+                        card.labelled = tool_label(text).map(|label| found(&label));
+                    }
+                }
+            }
+            after += BATCH;
+            if end.is_none_or(|end| after >= end) {
                 break;
             }
         }
-        Ok(hits)
+        Ok(cards
+            .into_iter()
+            .filter_map(|(id, card)| {
+                let count =
+                    card.named + card.labelled.unwrap_or_default() + card.activity + card.text;
+                (count > 0).then(|| SearchHit {
+                    seq: card.seq,
+                    kind: "tool".into(),
+                    id,
+                    count,
+                    snippet: card.snippet.unwrap_or_default(),
+                })
+            })
+            .collect())
     }
     /// Every conversation that holds the words, in what the person and the
     /// agents said (not tool output), most recently active first, at most
@@ -1725,7 +1943,9 @@ mod tests {
             json!({"type":"message","id":"zh","role":"assistant","text":"重试间隔在网络模块里设置。"}),
         );
         append(json!({"type":"message","id":"pct","role":"user","text":"100% done_now"}));
-        let hits = store.search_conversation(id, "retry backoff", 50).unwrap();
+        let hits = store
+            .search_conversation(id, "retry backoff", true, 50)
+            .unwrap();
         // Newest first; the call once, though two of its events match.
         let found: Vec<(&str, &str)> = hits
             .iter()
@@ -1739,14 +1959,116 @@ mod tests {
         assert!(hits.iter().all(|h| h.seq > 0));
         // Chinese, and text that looks like a pattern, are matched as written.
         assert_eq!(
-            store.search_conversation(id, "重试间隔", 50).unwrap()[0].id,
+            store.search_conversation(id, "重试间隔", true, 50).unwrap()[0].id,
             "zh"
         );
-        assert_eq!(store.search_conversation(id, "100%", 50).unwrap().len(), 1);
-        assert!(store.search_conversation(id, "done_", 50).unwrap().len() == 1);
-        assert!(store.search_conversation(id, "0%d", 50).unwrap().is_empty());
-        assert!(store.search_conversation(id, "   ", 50).unwrap().is_empty());
-        assert_eq!(store.search_conversation(id, "e", 2).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .search_conversation(id, "100%", true, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .search_conversation(id, "done_", true, 50)
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(
+            store
+                .search_conversation(id, "0%d", true, 50)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_conversation(id, "   ", true, 50)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.search_conversation(id, "e", true, 2).unwrap().len(),
+            2
+        );
+    }
+
+    /// Without `tools` only what was said is searched. A hit counts how often
+    /// its words show: across Markdown marks, not in a link's address, and not
+    /// in what a later word under the same id replaced.
+    #[test]
+    fn search_counts_what_the_page_shows() {
+        let store = Store::open(":memory:").unwrap();
+        let id = chat(&store);
+        let append = |event: Value| store.append_conversation_event(id, event).unwrap();
+        append(
+            json!({"type":"message","id":"m","role":"assistant","text":"needle, **needle**\n\n```sh\nneedle\n```"}),
+        );
+        append(
+            json!({"type":"tool","id":"t","name":"Bash","status":"running","text":"{\"command\":\"grep needle\",\"content\":\"gone\"}"}),
+        );
+        append(json!({"type":"message","id":"later","role":"assistant","text":"no match here"}));
+        append(
+            json!({"type":"tool","id":"t","name":"Bash","status":"completed","text":"needle needle"}),
+        );
+        append(
+            json!({"type":"message","id":"md","role":"assistant","text":"a cross `node` word, 重试**间隔**设置, [docs](https://example.com/hidden) 2 * 3\n--flag"}),
+        );
+        append(json!({"type":"message","id":"twice","role":"user","text":"before"}));
+        append(json!({"type":"message","id":"twice","role":"user","text":"after"}));
+        let search = |query: &str, tools: bool| {
+            store
+                .search_conversation(id, query, tools, 50)
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.id, hit.seq, hit.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search("needle", false), [("m".into(), 1, 3)]);
+        // The call's label and its result, at the place its card first took.
+        assert_eq!(
+            search("NEEDLE", true),
+            [("t".into(), 2, 3), ("m".into(), 1, 3)]
+        );
+        assert!(search("gone", true).is_empty(), "input the result replaced");
+        assert_eq!(search("cross node word", false).len(), 1);
+        assert_eq!(search("重试间隔设置", false).len(), 1);
+        assert_eq!(search("docs 2 * 3", false).len(), 1);
+        assert_eq!(search("--flag", false).len(), 1);
+        assert!(search("hidden", false).is_empty(), "a link's address");
+        assert!(search("before", false).is_empty());
+        assert_eq!(search("after", false), [("twice".into(), 7, 1)]);
+    }
+
+    /// History longer than one batch is searched to its beginning.
+    #[test]
+    fn search_reads_every_batch() {
+        let store = Store::open(":memory:").unwrap();
+        let id = chat(&store);
+        for n in 0..1100 {
+            store
+                .append_conversation_event(
+                    id,
+                    json!({"type":"message","id":format!("m{n}"),"role":"user","text":"word"}),
+                )
+                .unwrap();
+        }
+        store
+            .append_conversation_event(
+                id,
+                json!({"type":"tool","id":"t","name":"Bash","status":"completed","text":"word"}),
+            )
+            .unwrap();
+        let count = |tools, limit| {
+            store
+                .search_conversation(id, "word", tools, limit)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(count(false, 5000), 1100);
+        assert_eq!(count(true, 5000), 1101);
+        assert_eq!(count(false, 7), 7);
     }
 
     /// A snippet is the match with a little on either side, cut on characters.

@@ -649,6 +649,7 @@ const {
   searchQuery,
   searchHits,
   searchNotice,
+  searchTools,
   searchInput,
   searchCount,
   openSearch,
@@ -663,6 +664,7 @@ const {
   windowed,
   holds,
   loadOlder,
+  clearedAt: () => events.value.filter(event => event.type === "cleared").at(-1)?.seq,
   stopFollowing: () => {
     followBottom.value = false;
   },
@@ -3129,22 +3131,31 @@ function keydown(event: KeyboardEvent) {
         :aria-label="t('Search this conversation')"
         @keydown="searchKeydown"
       /><span v-if="searchCount" class="chat-search-count" role="status">{{ searchCount }}</span
+      ><button
+        type="button"
+        class="chat-search-tools"
+        :aria-pressed="searchTools"
+        :aria-label="t('Search tool calls too')"
+        :title="t('Search tool calls too')"
+        @click="searchTools = !searchTools"
+      >
+        {{ t("Tools") }}</button
       ><span class="chat-search-divider" aria-hidden="true" /><button
         type="button"
         class="chat-search-button"
-        :aria-label="t('Previous match')"
-        :title="t('Previous match')"
+        :aria-label="t('Earlier match')"
+        :title="t('Earlier match') + ' (Enter)'"
         :disabled="!searchHits.length"
-        @click="stepSearch(-1)"
+        @click="stepSearch(1)"
       >
         <Icon name="chevron" :size="14" class="chat-search-up" /></button
       ><button
         type="button"
         class="chat-search-button"
-        :aria-label="t('Next match')"
-        :title="t('Next match')"
+        :aria-label="t('Later match')"
+        :title="t('Later match') + ' (Shift+Enter)'"
         :disabled="!searchHits.length"
-        @click="stepSearch(1)"
+        @click="stepSearch(-1)"
       >
         <Icon name="chevron" :size="14" class="chat-search-down" /></button
       ><button
@@ -6614,6 +6625,27 @@ function keydown(event: KeyboardEvent) {
   color: var(--muted);
   white-space: nowrap;
   padding: 0 6px;
+}
+.chat-search-tools {
+  height: 24px;
+  padding: 0 9px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-search-tools:hover {
+  color: var(--ink);
+}
+.chat-search-tools[aria-pressed="true"] {
+  border-color: var(--teal-line);
+  background: var(--sunken);
+  color: var(--ink);
 }
 .chat-search-divider {
   width: 1px;
