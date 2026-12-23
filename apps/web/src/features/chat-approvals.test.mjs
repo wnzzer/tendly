@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import {
   approvalBody,
   approvalChoices,
+  approvalCommand,
   approvalRecord,
   approvalTarget,
   approvalTitle,
   APPROVAL_TITLES,
   DECISION_LABEL,
+  permissionTarget,
 } from "./chat-approvals.ts";
 import { translate } from "../i18n/index.ts";
 import { pastedFileName } from "./attachment-state.ts";
@@ -44,6 +46,45 @@ test("a request's title says what allowing it does; a client's own words and unk
   for (const own of ["Allow Bash to remove output?", "Allow Deploy?", "Allow mcp__docs__write?", "Allow toString?", ""])
     assert.equal(approvalTitle(own), own);
   for (const title of APPROVAL_TITLES) assert.notEqual(translate(title, "zh-CN"), title, title);
+});
+
+/** As `approval_scope` in the server cuts it. */
+const cut = command => (command.length > 600 ? `${command.slice(0, 599).toWellFormed()}…` : command);
+const long = `echo ${"a".repeat(620)} && rm -rf ~/projects`;
+
+test("a long command is read whole from the client's own request, its end included", () => {
+  assert.doesNotMatch(cut(long), /rm -rf/);
+  for (const [client, text] of Object.entries({
+    claude: { input: { command: long, description: "x" } },
+    codex: { command: long, cwd: "/repo" },
+    antigravity: { tool: "Run", input: { CommandLine: long } },
+  })) {
+    const request = { text: JSON.stringify(text), scope: { access: "execute", command: cut(long) } };
+    assert.deepEqual(approvalCommand(request), { text: long, clipped: false }, client);
+    assert.equal(approvalTarget(request), long, client);
+    assert.equal(permissionTarget(request), long, client);
+  }
+  const words = ["bash", "-lc", long];
+  const joined = { text: JSON.stringify({ command: words }), scope: { command: cut(words.join(" ")) } };
+  assert.deepEqual(approvalCommand(joined), { text: words.join(" "), clipped: false });
+  const emoji = `echo ${"a".repeat(593)}🦊 && rm -rf x`;
+  assert.equal(
+    approvalCommand({ text: JSON.stringify({ command: emoji }), scope: { command: cut(emoji) } }).text,
+    emoji,
+  );
+});
+
+test("a long command the request does not hold whole is said to be cut", () => {
+  const scope = { access: "execute", command: cut(long) };
+  for (const text of [
+    "Run it?",
+    JSON.stringify({ input: { command: long } }).slice(0, 500),
+    "{}",
+    '{"command":"other"}',
+  ])
+    assert.deepEqual(approvalCommand({ text, scope }), { text: scope.command, clipped: true }, text);
+  assert.deepEqual(approvalCommand({ text: "{}", scope: { command: "echo …" } }), { text: "echo …", clipped: false });
+  assert.deepEqual(approvalCommand({ text: "{}" }), { text: "", clipped: false });
 });
 
 test("a request names its command, file or address, and nothing when it does not say", () => {

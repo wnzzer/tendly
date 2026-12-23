@@ -3632,6 +3632,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "X-high": "超高",
   Max: "最高",
   "Original message": "原文",
+  "The command is not shown in full: its end is missing here.": "命令未显示完整：结尾部分没有显示。",
+  "Long command: scroll to read it to the end.": "命令较长：向下滚动看完整内容。",
   "The client or endpoint reported an error; see the original message": "客户端或端点报错，详见原文",
   "It is disabled": "已停用",
   "Its key is not saved or set": "密钥未保存或未设置",

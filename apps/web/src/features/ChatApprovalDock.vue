@@ -9,6 +9,7 @@
  */
 import { computed, reactive } from "vue";
 import type { Session } from "@tendly/protocol";
+import ApprovalCommand from "./ApprovalCommand.vue";
 import Icon from "./Icon.vue";
 import { MarkdownContent } from "./MarkdownContent";
 import type { ApprovalAnswers, ApprovalItem } from "./approval-answers";
@@ -16,6 +17,7 @@ import {
   ACCESS_LABEL,
   approvalBody,
   approvalChoices,
+  approvalCommand,
   approvalTarget,
   approvalTitle,
   DECISION_LABEL,
@@ -123,16 +125,16 @@ const acceptKey = formatChord(CHORDS.confirm),
             ><strong class="scope-outside"><Icon name="info" :size="13" />{{ t("Outside the workspace") }}</strong
             ><code v-for="path in item.scope.outside" :key="path" class="scope-path">{{ path }}</code></template
           >
-          <pre v-if="target(item)" class="scope-command">{{ target(item) }}</pre>
+          <ApprovalCommand v-if="target(item)" :text="target(item)" :clipped="approvalCommand(item).clipped" />
         </div>
         <template v-if="approvalBody(item.text)"
           ><p v-if="approvalBody(item.text)!.reason">{{ approvalBody(item.text)!.reason }}</p></template
         ><MarkdownContent v-else :text="item.text" :open-file="openFile" />
-        <!-- With nothing above that says what is asked, the request itself is what to read. -->
+        <!-- With nothing above that says all that is asked, the request itself is what to read. -->
         <details
           v-if="approvalBody(item.text)?.detail"
           class="chat-approval-detail"
-          :open="!approvalTarget(item) && !item.scope?.outside?.length"
+          :open="approvalCommand(item).clipped || (!approvalTarget(item) && !item.scope?.outside?.length)"
         >
           <summary>{{ t("Details") }}</summary>
           <pre>{{ approvalBody(item.text)!.detail }}</pre>
@@ -353,20 +355,6 @@ const acceptKey = formatChord(CHORDS.confirm),
   font-family: var(--mono);
   font-size: var(--text-xs);
   overflow-wrap: anywhere;
-}
-.scope-command {
-  flex-basis: 100%;
-  margin: 2px 0 0;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--sunken);
-  border: 1px solid var(--border);
-  font: var(--text-xs)/1.6 var(--mono);
-  color: var(--ink);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 160px;
-  overflow: auto;
 }
 .chat-approval-detail {
   margin-top: var(--space-2);

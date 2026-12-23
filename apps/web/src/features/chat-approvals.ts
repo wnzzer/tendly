@@ -71,9 +71,37 @@ export const APPROVAL_TITLES: readonly string[] = [
   "Native client needs your input",
 ];
 
+/** Where the server cuts a scope's command (`approval_scope` in native_chat/launch.rs), its "…" included. */
+const SCOPE_COMMAND_LIMIT = 600;
+
+/**
+ * The command a request would run. The server cuts the scope's copy, so the end
+ * of a long one is read from the client's own request; `clipped` when that does
+ * not hold it either, and what is returned is only its beginning.
+ */
+export function approvalCommand(request: { text: string; scope?: { command?: string } }): {
+  text: string;
+  clipped: boolean;
+} {
+  const text = request.scope?.command ?? "";
+  if (text.length < SCOPE_COMMAND_LIMIT || !text.endsWith("…")) return { text, clipped: false };
+  // The cut can fall inside a surrogate pair, which leaves one broken character before the "…".
+  const start = text.slice(0, SCOPE_COMMAND_LIMIT - 2);
+  try {
+    const body = JSON.parse(request.text);
+    const whole = [body?.input?.CommandLine, body?.input?.command, body?.command]
+      .map(value => (Array.isArray(value) ? value.join(" ") : value))
+      .find(value => typeof value === "string" && value.startsWith(start));
+    if (whole) return { text: whole, clipped: false };
+  } catch {
+    // Text that is not JSON, or was itself cut, has no command to read.
+  }
+  return { text, clipped: true };
+}
+
 /** What exactly a request is about: its command, file, address or search; nothing when it does not say. */
 export function approvalTarget(request: { text: string; scope?: { command?: string } }): string {
-  if (request.scope?.command) return request.scope.command;
+  if (request.scope?.command) return approvalCommand(request).text;
   try {
     const body = JSON.parse(request.text);
     const params = body?.input ?? body;
@@ -142,7 +170,7 @@ export interface PermissionRequest {
 export const permissionKey = (request: PermissionRequest) => `${request.session_id}:${request.id}`;
 
 export function permissionTarget(request: PermissionRequest): string {
-  const scope = request.scope?.command || request.scope?.outside?.join(", ");
+  const scope = approvalCommand(request).text || request.scope?.outside?.join(", ");
   if (scope) return scope;
   try {
     const body = JSON.parse(request.text);
