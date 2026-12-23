@@ -121,3 +121,50 @@ test("an answer for a super agent no longer shown changes nothing", async () => 
   assert.deepEqual(book.views.value, []);
   assert.deepEqual(book.fullViews.value, {});
 });
+
+test("an emergency release crossing an acceptance takes only the tickets it released", async () => {
+  const book = ledger([view("r", [ticket("a"), ticket("b"), ticket("c")])]);
+  const accepted = deferred(),
+    released = deferred();
+  const first = book.run(accept("a"), () => accepted.promise);
+  const second = book.run({ id: "r", requirementId: "r", kind: "accept", tickets: ["b"] }, () => released.promise);
+  accepted.resolve(view("r", [ticket("a", "delivered"), ticket("b"), ticket("c")]));
+  await first;
+  released.resolve(view("r", [ticket("a"), ticket("b", "delivered"), ticket("c")]));
+  await second;
+  assert.deepEqual([book.stage("a"), book.stage("b")], ["delivered", "delivered"]);
+});
+
+test("an answer older than a list read since takes only its own ticket", async () => {
+  const book = ledger([view("r", [ticket("a"), ticket("b", "failed")])]);
+  const answer = deferred();
+  const done = book.run(accept("a"), () => answer.promise);
+  // B was restarted meanwhile, and the list read after it.
+  book.views.value = [view("r", [ticket("a"), ticket("b", "running")])];
+  book.listed();
+  answer.resolve(view("r", [ticket("a", "delivered"), ticket("b", "failed")]));
+  await done;
+  assert.deepEqual([book.stage("a"), book.stage("b")], ["delivered", "running"]);
+});
+
+test("a slow request does not keep the list from being read, once for those that end together", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const book = ledger([view("r", [ticket("a"), ticket("b"), ticket("c")])]);
+  const slow = deferred();
+  const last = book.run(accept("a"), () => slow.promise);
+  await Promise.all(["b", "c"].map(id => book.run(accept(id), async () => view("r", [ticket(id, "delivered")]))));
+  assert.equal(book.calls.refresh, 0);
+  t.mock.timers.tick(1000);
+  assert.equal(book.calls.refresh, 1);
+  slow.resolve(view("r", [ticket("a", "delivered")]));
+  await last;
+  assert.equal(book.calls.refresh, 2);
+  t.mock.timers.tick(1000);
+  assert.equal(book.calls.refresh, 2, "nothing is left to read");
+});
+
+test("an answer for a super agent no longer shown leaves the reads of this one alone", async () => {
+  const book = ledger([]);
+  await book.run(accept("a"), async () => view("r", [ticket("a", "delivered")]));
+  assert.equal(book.calls.invalidate, 0);
+});

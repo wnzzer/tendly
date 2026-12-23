@@ -27,7 +27,11 @@ export interface LedgerActionTarget {
   id: string;
   requirementId: string;
   kind: PendingKind;
+  /** The tickets a requirement's action changes, when it is not all of them. */
+  tickets?: readonly string[];
 }
+/** How long an answered action waits for others under way before the list is read again. */
+const REFRESH_DELAY = 300;
 
 export function createLedgerActions(options: {
   views: Ref<RequirementView[]>;
@@ -39,6 +43,7 @@ export function createLedgerActions(options: {
   const { views, fullViews, invalidate, refresh } = options;
   const pending = shallowRef<ReadonlyMap<string, PendingKind>>(new Map());
   const running = new Set<{ requirementId: string; overlapped: boolean }>();
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
   function mark(ids: readonly string[], kind?: PendingKind) {
     const next = new Map(pending.value);
@@ -50,29 +55,46 @@ export function createLedgerActions(options: {
   }
 
   /**
-   * Show a requirement as the server answered it. With `only`, take just that
-   * ticket: when two answers about one requirement cross, either may have been
+   * Show a requirement as the server answered it. With `only`, take just those
+   * tickets: when two answers about one requirement cross, either may have been
    * written before the other's change, and would undo it on screen.
    */
-  function show(answer: RequirementView, only?: string) {
-    invalidate();
+  function show(answer: RequirementView, only?: readonly string[]) {
     const id = answer.requirement.id;
-    const ticket = only === undefined ? undefined : answer.tickets.find(item => item.id === only);
+    const own = only && new Map(answer.tickets.filter(item => only.includes(item.id)).map(item => [item.id, item]));
     const take = (current: RequirementView): RequirementView =>
-      ticket
-        ? { ...current, tickets: current.tickets.map(item => (item.id === ticket.id ? ticket : item)) }
+      own
+        ? { ...current, tickets: current.tickets.map(item => own.get(item.id) ?? item) }
         : // The list stays a brief one, so an open page goes on reading its full copy.
           { ...answer, ...(current.brief ? { brief: true as const } : {}) };
     if (!views.value.some(view => view.requirement.id === id)) return;
+    invalidate();
     views.value = views.value.map(view => (view.requirement.id === id ? take(view) : view));
     const full = fullViews.value[id];
-    if (full) fullViews.value = { ...fullViews.value, [id]: ticket ? take(full) : answer };
+    if (full) fullViews.value = { ...fullViews.value, [id]: own ? take(full) : answer };
   }
 
-  /** Several requests that end together read the list once, after the last. */
+  /** Requests that end together read the list once, after the last; a slow one keeps it waiting only so long. */
   function settle(id: string) {
     mark([id]);
-    if (!running.size) void refresh();
+    if (running.size) {
+      refreshTimer ??= setTimeout(reread, REFRESH_DELAY);
+      return;
+    }
+    reread();
+  }
+  function reread() {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    void refresh();
+  }
+
+  /**
+   * The list was read and brought something new: an answer still on its way
+   * may be older than that (another action, a poll), and takes only its own.
+   */
+  function listed() {
+    for (const own of running) own.overlapped = true;
   }
 
   /**
@@ -92,7 +114,8 @@ export function createLedgerActions(options: {
     mark([target.id], target.kind);
     try {
       const answer = await action();
-      show(answer, own.overlapped && target.id !== target.requirementId ? target.id : undefined);
+      const only = target.tickets ?? (target.id === target.requirementId ? undefined : [target.id]);
+      show(answer, own.overlapped ? only : undefined);
       return answer;
     } finally {
       running.delete(own);
@@ -100,5 +123,5 @@ export function createLedgerActions(options: {
     }
   }
 
-  return { pending, mark, run };
+  return { pending, mark, run, listed };
 }

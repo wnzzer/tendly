@@ -181,7 +181,9 @@ const views = shallowRef<RequirementView[]>([]);
 const viewText = new WeakMap<object, string>();
 function takeViews(next: RequirementView[]) {
   const merged = reuseUnchanged(views.value, next, viewText);
-  if (merged.changed) views.value = merged.views;
+  if (!merged.changed) return;
+  views.value = merged.views;
+  actionsListed();
 }
 /** Requirements read in full for a page open on them (the list is brief). */
 const fullViews = shallowRef<Record<string, RequirementView>>({});
@@ -323,9 +325,12 @@ onMounted(() => {
   }, 3000);
 });
 onBeforeUnmount(() => clearInterval(timer));
+/** Counts the switches, so an answer can tell that the pane was away meanwhile, even if it is back. */
+let brainSwitches = 0;
 watch(
   () => props.brainSessionId,
   () => {
+    brainSwitches++;
     tokensAt = 0;
     ++tokensRevision;
     ++refreshRevision;
@@ -342,13 +347,19 @@ function refreshApprovals() {
   void refreshBrains().catch(() => undefined);
 }
 
+/** Asked again once an action is answered: is the super agent it was sent for still the one shown? */
+function sameBrain() {
+  const brain = props.brainSessionId;
+  return () => props.brainSessionId === brain;
+}
 async function act(key: string, action: () => Promise<unknown>) {
+  const shown = sameBrain();
   busy.value = key;
   try {
     await action();
     await refresh();
   } catch (error) {
-    loadError.value = errorMessage(error);
+    if (shown()) loadError.value = errorMessage(error);
   } finally {
     busy.value = "";
   }
@@ -358,6 +369,7 @@ const {
   pending,
   mark: markPending,
   run: runAction,
+  listed: actionsListed,
 } = createLedgerActions({
   views,
   fullViews,
@@ -372,6 +384,8 @@ const pendingLabel = (id: string) => {
   return kind && PENDING_LABEL[kind];
 };
 const locked = (id: string) => !!busy.value || pending.value.has(id);
+/** For an action on several tickets at once: one of them on its way holds it back. */
+const anyLocked = (tickets: readonly Ticket[]) => !!busy.value || tickets.some(ticket => pending.value.has(ticket.id));
 /** Why the last action on a ticket or plan was refused, kept until it is tried again or dismissed. */
 const actionErrors = ref<Record<string, string>>({});
 function setActionError(id: string, text = "") {
@@ -392,11 +406,12 @@ const actionErrorLines = computed(() =>
 /** Run an action on one ticket or plan; its answer, unless it was refused or is already on its way. */
 async function actOn(id: string, requirementId: string, kind: PendingKind, action: () => Promise<RequirementView>) {
   if (locked(id)) return;
+  const shown = sameBrain();
   setActionError(id);
   try {
     return await runAction({ id, requirementId, kind }, action);
   } catch (error) {
-    setActionError(id, errorMessage(error));
+    if (shown()) setActionError(id, errorMessage(error));
   }
 }
 const approvePlan = (id: string) => void actOn(id, id, "approve", () => approveRequirement(id));
@@ -546,18 +561,13 @@ async function submitRiskAction(reason: string, tier?: RiskTier) {
   busy.value = "risk";
   setActionError(target);
   const requirementId = action.kind === "emergency" ? target : action.ticket.requirement_id;
+  const tickets = action.kind === "emergency" ? action.tickets.map(ticket => ticket.id) : undefined;
   const send = (kind: PendingKind, request: () => Promise<RequirementView>) =>
-    runAction({ id: target, requirementId, kind }, request);
+    runAction({ id: target, requirementId, kind, tickets }, request);
   try {
     let view: RequirementView | undefined;
     if (action.kind === "emergency") {
-      view = await send("accept", () =>
-        emergencyRelease(
-          action.view.requirement.id,
-          reason,
-          action.tickets.map(ticket => ticket.id),
-        ),
-      );
+      view = await send("accept", () => emergencyRelease(action.view.requirement.id, reason, tickets));
     } else if (action.kind === "force") {
       view = await send("accept", () => acceptTicket(action.ticket, true, reason));
     } else if (action.kind === "settle") {
@@ -566,10 +576,10 @@ async function submitRiskAction(reason: string, tier?: RiskTier) {
       if (!tier) return;
       view = await send("check", () => setTicketRisk(action.ticket.id, tier, reason));
     }
-    if (!view) return;
-    riskAction.value = undefined;
+    // Unless another was opened since, for the super agent shown now.
+    if (view && riskAction.value === action) riskAction.value = undefined;
   } catch (error) {
-    riskError.value = errorMessage(error);
+    if (riskAction.value === action) riskError.value = errorMessage(error);
   } finally {
     busy.value = "";
   }
@@ -595,9 +605,11 @@ function handleSettle(ticket: Ticket) {
 async function endTicketReviews(tickets: readonly Ticket[]) {
   const ids = tickets.map(ticket => ticket.id).filter(id => !pending.value.has(id));
   if (busy.value || !ids.length) return;
+  const shown = sameBrain();
   markPending(ids, "end_review");
   try {
     const result = await endReviews(ids);
+    if (!shown()) return;
     endedLine.value = [
       result.ended.length
         ? t("Review ended for {keys}", { keys: result.ended.map(entry => entry.key).join(", ") })
@@ -614,7 +626,7 @@ async function endTicketReviews(tickets: readonly Ticket[]) {
     refreshRevision++;
     await refresh();
   } catch (error) {
-    for (const id of ids) setActionError(id, errorMessage(error));
+    if (shown()) for (const id of ids) setActionError(id, errorMessage(error));
   } finally {
     markPending(ids);
   }
@@ -633,13 +645,18 @@ async function handleAccept(ticket: Ticket, force = false) {
     openRiskAction({ kind: "force", ticket });
     return;
   }
+  const shown = sameBrain();
+  const switches = brainSwitches;
   const view = await actOn(ticket.id, ticket.requirement_id, "accept", () => acceptTicket(ticket, force));
+  if (!shown()) return;
   const updated = view?.tickets.find(item => item.id === ticket.id);
   if (!updated) return;
   if (updated.stage !== "delivered") {
     acceptBlocked.value = updated.id;
     // Its page shows what is left, unless the person has gone on to something else meanwhile.
-    if (!ticketDetailId.value && !detailId.value && !riskAction.value && !confirming.value) showTicket(updated.id);
+    const stayed = switches === brainSwitches;
+    if (stayed && !ticketDetailId.value && !detailId.value && !riskAction.value && !confirming.value)
+      showTicket(updated.id);
   } else if (acceptBlocked.value === ticket.id) {
     acceptBlocked.value = null;
   }
@@ -718,6 +735,12 @@ const confirming = ref<
   | { kind: "swap"; ticket: Ticket; configuration: TicketConfiguration }
 >();
 const confirmError = ref("");
+/** The question asked is about a ticket (or a requirement with one) that has an action on its way. */
+const confirmLocked = computed(() => {
+  const choice = confirming.value;
+  if (choice?.kind !== "requirement") return anyLocked(choice ? [choice.ticket] : []);
+  return locked(choice.view.requirement.id) || anyLocked(choice.view.tickets);
+});
 
 /**
  * Ask before doing. The requirement's page is a native modal dialog in the top
@@ -900,7 +923,7 @@ async function moveTicket(ticket: Ticket, configuration: TicketConfiguration) {
 }
 async function confirmed() {
   const choice = confirming.value;
-  if (!choice || busy.value) return;
+  if (!choice || confirmLocked.value) return;
   busy.value = "confirm";
   confirmError.value = "";
   try {
@@ -946,7 +969,7 @@ function showBatchOutcome(outcome: BatchOutcome[]) {
 }
 async function batch(action: BatchAction) {
   const content = batchText.value.trim();
-  if (action !== "interrupt" && !content) return;
+  if ((action !== "interrupt" && !content) || anyLocked(pickedWorkers.value)) return;
   busy.value = `batch:${action}`;
   try {
     const outcome = await runBatch(batchPlan(action, pickedWorkers.value), content);
@@ -1658,7 +1681,7 @@ async function setUp() {
             <TicketAsk
               v-if="item.ticket && item.kind === 'question'"
               :ticket="item.ticket"
-              :busy="!!busy"
+              :busy="locked(item.ticket.id)"
               @reply="text => sendInline(item.ticket!, text, 'att')"
             />
             <TicketInline
@@ -1672,7 +1695,7 @@ async function setUp() {
               :worker-stopped="workerStopped(item.ticket)"
               :parked="inlineParked('att', item.ticket)"
               :prefill="nudge(item.ticket)"
-              :busy="!!busy"
+              :busy="locked(item.ticket.id)"
               :error="inlineError"
               @close="inline = undefined"
               @send="text => sendInline(item.ticket!, text, 'att')"
@@ -2017,7 +2040,11 @@ async function setUp() {
                   </TicketRowActions>
                 </div>
                 <p v-if="rowNote(ticket)" class="tr-note" :title="rowNote(ticket)">{{ rowNote(ticket) }}</p>
-                <TicketAsk :ticket="ticket" :busy="!!busy" @reply="text => sendInline(ticket, text, 'drawer')" />
+                <TicketAsk
+                  :ticket="ticket"
+                  :busy="locked(ticket.id)"
+                  @reply="text => sendInline(ticket, text, 'drawer')"
+                />
                 <TicketInline
                   v-if="inlineOf('drawer', ticket)"
                   :key="`inline:${ticket.id}:${inlineOf('drawer', ticket)}`"
@@ -2029,7 +2056,7 @@ async function setUp() {
                   :worker-stopped="workerStopped(ticket)"
                   :parked="inlineParked('drawer', ticket)"
                   :prefill="nudge(ticket)"
-                  :busy="!!busy"
+                  :busy="locked(ticket.id)"
                   :error="inlineError"
                   @close="inline = undefined"
                   @send="text => sendInline(ticket, text, 'drawer')"
@@ -2135,7 +2162,7 @@ async function setUp() {
               <span class="orch-bar-note">{{
                 t("{count} delivered with a review still open", { count: pickedReviews.length })
               }}</span>
-              <button type="button" :disabled="!!busy" @click="endTicketReviews(pickedReviews)">
+              <button type="button" :disabled="anyLocked(pickedReviews)" @click="endTicketReviews(pickedReviews)">
                 {{ t("End review") }}
               </button>
             </div>
@@ -2145,13 +2172,13 @@ async function setUp() {
                 :placeholder="t('To the selected workers…')"
                 @keydown.enter.exact.prevent="batch('send')"
               />
-              <button type="button" :disabled="!!busy || !batchText.trim()" @click="batch('send')">
+              <button type="button" :disabled="anyLocked(pickedWorkers) || !batchText.trim()" @click="batch('send')">
                 {{ t("Send") }}
               </button>
-              <button type="button" :disabled="!!busy || !batchText.trim()" @click="batch('steer')">
+              <button type="button" :disabled="anyLocked(pickedWorkers) || !batchText.trim()" @click="batch('steer')">
                 {{ t("Steer") }}
               </button>
-              <button type="button" class="danger" :disabled="!!busy" @click="batch('interrupt')">
+              <button type="button" class="danger" :disabled="anyLocked(pickedWorkers)" @click="batch('interrupt')">
                 {{ t("Interrupt") }}
               </button>
             </div>
@@ -2399,7 +2426,7 @@ async function setUp() {
         type="button"
         :class="['secondary-button', { danger: confirming.kind === 'ticket' || confirming.kind === 'requirement' }]"
         data-confirm
-        :disabled="!!busy"
+        :disabled="confirmLocked"
         @click="confirmed"
       >
         {{
