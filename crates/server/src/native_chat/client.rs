@@ -1,7 +1,7 @@
 //! [`NativeClient`]: a client's protocol on top of the [`Core`], and the
 //! parts of `ChatBase` every client shares for answering it.
 use super::*;
-use crate::chat_adapter::{Answers, ChatInit, Decision};
+use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -28,7 +28,7 @@ pub trait NativeClient: Send + 'static {
     fn message(&mut self, id: String, content: String);
     fn steer(&mut self, id: String, content: String);
     fn interrupt(&mut self);
-    fn select_model(&mut self, model: Option<String>, effort: Option<String>);
+    fn select_model(&mut self, model: Option<String>, effort: Option<Depth>);
     fn set_permission_mode(&mut self, mode: String);
     /// A message from the client that answers nothing it asked.
     fn notification(&mut self, message: Value);

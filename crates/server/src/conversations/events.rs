@@ -10,6 +10,7 @@ pub(crate) fn normalize_event(mut value: Value) -> Option<Value> {
             "type",
             "model",
             "effort",
+            "effort_default",
             "models",
             "permission_mode",
             "permission_modes",
@@ -101,28 +102,29 @@ pub(crate) fn normalize_event(mut value: Value) -> Option<Value> {
                 value
                     .as_str()
                     .is_some_and(|v| providers::EFFORT_LEVELS.contains(&v))
-            }) && object.get("models").is_none_or(|value| {
-                value.as_array().is_some_and(|rows| {
-                    rows.len() <= 64
-                        && rows.iter().all(|row| {
-                            row.get("id").is_some_and(|v| {
-                                v.as_str().is_some_and(|v| !v.is_empty()) && chars(v, 128)
-                            }) && row.get("name").is_some_and(|v| chars(v, 128))
-                                && row.get("description").is_none_or(|v| chars(v, 256))
-                                && row.get("isDefault").is_none_or(Value::is_boolean)
-                                && row.get("efforts").is_none_or(|v| {
-                                    v.as_array().is_some_and(|levels| {
-                                        levels.len() <= 16
-                                            && levels.iter().all(|level| {
-                                                level.as_str().is_some_and(|level| {
-                                                    providers::EFFORT_LEVELS.contains(&level)
+            }) && object.get("effort_default").is_none_or(Value::is_boolean)
+                && object.get("models").is_none_or(|value| {
+                    value.as_array().is_some_and(|rows| {
+                        rows.len() <= 64
+                            && rows.iter().all(|row| {
+                                row.get("id").is_some_and(|v| {
+                                    v.as_str().is_some_and(|v| !v.is_empty()) && chars(v, 128)
+                                }) && row.get("name").is_some_and(|v| chars(v, 128))
+                                    && row.get("description").is_none_or(|v| chars(v, 256))
+                                    && row.get("isDefault").is_none_or(Value::is_boolean)
+                                    && row.get("efforts").is_none_or(|v| {
+                                        v.as_array().is_some_and(|levels| {
+                                            levels.len() <= 16
+                                                && levels.iter().all(|level| {
+                                                    level.as_str().is_some_and(|level| {
+                                                        providers::EFFORT_LEVELS.contains(&level)
+                                                    })
                                                 })
-                                            })
+                                        })
                                     })
-                                })
-                        })
+                            })
+                    })
                 })
-            })
         }
         "message" => {
             id() && text("text")
@@ -267,6 +269,33 @@ pub(crate) async fn handle_event_for_test(
     handle_event(state, id, runtime, event).await
 }
 
+/// A depth the person chose is the session's once the client runs at it, so a
+/// restarted client starts at the same one. A refused choice is never kept.
+async fn keep_depth(
+    state: &AppState,
+    id: SessionId,
+    runtime: &ChatRuntime,
+    event: &Value,
+) -> Result<()> {
+    let default = event["effort_default"] == json!(true);
+    let depth = runtime
+        .depth
+        .lock()
+        .expect("chosen depth")
+        .take_if(|depth| match depth {
+            Depth::Default(_) => default,
+            Depth::Level(level) => !default && event["effort"].as_str() == Some(level),
+        });
+    if let Some(depth) = depth {
+        let effort = depth.level().map(str::to_owned);
+        db(state, move |store| {
+            store.set_session_effort(id, effort.as_deref(), default)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn handle_event(
     state: &AppState,
     id: SessionId,
@@ -283,6 +312,7 @@ pub(super) async fn handle_event(
                 db(state, move |s| s.set_native_conversation_id(id, &native_id)).await?;
             }
         }
+        Some("settings") => keep_depth(state, id, runtime, &event).await?,
         Some("turn") => match event["status"].as_str() {
             Some("running") => {
                 runtime.quota_exhausted.store(false, Ordering::Release);

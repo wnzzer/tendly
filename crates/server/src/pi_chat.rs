@@ -4,7 +4,7 @@
 //! (`{type: "response", id, success, data | error}`) and a stream of agent
 //! events out. Pi runs its tools without asking, so it has no approval modes;
 //! what it does ask comes from extensions, as `extension_ui_request` dialogs.
-use crate::chat_adapter::{Answers, ChatInit, Decision};
+use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use crate::native_chat::{
     Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, clip, count, is_clear,
     js_string, safe_integer, stringify, take_resume, valid_init,
@@ -106,6 +106,8 @@ fn pi_models(data: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The level Pi runs at when nothing sets one.
+const BUILT_IN_LEVEL: &str = "medium";
 /// The levels every client shares; Pi's `off` and `minimal` read as none.
 const SHARED_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -133,6 +135,17 @@ fn text_of(content: Option<&Value>) -> String {
     }
 }
 
+/// The depth the launch names.
+fn launched_thinking(args: &[String]) -> Option<String> {
+    args.iter().enumerate().rev().find_map(|(at, arg)| {
+        if arg == "--thinking" {
+            args.get(at + 1).cloned()
+        } else {
+            arg.strip_prefix("--thinking=").map(str::to_owned)
+        }
+    })
+}
+
 /// What follows one of Pi's replies.
 enum Then {
     State,
@@ -142,10 +155,20 @@ enum Then {
     Models,
     SetModel {
         named: String,
-        effort: Option<String>,
+        effort: Option<Depth>,
     },
     SetThinking {
         effort: String,
+        default: bool,
+    },
+    /// Pi's fallback level is set; its model is chosen again next.
+    Unset {
+        model: String,
+        previous: Option<String>,
+    },
+    /// Pi chose its model again, at the depth it gives that model.
+    Reset {
+        previous: Option<String>,
     },
     Prompt {
         turn: usize,
@@ -188,6 +211,8 @@ struct Pi {
     models: Option<Vec<Value>>,
     model: Option<String>,
     effort: Option<String>,
+    /// The endpoint's depth, while the session is at the default.
+    endpoint_effort: Option<String>,
     window: Option<i64>,
     message_count: u64,
     assistant_id: Option<String>,
@@ -230,6 +255,11 @@ impl Pi {
             }
         };
         self.core.cwd = init.cwd.clone();
+        self.core.effort_default = init.effort_default;
+        // At the default, a level at launch is the endpoint's.
+        if init.effort_default {
+            self.endpoint_effort = launched_thinking(&args);
+        }
         self.program = init.program.clone();
         self.core.initializing = true;
         let program = self.program.clone();
@@ -265,7 +295,7 @@ impl Pi {
         self.core
             .settings(models.as_deref(), model.as_deref(), effort.as_deref());
     }
-    fn choose_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn choose_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         if self.core.active.is_some() {
             self.core
                 .raw_error("Wait for the current turn to finish before changing the model.");
@@ -290,14 +320,17 @@ impl Pi {
         }
         self.set_thinking(effort);
     }
-    fn set_thinking(&mut self, effort: Option<String>) {
+    fn set_thinking(&mut self, effort: Option<Depth>) {
         match effort {
-            Some(effort) => {
+            Some(Depth::Default(None)) => self.unset_thinking(),
+            Some(depth) => {
+                let default = depth.is_default();
+                let effort = depth.level().unwrap_or_default().to_owned();
                 let params = json!({"level": effort});
                 self.rpc(
                     "set_thinking_level",
                     params,
-                    Then::SetThinking { effort },
+                    Then::SetThinking { effort, default },
                     false,
                 );
             }
@@ -305,6 +338,40 @@ impl Pi {
             // the level it allows, both without saying so: what it runs is
             // what get_state says.
             None => self.rpc("get_state", json!({}), Then::Follow, true),
+        }
+    }
+    /// Pi has no way to unset a level, but choosing a model gives it the depth
+    /// Pi's own settings name for it, or keeps the current one where they name
+    /// none. So: Pi's built-in level first, then the same model again.
+    fn unset_thinking(&mut self) {
+        let Some(model) = self.model.clone().filter(|m| m.contains('/')) else {
+            self.core.raw_error("Pi has not said which model it runs, so its default thinking depth cannot be restored yet.");
+            return;
+        };
+        let previous = self.effort.clone();
+        self.rpc(
+            "set_thinking_level",
+            json!({"level": BUILT_IN_LEVEL}),
+            Then::Unset { model, previous },
+            false,
+        );
+    }
+    /// Pi refused part way: back to the level it ran at.
+    fn restore_thinking(&mut self, message: &str, previous: Option<String>) {
+        self.core.raw_error(message);
+        if let Some(level) = previous {
+            let default = self.core.effort_default;
+            self.rpc(
+                "set_thinking_level",
+                json!({"level": level}),
+                Then::SetThinking {
+                    effort: level,
+                    default,
+                },
+                false,
+            );
+        } else {
+            self.set_thinking(None);
         }
     }
     fn send_message(&mut self, id: String, content: String) {
@@ -405,12 +472,36 @@ impl Pi {
                     if let Some(window) = safe_integer(model.get("contextWindow")) {
                         self.window = Some(window);
                     }
-                    self.set_thinking(effort);
+                    // A new model brings a level of its own; an endpoint's
+                    // default is said again.
+                    let kept = self
+                        .core
+                        .effort_default
+                        .then(|| Depth::Default(self.endpoint_effort.clone()));
+                    self.set_thinking(effort.or(kept));
                 }
                 Err(message) => self.core.raw_error(&message),
             },
-            Then::SetThinking { effort } => match result {
+            Then::Unset { model, previous } => match result {
                 Ok(_) => {
+                    let cut = model.find('/').unwrap_or_default();
+                    let params = json!({"provider": &model[..cut], "modelId": &model[cut + 1..]});
+                    self.rpc("set_model", params, Then::Reset { previous }, false);
+                }
+                Err(message) => self.restore_thinking(&message, previous),
+            },
+            Then::Reset { previous } => match result {
+                Ok(_) => {
+                    self.core.effort_default = true;
+                    self.endpoint_effort = None;
+                    self.set_thinking(None);
+                }
+                Err(message) => self.restore_thinking(&message, previous),
+            },
+            Then::SetThinking { effort, default } => match result {
+                Ok(_) => {
+                    self.core.effort_default = default;
+                    self.endpoint_effort = default.then(|| effort.clone());
                     self.effort = Some(effort);
                     self.set_thinking(None);
                 }
@@ -800,6 +891,7 @@ pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeA
             models: None,
             model: None,
             effort: None,
+            endpoint_effort: None,
             window: None,
             message_count: 0,
             assistant_id: None,
@@ -829,7 +921,7 @@ impl NativeClient for Pi {
     fn interrupt(&mut self) {
         self.interrupt_turn();
     }
-    fn select_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn select_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         self.choose_model(model, effort);
     }
     fn set_permission_mode(&mut self, _mode: String) {
@@ -940,6 +1032,7 @@ mod tests {
 
     fn init(args: &[&str]) -> ChatInit {
         ChatInit {
+            effort_default: false,
             full_trust: false,
             provider: "pi".into(),
             program: "pi".into(),

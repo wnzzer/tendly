@@ -256,7 +256,11 @@ pub(crate) fn refresh(
     }
     let mut snapshot = current.clone();
     snapshot.model = old.model.clone();
-    snapshot.effort = old.effort.clone();
+    // At the default there is no depth of the session's own to keep.
+    snapshot.effort_default = old.effort_default;
+    if !old.effort_default {
+        snapshot.effort = old.effort.clone();
+    }
     // What the session set over the endpoint's environment is what differs
     // from the endpoint's values it was pinned with.
     let mut environment = current.environment.clone();
@@ -666,6 +670,7 @@ mod tests {
             secret_ref: None,
             proxy_url: None,
             effort: Some("medium".into()),
+            effort_default: false,
             model_aliases: Default::default(),
             models: Vec::new(),
             api: None,
@@ -748,6 +753,19 @@ mod tests {
         assert_eq!(snapshot.model.as_deref(), Some("sonnet"));
         assert_eq!(snapshot.effort.as_deref(), Some("high"));
         assert_eq!(snapshot.endpoint_url.as_deref(), Some("https://b.example"));
+    }
+
+    #[test]
+    fn a_session_at_the_default_takes_the_endpoints_depth_as_it_is_now() {
+        let mut old = profile(&[]);
+        old.effort = Some("high".into());
+        old.effort_default = true;
+        let session = session(old, &[]);
+        let mut current = profile(&[]);
+        current.effort = Some("low".into());
+        let snapshot = refresh(&session, Some(&current)).unwrap().snapshot.unwrap();
+        assert_eq!(snapshot.effort.as_deref(), Some("low"));
+        assert!(snapshot.effort_default);
     }
 
     #[test]

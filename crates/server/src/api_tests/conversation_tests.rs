@@ -1095,7 +1095,7 @@ impl crate::chat_adapter::ClientAdapter for SlowToStop {
     async fn set_model(
         &mut self,
         _: Option<String>,
-        _: Option<String>,
+        _: Option<crate::chat_adapter::Depth>,
     ) -> std::result::Result<(), crate::chat_adapter::Failure> {
         Ok(())
     }
@@ -1128,6 +1128,7 @@ async fn stopping_waits_for_a_client_that_takes_its_full_shutdown_time() {
     let id = new_chat(&fixture).await;
     let session = session_record(&fixture.state, id).await.unwrap();
     let init = crate::chat_adapter::ChatInit {
+        effort_default: false,
         full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),
@@ -1831,7 +1832,7 @@ impl crate::chat_adapter::ClientAdapter for BadStart {
     async fn set_model(
         &mut self,
         _: Option<String>,
-        _: Option<String>,
+        _: Option<crate::chat_adapter::Depth>,
     ) -> std::result::Result<(), crate::chat_adapter::Failure> {
         Ok(())
     }
@@ -1851,6 +1852,7 @@ impl crate::chat_adapter::ClientAdapter for BadStart {
 
 pub(super) fn test_init(fixture: &Fixture) -> crate::chat_adapter::ChatInit {
     crate::chat_adapter::ChatInit {
+        effort_default: false,
         full_trust: false,
         provider: "codex".into(),
         program: "codex".into(),
@@ -2209,4 +2211,91 @@ async fn the_native_chat_limit_stays_within_its_range() {
         assert_eq!(settings["native_chat_limit"], applied);
         assert_eq!(settings["native_chats"]["limit"], applied);
     }
+}
+
+/// Choosing the default takes the session's own depth away for good: the
+/// client is told, the conversation says so to a page opened later, and the
+/// next launch goes by the endpoint. A refused depth changes none of that.
+#[tokio::test]
+async fn a_session_goes_back_to_the_default_depth_and_stays_there() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let endpoint = fixture.endpoint("codex");
+    let post = |path: &str, body: Value| {
+        let (app, path) = (fixture.app(), format!("/api/sessions/{id}/{path}"));
+        async move { call(app, "POST", &path, body).await }
+    };
+    assert_eq!(post("start", json!({})).await.0, StatusCode::OK);
+    let settings = |count: usize| {
+        let store = fixture.state.store.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let kept = store.get_session(id).unwrap().unwrap().endpoint_snapshot;
+                    let events = store.conversation(id).unwrap().events;
+                    let seen = events
+                        .iter()
+                        .filter(|e| e["type"] == "settings" || e["type"] == "error")
+                        .count();
+                    if seen >= count {
+                        let last = events.last().unwrap().clone();
+                        return (last, kept.unwrap());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("settings")
+        }
+    };
+    let pick = |effort: &'static str| post("conversation/model", json!({"effort":effort}));
+
+    assert_eq!(pick("high").await.0, StatusCode::ACCEPTED);
+    let (event, kept) = settings(1).await;
+    assert_eq!(event["effort"], "high");
+    assert_eq!(
+        (kept.effort.as_deref(), kept.effort_default),
+        (Some("high"), false)
+    );
+
+    // The endpoint sets none: the client's own.
+    assert_eq!(pick("").await.0, StatusCode::ACCEPTED);
+    let (event, kept) = settings(2).await;
+    assert_eq!(event["effort_default"], true, "{event}");
+    assert!(event.get("effort").is_none());
+    assert_eq!((kept.effort, kept.effort_default), (None, true));
+
+    // The endpoint has set one since: that, still as the default.
+    let mut profile = fixture
+        .state
+        .store
+        .get_endpoint_profile(endpoint)
+        .unwrap()
+        .unwrap();
+    profile.effort = Some("low".into());
+    fixture
+        .state
+        .store
+        .update_endpoint_profile(&profile)
+        .unwrap();
+    assert_eq!(pick("").await.0, StatusCode::ACCEPTED);
+    let (event, kept) = settings(3).await;
+    assert_eq!(
+        (&event["effort"], &event["effort_default"]),
+        (&json!("low"), &json!(true))
+    );
+    assert_eq!(
+        (kept.effort.as_deref(), kept.effort_default),
+        (Some("low"), true)
+    );
+
+    assert_eq!(pick("max").await.0, StatusCode::ACCEPTED);
+    let (event, kept) = settings(4).await;
+    assert_eq!(event["type"], "error");
+    assert_eq!(
+        (kept.effort.as_deref(), kept.effort_default),
+        (Some("low"), true)
+    );
+
+    assert_eq!(pick("extreme").await.0, StatusCode::BAD_REQUEST);
 }

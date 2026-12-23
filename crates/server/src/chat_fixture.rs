@@ -102,14 +102,17 @@ impl ClientAdapter for FixtureAdapter {
     async fn set_model(
         &mut self,
         model: Option<String>,
-        effort: Option<String>,
+        effort: Option<Depth>,
     ) -> Result<(), Failure> {
         let mut line = json!({"type":"model"});
         if let Some(model) = model {
             line["model"] = json!(model);
         }
         if let Some(effort) = effort {
-            line["effort"] = json!(effort);
+            line["effort"] = json!(effort.level().unwrap_or("default"));
+            if effort.is_default() {
+                line["effort_default"] = json!(true);
+            }
         }
         self.write(line, INPUT_UNAVAILABLE).await
     }

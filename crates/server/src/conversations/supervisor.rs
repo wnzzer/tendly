@@ -110,6 +110,10 @@ pub(crate) fn chat_init(
         args: spec.args.clone(),
         cwd: spec.cwd.to_string_lossy().into_owned(),
         resume_id: session.provider_session_id.clone(),
+        effort_default: session
+            .endpoint_snapshot
+            .as_ref()
+            .is_some_and(|profile| profile.effort_default),
     }
 }
 
@@ -163,6 +167,7 @@ async fn supervise_adapter<A: ClientAdapter>(
         supervisor: Mutex::default(),
         registered: Instant::now(),
         launch_window: Mutex::default(),
+        depth: Mutex::default(),
     });
     db(state, move |s| {
         s.set_session_status(id, SessionStatus::Starting)

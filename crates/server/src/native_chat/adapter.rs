@@ -1,7 +1,7 @@
 //! [`NativeAdapter`]: a client run in this process, behind the server's
 //! [`ClientAdapter`].
 use super::*;
-use crate::chat_adapter::{Answers, ChatInit, ClientAdapter, Decision, Failure};
+use crate::chat_adapter::{Answers, ChatInit, ClientAdapter, Decision, Depth, Failure};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -93,7 +93,7 @@ impl ClientAdapter for NativeAdapter {
     async fn set_model(
         &mut self,
         model: Option<String>,
-        effort: Option<String>,
+        effort: Option<Depth>,
     ) -> Result<(), Failure> {
         self.input(Input::Model(model, effort))
     }

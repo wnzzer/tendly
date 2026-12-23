@@ -190,6 +190,7 @@ fn claude_reads_flags_inline_or_separate_and_accepts_empty_values() {
 
 fn init(args: &[&str]) -> ChatInit {
     ChatInit {
+        effort_default: false,
         full_trust: false,
         provider: "claude_code".into(),
         program: "claude".into(),

@@ -8,7 +8,7 @@
 //! conversation (appending, pages, snapshots and search), `supervisor.rs`
 //! starting a client and supervising it, `events.rs` what a client may report
 //! and what each event changes, and `socket.rs` the stream a view follows.
-use crate::chat_adapter::{ChatCommand, ChatInit, ClientAdapter, dispatch};
+use crate::chat_adapter::{ChatCommand, ChatInit, ClientAdapter, Depth, dispatch};
 use crate::{ApiError, AppState, Result, db, providers, session_record};
 use axum::{
     Json, Router,
@@ -201,6 +201,9 @@ pub struct ChatRuntime {
     /// The context window (and Claude Code's compaction window) it was
     /// launched with, to tell when the endpoint's setting has moved since.
     launch_window: Mutex<Option<crate::model_limits::LaunchWindow>>,
+    /// The depth last asked of the client, until it reports running at it and
+    /// the session keeps it for its next launch.
+    depth: Mutex<Option<Depth>>,
 }
 impl ChatRuntime {
     pub(crate) fn launch_window(&self) -> Option<crate::model_limits::LaunchWindow> {
@@ -558,6 +561,7 @@ impl ChatRuntime {
         let (commands, _) = mpsc::channel(1);
         ChatRuntime {
             speed: Default::default(),
+            depth: Mutex::default(),
             commands,
             stop: Notify::new(),
             changed: Notify::new(),

@@ -6,7 +6,7 @@
 //! handled to the end before the next. A request to Codex records what should
 //! follow its answer (a [`Then`]) instead of awaiting it, so no state is held
 //! across a wait. Turn indexes ensure replies belong to the active turn.
-use crate::chat_adapter::{Answers, ChatInit, Decision};
+use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use crate::native_chat::{
     Core, LaunchArgs, MAX_TEXT, NativeAdapter, NativeClient, Protocol, approval_scope,
     clear_command, clip, clip_value, count, is_clear, js_string, json_rpc_frame, native_id,
@@ -56,6 +56,11 @@ struct TurnExtra {
 enum Then {
     Initialize,
     ModelList,
+    /// The configuration Codex runs with, for the depth it names.
+    Configuration {
+        /// Asked for by the person, not by a launch.
+        chosen: bool,
+    },
     OpenThread {
         turn: usize,
         content: String,
@@ -100,10 +105,20 @@ struct Codex {
     speed: SharedSpeed,
     per_turn_speed: bool,
     listing: bool,
+    /// Requests for Codex's own configuration still to be answered.
+    reading: usize,
     awaiting_models: Option<(usize, String)>,
     models: Option<Vec<Value>>,
     default_model: Option<String>,
     effort: Option<String>,
+    /// The endpoint's depth, while the session is at the default.
+    endpoint_effort: Option<String>,
+    /// The depth Codex's own configuration sets, its launch flags aside.
+    configured_effort: Option<String>,
+    /// The default was chosen; what it is here is still being asked.
+    default_wanted: bool,
+    /// Each model's own default depth, from model/list.
+    model_efforts: HashMap<String, String>,
     approval_policy: Option<String>,
     sandbox_policy: Option<Value>,
     full_trust: bool,
@@ -164,6 +179,13 @@ impl Codex {
         self.core.cwd = init.cwd.clone();
         self.program = init.program.clone();
         let args = launch.args.clone();
+        // Said with each turn: a resumed thread goes by the depth it last
+        // ran at and not by the launch's.
+        self.effort = launched_effort(&args);
+        if init.effort_default {
+            self.core.effort_default = true;
+            self.endpoint_effort = self.effort.clone();
+        }
         self.launch = Some(launch);
         if init.full_trust {
             self.full_trust = true;
@@ -189,7 +211,7 @@ impl Codex {
 
     // -- CodexChat --
 
-    fn choose_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn choose_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         if self.core.active.is_some() {
             self.core
                 .raw_error("Wait for the current turn to finish before changing the model.");
@@ -200,11 +222,71 @@ impl Codex {
         {
             launch.thread.insert("model".into(), json!(model));
         }
-        if let Some(effort) = effort.filter(|e| !e.is_empty()) {
-            self.effort = Some(effort);
+        if effort.is_some() {
+            self.default_wanted = false;
+        }
+        match effort {
+            Some(Depth::Level(level)) => {
+                self.core.effort_default = false;
+                self.effort = Some(level);
+            }
+            Some(Depth::Default(Some(level))) => {
+                self.core.effort_default = true;
+                self.endpoint_effort = Some(level);
+                self.settle_default();
+            }
+            // Reported once Codex has said what its default is.
+            Some(Depth::Default(None)) => {
+                self.default_wanted = true;
+                return self.read_configuration(true);
+            }
+            None => self.settle_default(),
         }
         self.update_speed_support();
         self.restate_settings();
+    }
+    /// A thread keeps the last depth a turn named, and app-server's stable
+    /// protocol cannot unset it: `null` keeps it as absence does, and so does
+    /// `thread/resume`, whatever the launch says (seen in 0.179). So the
+    /// default is named: the one Codex's own configuration sets, else the
+    /// model's.
+    fn read_configuration(&mut self, chosen: bool) {
+        self.reading += 1;
+        self.rpc(
+            "config/read",
+            json!({"includeLayers": true, "cwd": self.core.cwd}),
+            Then::Configuration { chosen },
+            !chosen,
+        );
+    }
+    fn default_effort(&self) -> Option<String> {
+        self.endpoint_effort
+            .clone()
+            .or_else(|| self.configured_effort.clone())
+            .or_else(|| self.model_efforts.get(&self.selected_model()?).cloned())
+    }
+    /// Codex has said what it is going to about its default: go to it.
+    fn take_default(&mut self) {
+        self.default_wanted = false;
+        let endpoint = self.endpoint_effort.take();
+        if self.default_effort().is_none() && self.effort.is_some() {
+            self.endpoint_effort = endpoint;
+            self.core.raw_error("Codex has not said which thinking depth is this model's default, so it cannot be restored here. Choose a level instead.");
+            return;
+        }
+        self.core.effort_default = true;
+        self.settle_default();
+    }
+    /// At the default, a turn runs at what the default is for its model.
+    fn settle_default(&mut self) {
+        // What the configuration says goes before the model's own, so it is
+        // waited for.
+        if self.core.effort_default
+            && (self.endpoint_effort.is_some() || self.reading == 0)
+            && let Some(level) = self.default_effort()
+        {
+            self.effort = Some(level);
+        }
     }
     fn choose_permission(&mut self, mode: &str) {
         let (policy, sandbox) = match mode {
@@ -320,7 +402,14 @@ impl Codex {
             self.core.finish("interrupted");
             return;
         }
-        if self.listing && self.core.turns[turn].extra.fast {
+        // A resumed thread told nothing goes on at the depth it last ran at,
+        // which at the default may be one the person has since left.
+        let unsettled = self.core.effort_default
+            && self.effort.is_none()
+            && self.launch.as_ref().is_some_and(|l| l.resume.is_some());
+        if self.listing && self.core.turns[turn].extra.fast
+            || (self.listing || self.reading > 0) && unsettled
+        {
             self.awaiting_models = Some((turn, content));
             return;
         }
@@ -475,9 +564,14 @@ impl Codex {
                         .and_then(|l| l.thread.get("model"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    self.core.settings(None, model.as_deref(), None);
+                    let effort = self.effort.clone();
+                    self.core
+                        .settings(None, model.as_deref(), effort.as_deref());
                     self.core.initializing = false;
                     self.core.initialized = true;
+                    if self.core.effort_default && self.endpoint_effort.is_none() {
+                        self.read_configuration(false);
+                    }
                     // Asking for models must not hold up the session.
                     self.rpc(
                         "model/list",
@@ -492,8 +586,31 @@ impl Codex {
                     self.shutdown();
                 }
             },
+            Then::Configuration { chosen } => {
+                self.reading -= 1;
+                match result {
+                    Ok(result) => self.configured_effort = configured_effort(&result),
+                    Err(message) if chosen && self.default_wanted => {
+                        self.default_wanted = false;
+                        self.core.raw_error(&message);
+                    }
+                    Err(_) => {}
+                }
+                // The model's own default comes with the list.
+                if self.default_wanted && !self.listing && self.reading == 0 {
+                    self.take_default();
+                } else {
+                    self.settle_default();
+                }
+                self.update_speed_support();
+                self.restate_settings();
+                if let Some((turn, content)) = self.awaiting_models.take() {
+                    self.start_turn(turn, content);
+                }
+            }
             Then::ModelList => {
                 if let Ok(result) = result {
+                    self.model_efforts = default_efforts(&result);
                     self.models = codex_models(&result);
                     self.default_model = self.default_model.take().or_else(|| {
                         self.models.as_ref().and_then(|models| {
@@ -507,6 +624,12 @@ impl Codex {
                     });
                 }
                 self.listing = false;
+                // The configuration, still on its way, decides before the model.
+                if self.default_wanted && self.reading == 0 {
+                    self.take_default();
+                } else {
+                    self.settle_default();
+                }
                 self.update_speed_support();
                 self.restate_settings();
                 if let Some((turn, content)) = self.awaiting_models.take() {
@@ -530,7 +653,16 @@ impl Codex {
                 };
                 if let Some(model) = result["model"].as_str() {
                     self.default_model = Some(model.to_owned());
+                    self.settle_default();
                     self.update_speed_support();
+                }
+                // A resumed thread runs on at the depth it last ran at.
+                if self.effort.is_none()
+                    && !self.core.effort_default
+                    && self.launch.as_ref().is_some_and(|l| l.resume.is_some())
+                    && let Some(level) = result["reasoningEffort"].as_str()
+                {
+                    self.effort = Some(level.to_owned());
                 }
                 if self.base_sandbox.is_none()
                     && let Some(sandbox) = result
@@ -661,10 +793,15 @@ fn client(core: Core<Then, Responder, TurnExtra>) -> Codex {
         speed: SharedSpeed::default(),
         per_turn_speed: false,
         listing: false,
+        reading: 0,
         awaiting_models: None,
         models: None,
         default_model: None,
         effort: None,
+        endpoint_effort: None,
+        configured_effort: None,
+        default_wanted: false,
+        model_efforts: HashMap::new(),
         approval_policy: None,
         sandbox_policy: None,
         full_trust: false,
@@ -715,7 +852,7 @@ impl NativeClient for Codex {
     fn interrupt(&mut self) {
         self.interrupt_turn();
     }
-    fn select_model(&mut self, model: Option<String>, effort: Option<String>) {
+    fn select_model(&mut self, model: Option<String>, effort: Option<Depth>) {
         self.choose_model(model, effort);
     }
     fn set_permission_mode(&mut self, mode: String) {

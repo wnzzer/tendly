@@ -1307,3 +1307,21 @@ test("restarting clears the old process's context reading until the next turn", 
   const current = { seq: 3, type: "usage", context_tokens: 3000, context_window: 76000 };
   assert.equal(conversationView([...history, current], true).usage.context_window, 76000);
 });
+
+test("the default depth is remembered as the default, whatever level it comes to", () => {
+  const settings = values => ({ type: "settings", ...values });
+  const depth = (...events) => {
+    const { effort, effortDefault } = conversationView(events);
+    return [effort, effortDefault];
+  };
+  assert.deepEqual(depth(settings({ effort: "high" })), ["high", false]);
+  assert.deepEqual(depth(settings({ effort: "high" }), settings({ effort: "low", effort_default: true })), [
+    "low",
+    true,
+  ]);
+  // The client does not say what its default is: the level before is not it.
+  assert.deepEqual(depth(settings({ effort: "high" }), settings({ effort_default: true })), [undefined, true]);
+  // Settings that name no depth say nothing about it.
+  assert.deepEqual(depth(settings({ effort_default: true }), settings({ model: "opus" })), [undefined, true]);
+  assert.deepEqual(depth(settings({ effort_default: true }), settings({ effort: "low" })), ["low", false]);
+});

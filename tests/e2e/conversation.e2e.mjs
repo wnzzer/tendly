@@ -254,7 +254,7 @@ test('the model, thinking depth and permission chips change the running client i
   const effort = pane.locator('.chat-effort');
   await effort.waitFor();
   await (await chip(pane, 'effort')).locator('input[type=range]').fill('3');
-  await until(async () => (await sent()).some(message => message.request?.subtype === 'set_model' && message.request.effort === 'high'), 5000, 'the depth to be sent');
+  await until(async () => (await sent()).some(message => message.request?.subtype === 'apply_flag_settings' && message.request.settings.effortLevel === 'high'), 5000, 'the depth to be sent');
   await page.keyboard.press('Escape');
   const permission = await chip(pane, 'permission');
   assert.equal(await permission.locator('nav button').count(), 4);
@@ -262,8 +262,8 @@ test('the model, thinking depth and permission chips change the running client i
   await until(async () => (await stored(session)).some(event => event.type === 'settings' && event.permission_mode === 'accept_edits'), 5000, 'the mode to be reported');
   await pane.locator('.chat-permission .chip-menu-label').filter({ hasText: /\S/ }).waitFor();
   const requests = (await sent()).filter(message => message.type === 'control_request').map(message => message.request);
-  assert.deepEqual(requests.map(request => [request.subtype, request.model ?? request.mode, request.effort]), [
-    ['set_model', 'opus', undefined], ['set_model', 'sonnet', undefined], ['set_model', 'sonnet', 'high'], ['set_permission_mode', 'acceptEdits', undefined],
+  assert.deepEqual(requests.filter(request => request.subtype !== 'get_settings').map(request => [request.subtype, request.model ?? request.mode ?? request.settings?.effortLevel]), [
+    ['set_model', 'opus'], ['set_model', 'sonnet'], ['apply_flag_settings', 'high'], ['set_permission_mode', 'acceptEdits'],
   ]);
   await sendMessage(page, 'chat', 'still answering');
   await reply(pane, 1);

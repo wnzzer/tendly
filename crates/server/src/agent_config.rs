@@ -345,6 +345,7 @@ pub async fn endpoint(
                 secret_ref: None,
                 proxy_url: flat("proxy_url")?,
                 effort: flat("effort")?,
+                effort_default: false,
                 model_aliases: Default::default(),
                 models: Vec::new(),
                 api: None,

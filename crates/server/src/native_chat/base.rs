@@ -1,7 +1,7 @@
 //! The conversation's state (`ChatBase`): what reaches it, its turns, the
 //! requests and approvals it has open, and the events it emits.
 use super::*;
-use crate::chat_adapter::{Answers, ChatInit, Decision};
+use crate::chat_adapter::{Answers, ChatInit, Decision, Depth};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ pub enum Input {
     Steer(String, String),
     Approve(String, Decision, Option<Answers>),
     Interrupt,
-    Model(Option<String>, Option<String>),
+    Model(Option<String>, Option<Depth>),
     Permission(String),
     Shutdown,
     /// A message the client wrote, parsed.
@@ -127,6 +127,8 @@ pub struct Core<T, R, X> {
     pub(super) unsent: Arc<AtomicUsize>,
     pub native_session_id: Option<String>,
     pub permission_mode: Option<String>,
+    /// The session runs at the default depth, not one of its own.
+    pub effort_default: bool,
     /// The approval modes this client offers, reported with its settings.
     pub permission_modes: Option<&'static [&'static str]>,
 }
@@ -186,6 +188,7 @@ impl<T, R, X: Default> Core<T, R, X> {
             unsent: Arc::new(AtomicUsize::new(0)),
             native_session_id: None,
             permission_mode: None,
+            effort_default: false,
             permission_modes: protocol.permission_modes,
         }
     }
@@ -425,8 +428,8 @@ impl<T, R, X: Default> Core<T, R, X> {
                 .collect()
         });
         let selected = model.filter(|m| !m.is_empty() && m.encode_utf16().count() <= 128);
-        let depth = effort
-            .filter(|e| (1..=16).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_lowercase()));
+        // A level outside Tendly's (Codex's `minimal`) has no stop to show.
+        let depth = effort.filter(|e| EFFORTS.contains(e));
         let permission = self.permission_mode.clone().filter(|m| {
             (1..=24).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
         });
@@ -437,6 +440,7 @@ impl<T, R, X: Default> Core<T, R, X> {
         if list.is_none()
             && selected.is_none()
             && depth.is_none()
+            && !self.effort_default
             && permission.is_none()
             && modes.is_none()
         {
@@ -449,6 +453,9 @@ impl<T, R, X: Default> Core<T, R, X> {
         }
         if let Some(effort) = depth {
             event.insert("effort".into(), json!(effort));
+        }
+        if self.effort_default {
+            event.insert("effort_default".into(), json!(true));
         }
         if let Some(mode) = permission {
             event.insert("permission_mode".into(), json!(mode));

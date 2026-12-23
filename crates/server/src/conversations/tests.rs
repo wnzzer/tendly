@@ -93,9 +93,12 @@ fn an_unset_field_is_left_out_rather_than_sent_as_null() {
         command.get("effort").is_none(),
         "a null effort is rejected by the bridge as a malformed level"
     );
-    assert_eq!(model_command(Some("opus"), Some("high"))["effort"], "high");
+    assert_eq!(
+        model_command(Some("opus"), Some(&Depth::Level("high".into())))["effort"],
+        "high"
+    );
     // A depth-only change keeps whichever model the session already runs.
-    let depth_only = model_command(None, Some("high"));
+    let depth_only = model_command(None, Some(&Depth::Level("high".into())));
     assert!(depth_only.get("model").is_none());
     assert_eq!(depth_only["effort"], "high");
 }
@@ -165,6 +168,7 @@ fn full_trust_launches_use_the_native_unattended_mode_on_start_and_resume() {
     use crate::chat_adapter::ChatInit;
 
     let mut init = ChatInit {
+        effort_default: false,
         provider: "claude_code".into(),
         full_trust: true,
         program: "fixture".into(),

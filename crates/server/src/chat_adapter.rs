@@ -17,6 +17,31 @@ pub struct ChatInit {
     pub args: Vec<String>,
     pub cwd: String,
     pub resume_id: Option<String>,
+    /// The session was put back to the default thinking depth: a depth in
+    /// `args` is the endpoint's, and none means the client's own.
+    pub effort_default: bool,
+}
+
+/// A thinking depth for a running conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Depth {
+    Level(String),
+    /// No depth of the session's own: the endpoint's where it sets one, else
+    /// whatever the client runs when it is told nothing.
+    Default(Option<String>),
+}
+
+impl Depth {
+    /// The level to run at, unless it is the client's to decide.
+    pub fn level(&self) -> Option<&str> {
+        match self {
+            Self::Level(level) => Some(level),
+            Self::Default(level) => level.as_deref(),
+        }
+    }
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Default(_))
+    }
 }
 
 impl ChatInit {
@@ -81,7 +106,7 @@ pub enum ChatCommand {
     Interrupt,
     Model {
         model: Option<String>,
-        effort: Option<String>,
+        effort: Option<Depth>,
     },
     Permission {
         mode: String,
@@ -164,15 +189,21 @@ impl ChatCommand {
                     }
                     Some(_) => return Err("Invalid model selection."),
                 };
-                let effort = match object.get("effort") {
-                    None => None,
+                let level = |key: &str| match object.get(key) {
+                    None => Ok(None),
                     Some(Value::String(effort))
                         if (1..=16).contains(&effort.len())
                             && effort.bytes().all(|b| b.is_ascii_lowercase()) =>
                     {
-                        Some(effort.clone())
+                        Ok(Some(effort.clone()))
                     }
-                    Some(_) => return Err("Invalid reasoning effort."),
+                    Some(_) => Err("Invalid reasoning effort."),
+                };
+                let effort = match level("effort")? {
+                    Some(effort) if effort == "default" => {
+                        Some(Depth::Default(level("endpoint_effort")?))
+                    }
+                    effort => effort.map(Depth::Level),
                 };
                 if model.is_none() && effort.is_none() {
                     return Err("Choose a model or a thinking depth.");
@@ -222,7 +253,7 @@ pub trait ClientAdapter: Send + Sized + 'static {
     fn set_model(
         &mut self,
         model: Option<String>,
-        effort: Option<String>,
+        effort: Option<Depth>,
     ) -> impl Future<Output = Result<(), Failure>> + Send;
     fn set_permission_mode(
         &mut self,
