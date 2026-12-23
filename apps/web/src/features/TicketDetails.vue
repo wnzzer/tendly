@@ -13,6 +13,7 @@ import { REPORT_STATE_LABEL } from "./orchestrator-chat";
 import {
   acceptanceSummary,
   hasAutoChecks,
+  RISK_TIER_LABEL,
   latestReviewBudget,
   pushTargets,
   recoveryText,
@@ -214,6 +215,7 @@ const properties = computed(() => {
           [t("Model"), who.model],
           [t("Thinking depth"), who.effort],
         ]),
+    [t("Risk tier"), ticket.risk ? `${ticket.risk.tier} · ${t(RISK_TIER_LABEL[ticket.risk.tier])}` : ""],
     [
       t("Reviewer"),
       reviewer

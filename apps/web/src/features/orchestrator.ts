@@ -1137,6 +1137,7 @@ const ROW = {
   answer: { id: "answer", label: "Answer" },
   accept: { id: "accept", label: "Accept" },
   conditions: { id: "conditions", label: "View conditions" },
+  failure: { id: "conditions", label: "See failure" },
   force: { id: "force", label: "Accept anyway" },
   recheck: { id: "recheck", label: "Recheck" },
   adopt: { id: "adopt", label: "Adopt as delivery report" },
@@ -1145,6 +1146,11 @@ const ROW = {
   interrupt: { id: "interrupt", label: "Interrupt", danger: true },
   cancel: { id: "cancel", label: "Cancel ticket", danger: true },
 } as const satisfies Record<string, RowAction>;
+
+/** The main actions a list row keeps out as a pill: those that are the person's to do. */
+const PILL_ACTIONS: readonly RowAction[] = [ROW.answer, ROW.accept, ROW.failure, ROW.restart, ROW.endReview];
+export const isPillAction = (action: RowAction): boolean =>
+  PILL_ACTIONS.some(pill => pill.id === action.id && pill.label === action.label);
 
 /**
  * What a ticket's row offers in the drawer, the requirement page and the
@@ -1196,8 +1202,15 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
       if (!acceptance.force) return rows(ROW.accept, ...open);
       // Settling is the ordinary way to call it done: at every tier, right after the conditions.
       // "Accept anyway" stays for R0-R2; an R3 ticket is not forced from its row.
+      // Only the person's own confirmation left: that is accepting it, which a row opens the details for.
+      const unmet = unmetConditions(ticket.acceptance);
+      const main = hasFailedChecks(ticket.acceptance)
+        ? ROW.failure
+        : unmet.every(entry => entry.condition.kind === "person")
+          ? ROW.accept
+          : ROW.conditions;
       return rows(
-        ROW.conditions,
+        main,
         settle,
         hasAutoChecks(ticket.acceptance) ? ROW.recheck : undefined,
         forcePolicy(ticket) === "emergency_only" ? undefined : ROW.force,
@@ -1761,6 +1774,42 @@ export function unmetConditions(conditions: readonly Acceptance[]): UnmetConditi
     if (!condition.met) unmet.push({ condition, index, status: acceptanceStatus(condition) });
   }
   return unmet;
+}
+
+/**
+ * What keeps a ticket from being delivered, in words that say whose turn it
+ * is: a check that failed, one still running or to come, or the person's own
+ * confirmation. `failed` is apart so only it reads as trouble.
+ */
+export function acceptanceHint(
+  conditions: readonly Acceptance[],
+  t: (source: string, values?: Record<string, string>) => string,
+): { failed: string; rest: string } {
+  const unmet = unmetConditions(conditions);
+  const failed = unmet.filter(entry => entry.status === "failed");
+  const running = unmet.filter(entry => entry.status === "running");
+  const waiting = unmet.filter(entry => !failed.includes(entry) && !running.includes(entry));
+  const person = waiting.filter(entry => entry.condition.kind === "person");
+  const other = waiting.filter(entry => entry.condition.kind !== "person");
+  const labels = (entries: readonly UnmetCondition[]) =>
+    entries
+      .map(({ condition }) => (condition.label === "Cross-review" ? t("Cross-review") : condition.label))
+      .join(t(", "));
+  const alone = person.length === unmet.length;
+  return {
+    failed: failed.length ? t("Check failed: {labels}", { labels: labels(failed) }) : "",
+    rest: [
+      running.length ? t("Checking acceptance: {labels}", { labels: labels(running) }) : "",
+      other.length ? t("Still needed: {labels}", { labels: labels(other) }) : "",
+      !person.length
+        ? ""
+        : alone
+          ? t("Please confirm: {labels}", { labels: labels(person) })
+          : t("{count} more for you to confirm", { count: String(person.length) }),
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
 }
 
 /** Aggregate acceptance state counts and blocking conditions for UI display. */

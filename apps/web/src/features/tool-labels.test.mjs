@@ -7,7 +7,12 @@ import { zhCN } from "../i18n/index.ts";
 const zh = key => zhCN[key] ?? key;
 
 test("Tendly's own tools say what they do, however the client spells them", () => {
-  for (const name of ["mcp__tendly__tendly_ticket", "tendly / tendly_ticket", "mcp_tendly_tendly_ticket", "tendly_ticket"])
+  for (const name of [
+    "mcp__tendly__tendly_ticket",
+    "tendly / tendly_ticket",
+    "mcp_tendly_tendly_ticket",
+    "tendly_ticket",
+  ])
     assert.equal(toolName(name, zh), "更新工单", name);
   assert.equal(toolName("mcp__tendly__tendly_status", zh), "查看状态");
   assert.equal(toolName("mcp__tendly__tendly_brand_new", zh), "tendly_brand_new");

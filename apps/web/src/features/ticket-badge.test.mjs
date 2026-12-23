@@ -41,8 +41,11 @@ test("what needs the person, or stops the work, outranks the stage", () => {
   assert.equal(kind({ last_report: { state: "failed", summary: "x" } }), "blocked");
 });
 
-test("a handed-over ticket reads as in review, moving while its verifier works", () => {
-  assert.equal(kind({ stage: "review", activity: "idle" }), "review");
+test("a handed-over ticket reads as in review while a review is due, and as the person's once it is not", () => {
+  const review = status => ({ acceptance: [{ kind: "review", status, met: false }] });
+  assert.equal(kind({ stage: "review", activity: "idle" }), "waiting");
+  assert.equal(kind({ stage: "review", activity: "idle", ...review("pending") }), "review");
+  assert.equal(kind({ stage: "review", activity: "idle", ...review("failed") }), "waiting");
   assert.equal(kind({ stage: "review", activity: "idle", verifier_activity: "working" }), "review*");
   // Sent back to work by the brain: it is running again, not in review.
   assert.equal(kind({ stage: "review", activity: "working" }), "running*");

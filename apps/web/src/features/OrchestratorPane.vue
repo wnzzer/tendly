@@ -31,7 +31,7 @@ import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
 import { permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
-import { runChipSaysRunning, tokensReason } from "./ticket-run";
+import { runChipSaysRunning, tokensSummary } from "./ticket-run";
 import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
 import { AGENT_CLIENTS, agentClient, providerLabel } from "./clients";
@@ -53,8 +53,12 @@ import {
   checkRequirement,
   checkTicket,
   createBrain,
+  acceptanceHint,
   hasAutoChecks,
   hasFailedChecks,
+  isPillAction,
+  RISK_TIER_LABEL,
+  riskBadge,
   isAcceptanceRunning,
   oneLine,
   recheckRequirement,
@@ -105,7 +109,6 @@ import {
   settleNotes,
   settleTicket,
   endReviews,
-  unmetConditions,
   waitingOn,
   workingAfterDelivery,
   type AttentionItem,
@@ -590,11 +593,12 @@ async function handleAccept(ticket: Ticket, force = false) {
     busy.value = "";
   }
 }
-/** The unmet conditions' names, for the one line under a ticket that cannot be delivered yet. */
-const unmetLabels = (ticket: Ticket) =>
-  unmetConditions(ticket.acceptance)
-    .map(entry => (entry.condition.label === "Cross-review" ? t("Cross-review") : entry.condition.label))
-    .join("、");
+/** What a ticket that cannot be delivered yet still lacks, for the one line under it. */
+const unmetHint = (ticket: Ticket) => acceptanceHint(ticket.acceptance, t);
+const unmetText = (ticket: Ticket) => {
+  const { failed, rest } = unmetHint(ticket);
+  return [failed, rest].filter(Boolean).join(" · ");
+};
 function showAttentionChecks(ticket: Ticket): boolean {
   return (
     acceptBlocked.value === ticket.id || hasFailedChecks(ticket.acceptance) || isAcceptanceRunning(ticket.acceptance)
@@ -618,11 +622,7 @@ const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { se
 function rowPill(ticket: Ticket) {
   const actions = rowActions(ticket);
   const primary = actions.primary;
-  if (
-    primary &&
-    (primary.id === "answer" || primary.id === "accept" || primary.id === "restart" || primary.id === "end_review")
-  )
-    return primary;
+  if (primary && isPillAction(primary)) return primary;
   const opens = primary?.id === "open" || actions.menu.some(action => action.id === "open");
   return approvalPill(ticket) && opens ? { id: "open" as const, label: "Approve…" } : undefined;
 }
@@ -641,7 +641,8 @@ function pillHint(ticket: Ticket) {
         ? t("Answer its question")
         : t("Send your answer to the worker");
   if (pill?.id === "open") return t("Its worker waits for your approval; open its session to decide");
-  return pill?.id === "accept" ? t("Accept the delivered work") : "";
+  if (pill?.id === "conditions") return t("Open the details to see what failed");
+  return pill?.id === "accept" ? t("Open the details to check the work and accept it") : "";
 }
 const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
 type Place = "drawer" | "att" | "req";
@@ -711,9 +712,8 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
     case "open":
       openTicket(ticket);
       break;
+    // A list never accepts: the details show what was delivered, and the button that accepts it.
     case "accept":
-      void handleAccept(ticket);
-      break;
     case "conditions":
       showTicket(ticket.id);
       break;
@@ -1021,16 +1021,17 @@ function automaticSwitchNote(ticket: Ticket) {
   const endpoint = props.profiles.find(profile => profile.id === move.endpoint_id)?.name ?? move.endpoint_id;
   return t("Automatically switched to {endpoint}: {reason}", { endpoint, reason: move.reason });
 }
-/** The row's hover, and why its tokens are not shown when no client counted them. */
+/** The row's hover. */
 function rowTip(ticket: Ticket) {
-  const spent = ticketTokens.value[ticket.id];
-  const missing =
-    spent && !spent.available
-      ? t("Tokens unavailable: {reason}", { reason: t(tokensReason(spent.unmeasured[0]?.reason)) })
-      : "";
   const moved = automaticSwitchNote(ticket);
-  return [ticketTip(ticket), moved !== rowHint(ticket) && moved, missing].filter(Boolean).join("\n");
+  return [ticketTip(ticket), moved !== rowHint(ticket) && moved, ...rowExtras(ticket)].filter(Boolean).join("\n");
 }
+/** What a row leaves out to give its title room: the ordinary risk tier, and what the ticket has spent. */
+const rowExtras = (ticket: Ticket) =>
+  [
+    riskBadge(ticket) === "R1" ? `${t("Risk tier {tier}", { tier: "R1" })} · ${t(RISK_TIER_LABEL.R1)}` : "",
+    tokensSummary(ticketTokens.value[ticket.id], t),
+  ].filter(Boolean);
 /** A cancelled ticket's worker is stopped; where the work it left stays. */
 function cancelledNote(ticket: Ticket) {
   if (ticket.stage !== "cancelled" || !ticket.session_id) return "";
@@ -1053,8 +1054,7 @@ function rowHint(ticket: Ticket) {
   }
   const need = ticketAttention(ticket);
   if (need?.kind === "ready") {
-    const labels = unmetLabels(ticket);
-    return labels ? t("Acceptance not passed: {labels}", { labels }) : "";
+    return unmetText(ticket);
   }
   return (
     cancelledNote(ticket) ||
@@ -1112,6 +1112,11 @@ function toggleReviewFilter(next: ReviewFilter) {
     }
   }
 }
+/** The word names something only the person can move on. */
+const isYours = (ticket: Ticket) => {
+  const { waiting, tone } = ticketStatus(ticket);
+  return waiting && (tone === "wait" || tone === "ask");
+};
 const showRowState = (ticket: Ticket) => {
   const review = ticketReviewState(ticket, t, now.value);
   if (reviewHidesRowWord(review)) return false;
@@ -1615,11 +1620,11 @@ async function setUp() {
               v-if="attOpen && item.kind === 'ready' && item.ticket && showAttentionChecks(item.ticket)"
               class="att-checks"
             >
-              <span class="att-checks-msg" :title="unmetLabels(item.ticket)">{{
-                isAcceptanceRunning(item.ticket.acceptance)
-                  ? t("Checking acceptance: {labels}", { labels: unmetLabels(item.ticket) })
-                  : t("Acceptance not passed: {labels}", { labels: unmetLabels(item.ticket) })
-              }}</span>
+              <span class="att-checks-msg" :title="unmetText(item.ticket)"
+                ><b v-if="unmetHint(item.ticket).failed">{{ unmetHint(item.ticket).failed }}</b
+                ><template v-if="unmetHint(item.ticket).failed && unmetHint(item.ticket).rest"> · </template
+                >{{ unmetHint(item.ticket).rest }}</span
+              >
               <span class="att-checks-act">
                 <button type="button" class="orch-link" @click="showTicket(item.ticket.id)">
                   {{ t("Details") }}
@@ -1892,7 +1897,7 @@ async function setUp() {
                     <span class="nm"
                       ><span class="tr-key">{{ ticket.key }}</span
                       ><span class="tr-title">{{ ticket.title }}</span>
-                      <RiskBadge :ticket="ticket" />
+                      <RiskBadge quiet :ticket="ticket" />
                     </span>
                     <!-- The state word always shows (ACT-DES §三-1); the chip beside the actions
                          reports the turn itself, so when it is saying the worker is on one the word
@@ -1902,7 +1907,7 @@ async function setUp() {
                       <TicketReviewBadge :ticket="ticket" :now="now" />
                       <span
                         v-if="showRowState(ticket)"
-                        :class="['tr-st', { review: rowState(ticket).review }]"
+                        :class="['tr-st', { review: rowState(ticket).review, yours: isYours(ticket) }]"
                         :title="rowState(ticket).tip"
                         :aria-label="rowState(ticket).tip"
                         ><Icon v-if="rowState(ticket).accepted" class="tr-st-mark" name="check" :size="11" />{{
@@ -1913,6 +1918,8 @@ async function setUp() {
                         {{ rowState(ticket).repair }}
                       </span>
                     </span>
+                    <!-- The keyboard has no hover: focus spells out what the row leaves to its tooltip. -->
+                    <span v-if="rowExtras(ticket).length" class="tr-extras">{{ rowExtras(ticket).join(" · ") }}</span>
                   </div>
                   <input
                     v-if="pickable(ticket)"
@@ -2888,9 +2895,13 @@ async function setUp() {
 .att-checks-msg {
   min-width: 0;
   overflow: hidden;
-  color: var(--danger-ink);
+  color: var(--muted);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+.att-checks-msg > b {
+  color: var(--danger-ink);
+  font-weight: inherit;
 }
 .att-checks-act {
   display: flex;
@@ -3504,6 +3515,20 @@ async function setUp() {
   font-size: var(--text-xs);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+.tr-st.yours {
+  color: var(--warn-ink);
+}
+.tr-extras {
+  display: none;
+}
+.tr:focus-visible > .tr-extras {
+  display: block;
+  grid-column: 2 / -1;
+  padding-bottom: var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
 }
 /* A review's round and minutes are short and are the point: never cut. */
 .tr-st.review {

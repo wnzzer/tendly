@@ -3226,7 +3226,8 @@ function keydown(event: KeyboardEvent) {
                   <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
                     :class="{ 'in-words': toolInWords(entry.tool.name) }"
                     :title="entry.tool.name"
-                    >{{ shownTool(entry.tool.name) }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
+                    >{{ shownTool(entry.tool.name)
+                    }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
                   ><small>{{
                     entry.tool.activity && entry.tool.status === "running"
                       ? lastLine(entry.tool.activity)
@@ -3476,7 +3477,8 @@ function keydown(event: KeyboardEvent) {
                   <span :class="['tool-indicator', entry.tool.status]">{{ toolIndicator(entry.tool) }}</span><strong
                     :class="{ 'in-words': toolInWords(entry.tool.name) }"
                     :title="entry.tool.name"
-                    >{{ shownTool(entry.tool.name) }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
+                    >{{ shownTool(entry.tool.name)
+                    }}<template v-if="entry.tool.label"> · {{ entry.tool.label }}</template></strong
                   ><small>{{
                     entry.tool.activity && entry.tool.status === "running"
                       ? lastLine(entry.tool.activity)
