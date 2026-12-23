@@ -532,19 +532,19 @@ const dirty = computed(
   </component>
 </template>
 <style scoped>
+/* One grid for every client, so the last one on a line of its own is no wider than the rest. */
 .session-kinds {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
   gap: 6px;
 }
 .session-kinds label {
-  flex: 1 0 auto;
   flex-direction: row;
   align-items: center;
   justify-content: center;
   gap: 7px;
   min-height: 36px;
-  padding: 0 10px;
+  padding: 0 6px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
