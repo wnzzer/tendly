@@ -6,7 +6,7 @@
 //! A brief list carries `"brief": true` on each requirement view; the page
 //! reads a requirement in full (`GET /api/orchestrator/requirements/{id}`)
 //! when it opens it. The full list (no `brief`) is unchanged.
-use super::{person_view, requirement_view, settling::settle_view};
+use super::{SharedReads, person_view_with, requirement_view, settling::settle_view};
 use crate::{ApiError, AppState, db};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,25 +22,22 @@ const ROW_TEXT: usize = 200;
 const OUTPUT_TEXT: usize = 600;
 
 pub(super) async fn brief_list(state: &AppState, brain: SessionId) -> Result<Vec<Value>, ApiError> {
-    let (requirements, tickets, targets) = db(state, move |store| {
+    let (requirements, tickets) = db(state, move |store| {
         let requirements = store.requirements_of(brain)?;
         let mut tickets = Vec::with_capacity(requirements.len());
         for requirement in &requirements {
             tickets.push(store.tickets_of(requirement.id)?);
         }
-        Ok((
-            requirements,
-            tickets,
-            store.integration_review_targets(brain)?,
-        ))
+        Ok((requirements, tickets))
     })
     .await?;
+    let shared = SharedReads::load(state, brain).await?;
     let mut views = Vec::with_capacity(requirements.len());
     for (requirement, tickets) in requirements.iter().zip(tickets) {
         let mut view = if over(requirement, &tickets) && quiet(state, &tickets).await? {
-            cold_view(state, requirement, &tickets, &targets)
+            cold_view(state, requirement, &tickets, &shared.targets)
         } else {
-            person_view(state, requirement, &tickets).await?
+            person_view_with(state, requirement, &tickets, &shared).await?
         };
         brief(&mut view);
         views.push(view);

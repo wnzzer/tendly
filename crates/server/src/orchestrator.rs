@@ -1000,7 +1000,8 @@ fn live(ticket: &Ticket) -> bool {
 /// How far a requirement is, from its tickets and conditions.
 pub fn progress(requirement: &Requirement, tickets: &[Ticket]) -> Value {
     let counted: Vec<&Ticket> = tickets.iter().filter(|t| live(t)).collect();
-    let mut stages: HashMap<&'static str, usize> = HashMap::new();
+    // Ordered: the page tells an unchanged view by its JSON text.
+    let mut stages: BTreeMap<&'static str, usize> = BTreeMap::new();
     for ticket in &counted {
         let name = match ticket.stage {
             TicketStage::Draft => "draft",
@@ -1295,12 +1296,41 @@ async fn person_view(
     requirement: &Requirement,
     tickets: &[Ticket],
 ) -> Result<Value, ApiError> {
-    let brain = requirement.brain_session_id;
-    let targets = db(state, move |store| store.integration_review_targets(brain)).await?;
-    let mut view = requirement_view(requirement, tickets, &targets);
+    let shared = SharedReads::load(state, requirement.brain_session_id).await?;
+    person_view_with(state, requirement, tickets, &shared).await
+}
+
+/// What every requirement view of a brain is built from. It is the same for
+/// all of them and counts every working session, so a list reads it once.
+struct SharedReads {
+    targets: HashMap<TicketId, tendly_domain::IntegrationTarget>,
+    pool: crate::endpoint_routing::Pool,
+    preferred: HashMap<ProviderKind, Uuid>,
+}
+
+impl SharedReads {
+    async fn load(state: &AppState, brain: SessionId) -> Result<Self, ApiError> {
+        Ok(Self {
+            targets: db(state, move |store| store.integration_review_targets(brain)).await?,
+            pool: crate::endpoint_routing::Pool::load(state).await?,
+            preferred: crate::endpoint_routing::preferred(state).await?,
+        })
+    }
+}
+
+async fn person_view_with(
+    state: &AppState,
+    requirement: &Requirement,
+    tickets: &[Ticket],
+    shared: &SharedReads,
+) -> Result<Value, ApiError> {
+    let SharedReads {
+        targets,
+        pool,
+        preferred,
+    } = shared;
+    let mut view = requirement_view(requirement, tickets, targets);
     let settings = crate::scheduler::settings(state);
-    let pool = crate::endpoint_routing::Pool::load(state).await?;
-    let preferred = crate::endpoint_routing::preferred(state).await?;
     for (index, ticket) in tickets.iter().enumerate() {
         if ticket.stage == TicketStage::Queued
             && let Some(hold) = crate::scheduler::endpoint_held(ticket)
@@ -1308,7 +1338,7 @@ async fn person_view(
             view["tickets"][index]["held_endpoint"] = json!(hold);
         }
         view["tickets"][index]["fallback_options"] = json!(
-            crate::endpoint_routing::candidates(ticket, &pool, &preferred)
+            crate::endpoint_routing::candidates(ticket, pool, preferred)
                 .into_iter()
                 .filter(|id| Some(*id) != ticket.endpoint_id)
                 .map(|id| {
@@ -3117,11 +3147,12 @@ async fn list_requirements(
         return Ok(Json(json!({ "requirements": views })));
     }
     let requirements = db(&state, move |store| store.requirements_of(brain)).await?;
+    let shared = SharedReads::load(&state, brain).await?;
     let mut views = Vec::new();
     for requirement in requirements {
         let id = requirement.id;
         let tickets = db(&state, move |store| store.tickets_of(id)).await?;
-        views.push(person_view(&state, &requirement, &tickets).await?);
+        views.push(person_view_with(&state, &requirement, &tickets, &shared).await?);
     }
     Ok(Json(json!({ "requirements": views })))
 }

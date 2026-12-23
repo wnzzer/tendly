@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reuseUnchanged } from "./ledger-views.ts";
+import { CLOCK_EVERY, clockDue, reuseUnchanged } from "./ledger-views.ts";
 
 const view = (id, stage = "running") => ({ requirement: { id }, tickets: [{ id: `${id}-t`, stage }] });
 
@@ -43,4 +43,10 @@ test("a view put in from elsewhere (not seen by a poll) is replaced by the poll'
   const next = reuseUnchanged(placed, [view("a")], texts);
   assert.equal(next.changed, true);
   assert.notEqual(next.views[0], views[0]);
+});
+
+test("the clock moves with new data, and otherwise only when it is due", () => {
+  assert.equal(clockDue(1000, true, 1001), true);
+  assert.equal(clockDue(1000, false, 1000 + CLOCK_EVERY - 1), false);
+  assert.equal(clockDue(1000, false, 1000 + CLOCK_EVERY), true);
 });

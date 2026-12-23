@@ -1,5 +1,17 @@
 <script setup lang="ts">
-import { computed, h, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from "vue";
+import {
+  computed,
+  h,
+  inject,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+  type Ref,
+} from "vue";
 import { WORKSPACE_GIT } from "./workspace-git";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import {
@@ -140,7 +152,7 @@ import { useSubagentDock } from "./subagent-dock";
 import type { Virtualizer } from "@tanstack/vue-virtual";
 import VirtualRows from "./VirtualRows.vue";
 import { estimatePlanHeight, estimateRowHeight, rowHeights } from "./row-heights";
-import { followsAfterScroll, PERSON_WINDOW_MS, UPWARD_KEYS } from "./scroll-follow";
+import { followsAfterScroll, keyHeading, PERSON_WINDOW_MS, type Heading } from "./scroll-follow";
 import { filterModels, mergeModels, resolveModel, offeredModels, sessionModel } from "./model-choices";
 import { openLightbox } from "./image-lightbox";
 import {
@@ -217,7 +229,7 @@ const supported = computed(() => isPreview.value || capabilities.structuredChat 
 const mode = ref<"structured" | "pty" | undefined>(props.previewSnapshot?.mode),
   running = ref(props.previewSnapshot?.running ?? false),
   truncated = ref(!!props.previewSnapshot?.truncated),
-  events = ref<ChatEvent[]>(props.previewSnapshot?.events ?? []);
+  events = shallowRef<ChatEvent[]>(props.previewSnapshot?.events ?? []);
 const legacyAvailable = computed(
   () =>
     !isPreview.value &&
@@ -1667,9 +1679,20 @@ let generation = 0,
 // Whether the view keeps following the newest output (scroll-follow.ts): a
 // person scrolling up stops it at once, coming back near the bottom resumes it.
 let lastScrollTop = 0,
-  personAt = 0;
-function byPerson() {
+  personAt = -Infinity,
+  heading: Heading | undefined,
+  pointerHeld: AbortController | undefined;
+const bottomGap = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight;
+/** The person's hand is on the view, heading `way` if their input says. */
+function byPerson(way?: Heading) {
   personAt = performance.now();
+  heading = way;
+  const el = viewport.value;
+  if (!el) return;
+  // Decided before the scroll it causes lands, so a reply streaming in cannot
+  // pull the view back down in between. Already at an end, no scroll will come.
+  if (way === "up" && el.scrollTop > 0) stopFollowing();
+  if (way === "down" && !followBottom.value && bottomGap(el) <= 1) followBottom.value = true;
 }
 function atBottom() {
   const el = viewport.value;
@@ -1678,17 +1701,22 @@ function atBottom() {
     return;
   }
   measureOverflow(el);
-  const movedUp = el.scrollTop < lastScrollTop - 1;
+  const moved = el.scrollTop - lastScrollTop,
+    now = performance.now(),
+    person = !!pointerHeld || now - personAt < PERSON_WINDOW_MS;
   lastScrollTop = el.scrollTop;
-  followBottom.value = followsAfterScroll({
+  // A flick coasts on long after the finger left: a scroll carries on as theirs.
+  if (person && moved && !followBottom.value) personAt = now;
+  const follows = followsAfterScroll({
     following: followBottom.value,
-    movedUp,
-    byPerson: performance.now() - personAt < PERSON_WINDOW_MS,
-    gap: el.scrollHeight - el.scrollTop - el.clientHeight,
+    moved,
+    byPerson: person,
+    heading,
+    gap: bottomGap(el),
   });
+  if (follows) followBottom.value = true;
+  else if (followBottom.value) stopFollowing();
 }
-// Each is decided before the scroll it causes lands, so a reply streaming in
-// cannot pull the view back down in between.
 // The virtualizer keeps correcting a scroll to the last row for seconds while
 // rows grow (its private scrollState); a person turning away ends that too, or
 // a streaming reply pulls the view back down under the wheel.
@@ -1698,8 +1726,8 @@ function stopFollowing() {
   if (list) list.scrollState = null;
 }
 function timelineWheel(event: WheelEvent) {
-  byPerson();
-  if (event.deltaY < 0) stopFollowing();
+  // A pinch zooms and a sideways wheel scrolls a wide block: neither moves the view.
+  if (event.deltaY && !event.ctrlKey) byPerson(event.deltaY < 0 ? "up" : "down");
 }
 let touchY: number | undefined;
 function timelineTouchStart(event: TouchEvent) {
@@ -1707,15 +1735,32 @@ function timelineTouchStart(event: TouchEvent) {
   touchY = event.touches[0]?.clientY;
 }
 function timelineTouchMove(event: TouchEvent) {
-  byPerson();
   const y = event.touches[0]?.clientY;
-  if (touchY !== undefined && y !== undefined && y > touchY + 4) stopFollowing();
+  if (y === undefined || touchY === undefined || Math.abs(y - touchY) <= 4) return;
+  byPerson(y > touchY ? "up" : "down");
+  touchY = y;
 }
 function timelineKeydown(event: KeyboardEvent) {
-  if (event.metaKey || event.ctrlKey || event.altKey) return;
-  byPerson();
-  if (UPWARD_KEYS.has(event.key)) stopFollowing();
+  const way = keyHeading(event);
+  // Space on a control in the conversation presses it.
+  if (way && (event.key !== " " || event.target === viewport.value)) byPerson(way);
 }
+/** A mouse held down may be dragging the scrollbar, for as long as it likes and either way. */
+function timelinePointerDown(event: PointerEvent) {
+  byPerson();
+  if (event.pointerType === "touch") return;
+  pointerHeld?.abort();
+  const held = (pointerHeld = new AbortController());
+  const release = () => {
+    held.abort();
+    if (pointerHeld === held) pointerHeld = undefined;
+  };
+  const options = { signal: held.signal, capture: true, passive: true };
+  for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, release, options);
+  // Letting go of a scrollbar may send no pointerup: the next move says the button is up.
+  window.addEventListener("pointermove", move => !move.buttons && release(), options);
+}
+onBeforeUnmount(() => pointerHeld?.abort());
 /** Whether the person is selecting text in the conversation: following new output would pull it away. */
 function selectingInTimeline(el: HTMLElement) {
   const selection = window.getSelection();
@@ -1732,6 +1777,8 @@ async function scrollToLatest(force = false) {
   const count = rows.value.rows.length;
   if (count) windowed()?.scrollToIndex(count - 1, { align: "end" });
   el.scrollTop = el.scrollHeight;
+  // Ours, not the person's: the next scroll is measured from here.
+  lastScrollTop = el.scrollTop;
   followBottom.value = true;
 }
 const speedRefresh = ref(0);
@@ -3119,7 +3166,7 @@ function keydown(event: KeyboardEvent) {
       @touchstart.passive="timelineTouchStart"
       @touchmove.passive="timelineTouchMove"
       @keydown="timelineKeydown"
-      @pointerdown="byPerson"
+      @pointerdown="timelinePointerDown"
       role="log"
       :aria-label="t('Conversation messages')"
       aria-live="polite"
