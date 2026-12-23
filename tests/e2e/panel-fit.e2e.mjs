@@ -120,7 +120,7 @@ test('a narrow ticket panel keeps its status on one row and a review short', asy
         await page.goto(gateway.base);
         if (look.phone) await page.locator('button', { hasText: /^工单/ }).first().click();
         await page.locator('.panel-status [data-slots]').waitFor();
-        await page.locator(`[data-ticket="${idOf('INT5')}"] .tr-st.review`).waitFor();
+        await page.locator(`[data-ticket="${idOf('INT5')}"] .rv-badge`).waitFor();
         await page.locator('.panel-status .tokens, .panel-status [data-native-warning]').first().waitFor();
         await page.evaluate(() => document.fonts.ready);
         await page.waitForTimeout(400);
@@ -140,13 +140,13 @@ test('a narrow ticket panel keeps its status on one row and a review short', asy
       assert.match(await page.locator('[data-native-warning]').getAttribute('title'), /^原生进程 30\/32\n已接近上限/);
 
       // 2. A review reads short and whole; the sentence it stands for is its hover.
-      const review = page.locator(`[data-ticket="${idOf('INT5')}"] .tr-st.review`);
+      const review = page.locator(`[data-ticket="${idOf('INT5')}"] .rv-badge`);
       assert.equal((await review.innerText()).trim(), '复审 2 · 7m', where);
-      assert.equal(await review.getAttribute('title'), '已认可·等复审 · 复审中 · 第 2 轮 · 已 7 分钟 · 修复第 1 轮', where);
-      assert.equal(await review.locator('svg.tr-st-mark').count(), 1, `${where}: a check stands for the accepted report`);
-      const blocked = page.locator(`[data-ticket="${idOf('CLEAN-OLD')}"] .tr-st.review`);
-      assert.equal((await blocked.innerText()).trim(), '复审 2 阻塞', where);
-      assert.equal(await blocked.getAttribute('title'), '复审第 2 轮仍阻塞 · 修复第 2 轮', where);
+      assert.equal(await review.getAttribute('title'), '复审中 · 第 2 轮 · 已 7 分钟 · 修复第 1 轮', where);
+      assert.equal(await review.locator('svg.rv-accepted').count(), 1, `${where}: a check stands for the accepted report`);
+      const blocked = page.locator(`[data-ticket="${idOf('CLEAN-OLD')}"] .rv-badge`);
+      assert.equal((await blocked.innerText()).trim(), '复审阻塞', where);
+      assert.match(await blocked.getAttribute('title'), / · 自动修复已用尽$/, where);
       for (const word of [review, blocked]) {
         const cut = await word.evaluate(element => ({ clipped: element.scrollWidth > element.clientWidth + 1, right: element.getBoundingClientRect().right, row: element.closest('.tr').getBoundingClientRect().right }));
         assert.ok(!cut.clipped && cut.right <= cut.row + 0.5, `${where}: the review word is not cut`);

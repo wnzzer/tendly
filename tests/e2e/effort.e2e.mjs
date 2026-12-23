@@ -130,11 +130,11 @@ for (const [name, open] of [['a session', openSession], ['a super agent', openBr
     await until(async () => (await settings(session.id)).effort_default === true, 5000, 'the default to be in effect');
     assert.deepEqual(asked, ['']);
     // This endpoint sets no depth: the client's own, and what that is.
-    await until(async () => (await label(menu)) === '客户端默认 · 中', 3000, 'the panel to say so');
+    await until(async () => (await label(menu)) === '客户端默认 · medium', 3000, 'the panel to say so');
     assert.deepEqual(await kept(session.id), [null, true]);
     await page.reload();
     let again = await openChip(page, pane);
-    assert.deepEqual([await again.input.inputValue(), await label(again.menu)], ['0', '客户端默认 · 中']);
+    assert.deepEqual([await again.input.inputValue(), await label(again.menu)], ['0', '客户端默认 · medium']);
     const launches = async () => (await clients()).filter(entry => entry.event === 'args').length, before = await launches();
     await browser.api(`/sessions/${session.id}/restart`, {});
     await until(async () => (await launches()) > before, 15000, 'the client to start again');
@@ -155,7 +155,7 @@ test('the default is the endpoint’s depth where it sets one', async () => {
   const { page, slider, menu } = await show(opened);
   await drag(page, slider, [1, 0]);
   await until(async () => (await settings(session.id)).effort_default === true, 5000, 'the default to be in effect');
-  await until(async () => (await label(menu)) === '端点默认 · 高', 3000, 'the panel to say so');
+  await until(async () => (await label(menu)) === '端点默认 · high', 3000, 'the panel to say so');
   assert.equal((await settings(session.id)).effort, 'high');
   assert.deepEqual(await kept(session.id), ['high', true]);
   await page.close();
@@ -253,7 +253,7 @@ test('a ticket’s depth goes back to the default, and is saved so', async () =>
   assert.deepEqual(values(frames), [3, 2, 1, 0]);
   assert.deepEqual(only(frames, 'disabled'), [false]);
   assert.deepEqual(only(frames, 'opacity'), [1]);
-  assert.equal(await label(menu), '端点默认 · 中');
+  assert.equal(await label(menu), '端点默认 · medium');
   if (process.env.TENDLY_EFFORT_SHOTS) await page.screenshot({ path: join(process.env.TENDLY_EFFORT_SHOTS, 'ticket-default.png') });
   await page.locator('[form=td-configuration]').click();
   await until(async () => !(await planned()).effort, 5000, 'the ticket to be saved');

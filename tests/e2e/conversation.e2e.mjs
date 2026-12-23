@@ -72,7 +72,7 @@ test('tool calls show their outcome and output, and the reply its cost, across a
   await bash.locator('summary').click();
   assert.equal((await bash.locator('pre').innerText()).trim(), 'ls: denied');
   assert.match(await pane.locator('.chat-turn-usage').innerText(), /42.*4/);
-  assert.match(await pane.locator('.chat-usage').innerText(), /44\/200k/);
+  assert.match(await pane.locator('.chat-usage').textContent(), /44\/200k/);
   const events = await stored(session);
   assert.equal(toolStatus(events, 'read-1'), 'completed');
   assert.equal(toolStatus(events, 'bash-1'), 'failed');
@@ -80,7 +80,7 @@ test('tool calls show their outcome and output, and the reply its cost, across a
   await page.reload();
   await reply(pane);
   await pane.locator('[data-tool-id="bash-1"] .tool-indicator.failed').waitFor();
-  assert.match(await pane.locator('.chat-usage').innerText(), /44\/200k/);
+  assert.match(await pane.locator('.chat-usage').textContent(), /44\/200k/);
   assert.deepEqual(browser.errors, []);
 });
 
@@ -578,11 +578,12 @@ test('scrolling up with the wheel while a reply streams stops following it', asy
   await sendMessage(page, 'chat', 'stream:1500');
   await page.waitForTimeout(1000);
   const timeline = pane.locator('.chat-timeline'), box = await timeline.boundingBox();
-  await page.mouse.move(box.x + box.width / 2, box.y + 100);
   // One turn of the wheel at a time, back to the bottom in between: each
-  // should leave the view where it was scrolled to. Most are undone.
+  // should leave the view where it was scrolled to. The button that goes back
+  // takes the mouse with it, onto the composer.
   const kept = [];
   for (let i = 0; i < 4; i++) {
+    await page.mouse.move(box.x + box.width / 2, box.y + 100 + i);
     await page.mouse.wheel(0, -300);
     await page.waitForTimeout(400);
     const gap = await timeline.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight);

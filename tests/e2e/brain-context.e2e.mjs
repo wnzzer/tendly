@@ -81,7 +81,8 @@ test('a brain reloads its endpoint on restart and drops overrides on switch and 
   const page = await browser.newPage();
   await page.goto(gateway.base);
   const meter = page.locator('.orch-chat .context-ring-scale');
-  await meter.filter({ hasText: '76k' }).waitFor();
+  // The panel is narrow: the ring stands alone, its figures kept for the hover and a wider pane.
+  await meter.filter({ hasText: '76k' }).waitFor({ state: 'attached' });
   const title = async () =>
     (await page.locator('.orch-chat .context-ring').getAttribute('title')).replace(/,/g, '');
   await until(async () => (await title()).includes('80000'), 10000, 'configured window beside the usable budget');
@@ -100,20 +101,21 @@ test('a brain reloads its endpoint on restart and drops overrides on switch and 
     window: 'model_context_window=96000',
   });
   assert.equal((await context()).configured.tokens, 96000);
-  await meter.filter({ hasText: '92k' }).waitFor();
+  await meter.filter({ hasText: '92k' }).waitFor({ state: 'attached' });
   await until(async () => (await title()).includes('96000'), 10000, 'refreshed window for the same model');
   await setWindow(a, undefined);
   await api(path + '/restart', {});
   await say('Cleared');
   await completed(brain.id, 3);
   assert.deepEqual(await probe(), { event: 'window-probe', probe: 'after', prior: true });
-  await meter.filter({ hasText: '120k' }).waitFor();
+  await meter.filter({ hasText: '120k' }).waitFor({ state: 'attached' });
   assert.doesNotMatch(await title(), /96000/);
   await setWindow(a, 80000);
   await api(path + '/restart', {});
   await say('Limited again');
   await completed(brain.id, 4);
-  await meter.filter({ hasText: '76k' }).waitFor();
+  // The panel is narrow: the ring stands alone, its figures kept for the hover and a wider pane.
+  await meter.filter({ hasText: '76k' }).waitFor({ state: 'attached' });
   const route = '/orchestrator/brains/' + brain.id;
   await api(route + '/switch', {
     provider: 'codex',
@@ -123,7 +125,7 @@ test('a brain reloads its endpoint on restart and drops overrides on switch and 
   });
   await completed(brain.id, 5);
   assert.deepEqual(await probe(), { event: 'window-probe', probe: 'beta', prior: false });
-  await meter.filter({ hasText: '120k' }).waitFor();
+  await meter.filter({ hasText: '120k' }).waitFor({ state: 'attached' });
   assert.doesNotMatch(await title(), /80000/);
   const { session } = await api(route + '/handoff', { provider: 'claude_code', endpoint_profile_id: c.id });
   await completed(session.id, 1);
