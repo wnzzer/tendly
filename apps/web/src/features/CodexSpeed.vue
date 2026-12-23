@@ -119,7 +119,7 @@ watch(
         ? {}
         : {
             label,
-            title: t('Codex speed') + ' · ' + label,
+            caption: t('Codex speed'),
             active: fast && available && !problem,
             tone: problem ? 'danger' : undefined,
           }

@@ -50,11 +50,7 @@ function pick(mode: string) {
     :label="permissionName"
     :tone="permissionDanger ? 'danger' : undefined"
     :disabled="!changeable"
-    :title="
-      changeable
-        ? t('How tools are approved')
-        : t('Wait for the current turn and approvals to finish before changing this.')
-    "
+    :title="changeable ? undefined : t('Wait for the current turn and approvals to finish before changing this.')"
     ><template #mark><Icon name="shield" :size="12" /></template>
     <div class="chat-permission-body">
       <header>{{ t("How tools are approved") }}</header>
@@ -107,11 +103,6 @@ function pick(mode: string) {
   max-height: min(340px, 66vh);
   overflow-y: auto;
   padding: 5px;
-}
-/* The unattended mode is the one that stops asking, so it is the one that has
-   to look different from every other chip rather than merely selected. */
-.chat-permission {
-  max-width: 150px;
 }
 /* Tall enough that a fixed list of four does not scroll by two pixels, and
    still bounded for a short screen. */

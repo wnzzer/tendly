@@ -168,9 +168,6 @@ details.chat-branch-choices > summary {
   cursor: pointer;
 }
 
-.chat-branch {
-  max-width: min(30%, 160px);
-}
 .chat-branch :deep(.chip-menu-panel) {
   min-width: 220px;
   width: max-content;
