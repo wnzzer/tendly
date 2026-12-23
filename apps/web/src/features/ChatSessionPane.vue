@@ -2166,7 +2166,9 @@ async function send(queue = false) {
 }
 const failureId = computed(() => lastFailure(view.value.items, view.value.turn));
 /** What the last turn was asked, when it failed before doing anything: the super agent's pane routes its own. */
-const retryText = computed(() => (orchestrator ? undefined : retryMessage(view.value.items, view.value.turn)));
+const retryText = computed(() =>
+  orchestrator ? undefined : retryMessage(view.value.items, view.value.turn, view.value.turnError),
+);
 const canRetry = computed(() => !!retryText.value && canDeliver.value);
 /** Send the failed turn's message again, as a new one; what is being written in the composer stays. */
 async function retryTurn() {
@@ -3136,7 +3138,7 @@ function keydown(event: KeyboardEvent) {
         :scroll-margin="rowsMargin"
         :estimate="rowHeight"
         :measured="rememberRowHeight"
-        :memo="[running, slowNow, locale, failureId, canRetry, canOpenEndpoint]"
+        :memo="[running, slowNow, locale, failureId, view.turnError, canRetry, canOpenEndpoint]"
         @resize="onRowsResize"
         @range="onRowsRange"
       >
@@ -3401,7 +3403,7 @@ function keydown(event: KeyboardEvent) {
         <ChatFailure
           v-else-if="item.type === 'error'"
           :text="item.text"
-          :retry="item.id === failureId && canRetry"
+          :retry="item.id === view.turnError && canRetry"
           :endpoint="item.id === failureId && canOpenEndpoint"
           @retry="retryTurn"
           @endpoint="openEndpointChoices"

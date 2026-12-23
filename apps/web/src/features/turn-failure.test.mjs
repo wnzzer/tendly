@@ -5,6 +5,7 @@ import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { conversationView } from "./chat-model.ts";
 import { endpointStatus, lastFailure, retryMessage } from "./turn-failure.ts";
 
 let server, ChatFailure, i18n;
@@ -38,14 +39,67 @@ test("the endpoint's status is read from the ways clients print it, and from not
   assert.equal(endpointStatus("HTTP 200"), undefined);
 });
 
+/** What a retry would send after these events, as the server stores them. */
+const retried = (...events) => {
+  const view = conversationView(
+    events.flat().map((event, seq) => ({ seq, ...event })),
+    true,
+  );
+  return retryMessage(view.items, view.turn, view.turnError);
+};
+const asks = (id, text = id) => [
+  { type: "message", id, role: "user", text },
+  { type: "turn", id, status: "running" },
+];
+const ends = (id, status) => ({ type: "turn", id, status });
+const answer = id => ({ type: "message", id: `a-${id}`, role: "assistant", text: "ok" });
+const says = message => ({ type: "error", message });
+const failed = id => [...asks(id), says("request failed: HTTP 502 Bad Gateway"), ends(id, "failed")];
+const answered = id => [...asks(id), answer(id), ends(id, "completed")];
+const switched = { type: "configuration", id: "c", profile_name: "Other", text: "" };
+
+test("an error said after a turn that completed never offers its message again", () => {
+  for (const message of ["The model could not be changed.", "Restart failed: no such endpoint"])
+    assert.equal(retried(answered("one"), says(message)), undefined, message);
+  assert.equal(retried(asks("one"), ends("one", "completed"), says("Permission mode refused")), undefined);
+  assert.equal(retried(answered("one"), switched, says("Restart failed: x")), undefined);
+  assert.equal(retried(failed("one"), answered("two"), says("Restart failed: x")), undefined);
+  // Refused while the turn ran, which then completed or was stopped.
+  assert.equal(retried(asks("one"), says("Permission mode refused"), ends("one", "completed")), undefined);
+  assert.equal(retried(asks("one"), says("Permission mode refused"), ends("one", "interrupted")), undefined);
+});
+
+test("a failed turn's message can go again, also once its endpoint was switched", () => {
+  assert.equal(retried(failed("one")), "one");
+  assert.equal(retried(failed("one"), switched), "one");
+  assert.equal(retried(failed("one"), switched, { type: "ready" }), "one");
+  assert.equal(retried(failed("one"), says("Permission mode refused")), "one", "a later error is not its own");
+  assert.equal(retried(answered("one"), failed("two"), switched), "two");
+  // The client never got it: no turn was started.
+  assert.equal(
+    retried(answered("one"), asks("two")[0], says("Message dispatch failed."), ends("two", "failed")),
+    "two",
+  );
+  assert.equal(retried(failed("one"), asks("two")), undefined, "already going on");
+  assert.equal(retried(failed("one"), { type: "cleared" }), undefined);
+});
+
+test("the error that offers it is the failed turn's own", () => {
+  const events = [...failed("one"), says("Permission mode refused")].map((event, seq) => ({ seq, ...event }));
+  assert.equal(conversationView(events, true).turnError, "error:2");
+});
+
 test("a failed turn can be asked again only while nothing ran in it", () => {
-  assert.equal(retryMessage([user("one"), said("ok"), user("two"), error], "failed"), "two");
-  assert.equal(retryMessage([user("one"), tool, said("ok"), user("two"), error], "failed"), "two", "an earlier turn");
-  assert.equal(retryMessage([user("two"), tool, error], "failed"), undefined, "a tool ran");
-  assert.equal(retryMessage([user("two"), { type: "approval", id: "p" }, error], "failed"), undefined);
-  assert.equal(retryMessage([user("one"), user("more", { steered: true }), error], "failed"), undefined);
-  assert.equal(retryMessage([user("two"), error], "running"), undefined, "already going on");
-  assert.equal(retryMessage([error], "failed"), undefined, "nothing to send");
+  const again = (items, turn = "failed") => retryMessage(items, turn, "e");
+  assert.equal(again([user("one"), said("ok"), user("two"), error]), "two");
+  assert.equal(again([user("one"), tool, said("ok"), user("two"), error]), "two", "an earlier turn");
+  assert.equal(again([user("two"), tool, error]), undefined, "a tool ran");
+  assert.equal(again([user("two"), { type: "approval", id: "p" }, error]), undefined);
+  assert.equal(again([user("one"), user("more", { steered: true }), error]), undefined);
+  assert.equal(again([user("two"), error], "running"), undefined, "already going on");
+  assert.equal(again([error]), undefined, "nothing to send");
+  assert.equal(again([user("one"), error, user("two")]), undefined, "another message since");
+  assert.equal(retryMessage([user("two"), error], "failed", undefined), undefined, "not the turn's own error");
 });
 
 test("only the error the conversation ends on has something to do about it", () => {

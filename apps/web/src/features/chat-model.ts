@@ -261,6 +261,8 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
   let turn: "idle" | "running" | "completed" | "failed" | "interrupted" = "idle";
   /** Where the current turn's items begin, so its cost finds its own reply. */
   let turnStart = 0;
+  /** The error the latest turn failed with. Errors said outside a turn are not it. */
+  let turnError: string | undefined;
   let restartedAt: number | undefined;
   let ready = false,
     exited = false,
@@ -379,6 +381,17 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
         items.push(unsteered);
       }
       if (event.status === "running") turnStart = items.length;
+      // A client says why a turn failed, then ends it; a dispatch that failed
+      // never started one. So the reason is the last error under its message.
+      turnError = undefined;
+      if (event.status === "failed")
+        for (let i = items.length - 1; i >= 0; i--) {
+          const item = items[i];
+          if (item.type === "message" && item.role === "user") break;
+          if (item.type !== "error") continue;
+          turnError = item.id;
+          break;
+        }
       turn = event.status;
     } else if (event.type === "ready") {
       ready = true;
@@ -442,6 +455,7 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
     else if (event.type === "cleared") {
       items.length = 0;
       turnStart = 0;
+      turnError = undefined;
       indexes.clear();
       nested.clear();
       childrenOf.clear();
@@ -495,6 +509,8 @@ export function conversationView(events: readonly ChatEvent[], running?: boolean
   return {
     items,
     turn,
+    /** Kept across a change of endpoint, which leaves the turn idle. */
+    turnError,
     ready,
     exited,
     restartedAt,
