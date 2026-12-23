@@ -239,7 +239,11 @@ const latestReviewNote = computed(() => {
   const review = props.ticket.acceptance.find(condition => condition.kind === "review");
   return review?.review_retry?.rounds?.at(-1) ?? review?.verifier ?? null;
 });
-const switches = computed(() => ticketSwitches(props.ticket).reverse());
+const switches = computed(() =>
+  ticketSwitches(props.ticket)
+    .reverse()
+    .map(move => ({ ...move, reason: serverText(move.reason, t) })),
+);
 const fallbackList = computed(() => ticketFallbacks(props.ticket));
 function endpointName(id: string) {
   return props.profiles.find(profile => profile.id === id)?.name ?? id;
@@ -447,14 +451,18 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
 
       <section v-if="switches.length" class="td-sec">
         <h3>{{ t("Endpoint switches") }}</h3>
-        <p v-for="move in switches" :key="move.at" class="td-text" :title="new Date(move.at).toLocaleString()">
+        <div v-for="move in switches" :key="move.at" class="td-text" :title="new Date(move.at).toLocaleString()">
           {{
             t("Automatically switched to {endpoint}: {reason}", {
               endpoint: endpointName(move.endpoint_id),
-              reason: move.reason,
+              reason: move.reason.text,
             })
           }}
-        </p>
+          <details v-if="move.reason.original" class="td-original">
+            <summary>{{ t("Original message") }}</summary>
+            <pre>{{ move.reason.original }}</pre>
+          </details>
+        </div>
       </section>
 
       <section v-if="report" class="td-sec">
