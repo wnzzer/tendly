@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { translate } from "../i18n/index.ts";
 import {
   createTicketNoticeQueue,
+  createTicketUpdateTracker,
   isTicketToastDismissSwipe,
   newTicketUpdates,
   ticketBatchCopy,
@@ -90,6 +91,51 @@ test("only new outcomes outside the brain in view are announced and concurrent u
   assert.deepEqual(queue.pending.value, failed);
   queue.reconcile([], undefined);
   assert.equal(queue.pending.value.length, 0);
+});
+
+const past = [
+  { id: "old-1", title: "很久以前", status: "done" },
+  { id: "old-2", title: "更早以前", status: "done" },
+];
+const ids = updates => updates.map(update => update.id);
+
+test("requirements finished before the page opened are not news, however late the first answer comes", () => {
+  const tracker = createTicketUpdateTracker();
+  // The page is ready before the super agents have been read once.
+  assert.deepEqual(tracker.take([]), []);
+  assert.deepEqual(ids(tracker.take([brain([], past)])), []);
+  const finished = [...past, { id: "new", title: "刚完成", status: "done" }];
+  assert.deepEqual(ids(tracker.take([brain([], finished)])), ["new"], "one finished since is announced");
+  assert.deepEqual(ids(tracker.take([brain([], finished)])), [], "and only once");
+});
+
+test("a super agent missing from an answer comes back without its history", () => {
+  const tracker = createTicketUpdateTracker();
+  const other = brain([], [{ id: "other-old", title: "别的", status: "done" }], "other");
+  tracker.take([brain([], past), other]);
+  assert.deepEqual(tracker.take([other]), []);
+  assert.deepEqual(ids(tracker.current()), ["other-old"], "what is current leaves with it");
+  assert.deepEqual(tracker.take([]), []);
+  const finished = [...past, { id: "new", title: "期间完成", status: "done" }];
+  assert.deepEqual(ids(tracker.take([brain([], finished), other])), ["new"], "only what finished meanwhile");
+  tracker.reset();
+  assert.deepEqual(tracker.take([brain([], finished), other]), [], "signed in again, all of it is history");
+});
+
+test("a pending approval is announced on the first answer, and again when its super agent comes back", () => {
+  const approval = { id: "ask", session_id: "worker", title: "Bash", options: [] };
+  const asking = brain([{ ...ticket, approvals: [approval] }], past);
+  const tracker = createTicketUpdateTracker();
+  assert.deepEqual(
+    tracker.take([asking]).map(update => update.kind),
+    ["approval"],
+  );
+  assert.deepEqual(tracker.take([asking]), []);
+  tracker.take([]);
+  assert.deepEqual(
+    tracker.take([asking]).map(update => update.kind),
+    ["approval"],
+  );
 });
 
 test("the current super agent suppresses all its ticket notices whenever the page is visible", () => {

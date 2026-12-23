@@ -52,11 +52,10 @@ import { notifyDesktopApproval } from "./features/approval-notifications";
 import TicketToastHost from "./features/TicketToastHost.vue";
 import {
   createTicketNoticeQueue,
-  newTicketUpdates,
+  createTicketUpdateTracker,
   ticketBatchCopy,
   ticketNotificationContext,
   ticketToastTarget,
-  ticketUpdates,
   ticketUpdatesOutsideBrain,
   type TicketUpdate,
 } from "./features/ticket-notifications";
@@ -1570,7 +1569,7 @@ const activeBrain = computed(() =>
 // Exclude requests already visible in the focused panel, even on the render
 // that switches panes before the queue is reconciled.
 const pendingTicketUpdates = computed(() => ticketUpdatesOutsideBrain(ticketQueue.pending.value, activeBrain.value));
-let lastTicketUpdates: TicketUpdate[] | undefined;
+const ticketTracker = createTicketUpdateTracker();
 function openTicketUpdate(update: TicketUpdate) {
   ticketQueue.remove(update.id);
   openOrchestrator(update.brainId, update.requirementId, update.ticketId);
@@ -1582,15 +1581,12 @@ function ticketDecision(update: TicketUpdate) {
 // Wait for the saved canvas so an approval in its selected panel does not flash a toast.
 watch([knownBrains, loading], ([brains, bootstrapping]) => {
   if (!signedIn.value || bootstrapping) return;
-  const current = ticketUpdates(brains.filter(brain => !brain.session.archived_at));
   const { channel, watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
-  ticketQueue.reconcile(current, watchedBrain);
-  const updates = newTicketUpdates(
-    lastTicketUpdates ?? [],
-    lastTicketUpdates ? current : current.filter(update => update.approval),
+  const updates = ticketTracker.take(
+    brains.filter(brain => !brain.session.archived_at),
     watchedBrain,
   );
-  lastTicketUpdates = current;
+  ticketQueue.reconcile(ticketTracker.current(), watchedBrain);
   if (!updates.length) return;
   if (channel === "desktop") {
     for (const update of updates) {
@@ -1607,13 +1603,13 @@ watch([knownBrains, loading], ([brains, bootstrapping]) => {
 });
 function reconcileTicketView() {
   const { watchedBrain } = ticketNotificationContext(document.visibilityState, activeBrain.value);
-  ticketQueue.reconcile(lastTicketUpdates ?? [], watchedBrain);
+  ticketQueue.reconcile(ticketTracker.current(), watchedBrain);
 }
 watch(activeBrain, reconcileTicketView);
 watch(signedIn, signed => {
   if (signed) void refreshBrains().catch(() => undefined);
   else {
-    lastTicketUpdates = undefined;
+    ticketTracker.reset();
     ticketQueue.clear();
   }
 });
