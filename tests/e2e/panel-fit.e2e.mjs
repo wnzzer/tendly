@@ -10,6 +10,7 @@
 //
 // TENDLY_E2E_SHOTS=1 also writes docs/assets/ui-refresh/fix150-*.png.
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
@@ -25,7 +26,7 @@ function rewrite(context, state) {
     context.route(/\/api\/orchestrator\/settings$/, route => route.request().method() !== 'GET' ? route.continue() : json(route, settings => {
       settings.slots = 4;
       settings.paused = state.busy;
-      settings.slots_in_use = { total: 3, by_endpoint: {} };
+      settings.slots_in_use = { total: 3, by_endpoint: {}, tickets: ['A-1', 'A-2', 'A-3'].map(key => ({ id: key, key, title: key, requirement_id: 'other', endpoint_id: null, work: 'worker' })) };
       settings.native_chats = { running: state.busy ? 30 : 9, limit: 32, activity: { working: 3, idle: state.busy ? 27 : 6 } };
     })),
     context.route(/\/api\/orchestrator\/requirements\?/, route => json(route, body => {
@@ -38,7 +39,7 @@ function rewrite(context, state) {
           stage: 'review',
           acceptance: [{ kind: 'review', label: '独立复审', met: false, status: 'failed', checked_at: ago(3), review_retry: { rounds: [verdict(1), verdict(2)], repair_attempts: 2, repair_stopped: '自动修复已用尽' }, verifier: verdict(2) }],
         });
-        if (ticket.key === 'CLEAN-NOW') Object.assign(ticket, { activity: 'working', run: { turn_started_at: ago(2), tool: 'Bash' } });
+        if (ticket.key === 'CLEAN-NOW') Object.assign(ticket, { stage: 'delivered', activity: 'working', run: { turn_started_at: ago(2), tool: 'Bash' } });
       }
     })),
     context.route(/\/api\/orchestrator\/usage\?/, route => json(route, body => {
@@ -135,7 +136,7 @@ test('a narrow ticket panel keeps its status on one row and a review short', asy
       assert.equal(busy.height, busy.tallest, `${where}: the line is as tall as one item`);
       // The warnings stay, whatever else gave way.
       assert.match(busy.text, /进程 30\/32/, where);
-      assert.match(busy.text, /^1( 工作中)? · 槽位 3\/4/, where);
+      assert.match(busy.text, /^(工作中 )?3\/4( 已暂停)? · \+1( 不占槽)? · /, where); // the count is whole, and who works without a slot beside it
       assert.match(await page.locator('[data-native-warning]').getAttribute('title'), /^原生进程 30\/32\n已接近上限/);
 
       // 2. A review reads short and whole; the sentence it stands for is its hover.

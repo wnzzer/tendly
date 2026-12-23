@@ -679,8 +679,12 @@ export interface SlotHolder {
   /** Absent from a server that counts workers only. */
   work?: "worker" | "review" | "repair";
 }
-/** What a holder does, when that is not simply its ticket's work. */
-export const SLOT_WORK_TEXT = { worker: "", review: "reviewing", repair: "repairing or answering" } as const;
+/** What a holder does with its slot. */
+export const SLOT_WORK_TEXT = {
+  worker: "working",
+  review: "reviewing",
+  repair: "repairing or answering",
+} as const;
 /** Why a worker that is in a turn holds no slot. */
 export type SlotlessReason = "review" | "stalled" | "finished";
 /** What the panel's hover and slots' panel say for each reason. */
@@ -693,7 +697,7 @@ export const SLOTLESS_REASON_TEXT: Record<SlotlessReason, string> = {
  * Workers in a turn that hold no slot, and why. The server names the holders
  * (crates/server/src/slots.rs): a worker that just handed its ticket over is
  * still finishing its turn without one, and so are held-up and finished ones.
- * Without this the line reads "2 working" beside "1/8" and looks wrong.
+ * They are never part of the count of slots taken, only named beside it.
  */
 export function workingWithoutSlot(
   tickets: readonly Ticket[],

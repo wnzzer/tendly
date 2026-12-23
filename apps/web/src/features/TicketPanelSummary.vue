@@ -20,11 +20,14 @@ import { reviewSummaryCounts } from "./ticket-review";
 import { formatTokens, type TicketTokens } from "./ticket-run";
 
 /**
- * The head of the ticket panel, one quiet line: workers in a turn, slots taken
- * of the limit, tokens in all and today. While workers run, the tool each is
- * calling (its name only) follows on a line of its own. The slots open a small
- * panel with what can be changed or is rarely needed: the limit, each
- * endpoint's own, and the native processes with a sentence on what they are.
+ * The head of the ticket panel, one quiet line: how many work of how many may,
+ * tokens in all and today. The first is one number, the slots taken as the
+ * server counts them (every super agent's workers, reviews and repairs); a
+ * worker of this panel that is in a turn without a slot is not in it but said
+ * beside it, "+1 no slot". While workers run, the tool each is calling (its
+ * name only) follows on a line of its own. The count opens a small panel with
+ * who holds the slots and what can be changed or is rarely needed: the limit,
+ * each endpoint's own, and the native processes with a sentence on what they are.
  * The native processes come up on the line itself only when they matter --
  * near their limit, or when a start was just refused for it. What no one
  * reported is left out or shows "—"; nothing is estimated.
@@ -32,7 +35,7 @@ import { formatTokens, type TicketTokens } from "./ticket-run";
  * It stays one row however narrow the panel is: what is least needed gives way
  * first (today's tokens, the slot cells, the token sum, then the words beside
  * the counts), and all of it stays in the hovers and the slots' panel. The
- * warnings are the last to shorten and never leave.
+ * count itself never leaves; the warnings are the last to shorten.
  */
 const props = defineProps<{
   tickets: readonly Ticket[];
@@ -47,6 +50,7 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const reviews = computed(() => reviewSummaryCounts(props.tickets, props.now));
 
+/** This panel's workers in a turn, for the tools they are in; the count on the line is the server's. */
 const active = computed(() =>
   props.tickets.filter(ticket => ticket.session_id && ticket.activity === "working" && ticket.stage !== "cancelled"),
 );
@@ -89,7 +93,6 @@ const slots = computed(() => {
   const markers = Math.min(limit, 8);
   return {
     used,
-    reviews: schedulerReady.value ? (settings.slots_in_use?.reviews ?? 0) : 0,
     limit,
     full: used !== undefined && used >= limit,
     paused: !!settings.paused,
@@ -101,11 +104,11 @@ const slots = computed(() => {
 });
 /**
  * Who holds the slots (any super agent's tickets, as the server names them)
- * and which of this panel's workers in a turn hold none, with why: "2 working"
- * beside "1/8" is then read, not guessed at.
+ * and which of this panel's workers in a turn hold none, with why. Without the
+ * server's names nobody can be said to hold none.
  */
 const holders = computed(() => (schedulerReady.value ? schedulerSettings.value.slots_in_use?.tickets : undefined));
-const slotless = computed(() => workingWithoutSlot(props.tickets, holders.value));
+const slotless = computed(() => (holders.value ? workingWithoutSlot(props.tickets, holders.value) : []));
 const slotlessById = computed(() => new Map(slotless.value.map(entry => [entry.ticket.id, entry.reason])));
 const slotlessLine = computed(() =>
   slotless.value.length
@@ -130,17 +133,33 @@ const nativeTitle = computed(() =>
       ].join("\n")
     : "",
 );
+/** The count in full, for the hover and a screen reader: whatever the line drops for room is still in it. */
+const slotLabel = computed(() =>
+  [
+    `${t("At work")} ${slots.value.used ?? "—"}/${slots.value.limit}`,
+    slots.value.paused ? t("Paused") : slots.value.full ? t("Full") : "",
+  ]
+    .filter(Boolean)
+    .join(" · "),
+);
+const ownTickets = computed(() => new Set(props.tickets.map(ticket => ticket.id)));
 const slotTitle = computed(() =>
   [
-    `${t("Slots")} ${slots.value.used ?? "—"}/${slots.value.limit}`,
-    slots.value.reviews ? t("{count} of them reviews", { count: String(slots.value.reviews) }) : "",
+    slotLabel.value,
     holders.value?.length
       ? t("Holding a slot: {keys}", {
           keys: holders.value
-            .map(holder => {
-              const work = SLOT_WORK_TEXT[holder.work ?? "worker"];
-              return work ? t("{key} ({reason})", { key: holder.key, reason: t(work) }) : holder.key;
-            })
+            .map(holder =>
+              t("{key} ({reason})", {
+                key: holder.key,
+                reason: [
+                  t(SLOT_WORK_TEXT[holder.work ?? "worker"]),
+                  ownTickets.value.has(holder.id) ? "" : t("another super agent"),
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+              }),
+            )
             .join(t(", ")),
         })
       : "",
@@ -186,7 +205,7 @@ const totalTitle = computed(() =>
  * step keeps the ones before it. Nothing here is lost: the hovers and the
  * slots' panel say all of it.
  */
-const GIVES_WAY = ["today", "cells", "total", "workersWord", "slotWord", "longWarnings"] as const;
+const GIVES_WAY = ["today", "cells", "total", "slotlessWord", "workWord", "slotWord", "longWarnings"] as const;
 const tightness = ref(0);
 const gone = computed(
   () =>
@@ -218,7 +237,7 @@ async function fit() {
 /** What the line reads, so it is fitted again when a count grows a digit or a warning comes and goes. */
 const reads = computed(() =>
   [
-    active.value.length,
+    slotless.value.length,
     slots.value.used,
     slots.value.limit,
     slots.value.full,
@@ -228,7 +247,7 @@ const reads = computed(() =>
     native.value?.limit,
     sums.value.total,
     sums.value.today,
-    t("Slots"),
+    t("At work"),
   ].join("|"),
 );
 let resized: ResizeObserver | undefined;
@@ -252,34 +271,43 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" class="panel-status" @keydown.esc="open && ($event.stopPropagation(), close(true))">
     <div ref="line" class="status-line" :data-tightness="tightness">
-      <span
-        :class="['status-item', 'workers', { on: active.length }]"
-        :title="
-          [gone.workersWord ? `${active.length} ${t('Active workers')}` : '', slotlessLine]
-            .filter(Boolean)
-            .join('\n') || undefined
-        "
-        ><i class="status-dot" aria-hidden="true" /><b>{{ active.length }}</b
-        ><span v-if="!gone.workersWord">{{ t("Active workers") }}</span></span
-      >
       <button
         ref="slotButton"
         type="button"
-        :class="['status-item', 'slot-metric', { full: slots.full, paused: slots.paused }]"
+        :class="[
+          'status-item',
+          'slot-metric',
+          { on: slots.used, full: slots.full, paused: slots.paused, wordless: gone.slotWord },
+        ]"
         :title="slotTitle"
+        :aria-label="slotLabel"
         aria-haspopup="dialog"
         :aria-expanded="open"
         data-slots
         @click="open = !open"
       >
-        {{ t("Slots") }}
-        <span v-if="!gone.cells" class="slot-bar" aria-hidden="true"
-          ><i v-for="(used, index) in slots.markers" :key="index" :class="{ used }" /></span
+        <i class="status-dot" aria-hidden="true" /><span v-if="!gone.workWord">{{ t("At work") }}</span
         ><b>{{ slots.used ?? "—" }}/{{ slots.limit }}</b
+        ><span v-if="!gone.cells" class="slot-bar" aria-hidden="true"
+          ><i v-for="(used, index) in slots.markers" :key="index" :class="{ used }" /></span
         ><template v-if="!gone.slotWord"
           ><em v-if="slots.paused" class="slot-flag">{{ t("Paused") }}</em
           ><em v-else-if="slots.full" class="slot-flag">{{ t("Full") }}</em></template
         ><Icon class="slot-caret" name="chevron" :size="10" />
+      </button>
+      <button
+        v-if="slotless.length"
+        type="button"
+        class="status-item slotless-extra"
+        :title="slotlessLine"
+        :aria-label="`+${slotless.length} ${t('no slot')} · ${slotlessLine}`"
+        aria-haspopup="dialog"
+        :aria-expanded="open"
+        data-slotless-extra
+        @click="open = !open"
+      >
+        <span>+{{ slotless.length }}</span
+        ><span v-if="!gone.slotlessWord">{{ t("no slot") }}</span>
       </button>
       <button
         v-if="native && nativeWarning"
@@ -424,12 +452,12 @@ b {
   border-radius: 50%;
   box-shadow: inset 0 0 0 1.5px var(--faint);
 }
-.workers.on .status-dot {
+.slot-metric.on .status-dot {
   background: var(--focus);
   box-shadow: none;
   animation: dot-breathe 1.8s ease-out infinite;
 }
-.workers.on b {
+.slot-metric.on b {
   color: var(--ink);
 }
 button.status-item {
@@ -485,9 +513,13 @@ button.status-item:focus-visible {
   color: var(--muted);
 }
 /* With its word gone for room, the count itself says no slot is left. */
-.status-line[data-tightness="5"] .slot-metric.full:not(.paused) b,
-.status-line[data-tightness="6"] .slot-metric.full:not(.paused) b {
+.slot-metric.wordless.full:not(.paused) b {
   color: var(--warn-ink);
+}
+/* Beside the count, not in it: quieter than what it stands next to. */
+.slotless-extra {
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
 }
 .slot-caret {
   flex: none;
@@ -594,7 +626,7 @@ button.status-item:focus-visible {
   color: var(--ink-soft);
   text-overflow: ellipsis;
 }
-/* A worker in a turn that holds no slot: said once, quietly, so the count beside the slots adds up. */
+/* A worker in a turn that holds no slot: said once, quietly: the count does not have it. */
 .worker-slotless {
   flex: none;
   color: var(--faint);
@@ -608,7 +640,7 @@ button.status-item:focus-visible {
   z-index: 6;
 }
 @media (prefers-reduced-motion: reduce) {
-  .workers.on .status-dot {
+  .slot-metric.on .status-dot {
     animation: none;
   }
 }

@@ -2,7 +2,7 @@
 // several requirements with a ticket in every stage, long titles, command
 // output, a verifier's triage and a quota reserve hint.
 import type { EndpointProfile, Session, Workspace } from "@tendly/protocol";
-import type { Acceptance, Progress, RequirementView, Ticket } from "./features/orchestrator";
+import type { Acceptance, Progress, RequirementView, SlotHolder, Ticket } from "./features/orchestrator";
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const WS = "ws-tendly";
@@ -771,19 +771,23 @@ function finishedAt(item: RequirementView, created: number, finished: number): R
   return item;
 }
 
-// `?scene=slots`: two workers in a turn beside one slot taken. T-4 runs and
-// holds a slot; T-3 is in review, its worker repairing what a cross-review
-// blocked, and holds none. Every other running ticket waits in the queue.
-const slotsScene = new URLSearchParams(location.search).get("scene") === "slots";
+// `?scene=slots`: T-4 runs and holds a slot, and T-3's worker is in a turn after
+// its ticket was delivered and holds none. Every other running ticket waits in
+// the queue. `&slots=mixed` adds a review, a repair and two tickets of another
+// super agent; `full` and `paused` are that with no slot left and with dispatch
+// paused; `unknown` is a server that does not count the slots.
+const slotsQuery = new URLSearchParams(location.search);
+const slotsScene = slotsQuery.get("scene") === "slots";
+const slotsLook = slotsQuery.get("slots") ?? "";
 if (slotsScene) {
   requirements.splice(0, requirements.length, ...requirements.filter(item => item.requirement.id === "r-usability"));
   for (const item of requirements[0].tickets) {
-    if (item.key === "T-3") Object.assign(item, { activity: "working", run: { tool: "Edit" } });
+    if (item.key === "T-3") Object.assign(item, { stage: "delivered", activity: "working", run: { tool: "Edit" } });
     else if (item.stage === "running" && item.key !== "T-4")
       Object.assign(item, { stage: "queued", session_id: null, activity: undefined, stall: null });
   }
 }
-const slotHolders = requirements
+const slotHolders: SlotHolder[] = requirements
   .flatMap(item => item.tickets)
   .filter(item => item.stage === "running" && !item.stall)
   .map(item => ({
@@ -791,13 +795,29 @@ const slotHolders = requirements
     key: item.key,
     title: item.title,
     requirement_id: item.requirement_id,
-    endpoint_id: item.endpoint_id,
+    endpoint_id: item.endpoint_id ?? null,
     work: "worker",
   }));
+if (slotsScene && ["mixed", "full", "paused"].includes(slotsLook)) {
+  const held = (key: string, title: string, work: SlotHolder["work"], endpoint_id: string) => ({
+    id: `t-${key}`,
+    key,
+    title,
+    requirement_id: "r-usability",
+    endpoint_id,
+    work,
+  });
+  slotHolders.push(
+    held("T-2", requirements[0].tickets.find(item => item.key === "T-2")!.title, "repair", "ep-max"),
+    held("T-1", requirements[0].tickets.find(item => item.key === "T-1")!.title, "review", "ep-codex"),
+    held("API-7", "导出接口补分页", "worker", "ep-pi"),
+    held("API-9", "导出接口的限流", "review", "ep-codex"),
+  );
+}
 const slotsInUse = {
   total: slotHolders.length,
-  reviews: 0,
-  repairs: 0,
+  reviews: slotHolders.filter(item => item.work === "review").length,
+  repairs: slotHolders.filter(item => item.work === "repair").length,
   by_endpoint: slotHolders.reduce<Record<string, number>>((all, item) => {
     if (item.endpoint_id) all[item.endpoint_id] = (all[item.endpoint_id] ?? 0) + 1;
     return all;
@@ -851,9 +871,10 @@ const answers: [RegExp, unknown][] = [
   [
     /^\/orchestrator\/settings/,
     {
-      slots: slotsScene ? 8 : 4,
+      slots: slotsLook === "full" ? slotHolders.length : slotsScene ? 8 : 4,
+      paused: slotsLook === "paused",
       ...(slotsScene ? { per_endpoint: { "ep-codex": 2, "ep-pi": 2 } } : {}),
-      slots_in_use: slotsInUse,
+      slots_in_use: slotsLook === "unknown" ? undefined : slotsInUse,
       check_timeout_secs: 900,
       brain_window_ms: 800,
       native_chat_limit: 32,
