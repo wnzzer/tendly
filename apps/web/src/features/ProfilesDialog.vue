@@ -1007,7 +1007,35 @@ function askDelete(p: EndpointProfile) {
 }
 
 // Open on something to read rather than on a blank page that asks for a click.
+// On a reload straight onto this page the profiles arrive after it opens; the
+// first one then takes the place of a blank form nobody asked for or touched.
+const askedForNew = ref(false);
+const blankForm = JSON.stringify(form);
+const untouched = () =>
+  !askedForNew.value &&
+  !editing.value &&
+  formVisible.value &&
+  !busy.value &&
+  !typing() &&
+  JSON.stringify(form) === blankForm &&
+  !apiKey.value &&
+  !aliasesText.value &&
+  !chosenModels.value.length &&
+  !environmentDirty.value;
 if (props.profiles.length) edit(props.profiles[0]);
+else
+  watch(
+    () => props.profiles.length,
+    (count, before) => {
+      if (count && !before && untouched()) edit(props.profiles[0]);
+    },
+  );
+function startNew() {
+  requestLeave(() => {
+    askedForNew.value = true;
+    edit();
+  });
+}
 void loadSecrets().then(() => chooseSecretMode(form.secret_ref));
 onBeforeUnmount(() => {
   discoveryRevision++;
@@ -1025,7 +1053,7 @@ onBeforeUnmount(() => {
     <div class="profiles-frame">
       <div class="profiles-layout">
         <section class="profiles-list">
-          <button class="secondary-button" :disabled="busy" @click="requestLeave(() => edit())">
+          <button class="secondary-button" :disabled="busy" @click="startNew">
             <Icon name="plus" :size="14" />{{ t("New profile") }}
           </button>
           <template v-for="p in profiles" :key="p.id">
@@ -2210,7 +2238,7 @@ onBeforeUnmount(() => {
    pale grey, which read as faint rather than calm at this density. */
 .profiles-layout {
   margin-top: 0;
-  grid-template-columns: 210px minmax(0, 1fr);
+  grid-template-columns: clamp(220px, 32%, 280px) minmax(0, 1fr);
 }
 .profile-card {
   align-items: center;
