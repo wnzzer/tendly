@@ -2275,6 +2275,18 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Cherry-pick aborted": "拣选已中止",
   "Revert completed": "还原已完成",
   "Revert aborted": "还原已中止",
+  "Abort the merge?": "中止这次合并？",
+  "Abort the rebase?": "中止这次变基？",
+  "Abort the cherry-pick?": "中止这次拣选？",
+  "Abort the revert?": "中止这次还原？",
+  "The merge is undone. Conflict resolutions you have not committed will be lost. This cannot be undone.":
+    "将撤销这次合并。尚未提交的冲突解决会丢失，且无法恢复。",
+  "The branch goes back to where it was before the rebase. Uncommitted conflict resolutions, and those already continued in this rebase, will be lost. This cannot be undone.":
+    "分支将回到变基之前的状态。尚未提交的冲突解决，以及本次变基中已继续过的解决，都会丢失，且无法恢复。",
+  "The cherry-pick is undone. Conflict resolutions you have not committed will be lost. This cannot be undone.":
+    "将撤销这次拣选。尚未提交的冲突解决会丢失，且无法恢复。",
+  "The revert is undone. Conflict resolutions you have not committed will be lost. This cannot be undone.":
+    "将撤销这次还原。尚未提交的冲突解决会丢失，且无法恢复。",
   "Merge in progress": "正在合并",
   "Rebase in progress": "正在变基",
   "Cherry-pick in progress": "正在拣选",

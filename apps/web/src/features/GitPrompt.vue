@@ -64,11 +64,7 @@ function submit() {
       >
       <div class="dialog-actions">
         <button type="button" class="secondary-button" @click="emit('answer', undefined)">{{ t("Cancel") }}</button>
-        <button
-          type="submit"
-          :class="spec.danger ? 'secondary-button git-danger-button' : 'primary-button'"
-          :disabled="!ready"
-        >
+        <button type="submit" :class="['primary-button', { danger: spec.danger }]" :disabled="!ready">
           {{ spec.confirm }}
         </button>
       </div>
@@ -120,13 +116,5 @@ function submit() {
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-.git-danger-button {
-  color: var(--on-accent) !important;
-  background: var(--danger) !important;
-  border-color: var(--danger) !important;
-}
-.git-danger-button:hover:not(:disabled) {
-  background: var(--danger-ink) !important;
 }
 </style>
