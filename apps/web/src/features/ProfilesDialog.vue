@@ -36,6 +36,8 @@ import { useI18n } from "../i18n";
 import { backendCapabilities } from "./backend-capabilities";
 import { endpointPaused, unusableReason } from "./profile-preferences";
 import ModalDialog from "./ModalDialog.vue";
+import { vConfirmBar } from "./confirm-bar";
+import { isComposingKey } from "./ime";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import ModelPicker from "./ModelPicker.vue";
@@ -442,7 +444,7 @@ watch(
   { immediate: true },
 );
 async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason: string; until: string }) {
-  if (toggling.value) return;
+  if (toggling.value) return false;
   toggling.value = true;
   error.value = "";
   try {
@@ -462,12 +464,20 @@ async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason
     if (editingRecord.value?.id === saved.id) editingRecord.value = { ...editingRecord.value, ...saved };
     showToast(t(enabled ? "{profile} is enabled." : "{profile} is disabled.", { profile: saved.name }));
     emit("changed", saved);
+    return true;
   } catch (cause) {
     error.value = errorMessage(cause);
-    showToast(errorMessage(cause));
+    showToast(errorMessage(cause), { tone: "error" });
+    return false;
   } finally {
     toggling.value = false;
   }
+}
+/** The box has already flipped itself; a refused change puts it back, since the
+ * state it is bound to did not move and will not redraw it. */
+async function switchEnabled(p: EndpointProfile, input: HTMLInputElement) {
+  if (!(await setEnabled(p, input.checked)))
+    input.checked = !isPaused(props.profiles.find(profile => profile.id === p.id) ?? p);
 }
 function updatePause(p: EndpointProfile) {
   void setEnabled(p, false, { reason: pauseReason.value, until: pauseUntil.value });
@@ -776,7 +786,7 @@ async function create() {
     const message = "Profile created. Select it when creating a session.";
     pendingNavigation.value = undefined;
     editing.value = saved.id;
-    await saveContextWindows(saved.id, windows).catch(cause => showToast(errorMessage(cause)));
+    await saveContextWindows(saved.id, windows).catch(cause => showToast(errorMessage(cause), { tone: "error" }));
     edit(saved);
     showToast(t(message));
     emit("changed", saved);
@@ -1064,8 +1074,8 @@ onBeforeUnmount(() => {
                 v-model="renameText"
                 maxlength="120"
                 :aria-label="t('Profile name')"
-                @keydown.enter.prevent="commitRename"
-                @keydown.esc.prevent.stop="renamingId = undefined"
+                @keydown.enter.prevent="isComposingKey($event) || commitRename()"
+                @keydown.esc.prevent.stop="isComposingKey($event) || (renamingId = undefined)"
                 @blur="commitRename"
               />
             </div>
@@ -1093,7 +1103,7 @@ onBeforeUnmount(() => {
                 :disabled="busy || toggling"
                 :title="t(isPaused(p) ? 'Enable endpoint' : 'Disable endpoint')"
                 :aria-label="t('Enable {profile}', { profile: p.name })"
-                @change="setEnabled(p, ($event.target as HTMLInputElement).checked)"
+                @change="switchEnabled(p, $event.target as HTMLInputElement)"
               />
             </div>
           </template>
@@ -1110,7 +1120,7 @@ onBeforeUnmount(() => {
         <div class="profile-details">
           <div v-if="!formVisible" class="profile-banner">
             <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
-            <div v-if="deleteId" class="confirmation-bar">
+            <div v-if="deleteId" v-confirm-bar class="confirmation-bar" role="alertdialog">
               {{
                 t(
                   deletingProfile?.native_config
@@ -1120,27 +1130,34 @@ onBeforeUnmount(() => {
               }}
               {{ deletingProfile?.name }}
               <div class="toolbar-buttons">
-                <button class="small-button danger" :disabled="busy" @click="remove">
-                  {{ t("Confirm delete") }}</button><button
-                  class="small-button"
+                <button
+                  type="button"
+                  class="secondary-button"
+                  data-cancel
                   :disabled="busy"
                   @click="deleteId = undefined"
                 >
-                  {{ t("Keep profile") }}
+                  {{ t("Keep profile") }}</button><button
+                  type="button"
+                  class="primary-button danger"
+                  :disabled="busy"
+                  @click="remove"
+                >
+                  {{ t("Confirm delete") }}
                 </button>
               </div>
             </div>
           </div>
-          <div v-if="pendingNavigation" class="confirmation-bar" role="alert">
+          <div v-if="pendingNavigation" v-confirm-bar class="confirmation-bar" role="alertdialog">
             {{ t("Discard unsaved configuration changes?") }}
             <div class="toolbar-buttons">
-              <button type="button" class="small-button danger" @click="discardEnvironmentDraft">
-                {{ t("Discard changes") }}</button><button
+              <button type="button" class="secondary-button" data-cancel @click="pendingNavigation = undefined">
+                {{ t("Keep editing") }}</button><button
                 type="button"
-                class="small-button"
-                @click="pendingNavigation = undefined"
+                class="primary-button danger"
+                @click="discardEnvironmentDraft"
               >
-                {{ t("Keep editing") }}
+                {{ t("Discard changes") }}
               </button>
             </div>
           </div>
@@ -1195,7 +1212,7 @@ onBeforeUnmount(() => {
                   {{ t("Retry availability") }}
                 </button>
               </div>
-              <div v-if="deleteId" class="confirmation-bar">
+              <div v-if="deleteId" v-confirm-bar class="confirmation-bar" role="alertdialog">
                 {{
                   t(
                     deletingProfile?.native_config
@@ -1205,13 +1222,20 @@ onBeforeUnmount(() => {
                 }}
                 {{ deletingProfile?.name }}
                 <div class="toolbar-buttons">
-                  <button class="small-button danger" :disabled="busy" @click="remove">
-                    {{ t("Confirm delete") }}</button><button
-                    class="small-button"
+                  <button
+                    type="button"
+                    class="secondary-button"
+                    data-cancel
                     :disabled="busy"
                     @click="deleteId = undefined"
                   >
-                    {{ t("Keep profile") }}
+                    {{ t("Keep profile") }}</button><button
+                    type="button"
+                    class="primary-button danger"
+                    :disabled="busy"
+                    @click="remove"
+                  >
+                    {{ t("Confirm delete") }}
                   </button>
                 </div>
               </div>
@@ -1235,7 +1259,7 @@ onBeforeUnmount(() => {
                   :checked="!paused"
                   :disabled="busy || toggling"
                   :aria-label="t('Endpoint enabled')"
-                  @change="setEnabled(editingProfile, ($event.target as HTMLInputElement).checked)"
+                  @change="switchEnabled(editingProfile, $event.target as HTMLInputElement)"
               /></label>
               <template v-if="paused">
                 <label class="setting-row"
@@ -1737,7 +1761,7 @@ onBeforeUnmount(() => {
                     autocomplete="off"
                     :placeholder="windowModel.trim() ? windowPlaceholder(windowModel) : t('Tokens')"
                     :aria-label="t('Tokens')"
-                    @keydown.enter.prevent="addWindow"
+                    @keydown.enter.prevent="isComposingKey($event) || addWindow()"
                   />
                   <button
                     type="button"

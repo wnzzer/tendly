@@ -26,6 +26,7 @@ import {
 } from "./peers";
 import { readTailnet, switchTailnet, type TailnetStatus } from "./tailnet";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 /**
  * Other machines running Tendly, paired with this one.
@@ -544,7 +545,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 spellcheck="false"
                 autocomplete="off"
                 :placeholder="t('Invite link, or address like 192.168.0.5:28789')"
-                @keydown.enter="linkOk && !adding && pair()"
+                @keydown.enter="!isComposingKey($event) && linkOk && !adding && pair()"
               />
               <input
                 v-if="!looksLikeInvite(link)"
@@ -555,7 +556,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 autocomplete="off"
                 :aria-label="t('Invite code')"
                 :placeholder="t('Invite code')"
-                @keydown.enter="linkOk && !adding && pair()"
+                @keydown.enter="!isComposingKey($event) && linkOk && !adding && pair()"
               />
               <button
                 v-if="!needsTailscale"

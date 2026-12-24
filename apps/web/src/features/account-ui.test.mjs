@@ -256,7 +256,11 @@ test("each confirmation is a sibling of the buttons that open it, not nested in 
   // button set the state and nothing rendered. Each confirmation is a section
   // at the same level, and the meter keeps its own v-if/v-else pair.
   for (const action of ["logout", "reset", "remove"]) {
-    assert.match(source, new RegExp(`<section v-if="confirmAction === '${action}'" class="account-confirm">`), action);
+    assert.match(
+      source,
+      new RegExp(`<section v-if="confirmAction === '${action}'"[^>]*class="account-confirm"`),
+      action,
+    );
   }
   // Each window is its own meter component, which holds nothing but the meter.
   assert.match(source, /<QuotaMeter v-for="slot in \['primary', 'secondary'\] as const"/);

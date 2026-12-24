@@ -144,6 +144,7 @@ import {
 } from "./orchestrator-batch";
 import { useI18n } from "../i18n";
 import { useRequirementNotice } from "./requirement-notice";
+import { isComposingKey } from "./ime";
 
 const props = defineProps<{
   paneId: string;
@@ -1571,7 +1572,11 @@ async function setUp() {
       <p v-if="brainSessionId && !brain" class="orch-error">{{ t("This super agent's session is gone.") }}</p>
       <label
         >{{ t("Name") }}
-        <input v-model="setupName" :placeholder="t('Super agent')" maxlength="60" @keydown.enter="setUp"
+        <input
+          v-model="setupName"
+          :placeholder="t('Super agent')"
+          maxlength="60"
+          @keydown.enter="isComposingKey($event) || setUp()"
       /></label>
       <div class="orch-seg" role="radiogroup" :aria-label="t('Client')">
         <button
@@ -2222,7 +2227,7 @@ async function setUp() {
               <input
                 v-model="batchText"
                 :placeholder="t('To the selected workers…')"
-                @keydown.enter.exact.prevent="batch('send')"
+                @keydown.enter.exact.prevent="isComposingKey($event) || batch('send')"
               />
               <button type="button" :disabled="anyLocked(pickedWorkers) || !batchText.trim()" @click="batch('send')">
                 {{ t("Send") }}
@@ -2501,7 +2506,7 @@ async function setUp() {
     <p v-else>{{ t("Moving it stops the turn it is in and continues in the same worktree on the new endpoint.") }}</p>
     <p v-if="confirmError" role="alert">{{ confirmError }}</p>
     <div class="orch-confirm-actions">
-      <button type="button" class="secondary-button" :disabled="!!busy" @click="confirming = undefined">
+      <button type="button" class="secondary-button" data-cancel :disabled="!!busy" @click="confirming = undefined">
         {{ t("Back") }}
       </button>
       <button

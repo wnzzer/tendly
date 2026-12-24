@@ -18,6 +18,7 @@ import { filterModels, resolveModel } from "./model-choices";
 import { describeModel, resolvedDefaultName } from "./model-description";
 import { useMobile } from "./mobile";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 const props = defineProps<{
   session: Pick<Session, "provider">;
@@ -153,7 +154,7 @@ function pickCustomModel() {
           maxlength="128"
           :placeholder="t('Find a model, or enter an ID')"
           :aria-label="t('Other model ID')"
-          @keydown.enter.prevent.stop="pickCustomModel"
+          @keydown.enter.prevent.stop="isComposingKey($event) || pickCustomModel()"
         /><button type="button" :disabled="!customModel.trim()" @click="pickCustomModel">{{ t("Use") }}</button>
       </div>
       <p v-if="!listedOnly" class="chat-model-hint">

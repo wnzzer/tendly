@@ -22,6 +22,8 @@ import { useAccountChecks } from "./account-checks";
 import { backendCapabilities } from "./backend-capabilities";
 import { ApiError, errorMessage, json, providerLabel, request } from "./api";
 import ModalDialog from "./ModalDialog.vue";
+import { vConfirmBar } from "./confirm-bar";
+import { isComposingKey } from "./ime";
 import { showToast } from "./toasts";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -1005,7 +1007,7 @@ onBeforeUnmount(() => {
                       </ol>
                     </details>
                   </div>
-                  <section v-if="confirmAction === 'reset'" class="account-confirm">
+                  <section v-if="confirmAction === 'reset'" v-confirm-bar class="account-confirm" role="alertdialog">
                     <strong>{{
                       t(resetAttempt ? "Review the previous reset request" : "Use an official quota reset credit?")
                     }}</strong>
@@ -1024,7 +1026,12 @@ onBeforeUnmount(() => {
                       }}</label
                     >
                     <div class="dialog-actions">
-                      <button class="secondary-button" :disabled="!!busy" @click="confirmAction = undefined">
+                      <button
+                        class="secondary-button"
+                        data-cancel
+                        :disabled="!!busy"
+                        @click="confirmAction = undefined"
+                      >
                         {{ t("Cancel") }}</button><button
                         class="primary-button"
                         :disabled="!!busy || !resetConfirmed"
@@ -1183,7 +1190,7 @@ onBeforeUnmount(() => {
                   {{ t("Remove account…") }}
                 </button>
               </div>
-              <section v-if="confirmAction === 'logout'" class="account-confirm">
+              <section v-if="confirmAction === 'logout'" v-confirm-bar class="account-confirm" role="alertdialog">
                 <strong>{{ t("Sign out of this account?") }}</strong>
                 <p>
                   {{
@@ -1193,7 +1200,7 @@ onBeforeUnmount(() => {
                   }}
                 </p>
                 <div class="dialog-actions">
-                  <button class="secondary-button" :disabled="!!busy" @click="confirmAction = undefined">
+                  <button class="secondary-button" data-cancel :disabled="!!busy" @click="confirmAction = undefined">
                     {{ t("Keep signed in") }}</button><button
                     class="primary-button danger"
                     :disabled="!!busy"
@@ -1203,7 +1210,7 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </section>
-              <section v-if="confirmAction === 'remove'" class="account-confirm">
+              <section v-if="confirmAction === 'remove'" v-confirm-bar class="account-confirm" role="alertdialog">
                 <strong>{{ t("Remove this account?") }}</strong>
                 <p>
                   {{
@@ -1217,7 +1224,13 @@ onBeforeUnmount(() => {
                   }}
                 </p>
                 <div class="dialog-actions">
-                  <button type="button" class="secondary-button" :disabled="!!busy" @click="confirmAction = undefined">
+                  <button
+                    type="button"
+                    class="secondary-button"
+                    data-cancel
+                    :disabled="!!busy"
+                    @click="confirmAction = undefined"
+                  >
                     {{ t("Cancel") }}</button><button
                     type="button"
                     class="primary-button danger"
@@ -1251,7 +1264,7 @@ onBeforeUnmount(() => {
                     :disabled="!!busy"
                     maxlength="400"
                     placeholder="http://127.0.0.1:7890"
-                    @keydown.enter.prevent="saveProxy"
+                    @keydown.enter.prevent="isComposingKey($event) || saveProxy()"
                     @blur="saveProxy" /></label
                 ><small
                   >{{ t("Used for sign-in, usage checks and sessions from this account. Empty means direct.") }}

@@ -14,6 +14,7 @@ import { errorMessage, json, request } from "./api";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 interface Who {
   kind: "session" | "external" | "machine";
@@ -218,7 +219,7 @@ async function undo(notice: Notice) {
           autocomplete="new-password"
           spellcheck="false"
           :placeholder="t('Paste the key here')"
-          @keydown.enter.prevent="answer(item, true)"
+          @keydown.enter.prevent="isComposingKey($event) || answer(item, true)"
         />
         <small>{{ t("Saved in Tendly only. The agent never sees it.") }}</small>
       </label>

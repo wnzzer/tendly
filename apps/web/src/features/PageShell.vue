@@ -4,6 +4,8 @@ import { useRouter } from "vue-router";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 import { backLabel } from "./page-back";
+import { OPEN_MENUS } from "./confirm-bar";
+import { isComposingKey } from "./ime";
 
 /**
  * A page over the canvas: a title, a way back, and a body that scrolls on its
@@ -22,21 +24,19 @@ const router = useRouter();
 const previous = typeof window === "undefined" ? undefined : window.history.state?.back;
 const back = t(backLabel(typeof previous === "string" && router ? router.resolve(previous).name : undefined));
 function onKey(event: KeyboardEvent) {
-  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (event.key !== "Escape" || event.defaultPrevented || isComposingKey(event)) return;
   // An open menu closes first. Other open <details> -- a tool call expanded in a
   // conversation behind the page, an "Advanced" section -- are not in the way.
-  if (
-    document.querySelector(
-      ".modal-backdrop, .bottom-sheet-backdrop, details[open]:is(.chip-menu, .session-menu, .new-session-more, .dock-layout-menu, .dock-add-menu, .account-more, .chat-menu)",
-    )
-  )
-    return;
+  if (document.querySelector(".modal-backdrop, .bottom-sheet-backdrop, " + OPEN_MENUS)) return;
   event.preventDefault();
   // From a field, Esc only leaves it; the next one goes back.
   if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) {
     page.value?.focus({ preventScroll: true });
     return;
   }
+  // An open confirmation is answered, not left behind. Only this page's: one
+  // under the page is out of sight and must not hold it open.
+  if (page.value?.querySelector("[role=alertdialog]")) return;
   emit("back");
 }
 onMounted(() => {

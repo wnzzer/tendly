@@ -5,6 +5,7 @@ import Icon from "./Icon.vue";
 import { effortLabel } from "./reasoning-effort";
 import { useI18n } from "../i18n";
 import { revealItem, vMenuFit } from "./menu-fit";
+import { isComposingKey } from "./ime";
 
 type ModelEntry = ModelCatalog["models"][number];
 const props = defineProps<{
@@ -44,6 +45,7 @@ function onOutside(event: PointerEvent) {
   if (root.value && !root.value.contains(event.target as Node)) open.value = false;
 }
 function onKeydown(event: KeyboardEvent) {
+  if (isComposingKey(event)) return;
   // Closing the list is this Esc's whole job; the dialog around it stays.
   if (event.key === "Escape") {
     if (open.value) {

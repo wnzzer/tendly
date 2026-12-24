@@ -63,7 +63,9 @@ function submit() {
         ></label
       >
       <div class="dialog-actions">
-        <button type="button" class="secondary-button" @click="emit('answer', undefined)">{{ t("Cancel") }}</button>
+        <button type="button" class="secondary-button" data-cancel @click="emit('answer', undefined)">
+          {{ t("Cancel") }}
+        </button>
         <button
           type="submit"
           :class="spec.danger ? 'secondary-button git-danger-button' : 'primary-button'"

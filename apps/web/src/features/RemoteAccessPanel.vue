@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import CopyButton from "./CopyButton.vue";
+import { vConfirmBar } from "./confirm-bar";
 import { errorMessage } from "./api";
 import {
   readTailnet,
@@ -142,21 +143,25 @@ async function act(action: () => Promise<TailnetStatus>) {
   }
 }
 function turnOn() {
-  void act(() => switchTailnet(true));
+  return act(() => switchTailnet(true));
 }
-function turnOff() {
+async function turnOff() {
   // From the phone itself, switching off is switching this page off too.
   if (status.value?.via_tailnet && !confirmingOff.value) {
     confirmingOff.value = true;
     return;
   }
-  confirmingOff.value = false;
   code.value = undefined;
-  void act(() => switchTailnet(false));
+  // The question stays, its buttons off, until the answer is carried out: the
+  // switch can take the focus back only once it is enabled again.
+  await act(() => switchTailnet(false));
+  confirmingOff.value = false;
 }
-function toggle(on: boolean) {
-  if (on) turnOn();
-  else turnOff();
+/** The box has already flipped itself. It goes back to what is true when the
+ * change was only asked about, or refused. */
+async function toggle(input: HTMLInputElement) {
+  await (input.checked ? turnOn() : turnOff());
+  input.checked = !!status.value?.enabled;
 }
 const recheck = () => void act(recheckTailnet);
 
@@ -211,19 +216,22 @@ const checkedAt = computed(() =>
           :checked="status.enabled"
           :disabled="busy"
           :aria-label="t('Remote access through Tailscale')"
-          @change="toggle(($event.target as HTMLInputElement).checked)"
+          @change="toggle($event.target as HTMLInputElement)"
         />
       </header>
 
-      <p v-if="confirmingOff" class="preference-note danger remote-confirm" role="alert">
+      <p v-if="confirmingOff" v-confirm-bar class="preference-note danger remote-confirm" role="alertdialog">
         {{
           t(
             "You are using this page through the tailnet. Turning it off disconnects this device; turn it on again from the computer itself.",
           )
         }}
         <span class="remote-actions"
-          ><button type="button" class="small-button danger" @click="turnOff">{{ t("Turn off anyway") }}</button
-          ><button type="button" class="small-button" @click="confirmingOff = false">{{ t("Cancel") }}</button></span
+          ><button type="button" class="secondary-button" data-cancel :disabled="busy" @click="confirmingOff = false">
+            {{ t("Cancel") }}</button
+          ><button type="button" class="primary-button danger" :disabled="busy" @click="turnOff">
+            {{ t("Turn off anyway") }}
+          </button></span
         >
       </p>
 
@@ -551,10 +559,6 @@ const checkedAt = computed(() =>
 }
 .remote-confirm .remote-actions {
   margin-top: 8px;
-}
-.small-button.danger {
-  color: var(--danger-ink);
-  border-color: var(--danger-line);
 }
 .remote-intro {
   padding-top: 10px;
