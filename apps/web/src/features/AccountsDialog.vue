@@ -52,7 +52,7 @@ function note(message: string, tone: "success" | "info" | "warn" = "success") {
 }
 watch(error, message => {
   if (message && accounts.value.length) {
-    showToast(t(message), { tone: "error", duration: 10000 });
+    showToast(t(message), { tone: "error" });
     error.value = "";
   }
 });

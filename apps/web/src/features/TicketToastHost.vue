@@ -221,6 +221,17 @@ function finishSwipe(event: TouchEvent) {
 .mobile .ticket-toast-close {
   width: 40px;
 }
+.ticket-toast-host:not(.mobile) .ticket-toast-slide-enter-active,
+.ticket-toast-host:not(.mobile) .ticket-toast-slide-leave-active {
+  transition:
+    opacity var(--duration-normal) var(--ease-out),
+    transform var(--duration-normal) var(--ease-out);
+}
+.ticket-toast-host:not(.mobile) .ticket-toast-slide-enter-from,
+.ticket-toast-host:not(.mobile) .ticket-toast-slide-leave-to {
+  opacity: 0;
+  transform: translateY(calc(-1 * var(--space-2)));
+}
 .mobile .ticket-toast-slide-enter-active,
 .mobile .ticket-toast-slide-leave-active {
   transition: transform var(--duration-normal) var(--ease-out);
@@ -230,8 +241,8 @@ function finishSwipe(event: TouchEvent) {
   transform: translateY(calc(-100% - var(--space-1)));
 }
 @media (prefers-reduced-motion: reduce) {
-  .mobile .ticket-toast-slide-enter-active,
-  .mobile .ticket-toast-slide-leave-active {
+  .ticket-toast-host .ticket-toast-slide-enter-active,
+  .ticket-toast-host .ticket-toast-slide-leave-active {
     transition: none;
   }
 }

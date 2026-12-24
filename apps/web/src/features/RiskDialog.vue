@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "../i18n";
+import { useModalDialog } from "./modal-layer";
 import { RISK_REASON_LIMIT, RISK_TIERS, RISK_TIER_LABEL, riskLowering, type RiskTier } from "./orchestrator";
 
 const props = defineProps<{
@@ -25,7 +26,7 @@ const requiresReason = computed(() => !tier.value || riskLowering(props.current,
 const valid = computed(
   () => (!requiresReason.value || !!reason.value.trim()) && (!tier.value || tier.value !== props.current),
 );
-onMounted(() => dialog.value?.showModal());
+useModalDialog(dialog);
 function close() {
   if (!props.busy) emit("close");
 }

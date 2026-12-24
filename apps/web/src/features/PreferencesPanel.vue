@@ -169,7 +169,7 @@ const loaded = ref(false),
 // every save does rather than at the top, which may be scrolled away.
 watch(error, message => {
   if (message) {
-    showToast(t(message), { tone: "error", duration: 10000 });
+    showToast(t(message), { tone: "error" });
     error.value = "";
   }
 });
@@ -186,7 +186,7 @@ async function update(provider: PreferenceProvider, field: "effort" | "permissio
   saving.value = true;
   try {
     await savePreferences(next);
-    showToast(t("Saved"), { duration: 2000 });
+    showToast(t("Saved"));
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
@@ -204,7 +204,7 @@ async function setSwitch(
   saving.value = true;
   try {
     await savePreferences(next);
-    showToast(t("Saved"), { duration: 2000 });
+    showToast(t("Saved"));
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
@@ -292,7 +292,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   try {
     hostRoots.value = await change();
     if (clear) newRoot.value = "";
-    showToast(t("Saved"), { duration: 2000 });
+    showToast(t("Saved"));
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
