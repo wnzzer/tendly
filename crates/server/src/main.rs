@@ -94,6 +94,7 @@ mod worker_watchdog;
 mod workspace_io;
 mod workspace_memory;
 mod workspace_routes;
+mod worktree_cleanup;
 mod worktree_setup;
 
 use axum::{
@@ -438,6 +439,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     scheduler::spawn(state.clone());
     worker_watchdog::spawn(state.clone());
     report_asks::spawn(state.clone());
+    worktree_cleanup::spawn(state.clone());
     accounts::spawn_refresher(state.clone());
     if let Some(metrics) = state.metrics.clone() {
         resources::spawn_recorder(state.clone(), metrics);
@@ -517,6 +519,7 @@ fn router(state: AppState) -> Router {
         .merge(host_grants::routes())
         .merge(host_roots::routes())
         .merge(checkouts::routes())
+        .merge(worktree_cleanup::routes())
         .merge(tasks::routes())
         .merge(git_ops::routes())
         .merge(preferences::routes())

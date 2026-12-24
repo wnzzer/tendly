@@ -362,6 +362,32 @@ A session works in the workspace directory or in a Git worktree of the same repo
 
 `task` reports `{branch,base,worktree,ahead,behind,uncommitted,files[{path,added?,removed?,untracked?}],files_truncated,base_checkout,base_is_workspace,upstream,compare_url,preparing}`; `files` and `task/diff` cover everything since the merge base, committed or not (untracked files are listed, not diffed). `merge` requires an idle session and a clean worktree. It checks with `git merge-tree` first and refuses conflicts with 409 before anything changes. Where the base is checked out it merges there (`--squash` plus a commit with `message`, default the session title, when `squash`; a squash refuses if changes are staged there); where it is checked out nowhere it writes the merge from trees alone and moves the base ref only if it has not moved. Then, like `close`, it removes the worktree and branch, moves the session (and any other stopped session bound there) back to the workspace directory and archives it. `close` without `discard` refuses while commits or uncommitted changes are not on the base. Discarding a temporary isolated session removes its worktree and branch only when they hold nothing.
 
+### Worktree cleanup
+
+```text
+GET  /api/workspaces/:id/worktrees/cleanup
+POST /api/workspaces/:id/worktrees/cleanup {paths:[...],mode:"artifacts"|"worktree"}
+```
+
+A ticket's worktree is recorded when Tendly makes it (`ticket_worktrees`, migration 0050, plus the record's id in the worktree's own Git directory). Only a recorded one is ever cleaned up by itself; the repository's own checkout, worktrees made by hand and arbitrary paths never are. A ticket's worktree from before the record is listed with the reason `legacy` and goes only through this `POST`, by the same rules. When a worktree cannot be recorded the ticket starts all the same, and the worktree is treated as an old one.
+
+Once the ticket is delivered or cancelled:
+
+1. No uncommitted change and no commit past where it started: the worktree is removed at once, and its `tendly/` branch too when that never had a commit of its own.
+2. Otherwise only build output goes: directories named `target`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.turbo` or `.gradle` (`REBUILDABLE` in `worktree_cleanup.rs`) that Git ignores as a whole and that hold no tracked file.
+3. Three days after the ticket ended, with every commit on a remote-tracking branch or in the base (merged, rebased or squashed; undecided counts as not merged), the worktree is removed and the local branch stays.
+
+`status` is `in_use` (nothing is touched), `removable`, `artifacts_only` or `needs_decision` (only build output may go). `reasons` says why:
+
+- `in_use`: `session_running`, `preparing`, `ticket_active` (any stage but delivered or cancelled), `review_open`, `needed_by_ticket` (an open ticket depends on it, follows it up or starts from its branch), `workspace_root`, `nested_worktree`.
+- `artifacts_only`: `waiting_period`; `auto_at` is when the worktree goes by itself.
+- `needs_decision`: `uncommitted_changes`, `untracked_files`, `hidden_changes` (assume-unchanged or skip-worktree files), `local_commits`, `ignored_files` (other than build output, such as `.env`; `ignored_files` on the entry lists up to 20 names, never contents), `git_operation`, `branch_changed`, `locked`, `unsafe_path` (a symbolic link on the way), `not_managed`, `missing`, `check_failed`.
+- `legacy` may accompany any of them.
+
+`GET` answers `{worktrees:[{path,branch,ticket,sessions,size_bytes,reclaimable_bytes,status,reasons,auto_at,ignored_files?}],reclaimable_bytes,measuring}`. Sizes are measured in the background and kept for 30 minutes; they are `null`, with `measuring: true`, until known. `POST` answers `{results:[{path,outcome,freed_bytes,reason}]}` with `outcome` `removed`, `artifacts_removed` or `skipped`. It never forces: each path is checked again under the lock that session starts take. Besides the reasons above, a path may be skipped as `not_a_worktree`, `main_checkout`, `no_artifacts`, `changed`, `busy` or `failed`. Discarding changes on purpose stays with `git/worktrees/remove` and its `force`.
+
+Tendly looks 5 minutes after starting and every 30 minutes, one worktree at a time and only at finished tickets'. A failure is logged and tried again later. A session whose worktree was removed keeps its conversation and its binding, so it is refused a restart instead of going on in the workspace directory.
+
 ## Profiles
 
 ```text

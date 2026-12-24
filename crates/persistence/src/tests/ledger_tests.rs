@@ -1211,7 +1211,7 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
             schema = Some(now);
         }
     }
-    assert_eq!(crate::migrations::SCHEMA_VERSION, 49);
+    assert_eq!(crate::migrations::SCHEMA_VERSION, 50);
 }
 
 /// A 0.1.152 (version 45) database upgrades cleanly through 0046, 0047
@@ -1449,4 +1449,85 @@ fn codex_fast_survives_reopen_and_follows_only_the_current_worker() {
     assert!(store.codex_fast(chat.id).unwrap());
     drop(store);
     std::fs::remove_file(path).unwrap();
+}
+
+fn worktree(ticket: &Ticket, path: &str) -> TicketWorktree {
+    TicketWorktree {
+        id: Uuid::new_v4(),
+        path: path.to_owned(),
+        workspace_id: ticket.workspace_id,
+        ticket_id: ticket.id,
+        branch: "tendly/a".to_owned(),
+        base: "main".to_owned(),
+        base_commit: "0".repeat(40),
+        created_at: Utc::now(),
+    }
+}
+
+/// 0050 adds a table and nothing else: every other table keeps its shape and
+/// its rows, and worktrees from before it get no record.
+#[test]
+fn upgrading_from_49_only_adds_an_empty_worktree_table() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, ticket, worker) = brain_fixture(&store, "A");
+    let ticket = store.ticket(ticket.id).unwrap().unwrap();
+    store
+        .set_session_checkout(
+            worker.id,
+            Some("/old/worktree"),
+            Some("tendly/old"),
+            Some("main"),
+            "old",
+        )
+        .unwrap();
+    let worker = store.get_session(worker.id).unwrap().unwrap();
+    let mut connection = store.connection.into_inner().unwrap();
+    connection
+        .execute_batch("DROP TABLE ticket_worktrees; PRAGMA user_version=49;")
+        .unwrap();
+    let schema = |connection: &rusqlite::Connection| -> Vec<(String, String)> {
+        connection
+            .prepare("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let before = schema(&connection);
+    for _ in 0..2 {
+        let store = Store::open_connection(connection).unwrap();
+        assert_eq!(store.ticket_worktrees().unwrap(), []);
+        assert_eq!(store.ticket(ticket.id).unwrap().unwrap(), ticket);
+        assert_eq!(
+            store.get_session(worker.id).unwrap().unwrap().checkout_path,
+            worker.checkout_path
+        );
+        connection = store.connection.into_inner().unwrap();
+        let mut after = schema(&connection);
+        after.retain(|(name, _)| name != "ticket_worktrees");
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn a_worktree_made_again_at_the_same_path_replaces_the_record() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, ticket, _) = brain_fixture(&store, "A");
+    let first = worktree(&ticket, "/repo.worktrees/tendly-a");
+    let second = worktree(&ticket, "/repo.worktrees/tendly-a");
+    store.record_ticket_worktree(&first).unwrap();
+    store.record_ticket_worktree(&second).unwrap();
+    let kept: Vec<Uuid> = store
+        .ticket_worktrees()
+        .unwrap()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(kept, [second.id]);
+    // The first one's id no longer names anything.
+    store.forget_ticket_worktree(first.id).unwrap();
+    assert_eq!(store.ticket_worktrees().unwrap().len(), 1);
+    store.forget_ticket_worktree(second.id).unwrap();
+    assert_eq!(store.ticket_worktrees().unwrap(), []);
 }

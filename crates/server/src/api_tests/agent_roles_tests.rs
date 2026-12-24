@@ -136,7 +136,8 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
             "tendly_session",
             "tendly_status",
             "tendly_ticket",
-            "tendly_usage"
+            "tendly_usage",
+            "tendly_worktree"
         ]
     );
     assert!(

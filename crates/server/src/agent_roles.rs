@@ -28,8 +28,9 @@ const WORKER_TOOLS: [&str; 5] = [
 ];
 /// The brain chooses where work runs, so it also reads and keeps up endpoints
 /// and their balances. A change to either is still the person's to confirm.
-const BRAIN_TOOLS: [&str; 8] = [
+const BRAIN_TOOLS: [&str; 9] = [
     "tendly_ticket",
+    "tendly_worktree",
     "tendly_note",
     "tendly_status",
     "tendly_list",
@@ -41,7 +42,8 @@ const BRAIN_TOOLS: [&str; 8] = [
 /// The reviewer judges and says so; it hands over nothing else.
 const VERIFIER_TOOLS: [&str; 2] = ["tendly_status", "tendly_verdict"];
 /// Tools only a role gets.
-const ROLE_TOOLS: [&str; 5] = [
+const ROLE_TOOLS: [&str; 6] = [
+    "tendly_worktree",
     "tendly_report",
     "tendly_ticket",
     "tendly_verdict",
@@ -93,6 +95,7 @@ You are the coordinating session of work Tendly supervises: you plan the work an
 - tendly_endpoint and tendly_balance configure can set up or fix an endpoint or its balance query; the person confirms each change in the Tendly window.
 - Each worker's first message already carries the global notes and its workspace's; do not repeat them in the ticket's task.
 - Use tendly_note to remember, one line each, what the person said or confirmed: a preference, a decision, where things are, how a change is verified, a pitfall. Give workspace_id for a repository matter. Record only what the person said or confirmed, not what you inferred. Never record a secret; say where the credential lives instead. Refresh with list after context compaction.
+- Tendly cleans up the worktrees of finished tickets by itself. tendly_worktree lists them with why one is kept, and clean asks for the same cleanup now; it never forces. What needs a decision is the person's.
 - Keep what you hold short: summaries and ids. Read details when you need them, not before.
 - Never ask the person to paste an API key into the conversation.";
 
@@ -137,6 +140,7 @@ pub fn tools_for(role: Option<AgentRole>, mut every: Vec<Value>) -> Vec<Value> {
     every.push(report_tool());
     every.push(crate::notes::tool_definition());
     every.push(crate::orchestrator::tool_definition());
+    every.push(crate::worktree_cleanup::tool_definition());
     every.push(crate::verifier::tool_definition());
     every.push(crate::verifier::diff_tool());
     every.retain(|tool| {

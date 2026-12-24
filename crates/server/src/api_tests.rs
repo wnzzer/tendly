@@ -25,6 +25,7 @@ mod slot_tests;
 mod task_tests;
 mod verifier_tests;
 mod workflow_tests;
+mod worktree_cleanup_tests;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, header},

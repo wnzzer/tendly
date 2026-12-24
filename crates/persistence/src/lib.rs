@@ -41,6 +41,8 @@ pub use sessions::{SessionPage, SessionQuery};
 #[cfg(test)]
 mod tests;
 mod workspaces;
+mod worktrees;
+pub use worktrees::TicketWorktree;
 
 use rows::*;
 

@@ -526,6 +526,7 @@ async fn call_tool(
         "tendly_canvas" => crate::agent_canvas::canvas(&state, caller, &arguments).await,
         "tendly_report" => crate::agent_roles::report(&state, caller, &arguments).await,
         "tendly_ticket" => crate::orchestrator::call(&state, caller, &arguments).await,
+        "tendly_worktree" => crate::worktree_cleanup::call(&state, caller, &arguments).await,
         "tendly_note" => crate::notes::call(&state, caller, &arguments).await,
         "tendly_review_diff" => crate::verifier::read_diff(&state, caller, &arguments).await,
         "tendly_verdict" => crate::verifier::call(&state, caller, &arguments).await,
@@ -951,7 +952,7 @@ async fn session_list(state: &AppState, arguments: &Value) -> Result<Value, ApiE
 }
 
 /// Where a page starts: the `cursor` from the last answer, else an `offset`.
-fn page_offset(arguments: &Value) -> Result<usize, ApiError> {
+pub(crate) fn page_offset(arguments: &Value) -> Result<usize, ApiError> {
     if let Some(cursor) = text(arguments, "cursor") {
         return cursor.parse().map_err(|_| {
             ApiError::bad("cursor is not one; pass the cursor from a last answer's next")

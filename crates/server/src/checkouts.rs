@@ -173,7 +173,15 @@ fn checked_out_at(listed: &workspace_io::GitBranches, branch: &str) -> Option<St
 /// the session's title, as far as that spells something in a branch name,
 /// else a piece of its id; numbered on until neither the branch nor its
 /// worktree directory exists yet.
-fn task_branch(listed: &workspace_io::GitBranches, title: &str, id: SessionId) -> Result<String> {
+///
+/// `remembered` are the directories sessions are bound to: one whose worktree
+/// was cleaned up must not find another task's there when it is reopened.
+fn task_branch(
+    listed: &workspace_io::GitBranches,
+    remembered: &[String],
+    title: &str,
+    id: SessionId,
+) -> Result<String> {
     let mut slug = String::new();
     for c in title.chars() {
         if c.is_ascii_alphanumeric() {
@@ -199,7 +207,9 @@ fn task_branch(listed: &workspace_io::GitBranches, title: &str, id: SessionId) -
     let free = |name: &str| {
         !listed.branches.iter().any(|b| b == name)
             && main.as_ref().is_none_or(|main| {
-                workspace_io::worktree_path(main, name).is_ok_and(|path| !path.exists())
+                workspace_io::worktree_path(main, name).is_ok_and(|path| {
+                    !path.exists() && !remembered.iter().any(|p| path == std::path::Path::new(p))
+                })
             })
     };
     if free(&stem) {
@@ -213,13 +223,14 @@ fn task_branch(listed: &workspace_io::GitBranches, title: &str, id: SessionId) -
 
 /// Git policy for a new ticket worktree, with its starting ref and resolved commit.
 pub(crate) struct TicketCheckout {
+    pub(crate) ticket: tendly_domain::TicketId,
     pub(crate) base: Option<(String, String)>,
     pub(crate) push_to: Vec<String>,
 }
 
-struct Isolated {
-    checkout: Checkout,
-    base: String,
+pub(crate) struct Isolated {
+    pub(crate) checkout: Checkout,
+    pub(crate) base: String,
     /// The branch did not exist before.
     created: bool,
 }
@@ -233,6 +244,7 @@ async fn isolate(
 ) -> Result<Isolated> {
     let repo = root(state, session.workspace_id).await?;
     let listed = workspace_io::git_branches(&repo).await?;
+    let ticket_id = ticket.as_ref().map(|ticket| ticket.ticket);
     let explicit = ticket.as_ref().and_then(|ticket| ticket.base.as_ref());
     let base = if let Some((name, _)) = explicit {
         name.clone()
@@ -266,7 +278,14 @@ async fn isolate(
             }
             branch
         }
-        None => task_branch(&listed, &session.title, session.id)?,
+        None => {
+            let remembered: Vec<String> = db(state, |s| s.list_sessions(None))
+                .await?
+                .into_iter()
+                .filter_map(|session| session.checkout_path)
+                .collect();
+            task_branch(&listed, &remembered, &session.title, session.id)?
+        }
     };
     may_make(state, &listed, &branch)?;
     let created = !listed.branches.contains(&branch);
@@ -295,6 +314,9 @@ async fn isolate(
     {
         unmake(&repo, &made).await;
         return Err(error);
+    }
+    if let Some(ticket) = ticket_id {
+        crate::worktree_cleanup::record(state, session.workspace_id, ticket, &made).await;
     }
     Ok(made)
 }
@@ -547,7 +569,7 @@ async fn bound_to(state: &AppState, id: WorkspaceId, path: &str) -> Result<Vec<S
         .collect())
 }
 
-fn running(state: &AppState, sessions: &[Session]) -> usize {
+pub(crate) fn running(state: &AppState, sessions: &[Session]) -> usize {
     sessions
         .iter()
         .filter(|session| {

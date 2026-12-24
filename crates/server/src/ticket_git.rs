@@ -22,6 +22,7 @@ pub async fn prepare(
         None
     };
     Ok(Some(crate::checkouts::TicketCheckout {
+        ticket: ticket.id,
         base,
         push_to: ticket.push_to.clone(),
     }))
