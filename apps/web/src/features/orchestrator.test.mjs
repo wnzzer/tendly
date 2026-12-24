@@ -883,7 +883,7 @@ test("each state's row offers one main action that follows it, and a short menu 
       "ready, a person must confirm",
       ticket("A", "review", { acceptance: [{ kind: "person", met: false }] }),
       "accept",
-      ["force", "message", "cancel"],
+      ["message", "cancel"],
     ],
     [
       "ready, a review still to come beside the person's own check",

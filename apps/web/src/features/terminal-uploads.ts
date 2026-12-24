@@ -1,4 +1,4 @@
-import { routedUrl } from "./api";
+import { refusal, routedUrl } from "./api";
 import { ref } from "vue";
 import type { Attachment } from "./attachment-state";
 import { MAX_ATTACHMENT_BYTES } from "./attachment-state";
@@ -103,7 +103,10 @@ export function uploadToSession(
     };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300 && xhr.response) resolve(xhr.response as Attachment);
-      else reject(new Error((xhr.response as { error?: string } | null)?.error ?? `Upload failed (${xhr.status})`));
+      else
+        reject(
+          new Error(refusal((xhr.response as { error?: string } | null)?.error ?? `Upload failed (${xhr.status})`)),
+        );
     };
     xhr.onerror = () => reject(new Error("Upload failed: the connection was lost."));
     xhr.onabort = () => reject(new Error("Upload cancelled."));

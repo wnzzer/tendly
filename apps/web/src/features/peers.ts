@@ -227,3 +227,61 @@ export function pairProblem(message: string): { field?: "address" | "code"; titl
     return { field: "address", title: "This address cannot be paired" };
   return { title: "Pairing did not go through" };
 }
+
+/**
+ * The server's known reasons (crates/server/src/peers.rs), in words of this
+ * page: the pattern each is told by, and the key it is said with. The ones a
+ * machine adds its name to come as "host: …" or "host cannot be reached: …".
+ */
+const PAIR_REASONS: [RegExp, string][] = [
+  [/invite is not valid/i, "The invite may have expired or been used. Make a new one on the other machine."],
+  [/no invite code in it/i, "The link has no invite code in it. Copy the whole link again."],
+  [/from different invites/i, "The link and the code are from different invites. Use the ones made together."],
+  [/not an invite code/i, "An invite code has only letters and digits. Check that all of it was copied."],
+  [/not a link to Tendly/i, "This is not a Tendly address. It looks like http://192.168.0.5:28789."],
+  [/Give the other machine's address/i, "Enter the other machine's address or invite link."],
+  [/invite is from this machine/i, "This invite was made on this machine. Use it on the other one."],
+  [/That is this machine/i, "This is this machine's own address."],
+  [/paired already/i, "That machine is paired already. To pair again, remove it first."],
+  [
+    /could not reach this one back/i,
+    "The other machine could not reach this one back. Turn on Remote access here first.",
+  ],
+  [
+    /different versions? of Tendly/i,
+    "The two machines run different versions of Tendly. Update both, then pair again.",
+  ],
+  [/answer was not readable/i, "Its answer could not be read. Update Tendly on both machines, then try again."],
+  [
+    /not signed in to the same Tailscale account/i,
+    "The two machines use different Tailscale accounts, so an invite is needed.",
+  ],
+  [/no longer recognises this machine/i, "It no longer knows this machine. Remove it here and pair again."],
+  [
+    /did not answer in time/i,
+    "It did not answer in time. Check that it is on, and that this machine can reach that network.",
+  ],
+  [
+    /tailnet name is unknown to this machine/i,
+    "This machine does not know its tailnet name. Start Tailscale here, signed in to the same tailnet, then try again.",
+  ],
+  [
+    /name could not be found/i,
+    "Its name could not be found. Check the address, and that this machine can reach that network.",
+  ],
+  [
+    /Tendly is running there with Remote access on/i,
+    "Nothing answered at this address. Check that Tendly is running there with Remote access on.",
+  ],
+  [
+    /nothing answered at its address/i,
+    "Nothing answered at this address. Check that Tendly is running there and can be reached from this network.",
+  ],
+  [
+    /is that Tendly, and up to date/i,
+    "Something answered, but not as Tendly does. Check the address, and update Tendly there.",
+  ],
+];
+/** Why a pairing failed, as a key to translate; the server's own words when they are not known here. */
+export const pairReason = (message: string): string =>
+  PAIR_REASONS.find(([pattern]) => pattern.test(message))?.[1] ?? message;

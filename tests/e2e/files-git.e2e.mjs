@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { openBrowser, paneFor, row, sendMessage, setLayout, startGateway, until } from './harness.mjs';
+import { createSession, openBrowser, paneFor, row, sendMessage, setLayout, startGateway, until } from './harness.mjs';
 
 let gateway, browser;
 before(async () => { gateway = await startGateway(); browser = await openBrowser(gateway, { width: 2400, height: 1000 }); });
@@ -27,7 +27,7 @@ async function repository(files = { 'README.md': '# Fixture\n' }) {
 }
 const editorPane = (workspace, path, id = 'file') => ({ type: 'pane', id, kind: 'editor', title: path.split('/').pop(), metadata: { workspace_id: workspace.id, path } });
 const gitPane = (workspace, id = 'git') => ({ type: 'pane', id, kind: 'git_diff', title: 'Changes', metadata: { workspace_id: workspace.id } });
-const chatSession = (workspace, title = 'claude e2e') => browser.api(`/workspaces/${workspace.id}/sessions`, { provider: 'claude_code', title, interaction_mode: 'structured' });
+const chatSession = (workspace, title = 'claude e2e') => createSession(browser.api, workspace.id, { provider: 'claude_code', title, interaction_mode: 'structured' });
 const exists = path => access(path).then(() => true, () => false);
 const read = path => readFile(path, 'utf8');
 async function open(root) {

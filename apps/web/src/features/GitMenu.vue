@@ -52,6 +52,9 @@ const { t } = useI18n();
   height: 24px;
   color: var(--muted);
 }
+.git-row .icon-button:active:not(:disabled) {
+  background: var(--selected);
+}
 .git-row-quick .icon-button:hover:not(:disabled) {
   color: var(--ink);
 }

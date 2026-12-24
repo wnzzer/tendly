@@ -44,6 +44,7 @@ watch(
   },
 );
 onBeforeUnmount(() => clearTimeout(timer));
+defineExpose({ focus: () => root.value?.focus() });
 // `busy` reaches the page a tick after the press; a second press before then is the same one.
 let held = false;
 function press(event: MouseEvent) {

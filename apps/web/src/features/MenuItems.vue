@@ -142,6 +142,9 @@ async function back(event: MouseEvent) {
 .menu-item:hover:not(:disabled) {
   background: var(--fill);
 }
+.menu-item:active:not(:disabled) {
+  background: var(--selected);
+}
 .menu-item.danger {
   color: var(--danger);
 }

@@ -52,6 +52,13 @@ export function onMachineOf(sessionId: string, path: string): string {
   return machine ? `/machines/${encodeURIComponent(machine)}${path}` : path;
 }
 
+/**
+ * Refusals any page can meet, said in the page's own language. Everything else
+ * keeps the server's words, which some callers read.
+ */
+const REFUSALS = ["This worktree is being cleaned up. Try again in a moment."];
+export const refusal = (message: string) => (REFUSALS.includes(message) ? useI18n().t(message) : message);
+
 /** Same-origin transport; Vite proxies /api during local development. */
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = init.method ?? "GET";
@@ -87,7 +94,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     } catch {
       /* Retain the HTTP error when a response body is unavailable. */
     }
-    throw new ApiError(String(message), response.status);
+    throw new ApiError(refusal(String(message)), response.status);
   }
   if (response.status === 204) return undefined as T;
   try {

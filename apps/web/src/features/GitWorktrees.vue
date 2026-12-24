@@ -14,23 +14,32 @@ import { formatBytes } from "./system-format";
 import { showToast } from "./toasts";
 import { WORKSPACE_GIT } from "./workspace-git";
 import {
+  cleanupMode,
   cleanupPlan,
   freeable,
   isDirtyRefusal,
+  isInspected,
+  isLegacy,
   isRunning,
   isRunningRefusal,
+  leftText,
   matchesTree,
   reasonTexts,
   STATUS_LABELS,
   TREE_STATUSES,
   treeRows,
   type CleanupListing,
+  type CleanupMode,
   type CleanupResult,
   type TreeRow,
 } from "./worktree-cleanup";
+import ActionButton from "./ActionButton.vue";
 import GitMenu from "./GitMenu.vue";
 import Icon from "./Icon.vue";
 import ModalDialog from "./ModalDialog.vue";
+import ProgressBar from "./ProgressBar.vue";
+import Skeleton from "./Skeleton.vue";
+import Spinner from "./Spinner.vue";
 import { useI18n } from "../i18n";
 
 /**
@@ -143,18 +152,23 @@ const shown = computed(() =>
   rows.value.filter(tree => (!status.value || tree.status === status.value) && matchesTree(tree, query.value)),
 );
 const name = (tree: TreeRow) => tree.branch || t("Detached HEAD");
-const size = (tree: TreeRow) =>
-  tree.size === null ? (cleanup.value?.measuring ? t("Measuring…") : "—") : formatBytes(tree.size);
+const isMeasuring = (tree: TreeRow) => tree.size === null && !!cleanup.value?.measuring;
+const size = (tree: TreeRow) => (tree.size === null ? "—" : formatBytes(tree.size));
 /** The end of a path is what tells two apart; the whole of it is in the tooltip. */
 const tail = (path: string) => path.split(/[\\/]/).slice(-2).join("/");
 const total = computed(() => rows.value.reduce((sum, tree) => sum + (tree.size ?? 0), 0));
 const why = (tree: TreeRow) => reasonTexts(tree, t).join(" · ");
 const automatic = (tree: TreeRow) =>
-  tree.autoAt && tree.status !== "needs_decision"
-    ? t("Cleaned up by itself after {date}", { date: new Date(tree.autoAt).toLocaleDateString() })
-    : "";
+  !tree.autoAt || tree.status === "needs_decision"
+    ? ""
+    : tree.autoAt <= Date.now()
+      ? t("Cleaned up by itself soon")
+      : t("Cleaned up by itself after {date}", { date: new Date(tree.autoAt).toLocaleDateString() });
+/** What is being done to a worktree right now, by its path: its row says so in place of its size. */
+const working = ref(new Map<string, string>());
 /** Why this one cannot be deleted from here, if it cannot. */
 function blocked(tree: TreeRow): string {
+  if (working.value.has(tree.path)) return t("Another Git action is still running.");
   if (isRunning(tree)) return t("A session is running in it. End the session or move it to another branch first.");
   if (tree.path === place.value.checkout)
     return t("This pane is showing this worktree. Delete it from the workspace's own Git pane.");
@@ -274,14 +288,18 @@ async function remove(tree: TreeRow) {
       // Git refuses over changed files, but deletes ignored ones without a word.
       ...(tree.ignored.length
         ? [`${t("These files are deleted too, and Git has no copy of them:")}\n${tree.ignored.join("\n")}`]
-        : []),
+        : isInspected(tree)
+          ? []
+          : [t("Files Git ignores, such as .env, are deleted too, and Git has no copy of them.")]),
     ].join("\n\n"),
     confirm: t("Delete worktree"),
     danger: true,
   });
   if (!asked) return;
-  const attempt = (force: boolean) =>
-    git.run(
+  const attempt = async (force: boolean) => {
+    if (git.busy.value) return undefined;
+    working.value.set(tree.path, t("Deleting…"));
+    const outcome = await git.run(
       async () => {
         try {
           await request(url, json("POST", { path: tree.path, force }));
@@ -294,8 +312,15 @@ async function remove(tree: TreeRow) {
           throw cause;
         }
       },
-      outcome => (outcome === "removed" ? t("Deleted the worktree of {branch}", { branch: name(tree) }) : undefined),
+      outcome => {
+        if (outcome !== "removed") return undefined;
+        dropped(new Set([tree.path]));
+        return t("Deleted the worktree of {branch}", { branch: name(tree) });
+      },
     );
+    working.value.delete(tree.path);
+    return outcome;
+  };
   let outcome = await attempt(false);
   if (outcome === "dirty") {
     const forced = await git.ask({
@@ -309,10 +334,7 @@ async function remove(tree: TreeRow) {
     });
     if (forced) outcome = await attempt(true);
   }
-  if (outcome === "removed") {
-    dropped(new Set([tree.path]));
-    void refocus(index);
-  }
+  if (outcome === "removed") void refocus(index);
 }
 /** Gone from the list at once; the server's own list follows. */
 function dropped(paths: Set<string>) {
@@ -339,7 +361,34 @@ async function rename(tree: TreeRow) {
 
 // ------------------------------------------------------------- all at once
 const plan = computed(() => cleanupPlan(rows.value));
-const candidates = computed(() => [...plan.value.worktree, ...plan.value.artifacts]);
+const candidates = computed(() => [...plan.value.worktree, ...plan.value.artifacts, ...plan.value.legacy]);
+const chosen = computed(() => candidates.value.filter(tree => picked.value.has(tree.path)));
+const groups = computed(() =>
+  [
+    { key: "worktree", title: t("The whole directory is deleted"), note: "", trees: plan.value.worktree },
+    {
+      key: "artifacts",
+      title: t("Only build output is cleared; the directory stays"),
+      note: "",
+      trees: plan.value.artifacts,
+    },
+    {
+      key: "legacy",
+      title: t("Made by an earlier version"),
+      note: t("Never cleaned up by themselves, so none is selected. Pick the ones you are done with."),
+      trees: plan.value.legacy,
+    },
+  ].filter(group => group.trees.length),
+);
+const allPicked = (trees: TreeRow[]) => trees.every(tree => picked.value.has(tree.path));
+function toggleAll(trees: TreeRow[]) {
+  const next = new Set(picked.value),
+    all = allPicked(trees);
+  for (const tree of trees)
+    if (all) next.delete(tree.path);
+    else next.add(tree.path);
+  picked.value = next;
+}
 const gain = computed(() => freeable(candidates.value));
 const gainText = computed(() => {
   const bytes = cleanup.value?.reclaimable_bytes ?? gain.value.bytes;
@@ -349,10 +398,12 @@ const gainText = computed(() => {
 const cleaning = ref(false),
   picked = ref(new Set<string>()),
   /** What the last clean-up left alone although it was asked to. */
-  left = ref<{ name: string; reason: string }[]>([]);
-const pickedGain = computed(() => freeable(candidates.value.filter(tree => picked.value.has(tree.path))));
+  left = ref<{ path: string; name: string; reason: string }[]>([]);
+/** How far a clean-up of several has come; `stop` ends it after the one it is on. */
+const progress = ref<{ done: number; total: number; stop: boolean }>();
+const pickedGain = computed(() => freeable(chosen.value));
 function beginCleanup() {
-  picked.value = new Set(candidates.value.map(tree => tree.path));
+  picked.value = new Set([...plan.value.worktree, ...plan.value.artifacts].map(tree => tree.path));
   left.value = [];
   cleaning.value = true;
 }
@@ -362,13 +413,7 @@ function toggle(path: string) {
   picked.value = next;
 }
 async function clean() {
-  const jobs = [
-    { mode: "worktree", trees: plan.value.worktree },
-    { mode: "artifacts", trees: plan.value.artifacts },
-  ]
-    .map(job => ({ mode: job.mode, paths: job.trees.map(tree => tree.path).filter(path => picked.value.has(path)) }))
-    .filter(job => job.paths.length);
-  await cleanUp(jobs);
+  await cleanUp(chosen.value.map(tree => ({ path: tree.path, mode: cleanupMode(tree) })));
   void refocus(0);
 }
 async function clearOutput(tree: TreeRow) {
@@ -381,41 +426,55 @@ async function clearOutput(tree: TreeRow) {
     ].join("\n\n"),
     confirm: t("Clear build output"),
   });
-  if (asked) await cleanUp([{ mode: "artifacts", paths: [tree.path] }]);
+  if (asked) await cleanUp([{ mode: "artifacts", path: tree.path }]);
 }
-/** Asks the server to clean up, which checks each one again, and says what came of it. */
-async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
+/**
+ * Asks the server to clean up, which checks each one again, and says what came
+ * of it. One worktree at a time: how far it is shows, it can be stopped, and
+ * there may be more of them than one request takes.
+ */
+async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
+  if (git.busy.value || !jobs.length) return;
   left.value = [];
   const names = new Map(rows.value.map(tree => [tree.path, name(tree)])),
     ignored = new Map(rows.value.map(tree => [tree.path, tree.ignored]));
   const url = `${base.value}/worktrees/cleanup`;
-  const results: CleanupResult[] = [];
+  const results: (CleanupResult & { mode: CleanupMode })[] = [];
+  progress.value = { done: 0, total: jobs.length, stop: false };
   await git.run(async () => {
-    for (const job of jobs) {
-      const answer = await request<CleanupResult[] | { results: CleanupResult[] }>(url, json("POST", job));
-      results.push(...(Array.isArray(answer) ? answer : answer.results));
+    for (const { path, mode } of jobs) {
+      if (progress.value?.stop) break;
+      working.value.set(path, t("Cleaning up…"));
+      try {
+        const answer = await request<{ results: CleanupResult[] }>(url, json("POST", { paths: [path], mode }));
+        results.push(...answer.results.map(result => ({ ...result, mode })));
+      } finally {
+        working.value.delete(path);
+      }
+      if (progress.value) progress.value.done++;
     }
+    // Before the list is read again, so none of these comes back for a moment.
+    dropped(new Set(results.filter(result => result.outcome === "removed").map(result => result.path)));
   });
+  progress.value = undefined;
   cleaning.value = false;
-  // The first half may be done although the second failed: what happened is said either way.
-  const removed = results.filter(result => result.outcome === "removed");
-  const cleared = results.filter(result => result.outcome === "artifacts_removed").length;
-  const skipped = results.filter(result => result.outcome === "skipped");
-  dropped(new Set(removed.map(result => result.path)));
-  left.value = skipped.map(result => ({
-    name: names.get(result.path) ?? result.path,
-    reason: reasonTexts({ reasons: result.reason ? [result.reason] : [], ignored: ignored.get(result.path) }, t).join(
-      " · ",
-    ),
-  }));
+  // Some may be done although a later one failed: what happened is said either way.
+  const count = (outcome: CleanupResult["outcome"]) => results.filter(result => result.outcome === outcome).length;
+  const removed = count("removed"),
+    cleared = count("artifacts_removed"),
+    skipped = count("skipped");
+  left.value = results.flatMap(result => {
+    const reason = leftText(result, result.mode, ignored.get(result.path), t);
+    return reason ? [{ path: result.path, name: names.get(result.path) ?? result.path, reason }] : [];
+  });
   const parts = [
-    ...(removed.length ? [t("Worktrees deleted: {count}", { count: removed.length })] : []),
+    ...(removed ? [t("Worktrees deleted: {count}", { count: removed })] : []),
     ...(cleared ? [t("Build output cleared: {count}", { count: cleared })] : []),
-    ...(skipped.length ? [t("Left alone: {count}", { count: skipped.length })] : []),
+    ...(skipped ? [t("Left alone: {count}", { count: skipped })] : []),
   ];
   const freed = results.reduce((sum, result) => sum + (result.freed_bytes ?? 0), 0);
   if (freed) parts.push(t("Freed {size}", { size: formatBytes(freed) }));
-  if (parts.length) showToast(parts.join(" · "), { tone: skipped.length ? "warn" : "success" });
+  if (parts.length) showToast(parts.join(" · "), { tone: left.value.length ? "warn" : "success" });
 }
 </script>
 
@@ -427,9 +486,10 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
           <strong>{{ t("{size} can be freed", { size: gainText }) }}</strong>
           <small
             >{{ t("Worktrees: {count}", { count: rows.length }) }} ·
-            {{ total ? t("{size} on disk", { size: formatBytes(total) }) : t("Measuring…")
-            }}<template v-if="cleanup.measuring && total"> · {{ t("still measuring") }}</template></small
-          >
+            {{ total || !cleanup.measuring ? t("{size} on disk", { size: formatBytes(total) }) : t("Measuring…")
+            }}<template v-if="cleanup.measuring && total"> · {{ t("still measuring") }}</template
+            ><Spinner v-if="cleanup.measuring" :size="10"
+          /></small>
         </span>
         <button
           type="button"
@@ -473,9 +533,9 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
     </div>
     <div v-if="left.length" class="inline-notice git-trees-left" role="status">
       <div>
-        <strong>{{ t("Left alone: {count}", { count: left.length }) }}</strong>
+        <strong>{{ t("Not cleaned up in full: {count}", { count: left.length }) }}</strong>
         <ul>
-          <li v-for="entry in left" :key="entry.name">{{ entry.name }} · {{ entry.reason }}</li>
+          <li v-for="entry in left" :key="entry.path">{{ entry.name }} · {{ entry.reason }}</li>
         </ul>
       </div>
       <button type="button" class="icon-button" :aria-label="t('Dismiss')" @click="left = []">
@@ -490,6 +550,7 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
         :class="['git-tree-row', 'git-row', { 'has-menu': menu?.tree.path === tree.path }]"
         :tabindex="current === tree.path ? 0 : -1"
         :aria-label="name(tree)"
+        :aria-busy="working.has(tree.path) || undefined"
         @focusin="active = tree.path"
         @keydown="rowKey($event, tree)"
         @contextmenu="openMenu($event, tree)"
@@ -531,7 +592,13 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
             >{{ why(tree) }}<template v-if="automatic(tree)"> · {{ automatic(tree) }}</template></small
           >
         </div>
-        <span v-if="cleanup" class="git-tree-size">{{ size(tree) }}</span>
+        <span v-if="working.has(tree.path)" class="git-tree-size busy" role="status"
+          ><Spinner :size="11" />{{ working.get(tree.path) }}</span
+        >
+        <span v-else-if="cleanup" :class="['git-tree-size', { busy: isMeasuring(tree) }]"
+          ><template v-if="isMeasuring(tree)"><Spinner :size="11" />{{ t("Measuring…") }}</template
+          ><template v-else>{{ size(tree) }}</template></span
+        >
         <button
           type="button"
           class="icon-button git-tree-more"
@@ -567,7 +634,7 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
           </button>
         </span>
       </div>
-      <p v-if="loading && !rows.length" class="group-empty">{{ t("Loading…") }}</p>
+      <Skeleton v-if="loading && !rows.length" kind="rows" :count="5" />
       <div v-else-if="!rows.length && !error" class="pane-empty">
         <span class="empty-icon"><Icon name="branch" :size="24" /></span>
         <h3>{{ t("No worktrees") }}</h3>
@@ -610,34 +677,39 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
         <p class="form-description">
           {{ t("Branches always stay. Each one is checked again first, and anything not safe by then is left alone.") }}
         </p>
-        <template
-          v-for="group in [
-            { key: 'worktree', title: t('The whole directory is deleted'), trees: plan.worktree },
-            { key: 'artifacts', title: t('Only build output is cleared; the directory stays'), trees: plan.artifacts },
-          ]"
-          :key="group.key"
-        >
-          <section v-if="group.trees.length">
-            <h3>
-              {{ group.title }} <span>{{ group.trees.length }}</span>
-            </h3>
-            <label v-for="tree in group.trees" :key="tree.path" class="git-clean-row">
-              <input
-                type="checkbox"
-                :checked="picked.has(tree.path)"
-                :disabled="git.busy.value"
-                @change="toggle(tree.path)"
-              />
-              <span class="git-clean-name">
-                <span :title="name(tree)">{{ name(tree) }}</span>
-                <small v-if="tree.ticket" :title="tree.ticket.title"
-                  >{{ tree.ticket.key }} · {{ tree.ticket.title }}</small
-                >
-              </span>
-              <small>{{ tree.free === null ? t("Measuring…") : formatBytes(tree.free) }}</small>
-            </label>
-          </section>
-        </template>
+        <section v-for="group in groups" :key="group.key" :data-group="group.key">
+          <h3>
+            {{ group.title }} <span>{{ group.trees.length }}</span><button
+              type="button"
+              class="text-button"
+              :disabled="git.busy.value"
+              @click="toggleAll(group.trees)"
+            >
+              {{ allPicked(group.trees) ? t("Select none") : t("Select all") }}
+            </button>
+          </h3>
+          <p v-if="group.note" class="form-description">{{ group.note }}</p>
+          <label v-for="tree in group.trees" :key="tree.path" class="git-clean-row">
+            <input
+              type="checkbox"
+              :checked="picked.has(tree.path)"
+              :disabled="git.busy.value"
+              @change="toggle(tree.path)"
+            />
+            <span class="git-clean-name">
+              <span :title="name(tree)">{{ name(tree) }}</span>
+              <small v-if="tree.ticket" :title="tree.ticket.title"
+                >{{ tree.ticket.key }} · {{ tree.ticket.title }}</small
+              >
+            </span>
+            <small v-if="working.has(tree.path)" class="busy"><Spinner :size="11" />{{ working.get(tree.path) }}</small>
+            <small v-else
+              ><template v-if="group.key === 'legacy'"
+                >{{ cleanupMode(tree) === "worktree" ? t("Whole directory") : t("Build output only") }} · </template
+              >{{ tree.free === null ? t("Measuring…") : formatBytes(tree.free) }}</small
+            >
+          </label>
+        </section>
         <details v-if="plan.skipped.length">
           <summary>{{ t("Left alone: {count}", { count: plan.skipped.length }) }}</summary>
           <div v-for="tree in plan.skipped" :key="tree.path" class="git-clean-row">
@@ -649,17 +721,42 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
         </details>
       </div>
       <div class="dialog-actions git-clean-actions">
-        <span class="git-clean-gain"
-          >{{ t("Selected: {count}", { count: picked.size }) }} ·
-          {{ pickedGain.bytes ? t("Frees {size}", { size: formatBytes(pickedGain.bytes) }) : ""
-          }}{{ pickedGain.measuring ? t("Measuring…") : "" }}</span
+        <span v-if="progress" class="git-clean-gain" role="status"
+          >{{
+            t("Cleaning up {done} of {total}", {
+              done: Math.min(progress.done + 1, progress.total),
+              total: progress.total,
+            })
+          }}<ProgressBar :value="(progress.done / progress.total) * 100"
+        /></span>
+        <span v-else class="git-clean-gain"
+          >{{ t("Selected: {count}", { count: chosen.length }) }}
+          <template v-if="pickedGain.bytes">
+            · {{ t("Frees {size}", { size: formatBytes(pickedGain.bytes) }) }}</template
+          >
+          <template v-if="pickedGain.measuring"> · {{ t("Measuring…") }}</template></span
         >
-        <button type="button" class="secondary-button" data-cancel :disabled="git.busy.value" @click="cleaning = false">
+        <button
+          v-if="progress"
+          type="button"
+          class="secondary-button"
+          :disabled="progress.stop"
+          @click="progress.stop = true"
+        >
+          {{ progress.stop ? t("Stopping…") : t("Stop after this one") }}
+        </button>
+        <button v-else type="button" class="secondary-button" data-cancel @click="cleaning = false">
           {{ t("Cancel") }}
         </button>
-        <button type="button" class="primary-button danger" :disabled="git.busy.value || !picked.size" @click="clean">
-          {{ git.busy.value ? t("Cleaning up…") : t("Clean up") }}
-        </button>
+        <ActionButton
+          class="primary-button danger"
+          :busy="git.busy.value"
+          :busy-label="t('Cleaning up…')"
+          :disabled="!chosen.length"
+          @click="clean"
+        >
+          {{ t("Clean up") }}
+        </ActionButton>
       </div>
     </ModalDialog>
   </div>
@@ -902,6 +999,18 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
   color: var(--ink-soft);
   text-align: right;
 }
+.git-trees .busy,
+.git-clean .busy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  white-space: nowrap;
+}
+.git-trees-sum .spinner {
+  margin-left: 6px;
+  vertical-align: -1px;
+}
 .git-tree-more {
   width: 28px;
   height: 28px;
@@ -959,6 +1068,11 @@ async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--ink);
+}
+.git-clean h3 .text-button {
+  margin-left: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 400;
 }
 .git-clean h3 span {
   font-weight: 400;

@@ -6,6 +6,7 @@ import { gitGet, shortHash, useGit } from "./git-context";
 import { commitRefs } from "./git-model";
 import GitDiffLines from "./GitDiffLines.vue";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import { useI18n } from "../i18n";
 
 /** One commit -- or one stash, read as the commit it is -- with its message,
@@ -93,8 +94,9 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
 <template>
   <div class="git-commit-detail">
     <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
+    <Skeleton v-else-if="!detail && loading" class="git-loading" :count="6" :label="t('Loading commit…')" />
     <div v-else-if="!detail" class="pane-empty">
-      <p>{{ t(loading ? "Loading commit…" : "Choose a commit to see what it changed.") }}</p>
+      <p>{{ t("Choose a commit to see what it changed.") }}</p>
     </div>
     <template v-else>
       <header class="git-commit-head">
@@ -182,9 +184,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
             <Icon name="file" :size="14" />
           </button>
         </div>
-        <div v-if="diffLoading" class="pane-empty">
-          <p>{{ t("Loading diff…") }}</p>
-        </div>
+        <Skeleton v-if="diffLoading" class="git-loading" :count="6" :label="t('Loading diff…')" />
         <div v-else-if="diffError" class="inline-error" role="alert">{{ diffError }}</div>
         <template v-else-if="diff"
           ><div v-if="diff.binary" class="inline-notice">

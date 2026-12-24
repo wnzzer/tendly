@@ -8,6 +8,7 @@ import {
   looksLikeAddress,
   looksLikeInvite,
   pairProblem,
+  pairReason,
   readyToPair,
   remoteState,
   sidebarMachine,
@@ -99,6 +100,34 @@ test("a failed pairing points at the field to put right, in both languages", () 
   assert.equal(field("That invite is from this machine. Use it on the other one."), "address");
   assert.equal(field("box: it answered 404 Not Found; is that Tendly, and up to date?"), "address");
   assert.equal(field("The two machines run different versions of Tendly. Update both, then pair again."), undefined);
+});
+
+test("a known reason for a failed pairing is said in the page's language, an unknown one as the server said it", () => {
+  for (const message of [
+    "192.168.0.5: That invite is not valid. It may have expired or been used; make a new one.",
+    "That link has no invite code in it",
+    "The link and the code are from different invites",
+    "That is not an invite code",
+    "That is not a link to Tendly",
+    "Give the other machine's address or invite link",
+    "That invite is from this machine. Use it on the other one.",
+    "That is this machine.",
+    "That machine is paired already. Remove it first to pair again.",
+    "The other machine could not reach this one back. Turn on Remote access here first.",
+    "That machine runs a different version of Tendly. Update both, then pair again.",
+    "box: The two machines run different versions of Tendly. Update both, then pair again.",
+    "That machine's answer was not readable",
+    "box: It is not signed in to the same Tailscale account as this machine, so pairing takes an invite: make one in this machine's Settings → Machines.",
+    "box no longer recognises this machine. Remove it here and pair again.",
+    "box cannot be reached: it did not answer in time",
+    "box.ts.net cannot be reached: its tailnet name is unknown to this machine. Start Tailscale here and sign in to the same tailnet, then try again.",
+    "box cannot be reached: its name could not be found. Check the address, and that this machine can reach that network.",
+    "box cannot be reached: nothing answered at its address. Check that Tendly is running there with Remote access on.",
+    "box cannot be reached: nothing answered at its address. Check that Tendly is running there and reachable from this network.",
+    "box: it answered 404 Not Found; is that Tendly, and up to date?",
+  ])
+    assert.ok(zhCN[pairReason(message)], `not said in Chinese: ${message}`);
+  assert.equal(pairReason("box: disk full"), "box: disk full");
 });
 
 test("every grant is named and explained, in both languages, from least to most", () => {

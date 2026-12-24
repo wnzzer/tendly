@@ -20,6 +20,7 @@ import { showToast } from "./toasts";
 import { WORKSPACE_GIT } from "./workspace-git";
 import GitMenu from "./GitMenu.vue";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import { useI18n } from "../i18n";
 
 /** When each workspace was last pruned, shared across every menu instance so
@@ -568,7 +569,7 @@ onBeforeUnmount(close);
           </button>
         </div>
       </div>
-      <p v-if="!repo && !error" class="ws-branch-note">{{ t("Loading…") }}</p>
+      <Skeleton v-if="!repo && !error" kind="rows" :count="4" />
       <template v-else-if="repo">
         <template v-for="group in groups" :key="group.key">
           <div v-if="group.key === 'clean'" class="ws-group-head">

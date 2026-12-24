@@ -22,6 +22,7 @@ import GitWorktrees from "./GitWorktrees.vue";
 import GitPrompt from "./GitPrompt.vue";
 import GitRepoDialog from "./GitRepoDialog.vue";
 import Icon from "./Icon.vue";
+import Spinner from "./Spinner.vue";
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
 import GitMenu from "./GitMenu.vue";
 import { menuEntries } from "./git-menu";
@@ -560,7 +561,7 @@ const tabs = computed(() => [
       >
         {{ tab.label }}<span v-if="tab.count" class="count-badge">{{ tab.count }}</span>
       </button>
-      <span v-if="busy" class="git-working"><i class="state-dot running" />{{ t("Working…") }}</span>
+      <span v-if="busy" class="git-working"><Spinner :size="11" />{{ t("Working…") }}</span>
     </nav>
     <div v-if="status.operation" class="confirmation-bar git-operation" role="status">
       <span
@@ -675,6 +676,9 @@ const tabs = computed(() => [
   font-size: var(--text-xs);
   font-weight: 400;
   color: var(--muted);
+}
+.git-loading {
+  padding: var(--space-4);
 }
 .git-upstream {
   min-width: 0;

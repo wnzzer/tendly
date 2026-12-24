@@ -27,6 +27,7 @@ export interface CleanupTree {
   /** Files Git ignores that are not build output: up to 20 names, never contents. */
   ignored_files?: string[];
 }
+export type CleanupMode = "worktree" | "artifacts";
 export interface CleanupListing {
   worktrees: CleanupTree[];
   reclaimable_bytes?: number | null;
@@ -157,7 +158,6 @@ const REASONS: Record<string, string> = {
   main_checkout: "The repository's own directory",
   no_artifacts: "No build output to clear",
   changed: "It changed during the clean-up",
-  busy: "Tendly was busy. Try again",
   failed: "Cleaning it up failed",
 };
 /** As many names as the server lists; there may be more. */
@@ -185,17 +185,48 @@ export function reasonTexts(
   return [t(tree.status ? STATUS_REASONS[tree.status] : "Tendly kept it to be safe")];
 }
 
+/** Made before Tendly kept a record: the person picks these one by one, nothing does it for them. */
+export const isLegacy = (tree: { reasons: readonly string[] }) => tree.reasons.includes("legacy");
+/** The server looks into a directory only when nothing else keeps it, so only then are its ignored files known. */
+const NOT_INSPECTED = ["not_managed", "missing", "unsafe_path", "check_failed", "changed"];
+export const isInspected = (tree: { reasons: readonly string[]; status?: TreeStatus }) =>
+  !!tree.status && tree.status !== "in_use" && !tree.reasons.some(code => NOT_INSPECTED.includes(code));
+
+/**
+ * What a clean-up did not do although it was asked to, in words; nothing when
+ * it did all of it. Build output may have gone although the rest stays, and a
+ * part of the build output may stay too.
+ */
+export function leftText(
+  result: CleanupResult,
+  mode: CleanupMode,
+  ignored: readonly string[] | undefined,
+  t: Translate,
+): string {
+  if (result.outcome === "removed" || (result.outcome === "artifacts_removed" && !result.reason)) return "";
+  const reason = reasonTexts({ reasons: result.reason ? [result.reason] : [], ignored }, t).join(" · ");
+  if (result.outcome === "skipped") return reason;
+  return mode === "worktree"
+    ? t("Build output was cleared, the directory stays: {reason}", { reason })
+    : t("Only part of the build output was cleared: {reason}", { reason });
+}
+
+/** What cleaning up `tree` takes away: all of it, or its build output alone. */
+export const cleanupMode = (tree: Pick<TreeRow, "status">): CleanupMode =>
+  tree.status === "removable" ? "worktree" : "artifacts";
 /** What one press may clean up, by what would happen, and what it leaves alone. */
 export function cleanupPlan(rows: TreeRow[]) {
-  const free = (tree: TreeRow) => tree.status === "removable" && !isRunning(tree);
+  const free = (tree: TreeRow) => cleanupMode(tree) === "worktree" && !isRunning(tree);
   // One that waits for a decision keeps everything but its build output, once that is known to be there.
   const artifacts = (tree: TreeRow) =>
     !isRunning(tree) &&
     ((tree.status === "artifacts_only" && tree.free !== 0) || (tree.status === "needs_decision" && !!tree.free));
+  const can = (tree: TreeRow) => free(tree) || artifacts(tree);
   return {
-    worktree: rows.filter(free),
-    artifacts: rows.filter(artifacts),
-    skipped: rows.filter(tree => !free(tree) && !artifacts(tree)),
+    worktree: rows.filter(tree => free(tree) && !isLegacy(tree)),
+    artifacts: rows.filter(tree => artifacts(tree) && !isLegacy(tree)),
+    legacy: rows.filter(tree => can(tree) && isLegacy(tree)),
+    skipped: rows.filter(tree => !can(tree)),
   };
 }
 /** Bytes known so far, and whether any of `rows` is still being measured. */

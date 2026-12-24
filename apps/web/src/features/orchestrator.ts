@@ -1186,15 +1186,20 @@ export const RISK_TIER_LABEL: Record<RiskTier, string> = {
   R3: "Release or production",
 };
 
-/** The row can deliver in one click only when every condition is already met. */
+/**
+ * What accepting a ticket looks like now. The row can deliver in one click only
+ * when every condition is already met. Overriding (`force`) is offered only
+ * where accepting cannot do it: the person's own confirmations are given by
+ * accepting, so they alone never ask for it.
+ */
 export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "details"; force: boolean } | undefined {
   if (
     ticketAttention(ticket)?.kind !== "ready" &&
     !(ticket.stage === "review" && ticket.review_report_confirmed && reviewInProgress(ticket))
   )
     return undefined;
-  const force = unmetConditions(ticket.acceptance).length > 0;
-  return { row: force ? "details" : "accept", force };
+  const unmet = unmetConditions(ticket.acceptance);
+  return { row: unmet.length ? "details" : "accept", force: unmet.some(entry => entry.condition.kind !== "person") };
 }
 
 export type RowActionId =
@@ -1301,21 +1306,16 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
     case "ready": {
       const acceptance = ticketAcceptanceActions(ticket);
       if (!acceptance) return rows(undefined, settle, ...open);
-      if (!acceptance.force) return rows(ROW.accept, ...open);
+      if (acceptance.row === "accept") return rows(ROW.accept, ...open);
       // Settling is the ordinary way to call it done: at every tier, right after the conditions.
       // "Accept anyway" stays for R0-R2; an R3 ticket is not forced from its row.
       // Only the person's own confirmation left: that is accepting it, which a row opens the details for.
-      const unmet = unmetConditions(ticket.acceptance);
-      const main = hasFailedChecks(ticket.acceptance)
-        ? ROW.failure
-        : unmet.every(entry => entry.condition.kind === "person")
-          ? ROW.accept
-          : ROW.conditions;
+      const main = hasFailedChecks(ticket.acceptance) ? ROW.failure : acceptance.force ? ROW.conditions : ROW.accept;
       return rows(
         main,
         settle,
         hasAutoChecks(ticket.acceptance) ? ROW.recheck : undefined,
-        forcePolicy(ticket) === "emergency_only" ? undefined : ROW.force,
+        forceOffered(ticket) ? ROW.force : undefined,
         ROW.message,
       );
     }

@@ -8,6 +8,7 @@ import { hunkPatch, isChangedFile, isConflictedFile, isStagedFile, pathsForGitFi
 import { gitViewState } from "./git-view-state";
 import GitDiffLines from "./GitDiffLines.vue";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import GitMenu from "./GitMenu.vue";
 import { isMenuKey, menuEntries, openAt, type GitMenuSpec } from "./git-menu";
 import { useMobile } from "./mobile";
@@ -673,9 +674,7 @@ onBeforeUnmount(() => {
           <Icon name="file" :size="14" />
         </button>
       </div>
-      <div v-if="diffLoading && !diff" class="pane-empty">
-        <p>{{ t("Loading diff…") }}</p>
-      </div>
+      <Skeleton v-if="diffLoading && !diff" class="git-loading" :count="6" :label="t('Loading diff…')" />
       <div v-else-if="diffError" class="inline-error" role="alert">{{ diffError }}</div>
       <div v-else-if="!selected" class="pane-empty">
         <span class="empty-icon teal"><Icon name="check" :size="26" /></span>

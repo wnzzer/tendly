@@ -137,12 +137,21 @@ export async function setLayout(api, root) {
   const prior = await api('/canvas/layout');
   await api('/canvas/layout', { expected_revision: prior.revision, layout: { version: 1, root } }, 'PUT');
 }
+/** A session the way the page makes one: a client's runs on an endpoint, made once for each client; a terminal has none. */
+const endpoints = new WeakMap();
+export async function createSession(api, workspaceId, { provider, ...rest }) {
+  if (provider === 'terminal') return api(`/workspaces/${workspaceId}/sessions`, { provider, ...rest });
+  if (!endpoints.has(api)) endpoints.set(api, new Map());
+  const made = endpoints.get(api);
+  if (!made.has(provider)) made.set(provider, api('/endpoint-profiles', { name: `${provider} fixture`, provider, environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } }));
+  return api(`/workspaces/${workspaceId}/sessions`, { provider, endpoint_profile_id: (await made.get(provider)).id, ...rest });
+}
 /** A workspace on the gateway's fixture repository, and sessions in it. */
 export async function seed(api, gateway, providers) {
   const workspace = await api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
   const sessions = [];
   for (const provider of providers) {
-    const session = await api(`/workspaces/${workspace.id}/sessions`, { provider, title: `${provider} e2e`, ...(provider === 'terminal' ? {} : { interaction_mode: 'structured' }) });
+    const session = await createSession(api, workspace.id, { provider, title: `${provider} e2e`, ...(provider === 'terminal' ? {} : { interaction_mode: 'structured' }) });
     // The page starts a terminal it creates; one made here is started here.
     // A conversation starts when its composer is first used.
     if (provider === 'terminal') await api(`/sessions/${session.id}/start`, {});

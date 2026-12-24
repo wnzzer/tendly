@@ -10,6 +10,7 @@ import GitCommitDetail from "./GitCommitDetail.vue";
 import GitMenu from "./GitMenu.vue";
 import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import { useMobile } from "./mobile";
 import { useI18n } from "../i18n";
 
@@ -155,7 +156,8 @@ function choose(stash: GitStash) {
               <Icon name="more" :size="16" /></button
           ></span>
         </div>
-        <div v-if="!loading && !stashes.length && !error" class="pane-empty">
+        <Skeleton v-if="loading && !stashes.length" kind="rows" :count="3" />
+        <div v-else-if="!stashes.length && !error" class="pane-empty">
           <span class="empty-icon"><Icon name="archive" :size="24" /></span>
           <h3>{{ t("No stashes") }}</h3>
           <p>{{ t("Stash changes to set them aside and get a clean working tree, then bring them back later.") }}</p>

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openBrowser, paneFor, seed, sendMessage, setLayout, startGateway, until } from './harness.mjs';
+import { createSession, openBrowser, paneFor, seed, sendMessage, setLayout, startGateway, until } from './harness.mjs';
 
 let gateway, browser;
 before(async () => { gateway = await startGateway(); browser = await openBrowser(gateway, { width: 2400, height: 1000 }); });
@@ -266,7 +266,7 @@ test('sessions are found from the sidebar search, Ctrl+B s and the All sessions 
   const { workspace: ws } = await seed(browser.api, gateway, []);
   const titles = ['查找 甲 alpha', '查找 乙 beta', '查找 丙 gamma'];
   const sessions = [];
-  for (const title of titles) sessions.push(await browser.api(`/workspaces/${ws.id}/sessions`, { provider: 'codex', title, interaction_mode: 'structured' }));
+  for (const title of titles) sessions.push(await createSession(browser.api, ws.id, { provider: 'codex', title, interaction_mode: 'structured' }));
   await blankCanvas();
   const page = await openApp();
   const search = page.locator('[data-sidebar-search]');
@@ -313,7 +313,7 @@ test('opening sessions from the sidebar switches between them without duplicatin
 test('many sessions: the list shows them all and the page archives a filtered set at once', async () => {
   const { workspace: ws } = await seed(browser.api, gateway, []);
   const many = [];
-  for (let i = 0; i < 40; i++) many.push(await browser.api(`/workspaces/${ws.id}/sessions`, { provider: 'claude_code', title: `批量 ${i} ${'很长的标题'.repeat(i ? 1 : 12)}`, interaction_mode: 'structured' }));
+  for (let i = 0; i < 40; i++) many.push(await createSession(browser.api, ws.id, { provider: 'claude_code', title: `批量 ${i} ${'很长的标题'.repeat(i ? 1 : 12)}`, interaction_mode: 'structured' }));
   await blankCanvas();
   const page = await openApp();
   for (const session of many) await sidebarRow(page, session.id).waitFor({ state: 'attached' });
@@ -363,7 +363,7 @@ test('a session renamed while two pages are open leaves the other page without a
 // Regression (found by the exploratory run): "删除会话…" swaps the focused button out, focusout closes the menu, so the confirmation never shows
 test('a temporary session is deleted from its sidebar menu', async () => {
   const ws = await workspace();
-  const temporary = await browser.api(`/workspaces/${ws.id}/sessions`, { provider: 'codex', title: '临时待删', interaction_mode: 'structured', ephemeral: true });
+  const temporary = await createSession(browser.api, ws.id, { provider: 'codex', title: '临时待删', interaction_mode: 'structured', ephemeral: true });
   await blankCanvas();
   const page = await openApp();
   await chooseFromRow(page, temporary.id, 'delete');
@@ -437,7 +437,7 @@ test('Delete on a sidebar row archives it and moves focus to the next row', asyn
 // Regression (found by the exploratory run): revealSession still treats temporary sessions as absent from the sidebar (WorkspaceSidebar.vue) and jumps to the All sessions page
 test('locating a focused temporary window finds its row in the sidebar', async () => {
   const ws = await workspace();
-  const temporary = await browser.api(`/workspaces/${ws.id}/sessions`, { provider: 'terminal', title: '定位临时', ephemeral: true });
+  const temporary = await createSession(browser.api, ws.id, { provider: 'terminal', title: '定位临时', ephemeral: true });
   await browser.api(`/sessions/${temporary.id}/start`, {});
   await setLayout(browser.api, paneFor('scratch', temporary));
   const page = await openApp();

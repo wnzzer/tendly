@@ -15,6 +15,7 @@ import {
   looksLikeAddress,
   looksLikeInvite,
   pairProblem,
+  pairReason,
   requestPairing,
   readyToPair,
   splitInvite,
@@ -79,8 +80,8 @@ const apart = ref(false),
 const uid = useId();
 const addressField = ref<HTMLInputElement>(),
   codeField = ref<HTMLInputElement>(),
-  pairButton = ref<HTMLButtonElement>(),
-  guideButton = ref<HTMLButtonElement>(),
+  pairButton = ref<InstanceType<typeof ActionButton>>(),
+  guideButton = ref<InstanceType<typeof ActionButton>>(),
   addStatus = ref<HTMLElement>();
 const linkOk = computed(() => readyToPair(link.value, code.value));
 const problem = computed(() => (addError.value ? pairProblem(addError.value) : undefined));
@@ -268,7 +269,7 @@ async function pair() {
     if (said.includes("tailnet name is unknown to this machine")) {
       tailnetUnknownHere.value = true;
       void find();
-      await focusPair();
+      void focusPair();
       return;
     }
     addError.value = said;
@@ -276,6 +277,7 @@ async function pair() {
     // Where to put it right: a code is replaced whole, an address corrected.
     if (problem.value?.field === "code") codeField.value?.select();
     else if (problem.value?.field === "address") addressField.value?.focus();
+    else void focusPair();
   } finally {
     adding.value = false;
   }
@@ -595,21 +597,21 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             <Icon name="close" :size="14" />
           </button>
         </div>
-        <button
+        <ActionButton
           ref="pairButton"
-          type="button"
           class="primary-button pair-go"
           :inert="!apart || needsTailscale"
           :disabled="!linkOk"
-          :aria-disabled="adding"
+          :busy="adding"
+          :busy-label="t('Pairing…')"
           @click="submit"
         >
-          {{ adding ? t("Pairing…") : t("Pair") }}
-        </button>
+          {{ t("Pair") }}
+        </ActionButton>
 
         <div v-if="addError" :id="`${uid}-error`" class="inline-error pair-error" role="alert">
           <strong>{{ t(problem!.title) }}</strong>
-          <span>{{ addError }}</span>
+          <span>{{ t(pairReason(addError)) }}</span>
         </div>
         <div v-show="!addError && !needsTailscale" class="pair-note">
           <span ref="addStatus" role="status" tabindex="-1" :class="{ good: added || recognised }">
@@ -655,16 +657,16 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             <li>{{ t("Then check again: Tendly pairs as soon as it can reach the other machine.") }}</li>
           </ol>
           <div class="machine-guide-actions">
-            <button
+            <ActionButton
               ref="guideButton"
-              type="button"
               class="primary-button"
               :disabled="!linkOk"
-              :aria-disabled="checkingTailscale || adding"
+              :busy="checkingTailscale || adding"
+              :busy-label="checkingTailscale ? t('Checking…') : t('Pairing…')"
               @click="submit"
             >
-              {{ checkingTailscale ? t("Checking…") : adding ? t("Pairing…") : t("Check again and pair") }}
-            </button>
+              {{ t("Check again and pair") }}
+            </ActionButton>
             <button type="button" class="link-button" @click="emit('remote')">
               {{ t("Set it up in Remote access") }}
             </button>
@@ -686,9 +688,9 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
       <section class="machine-way machine-tailnet">
         <div class="machine-way-head">
           <strong>{{ t("Machines on your tailnet") }}</strong>
-          <button type="button" class="small-button" :disabled="finding" @click="find">
-            <Icon name="search" :size="13" />{{ finding ? t("Looking…") : t("Look again") }}
-          </button>
+          <ActionButton class="small-button" :busy="finding" :busy-label="t('Looking…')" @click="find">
+            <Icon name="search" :size="13" />{{ t("Look again") }}
+          </ActionButton>
         </div>
         <p v-if="!findError" class="machine-self">
           <span :class="['machine-dot', { online: live }]" aria-hidden="true" />
@@ -713,7 +715,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
           </p>
           <small>{{ findError }}</small>
         </div>
-        <p v-else-if="!found" class="machine-hint">{{ t("Looking on your tailnet…") }}</p>
+        <Skeleton v-else-if="!found" kind="rows" :count="2" :label="t('Looking on your tailnet…')" />
         <p v-else-if="!found.length" class="machine-hint">
           {{ t("No other machine on your tailnet answers as Tendly. Turn on Remote access on it, then look again.") }}
         </p>
@@ -747,10 +749,19 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               >
                 {{ t("Use an invite") }}
               </button>
-              <button v-else type="button" class="secondary-button" :disabled="!!pairing" @click="pairWith(machine)">
-                {{ pairing === machine.url ? t("Pairing…") : t("Pair") }}
-              </button>
-              <p v-if="pairErrors[machine.url]" class="inline-error" role="alert">{{ pairErrors[machine.url] }}</p>
+              <ActionButton
+                v-else
+                class="secondary-button"
+                :busy="pairing === machine.url"
+                :busy-label="t('Pairing…')"
+                :disabled="!!pairing"
+                @click="pairWith(machine)"
+              >
+                {{ t("Pair") }}
+              </ActionButton>
+              <p v-if="pairErrors[machine.url]" class="inline-error" role="alert">
+                {{ t(pairReason(pairErrors[machine.url]!)) }}
+              </p>
             </li>
           </ul>
         </template>
@@ -1168,12 +1179,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   overflow: hidden;
   font-size: var(--text-md);
 }
-.ready > .pair-go:disabled {
+.ready > .pair-go:disabled:not(.is-busy) {
   opacity: 0.45;
-}
-.primary-button[aria-disabled="true"] {
-  cursor: progress;
-  opacity: 0.7;
 }
 .pair-error {
   display: grid;

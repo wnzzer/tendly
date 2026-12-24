@@ -470,6 +470,19 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Open changes": "打开变更",
   "Copy branch name": "复制分支名",
   "Clean up worktrees": "清理工作树",
+  "Cleaned up by itself soon": "很快会自动清理",
+  "Files Git ignores, such as .env, are deleted too, and Git has no copy of them.":
+    "被 Git 忽略的文件（例如 .env）也会一起删掉，Git 里没有备份。",
+  "Not cleaned up in full: {count}": "{count} 个没有完全清理",
+  "Build output was cleared, the directory stays: {reason}": "已清除构建产物，目录保留：{reason}",
+  "Only part of the build output was cleared: {reason}": "只清除了一部分构建产物：{reason}",
+  "Made by an earlier version": "由旧版本建立",
+  "Never cleaned up by themselves, so none is selected. Pick the ones you are done with.":
+    "不会自动清理，所以默认不勾选。请自己勾选用完的。",
+  "Whole directory": "整个目录",
+  "Cleaning up {done} of {total}": "正在清理第 {done} 个，共 {total} 个",
+  "Stop after this one": "清完这个就停",
+  "This worktree is being cleaned up. Try again in a moment.": "这个工作树正在清理，请稍后再试。",
   "Branches always stay. Each one is checked again first, and anything not safe by then is left alone.":
     "分支都会保留。清理前会逐个重新检查，届时不安全的会跳过。",
   "The whole directory is deleted": "删除整个目录",
@@ -508,7 +521,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "It is no longer a worktree": "已经不是工作树",
   "The repository's own directory": "仓库自己的目录",
   "It changed during the clean-up": "清理过程中内容有变化",
-  "Tendly was busy. Try again": "Tendly 正忙，请重试",
   "Cleaning it up failed": "清理失败",
   "Ignored by Git: {names}": "被 Git 忽略的文件：{names}",
   "Ignored by Git: {names} ({count} files)": "被 Git 忽略的文件：{names} 等 {count} 个",
@@ -3239,6 +3251,41 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Make an invite under Settings → Machines there to see both.": "在对方「设置 → 机器」生成邀请后可见。",
   "Pairing with {host}…": "正在与 {host} 配对…",
   "Paired with {name}": "已与 {name} 配对",
+  "The invite may have expired or been used. Make a new one on the other machine.":
+    "邀请可能已过期或已用过，请在另一台机器上重新生成。",
+  "The link has no invite code in it. Copy the whole link again.": "链接里没有邀请码，请重新复制完整链接。",
+  "The link and the code are from different invites. Use the ones made together.":
+    "链接和邀请码不是同一份邀请，请使用同一次生成的。",
+  "An invite code has only letters and digits. Check that all of it was copied.":
+    "邀请码只有字母和数字，请检查是否复制完整。",
+  "This is not a Tendly address. It looks like http://192.168.0.5:28789.":
+    "这不是 Tendly 的地址。正确的地址类似 http://192.168.0.5:28789。",
+  "Enter the other machine's address or invite link.": "请填写另一台机器的地址或邀请链接。",
+  "This invite was made on this machine. Use it on the other one.": "这份邀请是本机生成的，请在另一台机器上使用。",
+  "This is this machine's own address.": "这是本机自己的地址。",
+  "That machine is paired already. To pair again, remove it first.": "这台机器已经配对过。要重新配对，请先移除它。",
+  "The other machine could not reach this one back. Turn on Remote access here first.":
+    "另一台机器无法连回本机，请先在本机打开“远程访问”。",
+  "The two machines run different versions of Tendly. Update both, then pair again.":
+    "两台机器的 Tendly 版本不同，请都更新后再配对。",
+  "Its answer could not be read. Update Tendly on both machines, then try again.":
+    "无法识别它的回复，请更新两台机器的 Tendly 后重试。",
+  "The two machines use different Tailscale accounts, so an invite is needed.":
+    "两台机器登录的 Tailscale 账号不同，需要用邀请来配对。",
+  "It no longer knows this machine. Remove it here and pair again.": "它已不认识本机，请在这里移除它后重新配对。",
+  "It did not answer in time. Check that it is on, and that this machine can reach that network.":
+    "对方没有及时回应。请确认它已开机，并且本机能连到它所在的网络。",
+  "This machine does not know its tailnet name. Start Tailscale here, signed in to the same tailnet, then try again.":
+    "本机找不到它的 tailnet 名称。请在本机启动 Tailscale 并登录同一个 tailnet，然后重试。",
+  "Its name could not be found. Check the address, and that this machine can reach that network.":
+    "找不到这个机器名。请检查地址，并确认本机能连到它所在的网络。",
+  "Nothing answered at this address. Check that Tendly is running there with Remote access on.":
+    "这个地址没有回应。请确认那边的 Tendly 正在运行，并已打开“远程访问”。",
+  "Nothing answered at this address. Check that Tendly is running there and can be reached from this network.":
+    "这个地址没有回应。请确认那边的 Tendly 正在运行，并且能从当前网络访问。",
+  "Something answered, but not as Tendly does. Check the address, and update Tendly there.":
+    "有程序回应了，但不像是 Tendly。请检查地址，并把那边的 Tendly 更新到最新版。",
+  "Stopping…": "正在停止…",
   "This invite code does not work": "邀请码无效，可能已过期或用过",
   "That machine did not answer": "连不上对方的机器",
   "This address cannot be paired": "这个地址不能配对",

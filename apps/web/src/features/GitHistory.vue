@@ -10,6 +10,8 @@ import GitCommitDetail from "./GitCommitDetail.vue";
 import GitMenu from "./GitMenu.vue";
 import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
+import ActionButton from "./ActionButton.vue";
 import { useMobile } from "./mobile";
 import { useI18n } from "../i18n";
 
@@ -356,9 +358,16 @@ async function reset(commit: GitCommit) {
               <Icon name="more" :size="16" /></button
           ></span>
         </div>
-        <button v-if="more" type="button" class="text-button git-more" :disabled="loading" @click="load(true)">
-          {{ t(loading ? "Loading…" : "Load more commits") }}
-        </button>
+        <Skeleton v-if="loading && !commits.length" kind="rows" :count="6" />
+        <ActionButton
+          v-if="more"
+          class="text-button git-more"
+          :busy="loading"
+          :busy-label="t('Loading…')"
+          @click="load(true)"
+        >
+          {{ t("Load more commits") }}
+        </ActionButton>
         <p v-if="!loading && !commits.length && !error" class="group-empty">
           {{ t(path ? "No commits changed this file." : "No commits yet.") }}
         </p>

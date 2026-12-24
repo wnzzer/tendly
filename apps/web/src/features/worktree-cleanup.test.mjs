@@ -1,10 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { zhCN } from "../i18n/index.ts";
 import {
+  cleanupMode,
   cleanupPlan,
   freeable,
   isDirtyRefusal,
+  isInspected,
   isRunningRefusal,
+  leftText,
   matchesTree,
   reasonTexts,
   treeRows,
@@ -103,7 +107,18 @@ test("a clean-up takes only what the server calls safe, and nothing a session ru
     row("asks-empty", "needs_decision", { free: 0 }),
     row("asks-unmeasured", "needs_decision", { free: null }),
     row("unsaid", undefined),
+    row("old", "removable", { reasons: ["legacy"] }),
+    row("old-built", "needs_decision", { reasons: ["legacy", "local_commits"] }),
+    row("old-running", "removable", { reasons: ["legacy"], ...running }),
   ]);
+  // One from before the record is apart, so that nothing picks it but the person.
+  assert.deepEqual(
+    plan.legacy.map(tree => [tree.path, cleanupMode(tree)]),
+    [
+      ["old", "worktree"],
+      ["old-built", "artifacts"],
+    ],
+  );
   assert.deepEqual(
     plan.worktree.map(tree => tree.path),
     ["free"],
@@ -112,7 +127,7 @@ test("a clean-up takes only what the server calls safe, and nothing a session ru
     plan.artifacts.map(tree => tree.path),
     ["built", "asks"],
   );
-  assert.equal(plan.skipped.length, 6);
+  assert.equal(plan.skipped.length, 7);
   assert.deepEqual(freeable([row("a"), row("b", undefined, { free: null })]), { bytes: 5, measuring: true });
 });
 
@@ -130,4 +145,43 @@ test("only Git's refusal over unsaved work may be forced", () => {
   assert.ok(isDirtyRefusal("fatal: '/x' contains modified or untracked files, use --force to delete it"));
   assert.ok(!isDirtyRefusal("1 session(s) are running in this worktree"));
   assert.ok(isRunningRefusal("1 session(s) are running in this worktree"));
+});
+
+// Every code of crates/server/src/worktree_cleanup.rs that a page can be sent.
+const CODES = [
+  ...["session_running", "preparing", "ticket_active", "review_open", "needed_by_ticket", "workspace_root"],
+  ...["nested_worktree", "not_managed", "legacy", "missing", "unsafe_path", "check_failed", "changed"],
+  ...["locked", "git_operation", "uncommitted_changes", "untracked_files", "hidden_changes", "ignored_files"],
+  ...["branch_changed", "local_commits", "waiting_period", "not_a_worktree", "main_checkout", "no_artifacts", "failed"],
+];
+test("every reason the server gives has words, in both languages", () => {
+  for (const code of CODES) {
+    const [text] = reasonTexts({ reasons: [code] }, t);
+    assert.notEqual(text, "Tendly kept it to be safe", code);
+    assert.ok(zhCN[text], `missing translation: ${text}`);
+  }
+});
+
+test("a clean-up that stopped short says what went and why the rest stays", () => {
+  const left = (outcome, reason, mode) => leftText({ path: "/a", outcome, reason }, mode, [".env"], t);
+  assert.equal(left("removed", null, "worktree"), "");
+  assert.equal(left("artifacts_removed", null, "artifacts"), "");
+  assert.equal(left("skipped", "ignored_files", "worktree"), "Ignored by Git: .env");
+  assert.equal(
+    left("artifacts_removed", "failed", "worktree"),
+    "Build output was cleared, the directory stays: Cleaning it up failed",
+  );
+  assert.equal(
+    left("artifacts_removed", "nested_worktree", "artifacts"),
+    "Only part of the build output was cleared: Another worktree is inside it",
+  );
+});
+
+test("ignored files count as known only where the server looked inside", () => {
+  const seen = (status, ...reasons) => isInspected({ status, reasons });
+  assert.ok(seen("removable"));
+  assert.ok(seen("needs_decision", "legacy", "local_commits"));
+  assert.ok(!seen("in_use", "ticket_active"));
+  assert.ok(!seen("needs_decision", "not_managed"));
+  assert.ok(!seen(undefined));
 });
