@@ -26,6 +26,9 @@ import Icon from "./Icon.vue";
 import AcceptanceCondition from "./AcceptanceCondition.vue";
 import TicketAcceptanceButton from "./TicketAcceptanceButton.vue";
 import TicketRowActions from "./TicketRowActions.vue";
+import RowMore from "./RowMore.vue";
+import type { MaybeEntry } from "./row-menu";
+import { appSessionActions, sessionMenu } from "./session-menu";
 import TicketAsk from "./TicketAsk.vue";
 import TicketInline from "./TicketInline.vue";
 import ModalDialog from "./ModalDialog.vue";
@@ -88,7 +91,7 @@ import {
   ticketRowActions,
   swapDefault,
   swapDestinations,
-  requirementCancellable,
+  requirementRowActions,
   recoveryText,
   isWorking,
   ticketOrder,
@@ -721,7 +724,6 @@ function pillHint(ticket: Ticket) {
   if (pill?.id === "conditions") return t("Open the details to see what failed");
   return pill?.id === "accept" ? t("Open the details to check the work and accept it") : "";
 }
-const REQUIREMENT_ACTIONS: RowActions = { menu: [{ id: "cancel", label: "Cancel requirement", danger: true }] };
 type Place = "drawer" | "att" | "req" | "details";
 /** Where a row opened its one line to answer, nudge or move a ticket, if one is open. */
 const inline = ref<{
@@ -787,6 +789,12 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       break;
     case "swap":
     case "executor":
+      // Who runs a planned ticket is chosen on its page: its row has no line for it.
+      if (ticket.stage === "draft") {
+        showTicket(ticket.id);
+        break;
+      }
+    // falls through
     case "message":
     case "answer": {
       // The one line opens in the drawer's row when asked from the requirement's page, which steps aside.
@@ -832,6 +840,7 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       else void interrupt(ticket);
       break;
     case "mention":
+      detailId.value = undefined;
       mention({ kind: "ticket", id: ticket.id });
       break;
     case "cancel":
@@ -839,9 +848,13 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       break;
   }
 }
-/** The menu of a requirement's group: referencing it in the chat, and cancelling it after asking. */
+/** The menu of a requirement, on its row and on its page: referencing it in the chat steps out of the page. */
 function performRequirement(view: RequirementView, id: RowActionId) {
-  if (id === "mention") mention({ kind: "requirement", id: view.requirement.id });
+  if (id === "recheck") void act(`recheck-req:${view.requirement.id}`, () => recheckRequirement(view.requirement.id));
+  if (id === "mention") {
+    detailId.value = undefined;
+    mention({ kind: "requirement", id: view.requirement.id });
+  }
   if (id === "cancel") ask({ kind: "requirement", view });
 }
 const referenceRequests = ref<ObjectRef[]>([]);
@@ -854,8 +867,9 @@ watch(
 function mention(reference: ObjectRef) {
   referenceRequests.value = [...referenceRequests.value, reference];
 }
-const requirementActions = (view: RequirementView): RowActions =>
-  withMentionAction(requirementCancellable(view.requirement) ? REQUIREMENT_ACTIONS : { menu: [] });
+const requirementActions = (view: Pick<RequirementView, "requirement">): RowActions =>
+  withMentionAction(requirementRowActions(view.requirement));
+const ticketMenu = (ticket: Ticket) => withMentionAction(rowActions(ticket));
 async function runInterrupt(ticket: Ticket) {
   const shown = sameBrain();
   const outcome = await runBatch(batchPlan("interrupt", [ticket]), "");
@@ -1078,6 +1092,8 @@ provide(ORCHESTRATOR_CHAT, {
   },
   approve: approvePlan,
   pendingLabel,
+  rowActions: ticketMenu,
+  perform: (ticket, id) => perform(ticket, id, "req"),
   openTicket: id => {
     const ticket = views.value.flatMap(view => view.tickets).find(item => item.id === id);
     if (ticket) openTicket(ticket);
@@ -1438,22 +1454,33 @@ function showRequirement(id: string) {
     drawerScroll.value?.querySelector(`[data-requirement="${id}"]`)?.scrollIntoView({ block: "start" }),
   );
 }
-// The menu behind "⋯": close on a pointer outside it or on Escape.
-const moreOpen = ref(false);
-const moreRoot = ref<HTMLElement>();
-function closeMore(event: Event) {
-  const outside = (root?: HTMLElement) => !root?.contains(event.target as Node);
-  const escaping = event instanceof KeyboardEvent && event.key === "Escape" && !isComposingKey(event);
-  if (moreOpen.value && (escaping || outside(moreRoot.value))) moreOpen.value = false;
-}
-onMounted(() => {
-  document.addEventListener("pointerdown", closeMore, true);
-  document.addEventListener("keydown", closeMore);
-});
-onBeforeUnmount(() => {
-  document.removeEventListener("pointerdown", closeMore, true);
-  document.removeEventListener("keydown", closeMore);
-});
+/** The super agent's own menu: a session's, with what this pane adds. */
+const brainMenu = (): MaybeEntry[] => {
+  const session = brain.value;
+  if (!session) return [];
+  const items = sessionActions
+    ? sessionMenu(
+        session,
+        {
+          ...appSessionActions(session, sessionActions, true),
+          open: undefined,
+          environment: undefined,
+          rename: () => emit("renameRequest", session.id),
+        },
+        t,
+      )
+    : [{ id: "rename", label: t("Rename session"), icon: "edit", run: () => emit("renameRequest", session.id) }];
+  return [
+    {
+      id: "conversation-only",
+      label: t("Conversation only"),
+      checked: conversationOnly.value,
+      title: t("{keys} to move · no approve-all", { keys: MOVE_KEYS }),
+      run: () => (conversationOnly.value = !conversationOnly.value),
+    },
+    ...items,
+  ];
+};
 let sheetTouchY: number | undefined;
 function onSheetTouchStart(event: TouchEvent) {
   sheetTouchY = event.touches[0]?.clientY;
@@ -1479,12 +1506,6 @@ onMounted(() => {
 });
 onBeforeUnmount(() => observer?.disconnect());
 
-const canRecheckSelectedRequirement = computed(
-  () =>
-    !!selected.value &&
-    selected.value.requirement.status === "active" &&
-    hasAutoChecks(selected.value.requirement.acceptance),
-);
 function toggleCondition(
   item: { requirementId: string; index: number } | { ticket: Ticket; index: number },
   checked: boolean,
@@ -1654,45 +1675,7 @@ async function setUp() {
           >
             {{ t("Tickets") }} <span class="orch-quiet-count">{{ ticketCount }}</span>
           </button>
-          <div ref="moreRoot" class="orch-more">
-            <button
-              type="button"
-              class="orch-icon"
-              :aria-label="t('More actions')"
-              :title="t('More actions')"
-              :aria-expanded="moreOpen"
-              @click="moreOpen = !moreOpen"
-            >
-              <Icon name="more" :size="16" />
-            </button>
-            <div v-if="moreOpen" class="orch-menu" role="menu">
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                :aria-checked="conversationOnly"
-                @click="((conversationOnly = !conversationOnly), (moreOpen = false))"
-              >
-                <span class="orch-menu-check"><Icon v-if="conversationOnly" name="check" :size="14" /></span
-                >{{ t("Conversation only") }}
-              </button>
-              <button type="button" role="menuitem" @click="((moreOpen = false), emit('renameRequest', brain.id))">
-                <span class="orch-menu-check" />{{ t("Rename") }}
-              </button>
-              <template v-if="sessionActions">
-                <button
-                  type="button"
-                  role="menuitem"
-                  @click="((moreOpen = false), sessionActions.archive(brain, !brain.archived_at))"
-                >
-                  <span class="orch-menu-check" />{{ t(brain.archived_at ? "Restore" : "Archive") }}
-                </button>
-                <button type="button" role="menuitem" @click="((moreOpen = false), sessionActions.delete(brain))">
-                  <span class="orch-menu-check" />{{ t("Delete session…") }}
-                </button>
-              </template>
-              <p class="orch-menu-note">{{ t("{keys} to move · no approve-all", { keys: MOVE_KEYS }) }}</p>
-            </div>
-          </div>
+          <RowMore class="orch-icon" :items="brainMenu" :label="brain.title" :size="16" />
         </div>
 
         <section
@@ -1723,6 +1706,7 @@ async function setUp() {
               v-else
               :ref="row => (attRows[index] = row as HTMLElement | null)"
               class="att-row"
+              data-menu-row
               tabindex="0"
               @focus="current = index"
               @keydown.enter.self.prevent="primary(item)"
@@ -1755,11 +1739,27 @@ async function setUp() {
                   <button class="orch-btn" @click="showRequirement(item.requirement.id)">
                     {{ t("Plan") }}
                   </button>
+                  <TicketRowActions
+                    requirement
+                    :ticket-key="item.requirement.title"
+                    :title="item.requirement.title"
+                    :actions="requirementActions(item)"
+                    :disabled="!!busy"
+                    @details="showDetail(item.requirement.id)"
+                    @act="
+                      id => {
+                        const view = views.find(entry => entry.requirement.id === item.requirement.id);
+                        if (view) performRequirement(view, id);
+                      }
+                    "
+                  />
                 </template>
                 <TicketRowActions
                   v-else-if="item.ticket"
                   :ticket-key="item.ticket.key"
-                  :actions="rowActions(item.ticket)"
+                  :title="item.ticket.title"
+                  :actions="ticketMenu(item.ticket)"
+                  @details="showTicket(item.ticket!.id)"
                   :disabled="locked(item.ticket.id)"
                   :pending="pendingLabel(item.ticket.id)"
                   @act="id => perform(item.ticket!, id, 'att')"
@@ -1956,9 +1956,10 @@ async function setUp() {
             :data-requirement="view.requirement.id"
           >
             <!-- A requirement is one line: its title, how far it is, and its page behind the icon. -->
-            <div class="gh-row">
+            <div class="gh-row" data-menu-row>
               <button
                 class="gh"
+                data-menu-focus
                 :aria-expanded="!collapsed.has(view.requirement.id)"
                 :title="view.requirement.title"
                 @click="toggleGroup(view.requirement.id)"
@@ -1997,7 +1998,10 @@ async function setUp() {
               </button>
               <TicketRowActions
                 class="gh-more-actions"
+                requirement
                 :ticket-key="view.requirement.title"
+                :title="view.requirement.title"
+                @details="showDetail(view.requirement.id)"
                 :actions="requirementActions(view)"
                 :disabled="!!busy"
                 @act="id => performRequirement(view, id)"
@@ -2021,6 +2025,7 @@ async function setUp() {
                 <!-- A ticket is one line: its worker's icon with the stage as a badge, its title, and a word or its one action. -->
                 <div
                   :data-ticket="ticket.id"
+                  data-menu-row
                   :class="[
                     'tr-line',
                     {
@@ -2038,6 +2043,7 @@ async function setUp() {
                     role="button"
                     tabindex="0"
                     class="tr openable"
+                    data-menu-focus
                     :title="rowTip(ticket)"
                     @click="showTicket(ticket.id)"
                     @keydown.enter.self="showTicket(ticket.id)"
@@ -2084,7 +2090,9 @@ async function setUp() {
                     :approval="approvalPill(ticket)"
                     :hint="pillHint(ticket)"
                     :ticket-key="ticket.key"
-                    :actions="withMentionAction(rowActions(ticket))"
+                    :title="ticket.title"
+                    :actions="ticketMenu(ticket)"
+                    @details="showTicket(ticket.id)"
                     :disabled="locked(ticket.id)"
                     :pending="pendingLabel(ticket.id)"
                     @act="id => perform(ticket, id, 'drawer')"
@@ -2163,10 +2171,11 @@ async function setUp() {
             <template v-for="section in finished.sections" :key="section.day">
               <p class="fin-day">{{ t(FINISHED_DAY[section.day]) }}</p>
               <template v-for="item in section.items" :key="item.view.requirement.id">
-                <div class="tr-line fin">
+                <div class="tr-line fin" data-menu-row>
                   <button
                     type="button"
                     class="tr openable"
+                    data-menu-focus
                     :title="item.view.requirement.title"
                     :aria-expanded="finishedOpen.has(item.view.requirement.id)"
                     @click="toggleFinished(item.view.requirement.id)"
@@ -2175,20 +2184,46 @@ async function setUp() {
                     <span class="nm">{{ item.view.requirement.title }}</span>
                     <span class="fin-meta">{{ finishedMeta(item.view, item.at) }}</span>
                   </button>
+                  <TicketRowActions
+                    quiet
+                    requirement
+                    :ticket-key="item.view.requirement.title"
+                    :title="item.view.requirement.title"
+                    :actions="requirementActions(item.view)"
+                    :disabled="!!busy"
+                    @details="showDetail(item.view.requirement.id)"
+                    @act="id => performRequirement(item.view, id)"
+                  />
                 </div>
                 <!-- Its tickets only when asked for, as quiet as the line above; its page is one more click. -->
                 <div v-if="finishedOpen.has(item.view.requirement.id)" class="fin-tickets">
-                  <button
+                  <div
                     v-for="ticket in ticketOrder(item.view.tickets)"
                     :key="ticket.id"
-                    type="button"
-                    class="fin-ticket"
-                    :title="ticket.title"
-                    @click="showTicket(ticket.id)"
+                    class="tr-line fin-line"
+                    data-menu-row
                   >
-                    <TicketStateIcon :ticket="ticket" :size="12" /><span class="tr-key">{{ ticket.key }}</span
-                    ><span class="tr-title">{{ ticket.title }}</span>
-                  </button>
+                    <button
+                      type="button"
+                      class="fin-ticket"
+                      data-menu-focus
+                      :title="ticket.title"
+                      @click="showTicket(ticket.id)"
+                    >
+                      <TicketStateIcon :ticket="ticket" :size="12" /><span class="tr-key">{{ ticket.key }}</span
+                      ><span class="tr-title">{{ ticket.title }}</span>
+                    </button>
+                    <TicketRowActions
+                      quiet
+                      :ticket-key="ticket.key"
+                      :title="ticket.title"
+                      :actions="ticketMenu(ticket)"
+                      :disabled="locked(ticket.id)"
+                      :pending="pendingLabel(ticket.id)"
+                      @details="showTicket(ticket.id)"
+                      @act="id => perform(ticket, id, 'drawer')"
+                    />
+                  </div>
                   <button type="button" class="gh-more fin-page" @click="showDetail(item.view.requirement.id)">
                     {{ t("Requirement") }} ›
                   </button>
@@ -2254,17 +2289,16 @@ async function setUp() {
       :pending="pendingLabel"
       :now="now"
       :focus-id="detailTicketId"
-      :can-recheck="canRecheckSelectedRequirement"
+      :actions="requirementActions(selected)"
       :after="afterOf"
-      :row-actions="rowActions"
+      :row-actions="ticketMenu"
       @close="detailId = undefined"
       @open-ticket="showTicket"
       @edit-risk="ticket => openRiskAction({ kind: 'edit', ticket })"
       @emergency="openEmergency(selected)"
       @act="(ticket, id) => perform(ticket, id, 'req')"
-      @cancel="ask({ kind: 'requirement', view: selected! })"
+      @act-requirement="id => performRequirement(selected!, id)"
       @approve="approvePlan(selected.requirement.id)"
-      @recheck="act(`recheck-req:${selected.requirement.id}`, () => recheckRequirement(selected!.requirement.id))"
     >
       <template #summary>
         <TicketPanelSummary
@@ -2712,10 +2746,6 @@ async function setUp() {
   color: var(--faint);
   font-variant-numeric: tabular-nums;
 }
-.orch-more {
-  position: relative;
-  flex: none;
-}
 .orch-icon {
   display: grid;
   place-items: center;
@@ -2726,50 +2756,6 @@ async function setUp() {
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-}
-.orch-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 6;
-  display: flex;
-  flex-direction: column;
-  min-width: 200px;
-  padding: 4px;
-  border-radius: var(--radius-md);
-  background: var(--elevated);
-  box-shadow: var(--shadow-lg);
-}
-.orch-menu button {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  font-size: var(--text-sm);
-  text-align: left;
-  cursor: pointer;
-}
-.orch-menu button:hover {
-  background: var(--fill);
-}
-.orch-menu-check {
-  display: inline-grid;
-  place-items: center;
-  width: 16px;
-  color: var(--accent);
-}
-.orch-menu-note {
-  margin: 4px 0 0;
-  padding: 6px 8px 4px;
-  border-top: 1px solid var(--border);
-  color: var(--faint);
-  font-size: var(--text-xs);
 }
 .orch-permission {
   padding: var(--space-2) var(--space-3);
@@ -3523,6 +3509,7 @@ async function setUp() {
 .gh-row {
   gap: 2px;
   min-height: 32px;
+  border-radius: var(--radius-sm);
 }
 .gh {
   gap: var(--space-2);
@@ -3562,6 +3549,7 @@ async function setUp() {
   cursor: pointer;
 }
 .gh-row:hover .gh-info,
+.gh-row[data-menu-open] .gh-info,
 .gh-info:focus-visible,
 .gh-info.on {
   opacity: 1;
@@ -3606,6 +3594,7 @@ async function setUp() {
 .tr-line {
   align-items: center;
   gap: 0;
+  border-radius: var(--radius-sm);
 }
 .tr {
   grid-template-columns: 14px minmax(0, 1fr) auto;
@@ -3784,8 +3773,15 @@ async function setUp() {
   padding-left: var(--space-2);
   border-left: 1px solid var(--line);
 }
+.fin-line {
+  border-radius: var(--radius-sm);
+}
+.fin-line :deep(.tr-more-btn) {
+  height: 22px;
+}
 .fin-ticket {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;

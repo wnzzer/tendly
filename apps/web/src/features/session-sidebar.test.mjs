@@ -5,6 +5,7 @@ import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { menuEntries } from "./row-menu.ts";
 
 let server, Sidebar, SessionRow, SessionsPage, i18n;
 const workspace = {
@@ -68,6 +69,9 @@ async function render(component, props, configure) {
   const html = await renderToString(createSSRApp(wrapper, props));
   return { html, state, exposed };
 }
+/** A row's right-click and "⋯" menu, by item id; a separator is "-". */
+const menuOf = state => menuEntries(state.menuItems());
+const itemOf = (state, id) => menuOf(state).find(entry => entry.id === id);
 const sidebarProps = changes => ({
   workspaces: [workspace],
   sessions: [current, archived],
@@ -122,24 +126,25 @@ test("archive and restore actions emit only reversible metadata intent and rejec
   });
   for (const fixture of [current, archived]) {
     const changes = [];
-    const { html, state } = await render(
-      SessionRow,
-      { session: fixture, archiveSupported: true, onArchive: (...args) => changes.push(args) },
-      state => state.toggleMenu(),
-    );
-    assert.ok(html.includes(fixture.archived_at ? "Restore session" : "Archive session"));
-    state.archiveSession();
+    const { state } = await render(SessionRow, {
+      session: fixture,
+      archiveSupported: true,
+      onArchive: (...args) => changes.push(args),
+    });
+    const item = itemOf(state, "archive");
+    assert.equal(item.label, fixture.archived_at ? "Restore session" : "Archive session");
+    assert.ok(!item.off);
+    item.run();
     assert.deepEqual(changes, [[fixture, !fixture.archived_at]]);
-    assert.equal(state.menuOpen.value, false);
   }
   for (const props of [{ archiveSupported: false }, { archiveSupported: true, archiveBusy: true }]) {
     const changes = [];
-    const { html, state } = await render(
-      SessionRow,
-      { session: current, ...props, onArchive: (...args) => changes.push(args) },
-      state => state.toggleMenu(),
-    );
-    assert.match(html, /<button[^>]*class="session-archive-action"[^>]*\bdisabled\b/);
+    const { state } = await render(SessionRow, {
+      session: current,
+      ...props,
+      onArchive: (...args) => changes.push(args),
+    });
+    assert.ok(itemOf(state, "archive").off, "greyed, with the reason");
     state.archiveSession();
     assert.deepEqual(changes, []);
   }
@@ -162,61 +167,36 @@ test("sidebar guards duplicate or unsupported archive intent as well as row cont
   assert.deepEqual(events, [[current, true]]);
 });
 
-test("session environment and Escape stay accessible from the row menu without opening a client", async () => {
+test("a row has one menu, opened by its ⋯ or a right-click, in the order every menu has", async () => {
   const environment = [],
     opened = [];
-  const { html, state } = await render(
-    SessionRow,
-    {
-      session: current,
-      archiveSupported: true,
-      onEnvironment: id => environment.push(id),
-      onOpen: value => opened.push(value),
-    },
-    state => state.toggleMenu(),
+  const { html, state } = await render(SessionRow, {
+    session: current,
+    archiveSupported: true,
+    onEnvironment: id => environment.push(id),
+    onOpen: value => opened.push(value),
+  });
+  assert.ok(html.includes('aria-label="Session actions for Fixture current"'));
+  assert.match(html, /data-menu-row/);
+  assert.match(html, /<button[^>]*session-more-button[^>]*aria-haspopup="menu"/);
+  assert.deepEqual(
+    menuOf(state).map(entry => entry.id ?? entry),
+    ["open", "info", "rename", "environment", "archive", "-", "delete"],
   );
-  assert.ok(html.includes("Session actions for Fixture current"));
-  // Clicking the row already brings its view forward, so the menu no longer
-  // repeats it as a separate "locate" item.
-  assert.ok(!html.includes("Locate in canvas"));
-  assert.ok(html.includes("Session environment"));
-  state.environment();
+  itemOf(state, "environment").run();
   assert.deepEqual(environment, [current.id]);
   assert.deepEqual(opened, []);
-  let focused = 0,
-    prevented = 0,
-    stopped = 0;
-  state.menuButton.value = {
-    focus() {
-      focused++;
-    },
-  };
-  state.toggleMenu();
-  state.escapeMenu({
-    key: "Escape",
-    preventDefault() {
-      prevented++;
-    },
-    stopPropagation() {
-      stopped++;
-    },
-  });
-  await Promise.resolve();
-  assert.equal(state.menuOpen.value, false);
-  assert.equal(prevented, 1);
-  assert.equal(stopped, 1);
-  assert.ok(focused >= 1);
 });
 
 test("session rows expose a rename action without opening or changing the session", async () => {
   const renamed = [];
-  const { html, state } = await render(
-    SessionRow,
-    { session: current, archiveSupported: true, onRename: (...args) => renamed.push(args) },
-    state => state.toggleMenu(),
-  );
-  assert.ok(html.includes("Rename session"));
-  state.beginRename();
+  const { state } = await render(SessionRow, {
+    session: current,
+    archiveSupported: true,
+    onRename: (...args) => renamed.push(args),
+  });
+  assert.equal(itemOf(state, "rename").label, "Rename session");
+  itemOf(state, "rename").run();
   assert.equal(state.renaming.value, true);
   assert.equal(state.titleDraft.value, current.title);
   state.titleDraft.value = "  Concrete Claude task  ";
@@ -282,29 +262,26 @@ test("bilingual row actions translate application text but preserve session titl
     ["en", "Archive session"],
   ]) {
     i18n.setLocale(locale);
-    const { html } = await render(SessionRow, { session: { ...current, title }, archiveSupported: true }, state =>
-      state.toggleMenu(),
-    );
-    assert.ok(html.includes(label));
+    const { html, state } = await render(SessionRow, { session: { ...current, title }, archiveSupported: true });
+    assert.equal(itemOf(state, "archive").label, label);
     assert.ok(html.includes(title));
   }
   i18n.setLocale("en");
 });
 
-test("delete is offered only for archived or temporary sessions and asks before emitting", async () => {
-  const { html: currentHtml } = await render(SessionRow, { session: current, archiveSupported: true }, state =>
-    state.toggleMenu(),
-  );
-  assert.doesNotMatch(currentHtml, /session-delete-action/);
+test("delete asks first, and says why a session that is neither archived nor temporary cannot be deleted", async () => {
+  const { state: kept } = await render(SessionRow, { session: current, archiveSupported: true });
+  assert.equal(itemOf(kept, "delete").off, "Archive it first; then it can be deleted.");
   const deleted = [];
-  const { html, state } = await render(
-    SessionRow,
-    { session: archived, archiveSupported: true, onDelete: value => deleted.push(value) },
-    state => state.toggleMenu(),
-  );
-  assert.ok(html.includes("Delete session…"));
-  state.confirmDelete.value = true;
-  state.deleteSession();
+  const { state } = await render(SessionRow, {
+    session: archived,
+    archiveSupported: true,
+    onDelete: value => deleted.push(value),
+  });
+  const item = itemOf(state, "delete");
+  assert.ok(item.danger && !item.off);
+  assert.ok(item.confirm.text.includes(archived.title));
+  item.run();
   assert.deepEqual(deleted, [archived]);
 });
 
@@ -338,21 +315,17 @@ test("select mode archives, restores and deletes only the ticked rows that allow
 test("Claude Code, Codex and pi share identity actions in the sidebar, including the exact native ID", async () => {
   for (const provider of ["claude_code", "codex", "pi"]) {
     const native = `native-${provider}`;
-    const { html } = await render(
-      SessionRow,
-      { session: session(provider, { provider, provider_session_id: native }) },
-      state => state.toggleMenu(),
-    );
-    const client = { claude_code: "Claude Code", codex: "Codex", pi: "Pi" }[provider];
+    const { state } = await render(SessionRow, {
+      session: session(provider, { provider, provider_session_id: native }),
+    });
+    for (const id of ["rename", "environment", "copy", "info"]) assert.ok(itemOf(state, id), `${provider}: ${id}`);
     // What to copy (the resume command, the exact native ID) opens from one "Copy" row.
-    for (const label of ["Rename session", "Session environment", "Copy", "Run information"])
-      assert.ok(html.includes(label), `${provider}: ${label}`);
-    assert.ok(html.includes("menu-flyout-trigger"), `${provider}: copying is a row with its own submenu`);
-    assert.ok(client);
+    const copies = itemOf(state, "copy").items;
+    assert.equal(copies.find(entry => entry.id === "copy-id").copy, native);
+    assert.ok(copies.find(entry => entry.id === "copy-command").copy.endsWith(provider));
   }
-  const { html } = await render(SessionRow, { session: current }, state => state.toggleMenu());
-  assert.ok(!/Copy [^"<]* session ID/.test(html), "a new session has no native ID to copy");
-  assert.ok(!html.includes('menu-flyout-label">Copy<'), "nor a conversation to resume, so no copy row");
+  const { state } = await render(SessionRow, { session: current });
+  assert.ok(!menuOf(state).some(entry => entry.id?.startsWith("copy")), "a new session has nothing to copy yet");
 });
 
 test("a row says what was last asked there, and archives in one step", async () => {

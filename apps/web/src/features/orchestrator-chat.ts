@@ -6,7 +6,7 @@
  */
 import type { InjectionKey, Ref } from "vue";
 import type { EndpointProfile, Session } from "@tendly/protocol";
-import type { ObjectRef, ReportState, RequirementView, Ticket } from "./orchestrator";
+import type { ObjectRef, ReportState, RequirementView, RowActionId, RowActions, Ticket } from "./orchestrator";
 
 /**
  * How the scheduler's message to the brain begins (crates/server/src/scheduler.rs,
@@ -220,6 +220,9 @@ export interface OrchestratorChat {
   busy: Ref<string>;
   /** What is on its way for a requirement or ticket, as words for its button. */
   pendingLabel?: (id: string) => string | undefined;
+  /** What a ticket's row offers, and doing one of them: the drawer's own. */
+  rowActions?: (ticket: Ticket) => RowActions;
+  perform?: (ticket: Ticket, id: RowActionId) => void;
   /** The endpoints a ticket's executor may be given. */
   profiles: Ref<readonly EndpointProfile[]>;
   showTicket: (ticketId: string) => void;

@@ -1,67 +1,28 @@
 <script setup lang="ts">
-import { nextTick } from "vue";
-import ContextMenu from "./ContextMenu.vue";
-import Icon from "./Icon.vue";
-import type { GitMenuEntry, GitMenuItem } from "./git-menu";
+import RowMenu from "./RowMenu.vue";
+import type { GitMenuEntry } from "./git-menu";
 import { useI18n } from "../i18n";
 
-/** A Git row's menu, drawn from its list of items (git-menu.ts) in the menu every right-click opens. */
+/** A Git row's menu: the shared one, waiting while another Git action runs. */
 defineProps<{ x: number; y: number; label: string; items: GitMenuEntry[]; busy?: boolean; width?: number }>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
-/** The menu hands the focus back to its row first, so what the item opens returns it there. */
-async function choose(item: GitMenuItem) {
-  emit("close");
-  await nextTick();
-  await nextTick();
-  void item.run();
-}
 </script>
 
 <template>
-  <ContextMenu :x="x" :y="y" :width="width ?? 220" :label="label" @close="emit('close')">
-    <template v-for="(item, index) in items" :key="index">
-      <hr v-if="item === '-'" />
-      <div v-else-if="'heading' in item" class="context-menu-label">{{ item.heading }}</div>
-      <button
-        v-else
-        type="button"
-        role="menuitem"
-        :class="['git-menu-item', { danger: item.danger }]"
-        :disabled="!!item.off || (busy && item.writes)"
-        @click="choose(item)"
-      >
-        <Icon :name="item.icon" :size="14" /><span
-          >{{ item.label }}<small v-if="item.off">{{ item.off }}</small></span
-        >
-      </button>
-    </template>
-    <p v-if="busy" class="context-menu-note">{{ t("Another Git action is still running.") }}</p>
-  </ContextMenu>
+  <RowMenu
+    :x="x"
+    :y="y"
+    :label="label"
+    :items="items"
+    :busy="busy"
+    :busy-note="t('Another Git action is still running.')"
+    :width="width"
+    @close="emit('close')"
+  />
 </template>
 
 <style>
-.context-menu > .git-menu-item > span {
-  max-width: 280px;
-}
-.context-menu > .git-menu-item small {
-  display: block;
-  font-size: var(--text-xs);
-  line-height: 1.5;
-  white-space: normal;
-}
-/* Greyed, but why it is stays readable. */
-.context-menu > .git-menu-item:disabled {
-  opacity: 1;
-  color: var(--faint);
-}
-.context-menu > .git-menu-item:disabled > svg {
-  opacity: 0.4;
-}
-.context-menu > .git-menu-item:disabled small {
-  color: var(--muted);
-}
-
 /* A row's quick actions: over the end of the row while it is pointed at or
    focused, so they take no room from its text. */
 .git-row {

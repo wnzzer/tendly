@@ -288,6 +288,7 @@ function reconnect() {
             >
               {{ t("End session…") }}
             </button>
+            <slot name="session-delete" :close-menu="closeSessionMenu" />
           </div>
         </details>
       </div>
@@ -365,9 +366,9 @@ function reconnect() {
           >
             <Icon name="stop" :size="14" />{{ t("End session…") }}
           </button>
-        </div>
-      </details></Teleport
-    >
+          <slot name="session-delete" :close-menu="closeSessionMenu" />
+        </div></details
+    ></Teleport>
     <div v-if="error || entry?.error" class="inline-error" role="alert">{{ error || entry?.error }}</div>
     <div v-if="escapeHatch" class="inline-notice chat-upgrade-notice">
       <span>{{

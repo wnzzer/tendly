@@ -116,6 +116,9 @@ const liveTerminal = computed(() => (isChat.value ? liveEscapeHatch(props.sessio
         <template v-if="$slots['before-composer']" #before-composer>
           <slot name="before-composer" />
         </template>
+        <template #session-delete="{ closeMenu }">
+          <SessionCommonActions end :session="session" :close-menu="closeMenu" />
+        </template>
         <template #session-actions="{ closeMenu }">
           <SessionCommonActions
             :session="session"
@@ -146,6 +149,9 @@ const liveTerminal = computed(() => (isChat.value ? liveEscapeHatch(props.sessio
         @leave="emit('leave')"
         @open-file="emit('openFile', $event)"
       >
+        <template #session-delete="{ closeMenu }">
+          <SessionCommonActions end :session="session" :close-menu="closeMenu" />
+        </template>
         <template #session-actions="{ closeMenu }">
           <SessionCommonActions
             :session="session"

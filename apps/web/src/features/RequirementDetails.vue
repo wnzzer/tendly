@@ -5,10 +5,9 @@
  * opens its details), then the requirement's own conditions and what is left
  * on its critical path. Nothing of a ticket is unfolded here.
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
-import { isComposingKey } from "./ime";
 import { useModalDialog } from "./modal-layer";
 import Icon from "./Icon.vue";
 import RiskBadge from "./RiskBadge.vue";
@@ -19,7 +18,6 @@ import {
   emergencyCandidates,
   riskEditable,
   RISK_SOURCE_LABEL,
-  requirementCancellable,
   reviewDeferredText,
   segments,
   since,
@@ -46,7 +44,8 @@ const props = defineProps<{
   now: number;
   /** The ticket it was opened for: its row is marked and scrolled to. */
   focusId?: string;
-  canRecheck: boolean;
+  /** What the requirement itself offers: the same as its row in the drawer. */
+  actions: RowActions;
   /** What a queued ticket still waits on, across requirements. */
   after: (ticket: Ticket) => string;
   /** What a ticket's row offers: the same main action and menu as in the drawer. */
@@ -57,8 +56,7 @@ const emit = defineEmits<{
   openTicket: [id: string];
   act: [ticket: Ticket, id: RowActionId];
   approve: [];
-  recheck: [];
-  cancel: [];
+  actRequirement: [id: RowActionId];
   editRisk: [ticket: Ticket];
   emergency: [];
 }>();
@@ -120,31 +118,15 @@ const properties = computed(() => {
     ],
   ].filter(([, value]) => value);
 });
-/** A draft plan or a running requirement can be dropped. */
-const cancellable = computed(() => requirementCancellable(requirement.value));
-const hasMenu = computed(() => props.canRecheck || cancellable.value);
-
-// The "···" menu: closes on a pick, a pointer outside it or Escape.
-const menuOpen = ref(false);
-const menu = ref<HTMLElement>();
-function outside(event: PointerEvent) {
-  if (menuOpen.value && !menu.value?.contains(event.target as Node)) menuOpen.value = false;
-}
-function cancel() {
-  if (menuOpen.value) menuOpen.value = false;
-  else emit("close");
-}
 const scrolled = ref(false);
 
 useModalDialog(dialog);
 onMounted(() => {
-  document.addEventListener("pointerdown", outside, true);
   if (props.focusId)
     void nextTick(() =>
       body.value?.querySelector(`[data-ticket="${props.focusId}"]`)?.scrollIntoView({ block: "nearest" }),
     );
 });
-onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true));
 </script>
 
 <template>
@@ -153,41 +135,20 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
     class="requirement-details"
     autofocus
     :aria-label="requirement.title"
-    @cancel.prevent="cancel"
-    @keydown.esc="menuOpen && !isComposingKey($event) && ($event.preventDefault(), (menuOpen = false))"
+    @cancel.prevent="emit('close')"
   >
     <header :class="['rq-head', { scrolled }]">
       <div class="rq-bar">
         <span class="rq-kind">{{ t("Requirement") }}</span>
         <span class="rq-tools">
-          <span v-if="hasMenu" ref="menu" class="rq-menu">
-            <button
-              type="button"
-              class="rq-icon"
-              :title="t('More actions')"
-              :aria-label="t('More actions')"
-              aria-haspopup="menu"
-              :aria-expanded="menuOpen"
-              @click="menuOpen = !menuOpen"
-            >
-              <Icon name="more" :size="15" />
-            </button>
-            <div v-show="menuOpen" class="rq-menu-list" role="menu" @click="menuOpen = false">
-              <button type="button" role="menuitem" :disabled="busy" @click="emit('recheck')">
-                {{ t("Recheck") }}
-              </button>
-              <button
-                v-if="cancellable"
-                type="button"
-                role="menuitem"
-                class="danger"
-                :disabled="busy"
-                @click="emit('cancel')"
-              >
-                {{ t("Cancel requirement") }}
-              </button>
-            </div>
-          </span>
+          <TicketRowActions
+            requirement
+            :ticket-key="requirement.title"
+            :copy="requirement.title"
+            :actions="actions"
+            :disabled="busy"
+            @act="id => emit('actRequirement', id)"
+          />
           <button type="button" class="rq-icon" :aria-label="t('Close')" @click="emit('close')">
             <Icon name="close" :size="15" />
           </button>
@@ -281,6 +242,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             :key="ticket.id"
             :data-ticket="ticket.id"
             :class="['rq-row', { focus: ticket.id === focusId, faded: ticket.stage === 'cancelled' }]"
+            data-menu-row
             role="button"
             tabindex="0"
             :title="ticket.title"
@@ -312,7 +274,9 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
                     : ''
                 "
                 :ticket-key="ticket.key"
+                :title="ticket.title"
                 :actions="rowActions(ticket)"
+                @details="emit('openTicket', ticket.id)"
                 :disabled="busy || !!pending?.(ticket.id)"
                 :pending="pending?.(ticket.id)"
                 @act="id => emit('act', ticket, id)"
@@ -423,38 +387,6 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
 .rq-icon[aria-expanded="true"] {
   background: var(--fill);
   color: var(--ink);
-}
-.rq-menu {
-  position: relative;
-}
-.rq-menu-list {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 2;
-  display: grid;
-  min-width: 168px;
-  padding: var(--space-1);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-}
-.rq-menu-list > button {
-  min-height: 32px;
-  padding: 0 var(--space-3);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.rq-menu-list > button:hover:not(:disabled) {
-  background: var(--fill);
-}
-.rq-menu-list > button.danger {
-  color: var(--danger-ink);
 }
 h2 {
   margin: 0;
@@ -596,6 +528,7 @@ h3 span {
   cursor: pointer;
 }
 .rq-row:hover,
+.rq-row[data-menu-open],
 .rq-row.focus {
   --badge-ground: color-mix(in srgb, var(--fill), var(--surface));
   background: var(--fill);

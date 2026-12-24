@@ -13,7 +13,10 @@ import Icon from "../features/Icon.vue";
 import ContextMenu from "../features/ContextMenu.vue";
 import MenuFlyout from "../features/MenuFlyout.vue";
 import { lastQuickProvider } from "../features/quick-session";
-import SessionCommonActions from "../features/SessionCommonActions.vue";
+import MenuItems from "../features/MenuItems.vue";
+import type { MaybeEntry } from "../features/row-menu";
+import { appSessionActions, sessionMenuDelete, sessionMenuMain } from "../features/session-menu";
+import { isBrain } from "../features/orchestrator";
 import { SESSION_ACTIONS } from "../features/session-actions-context";
 import { sessionStatuses } from "../features/attention";
 import { DEFAULT_CLIENT, PROVIDER_KINDS, providerLabel } from "../features/clients";
@@ -114,12 +117,56 @@ const menuSession = computed(() => {
   const id = paneMenuSessionId(tabMenu.value?.pane);
   return id ? sessionActions?.session(id) : undefined;
 });
-const menuTabs = computed(() =>
-  tabMenu.value ? tabsAround(tabs.value, tabMenu.value.pane.id) : { left: [], right: [], others: [] },
-);
-const menuOthers = computed(() => menuTabs.value.others);
-const menuLeft = computed(() => menuTabs.value.left);
-const menuRight = computed(() => menuTabs.value.right);
+/** The session's own items, then the tab's: closing a tab ends nothing, deleting does. */
+const tabMenuItems = computed<MaybeEntry[]>(() => {
+  const pane = tabMenu.value?.pane;
+  if (!pane) return [];
+  // The menu is gone by the time an item runs, so what it acts on is taken now.
+  const session = menuSession.value,
+    all = tabs.value,
+    { left, right, others } = tabsAround(all, pane.id);
+  const actions = session &&
+    sessionActions && { ...appSessionActions(session, sessionActions, isBrain(session.id)), open: undefined };
+  return [
+    ...(session && actions ? sessionMenuMain(session, actions, t) : []),
+    !!paneMenuSessionId(pane) && {
+      id: "more",
+      label: t(session ? "More session actions" : "Session actions"),
+      icon: "more",
+      run: () => openSessionActions(pane),
+    },
+    "-",
+    {
+      id: "close",
+      label: t("Close tab"),
+      icon: "close",
+      run: () => closePanes([pane]),
+      items: [
+        {
+          label: t("Close other tabs"),
+          icon: "closeOthers",
+          off: !others.length && t("There is no other tab."),
+          run: () => closePanes(others),
+        },
+        {
+          label: t("Close tabs to the left"),
+          icon: "closeLeft",
+          off: !left.length && t("There is no tab on that side."),
+          run: () => closePanes(left),
+        },
+        {
+          label: t("Close tabs to the right"),
+          icon: "closeRight",
+          off: !right.length && t("There is no tab on that side."),
+          run: () => closePanes(right),
+        },
+        { label: t("Close all tabs"), icon: "closeAll", run: () => closePanes(all) },
+      ],
+    },
+    "-",
+    !!session && !!actions && sessionMenuDelete(session, actions, t),
+  ];
+});
 /** Right-click on a pane's empty space: the tab strip beside the tabs, or an
  * empty pane. Offers what the "+" menu and the header buttons do. */
 const paneMenu = ref<{ x: number; y: number } | null>(null);
@@ -678,39 +725,8 @@ onBeforeUnmount(() => {
           :width="200"
           @close="closeTabMenu"
         >
-          <template v-if="menuSession">
-            <div class="context-menu-label tab-menu-title">{{ menuSession.title }}</div>
-            <SessionCommonActions
-              :session="menuSession"
-              :keep-busy="sessionActions!.keepBusy(menuSession.id)"
-              :close-menu="closeTabMenu"
-              @rename="sessionActions!.rename(menuSession!.id)"
-              @environment="sessionActions!.environment(menuSession!.id)"
-              @keep="sessionActions!.keep(menuSession!.id)"
-              @info="sessionActions!.info(menuSession!.id)"
-            />
-            <button role="menuitem" @click="openSessionActions(tabMenu.pane)">
-              <Icon name="more" :size="14" />{{ t("More session actions") }}
-            </button>
-            <hr />
-          </template>
-          <button v-else-if="paneMenuSessionId(tabMenu.pane)" role="menuitem" @click="openSessionActions(tabMenu.pane)">
-            <Icon name="more" :size="14" />{{ t("Session actions") }}
-          </button>
-          <MenuFlyout :label="t('Close tab')" icon="close" :width="180" @activate="closePanes([tabMenu!.pane])">
-            <button role="menuitem" :disabled="!menuOthers.length" @click="closePanes(menuOthers)">
-              <Icon name="closeOthers" :size="14" />{{ t("Close other tabs") }}
-            </button>
-            <button role="menuitem" :disabled="!menuLeft.length" @click="closePanes(menuLeft)">
-              <Icon name="closeLeft" :size="14" />{{ t("Close tabs to the left") }}
-            </button>
-            <button role="menuitem" :disabled="!menuRight.length" @click="closePanes(menuRight)">
-              <Icon name="closeRight" :size="14" />{{ t("Close tabs to the right") }}
-            </button>
-            <button role="menuitem" @click="closePanes(tabs)">
-              <Icon name="closeAll" :size="14" />{{ t("Close all tabs") }}
-            </button>
-          </MenuFlyout>
+          <div v-if="menuSession" class="context-menu-label tab-menu-title">{{ menuSession.title }}</div>
+          <MenuItems :items="tabMenuItems" @close="closeTabMenu" />
         </ContextMenu>
       </div>
       <div class="dock-actions" @pointerdown.stop>

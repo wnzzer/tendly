@@ -18,5 +18,6 @@ test("every confirmation is opened through ask(), which closes the requirement's
     [],
     "open a confirmation with ask(), not by assigning confirming",
   );
-  assert.match(pane, /@cancel="ask\(/, "the requirement page's cancel asks too");
+  const requirement = pane.match(/function performRequirement\([^)]*\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  assert.match(requirement, /id === "cancel"\) ask\(/, "cancelling a requirement asks too, from its row or its page");
 });

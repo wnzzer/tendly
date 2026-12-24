@@ -776,9 +776,13 @@ provide(SESSION_ACTIONS, {
   open: session => openSession(session),
   keepBusy: id => keepBusyIds.value.includes(id),
   rename: requestRenameSession,
-  archive: (session, archived) =>
-    void (archived ? requestBrainAction(session, "archive") : archiveSession(session, false)),
-  delete: session => void requestBrainAction(session, "delete"),
+  state: id => ({
+    archiveSupported: backendCapabilities.sessionArchive,
+    archiveBusy: archiveBusyIds.value.includes(id),
+    deleteBusy: deleteBusyIds.value.includes(id),
+  }),
+  archive: (session, archived) => void archiveSession(session, archived),
+  delete: session => void deleteSessions([session]),
   environment: id => {
     environmentSessionId.value = id;
   },

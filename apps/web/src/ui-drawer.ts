@@ -11,6 +11,7 @@ import "./features/appearance";
 import OrchestratorPane from "./features/OrchestratorPane.vue";
 import OrchestratorPlan from "./features/OrchestratorPlan.vue";
 import PreferencesPanel from "./features/PreferencesPanel.vue";
+import { ticketRowActions } from "./features/orchestrator";
 import { ORCHESTRATOR_CHAT } from "./features/orchestrator-chat";
 import { backendCapabilities } from "./features/backend-capabilities";
 import "./styles.css";
@@ -45,6 +46,8 @@ const PlanScene = defineComponent(() => {
     approve: () => {},
     openTicket: () => {},
     openTicketFile: () => {},
+    rowActions: ticket => ticketRowActions(ticket, { session: true }),
+    perform: () => {},
   });
   return () => h("div", { class: "shot-chat" }, [h(OrchestratorPlan, { requirementId: "r-usage" })]);
 });

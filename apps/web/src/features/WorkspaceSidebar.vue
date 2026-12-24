@@ -2,8 +2,7 @@
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
 import { brainsPending, isBrain } from "./orchestrator";
 import SuperAgentNav from "./SuperAgentNav.vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import type { ComponentPublicInstance } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
 import { providerLabel } from "./api";
 import {
@@ -19,11 +18,11 @@ import { isSessionArchived } from "./session-list";
 import { useI18n } from "../i18n";
 import { isComposingKey } from "./ime";
 import Icon from "./Icon.vue";
-import ProviderIcon from "./ProviderIcon.vue";
 import { lastQuickProvider } from "./quick-session";
 import { AGENT_CLIENTS } from "./clients";
 import SidebarSessionRow from "./SidebarSessionRow.vue";
-import MenuFlyout from "./MenuFlyout.vue";
+import RowMore from "./RowMore.vue";
+import type { MaybeEntry } from "./row-menu";
 import OtherMachines from "./OtherMachines.vue";
 
 const props = withDefaults(
@@ -91,8 +90,6 @@ const { t } = useI18n();
 const query = ref("");
 const preferences = ref(emptyWorkspaceGroupPreferences());
 const searchExpanded = ref<Record<string, boolean>>({});
-const openMenuId = ref<string>();
-const menuButtons = new Map<string, HTMLElement>();
 const sidebarElement = ref<HTMLElement>();
 const archiveBusySet = computed(() => new Set(props.archiveBusyIds));
 const keepBusySet = computed(() => new Set(props.keepBusyIds));
@@ -143,21 +140,12 @@ watch(
     preferences.value = loadWorkspaceGroupPreferences(key, storage());
     query.value = "";
     searchExpanded.value = {};
-    openMenuId.value = undefined;
   },
   { immediate: true },
 );
 watch(query, () => {
   searchExpanded.value = {};
-  openMenuId.value = undefined;
 });
-watch(
-  () => props.workspaces,
-  workspaces => {
-    if (openMenuId.value && !workspaces.some(workspace => workspace.id === openMenuId.value))
-      openMenuId.value = undefined;
-  },
-);
 
 function setExpanded(id: string, value: boolean) {
   if (query.value.trim()) searchExpanded.value = { ...searchExpanded.value, [id]: value };
@@ -172,7 +160,6 @@ function toggleOlder(id: string) {
 }
 function selectWorkspace(group: WorkspaceGroup) {
   setExpanded(group.workspace.id, true);
-  openMenuId.value = undefined;
   emit("selectWorkspace", group.workspace.id);
 }
 function togglePin(group: WorkspaceGroup) {
@@ -181,64 +168,67 @@ function togglePin(group: WorkspaceGroup) {
     ? preferences.value.pinned.filter(value => value !== id)
     : [id, ...preferences.value.pinned.filter(value => value !== id)];
   persist();
-  void closeMenu(true);
-}
-function recordMenuButton(id: string, element: Element | ComponentPublicInstance | null) {
-  if (element instanceof HTMLElement) menuButtons.set(id, element);
-  else menuButtons.delete(id);
-}
-async function closeMenu(restoreFocus = false) {
-  const id = openMenuId.value;
-  openMenuId.value = undefined;
-  if (restoreFocus && id) {
-    await nextTick();
-    menuButtons.get(id)?.focus();
-  }
-}
-function terminal(id: string) {
-  openMenuId.value = undefined;
-  emit("newSession", id, "terminal");
 }
 /** Quick create never opens the dialog here; the owner decides if a choice is unavoidable. */
 function quick(id: string, provider: ProviderKind, ephemeral = false) {
-  openMenuId.value = undefined;
   emit("quickSession", id, provider, ephemeral);
   if (!ephemeral) quickProvider.value = provider;
 }
 /** The kind "+" makes: the one made last, read again whenever a menu opens (another view may have made one since). */
 const quickProvider = ref<ProviderKind>(lastQuickProvider());
-watch(openMenuId, id => {
-  if (id) quickProvider.value = lastQuickProvider();
-});
 const quickLabel = computed(() =>
   quickProvider.value === "terminal" ? t("Terminal") : providerLabel(quickProvider.value),
 );
-function history(id: string) {
-  if (props.historySupported) {
-    openMenuId.value = undefined;
-    emit("loadHistory", id);
-  }
+function menuItems(group: WorkspaceGroup): MaybeEntry[] {
+  const { id, root_path: path } = group.workspace,
+    kind = quickProvider.value;
+  return [
+    { heading: t("New") },
+    // One row for the kind made last, every kind beside it, as in the canvas's menus.
+    {
+      id: "new",
+      label: quickLabel.value,
+      title: kind === "terminal" ? t("New terminal") : t("New {provider} session", { provider: quickLabel.value }),
+      ...(kind === "terminal" ? { icon: "terminal" } : { provider: kind }),
+      run: () => quick(id, kind),
+      items: [
+        ...AGENT_CLIENTS.map(client => ({
+          label: t("New {provider} session", { provider: providerLabel(client) }),
+          provider: client,
+          run: () => quick(id, client),
+        })),
+        { label: t("New terminal"), icon: "terminal", run: () => quick(id, "terminal") },
+        "-",
+        !!props.ephemeralSupported && {
+          label: t("New temporary window"),
+          icon: "clock",
+          title: t("Discarded when its window is closed, and not kept in the session list."),
+          run: () => quick(id, kind, true),
+        },
+      ],
+    },
+    { label: t("New session… (more options)"), icon: "settings", run: () => emit("newSession", id) },
+    { heading: t("Open") },
+    { id: "files", label: t("Files"), icon: "folder", run: () => emit("openFiles", id) },
+    { id: "changes", label: t("Changes"), icon: "git", run: () => emit("openChanges", id) },
+    {
+      id: "history",
+      label: t("Load existing session"),
+      icon: "clock",
+      off: !props.historySupported && t("Upgrade the backend to load native session history."),
+      run: () => emit("loadHistory", id),
+    },
+    { heading: t("Workspace") },
+    { id: "copy-path", label: t("Copy path"), icon: "clipboard", copy: path },
+    { id: "memory", label: t("Memory…"), icon: "file", run: () => emit("workspaceMemory", id) },
+    {
+      id: "pin",
+      label: t(group.pinned ? "Unpin workspace" : "Pin workspace"),
+      icon: "check",
+      run: () => togglePin(group),
+    },
+  ];
 }
-function escapeMenu(event: KeyboardEvent) {
-  if (event.key === "Escape" && openMenuId.value && !isComposingKey(event)) {
-    event.preventDefault();
-    event.stopPropagation();
-    void closeMenu(true);
-  }
-}
-/** A right-click opens this menu without moving focus, so focus alone cannot
- * dismiss it; a pointer landing anywhere outside does. */
-function closeMenuOutside(event: PointerEvent) {
-  const id = openMenuId.value;
-  if (!id) return;
-  const target = event.target as Node | null;
-  if (!target) return;
-  const panel = document.getElementById(`workspace-menu-${id}`);
-  if (panel?.contains(target) || menuButtons.get(id)?.contains(target)) return;
-  openMenuId.value = undefined;
-}
-onMounted(() => document.addEventListener("pointerdown", closeMenuOutside));
-onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOutside));
 function navigateWorkspace(event: KeyboardEvent, group: WorkspaceGroup) {
   if (event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -266,7 +256,6 @@ async function revealSession(id: string): Promise<boolean> {
   if (!session) return false;
   query.value = "";
   searchExpanded.value = {};
-  openMenuId.value = undefined;
   preferences.value.expanded = { ...preferences.value.expanded, [session.workspace_id]: true };
   persist();
   preferences.value.olderExpanded = { ...preferences.value.olderExpanded, [session.workspace_id]: true };
@@ -292,7 +281,7 @@ defineExpose({ revealSession });
 </script>
 
 <template>
-  <div ref="sidebarElement" class="workspace-sidebar" @keydown="escapeMenu">
+  <div ref="sidebarElement" class="workspace-sidebar">
     <SuperAgentNav
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
       @hidden="ids => (superAgentHidden = new Set(ids))"
@@ -346,7 +335,7 @@ defineExpose({ revealSession });
         :class="{ selected: selectedWorkspaceId === group.workspace.id }"
         :aria-label="group.workspace.name"
       >
-        <div class="workspace-group-header" @contextmenu.prevent="openMenuId = group.workspace.id">
+        <div class="workspace-group-header" data-menu-row>
           <button
             class="icon-button workspace-disclosure"
             :class="{ expanded: group.expanded }"
@@ -367,6 +356,7 @@ defineExpose({ revealSession });
           <div class="workspace-group-title">
             <button
               class="workspace-group-name"
+              data-menu-focus
               :title="`${group.workspace.name}\n${group.workspace.root_path}`"
               :aria-expanded="group.expanded"
               :aria-controls="`workspace-sessions-${group.workspace.id}`"
@@ -411,7 +401,7 @@ defineExpose({ revealSession });
             :aria-label="t('{count} active sessions', { count: group.activeCount })"
             >{{ group.activeCount }}</span
           >
-          <div class="workspace-group-actions" :class="{ open: openMenuId === group.workspace.id }">
+          <div class="workspace-group-actions">
             <button
               class="icon-button workspace-new-action"
               :title="
@@ -424,107 +414,14 @@ defineExpose({ revealSession });
             >
               <Icon name="plus" :size="15" />
             </button>
-            <button
-              :ref="element => recordMenuButton(group.workspace.id, element)"
+            <RowMore
               class="icon-button workspace-more-button"
-              :class="{ selected: openMenuId === group.workspace.id }"
-              :aria-label="t('Workspace actions for {workspace}', { workspace: group.workspace.name })"
-              :aria-expanded="openMenuId === group.workspace.id"
-              :aria-controls="`workspace-menu-${group.workspace.id}`"
-              @click="openMenuId = openMenuId === group.workspace.id ? undefined : group.workspace.id"
-            >
-              <Icon name="more" :size="15" />
-            </button>
+              :items="() => menuItems(group)"
+              :label="group.workspace.name"
+              :button-label="t('Workspace actions for {workspace}', { workspace: group.workspace.name })"
+              @toggle="quickProvider = lastQuickProvider()"
+            />
           </div>
-        </div>
-        <div
-          v-if="openMenuId === group.workspace.id"
-          :id="`workspace-menu-${group.workspace.id}`"
-          class="workspace-more-panel"
-        >
-          <div class="workspace-menu-label">{{ t("New") }}</div>
-          <!-- One row for the kind made last, every kind beside it (MenuFlyout), as in the canvas's menus; the "New" heading names the action, so the row names only the kind. -->
-          <MenuFlyout
-            :label="quickLabel"
-            :title="
-              quickProvider === 'terminal' ? t('New terminal') : t('New {provider} session', { provider: quickLabel })
-            "
-            @activate="quick(group.workspace.id, quickProvider)"
-          >
-            <template #icon
-              ><Icon v-if="quickProvider === 'terminal'" name="terminal" :size="13" /><ProviderIcon
-                v-else
-                :provider="quickProvider"
-                :size="13"
-            /></template>
-            <button
-              v-for="client in AGENT_CLIENTS"
-              :key="client"
-              role="menuitem"
-              @click="quick(group.workspace.id, client)"
-            >
-              <ProviderIcon :provider="client" :size="14" />{{
-                t("New {provider} session", { provider: providerLabel(client) })
-              }}
-            </button>
-            <button role="menuitem" @click="quick(group.workspace.id, 'terminal')">
-              <Icon name="terminal" :size="14" />{{ t("New terminal") }}
-            </button>
-            <template v-if="ephemeralSupported"
-              ><hr />
-              <button
-                role="menuitem"
-                class="workspace-scratch-action"
-                :title="t('Discarded when its window is closed, and not kept in the session list.')"
-                @click="quick(group.workspace.id, quickProvider, true)"
-              >
-                <Icon name="clock" :size="14" />{{ t("New temporary window") }}
-              </button></template
-            >
-          </MenuFlyout>
-          <button
-            @click="
-              openMenuId = undefined;
-              emit('newSession', group.workspace.id);
-            "
-          >
-            <Icon name="settings" :size="13" />{{ t("New session… (more options)") }}
-          </button>
-          <div class="workspace-menu-label">{{ t("Open") }}</div>
-          <button
-            @click="
-              openMenuId = undefined;
-              emit('openFiles', group.workspace.id);
-            "
-          >
-            <Icon name="folder" :size="13" />{{ t("Files") }}
-          </button>
-          <button
-            @click="
-              openMenuId = undefined;
-              emit('openChanges', group.workspace.id);
-            "
-          >
-            <Icon name="git" :size="13" />{{ t("Changes") }}
-          </button>
-          <span :title="historySupported ? undefined : t('Upgrade the backend to load native session history.')"
-            ><button :disabled="!historySupported" @click="history(group.workspace.id)">
-              <Icon name="clock" :size="13" />{{ t("Load existing session") }}
-            </button></span
-          >
-          <p v-if="!historySupported">{{ t("Upgrade the backend to load native session history.") }}</p>
-          <div class="workspace-menu-label">{{ t("Workspace") }}</div>
-          <button
-            @click="
-              openMenuId = undefined;
-              emit('workspaceMemory', group.workspace.id);
-            "
-          >
-            <Icon name="file" :size="13" />{{ t("Memory…") }}
-          </button>
-          <button @click="togglePin(group)">
-            <Icon name="check" :size="13" />{{ t(group.pinned ? "Unpin workspace" : "Pin workspace") }}
-          </button>
         </div>
         <ul
           v-show="group.expanded"
@@ -733,7 +630,8 @@ defineExpose({ revealSession });
   transition: background var(--duration-fast);
 }
 .workspace-group-header:hover,
-.workspace-group-header:focus-within {
+.workspace-group-header:focus-within,
+.workspace-group-header[data-menu-open] {
   background: var(--fill);
 }
 .workspace-disclosure {
@@ -847,12 +745,13 @@ defineExpose({ revealSession });
 }
 .workspace-group-header:hover > .workspace-group-actions,
 .workspace-group-header:focus-within > .workspace-group-actions,
-.workspace-group-actions.open {
+.workspace-group-header[data-menu-open] > .workspace-group-actions {
   opacity: 1;
   pointer-events: auto;
 }
 .workspace-group-header:hover > .workspace-active-count,
-.workspace-group-header:focus-within > .workspace-active-count {
+.workspace-group-header:focus-within > .workspace-active-count,
+.workspace-group-header[data-menu-open] > .workspace-active-count {
   visibility: hidden;
 }
 .workspace-group-actions > .icon-button {
@@ -865,59 +764,6 @@ defineExpose({ revealSession });
 .workspace-group-actions > .icon-button.selected {
   background: var(--fill-hover);
   color: var(--ink);
-}
-
-.workspace-more-panel {
-  margin: 2px 4px 8px 22px;
-  padding: 4px;
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-}
-.workspace-more-panel > button,
-.workspace-more-panel > span > button,
-.workspace-more-panel :deep(.menu-flyout-trigger) {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  border: 0;
-  background: none;
-  border-radius: var(--radius-xs);
-  padding: 6px 6px;
-  text-align: left;
-  font-size: var(--text-xs);
-  line-height: 15px;
-  color: var(--ink-soft);
-}
-.workspace-more-panel > button:hover:not(:disabled),
-.workspace-more-panel > span > button:hover:not(:disabled),
-.workspace-more-panel :deep(.menu-flyout-trigger):hover,
-.workspace-more-panel :deep(.menu-flyout-trigger[aria-expanded="true"]) {
-  background: var(--fill);
-  color: var(--ink);
-}
-.workspace-more-panel > button > svg,
-.workspace-more-panel > span > button > svg,
-.workspace-more-panel :deep(.menu-flyout-trigger > svg:first-child) {
-  color: var(--muted);
-}
-.workspace-menu-label {
-  padding: 5px 6px 2px;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--faint);
-}
-.workspace-menu-label:not(:first-child) {
-  margin-top: 3px;
-  border-top: 1px solid var(--fill);
-  padding-top: 6px;
-}
-.workspace-more-panel p {
-  font-size: var(--text-xs);
-  line-height: 14px;
-  color: var(--warn-ink);
-  padding: 1px 6px 6px;
 }
 
 /* Sessions hang under the workspace's name: their icons start where it does. */
@@ -1035,10 +881,6 @@ defineExpose({ revealSession });
   }
   .workspace-session-list {
     margin-left: 16px;
-  }
-  .workspace-more-panel button {
-    min-height: 44px;
-    font-size: var(--text-sm);
   }
 }
 @media (prefers-reduced-motion: reduce) {

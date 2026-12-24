@@ -8,9 +8,11 @@ import { PROVIDER_KINDS } from "./clients";
 import { filterSessionList, isEphemeralSession, isSessionArchived } from "./session-list";
 import type { SessionArchiveFilter, SessionEphemeralFilter } from "./session-list";
 import { invertSelection, selectRange } from "./session-selection";
-import { ticketMarks } from "./orchestrator";
+import { isBrain, ticketMarks } from "./orchestrator";
 import PageShell from "./PageShell.vue";
-import ContextMenu from "./ContextMenu.vue";
+import RowMore from "./RowMore.vue";
+import SessionRunInfo from "./SessionRunInfo.vue";
+import { sessionMenu } from "./session-menu";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { useI18n } from "../i18n";
@@ -153,20 +155,32 @@ function bulkDelete() {
   }
 }
 
-const menu = ref<{ session: Session; x: number; y: number; confirmDelete?: boolean }>();
-function openMenu(session: Session, event: MouseEvent) {
-  const target = (event.currentTarget as HTMLElement).getBoundingClientRect();
-  menu.value =
-    event.type === "contextmenu"
-      ? { session, x: event.clientX, y: event.clientY }
-      : { session, x: target.right - 200, y: target.bottom + 4 };
+const mores = new Map<string, InstanceType<typeof RowMore>>();
+function recordMore(id: string, more: unknown) {
+  if (more) mores.set(id, more as InstanceType<typeof RowMore>);
+  else mores.delete(id);
 }
-/** Close the menu, then act on the session it was opened for. */
-function act(run: (session: Session) => void) {
-  const current = menu.value;
-  menu.value = undefined;
-  if (current) run(current.session);
-}
+const menuItems = (session: Session) =>
+  sessionMenu(
+    session,
+    {
+      open: () => emit("openSession", session),
+      info: () => (infoId.value = session.id),
+      rename: () => emit("renameRequest", session.id),
+      environment: () => emit("sessionEnvironment", session.id),
+      keep: () => emit("keepSession", session),
+      archive: archived => emit("archiveSession", session, archived),
+      remove: () => emit("deleteSessions", [session]),
+      brain: isBrain(session.id),
+      archiveSupported: props.archiveSupported,
+      archiveBusy: props.archiveBusyIds.includes(session.id),
+      keepBusy: props.keepBusyIds.includes(session.id),
+      deleteBusy: props.deleteBusyIds.includes(session.id),
+    },
+    t,
+  );
+const infoId = ref<string>();
+const infoSession = computed(() => props.sessions.find(session => session.id === infoId.value));
 /**
  * The list's keys, on a session's title: ↑ ↓ Home End move, Shift+↑ ↓ select
  * a range, Space ticks it, Enter opens it, F2 renames, Delete (⌘⌫ on a Mac)
@@ -199,8 +213,8 @@ function rowKeydown(event: KeyboardEvent, session: Session) {
   if (!isRemove(event)) return;
   event.preventDefault();
   if (isSessionArchived(session) || isEphemeralSession(session)) {
-    const box = own.getBoundingClientRect();
-    menu.value = { session, x: box.left + 24, y: box.bottom + 4, confirmDelete: true };
+    if (isBrain(session.id)) emit("deleteSessions", [session]);
+    else if (!busy(session.id)) mores.get(session.id)?.ask("delete");
     return;
   }
   if (props.archiveSupported && !busy(session.id)) emit("archiveSession", session, true);
@@ -357,7 +371,7 @@ function relative(at?: string | null) {
               busy: busy(entry.session.id),
             },
           ]"
-          @contextmenu.prevent="openMenu(entry.session, $event)"
+          data-menu-row
         >
           <span role="cell"
             ><input
@@ -370,6 +384,7 @@ function relative(at?: string | null) {
             role="cell"
             type="button"
             class="sessions-title"
+            data-menu-focus
             @click="emit('openSession', entry.session)"
             @keydown="rowKeydown($event, entry.session)"
           >
@@ -401,14 +416,14 @@ function relative(at?: string | null) {
           >
           <span role="cell" class="sessions-muted">{{ relative(entry.session.updated_at) }}</span>
           <span role="cell"
-            ><button
-              type="button"
+            ><RowMore
+              :ref="more => recordMore(entry.session.id, more)"
               class="icon-button"
-              :aria-label="t('Actions for {session}', { session: entry.session.title })"
-              @click="openMenu(entry.session, $event)"
-            >
-              <Icon name="more" :size="16" /></button
-          ></span>
+              :items="() => menuItems(entry.session)"
+              :label="entry.session.title"
+              :button-label="t('Session actions for {session}', { session: entry.session.title })"
+              :size="16"
+          /></span>
         </div>
         <p v-if="!filtered.length" class="sessions-empty" role="status">
           {{
@@ -423,48 +438,9 @@ function relative(at?: string | null) {
         </p>
       </div>
 
-      <ContextMenu
-        v-if="menu"
-        :x="menu.x"
-        :y="menu.y"
-        :label="t('Actions for {session}', { session: menu.session.title })"
-        @close="menu = undefined"
-      >
-        <button role="menuitem" @click="act(session => emit('openSession', session))">
-          <Icon name="layout" :size="14" />{{ t("Open") }}
-        </button>
-        <button role="menuitem" @click="act(session => emit('renameRequest', session.id))">
-          <Icon name="edit" :size="14" />{{ t("Rename") }}
-        </button>
-        <button role="menuitem" @click="act(session => emit('sessionEnvironment', session.id))">
-          <Icon name="settings" :size="14" />{{ t("Session environment") }}
-        </button>
-        <button
-          v-if="isEphemeralSession(menu.session)"
-          role="menuitem"
-          @click="act(session => emit('keepSession', session))"
-        >
-          <Icon name="save" :size="14" />{{ t("Keep this session") }}
-        </button>
-        <hr />
-        <button
-          v-if="archiveSupported"
-          role="menuitem"
-          @click="act(session => emit('archiveSession', session, !isSessionArchived(session)))"
-        >
-          <Icon :name="isSessionArchived(menu.session) ? 'restore' : 'archive'" :size="14" />{{
-            t(isSessionArchived(menu.session) ? "Restore" : "Archive")
-          }}
-        </button>
-        <template v-if="isSessionArchived(menu.session) || isEphemeralSession(menu.session)">
-          <button v-if="!menu.confirmDelete" role="menuitem" class="danger-text" @click="menu.confirmDelete = true">
-            <Icon name="close" :size="14" />{{ t("Delete") }}
-          </button>
-          <button v-else role="menuitem" class="danger-text" @click="act(session => emit('deleteSessions', [session]))">
-            <Icon name="close" :size="14" />{{ t("Delete permanently") }}
-          </button>
-        </template>
-      </ContextMenu>
+      <Teleport to="body"
+        ><SessionRunInfo v-if="infoSession" :session="infoSession" @close="infoId = undefined"
+      /></Teleport>
     </div>
   </PageShell>
 </template>
@@ -586,7 +562,8 @@ function relative(at?: string | null) {
   color: var(--muted);
   background: var(--sunken);
 }
-.sessions-row:not(.head):hover {
+.sessions-row:not(.head):hover,
+.sessions-row[data-menu-open] {
   background: var(--sunken);
 }
 .sessions-row.checked {

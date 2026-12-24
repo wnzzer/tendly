@@ -1246,6 +1246,7 @@ const ROW = {
   endReview: { id: "end_review", label: "End review" },
   interrupt: { id: "interrupt", label: "Interrupt", danger: true },
   cancel: { id: "cancel", label: "Cancel ticket", danger: true },
+  cancelRequirement: { id: "cancel", label: "Cancel requirement", danger: true },
 } as const satisfies Record<string, RowAction>;
 
 /** The main actions a list row keeps out as a pill: those that are the person's to do. */
@@ -1338,6 +1339,16 @@ export function swapDestinations(
 /** A plan waiting for approval or a requirement under way can still be dropped; a finished one cannot. */
 export const requirementCancellable = (requirement: Pick<Requirement, "status">) =>
   requirement.status === "draft" || requirement.status === "active";
+
+/** What a requirement's row and its page offer besides opening it. */
+export function requirementRowActions(requirement: Requirement): RowActions {
+  return {
+    menu: [
+      ...(requirement.status === "active" && hasAutoChecks(requirement.acceptance) ? [ROW.recheck] : []),
+      ...(requirementCancellable(requirement) ? [ROW.cancelRequirement] : []),
+    ],
+  };
+}
 
 /**
  * The endpoint a move opens on, so the person sees where it will go: the

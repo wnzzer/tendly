@@ -8,7 +8,8 @@ import { providerLabel } from "./api";
 import { isEphemeralSession, isSessionArchived } from "./session-list";
 import { workspaceSessionPane } from "./workspace-groups";
 import Icon from "./Icon.vue";
-import SessionCommonActions from "./SessionCommonActions.vue";
+import RowMore from "./RowMore.vue";
+import { sessionMenu } from "./session-menu";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { isBrain, ticketMarks } from "./orchestrator";
@@ -48,13 +49,27 @@ const emit = defineEmits<{
   keep: [session: Session];
 }>();
 const { t } = useI18n();
-const menuOpen = ref(false);
 const showInfo = ref(false);
-const menuButton = ref<HTMLButtonElement>();
-const confirmDelete = ref(false);
-/** Deleting is offered only where the server allows it: a temporary session,
- * or a permanent one already archived out of its workspace list. */
-const deletable = computed(() => isEphemeralSession(props.session) || isSessionArchived(props.session));
+const more = ref<InstanceType<typeof RowMore>>();
+const menuItems = () =>
+  sessionMenu(
+    props.session,
+    {
+      open: () => emit("open", props.session),
+      info: () => (showInfo.value = true),
+      rename: beginRename,
+      environment: () => emit("environment", props.session.id),
+      keep: () => emit("keep", props.session),
+      archive: archiveSession,
+      remove: () => emit("delete", props.session),
+      brain: isBrain(props.session.id),
+      archiveSupported: props.archiveSupported,
+      archiveBusy: props.archiveBusy,
+      keepBusy: props.keepBusy,
+      deleteBusy: props.deleteBusy,
+    },
+    t,
+  );
 /** The ticket this session works for: the key, and for a reviewer or verifier its part, so it is not taken for the worker. */
 const ticketMark = computed(() => {
   const mark = ticketMarks.value.get(props.session.id);
@@ -110,63 +125,9 @@ function dragSession(event: DragEvent) {
   event.dataTransfer?.setData("application/tendly-pane", JSON.stringify(workspaceSessionPane(props.session)));
   if (event.dataTransfer) event.dataTransfer.effectAllowed = "copyMove";
 }
-function toggleMenu() {
-  menuOpen.value = !menuOpen.value;
-  confirmDelete.value = false;
-}
-/** Right-clicking a row opens the same menu its ··· button does, so the two
- * cannot drift into offering different actions. */
-async function openMenuFromPointer(event: MouseEvent) {
-  if (renaming.value) return;
-  event.preventDefault();
-  menuOpen.value = true;
-  confirmDelete.value = false;
-  // A right-click does not move focus, and this menu is dismissed by focus
-  // leaving it. Focusing the button it belongs to restores that.
-  await nextTick();
-  menuButton.value?.focus();
-}
-async function closeMenu(restoreFocus = false) {
-  menuOpen.value = false;
-  if (restoreFocus) {
-    await nextTick();
-    menuButton.value?.focus();
-  }
-}
-function escapeMenu(event: KeyboardEvent) {
-  if (event.key !== "Escape" || !menuOpen.value || isComposingKey(event)) return;
-  event.preventDefault();
-  event.stopPropagation();
-  void closeMenu(true);
-}
-function leaveMenu(event: FocusEvent) {
-  const menu = event.currentTarget;
-  if (event.relatedTarget instanceof Node && menu instanceof Node && menu.contains(event.relatedTarget)) return;
-  // A focused button the menu replaces (Delete… by its confirmation) loses
-  // focus to nothing; the menu has not been left, so look again once settled.
-  if (!event.relatedTarget) {
-    requestAnimationFrame(() => {
-      if (!(menu instanceof Node && menu.contains(document.activeElement))) menuOpen.value = false;
-    });
-    return;
-  }
-  menuOpen.value = false;
-}
-/** Asking first; the question takes the focus the Delete… button had. */
-async function askDelete() {
-  confirmDelete.value = true;
-  await nextTick();
-  document
-    .querySelector<HTMLElement>(
-      `[data-sidebar-session-id="${CSS.escape(props.session.id)}"] .session-delete-confirm + .session-delete-action`,
-    )
-    ?.focus();
-}
 function archiveSession() {
   if (!props.archiveSupported || props.archiveBusy) return;
   emit("archive", props.session, !isSessionArchived(props.session));
-  // The row leaves the list, its menu button with it: focus is the list's to move on, not this row's to keep.
-  void closeMenu();
 }
 /**
  * Archiving, one gesture away. On a pointer it is a button beside ···; on a
@@ -283,34 +244,18 @@ function rowKeydown(event: KeyboardEvent) {
   }
   if (!isRemove(event)) return;
   event.preventDefault();
-  if (deletable.value && isSessionArchived(props.session)) {
-    menuOpen.value = true;
-    confirmDelete.value = true;
+  if (isSessionArchived(props.session)) {
+    if (isBrain(props.session.id)) emit("delete", props.session);
+    else if (!props.deleteBusy) more.value?.ask("delete");
     return;
   }
-  if (!props.archiveSupported || props.archiveBusy || isSessionArchived(props.session)) return;
+  if (!props.archiveSupported || props.archiveBusy) return;
   // The row leaves the list, so the next one takes the focus.
   (rows[index + 1] ?? rows[index - 1])?.focus();
   archiveFromRow();
 }
-function deleteSession() {
-  if (!deletable.value || props.deleteBusy) return;
-  emit("delete", props.session);
-  confirmDelete.value = false;
-  void closeMenu(true);
-}
-function environment() {
-  emit("environment", props.session.id);
-  void closeMenu(true);
-}
-function keepSession() {
-  if (!isEphemeralSession(props.session) || props.keepBusy) return;
-  emit("keep", props.session);
-  void closeMenu(true);
-}
 function beginRename() {
   titleDraft.value = props.session.title;
-  menuOpen.value = false;
   renaming.value = true;
   void nextTick(() => {
     renameInput.value?.focus();
@@ -347,9 +292,7 @@ function submitRename() {
       reviewer: ticketMark?.role === 'reviewer',
     }"
     :data-sidebar-session-id="session.id"
-    @contextmenu="openMenuFromPointer"
-    @keydown="escapeMenu"
-    @focusout="leaveMenu"
+    data-menu-row
   >
     <button
       v-if="archiveSupported"
@@ -384,6 +327,7 @@ function submitRename() {
         ref="rowButton"
         class="workspace-session"
         data-sidebar-row-focus
+        data-menu-focus
         :class="{ active: selected }"
         @keydown="rowKeydown"
         :aria-current="selected ? 'true' : undefined"
@@ -442,17 +386,13 @@ function submitRename() {
         >
           <Icon :name="isSessionArchived(session) ? 'restore' : 'archive'" :size="14" />
         </button>
-        <button
-          ref="menuButton"
+        <RowMore
+          ref="more"
           class="icon-button session-more-button"
-          :class="{ selected: menuOpen }"
-          :aria-label="t('Session actions for {session}', { session: session.title })"
-          :aria-expanded="menuOpen"
-          :title="t('Session actions')"
-          @click="toggleMenu"
-        >
-          <Icon name="more" :size="15" />
-        </button>
+          :items="menuItems"
+          :label="session.title"
+          :button-label="t('Session actions for {session}', { session: session.title })"
+        />
       </div>
     </div>
     <form
@@ -475,63 +415,6 @@ function submitRename() {
         <Icon name="close" :size="12" />
       </button>
     </form>
-    <div v-else-if="menuOpen" class="sidebar-session-menu" role="menu" :aria-label="t('Session actions')">
-      <SessionCommonActions
-        :session="session"
-        :keep-busy="keepBusy"
-        :close-menu="() => closeMenu(true)"
-        @rename="beginRename"
-        @environment="environment"
-        @keep="keepSession"
-        @info="showInfo = true"
-      />
-      <hr />
-      <button
-        class="session-archive-action"
-        role="menuitem"
-        :disabled="!archiveSupported || archiveBusy"
-        :aria-busy="archiveBusy"
-        :title="
-          !archiveSupported
-            ? t('Upgrade the backend to archive sessions.')
-            : t(
-                isSessionArchived(session)
-                  ? 'Restore this session to its workspace list.'
-                  : 'Archive hides this session from workspace lists without stopping it.',
-              )
-        "
-        @click="archiveSession"
-      >
-        <Icon :name="isSessionArchived(session) ? 'restore' : 'archive'" :size="13" />{{
-          t(archiveBusy ? "Saving…" : isSessionArchived(session) ? "Restore session" : "Archive session")
-        }}
-      </button>
-      <small v-if="!archiveSupported">{{ t("Upgrade the backend to archive sessions.") }}</small>
-      <template v-if="deletable">
-        <template v-if="confirmDelete">
-          <p class="session-delete-confirm">
-            {{
-              t("Delete {session}? Its record and conversation are removed and cannot be restored.", {
-                session: session.title,
-              })
-            }}
-          </p>
-          <button
-            class="session-delete-action"
-            role="menuitem"
-            :disabled="deleteBusy"
-            :aria-busy="deleteBusy"
-            @click="deleteSession"
-          >
-            <Icon name="close" :size="13" />{{ t(deleteBusy ? "Deleting…" : "Delete permanently") }}
-          </button>
-          <button role="menuitem" @click="confirmDelete = false">{{ t("Cancel") }}</button>
-        </template>
-        <button v-else class="session-delete-action" role="menuitem" :disabled="deleteBusy" @click="askDelete">
-          <Icon name="close" :size="13" />{{ t("Delete session…") }}
-        </button>
-      </template>
-    </div>
     <Teleport to="body"><SessionRunInfo v-if="showInfo" :session="session" @close="showInfo = false" /></Teleport>
   </li>
 </template>
@@ -548,7 +431,8 @@ function submitRename() {
   border-radius: var(--radius-sm);
 }
 .sidebar-session-row:hover,
-.sidebar-session-row:focus-within {
+.sidebar-session-row:focus-within,
+.sidebar-session-row[data-menu-open] {
   --row-bg: var(--fill);
   --row-fade: var(--fill);
 }
@@ -649,7 +533,7 @@ function submitRename() {
 }
 .sidebar-session-row:hover .sidebar-session-actions,
 .sidebar-session-main:focus-within .sidebar-session-actions,
-.sidebar-session-actions:has(.selected) {
+.sidebar-session-row[data-menu-open] .sidebar-session-actions {
   opacity: 1;
   pointer-events: auto;
 }
@@ -692,41 +576,9 @@ function submitRename() {
 .sidebar-session-row.checked > .sidebar-session-main > .workspace-session {
   background: var(--accent-soft);
 }
-.session-more-button.selected {
+.session-more-button[aria-expanded="true"] {
   color: var(--ink);
   background: var(--fill-hover);
-}
-.sidebar-session-menu {
-  margin: 0 2px 6px 27px;
-  padding: 4px;
-  border: 1px solid var(--fill-hover);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-}
-.sidebar-session-menu > button {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  border: 0;
-  border-radius: var(--radius-xs);
-  background: none;
-  padding: 6px 5px;
-  text-align: left;
-  font-size: var(--text-xs);
-  line-height: 15px;
-  color: var(--ink-soft);
-}
-.sidebar-session-menu > button > svg {
-  flex: none;
-}
-.sidebar-session-menu > button:hover:not(:disabled) {
-  background: var(--fill);
-  color: var(--ink);
-}
-.sidebar-session-menu > button:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
 }
 .session-ticket-mark {
   flex: none;
@@ -766,48 +618,6 @@ function submitRename() {
   flex: none;
   color: var(--faint);
   font-size: var(--text-xs);
-}
-.session-keep-action > svg {
-  color: var(--violet);
-}
-.session-environment-action > svg {
-  color: var(--info);
-}
-.session-archive-action > svg {
-  color: var(--muted);
-}
-.archived .session-archive-action > svg {
-  color: var(--ok-ink);
-}
-.sidebar-session-menu > hr {
-  border: 0;
-  border-top: 1px solid var(--fill);
-  margin: 3px 4px;
-}
-.session-delete-action {
-  color: var(--danger) !important;
-}
-.session-delete-action > svg {
-  color: var(--danger);
-}
-.session-delete-action:hover:not(:disabled) {
-  background: var(--danger-soft) !important;
-}
-.session-delete-confirm {
-  margin: 2px 5px 3px;
-  font-size: var(--text-xs);
-  line-height: 13px;
-  color: var(--danger-ink);
-}
-.sidebar-session-menu > small {
-  display: block;
-  padding: 2px 5px;
-  font-size: var(--text-xs);
-  line-height: 14px;
-  color: var(--muted);
-}
-.session-rename-action > svg {
-  color: var(--info);
 }
 .sidebar-session-rename {
   display: flex;
@@ -853,10 +663,6 @@ function submitRename() {
   .sidebar-session-actions > .icon-button {
     width: 34px;
     height: 44px;
-  }
-  .sidebar-session-menu > button {
-    min-height: 44px;
-    font-size: var(--text-sm);
   }
   .sidebar-session-rename {
     min-height: 44px;

@@ -315,12 +315,13 @@ test("a running temporary session counts as active, since it is a real running c
 
 test("the sidebar row marks a temporary session and only then offers to keep it", async () => {
   const kept = [];
+  let menu;
   async function render(fixture) {
     const component = {
       ...SidebarSessionRow,
       setup(props, context) {
         const state = SidebarSessionRow.setup(props, context);
-        state.menuOpen.value = true;
+        menu = state.menuItems().filter(Boolean);
         return state;
       },
     };
@@ -330,11 +331,10 @@ test("the sidebar row marks a temporary session and only then offers to keep it"
   }
   const temporary = await render(scratch);
   assert.match(temporary, /session-temporary-badge/);
-  assert.match(temporary, /session-keep-action/);
-  assert.match(temporary, /Keep this session/);
+  assert.equal(menu.find(item => item.id === "keep").label, "Keep this session");
   const permanent = await render(keeper);
   assert.doesNotMatch(permanent, /session-temporary-badge/);
-  assert.doesNotMatch(permanent, /session-keep-action/);
+  assert.ok(!menu.some(item => item.id === "keep"));
   assert.deepEqual(kept, [], "rendering alone never promotes anything");
 });
 

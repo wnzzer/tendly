@@ -2,22 +2,29 @@
 /**
  * The right end of a ticket row, in the drawer, on the requirement's page and
  * in the waiting list alike: [badge] [main action] [⋯]. The badge slot is for
- * the run's activity; the main action follows the ticket's state; the menu
- * holds the few others, cancelling last.
+ * the run's activity; the main action follows the ticket's state; the menu,
+ * which a right-click on the row opens too, holds them all, cancelling last.
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed } from "vue";
 import Icon from "./Icon.vue";
 import { isPillAction, type RowAction, type RowActionId, type RowActions } from "./orchestrator";
 import { useI18n } from "../i18n";
-import { isComposingKey } from "./ime";
+import RowMore from "./RowMore.vue";
+import type { MaybeEntry, MenuItem } from "./row-menu";
 
 const props = defineProps<{
   ticketKey: string;
+  /** What it is called: with it the menu also opens the thing's own page (`details`). */
+  title?: string;
+  /** Its name to copy, on its own page. */
+  copy?: string;
+  /** Of a requirement, whose `ticketKey` is its title. */
+  requirement?: boolean;
   actions: RowActions;
   disabled?: boolean;
   /**
    * A list row: only what the person must do (answer, accept, see a failure) stays out, as a
-   * small pill; any other main action joins the top of the menu, since the row
+   * small pill; any other main action is in the menu alone, since the row
    * itself opens the ticket.
    */
   quiet?: boolean;
@@ -31,12 +38,8 @@ const props = defineProps<{
   /** What is on its way for this ticket ("Accepting…"), said in place of its action. */
   pending?: string;
 }>();
-const emit = defineEmits<{ act: [id: RowActionId] }>();
+const emit = defineEmits<{ act: [id: RowActionId]; details: [] }>();
 const { t } = useI18n();
-const root = ref<HTMLElement>();
-const toggle = ref<HTMLButtonElement>();
-const menu = ref<HTMLElement>();
-const opened = ref(false);
 const PILL: Partial<Record<RowActionId, string>> = {
   answer: "edit",
   accept: "check",
@@ -53,64 +56,66 @@ const pill = computed(() => {
 });
 const pillIcon = computed(() => (pill.value === APPROVAL ? "shield" : PILL[pill.value?.id ?? "open"]));
 const main = computed(() => (props.quiet ? undefined : props.actions.primary));
-const menuActions = computed(() => {
-  const primary = props.actions.primary;
-  const shown = pill.value?.id;
-  const menu = props.actions.menu.filter(action => !props.quiet || action.id !== shown);
-  if (!props.quiet || !primary || primary.id === shown) return menu;
-  return [primary, ...menu.filter(action => action.id !== primary.id)];
+const ICON: Record<RowActionId, string> = {
+  retry: "play",
+  restart: "refresh",
+  swap: "sync",
+  executor: "account",
+  open: "layout",
+  message: "edit",
+  answer: "edit",
+  accept: "check",
+  conditions: "info",
+  force: "shield",
+  recheck: "refresh",
+  adopt: "file",
+  settle: "check",
+  end_review: "stop",
+  interrupt: "stop",
+  mention: "ticket",
+  cancel: "close",
+};
+/** These only show something, so they work while an action on the ticket is under way. */
+const SHOWS: readonly RowActionId[] = ["open", "conditions", "mention"];
+const item = (action: RowAction): MenuItem => ({
+  id: action.id,
+  label: t(action.label),
+  icon: ICON[action.id],
+  danger: action.danger,
+  writes: !SHOWS.includes(action.id),
+  run: () => emit("act", action.id),
 });
-const place = ref<Record<string, string>>({});
-
-/** Fixed, so the drawer's scrolling area never clips it; it opens upward near the bottom edge. */
-function position() {
-  const anchor = toggle.value?.getBoundingClientRect();
-  if (!anchor) return;
-  const up = anchor.bottom > window.innerHeight * 0.6;
-  place.value = {
-    right: `${Math.max(8, window.innerWidth - anchor.right)}px`,
-    ...(up ? { bottom: `${window.innerHeight - anchor.top + 4}px` } : { top: `${anchor.bottom + 4}px` }),
-  };
+/** Its page, the state's main action and its session; then copying; then the rest, what stops it last. */
+function menuItems(): MaybeEntry[] {
+  const { primary, menu } = props.actions;
+  const actions = [...(primary ? [primary] : []), ...menu.filter(action => action.id !== primary?.id)];
+  const first = (action: RowAction) => !action.danger && (action === primary || action.id === "open");
+  return [
+    props.title !== undefined && {
+      id: "details",
+      label: t(props.requirement ? "Open requirement" : "Open ticket"),
+      icon: props.requirement ? "info" : "ticket",
+      run: () => emit("details"),
+    },
+    ...actions.filter(first).map(item),
+    !!props.title &&
+      !props.requirement && { id: "copy-key", label: t("Copy ticket key"), icon: "clipboard", copy: props.ticketKey },
+    !!(props.title ?? props.copy) && {
+      id: "copy-title",
+      label: t("Copy title"),
+      icon: "clipboard",
+      copy: props.title ?? props.copy,
+    },
+    ...actions.filter(action => !action.danger && !first(action)).map(item),
+    "-",
+    ...actions.filter(action => action.danger).map(item),
+  ];
 }
-async function show() {
-  opened.value = !opened.value;
-  if (!opened.value) return;
-  position();
-  await nextTick();
-  menu.value?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
-}
-function close(event: Event) {
-  if (!opened.value) return;
-  if (event instanceof KeyboardEvent) {
-    if (event.key !== "Escape" || isComposingKey(event)) return;
-    // Closes the menu only: a dialog around it keeps its own Escape for the next press.
-    event.preventDefault();
-    event.stopPropagation();
-    opened.value = false;
-    toggle.value?.focus();
-  } else if (!root.value?.contains(event.target as Node)) opened.value = false;
-}
-watch(opened, on => {
-  const method = on ? "addEventListener" : "removeEventListener";
-  document[method]("pointerdown", close, true);
-  document[method]("keydown", close, true);
-  window[method]("scroll", position, true);
-  window[method]("resize", position);
-});
-onBeforeUnmount(() => {
-  document.removeEventListener("pointerdown", close, true);
-  document.removeEventListener("keydown", close, true);
-  window.removeEventListener("scroll", position, true);
-  window.removeEventListener("resize", position);
-});
-function run(action: RowAction) {
-  opened.value = false;
-  emit("act", action.id);
-}
+const hasMenu = computed(() => !!(props.title ?? props.copy) || !!props.actions.primary || !!props.actions.menu.length);
 </script>
 
 <template>
-  <span ref="root" :class="['tr-end', { quiet }]" @click.stop>
+  <span :class="['tr-end', { quiet }]" @click.stop>
     <slot name="badge" />
     <span v-if="pending" class="tr-pending" role="status">{{ t(pending) }}</span>
     <button
@@ -134,34 +139,15 @@ function run(action: RowAction) {
     >
       <Icon v-if="pill.id !== 'conditions'" :name="pillIcon!" :size="12" />{{ t(pill.label) }}
     </button>
-    <span v-if="menuActions.length" class="tr-more">
-      <button
-        ref="toggle"
-        type="button"
-        class="tr-more-btn"
-        aria-haspopup="menu"
-        :aria-expanded="opened"
-        :aria-label="t('More actions for {key}', { key: ticketKey })"
-        :title="t('More actions')"
-        @click="show"
-      >
-        <Icon name="more" :size="14" />
-      </button>
-      <div v-if="opened" ref="menu" class="tr-menu" role="menu" :style="place">
-        <button
-          v-for="action in menuActions"
-          :key="action.id"
-          type="button"
-          role="menuitem"
-          :class="{ danger: action.danger }"
-          :data-action="action.id"
-          :disabled="disabled"
-          @click="run(action)"
-        >
-          {{ t(action.label) }}
-        </button>
-      </div>
-    </span>
+    <RowMore
+      v-if="hasMenu"
+      class="tr-more-btn"
+      :items="menuItems"
+      :label="title && !requirement ? `${ticketKey} ${title}` : ticketKey"
+      :button-label="t('More actions for {key}', { key: ticketKey })"
+      :busy="disabled"
+      :size="14"
+    />
   </span>
 </template>
 
@@ -252,10 +238,6 @@ function run(action: RowAction) {
   opacity: 0.5;
   cursor: default;
 }
-.tr-more {
-  position: relative;
-  display: inline-flex;
-}
 .tr-more-btn {
   display: inline-grid;
   place-items: center;
@@ -272,42 +254,6 @@ function run(action: RowAction) {
   background: var(--fill);
   color: var(--ink);
 }
-.tr-menu {
-  position: fixed;
-  z-index: 40;
-  display: grid;
-  min-width: 190px;
-  padding: var(--space-1);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-}
-.tr-menu > button {
-  display: flex;
-  align-items: center;
-  min-height: 34px;
-  padding: 0 var(--space-3);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  font-size: var(--text-sm);
-  text-align: left;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.tr-menu > button:hover:not(:disabled),
-.tr-menu > button:focus-visible {
-  background: var(--fill);
-}
-.tr-menu > button.danger {
-  color: var(--danger-ink);
-}
-.tr-menu > button:disabled {
-  color: var(--faint);
-  cursor: default;
-}
 @media (pointer: coarse), (max-width: 600px) {
   .tr-main {
     min-height: 34px;
@@ -319,9 +265,6 @@ function run(action: RowAction) {
   .tr-more-btn {
     width: 34px;
     height: 34px;
-  }
-  .tr-menu > button {
-    min-height: 40px;
   }
 }
 </style>

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isMenuKey, keepsSystemMenu, menuEntries, openAt } from "./git-menu.ts";
+import { isMenuKey, keepsSystemMenu, menuEntries, openAt } from "./row-menu.ts";
 
 const item = label => ({ label, icon: "git", run() {} });
 const labels = entries => entries.map(entry => entry.label ?? entry.heading ?? entry);
