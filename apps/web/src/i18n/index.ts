@@ -3607,6 +3607,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "until switched on": "直到手动启用",
   "{profile} is enabled.": "{profile} 已启用。",
   "{profile} is disabled.": "{profile} 已停用。",
+  "Could not switch {profile}: {reason}": "无法切换 {profile}：{reason}",
   "Every endpoint: {tokens} tokens": "所有端点：{tokens} token",
   "tokens, for this model on this endpoint": "token 数，只对这个端点上的这个模型生效",
   "Context windows": "上下文窗口",

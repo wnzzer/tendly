@@ -446,8 +446,7 @@ watch(
 async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason: string; until: string }) {
   if (toggling.value) return false;
   toggling.value = true;
-  error.value = "";
-  const shown = editing.value;
+  if (editing.value === p.id) error.value = "";
   try {
     const saved = await request<EndpointProfile>(
       `/endpoint-profiles/${encodeURIComponent(p.id)}/enabled`,
@@ -467,9 +466,12 @@ async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason
     emit("changed", saved);
     return true;
   } catch (cause) {
-    // The form may show another endpoint by now; the toast says it either way.
-    if (editing.value === shown) error.value = errorMessage(cause);
-    showToast(errorMessage(cause), { tone: "error" });
+    // The list switches any endpoint, and the form may show another by now:
+    // only this one's own form says it, elsewhere the toast names it.
+    const reason = errorMessage(cause),
+      own = editing.value === p.id;
+    if (own) error.value = reason;
+    showToast(own ? reason : t("Could not switch {profile}: {reason}", { profile: p.name, reason }), { tone: "error" });
     return false;
   } finally {
     toggling.value = false;

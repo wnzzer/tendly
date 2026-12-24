@@ -20,6 +20,8 @@
  * terminal keeps every key but Ctrl+B and its own find; a field keeps plain
  * typing, and only chords with mod leave it.
  */
+import { isComposingKey } from "./ime";
+
 export const isMac =
   typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
@@ -235,7 +237,9 @@ export function prefixCommand(key: string): { command: PrefixCommand; id: string
  * its keys are taken and anything else is typed as usual.
  */
 export function prefixKey(
-  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat" | "isComposing">,
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat" | "isComposing"> & {
+    keyCode?: number;
+  },
   active: boolean,
   repeating = false,
 ): string | undefined {
@@ -248,6 +252,9 @@ export function prefixKey(
     return hit?.command.repeat ? hit.id : "cancel-pass";
   }
   if (event.repeat) return active || prefix ? "ignore" : undefined;
+  // Only the prefix itself: with an input method on, the plain letter after it
+  // arrives as 229 too, and is still the command.
+  if (prefix && !active && isComposingKey(event)) return undefined;
   // Twice in a row sends Ctrl+B on; after a repeatable key it starts anew, as in tmux.
   if (prefix) return active && !repeating ? "pass" : "prefix";
   if (!active) return undefined;
@@ -296,12 +303,15 @@ export function formatChord(chord: Chord, mac = isMac): string {
   return mac ? parts.join("") : parts.join("+");
 }
 
+/** Never while an input method is composing: the text is not in the field yet,
+ * so a chord would act on what was there before. */
 export function matches(
-  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey"> & { code?: string },
+  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey"> &
+    Partial<Pick<KeyboardEvent, "code" | "isComposing" | "keyCode">>,
   chord: Chord,
   mac = isMac,
 ): boolean {
-  if (chord.prefix) return false;
+  if (chord.prefix || isComposingKey(event)) return false;
   const mod = mac ? event.metaKey : event.ctrlKey;
   if (mac ? event.ctrlKey : event.metaKey) return false;
   if (Boolean(chord.mod) !== mod || Boolean(chord.shift) !== event.shiftKey || Boolean(chord.alt) !== event.altKey)

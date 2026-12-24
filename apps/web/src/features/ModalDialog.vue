@@ -3,6 +3,7 @@ import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 import { initialDialogFocus, returnFocusToDialog } from "./dialog-focus";
+import { cancelConfirmBarIn } from "./confirm-bar";
 import { isComposingKey } from "./ime";
 const { t } = useI18n();
 /** `embedded` renders the content alone, for a dialog shown as one page inside
@@ -46,7 +47,7 @@ function onKey(event: KeyboardEvent) {
   if (event.key === "Escape" && props.closable && !isComposingKey(event)) {
     event.preventDefault();
     if (confirming.value) confirming.value = false;
-    else requestClose();
+    else if (!dialog.value || !cancelConfirmBarIn(dialog.value)) requestClose();
   }
   if (event.key !== "Tab") return;
   const targets = Array.from(

@@ -8,7 +8,9 @@ export function returnFocusToDialog(before?: HTMLElement | null): boolean {
   );
   const top = open[open.length - 1];
   if (!top) return false;
-  (before?.isConnected && top.contains(before) ? before : top).focus({ preventScroll: true });
+  if (before?.isConnected && top.contains(before)) before.focus({ preventScroll: true });
+  // Disabled or hidden since, it does not take the focus, and says nothing.
+  if (!before || document.activeElement !== before) top.focus({ preventScroll: true });
   return true;
 }
 

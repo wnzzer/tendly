@@ -9,7 +9,7 @@ import { createServer } from "vite";
 import { createRenderer, h, shallowReactive, ssrContextKey } from "vue";
 
 const realFetch = globalThis.fetch;
-let server, RemoteAccessPanel, ProfilesDialog, app;
+let server, RemoteAccessPanel, ProfilesDialog, toasts, app;
 before(async () => {
   server = await createServer({
     configFile: false,
@@ -21,6 +21,7 @@ before(async () => {
   });
   const load = async file => ({ ...(await server.ssrLoadModule(file)).default, render: () => null });
   RemoteAccessPanel = await load("/src/features/RemoteAccessPanel.vue");
+  ({ toasts } = await server.ssrLoadModule("/src/features/toasts.ts"));
   ProfilesDialog = await load("/src/features/ProfilesDialog.vue");
 });
 afterEach(() => app?.unmount());
@@ -132,4 +133,20 @@ test("an endpoint's refused switch is put back on its own box, never on the endp
   await done;
   assert.equal(gone.checked, false, "nothing is written to a box that is no longer A's");
   assert.equal(state.error, "", "B's form does not show A's refusal");
+
+  // A switched from the list with B's form open, then C and back to B before the refusal.
+  state.editing = "b";
+  state.error = "B's own trouble";
+  const listed = { checked: false, isConnected: true };
+  done = state.switchEnabled(a, listed);
+  await settled();
+  assert.equal(state.error, "B's own trouble", "A's switch does not clear what B's form says");
+  state.editing = "c";
+  state.error = "";
+  state.editing = "b";
+  held[2].done(json({ error: "refused" }, 409));
+  await done;
+  assert.equal(listed.checked, true, "the box in the list is A's own");
+  assert.equal(state.error, "", "B's form does not show A's refusal");
+  assert.match(toasts.at(-1).message, /\ba\b.*refused/, "the toast names A");
 });

@@ -35,6 +35,14 @@ function onKey(event: KeyboardEvent) {
   bar.querySelector<HTMLElement>("[data-cancel]")?.click();
 }
 
+/** For a dialog whose Esc came up from outside the bar, from a field with no use
+ * for it: the question in the dialog is cancelled before the dialog closes. */
+export function cancelConfirmBarIn(dialog: HTMLElement): boolean {
+  const bar = open.filter(shown => dialog.contains(shown)).pop();
+  bar?.querySelector<HTMLElement>("[data-cancel]")?.click();
+  return !!bar;
+}
+
 if (typeof window !== "undefined") {
   // Capture: ahead of the dialog or page the bar sits in.
   window.addEventListener("click", onClick, true);

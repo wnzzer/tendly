@@ -32,6 +32,18 @@ test("a chord means ⌘ on a Mac and Ctrl elsewhere, and is shown that way", () 
   assert.equal(formatChord(CHORDS.confirm, false), "Ctrl+Enter");
 });
 
+test("a chord pressed while an input method is composing is not one", () => {
+  for (const chord of [CHORDS.confirm, CHORDS.save, CHORDS.find, CHORDS.remove]) {
+    const press = more => matches({ ...key(chord.key, { ctrlKey: true }), ...more }, chord, false);
+    assert.equal(press({ isComposing: true, keyCode: 13 }), false);
+    assert.equal(press({ isComposing: false, keyCode: 229 }), false);
+    assert.equal(press({ isComposing: false, keyCode: 13 }), true);
+  }
+  assert.equal(prefixKey(key("b", { ctrlKey: true, keyCode: 229 }), false), undefined);
+  // An input method that is on, not composing, reports the letter after the prefix as 229.
+  assert.equal(prefixKey(key("z", { keyCode: 229 }), true), prefixCommand("z").id);
+});
+
 test("every shortcut is distinct", () => {
   const seen = new Set(SHORTCUTS.map(item => formatChord(item.chord, false)));
   assert.equal(seen.size, SHORTCUTS.length);

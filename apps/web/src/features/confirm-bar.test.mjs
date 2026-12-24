@@ -15,7 +15,7 @@ globalThis.document = {
   querySelector: () => menu,
   querySelectorAll: () => overlays,
 };
-const { vConfirmBar } = await import("./confirm-bar.ts");
+const { vConfirmBar, cancelConfirmBarIn } = await import("./confirm-bar.ts");
 
 function button() {
   const self = {
@@ -85,6 +85,20 @@ test("composing, a field elsewhere, a menu and a dialog over the bar keep their 
   assert.equal(shown.cancel.clicks, 1, "a bar inside the dialog answers before the dialog");
   overlays = [];
   vConfirmBar.unmounted(shown);
+});
+
+test("Esc from a field beside the bar is left to the field, then cancels the bar of that dialog only", () => {
+  const shown = bar();
+  vConfirmBar.mounted(shown);
+  const field = { closest: () => field };
+  assert.ok(!esc(field).defaultPrevented, "the field has it first");
+  assert.equal(shown.cancel.clicks, 0);
+  assert.equal(cancelConfirmBarIn({ contains: () => false }), false, "a bar elsewhere is not the dialog's");
+  assert.equal(shown.cancel.clicks, 0);
+  assert.equal(cancelConfirmBarIn({ contains: node => node === shown }), true);
+  assert.equal(shown.cancel.clicks, 1);
+  vConfirmBar.unmounted(shown);
+  assert.equal(cancelConfirmBarIn({ contains: () => true }), false, "no bar, the dialog closes");
 });
 
 test("every confirmation bar is an alertdialog with Cancel ahead of the action", () => {
