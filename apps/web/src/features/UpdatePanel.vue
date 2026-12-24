@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
 import CopyButton from "./CopyButton.vue";
 import UpdateReleaseNotes from "./UpdateReleaseNotes.vue";
 import { errorMessage, request } from "./api";
@@ -108,9 +109,15 @@ async function restart() {
             status?.latest ?? (stage === "manual" ? t("Not checked for this kind of install") : "—")
           }}</small></span
         >
-        <button type="button" class="small-button" :disabled="!!busy" @click="load(true)">
-          <Icon name="refresh" :size="14" />{{ t(busy === "checking" ? "Checking…" : "Check for updates") }}
-        </button>
+        <ActionButton
+          class="small-button"
+          :busy="busy === 'checking'"
+          :busy-label="t('Checking…')"
+          :disabled="!!busy"
+          @click="load(true)"
+        >
+          <Icon name="refresh" :size="14" />{{ t("Check for updates") }}
+        </ActionButton>
       </div>
 
       <div v-if="stage === 'current'" class="update-state" role="status">

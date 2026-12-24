@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import { useI18n } from "../i18n";
 import { errorMessage } from "./api";
+import ActionButton from "./ActionButton.vue";
 import ApprovalCommand from "./ApprovalCommand.vue";
 import {
   approvalChoices,
@@ -18,10 +19,13 @@ const props = defineProps<{ request: PermissionRequest; ticketKey?: string; comp
 const emit = defineEmits<{ decided: [] }>();
 const { t } = useI18n();
 const busy = ref(false);
+/** The answer on its way: its button shows so. */
+const deciding = ref<ApprovalDecision>();
 const error = ref("");
 async function decide(decision: ApprovalDecision) {
   if (busy.value) return;
   busy.value = true;
+  deciding.value = decision;
   error.value = "";
   try {
     await decidePermission(props.request, decision);
@@ -29,6 +33,7 @@ async function decide(decision: ApprovalDecision) {
   } catch (cause) {
     error.value = errorMessage(cause);
     busy.value = false;
+    deciding.value = undefined;
   }
 }
 </script>
@@ -49,17 +54,17 @@ async function decide(decision: ApprovalDecision) {
       </details>
     </div>
     <div class="permission-actions">
-      <button
+      <ActionButton
         v-for="decision in approvalChoices(request)"
         :key="decision"
-        type="button"
         class="permission-button"
         :class="{ allow: decision === 'accept' }"
+        :busy="deciding === decision"
         :disabled="busy"
         @click="decide(decision)"
       >
         {{ t(permissionLabel(decision)) }}
-      </button>
+      </ActionButton>
     </div>
     <p v-if="error" class="permission-error" role="alert">{{ error }}</p>
   </div>

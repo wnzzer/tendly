@@ -23,6 +23,10 @@ import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
+import Skeleton from "./Skeleton.vue";
+import StageBar from "./StageBar.vue";
+import { useFreshKeys } from "./fresh-keys";
 import AcceptanceCondition from "./AcceptanceCondition.vue";
 import TicketAcceptanceButton from "./TicketAcceptanceButton.vue";
 import TicketRowActions from "./TicketRowActions.vue";
@@ -203,6 +207,8 @@ function togglePause() {
   void act("pause", () => updateSchedulerSettings(current => ({ paused: !current.paused })));
 }
 const loadError = ref("");
+/** The super agent whose requirements have been asked for and answered: before that, an empty list says nothing. */
+const listedFor = ref<string>();
 const busy = ref("");
 const now = ref(Date.now());
 /** The requirement whose details (what is left, its conditions) the drawer shows; none until asked. */
@@ -256,6 +262,8 @@ const brainPermissions = computed(
 );
 const workspaceFilter = ref("");
 const allTickets = computed(() => views.value.flatMap(view => view.tickets));
+/** Tickets just added come in; the rows around them stand still. */
+const freshTickets = useFreshKeys(() => allTickets.value.map(ticket => ticket.id));
 const ticketWorkspaces = computed(() => [...new Set(allTickets.value.map(ticket => ticket.workspace_id))]);
 const workspaceName = (id: string) => props.workspaces.find(workspace => workspace.id === id)?.name ?? id;
 const workspaceLabel = (id: string) => (ticketWorkspaces.value.length > 1 ? workspaceName(id) : "");
@@ -318,6 +326,7 @@ async function refresh() {
     if (revision !== refreshRevision) return;
     loadError.value = errorMessage(error);
   }
+  listedFor.value = brain;
   // The whole pane reads the clock, so a poll that brought nothing new leaves it until it is due.
   if (clockDue(now.value, changed)) now.value = Date.now();
 }
@@ -396,6 +405,11 @@ const {
 const pendingLabel = (id: string) => {
   const kind = pending.value.get(id);
   return kind && PENDING_LABEL[kind];
+};
+/** The same, for a button that shows a spinner in place of its words. */
+const said = (id: string) => {
+  const label = pendingLabel(id);
+  return label && t(label);
 };
 const locked = (id: string) => !!busy.value || pending.value.has(id);
 /** For an action on several tickets at once: one of them on its way holds it back. */
@@ -1518,7 +1532,6 @@ function toggleCondition(
     void act(`check:requirement:${requirementId}:${index}`, () => checkRequirement(requirementId, index, checked));
   }
 }
-const barSegments = (view: RequirementView) => segments(view.progress).filter(segment => segment.stage !== "queued");
 
 // Every agent client can be the brain.
 const brainClients = AGENT_CLIENTS;
@@ -1628,9 +1641,15 @@ async function setUp() {
           @manage="emit('profiles')"
         />
       </div>
-      <button class="primary-button" :disabled="!setupEndpointValid || busy === 'setup'" @click="setUp">
+      <ActionButton
+        class="primary-button"
+        :busy="busy === 'setup'"
+        :busy-label="t('Starting…')"
+        :disabled="!setupEndpointValid"
+        @click="setUp"
+      >
         {{ t("Start the super agent") }}
-      </button>
+      </ActionButton>
       <p v-if="setupError" class="orch-error">{{ setupError }}</p>
     </div>
 
@@ -1988,14 +2007,16 @@ async function setUp() {
               >
                 <Icon name="info" :size="14" />
               </button>
-              <button
+              <ActionButton
                 v-else
                 class="small-button primary gh-approve"
+                :busy="pending.has(view.requirement.id)"
+                :busy-label="said(view.requirement.id)"
                 :disabled="locked(view.requirement.id)"
                 @click="approvePlan(view.requirement.id)"
               >
-                {{ t(pendingLabel(view.requirement.id) ?? "Approve start") }}
-              </button>
+                {{ t("Approve start") }}
+              </ActionButton>
               <TicketRowActions
                 class="gh-more-actions"
                 requirement
@@ -2007,13 +2028,12 @@ async function setUp() {
                 @act="id => performRequirement(view, id)"
               />
             </div>
-            <span v-if="view.requirement.status !== 'draft'" class="gh-line" aria-hidden="true"
-              ><i
-                v-for="segment in barSegments(view)"
-                :key="segment.stage"
-                :class="segment.stage"
-                :style="{ width: `${segment.share * 100}%` }"
-            /></span>
+            <StageBar
+              v-if="view.requirement.status !== 'draft'"
+              class="gh-line"
+              :segments="segments(view.progress)"
+              aria-hidden="true"
+            />
             <!-- A plan to approve shows its tickets, and who will run each can be changed first. -->
             <OrchestratorPlan
               v-if="view.requirement.status === 'draft' && !collapsed.has(view.requirement.id)"
@@ -2036,6 +2056,7 @@ async function setUp() {
                           !reviewInProgress(ticket)) ||
                         ticket.stage === 'cancelled',
                       picking: pickedTickets.length > 0,
+                      reveal: freshTickets.has(ticket.id),
                     },
                   ]"
                 >
@@ -2234,7 +2255,8 @@ async function setUp() {
               {{ t("Show more ({count} left)", { count: finished.hidden }) }}
             </button>
           </details>
-          <p v-if="!views.length" class="drawer-empty">
+          <Skeleton v-if="!views.length && listedFor !== brainSessionId" kind="rows" :count="4" />
+          <p v-else-if="!views.length" class="drawer-empty">
             {{ t("No requirements yet. Tell the super agent what you want done.") }}
           </p>
         </div>
@@ -2339,6 +2361,7 @@ async function setUp() {
       :destinations="destinations"
       :restarting="restartingTicket"
       :busy="locked(ticketDetail.id)"
+      :working="busy === `restart:${ticketDetail.id}` || busy === `executor:${ticketDetail.id}`"
       :error="ticketDetailError || actionErrors[ticketDetail.id] || loadError"
       :now="now"
       :checkout="checkoutOf(ticketDetail)"
@@ -2427,16 +2450,17 @@ async function setUp() {
           :pending="pendingLabel(ticketDetail.id)"
           @accept="handleAccept(ticketDetail)"
         />
-        <button
+        <ActionButton
           v-if="reviewEndable(ticketDetail)"
-          type="button"
           class="small-button primary"
+          :busy="pending.has(ticketDetail.id)"
+          :busy-label="said(ticketDetail.id)"
           :disabled="locked(ticketDetail.id)"
           :title="t('Stop the review still going on after delivery: no more retries or failure notices')"
           @click="handleSettle(ticketDetail)"
         >
-          {{ t(pendingLabel(ticketDetail.id) ?? "End review") }}
-        </button>
+          {{ t("End review") }}
+        </ActionButton>
       </template>
       <template #menu>
         <button
@@ -3570,26 +3594,15 @@ async function setUp() {
   font-size: var(--text-xs);
 }
 .gh-line {
-  display: flex;
+  --stage-delivered: var(--ok);
+  --stage-review: color-mix(in srgb, var(--ok) 45%, var(--line));
+  /* Under way is not done: a tint of the line, well short of the delivered green. */
+  --stage-running: color-mix(in srgb, var(--accent) 32%, var(--line));
+  display: block;
   height: 2px;
   margin: 0 var(--space-2) var(--space-1);
-  overflow: hidden;
   border-radius: var(--radius-full);
   background: var(--line);
-}
-.gh-line i {
-  display: block;
-  height: 100%;
-}
-.gh-line .delivered {
-  background: var(--ok);
-}
-.gh-line .review {
-  background: color-mix(in srgb, var(--ok) 45%, var(--line));
-}
-/* Under way is not done: a tint of the line, well short of the delivered green. */
-.gh-line .running {
-  background: color-mix(in srgb, var(--accent) 32%, var(--line));
 }
 .tr-line {
   align-items: center;

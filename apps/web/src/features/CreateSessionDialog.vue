@@ -19,6 +19,7 @@ import ModalDialog from "./ModalDialog.vue";
 import SessionDraftShell from "./SessionDraftShell.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import ModelPicker from "./ModelPicker.vue";
+import ActionButton from "./ActionButton.vue";
 import Icon from "./Icon.vue";
 import { offeredModels, resolveModel } from "./model-choices";
 import { DEFAULT_CLIENT, PROVIDER_KINDS, agentClient, clientLabel, nativeCatalogNote } from "./clients";
@@ -509,18 +510,17 @@ const dirty = computed(
       <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
       <div class="dialog-actions">
         <button type="button" class="secondary-button" :disabled="busy" @click="emit('close')">
-          {{ t("Cancel") }}</button><button
+          {{ t("Cancel") }}</button><ActionButton
+          type="submit"
           class="primary-button"
+          :busy="busy"
+          :busy-label="t('Creating…')"
           :disabled="
-            busy ||
-            !title.trim() ||
-            !validProfile ||
-            !validEnvironment ||
-            (place === 'isolated' && (!!branchTaken || !base))
+            !title.trim() || !validProfile || !validEnvironment || (place === 'isolated' && (!!branchTaken || !base))
           "
         >
-          {{ busy ? t("Creating…") : t("Create session") }}
-        </button>
+          {{ t("Create session") }}
+        </ActionButton>
       </div>
     </form>
     <WorktreeSetupDialog

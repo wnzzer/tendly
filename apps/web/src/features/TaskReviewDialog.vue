@@ -5,6 +5,7 @@ import { errorMessage, inCheckout, json, request, sessionPath, workspacePath } f
 import { taskActions, taskTotals } from "./isolated-task";
 import GitDiffLines from "./GitDiffLines.vue";
 import ModalDialog from "./ModalDialog.vue";
+import Skeleton from "./Skeleton.vue";
 import { useI18n } from "../i18n";
 const { t } = useI18n();
 /**
@@ -157,9 +158,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
             <div v-else-if="file.untracked" class="pane-empty">
               <p>{{ t("A new file, not committed yet.") }}</p>
             </div>
-            <div v-else-if="diffLoading" class="pane-empty">
-              <p>{{ t("Loading diff…") }}</p>
-            </div>
+            <Skeleton v-else-if="diffLoading" class="task-review-loading" :count="6" :label="t('Loading diff…')" />
             <div v-else-if="diffError" class="inline-error" role="alert">{{ diffError }}</div>
             <template v-else-if="diff"
               ><div v-if="diff.binary" class="inline-notice">

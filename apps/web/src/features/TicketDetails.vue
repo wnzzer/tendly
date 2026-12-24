@@ -12,6 +12,7 @@ import ChatModelChip from "./ChatModelChip.vue";
 import type { NativeModel } from "./chat-model";
 import { copyText } from "./clipboard";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
 import { REPORT_STATE_LABEL } from "./orchestrator-chat";
 import {
   acceptanceSummary,
@@ -48,6 +49,8 @@ const props = defineProps<{
   destinations: readonly EndpointProfile[];
   restarting: boolean;
   busy: boolean;
+  /** Its restart or its configuration is on its way: the button that sent it shows so. */
+  working?: boolean;
   error: string;
   now: number;
   /** Where its worker works: its worktree, else the workspace directory. */
@@ -422,24 +425,26 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           <template v-else>{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</template>
         </span>
         <span class="td-primary">
-          <button
+          <ActionButton
             v-if="configuring"
             type="submit"
             form="td-configuration"
             class="small-button primary"
+            :busy="working"
             :disabled="!profile || loading || staleModel || busy"
           >
             {{ t(restarting ? "Continue on another endpoint" : "Save") }}
-          </button>
-          <button
+          </ActionButton>
+          <ActionButton
             v-else-if="restartNowFirst"
-            type="button"
             class="small-button primary"
+            :busy="working"
+            :busy-label="t('Restarting…')"
             :disabled="busy"
             @click="emit('restartNow')"
           >
             {{ t("Restart") }}
-          </button>
+          </ActionButton>
           <button
             v-else-if="restartFirst"
             type="button"

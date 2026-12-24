@@ -14,6 +14,8 @@ import RowMore from "./RowMore.vue";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import { sessionMenu } from "./session-menu";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
+import Skeleton from "./Skeleton.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { useI18n } from "../i18n";
 
@@ -252,9 +254,9 @@ function relative(at?: string | null) {
     @back="emit('back')"
   >
     <template #actions
-      ><button class="secondary-button" :disabled="sessionsLoading" @click="emit('refreshSessions')">
+      ><ActionButton class="secondary-button" :busy="sessionsLoading" @click="emit('refreshSessions')">
         <Icon name="refresh" :size="14" />{{ t("Refresh") }}
-      </button></template
+      </ActionButton></template
     >
     <div class="sessions-page">
       <div class="sessions-toolbar">
@@ -425,16 +427,9 @@ function relative(at?: string | null) {
               :size="16"
           /></span>
         </div>
-        <p v-if="!filtered.length" class="sessions-empty" role="status">
-          {{
-            t(
-              sessionsLoading
-                ? "Loading sessions…"
-                : hasFilters
-                  ? "No session matches these filters."
-                  : "No sessions yet.",
-            )
-          }}
+        <Skeleton v-if="!sessions.length && sessionsLoading" kind="rows" :count="6" :label="t('Loading sessions…')" />
+        <p v-else-if="!filtered.length" class="sessions-empty" role="status">
+          {{ t(hasFilters ? "No session matches these filters." : "No sessions yet.") }}
         </p>
       </div>
 

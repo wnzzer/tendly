@@ -7,6 +7,7 @@
 import { computed, ref, watch } from "vue";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
 import { serverText } from "./server-text";
 import type { RestartStatus } from "./session-restart";
 
@@ -26,6 +27,18 @@ const menu = ref<HTMLDetailsElement>();
 watch(mode, () => {
   if (menu.value) menu.value.open = false;
 });
+/** Pressed here: `working` alone may be something else the conversation is doing. */
+const asked = ref(false);
+function restart() {
+  asked.value = true;
+  emit("restart", false);
+}
+watch(
+  () => props.working,
+  working => {
+    if (!working) asked.value = false;
+  },
+);
 function choose(immediate: boolean) {
   if (menu.value) menu.value.open = false;
   emit("restart", immediate);
@@ -44,16 +57,17 @@ function choose(immediate: boolean) {
         {{ t("Cancel restart") }}
       </button>
     </template>
-    <button
+    <ActionButton
       v-else-if="mode === 'idle'"
-      type="button"
       class="restart-button"
+      :busy="asked && working"
+      :busy-label="t('Restarting…')"
       :disabled="working"
       :title="t(hint)"
-      @click="emit('restart', false)"
+      @click="restart"
     >
       <Icon name="refresh" :size="14" />{{ t("Restart") }}
-    </button>
+    </ActionButton>
     <!-- Greyed but still pressable: a touch screen shows no tooltip, and the reason must be readable there. -->
     <details v-else ref="menu" class="restart-menu">
       <summary

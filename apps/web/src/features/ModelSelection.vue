@@ -26,6 +26,7 @@ import {
   type ModelProbeResult,
 } from "./model-probe";
 import Icon from "./Icon.vue";
+import ProgressBar from "./ProgressBar.vue";
 
 /**
  * Which of an endpoint's models a profile offers, and per model the advanced
@@ -351,21 +352,14 @@ watch(filters, entries => {
       </div>
     </header>
     <div v-show="unfolded" class="model-panel-body">
-      <div
+      <!-- Until the first answer nothing says how fast it goes. -->
+      <ProgressBar
         v-if="running"
         class="model-progress"
-        role="progressbar"
-        :aria-valuenow="progress.done"
-        :aria-valuemin="0"
-        :aria-valuemax="progress.total"
-        :aria-valuetext="t('Checking {done} of {total}…', { done: progress.done, total: progress.total })"
-        :aria-label="t('Checking models')"
-      >
-        <div
-          class="model-progress-bar"
-          :style="{ width: `${progress.total ? Math.round((progress.done / progress.total) * 100) : 0}%` }"
-        />
-      </div>
+        :value="progress.done ? (progress.done / progress.total) * 100 : undefined"
+        :label="t('Checking models')"
+        :value-text="t('Checking {done} of {total}…', { done: progress.done, total: progress.total })"
+      />
       <p v-if="canCheck && (running || tally.tested)" class="model-panel-note">
         {{
           running
@@ -629,16 +623,8 @@ watch(filters, entries => {
   color: var(--warn-ink);
 }
 .model-progress {
-  height: 4px;
-  border-radius: var(--radius-full);
-  background: var(--fill-hover);
-  overflow: hidden;
-}
-.model-progress-bar {
-  height: 100%;
-  border-radius: var(--radius-full);
-  background: var(--accent);
-  transition: width 0.2s ease;
+  --bar-height: 4px;
+  --bar-track: var(--fill-hover);
 }
 .model-toolbar {
   display: flex;

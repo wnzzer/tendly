@@ -15,6 +15,10 @@ TENDLY_E2E_CHROME=/path/to/chrome …            # another Chrome (default: /App
 TENDLY_E2E_KEEP=1 …                            # keep the gateway's directory for a look afterwards
 ```
 
+`node tests/e2e/motion-preview.mjs [port]` serves the motion preview
+(`apps/web/ui-motion.html`, default port 5199) on fixtures alone, without a
+gateway; Ctrl-C ends it. `motion.e2e.mjs` runs against the same page.
+
 The browser runs headless and never takes a window. The gateway is stopped by
 its own PID, so a gateway running on this machine for real is left alone.
 

@@ -109,6 +109,7 @@ import { desktopNotifications, notificationSupport, setDesktopNotifications } fr
 import type { EndpointProfile } from "@tendly/protocol";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import { errorMessage, json, providerLabel, request } from "./api";
 import { showToast } from "./toasts";
 import { REASONING_EFFORTS, effortLabel } from "./reasoning-effort";
@@ -600,7 +601,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         {{ t("Folders can be added only from a browser on the machine Tendly runs on.") }}
       </p>
     </article>
-    <p v-if="!loaded" class="preferences-quiet">{{ t("Loading…") }}</p>
+    <Skeleton v-if="!loaded" class="preferences-loading" kind="rows" :count="6" />
     <template v-else>
       <!-- Light and dark are kept by the server with the other preferences;
            the palette, faces and type size belong to this browser, like the
@@ -880,10 +881,6 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   font-size: var(--text-sm);
   line-height: 1.7;
   color: var(--ink-soft);
-}
-.preferences-quiet {
-  font-size: var(--text-xs);
-  color: var(--muted);
 }
 .preference-card {
   border: 1px solid var(--border);

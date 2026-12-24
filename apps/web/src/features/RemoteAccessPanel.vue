@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
+import Spinner from "./Spinner.vue";
 import CopyButton from "./CopyButton.vue";
 import { vConfirmBar } from "./confirm-bar";
 import { errorMessage } from "./api";
@@ -270,7 +272,7 @@ const checkedAt = computed(() =>
           <li v-for="step in steps" :key="step.id" :class="['remote-step', step.state]">
             <span class="remote-step-mark" aria-hidden="true">
               <Icon v-if="step.state === 'done'" name="check" :size="13" />
-              <span v-else-if="step.state === 'active'" class="remote-spinner" />
+              <Spinner v-else-if="step.state === 'active'" class="remote-spinner" :size="10" />
               <span v-else-if="step.state === 'failed' || step.state === 'warning'">!</span>
             </span>
             <span class="remote-step-label">{{ t(STEP_LABELS[step.id]) }}</span>
@@ -436,7 +438,7 @@ const checkedAt = computed(() =>
           </p>
         </div>
       </template>
-      <p v-else class="remote-hint">{{ t("Loading…") }}</p>
+      <Skeleton v-else :count="2" />
     </article>
     <p class="update-hint">
       {{ t("From a terminal: tendly --tailscale starts with it on, and tendly status prints the address and token.") }}
@@ -643,22 +645,7 @@ const checkedAt = computed(() =>
   color: var(--surface);
 }
 .remote-spinner {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  border: 2px solid var(--accent);
-  border-right-color: transparent;
-  animation: remote-spin 0.8s linear infinite;
-}
-@keyframes remote-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .remote-spinner {
-    animation: none;
-  }
+  color: var(--accent);
 }
 .remote-problem {
   margin-top: 10px;

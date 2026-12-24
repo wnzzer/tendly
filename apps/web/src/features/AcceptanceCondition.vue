@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { useI18n } from "../i18n";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
 import Icon from "./Icon.vue";
+import Spinner from "./Spinner.vue";
 import { FileRefButton, InlineFileText } from "./MarkdownContent";
 import {
   acceptanceDetail,
@@ -120,6 +121,7 @@ const more = computed(
     <span v-else :class="['ac-mark', state]" aria-hidden="true">
       <Icon v-if="state === 'passed'" name="check" :size="14" />
       <Icon v-else-if="state === 'failed'" name="close" :size="13" />
+      <Spinner v-else-if="state === 'running'" :size="11" />
     </span>
     <div class="ac-main">
       <div class="ac-line">
@@ -194,10 +196,9 @@ const more = computed(
   height: 1.5em;
   color: var(--faint);
 }
-/* Not yet decided: a hollow ring; running: the accent dot. */
+/* Not yet decided: a hollow ring; running: the spinner. */
 .ac-mark.pending::before,
-.ac-mark.skipped::before,
-.ac-mark.running::before {
+.ac-mark.skipped::before {
   content: "";
   width: 10px;
   height: 10px;
@@ -205,15 +206,8 @@ const more = computed(
   border: 1.5px solid var(--line-strong);
   border-radius: 50%;
 }
-.ac-mark.running::before {
-  border-color: var(--accent);
-  border-top-color: transparent;
-  animation: ac-spin 0.9s linear infinite;
-}
-@keyframes ac-spin {
-  to {
-    transform: rotate(360deg);
-  }
+.ac-mark.running {
+  color: var(--accent);
 }
 .ac-mark.passed {
   color: var(--ok);

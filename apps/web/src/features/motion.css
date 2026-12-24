@@ -1,0 +1,82 @@
+/*
+ * Shared motion. The rules for when to use which are in docs/ui-design.md
+ * ("动效"). Only transform, translate and opacity move, on the duration and
+ * easing tokens; reduced motion is switched off for everything in styles.css.
+ *
+ * Imported ahead of styles.css, and matched through :where(), so a component's
+ * own rule always wins over these.
+ */
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* Something that has just appeared: a fold's content, a section, a new row. */
+@keyframes reveal {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+/* A menu drops out of the control that opened it. */
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Pressed: whatever can be pressed gives a little. Buttons with a ground of
+   their own also shrink a hair (styles.css). */
+:where(button, summary, [role="button"], [role="tab"]) {
+  transition: opacity var(--duration-fast) var(--ease-out);
+}
+:where(button, summary, [role="button"], [role="tab"]):where(:not(:disabled, [aria-disabled="true"])):active {
+  opacity: 0.7;
+}
+.icon-button:active:not(:disabled) {
+  transform: scale(0.94);
+}
+@media (prefers-reduced-motion: reduce) {
+  .icon-button.icon-button:active,
+  .primary-button.primary-button:active:not(:disabled),
+  .secondary-button.secondary-button:active:not(:disabled),
+  .small-button.small-button:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+.reveal,
+.ac-more[open] > :not(summary),
+.td-budget-details[open] > :not(summary),
+.account-more[open] > :not(summary),
+.session-more[open] > :not(summary),
+.balance-api-help[open] > :not(summary) {
+  animation: reveal var(--duration-normal) var(--ease-out);
+}
+
+/* Menus and dialogs. The context menu and the branch menu are not listed: they
+   place themselves by measuring, and are looked after elsewhere. */
+.tr-menu,
+.rq-menu-list,
+.td-menu-list,
+.restart-panel,
+.slot-popover,
+.sidebar-session-menu,
+.workspace-more-panel,
+.new-session-menu,
+.dock-menu-items,
+.dock-layout-options {
+  animation: menu-in var(--duration-normal) var(--ease-out);
+}
+.modal-backdrop {
+  animation: fade-in var(--duration-normal) var(--ease-out);
+}
+:where(.modal-backdrop) > .dialog {
+  animation: reveal var(--duration-normal) var(--ease-out);
+}

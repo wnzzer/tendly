@@ -290,6 +290,7 @@ function submitRename() {
       archived: isSessionArchived(session),
       swiped: swipe !== 0,
       reviewer: ticketMark?.role === 'reviewer',
+      leaving: archiveBusy || deleteBusy,
     }"
     :data-sidebar-session-id="session.id"
     data-menu-row
@@ -447,7 +448,13 @@ function submitRename() {
   min-width: 0;
   border-radius: var(--radius-sm);
   background: var(--row-bg);
-  transition: background var(--duration-fast);
+  transition:
+    background var(--duration-fast),
+    opacity var(--duration-normal) var(--ease-out);
+}
+/* On its way out (archived or deleted): it dims while asked for, and goes when it is done. */
+.leaving > .sidebar-session-main {
+  opacity: 0.5;
 }
 .workspace-session {
   display: flex;

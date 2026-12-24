@@ -20,6 +20,7 @@ import { isComposingKey } from "./ime";
 import Icon from "./Icon.vue";
 import { lastQuickProvider } from "./quick-session";
 import { AGENT_CLIENTS } from "./clients";
+import { useFreshKeys } from "./fresh-keys";
 import SidebarSessionRow from "./SidebarSessionRow.vue";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
@@ -93,6 +94,8 @@ const searchExpanded = ref<Record<string, boolean>>({});
 const sidebarElement = ref<HTMLElement>();
 const archiveBusySet = computed(() => new Set(props.archiveBusyIds));
 const keepBusySet = computed(() => new Set(props.keepBusyIds));
+/** Sessions just created come in; the list around them stands still. */
+const freshSessions = useFreshKeys(() => props.sessions.map(session => session.id));
 const deleteBusySet = computed(() => new Set(props.deleteBusyIds));
 const sessionCount = computed(() => new Set(props.sessions.map(session => session.id)).size);
 const persistenceKey = computed(() =>
@@ -432,6 +435,7 @@ defineExpose({ revealSession });
           <SidebarSessionRow
             v-for="session in group.recentSessions"
             :key="session.id"
+            :class="{ reveal: freshSessions.has(session.id) }"
             :session="session"
             :selected="selectedSessionId === session.id"
             :archive-supported="archiveSupported"

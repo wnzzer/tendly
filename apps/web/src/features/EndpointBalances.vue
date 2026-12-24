@@ -11,6 +11,8 @@ import {
 import { preferences } from "./preferences";
 import { balances, loadBalances, refreshBalance } from "./balance-store";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
+import ProgressBar from "./ProgressBar.vue";
 import { useI18n } from "../i18n";
 
 /** Custom endpoint balances at the top of the Usage page, drawn like the official allowance cards beside them. */
@@ -58,21 +60,21 @@ function checked(row: EndpointBalance): string {
         <span class="balance-kind">{{
           t(row.reading?.unit.kind === "percentage" ? "Remaining allowance" : "Balance")
         }}</span>
-        <button
-          type="button"
-          :class="['icon-button', 'balance-refresh', { busy: balances.busy.includes(row.id) }]"
-          :disabled="balances.busy.includes(row.id)"
+        <ActionButton
+          class="icon-button balance-refresh"
+          :busy="balances.busy.includes(row.id)"
+          :ok="!row.error"
           :aria-label="t('Refresh balance for {name}', { name: row.name })"
           :title="t('Refresh balance for {name}', { name: row.name })"
           @click="refreshBalance(row.id)"
         >
           <Icon name="refresh" :size="13" />
-        </button>
+        </ActionButton>
       </header>
       <div class="balance-figure" :title="row.reading ? balanceLabel(row.reading) : ''">
         {{ row.reading ? balanceShort(row.reading, locale) : "—" }}
       </div>
-      <span v-if="percent(row) !== undefined" class="balance-bar"><i :style="{ width: percent(row) + '%' }" /></span>
+      <ProgressBar v-if="percent(row) !== undefined" class="balance-bar" :value="percent(row)" enter />
       <small class="balance-meta"
         >{{ checked(row)
         }}<template v-if="balanceAutoRefreshOn(row, preferences)"> · {{ t("Refreshes automatically") }}</template
@@ -141,14 +143,6 @@ function checked(row: EndpointBalance): string {
   margin-left: auto;
   color: var(--muted);
 }
-.balance-refresh.busy svg {
-  animation: balance-spin 1s linear infinite;
-}
-@keyframes balance-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 .balance-figure {
   font: 600 var(--text-2xl)/1.15 var(--mono);
   font-variant-numeric: tabular-nums;
@@ -167,29 +161,11 @@ function checked(row: EndpointBalance): string {
   color: var(--ink-soft);
 }
 .balance-bar {
-  height: 6px;
-  border-radius: var(--radius-full);
-  background: var(--fill);
-  overflow: hidden;
-}
-.balance-bar i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--balance);
-  transition: width 0.6s ease;
+  --bar-tone: var(--balance);
 }
 .balance-meta {
   font-size: var(--text-xs);
   color: var(--muted);
-}
-@media (prefers-reduced-motion: reduce) {
-  .balance-bar i {
-    transition: none;
-  }
-  .balance-refresh.busy svg {
-    animation: none;
-  }
 }
 @media (pointer: coarse) {
   .balance-refresh {

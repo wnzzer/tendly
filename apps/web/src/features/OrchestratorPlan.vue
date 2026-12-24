@@ -9,6 +9,7 @@
 import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
+import ActionButton from "./ActionButton.vue";
 import RiskBadge from "./RiskBadge.vue";
 import TicketRowActions from "./TicketRowActions.vue";
 import {
@@ -35,6 +36,8 @@ const goal = computed(() => {
   const requirement = view.value?.requirement;
   return requirement && requirement.goal.trim() !== requirement.title.trim() ? requirement.goal.trim() : "";
 });
+/** What is on its way for this plan ("Approving…"). */
+const approving = computed(() => chat?.pendingLabel?.(props.requirementId));
 const executorLine = (ticket: Ticket) =>
   [...Object.values(ticketExecutor(ticket, profiles.value, t)), chat?.workspaceLabel(ticket.workspace_id)]
     .filter(Boolean)
@@ -73,15 +76,16 @@ function open(event: Event, ticketId: string) {
           >{{ t("{count} tickets", { count: view.tickets.length }) }}</small
         >
       </div>
-      <button
+      <ActionButton
         v-if="!compact && view.requirement.status === 'draft'"
-        type="button"
         class="small-button primary"
-        :disabled="!!chat?.busy.value || !!chat?.pendingLabel?.(view.requirement.id)"
+        :busy="!!approving"
+        :busy-label="approving && t(approving)"
+        :disabled="!!chat?.busy.value"
         @click="chat?.approve(view.requirement.id)"
       >
-        {{ t(chat?.pendingLabel?.(view.requirement.id) ?? "Approve start") }}
-      </button>
+        {{ t("Approve start") }}
+      </ActionButton>
     </div>
     <ul class="plan-rows">
       <li v-for="ticket in tickets" :key="ticket.id" data-menu-row>

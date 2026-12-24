@@ -28,6 +28,8 @@ import { showToast } from "./toasts";
 import Icon from "./Icon.vue";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
+import ActionButton from "./ActionButton.vue";
+import Skeleton from "./Skeleton.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import QuotaMeter from "./QuotaMeter.vue";
 import { loadPreferences, preferences, savePreferences } from "./preferences";
@@ -723,7 +725,7 @@ onBeforeUnmount(() => {
               :busy="!!mutation || checks.pending.has(account.id)"
             />
           </div>
-          <p v-if="loading" class="accounts-empty">{{ t("Loading accounts…") }}</p>
+          <Skeleton v-if="loading && !accounts.length" kind="rows" :count="3" :label="t('Loading accounts…')" />
           <button
             class="account-add"
             :disabled="!!mutation"
@@ -895,12 +897,13 @@ onBeforeUnmount(() => {
             <section class="account-section">
               <div class="account-section-title">
                 <h4>{{ t("Official usage limits") }}</h4>
-                <button
+                <ActionButton
                   v-if="selected.capabilities.usage"
-                  type="button"
                   class="small-button"
+                  :busy="busy === 'usage'"
+                  :busy-label="t('Checking usage…')"
+                  :ok="!checks.failure(selected)"
                   :disabled="loading || !!busy || usageCooldown > 0"
-                  :aria-busy="busy === 'usage'"
                   :title="
                     usageCooldown > 0 && selected.provider === 'claude_code'
                       ? t(
@@ -911,20 +914,19 @@ onBeforeUnmount(() => {
                   @click="checkAccount('usage')"
                 >
                   <Icon name="refresh" :size="13" />{{
-                    busy === "usage" ? t("Checking usage…") : usageCooldown > 0 ? usageCooldownLabel : t("Check usage")
-                  }}</button
-                ><button
+                    usageCooldown > 0 ? usageCooldownLabel : t("Check usage")
+                  }}</ActionButton
+                ><ActionButton
                   v-else-if="selected.capabilities.quota"
-                  type="button"
                   class="small-button"
+                  :busy="busy === 'refresh'"
+                  :busy-label="t('Checking usage…')"
+                  :ok="!checks.failure(selected)"
                   :disabled="loading || !!busy"
-                  :aria-busy="busy === 'refresh'"
                   :title="t('Reported by client')"
                   @click="checkAccount('refresh')"
                 >
-                  <Icon name="refresh" :size="13" />{{
-                    busy === "refresh" ? t("Checking usage…") : t("Check usage")
-                  }}</button
+                  <Icon name="refresh" :size="13" />{{ t("Check usage") }}</ActionButton
                 ><span v-else class="account-source-label">{{ t("Reported by client") }}</span>
               </div>
               <p v-if="selected.exhausted" class="account-error" role="alert">
@@ -1184,16 +1186,16 @@ onBeforeUnmount(() => {
             <section class="account-section">
               <div class="account-section-title">
                 <h4>{{ t("Sign-in and connection") }}</h4>
-                <button
+                <ActionButton
                   class="small-button"
+                  :busy="busy === 'refresh'"
+                  :busy-label="t('Checking…')"
+                  :ok="!checks.failure(selected)"
                   :disabled="loading || !!busy || (selected.provider === 'gemini' && usageCooldown > 0)"
-                  :aria-busy="busy === 'refresh'"
                   @click="checkAccount('refresh')"
                 >
-                  <Icon name="refresh" :size="14" />{{
-                    busy === "refresh" ? t("Checking…") : t("Refresh official status")
-                  }}
-                </button>
+                  <Icon name="refresh" :size="14" />{{ t("Refresh official status") }}
+                </ActionButton>
               </div>
               <p v-if="selected.checked_at" class="account-checked">
                 {{ t("Last checked") }} · {{ resetTime(selected.checked_at) }}

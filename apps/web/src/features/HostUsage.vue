@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Session } from "@tendly/protocol";
 import { ApiError, request } from "./api";
 import { preferences } from "./preferences";
+import ProgressBar from "./ProgressBar.vue";
 import { useI18n } from "../i18n";
 
 /**
@@ -80,13 +81,11 @@ function bytes(value: number) {
   <div v-if="usage && !unsupported" class="host-usage">
     <button type="button" class="host-usage-chip" :title="t('System resources')" @click="emit('open')">
       <span :class="['host-meter', level(usage.cpu_percent)]"
-        ><b>CPU</b><i :style="{ '--fill': Math.min(100, usage.cpu_percent) + '%' }" />{{
-          Math.round(usage.cpu_percent)
-        }}%</span
+        ><b>CPU</b><ProgressBar class="host-bar" :value="usage.cpu_percent" />{{ Math.round(usage.cpu_percent) }}%</span
       >
       <span :class="['host-meter', level(memoryPercent)]"
         ><b>{{ t("Mem") }}</b
-        ><i :style="{ '--fill': memoryPercent + '%' }" />{{ bytes(usage.memory_used_bytes) }}</span
+        ><ProgressBar class="host-bar" :value="memoryPercent" />{{ bytes(usage.memory_used_bytes) }}</span
       >
     </button>
   </div>
@@ -123,29 +122,17 @@ function bytes(value: number) {
   font-weight: 600;
   color: var(--muted);
 }
-.host-meter i {
-  --bar: var(--muted);
-  position: relative;
+.host-bar {
+  --bar-tone: var(--muted);
+  --bar-track: var(--bg-accent);
+  --bar-height: 3px;
   width: 28px;
-  height: 3px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-accent);
-  overflow: hidden;
 }
-.host-meter i::after {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: var(--fill);
-  background: var(--bar);
-  border-radius: var(--radius-xs);
-  transition: width 0.6s ease;
+.host-meter.warn .host-bar {
+  --bar-tone: var(--warn);
 }
-.host-meter.warn i {
-  --bar: var(--warn);
-}
-.host-meter.danger i {
-  --bar: var(--danger);
+.host-meter.danger .host-bar {
+  --bar-tone: var(--danger);
 }
 .host-meter.danger {
   color: var(--danger);
@@ -154,16 +141,11 @@ function bytes(value: number) {
   .host-usage-chip {
     gap: 8px;
   }
-  .host-meter i {
+  .host-bar {
     display: none;
   }
   .host-meter {
     white-space: nowrap;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .host-meter i::after {
-    transition: none;
   }
 }
 </style>

@@ -10,6 +10,8 @@ import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import { useModalDialog } from "./modal-layer";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
+import StageBar from "./StageBar.vue";
 import RiskBadge from "./RiskBadge.vue";
 import TicketReviewBadge from "./TicketReviewBadge.vue";
 import TicketStateIcon from "./TicketStateIcon.vue";
@@ -68,7 +70,8 @@ const requirement = computed(() => props.view.requirement);
 const riskOwner = computed(() => props.view.tickets.find(ticket => ticket.id === requirement.value.risk?.ticket_id));
 const canRelease = computed(() => emergencyCandidates(props.view).length > 0);
 const progress = computed(() => props.view.progress);
-const bar = computed(() => segments(progress.value).filter(segment => segment.stage !== "queued"));
+const bar = computed(() => segments(progress.value));
+const approving = computed(() => props.pending?.(requirement.value.id));
 const showCancelled = ref(false);
 const ordered = computed(() => ticketOrder(props.view.tickets));
 const cancelled = computed(() => ordered.value.filter(ticket => ticket.stage === "cancelled").length);
@@ -183,13 +186,7 @@ onMounted(() => {
           }}</span>
           <span v-else-if="done" class="rq-word ok">{{ t("Done") }}</span>
           <span v-else-if="dropped" class="rq-word">{{ t("Cancelled") }}</span>
-          <span v-else-if="progress.tickets" class="rq-seg" :title="t('estimated by stage')"
-            ><i
-              v-for="segment in bar"
-              :key="segment.stage"
-              :class="segment.stage"
-              :style="{ width: `${segment.share * 100}%` }"
-          /></span>
+          <StageBar v-else-if="progress.tickets" class="rq-seg" :segments="bar" :title="t('estimated by stage')" />
           <span class="rq-count">{{
             t("{done} of {total} tickets delivered", { done: progress.delivered, total: progress.tickets })
           }}</span>
@@ -205,15 +202,16 @@ onMounted(() => {
           >
             {{ t("Emergency release") }}
           </button>
-          <button
+          <ActionButton
             v-if="requirement.status === 'draft'"
-            type="button"
             class="small-button primary"
+            :busy="!!approving"
+            :busy-label="approving && t(approving)"
             :disabled="busy"
             @click="emit('approve')"
           >
-            {{ t(pending?.(requirement.id) ?? "Approve start") }}
-          </button>
+            {{ t("Approve start") }}
+          </ActionButton>
         </span>
       </div>
     </header>
@@ -406,26 +404,14 @@ h2 {
 }
 /* A thin bar: delivered, then waiting for review, then running; the rest is empty track. */
 .rq-seg {
-  display: flex;
+  --stage-delivered: var(--seg-delivered);
+  --stage-review: var(--seg-review);
+  --stage-running: var(--seg-running);
   flex: none;
   width: 96px;
   height: 4px;
-  overflow: hidden;
   border-radius: var(--radius-full);
   background: var(--fill);
-}
-.rq-seg i {
-  display: block;
-  height: 100%;
-}
-.rq-seg .delivered {
-  background: var(--seg-delivered);
-}
-.rq-seg .review {
-  background: var(--seg-review);
-}
-.rq-seg .running {
-  background: var(--seg-running);
 }
 .rq-count {
   font-variant-numeric: tabular-nums;

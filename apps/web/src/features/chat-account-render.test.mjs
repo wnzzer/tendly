@@ -268,7 +268,10 @@ test("explicit preview snapshot renders real safe Markdown, tool and approval co
     assert.ok(html.includes('class="chat-tool"'));
     assert.ok(html.includes("chat-approval"));
     assert.ok(html.includes("99 context tokens"));
-    assert.match(html, /<button[^>]*disabled[^>]*>Allow once(<kbd[^>]*>[^<]*<\/kbd>)?<\/button>/);
+    assert.match(
+      html,
+      /<button[^>]*disabled[^>]*>(<!--\[-->)?Allow once(<kbd[^>]*>[^<]*<\/kbd>)?(<!--\]-->)?<\/button>/,
+    );
     assert.match(html, /<button[^>]*aria-label="Send message"[^>]*disabled/);
     assert.ok(!html.includes('class="chat-floating-menu"'));
     assert.equal(calls, 0);

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
+import ActionButton from "./ActionButton.vue";
 import CopyButton from "./CopyButton.vue";
 import { errorMessage, providerLabel } from "./api";
 import {
@@ -305,17 +307,16 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
       <header>
         <span class="machine-mark"><Icon name="monitor" :size="17" /></span>
         <strong>{{ t("Paired machines") }}</strong>
-        <button
-          type="button"
+        <ActionButton
           class="small-button machine-refresh"
-          :disabled="loading"
+          :busy="loading"
           :aria-label="t('Check again')"
           @click="load()"
         >
           <Icon name="refresh" :size="13" />
-        </button>
+        </ActionButton>
       </header>
-      <p v-if="!peers" class="machine-hint">{{ t("Loading…") }}</p>
+      <Skeleton v-if="!peers" kind="rows" :count="2" />
       <p v-else-if="!peers.length" class="machine-hint">{{ t("None yet. Add one below.") }}</p>
       <ul v-else class="machine-list">
         <li v-for="peer in peers" :key="peer.id" class="machine-row">
@@ -379,7 +380,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             </span>
           </div>
           <div v-if="open[peer.id]" class="machine-sessions">
-            <p v-if="open[peer.id] === 'loading'" class="machine-hint">{{ t("Loading…") }}</p>
+            <Skeleton v-if="open[peer.id] === 'loading'" kind="rows" :count="2" />
             <p v-else-if="'error' in (open[peer.id] as object)" class="inline-error">
               {{ (open[peer.id] as { error: string }).error }}
             </p>

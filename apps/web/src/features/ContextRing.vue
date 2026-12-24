@@ -113,7 +113,7 @@ const label = computed(() => {
 }
 .context-ring-value {
   stroke: var(--teal);
-  transition: stroke-dashoffset 0.3s ease;
+  transition: stroke-dashoffset var(--duration-normal) var(--ease-out);
 }
 .context-ring.high .context-ring-value {
   stroke: var(--warn);

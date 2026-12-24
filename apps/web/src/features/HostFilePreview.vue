@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, ref } from "vue";
 import ModalDialog from "./ModalDialog.vue";
 import { ApiError, errorMessage, json, request } from "./api";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import MediaPreview from "./MediaPreview.vue";
 import { mediaKind, type MediaKind } from "./media-kind";
 import { MAX_HIGHLIGHT_BYTES, escapeHtml, languageFor, loadHighlighter } from "./highlighting";
@@ -135,7 +136,7 @@ async function copyPath() {
       <div v-else-if="media && kind !== 'text'" class="host-file-media">
         <MediaPreview :url="rawUrl" :kind="kind" :name="name" />
       </div>
-      <p v-else-if="content === undefined" class="host-file-quiet">{{ t("Loading…") }}</p>
+      <Skeleton v-else-if="content === undefined" class="host-file-loading" :count="6" />
       <div v-else ref="body" class="host-file-body">
         <div
           v-for="(text, index) in lines"
@@ -188,10 +189,6 @@ async function copyPath() {
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-}
-.host-file-quiet {
-  font-size: var(--text-sm);
-  color: var(--muted);
 }
 .host-file-body {
   flex: 1;

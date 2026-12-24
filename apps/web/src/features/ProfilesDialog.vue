@@ -38,6 +38,7 @@ import { endpointPaused, unusableReason } from "./profile-preferences";
 import ModalDialog from "./ModalDialog.vue";
 import { vConfirmBar } from "./confirm-bar";
 import { isComposingKey } from "./ime";
+import ActionButton from "./ActionButton.vue";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import ModelPicker from "./ModelPicker.vue";
@@ -1851,9 +1852,14 @@ onBeforeUnmount(() => {
               <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
               <div class="dialog-actions">
                 <button type="button" class="secondary-button" :disabled="busy" @click="cancelForm">
-                  {{ t("Cancel") }}</button><button class="primary-button" :disabled="busy || !canSave">
-                  {{ busy ? t("Creating…") : t("Create profile") }}
-                </button>
+                  {{ t("Cancel") }}</button><ActionButton
+                  type="submit"
+                  class="primary-button"
+                  :busy="busy"
+                  :busy-label="t('Creating…')"
+                  :disabled="!canSave"
+                  >{{ t("Create profile") }}</ActionButton
+                >
               </div>
             </div>
           </form>

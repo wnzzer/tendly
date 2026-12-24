@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ModalDialog from "./ModalDialog.vue";
+import Skeleton from "./Skeleton.vue";
 import { useI18n } from "../i18n";
 
 defineProps<{
@@ -23,7 +24,7 @@ const { t } = useI18n();
       <strong>{{ name }}</strong>
     </p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <p v-else-if="!impact" role="status">{{ t("Loading…") }}</p>
+    <Skeleton v-else-if="!impact" :count="2" />
     <template v-else-if="action === 'delete'">
       <p>{{ t("This permanently deletes the super agent, its requirements and ticket ledger.") }}</p>
       <p>{{ t("Running workers will be stopped.") }}</p>
