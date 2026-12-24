@@ -168,12 +168,58 @@ pub(crate) async fn record(
 
 /// Write a record's id into its worktree, then the record itself. Only both
 /// make it one Tendly cleans up by itself.
-async fn register(state: &AppState, row: TicketWorktree) -> Result<()> {
+async fn register(state: &AppState, mut row: TicketWorktree) -> Result<()> {
     let admin = said(Path::new(&row.path), &["rev-parse", "--absolute-git-dir"]).await?;
-    tokio::fs::write(Path::new(&admin).join(MARKER), row.id.to_string())
+    let (marker, id) = (Path::new(&admin).join(MARKER), row.id);
+    row.id = tokio::task::spawn_blocking(move || mark(&marker, id))
         .await
+        .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
-    db(state, move |store| store.record_ticket_worktree(&row)).await
+    let new = row.id == id;
+    db(state, move |store| {
+        // An id found there may name another worktree's record.
+        let free = new || store.ticket_worktrees()?.iter().all(|one| one.id != row.id);
+        if free {
+            store.record_ticket_worktree(&row)?;
+        }
+        Ok(free)
+    })
+    .await?
+    .then_some(())
+    .ok_or_else(|| ApiError::conflict("the worktree has another one's id"))
+}
+
+/// The only place that writes the marker; the id it holds. It is made anew,
+/// never through a link or over anything there. An id left by a run that did
+/// not get to the record is used again; whatever else is there is refused.
+fn mark(marker: &Path, id: Uuid) -> std::io::Result<Uuid> {
+    use std::io::{Error, ErrorKind, Write};
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker);
+    match made {
+        Ok(mut file) => {
+            file.write_all(id.to_string().as_bytes()).inspect_err(|_| {
+                let _ = std::fs::remove_file(marker);
+            })?;
+            Ok(id)
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let unknown = || Error::new(ErrorKind::AlreadyExists, "something else is there");
+            if !std::fs::symlink_metadata(marker)?.is_file() {
+                return Err(unknown());
+            }
+            let text = std::fs::read_to_string(marker)?;
+            let found = Uuid::parse_str(&text).map_err(|_| unknown())?;
+            if found.to_string() == text {
+                Ok(found)
+            } else {
+                Err(unknown())
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// What Git answered; a refusal is an error, never an empty answer.

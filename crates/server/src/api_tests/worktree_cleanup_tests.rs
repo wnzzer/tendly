@@ -1220,14 +1220,45 @@ async fn an_old_worktree_that_cannot_be_recorded_is_not_removed() {
     assert_eq!(kept["outcome"], "skipped");
     assert!(made.path.join("target/debug/big").exists());
     assert_eq!(rig.f.state.store.ticket_worktrees().unwrap(), []);
-    // Only half of it written: still an old one, which only the person cleans.
     fs::remove_dir(&marker).unwrap();
-    fs::write(&marker, Uuid::new_v4().to_string()).unwrap();
+
+    // Nothing there is written over or through, nor another one's id taken.
+    let other = rig.delivered("other", 1);
+    let other_id = other.record.unwrap().to_string();
+    let sentinel = rig.f.path.join("sentinel");
+    let half = Uuid::new_v4().to_string();
+    #[cfg(unix)]
+    for text in ["precious", half.as_str()] {
+        fs::write(&sentinel, text).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &marker).unwrap();
+        let kept = rig.clean(&made.path, "worktree").await;
+        assert_eq!(kept["outcome"], "skipped", "{kept}");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), text);
+        assert_eq!(fs::read_link(&marker).unwrap(), sentinel);
+        fs::remove_file(&marker).unwrap();
+    }
+    for text in ["", "precious", &other_id] {
+        fs::write(&marker, text).unwrap();
+        let kept = rig.clean(&made.path, "worktree").await;
+        assert_eq!(kept["outcome"], "skipped", "{kept}");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), text);
+    }
+    assert!(made.path.join("target/debug/big").exists());
+    let rows = rig.f.state.store.ticket_worktrees().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, other.path.to_str().unwrap());
+
+    // Only half of it written: still an old one, which only the person cleans.
+    fs::write(&marker, &half).unwrap();
     rig.sweep().await;
     assert!(made.path.join("target/debug/big").exists());
     assert_eq!(reasons(&rig.listed(&made.path).await), ["legacy"]);
     let gone = rig.clean(&made.path, "worktree").await;
     assert_eq!(gone["outcome"], "removed", "{gone}");
+    // With the id that was there.
+    let rows = rig.f.state.store.ticket_worktrees().unwrap();
+    let row = rows.iter().find(|row| row.id.to_string() == half).unwrap();
+    assert_eq!(row.path, made.path.to_str().unwrap());
 }
 
 #[tokio::test]
