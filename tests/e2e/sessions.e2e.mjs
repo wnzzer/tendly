@@ -15,6 +15,15 @@ after(async () => { await browser?.close(); await gateway?.stop(); });
 
 /** The fixture workspace (registering the same directory again returns it). */
 const workspace = () => browser.api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
+/** A client used before: the page makes a session at once only on the endpoint its last one had, and asks for one otherwise. */
+async function usedEndpoints(...providers) {
+  const { id } = await workspace();
+  for (const provider of providers) {
+    const session = await createSession(browser.api, id, { provider, title: 'used before', interaction_mode: 'structured' });
+    await browser.api(`/sessions/${session.id}/archive`, { archived: true }, 'PATCH');
+    await browser.api(`/sessions/${session.id}`, undefined, 'DELETE');
+  }
+}
 const listed = () => browser.api('/sessions');
 const onServer = async id => (await listed()).find(session => session.id === id);
 /** Each test starts from a canvas holding one empty pane, whatever the last one left. */
@@ -69,7 +78,7 @@ async function prefix(page, key) {
 }
 
 test('each kind of session is made from the workspace menu and opens in a pane', async () => {
-  await workspace(); await blankCanvas();
+  await usedEndpoints('claude_code', 'codex', 'pi'); await workspace(); await blankCanvas();
   const page = await openApp();
   const made = [];
   for (const [label, provider] of [['新建 Claude Code 会话', 'claude_code'], ['新建 Codex 会话', 'codex'], ['新建 Pi 会话', 'pi'], ['新建终端', 'terminal']]) {
@@ -88,7 +97,7 @@ test('each kind of session is made from the workspace menu and opens in a pane',
 });
 
 test('the new-session dialog creates a configured session and opens it', async () => {
-  await workspace(); await blankCanvas();
+  await usedEndpoints('codex'); await workspace(); await blankCanvas();
   const page = await openApp();
   await page.locator('.new-session-more > summary').click();
   await page.locator('.new-session-menu button', { hasText: '自定义新建会话' }).click();
@@ -110,7 +119,7 @@ test('the new-session dialog creates a configured session and opens it', async (
 });
 
 test('the first message names a session, a rename in the sidebar outlasts the next one, and both survive a reload', async () => {
-  await workspace(); await blankCanvas();
+  await usedEndpoints('claude_code'); await workspace(); await blankCanvas();
   const page = await openApp();
   const before = await listed();
   await newFromWorkspaceMenu(page, '新建 Claude Code 会话');

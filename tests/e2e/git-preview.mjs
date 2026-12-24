@@ -4,8 +4,9 @@
 //
 //   node tests/e2e/git-preview.mjs        # prints an address; Ctrl+C removes it all
 //
-// `/worktrees/cleanup` is answered here, in a proxy in front of the gateway,
-// until the server has it; what it removes, it removes from the fixture only.
+// `/worktrees/cleanup` is answered here, in a proxy in front of the gateway, so
+// that every state and any size can be shown; what it removes, it removes from
+// the fixture only. cleanup-preview.mjs has the server's own answers.
 import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
@@ -110,7 +111,9 @@ export async function startGitPreview({ cleanup = true, measureMs = 0 } = {}) {
   }
   const { hostname, port: upstreamPort } = new URL(gateway.base);
   server.on('request', (req, res) => {
-    if (state.cleanup && /^\/api\/workspaces\/[^/]+\/worktrees\/cleanup$/.test(req.url.split('?')[0])) {
+    if (/^\/api\/workspaces\/[^/]+\/worktrees\/cleanup$/.test(req.url.split('?')[0])) {
+      // A server from before the clean-up has no such address.
+      if (!state.cleanup) { req.resume(); return void res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"Not found"}'); }
       const chunks = [];
       req.on('data', chunk => chunks.push(chunk)).on('end', () => {
         const answer = req.method === 'POST' ? clean(JSON.parse(Buffer.concat(chunks))) : listing();

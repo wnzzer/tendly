@@ -64,7 +64,7 @@ test('every worktree says whose it is and what can become of it, and can be sear
   assert.match(ignored, /被 Git 忽略的文件：\.env, \.env\.local, certs\/dev\.pem 等 5 个/);
   const search = page.getByLabel('搜索工作树');
   await search.fill('REL170');
-  assert.deepEqual(await page.locator('.git-tree-title strong').allInnerTexts(), ['tendly/rel170']);
+  assert.deepEqual((await page.locator('.git-tree-title strong').allTextContents()).map(text => text.trim()), ['tendly/rel170']);
   // An Esc that ends a composition is the input method's.
   await search.evaluate(input => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true })));
   assert.equal(await search.inputValue(), 'REL170');
@@ -247,7 +247,12 @@ test('cleaning up lists what goes and what stays, never forces, and says what wa
   await clean.waitFor({ state: 'detached' });
   await page.locator('.git-trees-left', { hasText: 'tendly/done-03' }).waitFor();
   await page.locator('.toast', { hasText: /已释放|释放/ }).waitFor();
-  assert.deepEqual(preview.state.calls.map(call => call.mode), ['worktree', 'artifacts']);
+  // One request for each, so that how far it is shows and it can be stopped.
+  const calls = preview.state.calls;
+  assert.ok(calls.every(call => call.paths.length === 1), 'one worktree at a time');
+  assert.deepEqual([...new Set(calls.map(call => call.mode))], ['worktree', 'artifacts']);
+  // From before Tendly kept a record: listed, and only for the person to pick.
+  assert.ok(!calls.some(call => call.paths.includes(pathOf('tendly/done-17'))));
   assert.ok(!preview.state.calls.some(call => call.paths.includes(pathOf('tendly/done-02')) || 'force' in call));
   for (const kept of ['tendly/done-02', 'tendly/done-03', 'tendly/rel170', 'tendly/gitui-git', 'spike/local-only']) assert.ok(existsSync(pathOf(kept)), kept);
   assert.ok(!existsSync(pathOf('tendly/done-04')));
@@ -282,7 +287,7 @@ test('the branch popover leads to the worktrees, and Esc closes only what is on 
   await page.getByRole('tab', { name: /变更/ }).click();
   await page.locator('.git-pane .ws-branch').click();
   const panel = page.locator('.ws-branch-panel'), menu = page.locator('.context-menu');
-  await panel.locator('.ws-row', { hasText: 'feature/topic-1' }).first().click({ button: 'right' });
+  await panel.locator('.ws-row', { hasText: /feature|done/ }).first().click({ button: 'right' });
   await menu.waitFor();
   await page.keyboard.press('Escape');
   await menu.waitFor({ state: 'detached' });

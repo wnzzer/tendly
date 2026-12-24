@@ -739,7 +739,8 @@ test("ticket acceptance routes row clicks to details while any condition is unme
     const acceptance = [{ kind, status, met: false }];
     assert.deepEqual(ticketAcceptanceActions(ticket("A", "review", { acceptance })), {
       row: "details",
-      force: true,
+      // The person's own confirmation is given by accepting: nothing to override.
+      force: kind !== "person",
     });
   }
   const acceptance = [{ kind: "person", met: true }];

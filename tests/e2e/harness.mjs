@@ -4,6 +4,7 @@
 // It is stopped by its PID only: a real gateway may be running beside it.
 import { execFileSync, spawn } from 'node:child_process';
 import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -137,14 +138,27 @@ export async function setLayout(api, root) {
   const prior = await api('/canvas/layout');
   await api('/canvas/layout', { expected_revision: prior.revision, layout: { version: 1, root } }, 'PUT');
 }
-/** A session the way the page makes one: a client's runs on an endpoint, made once for each client; a terminal has none. */
+/** Models for the endpoints below, listed on this machine: a client's default endpoint is on the network. */
+let catalog;
+function modelCatalog() {
+  catalog ??= new Promise((done, fail) => {
+    const server = createHttpServer((_, response) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'fixture-model' }] })));
+    server.on('error', fail).listen(0, '127.0.0.1', () => done(`http://127.0.0.1:${server.address().port}`)).unref();
+  });
+  return catalog;
+}
+/** The endpoint `provider` runs on, made the first time it is asked for: no client but a terminal starts without one, and Pi has to be told its models. */
 const endpoints = new WeakMap();
-export async function createSession(api, workspaceId, { provider, ...rest }) {
-  if (provider === 'terminal') return api(`/workspaces/${workspaceId}/sessions`, { provider, ...rest });
+export function endpointFor(api, provider) {
   if (!endpoints.has(api)) endpoints.set(api, new Map());
   const made = endpoints.get(api);
-  if (!made.has(provider)) made.set(provider, api('/endpoint-profiles', { name: `${provider} fixture`, provider, environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } }));
-  return api(`/workspaces/${workspaceId}/sessions`, { provider, endpoint_profile_id: (await made.get(provider)).id, ...rest });
+  if (!made.has(provider)) made.set(provider, modelCatalog().then(endpoint_url => api('/endpoint-profiles', { name: `${provider} fixture`, provider, endpoint_url, ...(provider === 'pi' && { models: ['fixture-model'] }), environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } })));
+  return made.get(provider);
+}
+/** A session the way the page makes one. */
+export async function createSession(api, workspaceId, { provider, ...rest }) {
+  const endpoint = provider === 'terminal' ? {} : { endpoint_profile_id: (await endpointFor(api, provider)).id };
+  return api(`/workspaces/${workspaceId}/sessions`, { provider, ...endpoint, ...rest });
 }
 /** A workspace on the gateway's fixture repository, and sessions in it. */
 export async function seed(api, gateway, providers) {
