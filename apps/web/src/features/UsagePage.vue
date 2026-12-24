@@ -10,6 +10,7 @@ import Icon from "./Icon.vue";
 import ActionButton from "./ActionButton.vue";
 import ProgressBar from "./ProgressBar.vue";
 import Skeleton from "./Skeleton.vue";
+import { useDelayed } from "./delayed";
 import { useI18n } from "../i18n";
 import { formatDuration, levelFor } from "./system-format";
 import { useAccountChecks } from "./account-checks";
@@ -67,6 +68,8 @@ const report = shallowRef<UsageReport>(),
   loading = ref(false),
   error = ref(""),
   unsupported = ref(false);
+/** A first read that drags on says why; most are over before that. */
+const slowRead = useDelayed(() => !report.value && loading.value, 1000);
 const allowanceError = ref(""),
   accountsError = ref("");
 let reportRequest: AbortController | undefined;
@@ -511,12 +514,10 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
         </div>
       </div>
 
-      <Skeleton
-        v-if="!report && loading"
-        kind="cards"
-        :count="4"
-        :label="t('Reading client logs… the first read of a long history takes a moment.')"
-      />
+      <Skeleton v-if="!report && loading" kind="cards" :count="4" />
+      <p v-if="slowRead" class="usage-reading reveal" role="status">
+        {{ t("Reading client logs… the first read of a long history takes a moment.") }}
+      </p>
       <template v-if="report">
         <div class="tiles">
           <article v-for="tile in mainTiles" :key="tile.key" :class="['tile', 'main', tile.tone]" :title="tile.hint">
@@ -830,6 +831,11 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 </template>
 
 <style scoped>
+.usage-reading {
+  margin: 0;
+  color: var(--muted);
+  text-align: center;
+}
 .usage {
   display: flex;
   flex-direction: column;

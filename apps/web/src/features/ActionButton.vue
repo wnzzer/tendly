@@ -7,7 +7,8 @@ import Spinner from "./Spinner.vue";
  * A button for something that takes a moment. While `busy` it keeps the width
  * it had, shows a spinner in place of its words and takes no second press;
  * `busyLabel` ("Accepting…") is then its text for assistive tech and tooltip.
- * If `ok` says it worked when `busy` ends, a tick shows briefly. The tick
+ * If `ok` says it worked when `busy` ends, a tick shows briefly, and only when
+ * it was pressed: work that began by itself ends without one. The tick
  * holds nothing back: the result is already on the page, and the button can be
  * pressed again at once. Looks come from the class it is given.
  */
@@ -17,6 +18,7 @@ const TICK = 900;
 const root = ref<HTMLButtonElement>();
 const width = ref("");
 const done = ref(false);
+let pressed = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 watch(
   () => props.busy,
@@ -28,7 +30,9 @@ watch(
       width.value = root.value ? `${root.value.getBoundingClientRect().width}px` : "";
       return;
     }
-    if (!props.ok) {
+    const wasPressed = pressed;
+    pressed = false;
+    if (!props.ok || !wasPressed) {
       width.value = "";
       return;
     }
@@ -49,6 +53,7 @@ function press(event: MouseEvent) {
     return;
   }
   held = true;
+  pressed = true;
   void nextTick(() => {
     held = false;
   });
