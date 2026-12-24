@@ -134,6 +134,8 @@ pub(super) async fn upload_attachment(
     if query.name.trim().is_empty() || query.name.len() > 400 {
         return Err(ApiError::bad("Attachment needs a file name"));
     }
+    // `body` is all here already: a slow upload holds nothing up.
+    let _guard = state.operations.lock().await;
     let root = checkout_root(&state, id, &checkout).await?;
     Ok(Json(
         workspace_io::write_attachment(&root, &query.name, &body).await?,
@@ -150,6 +152,8 @@ async fn upload_session_attachment(
     if query.name.trim().is_empty() || query.name.len() > 400 {
         return Err(ApiError::bad("Attachment needs a file name"));
     }
+    // `body` is all here already: a slow upload holds nothing up.
+    let _guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;
     let cwd = checkouts::session_cwd(&state, &session).await?;
     Ok(Json(
@@ -185,6 +189,8 @@ pub(super) async fn upload_paste(
     if query.name.trim().is_empty() || query.name.len() > 400 {
         return Err(ApiError::bad("Attachment needs a file name"));
     }
+    // `body` is all here already: a slow upload holds nothing up.
+    let _guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;
     let cwd = checkouts::session_cwd(&state, &session).await?;
     Ok(Json(

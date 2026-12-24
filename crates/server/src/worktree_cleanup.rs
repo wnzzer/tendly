@@ -159,15 +159,21 @@ pub(crate) async fn record(
             base_commit: said(tree, &["rev-parse", "--verify", "HEAD"]).await?,
             created_at: Utc::now(),
         };
-        let admin = said(tree, &["rev-parse", "--absolute-git-dir"]).await?;
-        tokio::fs::write(Path::new(&admin).join(MARKER), row.id.to_string())
-            .await
-            .map_err(ApiError::internal)?;
-        db(state, move |store| store.record_ticket_worktree(&row)).await
+        register(state, row).await
     };
     if let Err(error) = recorded.await {
         tracing::warn!(worktree = %path, "ticket worktree was not recorded for cleanup: {}", error.message);
     }
+}
+
+/// Write a record's id into its worktree, then the record itself. Only both
+/// make it one Tendly cleans up by itself.
+async fn register(state: &AppState, row: TicketWorktree) -> Result<()> {
+    let admin = said(Path::new(&row.path), &["rev-parse", "--absolute-git-dir"]).await?;
+    tokio::fs::write(Path::new(&admin).join(MARKER), row.id.to_string())
+        .await
+        .map_err(ApiError::internal)?;
+    db(state, move |store| store.record_ticket_worktree(&row)).await
 }
 
 /// What Git answered; a refusal is an error, never an empty answer.
@@ -189,11 +195,12 @@ async fn raw(root: &Path, args: &[&str]) -> Result<String> {
 /// What a worktree holds, as Git and the disk say.
 #[derive(Debug, Default)]
 struct Facts {
+    /// Which directory this is, whatever its path.
+    identity: (u64, u64),
     marker: Option<String>,
     locked: bool,
     operation: bool,
     branch: Option<String>,
-    head: String,
     uncommitted: bool,
     untracked: bool,
     /// Changed files Git was told not to look at, or that it may be hiding.
@@ -206,6 +213,21 @@ struct Facts {
     unchanged: bool,
     /// Every commit is on a remote or in the base.
     saved: bool,
+}
+
+/// What another directory put at the same path does not share.
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok((0, meta.creation_time()))
+    }
 }
 
 /// Whether every step from `root` to `relative` is a directory of its own,
@@ -229,11 +251,11 @@ async fn facts(
     let tree = Path::new(path);
     let admin = PathBuf::from(said(tree, &["rev-parse", "--absolute-git-dir"]).await?);
     let mut facts = Facts {
+        identity: identity(tree).map_err(ApiError::internal)?,
         marker: tokio::fs::read_to_string(admin.join(MARKER)).await.ok(),
         locked: admin.join("locked").exists(),
         operation: workspace_io::git_operation(tree).await.is_some(),
         branch: git_text(tree, &["symbolic-ref", "--short", "-q", "HEAD"]).await?,
-        head: said(tree, &["rev-parse", "--verify", "HEAD"]).await?,
         ..Facts::default()
     };
     // Spelled out, so no configuration of the person's hides anything.
@@ -363,7 +385,11 @@ impl Assessed {
     /// What it was started from: the base, and the commit.
     fn start(&self) -> (Option<&str>, Option<&str>) {
         match &self.record {
-            Some(record) => (Some(&record.base), Some(&record.base_commit)),
+            // One that was `legacy` may have been recorded without knowing.
+            Some(record) => (
+                Some(record.base.as_str()).filter(|base| !base.is_empty()),
+                Some(record.base_commit.as_str()).filter(|commit| !commit.is_empty()),
+            ),
             None => (
                 self.sessions
                     .iter()
@@ -1039,97 +1065,163 @@ async fn clean_claimed(
     if !allowed {
         return Ok(skipped(path, entry.why()));
     }
+    if mode == Mode::Worktree && entry.legacy {
+        // Before anything goes, so that whatever is made at its path later is
+        // not taken for it because sessions are still bound there.
+        adopt(state, &entry).await?;
+        (entry, _) = last_look(state, repo, tree, now).await?;
+        if entry.status != Status::Removable {
+            return Ok(skipped(path, entry.why()));
+        }
+    }
     // Build output first also when all of it goes: that is nearly all there is
     // to delete, and Git, which has little time for it, cut off halfway would
     // leave tracked files missing.
-    let artifacts = entry.artifacts();
-    let cleared = |freed_bytes, reason| Cleaned {
+    let gone = delete(&entry).await;
+    let stays = |reason| Cleaned {
         path: path.to_owned(),
-        outcome: Outcome::ArtifactsRemoved,
-        freed_bytes,
+        outcome: if gone.any {
+            Outcome::ArtifactsRemoved
+        } else {
+            Outcome::Skipped
+        },
+        freed_bytes: gone.bytes,
         reason,
     };
-    let mut freed = 0;
-    if !artifacts.is_empty() {
-        delete(Path::new(path), &artifacts).await?;
-        freed = size.artifact_bytes;
-    }
     if mode == Mode::Artifacts {
-        return Ok(match (artifacts.is_empty(), entry.nested.is_empty()) {
-            (false, _) => cleared(freed, None),
-            (true, true) => skipped(path, "no_artifacts"),
-            (true, false) => skipped(path, "nested_worktree"),
-        });
+        let nested = (!entry.nested.is_empty()).then_some("nested_worktree");
+        let none = (!gone.any).then_some("no_artifacts");
+        return Ok(stays(gone.reason.or(nested).or(none)));
     }
-    if !artifacts.is_empty() {
+    if gone.reason.is_some() {
+        return Ok(stays(gone.reason));
+    }
+    if gone.any {
         (entry, size) = last_look(state, repo, tree, now).await?;
         if entry.status != Status::Removable {
-            return Ok(cleared(freed, Some(entry.why())));
+            return Ok(stays(Some(entry.why())));
+        }
+        // Made again meanwhile. Git would delete it without looking.
+        if !entry.artifacts().is_empty() {
+            return Ok(stays(Some("changed")));
         }
     }
     reached("checked", path);
     if let Err(error) = workspace_io::git_worktree_remove(repo, path, false).await {
-        if artifacts.is_empty() {
-            return Err(error.into());
-        }
         tracing::warn!(worktree = %path, "worktree was not removed: {}", error.message);
-        return Ok(cleared(freed, Some("failed")));
-    }
-    if entry.record.is_none() {
-        remember(state, &entry).await;
+        return Ok(stays(Some("failed")));
     }
     Ok(Cleaned {
         path: path.to_owned(),
         outcome: Outcome::Removed,
-        freed_bytes: freed + size.total,
+        freed_bytes: gone.bytes + size.total,
         reason: None,
     })
 }
 
-/// Delete build output where it is, following no link. What stops halfway
-/// leaves part of a directory that can be built again, or deleted next time.
-async fn delete(tree: &Path, directories: &[String]) -> Result<()> {
-    for directory in directories {
-        // Deleting the one before may have taken a while.
-        if !raw(tree, &["ls-files", "-z", "--", directory])
-            .await?
-            .is_empty()
-        {
-            return Err(ApiError::conflict(format!("{directory} is tracked now")));
-        }
-        let (tree, directory) = (tree.to_owned(), directory.clone());
-        tokio::task::spawn_blocking(move || {
-            if !real_directory(&tree, &directory) {
-                return Err(std::io::ErrorKind::NotADirectory.into());
+/// What became of a worktree's build output.
+#[derive(Default)]
+struct Gone {
+    any: bool,
+    bytes: u64,
+    /// Why some of it stays.
+    reason: Option<&'static str>,
+}
+
+/// Delete build output where it is, one directory after the other. One with a
+/// checkout in it stays; anything else unexpected ends it there. What stops
+/// halfway can be built again, or deleted next time.
+async fn delete(entry: &Assessed) -> Gone {
+    let mut gone = Gone::default();
+    for directory in entry.artifacts() {
+        match delete_one(entry, &directory).await {
+            Ok(Ok(bytes)) => {
+                gone.any = true;
+                gone.bytes += bytes;
             }
-            std::fs::remove_dir_all(tree.join(&directory))
-        })
+            Ok(Err(reason)) => {
+                gone.reason = Some(reason);
+                if reason != "nested_worktree" {
+                    break;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(worktree = %entry.tree.path, directory, "build output was not deleted: {}", error.message);
+                gone.reason = Some("failed");
+                break;
+            }
+        }
+        reached("deleted", &entry.tree.path);
+    }
+    gone
+}
+
+/// Delete one directory, following no link; how much that freed, or why it
+/// stays. Deleting the ones before may have taken a while, so all that allows
+/// it is asked again: the slow search for checkouts, then the rest.
+async fn delete_one(
+    entry: &Assessed,
+    directory: &str,
+) -> Result<std::result::Result<u64, &'static str>> {
+    let tree = Path::new(&entry.tree.path);
+    let place = tree.join(directory);
+    let searched = place.clone();
+    let found = tokio::task::spawn_blocking(move || walk(&searched))
+        .await
+        .map_err(ApiError::internal)?;
+    if found.checkout {
+        return Ok(Err("nested_worktree"));
+    }
+    let Some(facts) = &entry.facts else {
+        return Ok(Err("check_failed"));
+    };
+    let admin = said(tree, &["rev-parse", "--absolute-git-dir"]).await?;
+    let marker = tokio::fs::read_to_string(Path::new(&admin).join(MARKER)).await;
+    let same = workspace_io::check_worktree_for_removal(tree).await?
+        && identity(tree).is_ok_and(|found| found == facts.identity)
+        && marker.ok() == facts.marker;
+    // The directory itself, not only what is in it. check-ignore refuses the
+    // literal pathspecs run_git asks for; `./` keeps a leading colon a name.
+    let name = format!("./{directory}");
+    let ask = [
+        "--no-literal-pathspecs",
+        "check-ignore",
+        "--no-index",
+        "--",
+        &name,
+    ];
+    let ignored = git_text(tree, &ask)
+        .await?
+        .is_some_and(|name| !name.is_empty());
+    let tracked = raw(tree, &["ls-files", "-z", "--", directory]).await?;
+    if !same || !ignored || !tracked.is_empty() || !real_directory(tree, directory) {
+        return Ok(Err("changed"));
+    }
+    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(place))
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
-    }
-    Ok(())
+    Ok(Ok(found.bytes))
 }
 
-/// Record a worktree from before the record once it is gone, so another one
-/// made at its path is not taken for it because sessions are still bound there.
-async fn remember(state: &AppState, entry: &Assessed) {
-    let (Some(ticket), Some(facts)) = (&entry.ticket, &entry.facts) else {
-        return;
+/// Record a worktree from before the record, which the person chose to remove.
+/// Should the removal fail it is one like any other from then on.
+async fn adopt(state: &AppState, entry: &Assessed) -> Result<()> {
+    let Some(ticket) = &entry.ticket else {
+        return Err(ApiError::conflict("the worktree has no ticket"));
     };
+    let (base, commit) = entry.start();
     let row = TicketWorktree {
         id: Uuid::new_v4(),
         path: entry.tree.path.clone(),
         workspace_id: ticket.workspace_id,
         ticket_id: ticket.id,
         branch: entry.branch.clone().unwrap_or_default(),
-        base: entry.start().0.unwrap_or_default().to_owned(),
-        base_commit: facts.head.clone(),
+        base: base.unwrap_or_default().to_owned(),
+        base_commit: commit.unwrap_or_default().to_owned(),
         created_at: Utc::now(),
     };
-    if let Err(error) = db(state, move |store| store.record_ticket_worktree(&row)).await {
-        tracing::warn!(worktree = %entry.tree.path, "removed worktree was not recorded: {}", error.message);
-    }
+    register(state, row).await
 }
 
 async fn clean_all(

@@ -805,21 +805,24 @@ async fn build_output_holding_another_repositorys_checkout_stays() {
         assert_eq!(kept["reason"], "nested_worktree", "{kept}");
     }
 
-    // One that appears once the cleanup has begun.
+    // One that appears after the last look for them.
     let late = rig.delivered("late", 1);
     commit(&late.path, "work", "x");
     build_output(&late.path);
     let inner = late.path.join("target/inner");
     let (repo, to) = (other.clone(), inner.clone());
-    at(&late.path, "claimed", move || {
+    at(&late.path, "measured", move || {
         git(
             &repo,
             &["worktree", "add", "-q", "-b", "late", to.to_str().unwrap()],
         );
         fs::write(to.join("unsaved"), "only here").unwrap();
     });
-    rig.clean(&late.path, "artifacts").await;
+    let kept = rig.clean(&late.path, "artifacts").await;
+    assert_eq!(kept["reason"], "nested_worktree", "{kept}");
+    assert_eq!(kept["outcome"], "artifacts_removed");
     assert!(inner.join("unsaved").exists());
+    assert!(!late.path.join("web/node_modules").exists());
 }
 
 #[tokio::test]
@@ -1030,6 +1033,20 @@ async fn a_deletion_that_fails_halfway_is_done_again_later() {
         assert!(!made.path.join("target").exists());
     }
 
+    // One from before the record is like any other once the person chose it.
+    let old = rig.made("old", TicketStage::Delivered, 30, false);
+    build_output(&old.path);
+    let stuck = old.path.join("target/debug");
+    allow(&stuck, 0o555);
+    let kept = rig.clean(&old.path, "worktree").await;
+    assert_eq!(kept["reason"], "failed", "{kept}");
+    let row = rig.listed(&old.path).await;
+    assert_eq!(row["status"], "removable", "{row}");
+    assert!(reasons(&row).is_empty() && row["auto_at"].is_string());
+    allow(&stuck, 0o755);
+    rig.sweep().await;
+    assert!(!old.path.exists());
+
     // By itself too, an hour later.
     let made = rig.delivered("swept", 30);
     build_output(&made.path);
@@ -1112,6 +1129,18 @@ async fn cleaning_holds_no_shared_lock_and_tendly_does_nothing_there_meanwhile()
             format!("/api/sessions/{}/task/close", made.session.id),
             json!({}),
         ),
+        (
+            format!("{workspace}/attachments?checkout={path}&name=x"),
+            json!({}),
+        ),
+        (
+            format!("/api/sessions/{}/attachments?name=x", made.session.id),
+            json!({}),
+        ),
+        (
+            format!("/api/sessions/{}/uploads?name=x", made.session.id),
+            json!({}),
+        ),
         (stage, json!({ "paths": ["file"] })),
         (remove, json!({ "path": path, "force": true })),
     ];
@@ -1136,4 +1165,108 @@ async fn cleaning_holds_no_shared_lock_and_tendly_does_nothing_there_meanwhile()
     let (done, ()) = tokio::join!(clean, watch);
     assert_eq!(done["outcome"], "removed", "{done}");
     assert!(crate::worktree_cleanup::unclaimed(path).is_ok());
+}
+
+#[tokio::test]
+async fn each_directory_is_checked_again_before_it_goes() {
+    let rig = Rig::new();
+    type Change = fn(&Path);
+    let cases: [(&str, Change); 3] = [
+        ("partly", |tree| {
+            let rules = "/target/\nweb/target/*\n!web/target/keep\n";
+            fs::write(tree.join(".gitignore"), rules).unwrap();
+            fs::write(tree.join("web/target/keep"), "mine").unwrap()
+        }),
+        ("tracked", |tree| {
+            fs::write(tree.join("web/target/keep"), "mine").unwrap();
+            git(tree, &["add", "-f", "web/target/keep"])
+        }),
+        ("another", |tree| {
+            fs::write(tree.join("web/target/keep"), "mine").unwrap();
+            let admin = output(tree, &["rev-parse", "--absolute-git-dir"]);
+            fs::remove_file(Path::new(&admin).join("tendly-ticket-worktree")).unwrap()
+        }),
+    ];
+    for (key, change) in cases {
+        for mode in ["artifacts", "worktree"] {
+            let made = rig.delivered(&format!("{key}-{mode}"), 30);
+            for directory in ["target", "web/target"] {
+                fs::create_dir(made.path.join(directory)).unwrap();
+                fs::write(made.path.join(directory).join("built"), "x").unwrap();
+            }
+            let tree = made.path.clone();
+            at(&made.path, "deleted", move || change(&tree));
+            let kept = rig.clean(&made.path, mode).await;
+            assert_eq!(kept["outcome"], "artifacts_removed", "{key}: {kept}");
+            assert_eq!(kept["reason"], "changed", "{key}: {kept}");
+            assert!(!made.path.join("target").exists());
+            let text = fs::read_to_string(made.path.join("web/target/keep")).unwrap();
+            assert_eq!(text, "mine");
+            assert!(made.path.join("web/target/built").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_old_worktree_that_cannot_be_recorded_is_not_removed() {
+    let rig = Rig::new();
+    let made = rig.made("old", TicketStage::Delivered, 30, false);
+    build_output(&made.path);
+    let admin = output(&made.path, &["rev-parse", "--absolute-git-dir"]);
+    let marker = Path::new(&admin).join("tendly-ticket-worktree");
+    fs::create_dir(&marker).unwrap();
+    let kept = rig.clean(&made.path, "worktree").await;
+    assert_eq!(kept["reason"], "failed", "{kept}");
+    assert_eq!(kept["outcome"], "skipped");
+    assert!(made.path.join("target/debug/big").exists());
+    assert_eq!(rig.f.state.store.ticket_worktrees().unwrap(), []);
+    // Only half of it written: still an old one, which only the person cleans.
+    fs::remove_dir(&marker).unwrap();
+    fs::write(&marker, Uuid::new_v4().to_string()).unwrap();
+    rig.sweep().await;
+    assert!(made.path.join("target/debug/big").exists());
+    assert_eq!(reasons(&rig.listed(&made.path).await), ["legacy"]);
+    let gone = rig.clean(&made.path, "worktree").await;
+    assert_eq!(gone["outcome"], "removed", "{gone}");
+}
+
+#[tokio::test]
+async fn uploads_wait_for_the_lock_only_once_they_have_arrived() {
+    let rig = Rig::new();
+    let made = rig.delivered("upload", 1);
+    let path = made.path.to_str().unwrap();
+    let urls = [
+        format!(
+            "/api/workspaces/{}/attachments?checkout={path}&name=x",
+            rig.workspace
+        ),
+        format!("/api/sessions/{}/attachments?name=x", made.session.id),
+        format!("/api/sessions/{}/uploads?name=x", made.session.id),
+    ];
+    let short = Duration::from_millis(300);
+    for url in &urls {
+        let held = rig.f.state.operations.lock().await;
+        let upload = call(rig.f.app(), "POST", url, json!({}));
+        tokio::pin!(upload);
+        let early = tokio::time::timeout(short, &mut upload).await;
+        assert!(early.is_err(), "{url} did not wait: {early:?}");
+        assert_eq!(output(&made.path, &["status", "--porcelain"]), "");
+        drop(held);
+        let (code, stored) = upload.await;
+        assert_eq!(code, StatusCode::OK, "{url}: {stored}");
+
+        // One that never arrives in full holds nothing up.
+        let body = futures_util::stream::pending::<std::io::Result<Vec<u8>>>();
+        let request = Request::builder()
+            .method("POST")
+            .uri(url)
+            .header("host", "127.0.0.1:8787")
+            .header("x-tendly-client", "web")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let slow = rig.f.app().oneshot(request);
+        tokio::pin!(slow);
+        assert!(tokio::time::timeout(short, &mut slow).await.is_err());
+        assert!(rig.f.state.operations.try_lock().is_ok(), "{url}");
+    }
 }
