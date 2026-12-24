@@ -9,6 +9,7 @@ import {
   readyToPair,
   remoteState,
   sidebarMachine,
+  splitInvite,
   ticketFromHash,
 } from "./peers.ts";
 import { zhCN } from "../i18n/index.ts";
@@ -39,6 +40,36 @@ test("pairing asks the server once there is an invite link, or an address and a 
   assert.equal(readyToPair("192.168.0.5:28789", "AB12"), true);
   assert.equal(readyToPair("192.168.0.5:28789", "  "), false);
   assert.equal(readyToPair("  ", "AB12"), false);
+});
+
+test("an invite link comes apart into the address to call and its code", () => {
+  assert.deepEqual(splitInvite("http://192.168.0.5:28789/#tendly-pair=AB12CD34EF56"), {
+    address: "http://192.168.0.5:28789",
+    code: "AB12CD34EF56",
+  });
+  assert.deepEqual(splitInvite("https://box.tail1.ts.net/#tendly-pair=AB12"), {
+    address: "https://box.tail1.ts.net",
+    code: "AB12",
+  });
+  assert.equal(splitInvite("https://box:8443/#tendly-pair=A1").address, "https://box:8443");
+  assert.equal(splitInvite("http://[fd7a:115c::1]:28789/#tendly-pair=A1").address, "http://[fd7a:115c::1]:28789");
+  assert.equal(splitInvite("http://box:1/settings/machines?x=1#tendly-pair=A1&y=2").address, "http://box:1");
+  assert.deepEqual(splitInvite(" \n http://box:1/#tendly-pair=A1\t "), { address: "http://box:1", code: "A1" });
+});
+
+test("what is not an invite link with a code is left as it was typed", () => {
+  for (const text of [
+    "http://box:1/#tendly-pair=",
+    "http://box:1/#tendly-pair=%20",
+    "http://box:1/",
+    "http://box:1/?tendly-pair=A1",
+    "192.168.0.5:28789",
+    "localhost:28789/#tendly-pair=A1",
+    "http://box:1/#tendly-pair=A1 and more words",
+    "AB12CD34EF56",
+    "",
+  ])
+    assert.equal(splitInvite(text), null, text);
 });
 
 test("every grant is named and explained, in both languages, from least to most", () => {

@@ -10,9 +10,9 @@ import {
   discoverPeers,
   foundAction,
   invitePeer,
-  looksLikeInvite,
   requestPairing,
   readyToPair,
+  splitInvite,
   openPeer,
   peerSessions,
   readPeers,
@@ -61,6 +61,33 @@ const link = ref(""),
   addError = ref(""),
   adding = ref(false);
 const linkOk = computed(() => readyToPair(link.value, code.value));
+/** An invite link in either field fills both: the address here, its code there. */
+function takeInvite(text: string): boolean {
+  const parts = splitInvite(text);
+  if (!parts) return false;
+  link.value = parts.address;
+  code.value = parts.code;
+  return true;
+}
+/** Pasted or dropped whole, it replaces what the fields held, wherever the caret was. */
+function takeTransfer(event: ClipboardEvent | DragEvent) {
+  const data = "clipboardData" in event ? event.clipboardData : (event as DragEvent).dataTransfer;
+  if (takeInvite(data?.getData("text") ?? "")) event.preventDefault();
+}
+/**
+ * Typed by hand, it is taken apart only once the field is left: splitting on the
+ * way would take the code at its first letter. Switching to another window keeps
+ * the field focused, so that is not leaving it.
+ */
+function leaveField(event: FocusEvent) {
+  const field = event.target as HTMLInputElement;
+  if (field !== document.activeElement) takeInvite(field.value);
+}
+function submitField(event: KeyboardEvent) {
+  if (isComposingKey(event)) return;
+  takeInvite((event.target as HTMLInputElement).value);
+  if (linkOk.value && !adding.value) void pair();
+}
 /**
  * A link to a tailnet name opens only while Tailscale runs here, on the same
  * tailnet. When it does not, pairing cannot work, and a line of the server's
@@ -545,10 +572,12 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 spellcheck="false"
                 autocomplete="off"
                 :placeholder="t('Invite link, or address like 192.168.0.5:28789')"
-                @keydown.enter="!isComposingKey($event) && linkOk && !adding && pair()"
+                @paste="takeTransfer"
+                @drop="takeTransfer"
+                @blur="leaveField"
+                @keydown.enter="submitField"
               />
               <input
-                v-if="!looksLikeInvite(link)"
                 v-model="code"
                 class="machine-code"
                 type="text"
@@ -556,7 +585,10 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 autocomplete="off"
                 :aria-label="t('Invite code')"
                 :placeholder="t('Invite code')"
-                @keydown.enter="!isComposingKey($event) && linkOk && !adding && pair()"
+                @paste="takeTransfer"
+                @drop="takeTransfer"
+                @blur="leaveField"
+                @keydown.enter="submitField"
               />
               <button
                 v-if="!needsTailscale"
@@ -963,6 +995,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .machine-link-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
 }
@@ -1007,9 +1040,15 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   font-size: var(--text-xs);
   color: var(--ink);
 }
+/* The address has a line to itself, so a whole one shows; the code and Pair share the next. */
+.machine-link {
+  flex: 0 0 100%;
+}
+.machine-link-row .small-button {
+  flex-shrink: 0;
+}
 .machine-code {
-  flex: 0 0 9.5em;
-  width: 9.5em;
+  flex: 1;
   font-family: var(--font-mono, monospace);
   text-transform: uppercase;
 }

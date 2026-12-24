@@ -187,6 +187,22 @@ export function looksLikeInvite(text: string): boolean {
     return false;
   }
 }
+/**
+ * An invite link taken apart: the address to call (scheme, host and port) and
+ * the code from its fragment. `null` for anything else, a link without a code
+ * included, which stays as it is for the server to explain.
+ */
+export function splitInvite(text: string): { address: string; code: string } | null {
+  try {
+    const url = new URL(text.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const code = new URLSearchParams(url.hash.replace(/^#/, "")).get("tendly-pair")?.trim() ?? "";
+    // The server takes letters and digits only; more than that is not just a link.
+    return /^[0-9a-z]+$/i.test(code) ? { address: url.origin, code } : null;
+  } catch {
+    return null;
+  }
+}
 /** Whether what was typed is enough to ask the server: an invite link, or an address and a code. */
 export function readyToPair(address: string, code: string): boolean {
   return looksLikeInvite(address) || (address.trim() !== "" && code.trim() !== "");

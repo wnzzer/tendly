@@ -194,6 +194,63 @@ test('a grant lowered there is what this machine sees, and removing the pairing 
   assert.deepEqual(pageErrors(theirs.errors), []);
 });
 
+test('a pasted invite link comes apart into address and code, each editable, and still pairs', async () => {
+  const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+  const code = link.split('=').at(-1);
+  const page = await machinesPage(mine, here);
+  const add = (await invites(page)).locator('.machine-invite-side').nth(1);
+  const address = add.locator('input.machine-link'), codeField = add.locator('input.machine-code');
+  const pair = add.getByRole('button', { name: '配对' });
+  const fields = async () => [await address.inputValue(), await codeField.inputValue()];
+  await mine.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: here.base });
+  const paste = async (field, text) => {
+    await page.evaluate(value => navigator.clipboard.writeText(value), text);
+    await field.press('ControlOrMeta+V');
+  };
+
+  // Into the address field, after what was there, over an old code.
+  await address.fill('old-box:1');
+  await codeField.fill('0LD');
+  await paste(address, `  ${link}  `);
+  assert.deepEqual(await fields(), [there.base, code]);
+  assert.equal(await pair.isEnabled(), true);
+  // Pasted or dropped into the code field, the same.
+  await address.fill('');
+  await codeField.fill('');
+  await paste(codeField, link);
+  assert.deepEqual(await fields(), [there.base, code]);
+  await address.fill('');
+  await codeField.fill('');
+  await codeField.evaluate((field, text) => {
+    const data = new DataTransfer();
+    data.setData('text/plain', text);
+    field.dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
+  }, link);
+  assert.deepEqual(await fields(), [there.base, code]);
+  // Typed, it stays whole until the field is left.
+  await address.fill('');
+  await codeField.fill('');
+  await address.pressSequentially(link);
+  assert.deepEqual(await fields(), [link, '']);
+  await address.blur();
+  assert.deepEqual(await fields(), [there.base, code]);
+
+  // A failed try keeps both; the address alone is put right and pairs.
+  await address.fill('http://127.0.0.1:1');
+  await pair.click();
+  await add.locator('.inline-error').waitFor();
+  assert.deepEqual(await fields(), ['http://127.0.0.1:1', code]);
+  await address.fill(there.base);
+  await address.press('Enter');
+  const peer = row(page, 'box-there');
+  await peer.waitFor();
+  await until(async () => (await address.inputValue()) === '' && (await codeField.inputValue()) === '', 10000, 'the fields to clear');
+  await peer.getByRole('button', { name: '移除' }).click();
+  await peer.getByRole('button', { name: '移除（两边同时）' }).click();
+  await page.getByText('还没有，可以在下方添加。').waitFor();
+  await page.close();
+});
+
 async function peerId() {
   const { peers } = await mine.api('/peers');
   return peers.find(peer => peer.name === 'box-there').id;
