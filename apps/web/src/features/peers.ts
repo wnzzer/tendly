@@ -187,7 +187,43 @@ export function looksLikeInvite(text: string): boolean {
     return false;
   }
 }
+/**
+ * An invite link taken apart: the address to call (scheme, host and port) and
+ * the code from its fragment. `null` for anything else, a link without a code
+ * included, which stays as it is for the server to explain.
+ */
+export function splitInvite(text: string): { address: string; code: string } | null {
+  try {
+    const url = new URL(text.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const code = new URLSearchParams(url.hash.replace(/^#/, "")).get("tendly-pair")?.trim() ?? "";
+    // The server takes letters and digits only; more than that is not just a link.
+    return /^[0-9a-z]+$/i.test(code) ? { address: url.origin, code } : null;
+  } catch {
+    return null;
+  }
+}
 /** Whether what was typed is enough to ask the server: an invite link, or an address and a code. */
 export function readyToPair(address: string, code: string): boolean {
   return looksLikeInvite(address) || (address.trim() !== "" && code.trim() !== "");
+}
+/**
+ * Whether what is being typed has got as far as a host, so that the field for
+ * the code can come up beside it: `192.`, `box:`, `http://box.`. A name alone
+ * may still be the start of anything.
+ */
+export function looksLikeAddress(text: string): boolean {
+  return /[^\s.:][.:]/.test(text.trim().replace(/^https?(:\/{0,2})?/i, ""));
+}
+/**
+ * What went wrong with a pairing, from the server's words (crates/server/src/
+ * peers.rs): the field to put right, if it is one of them, and a line to say it.
+ */
+export function pairProblem(message: string): { field?: "address" | "code"; title: string } {
+  if (/invite is not valid|not an invite code|no invite code|from different invites/i.test(message))
+    return { field: "code", title: "This invite code does not work" };
+  if (/cannot be reached/i.test(message)) return { field: "address", title: "That machine did not answer" };
+  if (/not a link to Tendly|is from this machine|is this machine|paired already|is that Tendly/i.test(message))
+    return { field: "address", title: "This address cannot be paired" };
+  return { title: "Pairing did not go through" };
 }

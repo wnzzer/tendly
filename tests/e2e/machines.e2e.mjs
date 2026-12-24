@@ -30,11 +30,19 @@ async function machinesPage(browser, gateway) {
   await page.locator('.machine-card .machine-hint, .machine-row').first().waitFor();
   return page;
 }
-/** The invite links, folded under the tailnet list. */
-async function invites(page) {
-  await page.locator('.machine-invites summary').click();
-  return page.locator('.machine-invites');
-}
+/** Where an invite link the other machine made is pasted. */
+const linkBox = page => {
+  const box = page.locator('.pair-link');
+  return {
+    box,
+    address: box.locator('.pair-address input'),
+    code: box.locator('.pair-code input'),
+    pair: box.locator('.pair-go'),
+    error: box.locator('.pair-error'),
+    values: async () => [await box.locator('.pair-address input').inputValue(), await box.locator('.pair-code input').inputValue()],
+  };
+};
+const focused = locator => locator.evaluate(element => element === document.activeElement);
 const row = (page, name) => page.locator('.machine-row').filter({ has: page.locator('.machine-name strong', { hasText: name }) });
 /**
  * Page errors, less the 404 a page address gets when the page is served from
@@ -45,17 +53,16 @@ const pageErrors = errors => errors.filter(error => !/^404 GET \/settings(\/\w+)
 test('an invite made on one machine pairs it with another, each granting its own', async () => {
   const invitePage = await machinesPage(theirs, there);
   await invitePage.locator('select[data-grant="here"]').selectOption('control');
-  const invite = await invites(invitePage);
+  const invite = invitePage.locator('.machine-invite-side');
   await invite.getByRole('button', { name: '生成邀请链接' }).click();
   const link = (await invite.locator('.machine-invite code').innerText()).trim();
   assert.match(link, new RegExp(`^${there.base}/#tendly-pair=[0-9A-F]{12}$`));
 
   const page = await machinesPage(mine, here);
-  const add = (await invites(page)).locator('.machine-invite-side').nth(1);
-  const pair = add.getByRole('button', { name: '配对' });
-  await add.locator('input.machine-link').fill('https://example.com/not-an-invite');
+  const { address, pair, error } = linkBox(page);
+  await address.fill('https://example.com/not-an-invite');
   assert.equal(await pair.isDisabled(), true, 'a link without a code is not offered');
-  await add.locator('input.machine-link').fill(link);
+  await address.fill(link);
   await page.locator('select[data-grant="here"]').selectOption('spawn');
   await pair.click();
   const peer = row(page, 'box-there');
@@ -73,9 +80,9 @@ test('an invite made on one machine pairs it with another, each granting its own
   assert.match(await back.innerText(), /你在那边可以\s*:\s*也可启动会话/);
 
   // The same link pairs nothing else.
-  await add.locator('input.machine-link').fill(link);
+  await address.fill(link);
   await pair.click();
-  await add.locator('.inline-error').waitFor();
+  await error.waitFor();
   assert.equal(await page.locator('.machine-row').count(), 1);
   assert.deepEqual(pageErrors(mine.errors).filter(error => !error.startsWith('409 POST /api/peers')), []);
   assert.deepEqual(pageErrors(theirs.errors), []);
@@ -192,6 +199,116 @@ test('a grant lowered there is what this machine sees, and removing the pairing 
   await theirPage.reload();
   await theirPage.getByText('还没有，可以在下方添加。').waitFor();
   assert.deepEqual(pageErrors(theirs.errors), []);
+});
+
+test('one field takes the invite link, comes apart into address and code, and pairs only when asked', async () => {
+  const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+  const secret = link.split('=').at(-1);
+  const page = await machinesPage(mine, here);
+  const { box, address, code, pair, error, values } = linkBox(page);
+  const clear = box.getByRole('button', { name: '清空重来' });
+  const asked = [];
+  page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/api/peers')) asked.push(request.url()); });
+  await mine.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: here.base });
+  const paste = async (field, text) => {
+    await page.evaluate(value => navigator.clipboard.writeText(value), text);
+    await field.press('ControlOrMeta+V');
+  };
+
+  // One field, named, and nothing else to fill in.
+  assert.equal(await box.getByRole('textbox').count(), 1);
+  await box.getByRole('textbox', { name: '邀请链接或地址' }).waitFor();
+  assert.equal(await pair.isVisible(), false);
+
+  // Pasted, it comes apart, waits on Pair, and asks nothing of anyone.
+  await paste(address, `  ${link}  `);
+  assert.deepEqual(await values(), [there.base, secret]);
+  assert.equal(await box.getByRole('textbox').count(), 2);
+  await until(() => focused(pair), 2000, 'the focus to be on Pair');
+  await page.waitForTimeout(300);
+  assert.deepEqual(asked, []);
+  // Another link takes its place, from either field, pasted or dropped.
+  await paste(code, 'http://box:1/#tendly-pair=A1');
+  assert.deepEqual(await values(), ['http://box:1', 'A1']);
+  await code.evaluate((field, text) => {
+    const data = new DataTransfer();
+    data.setData('text/plain', text);
+    field.dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
+  }, link);
+  assert.deepEqual(await values(), [there.base, secret]);
+  // Cleared, it is the one field again.
+  await clear.click();
+  assert.deepEqual(await values(), ['', '']);
+  assert.equal(await code.isVisible(), false);
+  assert.equal(await focused(address), true);
+
+  // Typed, an address brings up the code beside it without taking the focus…
+  await address.pressSequentially('192');
+  assert.equal(await code.isVisible(), false);
+  await address.pressSequentially('.168.0.5:1');
+  await code.waitFor();
+  assert.equal(await focused(address), true);
+  assert.equal(await pair.isDisabled(), true);
+  // …and a link stays whole until the field is left.
+  await address.fill('');
+  await address.pressSequentially(link);
+  assert.deepEqual(await values(), [link, '']);
+  await address.blur();
+  assert.deepEqual(await values(), [there.base, secret]);
+  // By hand from the start.
+  await clear.click();
+  await box.getByRole('button', { name: '手动填写' }).click();
+  await code.waitFor();
+  assert.equal(await focused(address), true);
+
+  // An input method picking a candidate with Enter does not pair.
+  await address.fill('http://127.0.0.1:1');
+  await code.fill(secret);
+  await code.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  await page.waitForTimeout(200);
+  assert.deepEqual(asked, []);
+
+  // A failed try keeps both and goes to the field at fault; put right, it pairs.
+  await code.press('Enter');
+  await error.waitFor();
+  assert.deepEqual(await values(), ['http://127.0.0.1:1', secret]);
+  assert.equal(await address.getAttribute('aria-invalid'), 'true');
+  await until(() => focused(address), 2000, 'the focus to be on the address');
+  await address.fill(there.base);
+  assert.equal(await error.count(), 0);
+  await code.fill('000000000000');
+  await code.press('Enter');
+  await error.waitFor();
+  assert.equal(await code.getAttribute('aria-invalid'), 'true');
+  await paste(code, link);
+  await until(() => focused(pair), 2000, 'the focus to be on Pair');
+  await page.keyboard.press('Enter');
+  const peer = row(page, 'box-there');
+  await peer.waitFor();
+  await box.getByText('已与 box-there 配对').waitFor();
+  assert.deepEqual(await values(), ['', '']);
+  assert.equal(asked.length, 3);
+  await peer.getByRole('button', { name: '移除' }).click();
+  await peer.getByRole('button', { name: '移除（两边同时）' }).click();
+  await page.getByText('还没有，可以在下方添加。').waitFor();
+  await page.close();
+});
+
+test('the box fits whatever room it has', async () => {
+  const page = await machinesPage(mine, here);
+  const { box, address, code, pair } = linkBox(page);
+  for (const width of [320, 375, 800, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await address.fill('http://192.168.0.5:28789');
+    await code.fill('000000000000');
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width}`);
+    for (const field of [address, code])
+      assert.equal(await field.evaluate(input => input.scrollWidth <= input.clientWidth), true, `${width}: shown whole`);
+    const [outer, button] = [await box.boundingBox(), await pair.boundingBox()];
+    assert.ok(button.x >= outer.x && button.x + button.width <= outer.x + outer.width + 0.5, `${width}: Pair inside`);
+  }
+  await page.close();
 });
 
 async function peerId() {

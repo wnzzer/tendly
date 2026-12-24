@@ -5,10 +5,13 @@ import {
   GRANT_LABELS,
   GRANT_NOTES,
   foundAction,
+  looksLikeAddress,
   looksLikeInvite,
+  pairProblem,
   readyToPair,
   remoteState,
   sidebarMachine,
+  splitInvite,
   ticketFromHash,
 } from "./peers.ts";
 import { zhCN } from "../i18n/index.ts";
@@ -39,6 +42,63 @@ test("pairing asks the server once there is an invite link, or an address and a 
   assert.equal(readyToPair("192.168.0.5:28789", "AB12"), true);
   assert.equal(readyToPair("192.168.0.5:28789", "  "), false);
   assert.equal(readyToPair("  ", "AB12"), false);
+});
+
+test("an invite link comes apart into the address to call and its code", () => {
+  assert.deepEqual(splitInvite("http://192.168.0.5:28789/#tendly-pair=AB12CD34EF56"), {
+    address: "http://192.168.0.5:28789",
+    code: "AB12CD34EF56",
+  });
+  assert.deepEqual(splitInvite("https://box.tail1.ts.net/#tendly-pair=AB12"), {
+    address: "https://box.tail1.ts.net",
+    code: "AB12",
+  });
+  assert.equal(splitInvite("https://box:8443/#tendly-pair=A1").address, "https://box:8443");
+  assert.equal(splitInvite("http://[fd7a:115c::1]:28789/#tendly-pair=A1").address, "http://[fd7a:115c::1]:28789");
+  assert.equal(splitInvite("http://box:1/settings/machines?x=1#tendly-pair=A1&y=2").address, "http://box:1");
+  assert.deepEqual(splitInvite(" \n http://box:1/#tendly-pair=A1\t "), { address: "http://box:1", code: "A1" });
+});
+
+test("what is not an invite link with a code is left as it was typed", () => {
+  for (const text of [
+    "http://box:1/#tendly-pair=",
+    "http://box:1/#tendly-pair=%20",
+    "http://box:1/",
+    "http://box:1/?tendly-pair=A1",
+    "192.168.0.5:28789",
+    "localhost:28789/#tendly-pair=A1",
+    "http://box:1/#tendly-pair=A1 and more words",
+    "AB12CD34EF56",
+    "",
+  ])
+    assert.equal(splitInvite(text), null, text);
+});
+
+test("the code is asked for once what is typed has got as far as a host", () => {
+  for (const text of ["192.", "box:28789", "http://box.", "https://a.b", "[fd7a:", "localhost:"])
+    assert.equal(looksLikeAddress(text), true, text);
+  for (const text of ["", " ", "h", "http", "http:", "http://", "https://box", "box", ".", ":1", "AB12CD34EF56"])
+    assert.equal(looksLikeAddress(text), false, text);
+});
+
+test("a failed pairing points at the field to put right, in both languages", () => {
+  const field = message => {
+    const { field, title } = pairProblem(message);
+    assert.ok(zhCN[title], `missing translation: ${title}`);
+    return field;
+  };
+  assert.equal(
+    field("192.168.0.5: That invite is not valid. It may have expired or been used; make a new one."),
+    "code",
+  );
+  assert.equal(field("That is not an invite code"), "code");
+  assert.equal(field("The link and the code are from different invites"), "code");
+  assert.equal(field("box cannot be reached: nothing answered at its address."), "address");
+  assert.equal(field("That is not a link to Tendly"), "address");
+  assert.equal(field("That machine is paired already. Remove it first to pair again."), "address");
+  assert.equal(field("That invite is from this machine. Use it on the other one."), "address");
+  assert.equal(field("box: it answered 404 Not Found; is that Tendly, and up to date?"), "address");
+  assert.equal(field("The two machines run different versions of Tendly. Update both, then pair again."), undefined);
 });
 
 test("every grant is named and explained, in both languages, from least to most", () => {
