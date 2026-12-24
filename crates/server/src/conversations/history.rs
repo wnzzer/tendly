@@ -52,13 +52,22 @@ struct SearchQuery {
     q: String,
     limit: Option<usize>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationSearchQuery {
+    q: String,
+    limit: Option<usize>,
+    /// Search the calls made and what they answered too, not only what was said.
+    #[serde(default)]
+    tools: bool,
+}
 /// Where words appear in the whole conversation, newest first: the event,
-/// the message or call it belongs to, and the words around it. The view
-/// reads older pages as far as it needs to show one.
+/// the message or call it belongs to, how often it shows them, and the words
+/// around the first. The view reads older pages as far as it needs to show one.
 async fn search_conversation(
     State(state): State<AppState>,
     Path(id): Path<SessionId>,
-    Query(query): Query<SearchQuery>,
+    Query(query): Query<ConversationSearchQuery>,
 ) -> Result<Json<Value>> {
     session_record(&state, id).await?;
     if query.q.chars().count() > 200 {
@@ -67,12 +76,15 @@ async fn search_conversation(
     let limit = query.limit.unwrap_or(SEARCH_LIMIT).clamp(1, SEARCH_LIMIT);
     let text = query.q.clone();
     // One more than asked says whether there are more than were sent.
-    let mut hits = db(&state, move |s| s.search_conversation(id, &text, limit + 1)).await?;
+    let mut hits = db(&state, move |s| {
+        s.search_conversation(id, &text, query.tools, limit + 1)
+    })
+    .await?;
     let more = hits.len() > limit;
     hits.truncate(limit);
     let hits: Vec<Value> = hits
         .into_iter()
-        .map(|hit| json!({"seq":hit.seq,"kind":hit.kind,"id":hit.id,"snippet":hit.snippet}))
+        .map(|hit| json!({"seq":hit.seq,"kind":hit.kind,"id":hit.id,"count":hit.count,"snippet":hit.snippet}))
         .collect();
     Ok(Json(json!({"hits":hits,"more":more})))
 }
