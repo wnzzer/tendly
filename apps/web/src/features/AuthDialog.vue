@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { errorMessage, json, request } from "./api";
+import ActionButton from "./ActionButton.vue";
 import ModalDialog from "./ModalDialog.vue";
 import { useI18n } from "../i18n";
 const { t } = useI18n();
@@ -60,9 +61,9 @@ async function signIn() {
         }}<input v-model="token" name="password" type="password" required autocomplete="current-password" autofocus
       /></label>
       <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
-      <button class="primary-button" :disabled="busy || !token">
-        {{ t(busy ? "Connecting…" : "Connect securely") }}
-      </button>
+      <ActionButton type="submit" class="primary-button" :busy="busy" :busy-label="t('Connecting…')" :disabled="!token">
+        {{ t("Connect securely") }}
+      </ActionButton>
     </form></ModalDialog
   >
 </template>

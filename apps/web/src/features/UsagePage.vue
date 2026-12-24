@@ -7,6 +7,9 @@ import EndpointBalances from "./EndpointBalances.vue";
 import PageShell from "./PageShell.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
+import ActionButton from "./ActionButton.vue";
+import ProgressBar from "./ProgressBar.vue";
+import Skeleton from "./Skeleton.vue";
 import { useI18n } from "../i18n";
 import { formatDuration, levelFor } from "./system-format";
 import { useAccountChecks } from "./account-checks";
@@ -388,9 +391,9 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
     @back="emit('back')"
   >
     <template #actions
-      ><button class="secondary-button" :disabled="loading" @click="refresh">
+      ><ActionButton class="secondary-button" :busy="loading" :ok="!error" @click="refresh">
         <Icon name="refresh" :size="14" />{{ t("Refresh") }}
-      </button></template
+      </ActionButton></template
     >
     <div class="usage">
       <p v-if="unsupported" class="inline-notice">
@@ -406,20 +409,21 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
           <header>
             <ProviderIcon :provider="account.provider" :size="15" /><strong>{{ account.name }}</strong
             ><span v-if="account.plan" class="plan">{{ account.plan }}</span
-            ><button
+            ><ActionButton
               v-if="quotaSource(account.id)"
-              type="button"
               class="icon-button quota-refresh"
-              :class="{ busy: checks.pending.has(account.id) }"
-              :aria-busy="checks.pending.has(account.id)"
-              :disabled="checks.pending.has(account.id) || checks.wait(account.id) > 0"
+              :busy="checks.pending.has(account.id)"
+              :busy-label="t('Checking…')"
+              :ok="!quotaNotice(account.id)"
+              :disabled="checks.wait(account.id) > 0"
               :aria-label="quotaRefreshTitle(account.id)"
               :title="quotaRefreshTitle(account.id)"
               @click="refreshQuota(account.id)"
             >
-              <Icon name="refresh" :size="13" /><small v-if="checks.pending.has(account.id)">{{ t("Checking…") }}</small
-              ><small v-else-if="checks.wait(account.id) > 0">{{ checks.wait(account.id) }}</small>
-            </button>
+              <Icon name="refresh" :size="13" /><small v-if="checks.wait(account.id) > 0">{{
+                checks.wait(account.id)
+              }}</small>
+            </ActionButton>
           </header>
           <div v-for="row in account.windows" :key="row.window" :class="['quota-line', level(row.used_percent)]">
             <span class="quota-window">{{ windowShort(row) }}</span>
@@ -434,7 +438,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
               <template v-else>{{ noEstimate(row) || t("Unavailable") }}</template>
             </span>
             <span class="quota-percent">{{ Math.max(0, 100 - Math.round(row.used_percent)) }}%</span>
-            <span class="quota-bar"><i :style="{ width: Math.max(0, 100 - row.used_percent) + '%' }" /></span>
+            <ProgressBar class="quota-bar" :value="100 - row.used_percent" enter />
             <small class="quota-meta"
               >{{ resetText(row) }}<template v-if="staleRow(row)"> · {{ t("Old data") }}</template
               ><template v-if="row.low_confidence && row.estimated_remaining_tokens !== null">
@@ -507,9 +511,12 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
         </div>
       </div>
 
-      <div v-if="!report && loading" class="pane-empty">
-        <p>{{ t("Reading client logs… the first read of a long history takes a moment.") }}</p>
-      </div>
+      <Skeleton
+        v-if="!report && loading"
+        kind="cards"
+        :count="4"
+        :label="t('Reading client logs… the first read of a long history takes a moment.')"
+      />
       <template v-if="report">
         <div class="tiles">
           <article v-for="tile in mainTiles" :key="tile.key" :class="['tile', 'main', tile.tone]" :title="tile.hint">
@@ -690,7 +697,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
                     <td>
                       <span class="name"
                         ><ProviderIcon :provider="row.provider" :size="13" />{{ row.model || t("Unknown model") }}</span
-                      ><span class="share"><i :style="{ width: (row.total / modelMax) * 100 + '%' }" /></span>
+                      ><ProgressBar class="share" :value="(row.total / modelMax) * 100" />
                     </td>
                     <td>{{ formatTokens(row.total) }}</td>
                     <td>{{ Math.round(cacheHitRate(row)) }}%</td>
@@ -725,8 +732,11 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
                           min="0"
                           step="0.01"
                           :aria-label="t('Cache read price')"
-                        /><button class="small-button primary" :disabled="savingPrice" @click="savePrice(row.model)">
-                          {{ t("Save") }}</button
+                        /><ActionButton
+                          class="small-button primary"
+                          :busy="savingPrice"
+                          @click="savePrice(row.model)"
+                          >{{ t("Save") }}</ActionButton
                         ><button class="small-button" @click="editing = undefined">{{ t("Cancel") }}</button></template
                       >
                       <template v-else
@@ -761,8 +771,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
               <li v-for="[cwd, total] in report.directories.slice(0, 8)" :key="cwd" :title="cwd">
                 <button type="button" @click="filter.project = cwd">
                   <strong>{{ projectName(cwd) }}</strong><small>{{ cwd }}</small></button
-                ><span class="share"><i :style="{ width: (total / directoryMax) * 100 + '%' }" /></span
-                ><b>{{ formatTokens(total) }}</b>
+                ><ProgressBar class="share" :value="(total / directoryMax) * 100" /><b>{{ formatTokens(total) }}</b>
               </li>
             </ul>
           </section>
@@ -869,19 +878,6 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
-.quota-refresh.busy svg {
-  animation: quota-spin 1s linear infinite;
-}
-@keyframes quota-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .quota-refresh.busy svg {
-    animation: none;
-  }
-}
 @media (pointer: coarse) {
   .quota-refresh {
     min-width: 40px;
@@ -936,26 +932,11 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   color: var(--quota);
 }
 .quota-bar {
+  --bar-tone: var(--quota);
   grid-column: 2 / 4;
-  height: 6px;
-  border-radius: var(--radius-full);
-  background: var(--fill);
-  overflow: hidden;
-}
-.quota-bar i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--quota);
-  transition: width 0.6s ease;
 }
 .quota-meta {
   grid-column: 2 / 4;
-}
-@media (prefers-reduced-motion: reduce) {
-  .quota-bar i {
-    transition: none;
-  }
 }
 .filters {
   display: flex;
@@ -1333,19 +1314,10 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   font-family: var(--font-body);
 }
 .share {
-  display: block;
-  height: 4px;
+  --bar-tone: var(--ink-soft);
+  --bar-height: 4px;
   margin-top: 6px;
   max-width: 240px;
-  border-radius: var(--radius-full);
-  background: var(--fill);
-  overflow: hidden;
-}
-.share i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--ink-soft);
 }
 .muted {
   color: var(--muted);

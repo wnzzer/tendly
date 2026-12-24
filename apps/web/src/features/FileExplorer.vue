@@ -13,6 +13,7 @@ import { nameTaken, newFilePath, renamedPath } from "./file-actions";
 import { directoriesToReload, onFilesChanged } from "./file-watch";
 import type { SearchResults } from "./file-search";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import ContextMenu from "./ContextMenu.vue";
 import { filePane } from "./pane-context";
 import { copyText as writeClipboard } from "./clipboard";
@@ -757,7 +758,12 @@ defineExpose({ reveal });
           class="tree-folder-state"
           :style="{ '--tree-depth': row.depth + 1 }"
         >
-          <p v-if="directories.get(row.entry.path)?.loading" role="status">{{ t("Loading files…") }}</p>
+          <Skeleton
+            v-if="directories.get(row.entry.path)?.loading"
+            kind="rows"
+            :count="2"
+            :label="t('Loading files…')"
+          />
           <div v-else-if="directories.get(row.entry.path)?.error" class="tree-error" role="alert">
             <span>{{ directories.get(row.entry.path)?.error }}</span><button
               class="text-button"
@@ -771,7 +777,7 @@ defineExpose({ reveal });
           </p>
         </div>
       </template>
-      <div v-if="root?.loading" class="small-empty" role="status">{{ t("Loading files…") }}</div>
+      <Skeleton v-if="root?.loading" kind="rows" :count="8" :label="t('Loading files…')" />
       <div v-else-if="root?.loaded && !rows.length" class="small-empty">
         {{ t(query.trim() ? "No matching loaded files." : "This directory is empty.") }}
       </div>

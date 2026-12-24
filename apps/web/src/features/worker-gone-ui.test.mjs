@@ -70,7 +70,10 @@ test("TicketDetails shows a primary Restart button when the worker exited and ke
     }),
   );
   assert.match(html, /Stuck \(worker exited\)/);
-  assert.match(html, /<button type="button" class="small-button primary"[^>]*>Restart<\/button>/);
+  assert.match(
+    html,
+    /<button type="button" class="small-button primary"[^>]*>(<!--\[-->)?Restart(<!--\]-->)?<\/button>/,
+  );
   assert.match(html, /role="menuitem"[^>]*>Continue on another endpoint<\/button>/);
 });
 

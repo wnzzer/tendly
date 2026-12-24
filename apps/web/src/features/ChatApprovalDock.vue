@@ -7,9 +7,10 @@
  * It draws a request and collects the answers (useApprovalAnswers, held by the
  * session); deciding is the session's.
  */
-import { computed, reactive } from "vue";
+import { computed, reactive, ref } from "vue";
 import type { Session } from "@tendly/protocol";
 import ApprovalCommand from "./ApprovalCommand.vue";
+import ActionButton from "./ActionButton.vue";
 import Icon from "./Icon.vue";
 import { MarkdownContent } from "./MarkdownContent";
 import type { ApprovalAnswers, ApprovalItem } from "./approval-answers";
@@ -55,6 +56,12 @@ const target = (item: ApprovalItem) => {
   const named = approvalTarget(item);
   return item.scope?.outside?.includes(named) ? "" : named;
 };
+/** The button pressed last: while its answer is on its way, that one shows so. */
+const pressed = ref("");
+function approve(item: ApprovalItem, decision: ApprovalDecision) {
+  pressed.value = `${item.id}:${decision}`;
+  emit("approve", item, decision);
+}
 /** Requests folded to their title line, to read the conversation above them. A new request arrives open. */
 const foldedApprovals = reactive(new Set<string>());
 function toggleApprovalFold(id: string) {
@@ -220,10 +227,10 @@ const acceptKey = formatChord(CHORDS.confirm),
           >
         </fieldset>
         <footer v-if="approvalChoices(item).length" class="chat-approval-actions">
-          <button
+          <ActionButton
             v-for="choice in [...approvalChoices(item)].reverse()"
             :key="choice"
-            type="button"
+            :busy="!!busy && busy === item.id && pressed === `${item.id}:${choice}`"
             :class="
               choice === 'accept'
                 ? 'allow'
@@ -234,12 +241,12 @@ const acceptKey = formatChord(CHORDS.confirm),
                     : 'cancel'
             "
             :disabled="preview || !!busy || !connected || (choice === 'accept' && answers.incomplete(item))"
-            @click="emit('approve', item, choice)"
+            @click="approve(item, choice)"
           >
             {{ t(choice === "accept" && item.questions.length ? "Submit answers" : DECISION_LABEL[choice])
             }}<kbd v-if="choice === 'accept' && !mobile" class="chat-approval-key">{{ acceptKey }}</kbd
             ><kbd v-else-if="choice === 'decline' && !mobile" class="chat-approval-key">{{ declineKey }}</kbd>
-          </button>
+          </ActionButton>
         </footer>
         <p v-else class="chat-approval-note">
           {{ t("This native approval needs the original client. No permission was granted automatically.") }}

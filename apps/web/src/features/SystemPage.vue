@@ -5,6 +5,8 @@ import { ApiError, errorMessage, providerLabel, request } from "./api";
 import PageShell from "./PageShell.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
+import ProgressBar from "./ProgressBar.vue";
+import Skeleton from "./Skeleton.vue";
 import HostHistory from "./HostHistory.vue";
 import { gigahertz, watts } from "./host-history";
 import { preferences } from "./preferences";
@@ -276,9 +278,7 @@ const subtitle = computed(() => {
         </p>
         <HostHistory :sessions="sessions" :cores="0" off-noted @open-session="emit('openSession', $event)" />
       </template>
-      <div v-else-if="!detail && !unsupported" class="pane-empty">
-        <p>{{ t("Reading this host…") }}</p>
-      </div>
+      <Skeleton v-else-if="!detail && !unsupported" kind="cards" :count="6" :label="t('Reading this host…')" />
       <template v-if="detail">
         <div class="system-facts">
           <span
@@ -381,7 +381,7 @@ const subtitle = computed(() => {
               <span>{{ t("Disk") }}</span><small>{{ mainDisk.mount_point }}</small>
             </header>
             <strong>{{ formatBytes(mainDisk.available_bytes) }}</strong>
-            <div class="bar" :style="{ '--fill': diskPercent(mainDisk) + '%' }" />
+            <ProgressBar class="bar" :value="diskPercent(mainDisk)" enter />
             <footer>{{ t("free of {total}", { total: formatBytes(mainDisk.total_bytes) }) }}</footer>
           </article>
           <article class="system-tile ok">
@@ -417,7 +417,7 @@ const subtitle = computed(() => {
                 :class="['core', levelFor(core)]"
                 :title="`#${index} · ${Math.round(core)}%`"
               >
-                <i :style="{ '--fill': Math.min(100, core) + '%' }" />
+                <i :style="{ transform: `scaleY(${Math.min(100, core) / 100})` }" />
               </div>
             </div>
           </section>
@@ -435,7 +435,7 @@ const subtitle = computed(() => {
                     ><template v-if="disk.read_only"> · {{ t("read-only") }}</template></small
                   >
                 </div>
-                <div :class="['bar', levelFor(diskPercent(disk))]" :style="{ '--fill': diskPercent(disk) + '%' }" />
+                <ProgressBar :class="['bar', levelFor(diskPercent(disk))]" :value="diskPercent(disk)" enter />
                 <small class="row-foot">{{
                   t("{free} free of {total}", {
                     free: formatBytes(disk.available_bytes),
@@ -686,13 +686,8 @@ const subtitle = computed(() => {
   opacity: 0.7;
 }
 .bar {
-  --fill: 0%;
   --tone: var(--accent);
-  position: relative;
-  height: 6px;
-  border-radius: var(--radius-full);
-  background: var(--fill);
-  overflow: hidden;
+  --bar-tone: var(--tone);
   margin-top: 6px;
 }
 .bar.warn {
@@ -703,15 +698,6 @@ const subtitle = computed(() => {
 }
 .system-tile .bar {
   --tone: inherit;
-}
-.bar::after {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: var(--fill);
-  border-radius: inherit;
-  background: var(--tone);
-  transition: width 0.6s var(--ease-out);
 }
 .system-grid {
   display: grid;
@@ -759,11 +745,11 @@ const subtitle = computed(() => {
 }
 .core i {
   position: absolute;
-  inset: auto 0 0 0;
-  height: var(--fill);
+  inset: 0;
+  transform-origin: 50% 100%;
   background: var(--tone);
   opacity: 0.85;
-  transition: height 0.6s var(--ease-out);
+  transition: transform var(--duration-normal) var(--ease-out);
 }
 .rows {
   list-style: none;
@@ -898,7 +884,6 @@ const subtitle = computed(() => {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .bar::after,
   .core i {
     transition: none;
   }

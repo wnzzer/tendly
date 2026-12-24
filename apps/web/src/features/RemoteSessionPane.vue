@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, provide, ref } from "vue";
 import type { EndpointProfile, PaneNode, Session } from "@tendly/protocol";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import SessionPane from "./SessionPane.vue";
 import { errorMessage, rememberRemote, request, sessionPath } from "./api";
 import { paneString } from "./pane-context";
@@ -110,9 +111,7 @@ function openWindow() {
         </button>
       </div>
     </div>
-    <div v-else class="pane-empty">
-      <p>{{ t("Loading…") }}</p>
-    </div>
+    <Skeleton v-else class="remote-pane-loading" />
   </section>
 </template>
 
@@ -125,6 +124,9 @@ function openWindow() {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+}
+.remote-pane-loading {
+  padding: var(--space-5, 20px);
 }
 .remote-pane-bar {
   display: flex;

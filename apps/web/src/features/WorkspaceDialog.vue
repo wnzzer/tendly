@@ -6,6 +6,7 @@ import { errorMessage, json, request } from "./api";
 import { backendCapabilities } from "./backend-capabilities";
 import { addHostRoot, isOutsideRoots, loadHostRoots } from "./host-roots";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import ModalDialog from "./ModalDialog.vue";
 
 interface DirectoryRoot {
@@ -262,14 +263,15 @@ onUnmounted(() => {
         </div>
 
         <div class="directory-list" role="list" :aria-label="t('Folders')">
-          <p v-if="browsing" class="directory-empty" role="status">{{ t("Loading folders…") }}</p>
+          <!-- The folder being left stays, held, until the next one is read. -->
+          <Skeleton v-if="browsing && !listing" kind="rows" :count="5" :label="t('Loading folders…')" />
           <template v-else-if="listing">
             <button
               v-for="entry in entries"
               :key="entry.path"
               type="button"
               class="directory-row"
-              :disabled="busy"
+              :disabled="busy || browsing"
               @click="browse(entry.path)"
             >
               <Icon name="folder" :size="17" /><span>{{ entry.name }}</span

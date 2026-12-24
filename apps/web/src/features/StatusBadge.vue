@@ -144,7 +144,7 @@ const props = defineProps<{ kind: StatusKind; live?: boolean; label?: string; in
   display: none;
 }
 .live.starting {
-  animation: status-turn 1s linear infinite;
+  animation: spin 0.9s linear infinite;
 }
 @keyframes status-breathe {
   0% {
@@ -155,11 +155,6 @@ const props = defineProps<{ kind: StatusKind; live?: boolean; label?: string; in
   100% {
     transform: scale(1.9);
     opacity: 0;
-  }
-}
-@keyframes status-turn {
-  to {
-    transform: rotate(360deg);
   }
 }
 @media (prefers-reduced-motion: reduce) {

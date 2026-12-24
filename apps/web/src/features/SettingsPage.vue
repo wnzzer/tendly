@@ -106,6 +106,11 @@ const removeGuard = useRouter().beforeEach((to, from) => {
   return new Promise<boolean>(resolve => page.requestLeave(() => resolve(true)));
 });
 onBeforeUnmount(removeGuard);
+// The page itself already comes in; after that, each section swapped in does.
+const moved = ref(false);
+watch(section, () => {
+  moved.value = true;
+});
 function select(next: SettingsSection) {
   if (next !== section.value) emit("navigate", next);
 }
@@ -130,7 +135,7 @@ function select(next: SettingsSection) {
       <div
         :class="[
           'settings-page',
-          { wide: section === 'usage' || section === 'system', roomy: section === 'endpoints' },
+          { wide: section === 'usage' || section === 'system', roomy: section === 'endpoints', moved },
         ]"
       >
         <PreferencesPanel v-if="section === 'preferences'" :profiles="profiles" />
@@ -169,6 +174,9 @@ function select(next: SettingsSection) {
 </template>
 
 <style scoped>
+.settings-page.moved > :deep(*) {
+  animation: reveal var(--duration-normal) var(--ease-out);
+}
 /* A page now: the section list stays put beside the content, which scrolls
    with the page. */
 .settings-layout {

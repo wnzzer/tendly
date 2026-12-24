@@ -143,7 +143,14 @@ const dash = computed(() =>
   stroke: var(--quota);
   stroke-width: 7;
   stroke-linecap: round;
-  transition: stroke-dasharray 0.6s cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* An arc has no transform to draw it by; this is one small ring, seldom changed. */
+  transition: stroke-dasharray var(--duration-normal) var(--ease-out);
+  animation: quota-enter var(--duration-normal) var(--ease-out);
+}
+@keyframes quota-enter {
+  from {
+    stroke-dasharray: 0 163.4;
+  }
 }
 .quota-figure {
   grid-row: 1;
@@ -212,6 +219,7 @@ const dash = computed(() =>
 @media (prefers-reduced-motion: reduce) {
   .quota-value {
     transition: none;
+    animation: none;
   }
 }
 </style>
