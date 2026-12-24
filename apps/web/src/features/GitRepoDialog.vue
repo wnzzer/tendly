@@ -129,9 +129,9 @@ onMounted(loadTags);
             ? t("Delete tag {tag} here? A copy already pushed stays on the remote.", { tag: confirming.name })
             : t("Delete tag {tag} from the remote? Others who fetched it keep their copy.", { tag: confirming.name })
       }}</span>
-      <span class="flex-spacer" /><button type="button" class="small-button danger" :disabled="busy" @click="confirm">
-        {{ t("Delete") }}</button
-      ><button type="button" class="small-button" @click="confirming = undefined">{{ t("Cancel") }}</button>
+      <span class="flex-spacer" /><button type="button" class="small-button" @click="confirming = undefined">
+        {{ t("Cancel") }}</button
+      ><button type="button" class="small-button danger" :disabled="busy" @click="confirm">{{ t("Delete") }}</button>
     </div>
     <section v-if="tab === 'remotes'" class="git-repo-list">
       <div v-for="remote in git.remotes.value" :key="remote.name" class="git-repo-row">

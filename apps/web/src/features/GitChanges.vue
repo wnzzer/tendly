@@ -224,6 +224,13 @@ const hunkActions = computed(() => {
 const canCommit = computed(
   () => !!message.value.trim() && (stagedFiles.value.length > 0 || amend.value) && !conflicted.value.length,
 );
+const commitLabel = computed(() =>
+  busy.value
+    ? t("Working…")
+    : amend.value
+      ? t("Amend commit")
+      : t("Commit staged ({count})", { count: stagedFiles.value.length }),
+);
 /** `stageFirst`: stage these too, in the same action, before committing. */
 async function commit(then?: "push", stageFirst: GitFile[] = []) {
   if (busy.value || !message.value.trim() || conflicted.value.length || (!stageFirst.length && !canCommit.value))
@@ -339,14 +346,12 @@ onBeforeUnmount(() => {
           ><input v-model="amend" type="checkbox" :disabled="busy" />{{ t("Amend last commit") }}</label
         >
         <div class="git-commit-buttons">
-          <button class="primary-button" :title="formatChord(CHORDS.confirm)" :disabled="busy || !canCommit">
-            <Icon name="check" :size="14" />{{
-              busy
-                ? t("Working…")
-                : amend
-                  ? t("Amend commit")
-                  : t("Commit staged ({count})", { count: stagedFiles.length })
-            }}
+          <button
+            class="primary-button"
+            :title="`${commitLabel} (${formatChord(CHORDS.confirm)})`"
+            :disabled="busy || !canCommit"
+          >
+            <Icon name="check" :size="14" /><span class="git-commit-label">{{ commitLabel }}</span>
           </button>
           <button
             type="button"
@@ -376,14 +381,14 @@ onBeforeUnmount(() => {
           ></span
         >
         <div class="toolbar-buttons">
-          <button type="button" class="small-button danger" :disabled="busy" @click="discard">
-            {{ t(busy ? "Working…" : "Discard") }}</button><button
+          <button type="button" class="small-button" :disabled="busy" @click="discardTarget = undefined">
+            {{ t("Cancel") }}</button><button
             type="button"
-            class="small-button"
+            class="small-button danger"
             :disabled="busy"
-            @click="discardTarget = undefined"
+            @click="discard"
           >
-            {{ t("Cancel") }}
+            {{ t(busy ? "Working…" : "Discard") }}
           </button>
         </div>
       </div>
@@ -729,6 +734,11 @@ onBeforeUnmount(() => {
   min-width: 0;
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
+}
+.git-commit-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .git-commit-buttons > .git-commit-more {
   flex: none;

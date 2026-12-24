@@ -24,6 +24,7 @@ import Icon from "./Icon.vue";
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
 import ContextMenu from "./ContextMenu.vue";
 import { useMobile } from "./mobile";
+import { showToast } from "./toasts";
 import { useI18n } from "../i18n";
 
 /**
@@ -49,7 +50,6 @@ const view = computed<GitView>({
 const loading = ref(false),
   busy = ref(false),
   error = ref(""),
-  notice = ref(""),
   warning = ref("");
 /** Why the status itself could not be read: not a repository, or no Git. The pane then has nothing to act on. */
 const unavailable = ref("");
@@ -58,15 +58,6 @@ const revision = ref(0),
 /** A phone shows the list or one detail, not both: picking opens the detail over the list. */
 const mobile = useMobile(),
   detailOpen = ref(false);
-// A success floats over the pane instead of pushing it down, and leaves on its own.
-let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-watch(notice, text => {
-  clearTimeout(noticeTimer);
-  if (text)
-    noticeTimer = setTimeout(() => {
-      notice.value = "";
-    }, 3500);
-});
 const conflicts = computed(() => status.value.files.filter(isConflictedFile).length);
 let statusRevision = 0,
   alive = true;
@@ -116,7 +107,6 @@ async function run<T>(
   if (busy.value) return undefined;
   busy.value = true;
   error.value = "";
-  notice.value = "";
   warning.value = "";
   try {
     const result = await work();
@@ -126,7 +116,7 @@ async function run<T>(
       view.value = "changes";
     } else {
       const done = typeof success === "function" ? success(result) : success;
-      if (done) notice.value = done;
+      if (done) showToast(done);
     }
     return result;
   } catch (cause) {
@@ -159,9 +149,9 @@ function ask(spec: PromptSpec) {
 async function copy(text: string) {
   try {
     await copyText(text);
-    notice.value = t("Copied");
+    showToast(t("Copied"));
   } catch {
-    error.value = t("Could not copy to the clipboard in this browser.");
+    showToast(t("Could not copy to the clipboard in this browser."), { tone: "error" });
   }
 }
 function showHistory(path?: string) {
@@ -344,9 +334,40 @@ const operationDone: Record<string, [string, string]> = {
   "cherry-pick": ["Cherry-pick completed", "Cherry-pick aborted"],
   revert: ["Revert completed", "Revert aborted"],
 };
-function operation(action: "continue" | "abort" | "skip") {
-  const [completed, aborted] = operationDone[status.value.operation ?? "merge"];
-  return run(
+/** Aborting throws away what has been resolved so far, so each kind says what that is. */
+const abortQuestions: Record<string, { title: string; description: string }> = {
+  merge: {
+    title: "Abort the merge?",
+    description:
+      "The merge is undone. Conflict resolutions you have not committed will be lost. This cannot be undone.",
+  },
+  rebase: {
+    title: "Abort the rebase?",
+    description:
+      "The branch goes back to where it was before the rebase. Uncommitted conflict resolutions, and those already continued in this rebase, will be lost. This cannot be undone.",
+  },
+  "cherry-pick": {
+    title: "Abort the cherry-pick?",
+    description:
+      "The cherry-pick is undone. Conflict resolutions you have not committed will be lost. This cannot be undone.",
+  },
+  revert: {
+    title: "Abort the revert?",
+    description:
+      "The revert is undone. Conflict resolutions you have not committed will be lost. This cannot be undone.",
+  },
+};
+async function operation(action: "continue" | "abort" | "skip") {
+  const kind = status.value.operation ?? "merge";
+  const [completed, aborted] = operationDone[kind];
+  if (action === "abort") {
+    const at = place.value;
+    const { title, description } = abortQuestions[kind];
+    const answer = await ask({ title: t(title), description: t(description), confirm: t("Abort"), danger: true });
+    // The pane may have moved on while the question was open: abort only what was asked about.
+    if (!answer || place.value !== at || status.value.operation !== kind) return;
+  }
+  await run(
     () => gitPost<GitOutcome>(place.value, "operation", { action }),
     outcome => (outcome.conflicts ? undefined : t(action === "abort" ? aborted : completed)),
   );
@@ -370,7 +391,6 @@ watch(
     statusRevision++;
     busy.value = false;
     status.value = { branch: null, files: [] };
-    notice.value = "";
     error.value = "";
     warning.value = "";
     void refresh();
@@ -390,7 +410,6 @@ watch(
 );
 onBeforeUnmount(() => {
   alive = false;
-  clearTimeout(noticeTimer);
   statusRevision++;
   prompt.value?.answer(undefined);
 });
@@ -550,22 +569,6 @@ const tabs = computed(() => [
         <Icon name="close" :size="13" />
       </button>
     </div>
-    <Transition name="git-toast"
-      ><div
-        v-if="notice && !error && !(warning && !status.operation)"
-        :key="notice"
-        class="inline-success git-message git-toast"
-        role="status"
-      >
-        <span>{{ notice }}</span><button
-          type="button"
-          class="icon-button"
-          :aria-label="t('Dismiss')"
-          @click="notice = ''"
-        >
-          <Icon name="close" :size="13" />
-        </button></div
-    ></Transition>
     <div v-if="unavailable" class="pane-empty git-unavailable">
       <span class="empty-icon"><Icon name="git" :size="24" /></span>
       <h3>{{ t("Git unavailable") }}</h3>
@@ -776,34 +779,6 @@ const tabs = computed(() => [
   min-width: 0;
   max-height: 160px;
   overflow: auto;
-}
-.git-pane {
-  position: relative;
-}
-.git-toast {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  z-index: 5;
-  width: max-content;
-  max-width: calc(100% - 24px);
-  transform: translateX(-50%);
-  align-items: center;
-  border-radius: var(--radius-md);
-  box-shadow:
-    var(--shadow-lg),
-    inset 3px 0 0 var(--ok);
-}
-.git-toast-enter-active,
-.git-toast-leave-active {
-  transition:
-    opacity 0.18s var(--ease-out),
-    transform 0.22s var(--ease-out);
-}
-.git-toast-enter-from,
-.git-toast-leave-to {
-  opacity: 0;
-  transform: translate(-50%, 6px);
 }
 /* While an action runs the controls are disabled; a quick one finishes before
    they fade, so the pane does not blink on every stage, pull or refresh. */

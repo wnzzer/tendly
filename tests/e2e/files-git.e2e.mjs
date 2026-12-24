@@ -216,6 +216,13 @@ test('Ctrl+B g lists modified, deleted and new files; stage, unstage and discard
   await pane.getByRole('button', { name: '取消暂存 a.txt', exact: true }).click();
   await until(() => git('status', '--porcelain').startsWith(' M a.txt'), 5000, 'a.txt unstaged');
   await pane.getByRole('button', { name: '丢弃 gone.txt 的改动', exact: true }).click();
+  // Cancel stands left of the action, and Esc keeps the change.
+  const bar = pane.getByRole('alertdialog');
+  assert.deepEqual((await bar.locator('button').allInnerTexts()).map(text => text.trim()), ['取消', '丢弃']);
+  await page.keyboard.press('Escape');
+  await until(async () => (await bar.count()) === 0, 5000, 'confirmation to close');
+  assert.equal(await exists(join(root, 'gone.txt')), false, 'nothing discarded');
+  await pane.getByRole('button', { name: '丢弃 gone.txt 的改动', exact: true }).click();
   await pane.locator('.git-discard-confirm .danger').click();
   await onDisk(join(root, 'gone.txt'), 'bye\n', 'gone.txt to be restored');
   await until(async () => (await pane.locator('.git-file').count()) === 2, 5000, 'two changes left');
@@ -251,7 +258,7 @@ test('mod+Enter commits what is staged, and History shows it', async () => {
   await pane.locator('.commit-form textarea').press('ControlOrMeta+Enter');
   await until(() => git('log', '-1', '--format=%s').trim() === 'Second commit', 5000, 'commit');
   assert.equal(git('status', '--porcelain'), '');
-  await pane.locator('.git-message', { hasText: 'Second commit' }).waitFor();
+  await page.locator('.toast.success', { hasText: 'Second commit' }).waitFor();
   assert.equal(await pane.locator('.commit-form textarea').inputValue(), '', 'message box emptied');
   await pane.getByRole('tab', { name: '历史' }).click();
   await pane.getByText('Second commit').first().waitFor();
@@ -278,6 +285,52 @@ test('a merge that conflicts is resolved and continued from the Git pane', async
   await proceed.click();
   await until(() => git('log', '-1', '--format=%s').trim() === "Merge branch 'other'", 5000, 'merge commit');
   await until(async () => (await pane.locator('.git-operation').count()) === 0, 5000, 'operation banner to go');
+  assert.deepEqual(browser.errors, []);
+});
+
+for (const [operation, marker, asked, aborted] of [
+  ['merge', 'MERGE_HEAD', '中止这次合并？', '合并已中止'],
+  ['rebase', 'rebase-merge', '中止这次变基？', '变基已中止'],
+]) {
+  test(`aborting a ${operation} asks first, and cancelling changes nothing`, async () => {
+    const { root, git, workspace } = await repository({ 'c.txt': 'base\n' });
+    git('checkout', '-qb', 'other'); await writeFile(join(root, 'c.txt'), 'theirs\n'); git('commit', '-qam', 'theirs');
+    git('checkout', '-q', 'main'); await writeFile(join(root, 'c.txt'), 'ours\n'); git('commit', '-qam', 'ours');
+    assert.throws(() => git(operation, 'other'), 'the operation stops on the conflict');
+    // A resolution in the making: what an abort would throw away.
+    await writeFile(join(root, 'c.txt'), 'half resolved\n');
+    const state = async () => [git('status', '--porcelain'), await read(join(root, 'c.txt')), await exists(join(root, '.git', marker))];
+    const before = await state();
+    const page = await open(gitPane(workspace));
+    const abort = page.locator('.git-operation button', { hasText: '中止' });
+    const dialog = page.getByRole('dialog', { name: asked });
+    for (const cancel of [() => dialog.getByRole('button', { name: '取消', exact: true }).click(), () => page.keyboard.press('Escape')]) {
+      await abort.click();
+      assert.match(await dialog.innerText(), /尚未提交的冲突解决/);
+      await cancel();
+      await until(async () => (await dialog.count()) === 0, 5000, 'question to close');
+      await page.waitForTimeout(300);
+      assert.deepEqual(await state(), before);
+    }
+    await abort.click();
+    await dialog.locator('.primary-button.danger', { hasText: '中止' }).click();
+    await page.locator('.toast.success', { hasText: aborted }).waitFor();
+    assert.equal(await exists(join(root, '.git', marker)), false);
+    assert.equal(git('status', '--porcelain'), '');
+    assert.deepEqual(browser.errors, []);
+  });
+}
+
+test('a narrow commit button shortens its label instead of covering the menu arrow', async () => {
+  const { workspace } = await repository();
+  const page = await open(gitPane(workspace));
+  const button = page.locator('.git-commit-buttons > .primary-button').first();
+  await button.waitFor();
+  await page.locator('.git-commit-buttons').evaluate(row => { row.style.width = '130px'; });
+  const [label, outer, arrow] = await Promise.all([button.locator('.git-commit-label'), button, page.locator('.git-commit-more')].map(part => part.boundingBox()));
+  assert.ok(label.x + label.width <= outer.x + outer.width + 0.5 && outer.x + outer.width <= arrow.x, 'the label stays inside its button');
+  assert.ok(await button.locator('.git-commit-label').evaluate(text => text.scrollWidth > text.clientWidth), 'and is elided');
+  assert.match(await button.getAttribute('title'), /提交暂存变更（0）/);
   assert.deepEqual(browser.errors, []);
 });
 
