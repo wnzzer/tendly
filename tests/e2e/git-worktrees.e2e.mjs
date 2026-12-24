@@ -20,6 +20,14 @@ const dialog = (page, title) => page.locator(`section.dialog[aria-label="${title
 const focusedRow = page => page.evaluate(() => document.activeElement?.closest('.git-tree-row')?.getAttribute('aria-label') ?? null);
 const changes = () => ({ type: 'pane', id: `changes-${preview.workspace.id}`, kind: 'git_diff', title: 'git', metadata: { workspace_id: preview.workspace.id } });
 
+/** A menu's items in order, without why one is greyed; `|` for a line. */
+const labels = menu => menu.evaluate(element => [...element.querySelectorAll('hr, [role=menuitem]')].map(item => {
+  if (item.tagName === 'HR') return '|';
+  const copy = item.cloneNode(true);
+  copy.querySelector('small')?.remove();
+  return copy.textContent.trim();
+}));
+
 async function openTrees(from = browser, layout = changes()) {
   await setLayout(from.api, layout);
   const page = await from.newPage();
@@ -51,9 +59,9 @@ test('every worktree says whose it is and what can become of it, and can be sear
   const page = await openTrees();
   assert.equal(await page.locator('.git-tree-row').count(), preview.trees.length);
   assert.match(await page.locator('.git-trees-sum').innerText(), /可释放 [\d.]+ GB/);
-  const unknown = await rowOf(page, 'fix/env-kept').innerText();
-  assert.doesNotMatch(unknown, /a_reason_this_page/);
-  assert.match(unknown, /需要你决定/);
+  const ignored = await rowOf(page, 'fix/env-kept').textContent();
+  assert.match(ignored, /需要你决定/);
+  assert.match(ignored, /被 Git 忽略的文件：\.env, \.env\.local, certs\/dev\.pem 等 5 个/);
   const search = page.getByLabel('搜索工作树');
   await search.fill('REL170');
   assert.deepEqual(await page.locator('.git-tree-title strong').allInnerTexts(), ['tendly/rel170']);
@@ -112,25 +120,29 @@ test('one a session runs in cannot be deleted, and says why', async () => {
   await running.click({ button: 'right' });
   const menu = page.locator('.context-menu');
   assert.ok(await menu.locator('.danger').isDisabled());
-  assert.match(await menu.locator('.context-menu-note').innerText(), /会话/);
+  assert.match(await menu.locator('.danger small').innerText(), /会话/);
+  assert.ok(await menu.getByRole('menuitem', { name: '打开会话“重做 Git 界面”' }).isEnabled());
+  assert.match(await menu.getByRole('menuitem', { name: /只清除构建产物/ }).locator('small').innerText(), /会话/);
 });
 
 test('the right-click menu, "⋯" and the keyboard open the same menu, which gives the focus back', async () => {
   const page = await openTrees();
   const row = rowOf(page, 'spike/local-only'), menu = page.locator('.context-menu');
   await row.locator('strong').click({ button: 'right', position: { x: 20, y: 8 } });
-  const items = await menu.locator('[role=menuitem]').allInnerTexts();
-  assert.deepEqual(items, ['打开变更', '复制分支名', '复制路径', '重命名分支…', '删除工作树…']);
+  const items = await labels(menu);
+  assert.deepEqual(items, ['打开变更', '打开会话', '在文件面板打开目录', '复制分支名', '复制路径', '重命名分支…', '只清除构建产物…', '|', '删除工作树…']);
+  assert.match(await row.getAttribute('class'), /has-menu/);
   await page.keyboard.press('Escape');
   await menu.waitFor({ state: 'detached' });
   assert.equal(await focusedRow(page), 'spike/local-only');
+  assert.doesNotMatch(await row.getAttribute('class'), /has-menu/);
   await page.keyboard.press('Shift+F10');
-  assert.deepEqual(await menu.locator('[role=menuitem]').allInnerTexts(), items);
+  assert.deepEqual(await labels(menu), items);
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute('role')), 'menuitem');
   await page.keyboard.press('Escape');
   await row.getByRole('button', { name: /更多操作$/ }).click();
-  assert.deepEqual(await menu.locator('[role=menuitem]').allInnerTexts(), items);
+  assert.deepEqual(await labels(menu), items);
   await page.keyboard.press('Escape');
   // By keyboard alone: the arrows walk the rows, and the menu's Delete asks like the button does.
   await row.focus();
@@ -138,10 +150,81 @@ test('the right-click menu, "⋯" and the keyboard open the same menu, which giv
   assert.equal(await focusedRow(page), 'fix/env-kept');
   await page.keyboard.press('Shift+F10');
   await menu.locator('.danger').press('Enter');
-  await dialog(page, '删除这个工作树？').waitFor();
+  // Git would delete ignored files without a word, so every one is named.
+  assert.match(await dialog(page, '删除这个工作树？').innerText(), /会一起删掉[\s\S]*config\/secrets\.json[\s\S]*notes\.local\.md/);
   await page.keyboard.press('Escape');
   await until(async () => await focusedRow(page) === 'fix/env-kept', 3000, 'the focus back on the row');
   assert.ok(existsSync(pathOf('fix/env-kept')));
+});
+
+test('only the build output of a worktree can be cleared, and its directory opened', async () => {
+  const page = await openTrees();
+  const row = rowOf(page, 'tendly/scrollfix'), menu = page.locator('.context-menu');
+  await row.click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: /只清除构建产物/ }).click();
+  const ask = dialog(page, '清除构建产物？');
+  await page.keyboard.press('Escape');
+  await ask.waitFor({ state: 'detached' });
+  await until(async () => await focusedRow(page) === 'tendly/scrollfix', 3000, 'the focus back on the row');
+  assert.equal(preview.state.calls.length, 0);
+  await row.click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: /只清除构建产物/ }).click();
+  await ask.locator('.primary-button').click();
+  await page.locator('.toast', { hasText: '释放了' }).waitFor();
+  assert.deepEqual(preview.state.calls, [{ mode: 'artifacts', paths: [pathOf('tendly/scrollfix')] }]);
+  assert.ok(existsSync(pathOf('tendly/scrollfix')));
+  await row.click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: '在文件面板打开目录' }).click();
+  await page.getByText('tendly-scrollfix', { exact: true }).waitFor();
+  await page.getByText('独立目录', { exact: true }).waitFor();
+  assert.deepEqual(browser.errors, []);
+});
+
+test('files, commits, stashes and branches have their menu on the right button, "⋯" and Shift+F10', async () => {
+  const page = await openTrees(), menu = page.locator('.context-menu');
+  const same = async (row, focused, expected) => {
+    await row.click({ button: 'right' });
+    const items = await labels(menu);
+    assert.deepEqual(items, expected);
+    assert.match(await row.getAttribute('class'), /has-menu/);
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+    assert.ok(await focused.evaluate(element => element === document.activeElement), 'the focus is back on the row');
+    await page.keyboard.press('Shift+F10');
+    assert.deepEqual(await labels(menu), items);
+    await page.keyboard.press('Escape');
+    await row.hover();
+    await row.getByRole('button', { name: /更多操作$/ }).click();
+    assert.deepEqual(await labels(menu), items);
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+  };
+  await page.getByRole('tab', { name: /变更/ }).click();
+  const file = page.locator('.git-file', { hasText: 'README.md' });
+  await same(file, file.locator('.git-file-open'), ['查看差异', '在编辑器中打开变更文件', '查看文件历史', '复制路径', '暂存', '储藏此文件…', '|', '丢弃更改…']);
+  await page.getByRole('tab', { name: /历史/ }).click();
+  const commit = page.locator('.git-log-row', { hasText: 'Step 3' });
+  await same(commit, commit, ['查看变更', '复制哈希', '复制消息', '检出此提交…', '在此创建分支…', '在此创建标签…', '拣选到当前分支', '还原此提交…', '|', '将当前分支重置到这里…']);
+  preview.git('stash', 'push', '-q', '-m', 'kept for later', '--', 'README.md');
+  await page.getByRole('tab', { name: /储藏/ }).click();
+  const stash = page.locator('.git-stash-row', { hasText: 'kept for later' });
+  await stash.waitFor();
+  await same(stash, stash, ['查看变更', '复制消息', '应用 · 保留储藏', '弹出 · 应用并删除', '|', '删除…']);
+  preview.git('stash', 'pop', '-q');
+  await page.locator('.git-pane .ws-branch').click();
+  const branch = page.locator('.ws-branch-panel .ws-row', { hasText: 'feature/topic-1' }).first();
+  await branch.click({ button: 'right' });
+  const items = await labels(menu);
+  assert.equal(items.at(-2), '|');
+  assert.match(items.at(-1), /删除/);
+  assert.ok(items.indexOf('复制分支名') > 0 && items.indexOf('复制分支名') < items.findIndex(item => /重命名/.test(item)));
+  assert.deepEqual(browser.errors, []);
+});
+
+test("a text field keeps the system's menu", async () => {
+  const page = await openTrees();
+  await page.getByLabel('搜索工作树').click({ button: 'right' });
+  assert.equal(await page.locator('.context-menu').count(), 0);
 });
 
 test('cleaning up lists what goes and what stays, never forces, and says what was left', async () => {
@@ -240,7 +323,9 @@ for (const [name, viewport, options, split] of [
     await more.click();
     await check('a menu by the edge');
     await page.keyboard.press('Escape');
-    await last.getByRole('button', { name: /^删除/ }).click();
+    await last.getByRole('button', { name: /更多操作$/ }).click();
+    await page.locator('.context-menu .danger').click();
+    await dialog(page, '删除这个工作树？').waitFor();
     await check('the question');
     await page.keyboard.press('Escape');
     await page.locator('.git-trees-free button').click();

@@ -9,8 +9,8 @@ import {
   reasonTexts,
   treeRows,
 } from "./worktree-cleanup.ts";
-import { isMenuKey, menuPoint } from "./menu-point.ts";
 
+const t = (key, values = {}) => key.replace(/\{(\w+)\}/g, (_, name) => values[name]);
 const branches = {
   worktrees: [
     { path: "/repo", branch: "main", main: true },
@@ -27,6 +27,7 @@ const row = (path, status, more = {}) => ({
   free: 5,
   status,
   reasons: [],
+  ignored: [],
   autoAt: null,
   ...more,
 });
@@ -71,10 +72,23 @@ test("a cleanup listing takes over, never offers the main checkout, and tolerate
 });
 
 test("an unknown reason is said in general words, never as its code", () => {
-  assert.deepEqual(reasonTexts(["uncommitted", "dirty"]), ["Has uncommitted changes"]);
-  assert.deepEqual(reasonTexts(["something_new"], "needs_decision"), ["Look inside before deleting it"]);
-  assert.deepEqual(reasonTexts(["something_new"]), ["Tendly kept it to be safe"]);
-  assert.deepEqual(reasonTexts(["toString", "constructor"]), ["Tendly kept it to be safe"]);
+  const why = (reasons, status) => reasonTexts({ reasons, status }, t);
+  assert.deepEqual(why(["uncommitted_changes", "something_new"]), ["Has uncommitted changes"]);
+  assert.deepEqual(why(["something_new"], "needs_decision"), ["Look inside before deleting it"]);
+  assert.deepEqual(why(["something_new"]), ["Tendly kept it to be safe"]);
+  assert.deepEqual(why(["toString", "constructor"]), ["Tendly kept it to be safe"]);
+});
+
+test("ignored files are named, the first few with how many there are", () => {
+  const why = ignored => reasonTexts({ reasons: ["ignored_files"], status: "needs_decision", ignored }, t)[0];
+  const many = Array.from({ length: 20 }, (_, index) => `f${index}`);
+  assert.equal(why([".env"]), "Ignored by Git: .env");
+  assert.equal(why([".env", "a", "b", "c"]), "Ignored by Git: .env, a, b (4 files)");
+  // The server stops at 20 names, so 20 may be more.
+  assert.equal(why(many), "Ignored by Git: f0, f1, f2 (at least 20 files)");
+  assert.equal(why([]), "Has files Git ignores, such as .env");
+  const listed = { worktrees: [{ path: "/a", status: "needs_decision", ignored_files: [".env"] }] };
+  assert.deepEqual(treeRows(undefined, listed, [])[0].ignored, [".env"]);
 });
 
 test("a clean-up takes only what the server calls safe, and nothing a session runs in", () => {
@@ -86,6 +100,8 @@ test("a clean-up takes only what the server calls safe, and nothing a session ru
     row("built-empty", "artifacts_only", { free: 0 }),
     row("used", "in_use"),
     row("asks", "needs_decision"),
+    row("asks-empty", "needs_decision", { free: 0 }),
+    row("asks-unmeasured", "needs_decision", { free: null }),
     row("unsaid", undefined),
   ]);
   assert.deepEqual(
@@ -94,9 +110,9 @@ test("a clean-up takes only what the server calls safe, and nothing a session ru
   );
   assert.deepEqual(
     plan.artifacts.map(tree => tree.path),
-    ["built"],
+    ["built", "asks"],
   );
-  assert.equal(plan.skipped.length, 5);
+  assert.equal(plan.skipped.length, 6);
   assert.deepEqual(freeable([row("a"), row("b", undefined, { free: null })]), { bytes: 5, measuring: true });
 });
 
@@ -114,22 +130,4 @@ test("only Git's refusal over unsaved work may be forced", () => {
   assert.ok(isDirtyRefusal("fatal: '/x' contains modified or untracked files, use --force to delete it"));
   assert.ok(!isDirtyRefusal("1 session(s) are running in this worktree"));
   assert.ok(isRunningRefusal("1 session(s) are running in this worktree"));
-});
-
-test("a menu opens at the pointer, and at its row when a key asked for it", () => {
-  let focused = 0;
-  const row = {
-    focus: () => focused++,
-    getBoundingClientRect: () => ({ left: 10, right: 200, top: 40, bottom: 70, width: 190, height: 30 }),
-  };
-  assert.deepEqual(menuPoint({ type: "contextmenu", clientX: 50, clientY: 60, currentTarget: row }, row), {
-    x: 50,
-    y: 60,
-  });
-  const keyed = menuPoint({ type: "keydown", clientX: 0, clientY: 0, currentTarget: row }, row);
-  assert.ok(keyed.x >= 10 && keyed.x <= 200 && keyed.y >= 40 && keyed.y <= 80, JSON.stringify(keyed));
-  assert.equal(focused, 2);
-  assert.ok(isMenuKey({ key: "ContextMenu" }));
-  assert.ok(isMenuKey({ key: "F10", shiftKey: true }));
-  assert.ok(!isMenuKey({ key: "F10", shiftKey: false }));
 });

@@ -7,7 +7,8 @@ import { gitGet, gitPost, useGit } from "./git-context";
 import { relativeTime } from "./git-model";
 import { gitViewState } from "./git-view-state";
 import GitCommitDetail from "./GitCommitDetail.vue";
-import ContextMenu from "./ContextMenu.vue";
+import GitMenu from "./GitMenu.vue";
+import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import Icon from "./Icon.vue";
 import { useMobile } from "./mobile";
 import { useI18n } from "../i18n";
@@ -70,11 +71,22 @@ async function drop(stash: GitStash) {
     );
 }
 const menu = ref<{ x: number; y: number; stash: GitStash }>();
-function act(work: (stash: GitStash) => unknown) {
-  const stash = menu.value?.stash;
-  menu.value = undefined;
-  if (stash) void work(stash);
+function openMenu(event: MouseEvent | KeyboardEvent, stash: GitStash) {
+  const at = openAt(event, (event.currentTarget as HTMLElement).closest<HTMLElement>(".git-stash-row"));
+  if (at) menu.value = { ...at, stash };
 }
+const menuItems = computed(() => {
+  const stash = menu.value?.stash;
+  if (!stash) return [];
+  return menuEntries([
+    { label: t("Show changes"), icon: "git", run: () => choose(stash) },
+    { label: t("Copy message"), icon: "clipboard", run: () => git.copy(label(stash)) },
+    { label: t("Apply · keep the stash"), icon: "download", writes: true, run: () => apply(stash, false) },
+    { label: t("Pop · apply and drop"), icon: "archive", writes: true, run: () => apply(stash, true) },
+    "-",
+    { label: t("Drop…"), icon: "trash", danger: true, writes: true, run: () => drop(stash) },
+  ]);
+});
 function choose(stash: GitStash) {
   selected.value = stash.hash;
   git.detailOpen.value = true;
@@ -101,13 +113,19 @@ function choose(stash: GitStash) {
           :key="stash.hash"
           role="listitem"
           :tabindex="selected === stash.hash || (!selected && index === 0) ? 0 : -1"
-          :class="['git-stash-row', { selected: selected === stash.hash }]"
+          :class="[
+            'git-stash-row',
+            'git-row',
+            { selected: selected === stash.hash, 'has-menu': menu?.stash.hash === stash.hash },
+          ]"
           @click="choose(stash)"
           @keydown="
+            $event.target !== $event.currentTarget ||
+            (isMenuKey($event) && (openMenu($event, stash), true)) ||
             moveInList($event, ($event.currentTarget as HTMLElement).parentElement, '.git-stash-row') ||
             (($event.key === 'Enter' || $event.key === ' ') && ($event.preventDefault(), choose(stash)))
           "
-          @contextmenu.prevent="menu = { x: $event.clientX, y: $event.clientY, stash }"
+          @contextmenu="openMenu($event, stash)"
         >
           <span class="git-stash-text"
             ><strong :title="stash.message">{{ label(stash) }}</strong
@@ -116,16 +134,25 @@ function choose(stash: GitStash) {
               }}<template v-if="stash.untracked"> · {{ t("with untracked files") }}</template></small
             ></span
           >
-          <span class="git-stash-actions"
+          <span class="git-row-quick"
             ><button
               type="button"
-              class="icon-button"
+              class="icon-button hover-only"
               :title="t('Apply · keep the stash')"
               :aria-label="t('Apply {stash}', { stash: label(stash) })"
               :disabled="git.busy.value"
               @click.stop="apply(stash, false)"
             >
               <Icon name="download" :size="14" /></button
+            ><button
+              type="button"
+              class="icon-button"
+              :aria-label="t('More actions for {name}', { name: label(stash) })"
+              :title="t('More actions')"
+              aria-haspopup="menu"
+              @click="openMenu($event, stash)"
+            >
+              <Icon name="more" :size="16" /></button
           ></span>
         </div>
         <div v-if="!loading && !stashes.length && !error" class="pane-empty">
@@ -163,16 +190,15 @@ function choose(stash: GitStash) {
         <p>{{ t("Choose a stash to see what it holds.") }}</p>
       </div>
     </div>
-    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :label="label(menu.stash)" @close="menu = undefined">
-      <button role="menuitem" :disabled="git.busy.value" @click="act(stash => apply(stash, false))">
-        {{ t("Apply · keep the stash") }}
-      </button>
-      <button role="menuitem" :disabled="git.busy.value" @click="act(stash => apply(stash, true))">
-        {{ t("Pop · apply and drop") }}
-      </button>
-      <hr />
-      <button role="menuitem" class="danger" :disabled="git.busy.value" @click="act(drop)">{{ t("Drop…") }}</button>
-    </ContextMenu>
+    <GitMenu
+      v-if="menu"
+      :x="menu.x"
+      :y="menu.y"
+      :label="label(menu.stash)"
+      :items="menuItems"
+      :busy="git.busy.value"
+      @close="menu = undefined"
+    />
   </div>
 </template>
 
@@ -217,14 +243,6 @@ function choose(stash: GitStash) {
   font-size: var(--text-xs);
   color: var(--muted);
 }
-.git-stash-actions {
-  opacity: 0;
-}
-.git-stash-row:hover .git-stash-actions,
-.git-stash-row:focus-within .git-stash-actions,
-.git-stash-row.selected .git-stash-actions {
-  opacity: 1;
-}
 .git-stash-title {
   font-family: var(--mono);
 }
@@ -240,13 +258,5 @@ function choose(stash: GitStash) {
 .git-pane.is-phone .git-stash-row {
   min-height: 52px;
   margin: 0 6px;
-}
-.git-pane.is-phone .git-stash-actions {
-  opacity: 1;
-}
-@media (pointer: coarse) {
-  .git-stash-actions {
-    opacity: 1;
-  }
 }
 </style>

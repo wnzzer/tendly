@@ -7,7 +7,7 @@ import { useGit } from "./git-context";
 import { gitViewState } from "./git-view-state";
 import { isComposingKey } from "./ime";
 import { moveInList } from "./list-keys";
-import { isMenuKey, menuPoint } from "./menu-point";
+import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import { SESSION_ACTIONS } from "./session-actions-context";
 import { isRemove } from "./shortcuts";
 import { formatBytes } from "./system-format";
@@ -28,7 +28,7 @@ import {
   type CleanupResult,
   type TreeRow,
 } from "./worktree-cleanup";
-import ContextMenu from "./ContextMenu.vue";
+import GitMenu from "./GitMenu.vue";
 import Icon from "./Icon.vue";
 import ModalDialog from "./ModalDialog.vue";
 import { useI18n } from "../i18n";
@@ -148,10 +148,7 @@ const size = (tree: TreeRow) =>
 /** The end of a path is what tells two apart; the whole of it is in the tooltip. */
 const tail = (path: string) => path.split(/[\\/]/).slice(-2).join("/");
 const total = computed(() => rows.value.reduce((sum, tree) => sum + (tree.size ?? 0), 0));
-const why = (tree: TreeRow) =>
-  reasonTexts(tree.reasons, tree.status)
-    .map(text => t(text))
-    .join(" · ");
+const why = (tree: TreeRow) => reasonTexts(tree, t).join(" · ");
 const automatic = (tree: TreeRow) =>
   tree.autoAt && tree.status !== "needs_decision"
     ? t("Cleaned up by itself after {date}", { date: new Date(tree.autoAt).toLocaleDateString() })
@@ -213,19 +210,56 @@ function openSession(id: string) {
 
 const menu = ref<{ x: number; y: number; tree: TreeRow }>();
 function openMenu(event: MouseEvent | KeyboardEvent, tree: TreeRow) {
-  event.preventDefault();
+  const at = openAt(event, (event.currentTarget as HTMLElement).closest<HTMLElement>(".git-tree-row"));
+  if (!at) return;
   active.value = tree.path;
-  const row = (event.currentTarget as HTMLElement).closest<HTMLElement>(".git-tree-row");
-  menu.value = { ...menuPoint(event, event.type === "click" ? undefined : row), tree };
+  menu.value = { ...at, tree };
 }
-/** The menu hands the focus back to its row first, so a dialog returns it there. */
-async function act(work: (tree: TreeRow) => unknown) {
+/** Why its build output cannot be cleared now. What else may be in the way, the server checks and says. */
+function unclearable(tree: TreeRow): string | false {
+  if (isRunning(tree)) return t("A session is running in it");
+  if (tree.status === "in_use") return t("Still being worked in");
+  return tree.free === 0 && t("No build output to clear");
+}
+const menuItems = computed(() => {
   const tree = menu.value?.tree;
-  menu.value = undefined;
-  await nextTick();
-  await nextTick();
-  if (tree) void work(tree);
-}
+  if (!tree) return [];
+  const { branch, path, sessions } = tree;
+  return menuEntries([
+    { label: t("Open changes"), icon: "git", run: () => openTree(tree) },
+    ...sessions.slice(0, 3).map(session => ({
+      label: t("Open session {session}", { session: session.title }),
+      icon: "terminal",
+      off: !sessionOf(session.id) && t("The session is no longer there"),
+      run: () => openSession(session.id),
+    })),
+    !sessions.length && { label: t("Open session"), icon: "terminal", off: t("No session works here"), run: () => {} },
+    {
+      label: t("Open directory in the file panel"),
+      icon: "folder",
+      run: () => workspaceGit?.openFiles(place.value.workspaceId, path),
+    },
+    !!branch && { label: t("Copy branch name"), icon: "clipboard", run: () => git.copy(branch) },
+    { label: t("Copy path"), icon: "clipboard", run: () => git.copy(path) },
+    !!branch && { label: t("Rename branch…"), icon: "edit", writes: true, run: () => rename(tree) },
+    !!cleanup.value && {
+      label: t("Clear build output only…"),
+      icon: "archive",
+      writes: true,
+      off: unclearable(tree),
+      run: () => clearOutput(tree),
+    },
+    "-",
+    {
+      label: t("Delete worktree…"),
+      icon: "trash",
+      danger: true,
+      writes: true,
+      off: blocked(tree),
+      run: () => remove(tree),
+    },
+  ]);
+});
 
 // ------------------------------------------------------------- one of them
 async function remove(tree: TreeRow) {
@@ -237,6 +271,10 @@ async function remove(tree: TreeRow) {
       `${name(tree)}\n${tree.path}`,
       t("The directory is deleted; the branch stays. Stopped sessions in it move back to the workspace directory."),
       ...(tree.status && tree.status !== "removable" ? [`${t(STATUS_LABELS[tree.status])}: ${why(tree)}`] : []),
+      // Git refuses over changed files, but deletes ignored ones without a word.
+      ...(tree.ignored.length
+        ? [`${t("These files are deleted too, and Git has no copy of them:")}\n${tree.ignored.join("\n")}`]
+        : []),
     ].join("\n\n"),
     confirm: t("Delete worktree"),
     danger: true,
@@ -330,7 +368,26 @@ async function clean() {
   ]
     .map(job => ({ mode: job.mode, paths: job.trees.map(tree => tree.path).filter(path => picked.value.has(path)) }))
     .filter(job => job.paths.length);
-  const names = new Map(rows.value.map(tree => [tree.path, name(tree)]));
+  await cleanUp(jobs);
+  void refocus(0);
+}
+async function clearOutput(tree: TreeRow) {
+  const asked = await git.ask({
+    title: t("Clear the build output?"),
+    description: [
+      `${name(tree)}\n${tree.path}`,
+      t("Dependencies and build results go and can be made again. The directory, your files and the branch stay.") +
+        (tree.free ? ` ${t("Frees {size}", { size: formatBytes(tree.free) })}` : ""),
+    ].join("\n\n"),
+    confirm: t("Clear build output"),
+  });
+  if (asked) await cleanUp([{ mode: "artifacts", paths: [tree.path] }]);
+}
+/** Asks the server to clean up, which checks each one again, and says what came of it. */
+async function cleanUp(jobs: { mode: string; paths: string[] }[]) {
+  left.value = [];
+  const names = new Map(rows.value.map(tree => [tree.path, name(tree)])),
+    ignored = new Map(rows.value.map(tree => [tree.path, tree.ignored]));
   const url = `${base.value}/worktrees/cleanup`;
   const results: CleanupResult[] = [];
   await git.run(async () => {
@@ -347,9 +404,9 @@ async function clean() {
   dropped(new Set(removed.map(result => result.path)));
   left.value = skipped.map(result => ({
     name: names.get(result.path) ?? result.path,
-    reason: reasonTexts(result.reason ? [result.reason] : [])
-      .map(text => t(text))
-      .join(" · "),
+    reason: reasonTexts({ reasons: result.reason ? [result.reason] : [], ignored: ignored.get(result.path) }, t).join(
+      " · ",
+    ),
   }));
   const parts = [
     ...(removed.length ? [t("Worktrees deleted: {count}", { count: removed.length })] : []),
@@ -359,7 +416,6 @@ async function clean() {
   const freed = results.reduce((sum, result) => sum + (result.freed_bytes ?? 0), 0);
   if (freed) parts.push(t("Freed {size}", { size: formatBytes(freed) }));
   if (parts.length) showToast(parts.join(" · "), { tone: skipped.length ? "warn" : "success" });
-  void refocus(0);
 }
 </script>
 
@@ -431,7 +487,7 @@ async function clean() {
         v-for="tree in shown"
         :key="tree.path"
         role="listitem"
-        :class="['git-tree-row', { 'has-menu': menu?.tree.path === tree.path }]"
+        :class="['git-tree-row', 'git-row', { 'has-menu': menu?.tree.path === tree.path }]"
         :tabindex="current === tree.path ? 0 : -1"
         :aria-label="name(tree)"
         @focusin="active = tree.path"
@@ -476,39 +532,38 @@ async function clean() {
           >
         </div>
         <span v-if="cleanup" class="git-tree-size">{{ size(tree) }}</span>
-        <span class="git-tree-actions">
+        <button
+          type="button"
+          class="icon-button git-tree-more"
+          :tabindex="current === tree.path ? 0 : -1"
+          :aria-label="t('More actions for {name}', { name: name(tree) })"
+          :title="t('More actions')"
+          aria-haspopup="menu"
+          @click="openMenu($event, tree)"
+        >
+          <Icon name="more" :size="16" />
+        </button>
+        <span class="git-row-quick">
           <button
             type="button"
-            class="small-button"
+            class="icon-button hover-only"
             :tabindex="current === tree.path ? 0 : -1"
-            :disabled="!workspaceGit"
             :title="t('Open the changes in this worktree')"
             :aria-label="t('Open {name}', { name: name(tree) })"
             @click="openTree(tree)"
           >
-            {{ t("Open") }}
+            <Icon name="git" :size="14" />
           </button>
           <button
             type="button"
-            class="small-button git-tree-delete"
+            class="icon-button danger hover-only"
             :tabindex="current === tree.path ? 0 : -1"
             :disabled="git.busy.value || !!blocked(tree)"
             :title="blocked(tree) || t('Delete this worktree')"
             :aria-label="t('Delete {name}', { name: name(tree) })"
             @click="remove(tree)"
           >
-            {{ t("Delete") }}
-          </button>
-          <button
-            type="button"
-            class="icon-button"
-            :tabindex="current === tree.path ? 0 : -1"
-            :aria-label="t('More actions for {name}', { name: name(tree) })"
-            :title="t('More actions')"
-            aria-haspopup="menu"
-            @click="openMenu($event, tree)"
-          >
-            <Icon name="more" :size="16" />
+            <Icon name="trash" :size="14" />
           </button>
         </span>
       </div>
@@ -534,42 +589,15 @@ async function clean() {
       </div>
     </div>
 
-    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :width="220" :label="name(menu.tree)" @close="menu = undefined">
-      <button role="menuitem" :disabled="!workspaceGit" @click="act(openTree)">
-        <Icon name="git" :size="14" />{{ t("Open changes") }}
-      </button>
-      <button
-        v-for="session in menu.tree.sessions.slice(0, 3)"
-        :key="session.id"
-        role="menuitem"
-        :disabled="!sessionOf(session.id)"
-        @click="act(() => openSession(session.id))"
-      >
-        <Icon name="terminal" :size="14" /><span class="git-menu-text">{{
-          t("Open {session}", { session: session.title })
-        }}</span>
-      </button>
-      <button v-if="menu.tree.branch" role="menuitem" @click="act(tree => git.copy(tree.branch!))">
-        <Icon name="clipboard" :size="14" />{{ t("Copy branch name") }}
-      </button>
-      <button role="menuitem" @click="act(tree => git.copy(tree.path))">
-        <Icon name="clipboard" :size="14" />{{ t("Copy path") }}
-      </button>
-      <button v-if="menu.tree.branch" role="menuitem" :disabled="git.busy.value" @click="act(rename)">
-        <Icon name="edit" :size="14" />{{ t("Rename branch…") }}
-      </button>
-      <hr />
-      <button
-        role="menuitem"
-        class="danger"
-        :disabled="git.busy.value || !!blocked(menu.tree)"
-        :title="blocked(menu.tree) || undefined"
-        @click="act(remove)"
-      >
-        <Icon name="trash" :size="14" />{{ t("Delete worktree…") }}
-      </button>
-      <p v-if="blocked(menu.tree)" class="context-menu-note">{{ blocked(menu.tree) }}</p>
-    </ContextMenu>
+    <GitMenu
+      v-if="menu"
+      :x="menu.x"
+      :y="menu.y"
+      :label="name(menu.tree)"
+      :items="menuItems"
+      :busy="git.busy.value"
+      @close="menu = undefined"
+    />
 
     <ModalDialog
       v-if="cleaning"
@@ -874,23 +902,15 @@ async function clean() {
   color: var(--ink-soft);
   text-align: right;
 }
-.git-tree-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
+.git-tree-more {
+  width: 28px;
+  height: 28px;
+  color: var(--muted);
 }
-.git-tree-delete:hover:not(:disabled) {
-  background: var(--danger-soft);
-  color: var(--danger-ink);
-}
-.git-tree-actions button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.git-menu-text {
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.git-tree-row > .git-row-quick {
+  top: var(--space-3);
+  right: calc(28px + 64px + var(--space-3) * 2 + var(--space-2));
+  transform: none;
 }
 /* Narrow: the size and the actions take a line of their own under the text. */
 @container git (max-width: 620px) {
@@ -898,15 +918,18 @@ async function clean() {
     grid-template-columns: 16px minmax(0, 1fr) auto;
     row-gap: 4px;
   }
-  .git-tree-main {
-    grid-column: 2 / -1;
-  }
   .git-tree-size {
     grid-column: 2;
+    grid-row: 2;
+    line-height: 18px;
     text-align: left;
   }
-  .git-tree-actions {
+  .git-tree-more {
     grid-column: 3;
+    grid-row: 1;
+  }
+  .git-tree-row > .git-row-quick {
+    right: calc(28px + var(--space-3) + var(--space-2));
   }
   .git-trees-filter .git-search {
     flex-basis: 100%;
@@ -1002,18 +1025,17 @@ label.git-clean-row {
   font-size: var(--text-xs);
   color: var(--muted);
 }
-@media (pointer: coarse) {
-  .git-tree-actions .small-button,
+@media (hover: none), (pointer: coarse) {
   .git-trees-free > button {
     min-height: 40px;
-    padding: 0 12px;
   }
-  .git-tree-actions .icon-button {
+  .git-tree-more {
     width: 40px;
     height: 40px;
+    margin: -8px -4px 0 0;
   }
-  .git-tree-size {
-    line-height: 40px;
+  .git-tree-row > .git-row-quick {
+    display: none;
   }
   .git-clean-row {
     min-height: 44px;

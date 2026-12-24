@@ -15,10 +15,10 @@ import { copyText } from "./clipboard";
 import { vConfirmBar } from "./confirm-bar";
 import { gitViewState } from "./git-view-state";
 import { isComposingKey } from "./ime";
-import { isMenuKey, menuPoint } from "./menu-point";
+import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import { showToast } from "./toasts";
 import { WORKSPACE_GIT } from "./workspace-git";
-import ContextMenu from "./ContextMenu.vue";
+import GitMenu from "./GitMenu.vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 
@@ -56,7 +56,7 @@ const anchor = ref<HTMLElement>(),
   search = ref<HTMLInputElement>();
 const place = ref<Record<string, string>>({});
 /** The row whose menu is open, and what is being done to it. */
-const menu = ref<{ kind: "branch" | "remote"; key: string; x: number; y: number }>();
+const menu = ref<{ kind: "branch" | "remote" | "detached"; key: string; x: number; y: number }>();
 const renaming = ref(""),
   renameTo = ref("");
 const confirming = ref<{ kind: "delete" | "remote"; key: string; force: boolean }>();
@@ -95,6 +95,8 @@ const held = computed(() =>
         .slice(0, RECENT_LIMIT)
     : [],
 );
+/** Those only lead to their worktree: there is no row here to rename them in. */
+const heldKeys = computed(() => new Set(held.value.map(tree => tree.branch)));
 const cleanable = computed(() => (cleanup.value?.branches ?? []).filter(entry => matches(entry.name)));
 /** What one press cleans up: only work found on the base, never a branch whose upstream is merely gone. */
 const merged = computed(() => (cleanup.value?.branches ?? []).filter(entry => entry.reason !== "gone"));
@@ -369,17 +371,65 @@ async function integrate(kind: "merge" | "rebase", rev: string) {
     busy.value = false;
   }
 }
-function openMenu(event: MouseEvent | KeyboardEvent, kind: "branch" | "remote", key: string) {
-  event.preventDefault();
-  resetRow();
+function openMenu(event: MouseEvent | KeyboardEvent, kind: "branch" | "remote" | "detached", key: string) {
   const row = (event.currentTarget as HTMLElement).closest(".ws-row")?.querySelector<HTMLElement>("[data-ref]");
-  menu.value = { ...menuPoint(event, event.type === "click" ? undefined : row), kind, key };
+  const at = openAt(event, row);
+  if (!at) return;
+  resetRow();
+  menu.value = { ...at, kind, key };
 }
-function act(work: (key: string) => unknown) {
-  const key = menu.value?.key;
-  menu.value = undefined;
-  if (key) void work(key);
-}
+const menuItems = computed(() => {
+  const target = menu.value,
+    current = repo.value?.current;
+  if (!target) return [];
+  const { kind, key } = target,
+    tree = kind === "detached" ? key : treeOf(key)?.path;
+  const isCurrent = kind === "branch" && key === current;
+  return menuEntries([
+    kind === "remote"
+      ? { label: t("Check out"), icon: "download", writes: true, run: () => checkoutRemote(key) }
+      : tree
+        ? { label: t("Show worktree"), icon: "folder", run: () => openWorktrees(key) }
+        : {
+            label: t("Switch to this branch"),
+            icon: "check",
+            writes: true,
+            off: isCurrent && t("Already on this branch"),
+            run: () => switchTo(key),
+          },
+    kind !== "detached" && { label: t("Copy branch name"), icon: "clipboard", run: () => copy(key) },
+    !!tree && { label: t("Copy path"), icon: "clipboard", run: () => copy(tree) },
+    ...(kind !== "detached" && current && !isCurrent
+      ? [
+          {
+            label: t("Merge into {branch}", { branch: current }),
+            icon: "git",
+            writes: true,
+            run: () => integrate("merge", key),
+          },
+          { label: t("Rebase onto this"), icon: "sync", writes: true, run: () => integrate("rebase", key) },
+        ]
+      : []),
+    kind === "branch" &&
+      !heldKeys.value.has(key) && { label: t("Rename…"), icon: "edit", writes: true, run: () => beginRename(key) },
+    "-",
+    kind === "branch" && {
+      label: t("Delete branch…"),
+      icon: "trash",
+      danger: true,
+      writes: true,
+      off: (isCurrent || !!tree) && t("A branch that is checked out cannot be deleted"),
+      run: () => (confirming.value = { kind: "delete", key, force: false }),
+    },
+    kind === "remote" && {
+      label: t("Delete from remote…"),
+      icon: "trash",
+      danger: true,
+      writes: true,
+      run: () => (confirming.value = { kind: "remote", key, force: false }),
+    },
+  ]);
+});
 async function copy(text: string) {
   try {
     await copyText(text);
@@ -674,15 +724,34 @@ onBeforeUnmount(close);
           <div class="ws-group-head">
             <span>{{ t("In a worktree") }}</span>
           </div>
-          <div v-for="tree in held" :key="tree.path" class="ws-row">
+          <div
+            v-for="tree in held"
+            :key="tree.path"
+            :class="['ws-row', { 'has-menu': menu?.key === (tree.branch || tree.path) }]"
+            @contextmenu="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)"
+          >
             <button
               type="button"
               class="ws-row-main"
+              :data-ref="tree.branch || tree.path"
+              @keydown="
+                isMenuKey($event) && openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)
+              "
               :title="`${tree.branch || t('Detached HEAD')} · ${tree.path}`"
               @click="openWorktrees(tree.branch || tree.path)"
             >
               <Icon name="folder" :size="14" /><span>{{ tree.branch || t("Detached HEAD") }}</span
               ><small>{{ t("Show worktree") }}</small>
+            </button>
+            <button
+              type="button"
+              class="ws-more"
+              :aria-label="t('More actions for {name}', { name: tree.branch || tree.path })"
+              :title="t('More actions')"
+              aria-haspopup="menu"
+              @click="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)"
+            >
+              <Icon name="more" :size="16" />
             </button>
           </div>
         </template>
@@ -782,66 +851,21 @@ onBeforeUnmount(close);
       </template>
     </div>
   </Teleport>
-  <ContextMenu v-if="menu && repo" :x="menu.x" :y="menu.y" :width="220" :label="menu.key" @close="menu = undefined">
-    <template v-if="menu.kind === 'branch'">
-      <button v-if="treeOf(menu.key)" role="menuitem" @click="act(openWorktrees)">
-        <Icon name="folder" :size="14" />{{ t("Show worktree") }}
-      </button>
-      <button v-else role="menuitem" :disabled="busy || menu.key === repo.current" @click="act(key => switchTo(key))">
-        <Icon name="check" :size="14" />{{ t("Switch to this branch") }}
-      </button>
-    </template>
-    <button v-else role="menuitem" :disabled="busy" @click="act(checkoutRemote)">
-      <Icon name="download" :size="14" />{{ t("Check out") }}
-    </button>
-    <button role="menuitem" @click="act(copy)"><Icon name="clipboard" :size="14" />{{ t("Copy branch name") }}</button>
-    <template v-if="repo.current && menu.key !== repo.current">
-      <button role="menuitem" :disabled="busy" @click="act(key => integrate('merge', key))">
-        <Icon name="git" :size="14" /><span class="ws-menu-text">{{
-          t("Merge into {branch}", { branch: repo.current })
-        }}</span>
-      </button>
-      <button role="menuitem" :disabled="busy" @click="act(key => integrate('rebase', key))">
-        <Icon name="sync" :size="14" />{{ t("Rebase onto this") }}
-      </button>
-    </template>
-    <button v-if="menu.kind === 'branch'" role="menuitem" :disabled="busy" @click="act(beginRename)">
-      <Icon name="edit" :size="14" />{{ t("Rename…") }}
-    </button>
-    <hr />
-    <button
-      v-if="menu.kind === 'branch'"
-      role="menuitem"
-      class="danger"
-      :disabled="busy || menu.key === repo.current || !!treeOf(menu.key)"
-      :title="
-        menu.key === repo.current || treeOf(menu.key) ? t('A branch that is checked out cannot be deleted') : undefined
-      "
-      @click="act(key => (confirming = { kind: 'delete', key, force: false }))"
-    >
-      <Icon name="trash" :size="14" />{{ t("Delete branch…") }}
-    </button>
-    <button
-      v-else
-      role="menuitem"
-      class="danger"
-      :disabled="busy"
-      @click="act(key => (confirming = { kind: 'remote', key, force: false }))"
-    >
-      <Icon name="trash" :size="14" />{{ t("Delete from remote…") }}
-    </button>
-  </ContextMenu>
+  <GitMenu
+    v-if="menu && repo"
+    :x="menu.x"
+    :y="menu.y"
+    :label="menu.key"
+    :items="menuItems"
+    :busy="busy"
+    @close="menu = undefined"
+  />
 </template>
 
 <style>
 /* A row's menu opens over the panel it belongs to. */
 body:has(> .ws-branch-panel) > .context-menu-backdrop {
   z-index: 1201;
-}
-.ws-menu-text {
-  max-width: 280px;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 </style>
 <style scoped>
@@ -972,6 +996,8 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
   color: var(--accent-ink);
 }
 .ws-row {
+  -webkit-user-select: none;
+  user-select: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

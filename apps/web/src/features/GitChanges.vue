@@ -8,7 +8,8 @@ import { hunkPatch, isChangedFile, isConflictedFile, isStagedFile, pathsForGitFi
 import { gitViewState } from "./git-view-state";
 import GitDiffLines from "./GitDiffLines.vue";
 import Icon from "./Icon.vue";
-import ContextMenu from "./ContextMenu.vue";
+import GitMenu from "./GitMenu.vue";
+import { isMenuKey, menuEntries, openAt, type GitMenuSpec } from "./git-menu";
 import { useMobile } from "./mobile";
 import { useI18n } from "../i18n";
 
@@ -95,6 +96,10 @@ function show(path: string, staged: boolean) {
  * stages or unstages, Delete (⌘⌫ on a Mac) asks before discarding.
  */
 function fileKeydown(event: KeyboardEvent, file: GitFile, staged: boolean) {
+  if (isMenuKey(event)) {
+    openFileMenu(event, staged, file);
+    return;
+  }
   if (event.altKey || event.ctrlKey || (event.metaKey && !isRemove(event))) return;
   const own = event.currentTarget as HTMLElement;
   const rows = Array.from(
@@ -303,19 +308,129 @@ function openCommitMenu(event: MouseEvent) {
   const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
   commitMenu.value = { x: box.left, y: box.bottom + 4 };
 }
-/** Right-click on a changed file, or on a group of them. */
-const fileMenu = ref<{ x: number; y: number; staged: boolean; conflict?: boolean; file?: GitFile }>();
-function openFileMenu(event: MouseEvent, staged: boolean, file?: GitFile, conflict = false) {
-  event.preventDefault();
-  event.stopPropagation();
-  fileMenu.value = { x: event.clientX, y: event.clientY, staged, file, conflict };
+const commitItems = computed(() => {
+  const unready = conflicted.value.length
+    ? t("Resolve the conflicts first")
+    : !message.value.trim() && t("Write a commit message first");
+  return menuEntries([
+    {
+      label: t("Commit and push"),
+      icon: "upload",
+      writes: true,
+      off: unready || (!canCommit.value && t("Nothing is staged")),
+      run: () => commit("push"),
+    },
+    {
+      label: t("Stage everything and commit"),
+      icon: "check",
+      writes: true,
+      off:
+        unready ||
+        (!changedFiles.value.length && t("Nothing to stage")) ||
+        (amend.value && t("Not while amending the last commit")),
+      run: commitAll,
+    },
+    {
+      label: t("Stash all changes…"),
+      icon: "archive",
+      writes: true,
+      off: !status.value.files.length && t("No changes to stash"),
+      run: () => emit("stash"),
+    },
+    { label: t("Undo last commit…"), icon: "undo", writes: true, run: undoCommit },
+  ]);
+});
+/** The menu of a changed file, or of a group of them: by right-click, "⋯" or the Menu key. */
+const fileMenu = ref<GitMenuSpec & { staged: boolean; conflict?: boolean; file?: GitFile }>();
+const fileKey = (staged: boolean, file?: GitFile) => `${staged}:${file?.path ?? ""}`;
+function openFileMenu(event: MouseEvent | KeyboardEvent, staged: boolean, file?: GitFile, conflict = false) {
+  const row = (event.currentTarget as HTMLElement).closest(".git-file")?.querySelector<HTMLElement>(".git-file-open");
+  const at = openAt(event, row);
+  if (at)
+    fileMenu.value = {
+      ...at,
+      key: fileKey(staged, file),
+      label: file?.path ?? t(staged ? "Staged changes" : "Changes"),
+      staged,
+      file,
+      conflict,
+    };
 }
-/** The action reads the menu's file as it starts, so the menu closes after. */
-function menuAction(run: () => unknown) {
-  void run();
-  fileMenu.value = undefined;
-  commitMenu.value = undefined;
-}
+const fileItems = computed(() => {
+  const menu = fileMenu.value;
+  if (!menu) return [];
+  const { file, staged } = menu;
+  if (!file) {
+    const files = staged ? stagedFiles.value : changedFiles.value;
+    return menuEntries([
+      {
+        label: t(staged ? "Unstage all" : "Stage all"),
+        icon: staged ? "minus" : "plus",
+        writes: true,
+        off: !files.length && t(staged ? "Nothing staged" : "Nothing to stage"),
+        run: () => stage(files, staged),
+      },
+      {
+        label: t("Stash all changes…"),
+        icon: "archive",
+        writes: true,
+        off: !status.value.files.length && t("No changes to stash"),
+        run: () => emit("stash"),
+      },
+      { label: t("Refresh Git changes"), icon: "refresh", writes: true, run: git.refresh },
+      "-",
+      !staged && {
+        label: `${t("Discard all")}…`,
+        icon: "undo",
+        danger: true,
+        writes: true,
+        off: !files.length && t("Nothing to discard"),
+        run: () => (discardTarget.value = files),
+      },
+    ]);
+  }
+  const fresh = file.worktree === "?";
+  return menuEntries([
+    { label: t("Show diff"), icon: "git", run: () => show(file.path, staged) },
+    { label: t("Open changed file in editor"), icon: "file", run: () => git.openFile(file.path) },
+    {
+      label: t("Show file history"),
+      icon: "clock",
+      off: fresh && t("Not committed yet"),
+      run: () => git.showHistory(file.path),
+    },
+    { label: t("Copy path"), icon: "clipboard", run: () => git.copy(file.path) },
+    ...(menu.conflict
+      ? [
+          { label: t("Keep current (ours)"), icon: "back", writes: true, run: () => resolve(file, "ours") },
+          { label: t("Take incoming (theirs)"), icon: "arrow", writes: true, run: () => resolve(file, "theirs") },
+          { label: t("Mark resolved (stage)"), icon: "check", writes: true, run: () => stage([file], false) },
+        ]
+      : [
+          {
+            label: t(staged ? "Unstage" : "Stage"),
+            icon: staged ? "minus" : "plus",
+            writes: true,
+            run: () => stage([file], staged),
+          },
+          !staged && {
+            label: t("Stash this file…"),
+            icon: "archive",
+            writes: true,
+            run: () => emit("stash", pathsForGitFiles([file])),
+          },
+          fresh && { label: t("Add to .gitignore"), icon: "edit", writes: true, run: () => ignore(file) },
+          "-" as const,
+          !staged && {
+            label: t("Discard changes…"),
+            icon: "undo",
+            danger: true,
+            writes: true,
+            run: () => (discardTarget.value = [file]),
+          },
+        ]),
+  ]);
+});
 const ignore = (file: GitFile) =>
   git.run(
     () => gitPost(git.place(), "ignore", { path: file.path }),
@@ -402,29 +517,51 @@ onBeforeUnmount(() => {
           <div
             v-for="file in conflicted"
             :key="file.path"
-            :class="['git-file', { selected: selected?.path === file.path && !selected.staged }]"
+            :class="[
+              'git-file',
+              'git-row',
+              {
+                selected: selected?.path === file.path && !selected.staged,
+                'has-menu': fileMenu?.key === fileKey(false, file),
+              },
+            ]"
             @contextmenu="openFileMenu($event, false, file, true)"
           >
-            <button class="git-file-open" :title="file.path" @click="show(file.path, false)">
+            <button
+              class="git-file-open"
+              :title="file.path"
+              @click="show(file.path, false)"
+              @keydown="isMenuKey($event) && openFileMenu($event, false, file, true)"
+            >
               <span class="git-file-code conflict">{{ conflictCode(file) }}</span><span>{{ file.path }}</span>
             </button>
-            <button
-              class="icon-button"
-              :aria-label="t('Open changed file in editor')"
-              :title="t('Open in editor to resolve')"
-              @click="git.openFile(file.path)"
-            >
-              <Icon name="edit" :size="14" />
-            </button>
-            <button
-              class="icon-button"
-              :aria-label="t('Mark {path} resolved', { path: file.path })"
-              :title="t('Mark resolved (stage)')"
-              :disabled="busy"
-              @click="stage([file], false)"
-            >
-              <Icon name="check" :size="14" />
-            </button>
+            <span class="git-row-quick"
+              ><button
+                class="icon-button hover-only"
+                :aria-label="t('Open changed file in editor')"
+                :title="t('Open in editor to resolve')"
+                @click="git.openFile(file.path)"
+              >
+                <Icon name="edit" :size="14" />
+              </button>
+              <button
+                class="icon-button"
+                :aria-label="t('Mark {path} resolved', { path: file.path })"
+                :title="t('Mark resolved (stage)')"
+                :disabled="busy"
+                @click="stage([file], false)"
+              >
+                <Icon name="check" :size="14" /></button
+              ><button
+                type="button"
+                class="icon-button"
+                :aria-label="t('More actions for {name}', { name: file.path })"
+                :title="t('More actions')"
+                aria-haspopup="menu"
+                @click="openFileMenu($event, false, file, true)"
+              >
+                <Icon name="more" :size="16" /></button
+            ></span>
           </div>
         </section>
         <section
@@ -456,7 +593,14 @@ onBeforeUnmount(() => {
           <div
             v-for="file in group.files"
             :key="file.path"
-            :class="['git-file', { selected: selected?.path === file.path && selected.staged === group.staged }]"
+            :class="[
+              'git-file',
+              'git-row',
+              {
+                selected: selected?.path === file.path && selected.staged === group.staged,
+                'has-menu': fileMenu?.key === fileKey(group.staged, file),
+              },
+            ]"
             @contextmenu="openFileMenu($event, group.staged, file)"
           >
             <button
@@ -468,23 +612,33 @@ onBeforeUnmount(() => {
               <span :class="['git-file-code', { staged: group.staged }]">{{
                 group.staged ? file.index : file.worktree
               }}</span><span>{{ file.path }}</span></button
-            ><button
-              v-if="!group.staged"
-              class="icon-button git-discard"
-              :aria-label="t('Discard changes to {path}', { path: file.path })"
-              :title="t('Discard changes')"
-              :disabled="busy"
-              @click="discardTarget = [file]"
-            >
-              <Icon name="restore" :size="14" /></button
-            ><button
-              class="icon-button"
-              :aria-label="t(group.staged ? 'Unstage {path}' : 'Stage {path}', { path: file.path })"
-              :disabled="busy"
-              @click="stage([file], group.staged)"
-            >
-              <Icon :name="group.staged ? 'minus' : 'plus'" :size="14" />
-            </button>
+            ><span class="git-row-quick"
+              ><button
+                v-if="!group.staged"
+                class="icon-button danger hover-only"
+                :aria-label="t('Discard changes to {path}', { path: file.path })"
+                :title="t('Discard changes')"
+                :disabled="busy"
+                @click="discardTarget = [file]"
+              >
+                <Icon name="undo" :size="14" /></button
+              ><button
+                class="icon-button"
+                :aria-label="t(group.staged ? 'Unstage {path}' : 'Stage {path}', { path: file.path })"
+                :disabled="busy"
+                @click="stage([file], group.staged)"
+              >
+                <Icon :name="group.staged ? 'minus' : 'plus'" :size="14" /></button
+              ><button
+                type="button"
+                class="icon-button"
+                :aria-label="t('More actions for {name}', { name: file.path })"
+                :title="t('More actions')"
+                aria-haspopup="menu"
+                @click="openFileMenu($event, group.staged, file)"
+              >
+                <Icon name="more" :size="16" /></button
+            ></span>
           </div>
           <p v-if="!group.files.length" class="group-empty">
             {{ t(group.staged ? "Nothing staged" : "Working tree clean") }}
@@ -541,135 +695,24 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <ContextMenu
+    <GitMenu
       v-if="commitMenu"
       :x="commitMenu.x"
       :y="commitMenu.y"
-      :width="220"
       :label="t('More commit actions')"
+      :items="commitItems"
+      :busy="busy"
       @close="commitMenu = undefined"
-    >
-      <button role="menuitem" :disabled="!canCommit" @click="menuAction(() => commit('push'))">
-        <Icon name="upload" :size="14" />{{ t("Commit and push") }}
-      </button>
-      <button
-        role="menuitem"
-        :disabled="!message.trim() || !changedFiles.length || amend"
-        @click="menuAction(commitAll)"
-      >
-        <Icon name="check" :size="14" />{{ t("Stage everything and commit") }}
-      </button>
-      <hr />
-      <button role="menuitem" @click="menuAction(undoCommit)">
-        <Icon name="restore" :size="14" />{{ t("Undo last commit…") }}
-      </button>
-      <button role="menuitem" :disabled="!status.files.length" @click="menuAction(() => emit('stash'))">
-        <Icon name="archive" :size="14" />{{ t("Stash all changes…") }}
-      </button>
-    </ContextMenu>
-    <ContextMenu
+    />
+    <GitMenu
       v-if="fileMenu"
       :x="fileMenu.x"
       :y="fileMenu.y"
-      :label="t('Change actions')"
+      :label="fileMenu.label"
+      :items="fileItems"
+      :busy="busy"
       @close="fileMenu = undefined"
-    >
-      <template v-if="fileMenu.file">
-        <button role="menuitem" @click="menuAction(() => show(fileMenu!.file!.path, fileMenu!.staged))">
-          {{ t("Show diff") }}
-        </button>
-        <button role="menuitem" @click="menuAction(() => git.openFile(fileMenu!.file!.path))">
-          <Icon name="file" :size="14" />{{ t("Open changed file in editor") }}
-        </button>
-        <button
-          v-if="fileMenu.file.worktree !== '?'"
-          role="menuitem"
-          @click="menuAction(() => git.showHistory(fileMenu!.file!.path))"
-        >
-          <Icon name="clock" :size="14" />{{ t("Show file history") }}
-        </button>
-        <button role="menuitem" @click="menuAction(() => git.copy(fileMenu!.file!.path))">{{ t("Copy path") }}</button>
-        <hr />
-        <template v-if="fileMenu.conflict">
-          <button role="menuitem" :disabled="busy" @click="menuAction(() => resolve(fileMenu!.file!, 'ours'))">
-            {{ t("Keep current (ours)") }}
-          </button>
-          <button role="menuitem" :disabled="busy" @click="menuAction(() => resolve(fileMenu!.file!, 'theirs'))">
-            {{ t("Take incoming (theirs)") }}
-          </button>
-          <button role="menuitem" :disabled="busy" @click="menuAction(() => stage([fileMenu!.file!], false))">
-            <Icon name="check" :size="14" />{{ t("Mark resolved (stage)") }}
-          </button>
-        </template>
-        <template v-else>
-          <button
-            role="menuitem"
-            :disabled="busy"
-            @click="menuAction(() => stage([fileMenu!.file!], fileMenu!.staged))"
-          >
-            {{ t(fileMenu.staged ? "Unstage" : "Stage") }}
-          </button>
-          <button
-            v-if="!fileMenu.staged"
-            role="menuitem"
-            :disabled="busy"
-            @click="menuAction(() => emit('stash', pathsForGitFiles([fileMenu!.file!])))"
-          >
-            <Icon name="archive" :size="14" />{{ t("Stash this file…") }}
-          </button>
-          <button
-            v-if="fileMenu.file.worktree === '?'"
-            role="menuitem"
-            :disabled="busy"
-            @click="menuAction(() => ignore(fileMenu!.file!))"
-          >
-            {{ t("Add to .gitignore") }}
-          </button>
-          <button
-            v-if="!fileMenu.staged"
-            role="menuitem"
-            class="danger"
-            :disabled="busy"
-            @click="
-              menuAction(() => {
-                discardTarget = [fileMenu!.file!];
-              })
-            "
-          >
-            {{ t("Discard changes…") }}
-          </button>
-        </template>
-      </template>
-      <template v-else>
-        <button
-          role="menuitem"
-          :disabled="busy || !(fileMenu.staged ? stagedFiles : changedFiles).length"
-          @click="menuAction(() => stage(fileMenu!.staged ? stagedFiles : changedFiles, fileMenu!.staged))"
-        >
-          {{ t(fileMenu.staged ? "Unstage all" : "Stage all") }}
-        </button>
-        <button role="menuitem" :disabled="busy || !status.files.length" @click="menuAction(() => emit('stash'))">
-          <Icon name="archive" :size="14" />{{ t("Stash all changes…") }}
-        </button>
-        <button
-          v-if="!fileMenu.staged"
-          role="menuitem"
-          class="danger"
-          :disabled="busy || !changedFiles.length"
-          @click="
-            menuAction(() => {
-              discardTarget = changedFiles;
-            })
-          "
-        >
-          {{ t("Discard all") }}…
-        </button>
-      </template>
-      <hr />
-      <button role="menuitem" :disabled="busy" @click="menuAction(git.refresh)">
-        <Icon name="refresh" :size="14" />{{ t("Refresh Git changes") }}
-      </button>
-    </ContextMenu>
+    />
   </div>
 </template>
 
@@ -702,12 +745,6 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.git-discard {
-  color: var(--muted);
-}
-.git-discard:hover:not(:disabled) {
-  color: var(--danger);
 }
 .git-discard-confirm {
   margin: 0 0 10px;

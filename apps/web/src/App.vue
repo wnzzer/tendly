@@ -790,6 +790,7 @@ provide(SESSION_ACTIONS, {
 provide(WORKSPACE_GIT, {
   branch: id => workspaceBranches.value[id],
   openGit: (id, checkout) => openChanges(id, checkout ?? null),
+  openFiles: (id, checkout) => openFiles(id, checkout ?? null),
 });
 async function saveRenameSession(title: string) {
   const session = renameSessionTarget.value;

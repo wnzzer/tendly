@@ -23,7 +23,8 @@ import GitPrompt from "./GitPrompt.vue";
 import GitRepoDialog from "./GitRepoDialog.vue";
 import Icon from "./Icon.vue";
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
-import ContextMenu from "./ContextMenu.vue";
+import GitMenu from "./GitMenu.vue";
+import { menuEntries } from "./git-menu";
 import { useMobile } from "./mobile";
 import { showToast } from "./toasts";
 import { useI18n } from "../i18n";
@@ -395,11 +396,36 @@ function openMore(event: MouseEvent) {
   const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
   moreMenu.value = { x: box.right - 240, y: box.bottom + 4 };
 }
-function menuAction(work: () => unknown) {
-  moreMenu.value = undefined;
-  void work();
-}
 const showRepo = ref(false);
+const moreItems = computed(() => {
+  const upstream = !status.value.upstream && t("The branch follows no remote branch yet");
+  const operation = !!status.value.operation && t("Finish or abort what is in progress first");
+  const detached = !status.value.branch && t("Not on a branch");
+  const item = (label: string, icon: string, run: () => unknown, off: string | false = false) => ({
+    label,
+    icon,
+    run,
+    off,
+    writes: true,
+  });
+  const remote = remotes.value.length > 0;
+  return menuEntries([
+    remote && { heading: t("Sync") },
+    remote && item(t("Fetch from every remote"), "sync", fetchAll),
+    remote && item(t("Pull (merge)"), "download", () => pull("merge"), upstream),
+    remote && item(t("Pull (rebase)"), "download", () => pull("rebase"), upstream),
+    remote && item(t("Pull (fast-forward only)"), "download", () => pull("ff-only"), upstream),
+    remote && item(t("Push"), "upload", push, upstream),
+    remote && item(t("Publish branch to…"), "globe", publish, detached),
+    { heading: t("Branch") },
+    item(t("Merge a branch into this one…"), "git", () => integrate("merge"), operation),
+    item(t("Rebase this branch onto…"), "sync", () => integrate("rebase"), operation || detached),
+    item(t("Stash all changes…"), "archive", () => stash(), !status.value.files.length && t("No changes to stash")),
+    { label: t("Remotes and tags…"), icon: "settings", run: () => (showRepo.value = true) },
+    "-",
+    remote && { ...item(t("Force push…"), "upload", forcePush, upstream), danger: true },
+  ]);
+});
 
 watch(
   place,
@@ -601,65 +627,16 @@ const tabs = computed(() => [
     <GitHistory v-else-if="view === 'history'" />
     <GitWorktrees v-else-if="view === 'worktrees'" @count="count => (treeCount = count)" />
     <GitStashes v-else @stash="stash()" @count="count => (stashCount = count)" />
-    <ContextMenu
+    <GitMenu
       v-if="moreMenu"
       :x="moreMenu.x"
       :y="moreMenu.y"
       :width="240"
       :label="t('More Git actions')"
+      :items="moreItems"
+      :busy="busy"
       @close="moreMenu = undefined"
-    >
-      <template v-if="remotes.length">
-        <div class="context-menu-label">{{ t("Sync") }}</div>
-        <button role="menuitem" :disabled="busy" @click="menuAction(fetchAll)">
-          <Icon name="sync" :size="14" />{{ t("Fetch from every remote") }}
-        </button>
-        <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(() => pull('merge'))">
-          <Icon name="download" :size="14" />{{ t("Pull (merge)") }}
-        </button>
-        <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(() => pull('rebase'))">
-          <Icon name="download" :size="14" /> {{ t("Pull (rebase)") }}
-        </button>
-        <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(() => pull('ff-only'))">
-          <Icon name="download" :size="14" /> {{ t("Pull (fast-forward only)") }}
-        </button>
-        <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(push)">
-          <Icon name="upload" :size="14" />{{ t("Push") }}
-        </button>
-        <button role="menuitem" :disabled="busy || !status.branch" @click="menuAction(publish)">
-          <Icon name="globe" :size="14" /> {{ t("Publish branch to…") }}
-        </button>
-        <button role="menuitem" class="danger" :disabled="busy || !status.upstream" @click="menuAction(forcePush)">
-          <Icon name="upload" :size="14" /> {{ t("Force push…") }}
-        </button>
-        <hr />
-      </template>
-      <div class="context-menu-label">{{ t("Branch") }}</div>
-      <button role="menuitem" :disabled="busy || !!status.operation" @click="menuAction(() => integrate('merge'))">
-        <Icon name="git" :size="14" /> {{ t("Merge a branch into this one…") }}
-      </button>
-      <button
-        role="menuitem"
-        :disabled="busy || !!status.operation || !status.branch"
-        @click="menuAction(() => integrate('rebase'))"
-      >
-        <Icon name="sync" :size="14" /> {{ t("Rebase this branch onto…") }}
-      </button>
-      <button role="menuitem" :disabled="busy || !status.files.length" @click="menuAction(() => stash())">
-        <Icon name="archive" :size="14" />{{ t("Stash all changes…") }}
-      </button>
-      <hr />
-      <button
-        role="menuitem"
-        @click="
-          menuAction(() => {
-            showRepo = true;
-          })
-        "
-      >
-        <Icon name="settings" :size="14" />{{ t("Remotes and tags…") }}
-      </button>
-    </ContextMenu>
+    />
     <GitPrompt v-if="prompt" :key="prompt.spec.title" :spec="prompt.spec" @answer="prompt.answer" />
     <GitRepoDialog v-if="showRepo" @close="showRepo = false" />
   </section>

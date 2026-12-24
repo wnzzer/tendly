@@ -56,6 +56,8 @@ const paths: Record<string, string> = {
   locate: "M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 12a7 7 0 1 0 14 0a7 7 0 1 0-14 0 M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
   archive: "M3 3h18v5H3z M5 8v13h14V8 M10 12h4",
   restore: "M4 8V3 M4 8h5 M4 8a9 9 0 1 1-1 8 M12 7v5l3 2",
+  // Back round to how it was: no dial, so it is not taken for history.
+  undo: "M9 14 4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 0 11H11",
   layout: "M3 4h18v16H3z M3 9h18 M10 9v11",
   splitHorizontal: "M3 4h18v16H3z M12 4v16",
   splitVertical: "M3 4h18v16H3z M3 12h18",

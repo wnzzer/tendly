@@ -24,6 +24,8 @@ export interface CleanupTree {
   status: TreeStatus;
   reasons?: string[];
   auto_at?: string | number | null;
+  /** Files Git ignores that are not build output: up to 20 names, never contents. */
+  ignored_files?: string[];
 }
 export interface CleanupListing {
   worktrees: CleanupTree[];
@@ -46,6 +48,7 @@ export interface TreeRow {
   free: number | null;
   status?: TreeStatus;
   reasons: string[];
+  ignored: string[];
   autoAt: number | null;
 }
 
@@ -80,6 +83,7 @@ export function treeRows(
         free: tree.reclaimable_bytes ?? null,
         status: tree.status,
         reasons: tree.reasons ?? [],
+        ignored: tree.ignored_files ?? [],
         autoAt: moment(tree.auto_at),
       }));
   }
@@ -95,6 +99,7 @@ export function treeRows(
       size: null,
       free: null,
       reasons: [],
+      ignored: [],
       autoAt: null,
     }));
 }
@@ -125,44 +130,68 @@ const STATUS_REASONS: Record<TreeStatus, string> = {
   artifacts_only: "Only its build output can go for now",
   needs_decision: "Look inside before deleting it",
 };
+/** The server's codes (docs/api.md, "Worktree cleanup"), for a worktree and for one a clean-up left alone. */
 const REASONS: Record<string, string> = {
-  running: "A session is running in it",
   session_running: "A session is running in it",
-  session_active: "A session is running in it",
+  preparing: "It is still being set up",
   ticket_active: "Its ticket is not finished",
-  ticket_open: "Its ticket is not finished",
-  uncommitted: "Has uncommitted changes",
+  review_open: "Its ticket is still being reviewed",
+  needed_by_ticket: "An unfinished ticket still needs it",
+  workspace_root: "A workspace's directory is in it",
+  nested_worktree: "Another worktree is inside it",
+  waiting_period: "Finished recently, so the directory is kept a little longer",
   uncommitted_changes: "Has uncommitted changes",
-  dirty: "Has uncommitted changes",
-  untracked: "Has files Git does not track",
   untracked_files: "Has files Git does not track",
-  unpushed: "Has commits that are only on this machine",
-  unpushed_commits: "Has commits that are only on this machine",
-  local_only: "Has commits that are only on this machine",
-  env_files: "Holds local files such as .env",
-  local_files: "Holds local files such as .env",
-  ignored_files: "Holds local files such as .env",
-  no_ticket: "Belongs to no ticket",
-  retention: "Finished recently, so the directory is kept a little longer",
-  recently_finished: "Finished recently, so the directory is kept a little longer",
-  merged: "Its work is merged",
-  pushed: "Its work is pushed",
-  read_only: "A read-only ticket that has ended",
-  read_only_done: "A read-only ticket that has ended",
+  hidden_changes: "Has files Git was told not to look at for changes",
+  local_commits: "Has commits that are only on this machine",
+  ignored_files: "Has files Git ignores, such as .env",
+  git_operation: "A merge or rebase in it is not finished",
+  branch_changed: "It is no longer on its own branch",
   locked: "Locked in Git",
+  unsafe_path: "Its path goes through a symbolic link",
+  not_managed: "Tendly did not make it for a ticket",
   missing: "Its directory is gone",
+  check_failed: "It could not be checked",
+  legacy: "Made by an earlier version, so it is never cleaned up by itself",
+  not_a_worktree: "It is no longer a worktree",
+  main_checkout: "The repository's own directory",
+  no_artifacts: "No build output to clear",
+  changed: "It changed during the clean-up",
+  busy: "Tendly was busy. Try again",
+  failed: "Cleaning it up failed",
 };
-/** Why, in keys to translate: what is known of `codes`, else what `status` means. */
-export function reasonTexts(codes: readonly string[], status?: TreeStatus): string[] {
-  const known = [...new Set(codes.filter(code => Object.hasOwn(REASONS, code)).map(code => REASONS[code] as string))];
+/** As many names as the server lists; there may be more. */
+const NAMES_LISTED = 20;
+type Translate = (key: string, values?: Record<string, string | number>) => string;
+/** The ignored files by name, which is what the decision is about: the first `show`, and how many there are. */
+export function ignoredText(files: readonly string[], t: Translate, show = 3): string {
+  const names = files.slice(0, show).join(", "),
+    count = files.length;
+  if (count >= NAMES_LISTED) return t("Ignored by Git: {names} (at least {count} files)", { names, count });
+  if (count > show) return t("Ignored by Git: {names} ({count} files)", { names, count });
+  return t("Ignored by Git: {names}", { names });
+}
+/** Why, in words: what is known of the codes, else what the status means. */
+export function reasonTexts(
+  tree: { reasons: readonly string[]; status?: TreeStatus; ignored?: readonly string[] },
+  t: Translate,
+): string[] {
+  const known = [...new Set(tree.reasons)]
+    .filter(code => Object.hasOwn(REASONS, code))
+    .map(code =>
+      code === "ignored_files" && tree.ignored?.length ? ignoredText(tree.ignored, t) : t(REASONS[code] as string),
+    );
   if (known.length) return known;
-  return [status ? STATUS_REASONS[status] : "Tendly kept it to be safe"];
+  return [t(tree.status ? STATUS_REASONS[tree.status] : "Tendly kept it to be safe")];
 }
 
 /** What one press may clean up, by what would happen, and what it leaves alone. */
 export function cleanupPlan(rows: TreeRow[]) {
   const free = (tree: TreeRow) => tree.status === "removable" && !isRunning(tree);
-  const artifacts = (tree: TreeRow) => tree.status === "artifacts_only" && tree.free !== 0 && !isRunning(tree);
+  // One that waits for a decision keeps everything but its build output, once that is known to be there.
+  const artifacts = (tree: TreeRow) =>
+    !isRunning(tree) &&
+    ((tree.status === "artifacts_only" && tree.free !== 0) || (tree.status === "needs_decision" && !!tree.free));
   return {
     worktree: rows.filter(free),
     artifacts: rows.filter(artifacts),

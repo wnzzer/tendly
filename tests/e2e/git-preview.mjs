@@ -20,12 +20,12 @@ const MB = 1024 ** 2, GB = 1024 ** 3;
 const TREES = [
   { branch: 'tendly/gitui-git', status: 'in_use', reasons: ['session_running'], size: 4.2 * GB, free: null, ticket: ['GITUI', '前端：重做 Git 界面，工作树能直接看到和删除'], session: '重做 Git 界面', running: true, dirty: true },
   { branch: 'tendly/wtclean-agent', status: 'in_use', reasons: ['ticket_active'], size: 6.1 * GB, free: null, ticket: ['WTCLEAN', '后端：工作树自动清理与 agent 接口'], session: '工作树自动清理' },
-  { branch: 'feature/a-very-long-branch-name-that-someone-generated-from-a-ticket-title-and-never-shortened-2026-12', status: 'needs_decision', reasons: ['uncommitted'], size: 1.3 * GB, free: 1.1 * GB, ticket: ['LONGNAME', '把所有端点的余额、额度和并发上限合并到同一个面板里，并且在手机上也能完整显示而不需要横向滚动，同时保留旧入口一个版本'], dirty: true },
-  { branch: 'spike/local-only', status: 'needs_decision', reasons: ['unpushed'], size: 220 * MB, free: 0 },
-  { branch: 'fix/env-kept', status: 'needs_decision', reasons: ['a_reason_this_page_does_not_know'], size: 96 * MB, free: 0 },
-  { branch: 'tendly/rel170', status: 'artifacts_only', reasons: ['retention'], size: 5.4 * GB, free: 5.2 * GB, ticket: ['REL170', '发布 0.1.170'], days: 2 },
-  { branch: 'tendly/scrollfix', status: 'artifacts_only', reasons: ['retention'], size: 3.3 * GB, free: 3.1 * GB, ticket: ['SCROLL', '手机上滚动不跟手'], days: 1 },
-  ...Array.from({ length: 17 }, (_, i) => ({ branch: `tendly/done-${String(i + 1).padStart(2, '0')}`, status: 'removable', reasons: [i % 2 ? 'merged' : 'read_only_done'], size: (180 + i * 37) * MB, free: (180 + i * 37) * MB, ticket: [`DONE-${i + 1}`, `已完成的小改动 ${i + 1}`] })),
+  { branch: 'feature/a-very-long-branch-name-that-someone-generated-from-a-ticket-title-and-never-shortened-2026-12', status: 'needs_decision', reasons: ['uncommitted_changes'], size: 1.3 * GB, free: 1.1 * GB, ticket: ['LONGNAME', '把所有端点的余额、额度和并发上限合并到同一个面板里，并且在手机上也能完整显示而不需要横向滚动，同时保留旧入口一个版本'], dirty: true },
+  { branch: 'spike/local-only', status: 'needs_decision', reasons: ['local_commits'], size: 220 * MB, free: 0 },
+  { branch: 'fix/env-kept', status: 'needs_decision', reasons: ['ignored_files'], ignored: ['.env', '.env.local', 'certs/dev.pem', 'config/secrets.json', 'notes.local.md'], size: 96 * MB, free: 0 },
+  { branch: 'tendly/rel170', status: 'artifacts_only', reasons: ['waiting_period'], size: 5.4 * GB, free: 5.2 * GB, ticket: ['REL170', '发布 0.1.170'], days: 2 },
+  { branch: 'tendly/scrollfix', status: 'artifacts_only', reasons: ['waiting_period'], size: 3.3 * GB, free: 3.1 * GB, ticket: ['SCROLL', '手机上滚动不跟手'], days: 1 },
+  ...Array.from({ length: 17 }, (_, i) => ({ branch: `tendly/done-${String(i + 1).padStart(2, '0')}`, status: 'removable', reasons: i === 16 ? ['legacy'] : [], size: (180 + i * 37) * MB, free: (180 + i * 37) * MB, ticket: [`DONE-${i + 1}`, `已完成的小改动 ${i + 1}`] })),
 ];
 
 export async function startGitPreview({ cleanup = true, measureMs = 0 } = {}) {
@@ -89,23 +89,24 @@ export async function startGitPreview({ cleanup = true, measureMs = 0 } = {}) {
         sessions: tree.session ? [{ id: sessions[tree.branch].id, title: tree.session, running: !!tree.running }] : [],
         size_bytes: measured() ? tree.size - (cleaned.has(tree.path) ? tree.free : 0) : null,
         reclaimable_bytes: measured() ? free(tree) : null,
-        status: tree.status, reasons: tree.reasons,
+        status: tree.status, reasons: tree.reasons, ...(tree.ignored && { ignored_files: tree.ignored }),
         auto_at: tree.days ? new Date(started + tree.days * 86400e3).toISOString() : null,
       })),
-      reclaimable_bytes: measured() ? trees.filter(tree => ['removable', 'artifacts_only'].includes(tree.status)).reduce((sum, tree) => sum + free(tree), 0) : null,
+      reclaimable_bytes: measured() ? trees.filter(tree => tree.status !== 'in_use').reduce((sum, tree) => sum + free(tree), 0) : null,
       measuring: !measured(),
     };
   }
   function clean({ paths, mode }) {
     state.calls.push({ paths, mode });
-    return paths.map(path => {
+    const results = paths.map(path => {
       const tree = TREES.find(item => item.path === path && existsSync(path));
-      if (!tree || (mode === 'worktree' ? tree.status !== 'removable' : !['removable', 'artifacts_only'].includes(tree.status))) return { path, outcome: 'skipped', freed_bytes: 0, reason: tree?.reasons[0] ?? 'missing' };
-      if (state.refuse === tree.branch) return { path, outcome: 'skipped', freed_bytes: 0, reason: 'uncommitted' };
+      if (!tree || (mode === 'worktree' ? tree.status !== 'removable' : tree.status === 'in_use')) return { path, outcome: 'skipped', freed_bytes: 0, reason: tree?.reasons[0] ?? 'missing' };
+      if (state.refuse === tree.branch) return { path, outcome: 'skipped', freed_bytes: 0, reason: 'uncommitted_changes' };
       if (mode === 'artifacts') { cleaned.add(path); return { path, outcome: 'artifacts_removed', freed_bytes: tree.free, reason: null }; }
       git('worktree', 'remove', path);
       return { path, outcome: 'removed', freed_bytes: tree.size, reason: null };
     });
+    return { results };
   }
   const { hostname, port: upstreamPort } = new URL(gateway.base);
   server.on('request', (req, res) => {

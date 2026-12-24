@@ -7,7 +7,8 @@ import { gitGet, gitPost, shortHash, useGit } from "./git-context";
 import { commitGraph, commitRefs, relativeTime } from "./git-model";
 import { gitViewState } from "./git-view-state";
 import GitCommitDetail from "./GitCommitDetail.vue";
-import ContextMenu from "./ContextMenu.vue";
+import GitMenu from "./GitMenu.vue";
+import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import Icon from "./Icon.vue";
 import { useMobile } from "./mobile";
 import { useI18n } from "../i18n";
@@ -91,7 +92,7 @@ const remoteNames = computed(() => git.remotes.value.map(remote => remote.name))
 const COLORS = ["var(--accent)", "var(--violet)", "var(--warn)", "var(--focus)", "var(--danger)", "var(--ok)"];
 const LANE = 12;
 /** Rows are taller on a phone, and the graph's lines must meet across them. */
-const HEIGHT = computed(() => (mobile.value ? 44 : 30)),
+const HEIGHT = computed(() => (mobile.value ? 44 : 32)),
   MID = computed(() => HEIGHT.value / 2);
 const x = (lane: number) => 7 + Math.min(lane, 7) * LANE;
 const color = (lane: number) => COLORS[lane % COLORS.length];
@@ -104,15 +105,34 @@ function choose(commit: GitCommit) {
 }
 
 const menu = ref<{ x: number; y: number; commit: GitCommit }>();
-function openMenu(event: MouseEvent, commit: GitCommit) {
-  event.preventDefault();
-  menu.value = { x: event.clientX, y: event.clientY, commit };
+function openMenu(event: MouseEvent | KeyboardEvent, commit: GitCommit) {
+  const at = openAt(event, (event.currentTarget as HTMLElement).closest<HTMLElement>(".git-log-row"));
+  if (at) menu.value = { ...at, commit };
 }
-function act(work: (commit: GitCommit) => unknown) {
+const menuItems = computed(() => {
   const commit = menu.value?.commit;
-  menu.value = undefined;
-  if (commit) void work(commit);
-}
+  if (!commit) return [];
+  const off = !!git.status.value.operation && t("Finish or abort what is in progress first");
+  return menuEntries([
+    { label: t("Show changes"), icon: "git", run: () => choose(commit) },
+    { label: t("Copy hash"), icon: "clipboard", run: () => git.copy(commit.hash) },
+    { label: t("Copy message"), icon: "clipboard", run: () => git.copy(commit.subject) },
+    { label: t("Check out this commit…"), icon: "check", writes: true, off, run: () => checkout(commit) },
+    { label: t("Create branch here…"), icon: "branch", writes: true, off, run: () => branchHere(commit) },
+    { label: t("Create tag here…"), icon: "ticket", writes: true, run: () => tagHere(commit) },
+    { label: t("Cherry-pick onto current branch"), icon: "plus", writes: true, off, run: () => cherryPick(commit) },
+    { label: t("Revert this commit…"), icon: "undo", writes: true, off, run: () => revert(commit) },
+    "-",
+    {
+      label: t("Reset current branch to here…"),
+      icon: "back",
+      danger: true,
+      writes: true,
+      off,
+      run: () => reset(commit),
+    },
+  ]);
+});
 const conflictNote = (outcome: GitOutcome | undefined, done: string) => (outcome?.conflicts ? undefined : done);
 const subject = (commit: GitCommit) =>
   commit.subject.length > 60 ? commit.subject.slice(0, 57) + "…" : commit.subject;
@@ -267,9 +287,15 @@ async function reset(commit: GitCommit) {
           :key="commit.hash"
           role="listitem"
           :tabindex="selected === commit.hash || (!selected && index === 0) ? 0 : -1"
-          :class="['git-log-row', { selected: selected === commit.hash }]"
+          :class="[
+            'git-log-row',
+            'git-row',
+            { selected: selected === commit.hash, 'has-menu': menu?.commit.hash === commit.hash },
+          ]"
           @click="choose(commit)"
           @keydown="
+            $event.target !== $event.currentTarget ||
+            (isMenuKey($event) && (openMenu($event, commit), true)) ||
             moveInList($event, ($event.currentTarget as HTMLElement).parentElement, '.git-log-row') ||
             (($event.key === 'Enter' || $event.key === ' ') && ($event.preventDefault(), choose(commit)))
           "
@@ -317,6 +343,18 @@ async function reset(commit: GitCommit) {
             :title="`${commit.author} <${commit.email}> · ${new Date(commit.date * 1000).toLocaleString()}`"
             >{{ commit.author }} · {{ relativeTime(commit.date, t) }}</span
           >
+          <span class="git-row-quick"
+            ><button
+              type="button"
+              class="icon-button"
+              tabindex="-1"
+              :aria-label="t('More actions for {name}', { name: subject(commit) })"
+              :title="t('More actions')"
+              aria-haspopup="menu"
+              @click="openMenu($event, commit)"
+            >
+              <Icon name="more" :size="16" /></button
+          ></span>
         </div>
         <button v-if="more" type="button" class="text-button git-more" :disabled="loading" @click="load(true)">
           {{ t(loading ? "Loading…" : "Load more commits") }}
@@ -344,42 +382,15 @@ async function reset(commit: GitCommit) {
         <p>{{ t("Choose a commit to see what it changed.") }}</p>
       </div>
     </div>
-    <ContextMenu
+    <GitMenu
       v-if="menu"
       :x="menu.x"
       :y="menu.y"
-      :width="230"
       :label="subject(menu.commit)"
+      :items="menuItems"
+      :busy="git.busy.value"
       @close="menu = undefined"
-    >
-      <button role="menuitem" @click="act(commit => git.copy(commit.hash))">
-        <Icon name="clipboard" :size="14" />{{ t("Copy hash") }}
-      </button>
-      <button role="menuitem" @click="act(commit => git.copy(commit.subject))">{{ t("Copy message") }}</button>
-      <hr />
-      <button role="menuitem" :disabled="git.busy.value" @click="act(checkout)">
-        {{ t("Check out this commit…") }}
-      </button>
-      <button role="menuitem" :disabled="git.busy.value" @click="act(branchHere)">
-        <Icon name="plus" :size="14" />{{ t("Create branch here…") }}
-      </button>
-      <button role="menuitem" :disabled="git.busy.value" @click="act(tagHere)">{{ t("Create tag here…") }}</button>
-      <hr />
-      <button role="menuitem" :disabled="git.busy.value || !!git.status.value.operation" @click="act(cherryPick)">
-        {{ t("Cherry-pick onto current branch") }}
-      </button>
-      <button role="menuitem" :disabled="git.busy.value || !!git.status.value.operation" @click="act(revert)">
-        <Icon name="restore" :size="14" />{{ t("Revert this commit…") }}
-      </button>
-      <button
-        role="menuitem"
-        class="danger"
-        :disabled="git.busy.value || !!git.status.value.operation"
-        @click="act(reset)"
-      >
-        {{ t("Reset current branch to here…") }}
-      </button>
-    </ContextMenu>
+    />
   </div>
 </template>
 
