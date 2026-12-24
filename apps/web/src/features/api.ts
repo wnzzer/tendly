@@ -60,6 +60,7 @@ const REFUSALS = [
   "This worktree is being cleaned up. Try again in a moment.",
   "This worktree changed since it was shown. Check it again before deleting it.",
   "Not deleted: {path} is another Git checkout inside this worktree, or cannot be read. Move or remove it first.",
+  "Its worktree has files Git ignores: {path}",
   "Not deleted: {path} in this worktree is the directory of a workspace in Tendly.",
 ];
 export function refusal(message: string): string {

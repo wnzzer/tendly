@@ -710,10 +710,19 @@ async fn remove_merged(
     id: WorkspaceId,
     repo: &std::path::Path,
     path: &str,
+    branch: &str,
 ) -> Result<Vec<Session>> {
+    if running(state, &bound_to(state, id, path).await?) > 0 {
+        return Err(ApiError::conflict("A session is running in its worktree."));
+    }
     let (_claim, bound) = claim(state, id, path).await?;
     let confirm = crate::worktree_cleanup::confirmation(path).await?;
-    let changes = workspace_io::git_text(std::path::Path::new(path), &["status", "--porcelain"]);
+    let tree = std::path::Path::new(path);
+    let on = workspace_io::git_text(tree, &["symbolic-ref", "--short", "-q", "HEAD"]).await?;
+    if on.as_deref() != Some(branch) {
+        return Err(ApiError::conflict("Its worktree is on another branch now."));
+    }
+    let changes = workspace_io::git_text(tree, &["status", "--porcelain"]);
     if changes.await?.is_none_or(|changes| !changes.is_empty()) {
         return Err(ApiError::conflict("Its worktree has uncommitted changes."));
     }
@@ -742,6 +751,9 @@ async fn cleanup_branches(
     Json(input): Json<CleanupInput>,
 ) -> Result<Json<CleanupOutcome>> {
     let repo = root(&state, id).await?;
+    // What each branch was at before it was found merged. No lock is held, so
+    // it is compared before anything of it goes.
+    let before = workspace_io::git_branches(&repo).await?.local;
     let found = workspace_io::git_cleanup(&repo).await?;
     let mut names = input.branches;
     names.sort();
@@ -772,14 +784,27 @@ async fn cleanup_branches(
             ));
             continue;
         }
+        let tip = before.iter().find(|one| one.name == name);
+        let moved = async || {
+            let now = workspace_io::valid_rev(&repo, &format!("refs/heads/{name}")).await;
+            now.ok().as_deref() != tip.map(|one| one.hash.as_str())
+        };
+        if moved().await {
+            results.push(skip("It has new commits."));
+            continue;
+        }
         if let Some(path) = &candidate.worktree {
-            match remove_merged(&state, id, &repo, path).await {
+            match remove_merged(&state, id, &repo, path, &name).await {
                 Ok(bound) => homeless.extend(bound),
                 Err(error) => {
                     results.push(skip(&error.message));
                     continue;
                 }
             }
+        }
+        if moved().await {
+            results.push(skip("It has new commits."));
+            continue;
         }
         // -D, since Git does not count a squash as merged; the check above did.
         match workspace_io::git_branch_delete(&repo, &name, true).await {

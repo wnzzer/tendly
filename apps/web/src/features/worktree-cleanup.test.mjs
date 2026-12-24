@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { zhCN } from "../i18n/index.ts";
+import { refusal } from "./api.ts";
 import {
   cleanupMode,
   cleanupPlan,
@@ -191,4 +192,12 @@ test("a clean-up that did not get through all says how many were done, failed an
   assert.deepEqual(cleanupTally(3, 3, 0, t), []);
   assert.deepEqual(cleanupTally(5, 2, 1, t), ["Done: 2", "Failed: 1", "Not run: 2"]);
   assert.deepEqual(cleanupTally(5, 2, 0, t), ["Done: 2", "Not run: 3"]);
+});
+
+test("a refusal that names a path keeps it, and one nobody knows stays as it is", () => {
+  const known =
+    "Not deleted: /w/a b/child is another Git checkout inside this worktree, or cannot be read. Move or remove it first.";
+  assert.ok(refusal(known).includes("/w/a b/child"));
+  assert.ok(!refusal(known).includes("{path}"));
+  assert.equal(refusal("fatal: something else"), "fatal: something else");
 });

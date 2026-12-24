@@ -1595,6 +1595,7 @@ pub(crate) async fn nothing_inside(state: &AppState, repo: &Path, path: &str) ->
     })
     .await
     .map_err(ApiError::internal)?;
+    reached("searched", path);
     found.map_or(Ok(()), |inside| Err(holds_checkout(&inside)))
 }
 

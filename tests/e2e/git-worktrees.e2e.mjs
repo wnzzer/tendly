@@ -227,6 +227,22 @@ test("a text field keeps the system's menu", async () => {
   assert.equal(await page.locator('.context-menu').count(), 0);
 });
 
+test('a clean-up cut off half-way says how many were done, failed and were not run', async () => {
+  const page = await openTrees();
+  preview.state.drop = 1;
+  await page.locator('.git-trees-free button').click();
+  const clean = dialog(page, '清理工作树');
+  await clean.waitFor();
+  // Those the next test is about stay.
+  for (const key of ['02', '03', '04']) await clean.locator('label', { hasText: `tendly/done-${key}` }).locator('input').uncheck();
+  const total = await clean.locator('label input:checked').count();
+  assert.ok(total > 2);
+  await clean.locator('.primary-button').click();
+  await clean.waitFor({ state: 'detached' });
+  await page.locator('.toast', { hasText: `已完成 1 个 · 失败 1 个 · 未执行 ${total - 2} 个` }).waitFor();
+  assert.equal(preview.state.calls.length, 1);
+});
+
 test('cleaning up lists what goes and what stays, never forces, and says what was left', async () => {
   const page = await openTrees();
   await page.locator('.git-trees-free button').click();
@@ -258,19 +274,6 @@ test('cleaning up lists what goes and what stays, never forces, and says what wa
   assert.ok(!existsSync(pathOf('tendly/done-04')));
   assert.ok(hasBranch('tendly/done-04'));
   assert.deepEqual(browser.errors, []);
-});
-
-test('a clean-up cut off half-way says how many were done, failed and were not run', async () => {
-  const page = await openTrees();
-  preview.state.drop = 1;
-  await page.locator('.git-trees-free button').click();
-  const clean = dialog(page, '清理工作树');
-  const total = await clean.locator('label input:checked').count();
-  assert.ok(total > 2);
-  await clean.locator('.primary-button').click();
-  await clean.waitFor({ state: 'detached' });
-  await page.locator('.toast', { hasText: `已完成 1 个 · 失败 1 个 · 未执行 ${total - 2} 个` }).waitFor();
-  assert.equal(preview.state.calls.length, 1);
 });
 
 test('sizes still being measured do not hold the list back', async () => {

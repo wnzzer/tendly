@@ -377,7 +377,7 @@ POST /api/workspaces/:id/git/branches/cleanup   {branches:[...]}
 
 The worktree is claimed as in a cleanup while this goes on, and the search of the disk, which can take seconds in a big one, holds no shared lock. `confirm` is computed again after that search, right before `git worktree remove`. What remains is the moment between the two, and the time Git itself takes to delete: something another program writes into an ignored directory just then goes too, and so does a checkout made inside build output after the search passed it.
 
-`branches/cleanup` applies the same checks to the worktree of each merged branch and also leaves one with ignored files other than build output, named in its `reason`. Discarding a temporary isolated session does the same checks and leaves the worktree if any fails.
+`branches/cleanup` applies the same checks to the worktree of each merged branch and also leaves one with ignored files other than build output, named in its `reason`, and any branch that got new commits meanwhile. Discarding a temporary isolated session does the same checks and leaves the worktree if any fails.
 
 ### Worktree cleanup
 

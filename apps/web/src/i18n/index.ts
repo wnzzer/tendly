@@ -2516,8 +2516,11 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Remote deleted · not merged": "远程已删 · 未合并",
   "Delete {count} branch whose work is already on {base}?": "删除 {count} 个改动已在 {base} 上的分支？",
   "Delete {count} branches whose work is already on {base}?": "删除 {count} 个改动已在 {base} 上的分支？",
-  "A worktree holding one goes too, unless a session runs there or it has uncommitted changes.":
-    "占用它的独立目录也一并移除；有会话在跑或有未提交改动的会跳过。",
+  "A worktree holding one goes too, unless a session runs there or it holds uncommitted changes or files Git ignores, such as .env.":
+    "检出了这些分支的独立目录会一起删除；有会话在跑、有未提交改动或有 .env 等被 Git 忽略的文件时保留。",
+  "Its worktree has files Git ignores: {path}": "它的独立目录里有被 Git 忽略的文件：{path}",
+  "Its worktree is on another branch now.": "它的独立目录已切换到别的分支。",
+  "It has new commits.": "它有新的提交。",
   "Cleaned up {count} branch": "已清理 {count} 个分支",
   "Cleaned up {count} branches": "已清理 {count} 个分支",
   "It is not merged into the base branch.": "没有合并进主分支。",

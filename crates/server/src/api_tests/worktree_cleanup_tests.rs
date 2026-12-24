@@ -1421,6 +1421,13 @@ async fn a_confirmation_is_good_only_for_the_worktree_it_was_given_for() {
         assert_eq!(code, StatusCode::CONFLICT, "{error}");
         assert!(error.contains("changed since it was shown"), "{error}");
     }
+    // What changes while the disk is searched is seen as well.
+    let row = rig.shown(&path).await;
+    let late = path.join(".env");
+    let to = late.clone();
+    at(&path, "searched", move || fs::write(to, "KEY=x").unwrap());
+    let (code, error) = rig.delete(&row, true).await;
+    assert!(code == StatusCode::CONFLICT && late.exists(), "{error}");
     // Asked again on what is there now, it goes, and only it.
     let (code, error) = rig.delete(&rig.shown(&path).await, true).await;
     assert_eq!(code, StatusCode::OK, "{error}");
@@ -1545,7 +1552,7 @@ async fn a_workspace_or_a_submodule_inside_stops_a_deletion() {
 #[tokio::test]
 async fn cleaning_up_merged_branches_keeps_what_is_only_in_their_worktrees() {
     let rig = Rig::new();
-    let trees = ["plain", "env", "nested"].map(|name| {
+    let trees = ["plain", "env", "nested", "moving"].map(|name| {
         let path = rig.added(name, name);
         commit(&path, name, "x");
         git(&rig.repo, &["merge", "-q", "--no-edit", name]);
@@ -1556,12 +1563,16 @@ async fn cleaning_up_merged_branches_keeps_what_is_only_in_their_worktrees() {
     let inner = trees[2].join("target/inner");
     git(&rig.repo, &["init", "-q", inner.to_str().unwrap()]);
     let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
-    let input = json!({ "branches": ["plain", "env", "nested"] });
+    // An agent commits there while the disk is searched.
+    let tree = trees[3].clone();
+    at(&trees[3], "searched", move || commit(&tree, "late", "x"));
+    let input = json!({ "branches": ["plain", "env", "nested", "moving"] });
     let (code, done) = call(rig.f.app(), "POST", &url, input).await;
     assert_eq!(code, StatusCode::OK, "{done}");
     assert!(!trees[0].exists() && !rig.has_branch("plain"), "{done}");
     assert!(trees[1].join(".env").exists() && rig.has_branch("env"));
     assert!(inner.join(".git").exists() && rig.has_branch("nested"));
+    assert!(trees[3].join("late").exists() && rig.has_branch("moving"));
     let said = done["results"].to_string();
     assert!(said.contains("files Git ignores: .env"), "{said}");
     assert!(said.contains(inner.to_str().unwrap()), "{said}");
@@ -1590,6 +1601,14 @@ async fn finishing_a_task_is_bound_to_its_worktree_too() {
         assert!(refused.to_string().contains(inner.to_str().unwrap()));
     }
     fs::remove_dir_all(&inner).unwrap();
+    // Unchanged since it was shown, it goes.
+    let other = rig.delivered("other-task", 1);
+    let task = format!("/api/sessions/{}/task", other.session.id);
+    let (_, shown) = call(rig.f.app(), "GET", &task, Value::Null).await;
+    let input = json!({ "confirm": shown["confirm"] });
+    let (code, done) = call(rig.f.app(), "POST", &format!("{task}/close"), input).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert!(shown["confirm"].is_string() && !other.path.exists());
     // Another worktree in its place, and a page that says nothing of what it showed.
     let path = made.path.to_str().unwrap();
     let away = rig.f.path.join("away");
