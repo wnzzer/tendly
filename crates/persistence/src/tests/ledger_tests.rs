@@ -1461,6 +1461,8 @@ fn worktree(ticket: &Ticket, path: &str) -> TicketWorktree {
         base: "main".to_owned(),
         base_commit: "0".repeat(40),
         created_at: Utc::now(),
+        saved_commit: None,
+        saved_at: None,
     }
 }
 

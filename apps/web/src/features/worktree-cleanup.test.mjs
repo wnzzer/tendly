@@ -4,6 +4,7 @@ import { zhCN } from "../i18n/index.ts";
 import {
   cleanupMode,
   cleanupPlan,
+  cleanupTally,
   freeable,
   isDirtyRefusal,
   isInspected,
@@ -184,4 +185,10 @@ test("ignored files count as known only where the server looked inside", () => {
   assert.ok(!seen("in_use", "ticket_active"));
   assert.ok(!seen("needs_decision", "not_managed"));
   assert.ok(!seen(undefined));
+});
+
+test("a clean-up that did not get through all says how many were done, failed and were not run", () => {
+  assert.deepEqual(cleanupTally(3, 3, 0, t), []);
+  assert.deepEqual(cleanupTally(5, 2, 1, t), ["Done: 2", "Failed: 1", "Not run: 2"]);
+  assert.deepEqual(cleanupTally(5, 2, 0, t), ["Done: 2", "Not run: 3"]);
 });

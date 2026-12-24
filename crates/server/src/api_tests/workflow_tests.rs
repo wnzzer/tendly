@@ -248,13 +248,19 @@ async fn workspace_file_git_layout_workflow() {
         json!({"branch":"feature/final"}),
     )
     .await;
-    let (status, _) = call(
+    let remove = format!("{base}/git/worktrees/remove");
+    let (status, _) = call(f.app(), "POST", &remove, json!({"path":tree_path})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, listed) = call(
         f.app(),
-        "POST",
-        &format!("{base}/git/worktrees/remove"),
-        json!({"path":tree_path}),
+        "GET",
+        &format!("{base}/worktrees/cleanup"),
+        Value::Null,
     )
     .await;
+    let confirm = &listed["worktrees"][0]["confirm"];
+    let input = json!({"path":tree_path,"confirm":confirm});
+    let (status, _) = call(f.app(), "POST", &remove, input).await;
     assert_eq!(status, StatusCode::OK);
     let (_, homed) = call(f.app(), "GET", &format!("/api/sessions/{sid}"), Value::Null).await;
     assert!(homed["checkout_path"].is_null());

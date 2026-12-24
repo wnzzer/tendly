@@ -106,6 +106,41 @@ async fn uncommitted(task: &Task) -> Result<usize> {
     Ok(git_lines(worktree, &["status", "--porcelain"]).await?.len())
 }
 
+/// Refuse a task whose worktree has another checkout or a workspace in it.
+/// Searching it may take a while, so this comes before the operations lock.
+async fn search(state: &AppState, id: SessionId) -> Result<()> {
+    let session = session_record(state, id).await?;
+    let task = task_of(state, &session).await?;
+    if workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await? {
+        crate::worktree_cleanup::nothing_inside(state, &task.repo, &task.worktree).await?;
+    }
+    Ok(())
+}
+
+/// Stop the task's session for good, if its worktree is the task's own and,
+/// where the page said what it showed, still holds that. Answers what the
+/// deletion is bound to from here on.
+async fn settle_confirmed(
+    state: &AppState,
+    session: &Session,
+    task: &Task,
+    shown: Option<&str>,
+) -> Result<String> {
+    // Another worktree may have been made at the same path.
+    let own = checked_out(&task.repo, &task.branch).await?;
+    if own.as_deref() != Some(task.worktree.as_str()) && FsPath::new(&task.worktree).exists() {
+        return Err(ApiError::conflict(format!(
+            "The worktree at {} is no longer on {}",
+            task.worktree, task.branch
+        )));
+    }
+    if shown.is_some() {
+        crate::worktree_cleanup::still_confirmed(&task.worktree, shown).await?;
+    }
+    settle(state, session).await?;
+    crate::worktree_cleanup::confirmation(&task.worktree).await
+}
+
 /// Where a branch is checked out, if anywhere.
 async fn checked_out(repo: &FsPath, branch: &str) -> Result<Option<String>> {
     Ok(workspace_io::git_branches(repo)
@@ -136,6 +171,10 @@ struct TaskState {
     behind: u32,
     /// Files changed in the worktree and not committed yet.
     uncommitted: usize,
+    /// Sent back with a merge or close, which is refused once the worktree
+    /// holds something else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirm: Option<String>,
     /// What the task changed since it left its base, committed or not.
     files: Vec<ChangedFile>,
     files_truncated: bool,
@@ -239,6 +278,10 @@ async fn task_state(
 ) -> Result<Json<TaskState>> {
     let session = session_record(&state, id).await?;
     let task = task_of(&state, &session).await?;
+    // First, so that it never vouches for more than is shown.
+    let confirm = crate::worktree_cleanup::confirmation(&task.worktree)
+        .await
+        .ok();
     let (ahead, behind) = ahead_behind(&task).await?;
     let since = merge_base(&task).await?;
     let (files, files_truncated) = changed_files(&task, &since).await?;
@@ -251,6 +294,7 @@ async fn task_state(
         None => (None, None),
     };
     Ok(Json(TaskState {
+        confirm,
         uncommitted: uncommitted(&task).await?,
         preparing: crate::worktree_setup::preparing(&state, &task.worktree),
         branch: task.branch,
@@ -411,6 +455,8 @@ struct MergeInput {
     /// The squashed commit's message; default is the session's title.
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    confirm: Option<String>,
 }
 
 /// Merge the task into its base, then put the task away: its worktree and
@@ -420,6 +466,8 @@ async fn merge_task(
     Path(id): Path<SessionId>,
     Json(input): Json<MergeInput>,
 ) -> Result<Json<Session>> {
+    let confirm = input.confirm.as_deref();
+    search(&state, id).await?;
     let _guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;
     let task = task_of(&state, &session).await?;
@@ -445,7 +493,7 @@ async fn merge_task(
             "Review and finish can merge a task only into a local branch",
         ));
     }
-    settle(&state, &session).await?;
+    let confirm = settle_confirmed(&state, &session, &task, confirm).await?;
     let dirty = uncommitted(&task).await?;
     if dirty > 0 {
         return Err(ApiError::conflict(format!(
@@ -560,7 +608,7 @@ async fn merge_task(
             }
         }
     }
-    put_away(&state, &session, &task, false).await
+    put_away(&state, &session, &task, false, &confirm).await
 }
 
 #[derive(Deserialize)]
@@ -569,6 +617,8 @@ struct CloseInput {
     /// Throw away the task's work: uncommitted changes and commits not merged.
     #[serde(default)]
     discard: bool,
+    #[serde(default)]
+    confirm: Option<String>,
 }
 
 /// Put a task away without merging it: one that has nothing left to merge --
@@ -578,6 +628,8 @@ async fn close_task(
     Path(id): Path<SessionId>,
     Json(input): Json<CloseInput>,
 ) -> Result<Json<Session>> {
+    let confirm = input.confirm.as_deref();
+    search(&state, id).await?;
     let _guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;
     let task = task_of(&state, &session).await?;
@@ -587,7 +639,7 @@ async fn close_task(
         ));
     }
     workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await?;
-    settle(&state, &session).await?;
+    let confirm = settle_confirmed(&state, &session, &task, confirm).await?;
     if !input.discard {
         let dirty = uncommitted(&task).await?;
         let (ahead, _) = ahead_behind(&task).await?;
@@ -598,7 +650,7 @@ async fn close_task(
             )));
         }
     }
-    put_away(&state, &session, &task, input.discard).await
+    put_away(&state, &session, &task, input.discard, &confirm).await
 }
 
 /// The worktree removed, the branch deleted, the session back in the
@@ -613,6 +665,7 @@ async fn put_away(
     session: &Session,
     task: &Task,
     discard: bool,
+    confirm: &str,
 ) -> Result<Json<Session>> {
     let workspace_id = session.workspace_id;
     let (own, path) = (session.id, task.worktree.clone());
@@ -633,7 +686,8 @@ async fn put_away(
         ));
     }
     if workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await? {
-        workspace_io::git_worktree_remove(&task.repo, &task.worktree, discard).await?;
+        crate::worktree_cleanup::remove(state, &task.repo, &task.worktree, discard, Some(confirm))
+            .await?;
     } else {
         let _ = git_text(&task.repo, &["worktree", "prune"]).await;
     }
@@ -661,6 +715,14 @@ pub async fn forget(state: &AppState, session: &Session) {
     let Ok(task) = task_of(state, session).await else {
         return;
     };
+    // Kept from the cleanup and from new sessions until it is done; what it
+    // holds is read before it is judged empty.
+    let Ok(_claim) = crate::worktree_cleanup::Claim::take(&task.worktree) else {
+        return;
+    };
+    let Ok(confirm) = crate::worktree_cleanup::confirmation(&task.worktree).await else {
+        return;
+    };
     let empty = matches!(ahead_behind(&task).await, Ok((0, _)))
         && matches!(uncommitted(&task).await, Ok(0));
     let workspace_id = session.workspace_id;
@@ -676,13 +738,18 @@ pub async fn forget(state: &AppState, session: &Session) {
     if !empty || shared || crate::worktree_setup::preparing(state, &task.worktree) {
         return;
     }
-    match workspace_io::git_worktree_remove(&task.repo, &task.worktree, false).await {
+    let (repo, path) = (&task.repo, &task.worktree);
+    let removed = async {
+        crate::worktree_cleanup::nothing_inside(state, repo, path).await?;
+        crate::worktree_cleanup::remove(state, repo, path, false, Some(&confirm)).await
+    };
+    match removed.await {
         Ok(()) => {
             // Nothing past the base, checked above; Git would ask for it merged into HEAD.
             let _ = workspace_io::git_branch_delete(&task.repo, &task.branch, true).await;
         }
         Err(error) => {
-            tracing::warn!(%error, worktree = %task.worktree, "Task worktree was not removed")
+            tracing::warn!(worktree = %task.worktree, "Task worktree was not removed: {}", error.message)
         }
     }
 }

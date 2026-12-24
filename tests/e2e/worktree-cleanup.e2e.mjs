@@ -205,6 +205,32 @@ test('the person deletes one after asking, and forces one with unsaved work afte
   assert.deepEqual(browser.errors.filter(error => !error.endsWith('/git/worktrees/remove')), []);
 });
 
+test('a deletion confirmed on what has changed since is refused, the list is read again, and nothing is retried', async () => {
+  const page = await openTrees(), key = 'READ2', secret = join(trees[key].path, '.env');
+  const ask = dialog(page, '删除这个工作树？');
+  const sent = [];
+  page.on('request', request => { if (request.url().endsWith('/git/worktrees/remove')) sent.push(request.postDataJSON()); });
+  const press = () => rowOf(page, key).getByRole('button', { name: /^删除/ }).click();
+  await press();
+  await writeFile(secret, 'KEY=x\n');
+  await ask.locator('.primary-button').click();
+  await page.locator('.git-pane .inline-error', { hasText: '内容变了，请重新确认' }).waitFor();
+  assert.equal(readFileSync(secret, 'utf8'), 'KEY=x\n');
+  assert.equal(sent.length, 1);
+  // Asked again, it names the file that came.
+  await until(async () => { await press(); const said = await ask.innerText(); await page.keyboard.press('Escape'); return said.includes('.env'); }, 10000, 'the list to be read again');
+  // Another checkout inside stops it, and is named.
+  const inner = join(trees[key].path, 'target', 'inner');
+  preview.git('init', '-q', inner);
+  await press();
+  await ask.locator('.primary-button').click();
+  await page.locator('.git-pane .inline-error', { hasText: inner }).waitFor();
+  assert.match(await page.locator('.git-pane .inline-error').innerText(), /没有删除.*另一个 Git 检出/);
+  assert.ok(existsSync(join(inner, '.git')) && isWorktree(key));
+  await rm(inner, { recursive: true }); await rm(secret);
+  assert.deepEqual(browser.errors.filter(error => !error.endsWith('/git/worktrees/remove')), []);
+});
+
 test('one from an earlier version goes when the person ticks it', async () => {
   await buildOutput(trees.CODE.path);
   const page = await openTrees();

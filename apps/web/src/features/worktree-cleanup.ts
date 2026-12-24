@@ -26,6 +26,8 @@ export interface CleanupTree {
   auto_at?: string | number | null;
   /** Files Git ignores that are not build output: up to 20 names, never contents. */
   ignored_files?: string[];
+  /** What the entry was when listed; a deletion sends it back, and is refused once that changed. */
+  confirm?: string;
 }
 export type CleanupMode = "worktree" | "artifacts";
 export interface CleanupListing {
@@ -50,6 +52,7 @@ export interface TreeRow {
   status?: TreeStatus;
   reasons: string[];
   ignored: string[];
+  confirm?: string;
   autoAt: number | null;
 }
 
@@ -85,6 +88,7 @@ export function treeRows(
         status: tree.status,
         reasons: tree.reasons ?? [],
         ignored: tree.ignored_files ?? [],
+        confirm: tree.confirm,
         autoAt: moment(tree.auto_at),
       }));
   }
@@ -235,6 +239,17 @@ export function freeable(rows: TreeRow[]) {
     bytes: rows.reduce((sum, tree) => sum + (tree.free ?? 0), 0),
     measuring: rows.some(tree => tree.free === null),
   };
+}
+
+/** What a clean-up of several came to: how many the server answered for, and how many it was never asked about. */
+export function cleanupTally(total: number, answered: number, failed: number, t: Translate): string[] {
+  const unrun = total - answered - failed;
+  if (!failed && !unrun) return [];
+  return [
+    t("Done: {count}", { count: answered }),
+    ...(failed ? [t("Failed: {count}", { count: failed })] : []),
+    ...(unrun ? [t("Not run: {count}", { count: unrun })] : []),
+  ];
 }
 
 /** Git refuses to remove a worktree holding work that is nowhere else: the one refusal force overrides. */

@@ -40,8 +40,10 @@ use axum::{
     routing::get,
 };
 use chrono::{DateTime, Duration, Utc};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -82,6 +84,8 @@ type FactsByPath = HashMap<String, (Instant, Arc<Facts>)>;
 
 /// One cleanup at a time.
 static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// What is in the worktrees the rules did not need to look into.
+static SEEN: LazyLock<Mutex<FactsByPath>> = LazyLock::new(Mutex::default);
 static FACTS: LazyLock<Mutex<FactsByPath>> = LazyLock::new(Mutex::default);
 static SIZES: LazyLock<Mutex<HashMap<String, Sized>>> = LazyLock::new(Mutex::default);
 static PENDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -91,12 +95,15 @@ static NEXT_LOOK: LazyLock<Mutex<HashMap<Uuid, DateTime<Utc>>>> = LazyLock::new(
 /// Worktrees being cleaned up, which nothing may start in.
 static CLAIMED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
-struct Claim(String);
+pub(crate) struct Claim(String);
 
 impl Claim {
-    fn new(path: &str) -> Self {
-        CLAIMED.lock().expect("claims").insert(path.to_owned());
-        Self(path.to_owned())
+    /// Refused while another cleanup or deletion has it.
+    pub(crate) fn take(path: &str) -> Result<Self> {
+        if !CLAIMED.lock().expect("claims").insert(path.to_owned()) {
+            return Err(being_cleaned());
+        }
+        Ok(Self(path.to_owned()))
     }
 }
 
@@ -109,11 +116,13 @@ impl Drop for Claim {
 /// Refuse to work in a worktree while it is being cleaned up.
 pub(crate) fn unclaimed(path: &str) -> Result<()> {
     if CLAIMED.lock().expect("claims").contains(path) {
-        return Err(ApiError::conflict(
-            "This worktree is being cleaned up. Try again in a moment.",
-        ));
+        return Err(being_cleaned());
     }
     Ok(())
+}
+
+fn being_cleaned() -> ApiError {
+    ApiError::conflict("This worktree is being cleaned up. Try again in a moment.")
 }
 
 /// Where a test steps in, as another program would.
@@ -134,6 +143,13 @@ fn reached(_step: &'static str, _path: &str) {
             step();
         }
     }
+}
+
+/// Look at everything anew, as after a minute.
+#[cfg(test)]
+pub(crate) fn forget_facts() {
+    FACTS.lock().expect("worktree facts").clear();
+    SEEN.lock().expect("worktree contents").clear();
 }
 
 /// Record a worktree just made for a ticket. One that cannot be recorded is
@@ -158,6 +174,8 @@ pub(crate) async fn record(
             base: made.base.clone(),
             base_commit: said(tree, &["rev-parse", "--verify", "HEAD"]).await?,
             created_at: Utc::now(),
+            saved_commit: None,
+            saved_at: None,
         };
         register(state, row).await
     };
@@ -241,6 +259,9 @@ async fn raw(root: &Path, args: &[&str]) -> Result<String> {
 /// What a worktree holds, as Git and the disk say.
 #[derive(Debug, Default)]
 struct Facts {
+    /// What a confirmation to delete it is bound to: see `contents`.
+    seal: String,
+    head: Option<String>,
     /// Which directory this is, whatever its path.
     identity: (u64, u64),
     marker: Option<String>,
@@ -287,17 +308,47 @@ fn real_directory(root: &Path, relative: &str) -> bool {
     })
 }
 
-async fn facts(
-    repo: &Path,
-    path: &str,
-    branch: Option<&str>,
-    base: Option<&str>,
-    base_commit: Option<&str>,
-) -> Result<Facts> {
-    let tree = Path::new(path);
+/// Add what is at `path` to a seal, without following links or reading files:
+/// each file under it by name, size and time. What a build makes again is left
+/// out, so that building does not undo a confirmation.
+fn seal_path(seal: &mut Sha256, path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return seal.update(b"\0gone");
+    };
+    if meta.is_dir() {
+        let mut names: Vec<_> = match std::fs::read_dir(path) {
+            Ok(entries) => entries.flatten().map(|entry| entry.file_name()).collect(),
+            Err(_) => return seal.update(b"\0unreadable"),
+        };
+        names.sort();
+        seal.update(b"\0(");
+        for name in names {
+            seal.update(name.as_encoded_bytes());
+            if !REBUILDABLE.iter().any(|one| name == *one) {
+                seal_path(seal, &path.join(name));
+            }
+            seal.update(b"\0");
+        }
+        return seal.update(b"\0)");
+    }
+    let inode = identity(path).unwrap_or_default().1;
+    seal.update(format!(
+        "\0{} {inode} {:?}",
+        meta.len(),
+        meta.modified().ok()
+    ));
+}
+
+/// What a worktree holds now, its commits aside.
+///
+/// `seal` changes with the worktree itself (its Git directory, the directory's
+/// identity, its branch and commit) and with every changed, untracked and
+/// ignored file in it, build output aside.
+async fn contents(tree: &Path) -> Result<Facts> {
     let admin = PathBuf::from(said(tree, &["rev-parse", "--absolute-git-dir"]).await?);
     let mut facts = Facts {
         identity: identity(tree).map_err(ApiError::internal)?,
+        head: git_text(tree, &["rev-parse", "--verify", "-q", "HEAD"]).await?,
         marker: tokio::fs::read_to_string(admin.join(MARKER)).await.ok(),
         locked: admin.join("locked").exists(),
         operation: workspace_io::git_operation(tree).await.is_some(),
@@ -317,12 +368,16 @@ async fn facts(
         ],
     )
     .await?;
+    // Every entry but build output, and where to look for what is in it.
+    let (mut listed, mut places) = (Vec::new(), Vec::new());
     let mut entries = status.split('\0').filter(|entry| !entry.is_empty());
     while let Some(entry) = entries.next() {
         let (Some(code), Some(name)) = (entry.get(..2), entry.get(3..)) else {
             facts.uncommitted = true;
+            listed.push(entry.to_owned());
             continue;
         };
+        let place = tree.join(name);
         match code {
             "??" => facts.untracked = true,
             "!!" => {
@@ -337,6 +392,7 @@ async fn facts(
                             .is_empty() =>
                     {
                         facts.artifacts.push(directory.to_owned());
+                        continue;
                     }
                     _ => facts.ignored.push(name.to_owned()),
                 }
@@ -345,23 +401,54 @@ async fn facts(
                 facts.uncommitted = true;
                 // A rename is followed by the name it had.
                 if code.contains(['R', 'C']) {
-                    entries.next();
+                    listed.extend(entries.next().map(str::to_owned));
                 }
             }
         }
+        listed.push(entry.to_owned());
+        places.push(place);
     }
-    facts.hidden = raw(tree, &["ls-files", "-v", "-z"])
-        .await?
-        .split('\0')
-        .any(|entry| {
-            let Some((tag, name)) = entry.split_once(' ') else {
-                return false;
-            };
-            // Lower case is assume-unchanged. `S` is skip-worktree, which a
-            // sparse checkout sets on files it leaves out.
-            tag.starts_with(|c: char| c.is_ascii_lowercase())
-                || (tag == "S" && std::fs::symlink_metadata(tree.join(name)).is_ok())
-        });
+    for entry in raw(tree, &["ls-files", "-v", "-z"]).await?.split('\0') {
+        let Some((tag, name)) = entry.split_once(' ') else {
+            continue;
+        };
+        // Lower case is assume-unchanged. `S` is skip-worktree, which a
+        // sparse checkout sets on files it leaves out.
+        let place = tree.join(name);
+        if tag.starts_with(|c: char| c.is_ascii_lowercase())
+            || (tag == "S" && std::fs::symlink_metadata(&place).is_ok())
+        {
+            facts.hidden = true;
+            listed.push(entry.to_owned());
+            places.push(place);
+        }
+    }
+    let mut seal = Sha256::new();
+    let own = (&admin, facts.identity, identity(&admin).ok());
+    seal.update(format!(
+        "{own:?} {:?} {:?} {listed:?}",
+        facts.branch, facts.head
+    ));
+    facts.seal = tokio::task::spawn_blocking(move || {
+        for place in places {
+            seal_path(&mut seal, &place);
+        }
+        format!("{:x}", seal.finalize())
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(facts)
+}
+
+async fn facts(
+    repo: &Path,
+    path: &str,
+    branch: Option<&str>,
+    base: Option<&str>,
+    base_commit: Option<&str>,
+) -> Result<Facts> {
+    let tree = Path::new(path);
+    let mut facts = contents(tree).await?;
     if facts.branch.is_none() || facts.branch.as_deref() != branch {
         return Ok(facts);
     }
@@ -496,6 +583,18 @@ fn finished(ticket: &Ticket) -> bool {
     )
 }
 
+/// A workspace whose directory is `place` or in it.
+fn workspace_in<'a>(ledger: &'a Ledger, place: &Path) -> Option<&'a Path> {
+    let mut roots = ledger.workspaces.iter().map(PathBuf::as_path);
+    roots.find(|root| root.starts_with(place))
+}
+
+/// Another worktree of the repository, inside `place`.
+fn worktree_in<'a>(all: &'a [GitWorktree], place: &Path) -> Option<&'a Path> {
+    let mut paths = all.iter().map(|tree| Path::new(&tree.path));
+    paths.find(|path| *path != place && path.starts_with(place))
+}
+
 /// Whose a worktree is, and whether anything may still need it: what the
 /// ledger and memory say, without looking at the disk.
 async fn standing(
@@ -590,16 +689,39 @@ async fn standing(
             reasons.push("needed_by_ticket");
         }
     }
-    if ledger.workspaces.iter().any(|root| root.starts_with(place)) {
+    if workspace_in(ledger, place).is_some() {
         reasons.push("workspace_root");
     }
-    if all
-        .iter()
-        .any(|other| other.path != tree.path && Path::new(&other.path).starts_with(place))
-    {
+    if worktree_in(all, place).is_some() {
         reasons.push("nested_worktree");
     }
     Ok(assessed)
+}
+
+/// Since when the commits a recorded worktree is at are known to be safe.
+/// Kept with the record from the first look that finds them so; other commits
+/// start it over.
+async fn saved_since(
+    state: &AppState,
+    record: &TicketWorktree,
+    facts: &Facts,
+    branch: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    if facts.branch.as_deref() != branch {
+        return Ok(record.saved_at);
+    }
+    let head = facts.head.clone().filter(|_| facts.saved);
+    if head == record.saved_commit {
+        return Ok(record.saved_at);
+    }
+    let (id, saved) = (record.id, head.map(|head| (head, now)));
+    let at = saved.as_ref().map(|(_, at)| *at);
+    db(state, move |store| {
+        store.set_ticket_worktree_saved(id, saved.as_ref())
+    })
+    .await?;
+    Ok(at)
 }
 
 /// Why what a worktree holds keeps it.
@@ -725,6 +847,10 @@ async fn assess(
         reasons.push("changed");
         return Ok(assessed);
     }
+    let saved_at = match &assessed.record {
+        Some(record) => saved_since(state, record, &facts, assessed.branch.as_deref(), now).await?,
+        None => None,
+    };
     assessed.artifacts_may_go = true;
     let held = reasons.len();
     reasons.extend(holding(&facts, assessed.branch.as_deref()));
@@ -743,10 +869,12 @@ async fn assess(
     }
     if reasons.len() == held {
         // A ticket's last change is its end: nothing changes it afterwards.
+        // Work saved only later stays as long from then on.
         let due = if facts.unchanged {
             ticket.updated_at
         } else {
-            ticket.updated_at + Duration::days(KEEP_DAYS)
+            saved_at.map_or(ticket.updated_at, |at| at.max(ticket.updated_at))
+                + Duration::days(KEEP_DAYS)
         };
         if now >= due {
             assessed.status = Status::Removable;
@@ -776,13 +904,28 @@ struct Sized {
 #[derive(Debug, Default)]
 struct Walk {
     bytes: u64,
-    /// A Git checkout is in it, or part of it could not be read.
-    checkout: bool,
+    /// The first Git checkout found in it, or part of it that could not be
+    /// read and so may hold one.
+    checkout: Option<PathBuf>,
+}
+
+/// Whether a `.git` is a repository's or leads to one. A file that only has
+/// the name does not.
+fn is_git_entry(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::io::Read;
+    let mut start = [0; 7];
+    !meta.is_file()
+        || match std::fs::File::open(path) {
+            Ok(mut file) => file.read_exact(&mut start).is_ok() && &start == b"gitdir:",
+            Err(_) => true,
+        }
 }
 
 /// Bytes on disk under `path`, links not followed. A file linked twice in
 /// here counts once; one also linked from elsewhere (a pnpm store) counts,
-/// so this is an estimate of what removing it frees.
+/// so this is an estimate of what removing it frees. A checkout is anything
+/// with a `.git`, submodules included, and a bare repository; `path`'s own
+/// counts too.
 fn walk(path: &Path) -> Walk {
     let mut found = Walk::default();
     #[cfg(unix)]
@@ -790,21 +933,34 @@ fn walk(path: &Path) -> Walk {
     let mut left = vec![path.to_owned()];
     while let Some(path) = left.pop() {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            found.checkout = true;
+            found.checkout.get_or_insert(path);
             continue;
         };
-        found.checkout |= path.file_name().is_some_and(|name| name == ".git");
+        if path.file_name().is_some_and(|name| name == ".git") && is_git_entry(&path, &meta) {
+            let holder = path.parent().unwrap_or(&path).to_owned();
+            found.checkout.get_or_insert(holder);
+        } else if meta.is_dir()
+            && path.join("HEAD").is_file()
+            && path.join("objects").is_dir()
+            && path.join("refs").is_dir()
+        {
+            found.checkout.get_or_insert_with(|| path.clone());
+        }
         if meta.is_dir() {
             match std::fs::read_dir(&path) {
                 Ok(entries) => {
                     for entry in entries {
                         match entry {
                             Ok(entry) => left.push(entry.path()),
-                            Err(_) => found.checkout = true,
+                            Err(_) => {
+                                found.checkout.get_or_insert_with(|| path.clone());
+                            }
                         }
                     }
                 }
-                Err(_) => found.checkout = true,
+                Err(_) => {
+                    found.checkout.get_or_insert_with(|| path.clone());
+                }
             }
         }
         #[cfg(unix)]
@@ -830,7 +986,7 @@ async fn size_up(path: &str, artifacts: Vec<String>) -> Result<Sized> {
         let (mut nested, mut artifact_bytes) = (Vec::new(), 0);
         for directory in &artifacts {
             let found = walk(&tree.join(directory));
-            if found.checkout {
+            if found.checkout.is_some() {
                 nested.push(directory.clone());
             } else {
                 artifact_bytes += found.bytes;
@@ -917,12 +1073,51 @@ fn view(entry: &Assessed, size: Option<&Sized>) -> Value {
         "reasons": entry.reasons,
         "auto_at": entry.auto_at,
     });
-    if let Some(facts) = &entry.facts
-        && !facts.ignored.is_empty()
-    {
-        view["ignored_files"] = json!(facts.ignored.iter().take(MAX_NAMES).collect::<Vec<_>>());
+    if let Some(facts) = &entry.facts {
+        show_contents(&mut view, facts);
     }
     view
+}
+
+/// What the person must know to delete it, and what binds their word to it.
+fn show_contents(view: &mut Value, facts: &Facts) {
+    view["confirm"] = json!(facts.seal);
+    if !facts.ignored.is_empty() {
+        view["ignored_files"] = json!(facts.ignored.iter().take(MAX_NAMES).collect::<Vec<_>>());
+    }
+}
+
+/// The contents of a worktree the rules had no reason to look into, for the
+/// person who may delete it all the same. None where that is refused anyway.
+async fn seen(entry: &Assessed) -> Option<Arc<Facts>> {
+    let path = &entry.tree.path;
+    let refused = ["session_running", "preparing"];
+    if entry.facts.is_some() || refused.iter().any(|one| entry.reasons.contains(one)) {
+        return entry.facts.clone();
+    }
+    let remembered = SEEN.lock().expect("worktree contents").get(path).cloned();
+    if let Some((at, facts)) = remembered
+        && at.elapsed() < FACTS_TTL
+    {
+        return Some(facts);
+    }
+    let tree = Path::new(path);
+    let found = match workspace_io::check_worktree_for_removal(tree).await {
+        Ok(true) => contents(tree).await,
+        Ok(false) => Ok(Facts {
+            seal: "missing".to_owned(),
+            ..Facts::default()
+        }),
+        Err(error) => Err(error.into()),
+    };
+    let found = found
+        .inspect_err(|error| tracing::warn!(worktree = %path, "worktree could not be looked into: {}", error.message))
+        .ok()
+        .map(Arc::new)?;
+    SEEN.lock()
+        .expect("worktree contents")
+        .insert(path.clone(), (Instant::now(), found.clone()));
+    Some(found)
 }
 
 /// Every added worktree of a workspace's repository, in one order.
@@ -969,7 +1164,17 @@ async fn list(
     let repo = root(&state, id).await?;
     let (all, shown) = added(&repo).await?;
     let entries = assess_all(&state, &repo, &all, &shown).await?;
-    let (rows, measuring) = views(&state, &entries);
+    let (mut rows, measuring) = views(&state, &entries);
+    // Several at a time: a repository may have hundreds.
+    let looks: Vec<_> = futures_util::stream::iter(entries.iter().map(seen))
+        .buffered(8)
+        .collect()
+        .await;
+    for (row, facts) in rows.iter_mut().zip(looks) {
+        if let Some(facts) = facts {
+            show_contents(row, &facts);
+        }
+    }
     let reclaimable: Option<u64> = rows
         .iter()
         .map(|row| row["reclaimable_bytes"].as_u64())
@@ -1097,7 +1302,7 @@ async fn clean_claimed(
         if !entry.reasons.is_empty() {
             return Ok(skipped(path, entry.why()));
         }
-        Claim::new(path)
+        Claim::take(path)?
     };
     reached("claimed", path);
     let (mut entry, mut size) = last_look(state, repo, tree, now).await?;
@@ -1215,7 +1420,7 @@ async fn delete_one(
     let found = tokio::task::spawn_blocking(move || walk(&searched))
         .await
         .map_err(ApiError::internal)?;
-    if found.checkout {
+    if found.checkout.is_some() {
         return Ok(Err("nested_worktree"));
     }
     let Some(facts) = &entry.facts else {
@@ -1266,6 +1471,9 @@ async fn adopt(state: &AppState, entry: &Assessed) -> Result<()> {
         base: base.unwrap_or_default().to_owned(),
         base_commit: commit.unwrap_or_default().to_owned(),
         created_at: Utc::now(),
+        // The person chose it as it was listed: by the ticket's end alone.
+        saved_commit: entry.facts.as_ref().and_then(|facts| facts.head.clone()),
+        saved_at: Some(ticket.updated_at),
     };
     register(state, row).await
 }
@@ -1327,6 +1535,117 @@ pub fn routes() -> Router<AppState> {
         "/api/workspaces/{id}/worktrees/cleanup",
         get(list).post(clean_listed),
     )
+}
+
+// ---------------------------------------------------------------------------
+// By hand.
+
+/// The worktree a request names, and all of them. Nothing is asked of a path
+/// before Git says it is one.
+async fn named(repo: &Path, path: &str) -> Result<Vec<GitWorktree>> {
+    let all = workspace_io::git_branches(repo).await?.worktrees;
+    match all.iter().find(|tree| tree.path == path) {
+        Some(tree) if !tree.main => Ok(all),
+        Some(_) => Err(ApiError::bad(
+            "The repository's own checkout cannot be removed",
+        )),
+        None => Err(ApiError::bad("Not a worktree of this repository")),
+    }
+}
+
+/// What a confirmation to delete a worktree is bound to, as it is now.
+pub(crate) async fn confirmation(path: &str) -> Result<String> {
+    let tree = Path::new(path);
+    if !workspace_io::check_worktree_for_removal(tree).await? {
+        return Ok("missing".to_owned());
+    }
+    Ok(contents(tree).await?.seal)
+}
+
+/// The names of files Git ignores in a worktree, build output aside.
+pub(crate) async fn ignored_files(path: &str) -> Result<Vec<String>> {
+    Ok(contents(Path::new(path)).await?.ignored)
+}
+
+/// Refuse a worktree with another checkout or a workspace in it, whoever asks
+/// and forced or not: Git deletes ignored ones without a word. Searches the
+/// whole directory, which may take seconds, so call it before what is quick.
+pub(crate) async fn nothing_inside(state: &AppState, repo: &Path, path: &str) -> Result<()> {
+    registered_inside(state, repo, path).await?;
+    let tree = PathBuf::from(path);
+    let found = tokio::task::spawn_blocking(move || {
+        let entries = match std::fs::read_dir(&tree) {
+            Ok(entries) => entries,
+            // Only its record is left to remove.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => return Some(tree),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Some(tree);
+            };
+            // Its own `.git` is what makes it a worktree.
+            if entry.file_name() != ".git"
+                && let Some(inside) = walk(&entry.path()).checkout
+            {
+                return Some(inside);
+            }
+        }
+        None
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    found.map_or(Ok(()), |inside| Err(holds_checkout(&inside)))
+}
+
+fn holds_checkout(inside: &Path) -> ApiError {
+    ApiError::conflict(format!(
+        "Not deleted: {} is another Git checkout inside this worktree, or cannot be read. Move or remove it first.",
+        inside.display()
+    ))
+}
+
+/// The part of `nothing_inside` that takes no time.
+async fn registered_inside(state: &AppState, repo: &Path, path: &str) -> Result<()> {
+    let (all, place) = (named(repo, path).await?, Path::new(path));
+    if let Some(inside) = worktree_in(&all, place) {
+        return Err(holds_checkout(inside));
+    }
+    if let Some(root) = workspace_in(&ledger(state).await?, place) {
+        return Err(ApiError::conflict(format!(
+            "Not deleted: {} in this worktree is the directory of a workspace in Tendly.",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse what is not what `confirm` was given for.
+pub(crate) async fn still_confirmed(path: &str, confirm: Option<&str>) -> Result<()> {
+    if confirm != Some(confirmation(path).await?.as_str()) {
+        FACTS.lock().expect("worktree facts").remove(path);
+        SEEN.lock().expect("worktree contents").remove(path);
+        return Err(ApiError::conflict(
+            "This worktree changed since it was shown. Check it again before deleting it.",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete a worktree by hand, after `nothing_inside`: only if it still is what
+/// was confirmed, looked at last of all. The way every deletion but the
+/// cleanup's own goes.
+pub(crate) async fn remove(
+    state: &AppState,
+    repo: &Path,
+    path: &str,
+    force: bool,
+    confirm: Option<&str>,
+) -> Result<()> {
+    registered_inside(state, repo, path).await?;
+    still_confirmed(path, confirm).await?;
+    workspace_io::git_worktree_remove(repo, path, force).await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

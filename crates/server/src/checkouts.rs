@@ -533,6 +533,9 @@ struct RemoveWorktreeInput {
     path: String,
     #[serde(default)]
     force: bool,
+    /// The listing's `confirm` for what the person was shown.
+    #[serde(default)]
+    confirm: Option<String>,
 }
 
 /// Rename a branch. Sessions in its worktree stay where they are and show
@@ -604,27 +607,46 @@ async fn send_home(
     Ok(())
 }
 
-/// Remove a worktree. A session running in it refuses the removal; stopped
-/// ones bound to it move back to the workspace directory first.
-async fn remove_worktree(
-    State(state): State<AppState>,
-    Path(id): Path<WorkspaceId>,
-    Json(input): Json<RemoveWorktreeInput>,
-) -> Result<Json<workspace_io::GitBranches>> {
+/// Keep a worktree for its deletion, unless a session runs in it. Taken under
+/// the operations lock, as sessions start: none starts there afterwards.
+async fn claim(
+    state: &AppState,
+    id: WorkspaceId,
+    path: &str,
+) -> Result<(crate::worktree_cleanup::Claim, Vec<Session>)> {
     let _guard = state.operations.lock().await;
-    crate::worktree_cleanup::unclaimed(&input.path)?;
-    let repo = root(&state, id).await?;
-    let bound = bound_to(&state, id, &input.path).await?;
-    let running = running(&state, &bound);
+    crate::worktree_cleanup::unclaimed(path)?;
+    let bound = bound_to(state, id, path).await?;
+    let running = running(state, &bound);
     if running > 0 {
         return Err(ApiError::conflict(format!(
             "{running} session(s) are running in this worktree. End them or move them to another branch first."
         )));
     }
-    workspace_io::git_worktree_remove(&repo, &input.path, input.force).await?;
-    let listed = workspace_io::git_branches(&repo).await?;
-    send_home(&state, bound, &listed).await?;
-    Ok(Json(listed))
+    Ok((crate::worktree_cleanup::Claim::take(path)?, bound))
+}
+
+/// Remove a worktree. A session running in it refuses the removal; stopped
+/// ones bound to it move back to the workspace directory after it. Nothing
+/// slow is done with the operations lock held.
+async fn remove_worktree(
+    State(state): State<AppState>,
+    Path(id): Path<WorkspaceId>,
+    Json(input): Json<RemoveWorktreeInput>,
+) -> Result<Json<workspace_io::GitBranches>> {
+    // On its own task: a page that closes must not stop Git halfway.
+    tokio::spawn(async move {
+        let repo = root(&state, id).await?;
+        let (path, confirm) = (input.path.as_str(), input.confirm.as_deref());
+        let (_claim, bound) = claim(&state, id, path).await?;
+        crate::worktree_cleanup::nothing_inside(&state, &repo, path).await?;
+        crate::worktree_cleanup::remove(&state, &repo, path, input.force, confirm).await?;
+        let listed = workspace_io::git_branches(&repo).await?;
+        send_home(&state, bound, &listed).await?;
+        Ok(Json(listed))
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 
 /// The branches that could be cleaned up, each with why. Read when the
@@ -682,9 +704,36 @@ struct CleanupOutcome {
     branches: workspace_io::GitBranches,
 }
 
+/// Delete the worktree of a merged branch, if it holds nothing else.
+async fn remove_merged(
+    state: &AppState,
+    id: WorkspaceId,
+    repo: &std::path::Path,
+    path: &str,
+) -> Result<Vec<Session>> {
+    let (_claim, bound) = claim(state, id, path).await?;
+    let confirm = crate::worktree_cleanup::confirmation(path).await?;
+    let changes = workspace_io::git_text(std::path::Path::new(path), &["status", "--porcelain"]);
+    if changes.await?.is_none_or(|changes| !changes.is_empty()) {
+        return Err(ApiError::conflict("Its worktree has uncommitted changes."));
+    }
+    let ignored = crate::worktree_cleanup::ignored_files(path).await?;
+    if !ignored.is_empty() {
+        let names = ignored.iter().take(3).cloned().collect::<Vec<_>>();
+        return Err(ApiError::conflict(format!(
+            "Its worktree has files Git ignores: {}",
+            names.join(", ")
+        )));
+    }
+    crate::worktree_cleanup::nothing_inside(state, repo, path).await?;
+    crate::worktree_cleanup::remove(state, repo, path, false, Some(&confirm)).await?;
+    Ok(bound)
+}
+
 /// Delete branches whose work is already on the base branch, checked again
 /// here rather than taken on the page's word. A worktree holding one goes
-/// with it only when nothing runs there and nothing is uncommitted; a branch
+/// with it only when nothing runs there and nothing in it exists nowhere else,
+/// files Git ignores included, since the page does not name them; a branch
 /// whose upstream is merely gone is never deleted this way, since its work
 /// was not found upstream.
 async fn cleanup_branches(
@@ -692,7 +741,6 @@ async fn cleanup_branches(
     Path(id): Path<WorkspaceId>,
     Json(input): Json<CleanupInput>,
 ) -> Result<Json<CleanupOutcome>> {
-    let _guard = state.operations.lock().await;
     let repo = root(&state, id).await?;
     let found = workspace_io::git_cleanup(&repo).await?;
     let mut names = input.branches;
@@ -725,29 +773,13 @@ async fn cleanup_branches(
             continue;
         }
         if let Some(path) = &candidate.worktree {
-            if let Err(error) = crate::worktree_cleanup::unclaimed(path) {
-                results.push(skip(&error.message));
-                continue;
+            match remove_merged(&state, id, &repo, path).await {
+                Ok(bound) => homeless.extend(bound),
+                Err(error) => {
+                    results.push(skip(&error.message));
+                    continue;
+                }
             }
-            let bound = bound_to(&state, id, path).await?;
-            if running(&state, &bound) > 0 {
-                results.push(skip("A session is running in its worktree."));
-                continue;
-            }
-            let dirty =
-                workspace_io::git_text(std::path::Path::new(path), &["status", "--porcelain"])
-                    .await
-                    .ok()
-                    .flatten();
-            if dirty.as_deref().is_none_or(|changes| !changes.is_empty()) {
-                results.push(skip("Its worktree has uncommitted changes."));
-                continue;
-            }
-            if let Err(error) = workspace_io::git_worktree_remove(&repo, path, false).await {
-                results.push(skip(&error.message));
-                continue;
-            }
-            homeless.extend(bound);
         }
         // -D, since Git does not count a squash as merged; the check above did.
         match workspace_io::git_branch_delete(&repo, &name, true).await {

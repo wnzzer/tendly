@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import type { GitDiff, Session, TaskFile, TaskState } from "@tendly/protocol";
-import { errorMessage, inCheckout, json, request, sessionPath, workspacePath } from "./api";
+import { ApiError, errorMessage, inCheckout, json, request, sessionPath, workspacePath } from "./api";
 import { taskActions, taskTotals } from "./isolated-task";
 import GitDiffLines from "./GitDiffLines.vue";
 import ModalDialog from "./ModalDialog.vue";
@@ -73,15 +73,27 @@ async function act(run: () => Promise<Session | void>) {
     if (session) emit("done", session);
     else await load();
   } catch (cause) {
+    // What it holds now is shown before anything is confirmed again.
+    if (cause instanceof ApiError && cause.status === 409) await load();
     error.value = errorMessage(cause);
   } finally {
     busy.value = false;
   }
 }
 const merge = () =>
-  act(() => request<Session>(`${sessionPath(props.session.id)}/task/merge`, json("POST", { squash: squash.value })));
+  act(() =>
+    request<Session>(
+      `${sessionPath(props.session.id)}/task/merge`,
+      json("POST", { squash: squash.value, confirm: task.value?.confirm }),
+    ),
+  );
 const finish = (discard: boolean) =>
-  act(() => request<Session>(`${sessionPath(props.session.id)}/task/close`, json("POST", { discard })));
+  act(() =>
+    request<Session>(
+      `${sessionPath(props.session.id)}/task/close`,
+      json("POST", { discard, confirm: task.value?.confirm }),
+    ),
+  );
 const push = () =>
   act(async () => {
     await request(
