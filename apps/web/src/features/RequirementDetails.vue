@@ -8,6 +8,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 import { useModalDialog } from "./modal-layer";
 import Icon from "./Icon.vue";
 import RiskBadge from "./RiskBadge.vue";
@@ -153,7 +154,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
     autofocus
     :aria-label="requirement.title"
     @cancel.prevent="cancel"
-    @keydown.esc="menuOpen && ($event.preventDefault(), (menuOpen = false))"
+    @keydown.esc="menuOpen && !isComposingKey($event) && ($event.preventDefault(), (menuOpen = false))"
   >
     <header :class="['rq-head', { scrolled }]">
       <div class="rq-bar">

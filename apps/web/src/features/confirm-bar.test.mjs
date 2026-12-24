@@ -87,11 +87,12 @@ test("composing, a field elsewhere, a menu and a dialog over the bar keep their 
   vConfirmBar.unmounted(shown);
 });
 
-test("every confirmation on the settings pages is an alertdialog with Cancel ahead of the action", () => {
+test("every confirmation bar is an alertdialog with Cancel ahead of the action", () => {
   for (const [file, bars] of [
     ["ProfilesDialog.vue", 3],
     ["AccountsDialog.vue", 3],
     ["RemoteAccessPanel.vue", 1],
+    ["GitRepoDialog.vue", 1],
   ]) {
     const source = readFileSync(new URL(file, import.meta.url), "utf8");
     const found = source.split(/(?=<\w+[^<>]*?\sv-confirm-bar\b)/).slice(1);

@@ -1475,6 +1475,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Session actions": "会话操作",
   "More session actions": "更多会话操作…",
   "Rename session": "重命名会话",
+  "Rename this session without changing its Session ID, history or running process.":
+    "只改会话名称，不影响会话 ID、历史记录和正在运行的进程。",
   "Session title": "会话名称",
   "Save session name": "保存会话名称",
   "Cancel rename": "取消重命名",

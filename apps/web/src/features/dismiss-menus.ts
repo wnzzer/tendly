@@ -1,3 +1,5 @@
+import { isComposingKey } from "./ime";
+
 /**
  * Menus built on <details> stay open until their own summary is clicked
  * again; a press anywhere else left the pane's "+" menu, the session menu and
@@ -23,7 +25,7 @@ export function installMenuDismissal(doc: Document = document) {
   // Esc closes the open menus, and a menu that held the focus hands it back to
   // its summary; having closed something, it is spent.
   const onKey = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (event.key !== "Escape" || event.defaultPrevented || isComposingKey(event)) return;
     const open = Array.from(doc.querySelectorAll<HTMLDetailsElement>(MENU_SELECTOR));
     if (!open.length) return;
     const holding = open.find(menu => menu.contains(doc.activeElement));

@@ -9,6 +9,7 @@
  */
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 const { t } = useI18n();
 /** `sheetClass` lets a sheet carry its opener's classes, so content styled
  * under that opener (`.chat-model nav button`) looks the same in the sheet. */
@@ -30,7 +31,7 @@ function afterLeave() {
   emit("close");
 }
 function key(event: KeyboardEvent) {
-  if (event.key === "Escape") {
+  if (event.key === "Escape" && !isComposingKey(event)) {
     event.preventDefault();
     event.stopPropagation();
     close();

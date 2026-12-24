@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 const { t } = useI18n();
 /**
  * The new-session form as a tab on the canvas rather than a dialog over it: it
@@ -29,7 +30,7 @@ function requestClose() {
     <section
       class="session-draft-card"
       :aria-label="title"
-      @keydown.esc.prevent="confirming ? (confirming = false) : requestClose()"
+      @keydown.esc.prevent="isComposingKey($event) || (confirming ? (confirming = false) : requestClose())"
     >
       <header class="session-draft-header">
         <span class="session-draft-badge">{{ t("Draft") }}</span>

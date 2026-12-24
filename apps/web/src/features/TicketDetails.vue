@@ -4,6 +4,7 @@ import { isLongText, serverText } from "./server-text";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 import { errorMessage, providerLabel, request } from "./api";
 import CodexSpeed from "./CodexSpeed.vue";
 import ChatEffortChip from "./ChatEffortChip.vue";
@@ -365,7 +366,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
     class="ticket-details"
     :aria-label="t('Ticket details')"
     @cancel.prevent="cancel"
-    @keydown.esc="menuOpen && ($event.preventDefault(), (menuOpen = false))"
+    @keydown.esc="menuOpen && !isComposingKey($event) && ($event.preventDefault(), (menuOpen = false))"
   >
     <!-- The head: what it is, where it stands and the one thing to do about it. -->
     <header :class="['td-head', { scrolled }]">

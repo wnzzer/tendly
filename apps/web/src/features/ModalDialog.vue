@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
-import { initialDialogFocus } from "./dialog-focus";
+import { initialDialogFocus, returnFocusToDialog } from "./dialog-focus";
 import { isComposingKey } from "./ime";
 const { t } = useI18n();
 /** `embedded` renders the content alone, for a dialog shown as one page inside
@@ -31,6 +31,16 @@ function requestClose() {
   }
   emit("close");
 }
+// "Keep editing" goes with its question; the focus goes back to what was being edited.
+let edited: HTMLElement | null = null;
+watch(confirming, async asking => {
+  if (asking) {
+    edited = document.activeElement as HTMLElement | null;
+    return;
+  }
+  await nextTick();
+  if (!document.activeElement || document.activeElement === document.body) returnFocusToDialog(edited);
+});
 let previousFocus: HTMLElement | null = null;
 function onKey(event: KeyboardEvent) {
   if (event.key === "Escape" && props.closable && !isComposingKey(event)) {
@@ -46,7 +56,7 @@ function onKey(event: KeyboardEvent) {
   ).filter(el => el.offsetParent !== null);
   const first = targets[0],
     last = targets[targets.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.value)) {
     event.preventDefault();
     last?.focus();
   } else if (!event.shiftKey && document.activeElement === last) {
@@ -72,6 +82,7 @@ onUnmounted(() => {
         :class="['dialog', { wide }]"
         role="dialog"
         aria-modal="true"
+        tabindex="-1"
         :aria-label="title"
         @keydown="onKey"
       >
@@ -95,6 +106,9 @@ onUnmounted(() => {
   ></Teleport>
 </template>
 <style>
+.modal-backdrop > .dialog:focus {
+  outline: none;
+}
 .dialog-content.embedded {
   padding: 0;
   overflow: visible;

@@ -14,6 +14,7 @@ import { claimPrune } from "./branch-prune";
 import { relativeTime } from "./git-model";
 import { SESSION_ACTIONS } from "./session-actions-context";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 /** When each workspace was last pruned, shared across every menu instance so
  * the status bar, sidebar and Git pane throttle against one clock. */
@@ -454,7 +455,7 @@ onBeforeUnmount(close);
       :style="place"
       role="dialog"
       :aria-label="t('Switch the workspace branch')"
-      @keydown.esc.stop="escape"
+      @keydown.esc.stop="isComposingKey($event) || escape()"
     >
       <header class="ws-head">
         <span>{{ t("Workspace directory branch") }}</span>

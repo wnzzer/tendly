@@ -20,6 +20,7 @@ import { chipPanelOffset } from "./chip-menu-position";
 import { fitMenu, parseCap, revealItem, SELECTED_ITEM } from "./menu-fit";
 import Icon from "./Icon.vue";
 import { useMobile } from "./mobile";
+import { isComposingKey } from "./ime";
 
 const props = defineProps<{
   /** The chip's own text. Truncated rather than wrapped: the row is one line. */
@@ -251,7 +252,7 @@ onBeforeUnmount(() => {
     :class="{ 'is-active': active, 'is-disabled': disabled, 'is-danger': tone === 'danger' }"
     :data-inline-panel="inlinePanel || undefined"
     :data-locked="disabled ? 'true' : 'false'"
-    @keydown.esc.stop.prevent="close(true)"
+    @keydown.esc.stop.prevent="isComposingKey($event) || close(true)"
     @toggle="
       place();
       if (root?.open) emit('opened');

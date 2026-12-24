@@ -800,7 +800,7 @@ onBeforeUnmount(() => {
                     :disabled="!!busy"
                     :aria-label="t('Account name')"
                     @blur="saveName"
-                    @keydown.esc.prevent.stop="renaming = false"
+                    @keydown.esc.prevent.stop="isComposingKey($event) || (renaming = false)"
                   />
                 </form>
                 <h3 v-else>

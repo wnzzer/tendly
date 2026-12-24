@@ -2,6 +2,7 @@
 import { computed, onMounted, onUpdated, ref } from "vue";
 import { dismissToast, pauseToast, resumePausedToasts, resumeToast, toasts, type Toast } from "./toasts";
 import { modalDialogs } from "./modal-layer";
+import { returnFocusToDialog } from "./dialog-focus";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 
@@ -24,8 +25,20 @@ function follow() {
 }
 onMounted(follow);
 onUpdated(follow);
-function act(toast: Toast) {
+// A toast goes away with the button that was pressed. Over a dialog the focus
+// returns there first, or it would drop to the page and Esc would not close it.
+let before: HTMLElement | null = null;
+function onFocus(event: FocusEvent, id: number) {
+  const from = event.relatedTarget as HTMLElement | null;
+  if (!host.value?.contains(from)) before = from;
+  pauseToast(id);
+}
+function dismiss(toast: Toast) {
+  returnFocusToDialog(before);
   dismissToast(toast.id);
+}
+function act(toast: Toast) {
+  dismiss(toast);
   toast.action?.run();
 }
 </script>
@@ -47,7 +60,7 @@ function act(toast: Toast) {
           :role="toast.tone === 'error' ? 'alert' : 'status'"
           @mouseenter="pauseToast(toast.id)"
           @mouseleave="resumeToast(toast.id)"
-          @focusin="pauseToast(toast.id)"
+          @focusin="onFocus($event, toast.id)"
           @focusout="resumeToast(toast.id)"
         >
           <Icon :name="ICONS[toast.tone]" :size="15" class="toast-icon" />
@@ -55,7 +68,7 @@ function act(toast: Toast) {
           <button v-if="toast.action" type="button" class="toast-action" @click="act(toast)">
             {{ toast.action.label }}
           </button>
-          <button type="button" class="toast-close" :aria-label="t('Dismiss')" @click="dismissToast(toast.id)">
+          <button type="button" class="toast-close" :aria-label="t('Dismiss')" @click="dismiss(toast)">
             <Icon name="close" :size="13" />
           </button>
         </div>

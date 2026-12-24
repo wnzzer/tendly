@@ -17,6 +17,7 @@ import ContextMenu from "./ContextMenu.vue";
 import { filePane } from "./pane-context";
 import { copyText as writeClipboard } from "./clipboard";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 const { t } = useI18n();
 /** `checkout`: the worktree of the session in focus, when it works in one; without it, the workspace directory. */
@@ -610,7 +611,7 @@ defineExpose({ reveal });
         :placeholder="t(creating.directory ? 'New folder name' : 'New file name')"
         :disabled="creating.busy"
         spellcheck="false"
-        @keydown.esc.prevent.stop="creating = null"
+        @keydown.esc.prevent.stop="isComposingKey($event) || (creating = null)"
       />
       <button type="submit" class="text-button" :disabled="!creating.name.trim() || creating.busy">
         {{ t(creating.busy ? "Creating…" : "Create") }}
@@ -621,7 +622,7 @@ defineExpose({ reveal });
       <Icon name="search" :size="14" /><input
         v-model="query"
         data-explorer-filter
-        @keydown.esc="query && ($event.stopPropagation(), (query = ''))"
+        @keydown.esc="query && !isComposingKey($event) && ($event.stopPropagation(), (query = ''))"
         :aria-label="t('Filter loaded files')"
         @keydown.down.prevent="
           ($event.currentTarget as HTMLElement)
@@ -706,7 +707,7 @@ defineExpose({ reveal });
             :aria-label="t('Rename {name}', { name: row.entry.name })"
             :disabled="renaming.busy"
             spellcheck="false"
-            @keydown.esc.prevent.stop="cancelRename"
+            @keydown.esc.prevent.stop="isComposingKey($event) || cancelRename()"
             @keydown.stop
           />
           <button type="submit" class="text-button" :disabled="!renaming.name.trim() || renaming.busy">

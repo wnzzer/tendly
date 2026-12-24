@@ -12,6 +12,7 @@ import Icon from "./Icon.vue";
 import { SESSION_ACTIONS } from "./session-actions-context";
 import { archivedBrainIds, knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 const emit = defineEmits<{
   /** `null`: set up a new one. */
@@ -71,7 +72,7 @@ function closeMenu(event: Event) {
   if (!menuOpen.value) return;
   if (
     event instanceof KeyboardEvent
-      ? event.key === "Escape"
+      ? event.key === "Escape" && !isComposingKey(event)
       : !(event.target instanceof Element && menuRoot.value?.contains(event.target.closest("[data-brain-menu]")))
   )
     menuOpen.value = undefined;

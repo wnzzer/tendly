@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 import Icon from "./Icon.vue";
 import StatusBadge from "./StatusBadge.vue";
 import TicketSlotsPopover from "./TicketSlotsPopover.vue";
@@ -269,7 +270,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="panel-status" @keydown.esc="open && ($event.stopPropagation(), close(true))">
+  <div
+    ref="root"
+    class="panel-status"
+    @keydown.esc="open && !isComposingKey($event) && ($event.stopPropagation(), close(true))"
+  >
     <div ref="line" class="status-line" :data-tightness="tightness">
       <button
         ref="slotButton"

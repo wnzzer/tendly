@@ -6,6 +6,7 @@
 import { computed, nextTick, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 import type { Ticket, TicketConfiguration } from "./orchestrator";
 
 const props = defineProps<{
@@ -75,7 +76,7 @@ function swap() {
     class="inline"
     :aria-label="label"
     @submit.prevent="kind === 'swap' ? swap() : parked || workerStopped ? restartAndDeliver() : send()"
-    @keydown.esc.stop.prevent="emit('close')"
+    @keydown.esc.stop.prevent="isComposingKey($event) || emit('close')"
   >
     <template v-if="kind === 'swap'">
       <select v-if="destinations.length" ref="field" v-model="endpoint" :aria-label="label" :disabled="busy">

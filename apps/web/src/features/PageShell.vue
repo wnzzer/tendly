@@ -27,7 +27,7 @@ function onKey(event: KeyboardEvent) {
   if (event.key !== "Escape" || event.defaultPrevented || isComposingKey(event)) return;
   // An open menu closes first. Other open <details> -- a tool call expanded in a
   // conversation behind the page, an "Advanced" section -- are not in the way.
-  if (document.querySelector(".modal-backdrop, .bottom-sheet-backdrop, " + OPEN_MENUS)) return;
+  if (document.querySelector(".modal-backdrop, .sheet-backdrop, " + OPEN_MENUS)) return;
   event.preventDefault();
   // From a field, Esc only leaves it; the next one goes back.
   if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) {

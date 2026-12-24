@@ -186,6 +186,7 @@ import {
 import { createFileSearch } from "./file-search";
 import type { SearchHit } from "./file-search";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 import { pendingFind, takeFind } from "./conversation-finds";
 import { managedTicketSessions, type ObjectRef, type RoutingReceipt } from "./orchestrator";
 import { toolHint, toolName, toolTip } from "./tool-labels";
@@ -2680,7 +2681,7 @@ function paneKeydown(event: KeyboardEvent) {
     return;
   }
   if (answerFromKeys(event)) return;
-  if (event.key !== "Escape" || event.defaultPrevented || composing.value) return;
+  if (event.key !== "Escape" || event.defaultPrevented || composing.value || isComposingKey(event)) return;
   if (sessionMenu.value?.open) {
     event.preventDefault();
     event.stopPropagation();

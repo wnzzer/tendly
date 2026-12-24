@@ -2,6 +2,7 @@
 import { computed, nextTick, ref } from "vue";
 import type { Session } from "@tendly/protocol";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 import { isRemove, isRename } from "./shortcuts";
 import { providerLabel } from "./api";
 import { isEphemeralSession, isSessionArchived } from "./session-list";
@@ -133,7 +134,7 @@ async function closeMenu(restoreFocus = false) {
   }
 }
 function escapeMenu(event: KeyboardEvent) {
-  if (event.key !== "Escape" || !menuOpen.value) return;
+  if (event.key !== "Escape" || !menuOpen.value || isComposingKey(event)) return;
   event.preventDefault();
   event.stopPropagation();
   void closeMenu(true);
@@ -458,7 +459,7 @@ function submitRename() {
       v-if="renaming"
       class="sidebar-session-rename"
       @submit.prevent="submitRename"
-      @keydown.esc.prevent.stop="cancelRename"
+      @keydown.esc.prevent.stop="isComposingKey($event) || cancelRename()"
     >
       <input
         ref="renameInput"

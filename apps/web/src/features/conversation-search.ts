@@ -3,6 +3,7 @@ import type { Virtualizer } from "@tanstack/vue-virtual";
 import type { DisplayItem } from "./tool-runs";
 import type { ToolItem } from "./chat-model";
 import { request, sessionPath } from "./api";
+import { isComposingKey } from "./ime";
 
 type Translate = (text: string, values?: Record<string, string | number>) => string;
 
@@ -290,13 +291,14 @@ export function useConversationSearch(options: ConversationSearchOptions) {
     }
   });
   function searchKeydown(event: KeyboardEvent) {
+    if (isComposingKey(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       closeSearch();
       return;
     }
-    if (event.key === "Enter" && !event.isComposing) {
+    if (event.key === "Enter") {
       event.preventDefault();
       void stepSearch(event.shiftKey ? -1 : 1);
     }

@@ -1443,7 +1443,7 @@ const moreOpen = ref(false);
 const moreRoot = ref<HTMLElement>();
 function closeMore(event: Event) {
   const outside = (root?: HTMLElement) => !root?.contains(event.target as Node);
-  const escaping = event instanceof KeyboardEvent && event.key === "Escape";
+  const escaping = event instanceof KeyboardEvent && event.key === "Escape" && !isComposingKey(event);
   if (moreOpen.value && (escaping || outside(moreRoot.value))) moreOpen.value = false;
 }
 onMounted(() => {
@@ -1860,7 +1860,7 @@ async function setUp() {
       <aside
         v-if="drawerOpen"
         class="orch-drawer"
-        @keydown.esc="narrow && (drawerOpen = false)"
+        @keydown.esc="narrow && !isComposingKey($event) && (drawerOpen = false)"
         :aria-label="t('Tickets')"
       >
         <!-- One line: the title, what it is narrowed to, and one menu for the rest. -->

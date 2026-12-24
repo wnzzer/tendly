@@ -447,6 +447,7 @@ async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason
   if (toggling.value) return false;
   toggling.value = true;
   error.value = "";
+  const shown = editing.value;
   try {
     const saved = await request<EndpointProfile>(
       `/endpoint-profiles/${encodeURIComponent(p.id)}/enabled`,
@@ -466,7 +467,8 @@ async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason
     emit("changed", saved);
     return true;
   } catch (cause) {
-    error.value = errorMessage(cause);
+    // The form may show another endpoint by now; the toast says it either way.
+    if (editing.value === shown) error.value = errorMessage(cause);
     showToast(errorMessage(cause), { tone: "error" });
     return false;
   } finally {
@@ -476,7 +478,8 @@ async function setEnabled(p: EndpointProfile, enabled: boolean, pause?: { reason
 /** The box has already flipped itself; a refused change puts it back, since the
  * state it is bound to did not move and will not redraw it. */
 async function switchEnabled(p: EndpointProfile, input: HTMLInputElement) {
-  if (!(await setEnabled(p, input.checked)))
+  // The box is keyed by endpoint: once another is chosen, this one is gone.
+  if (!(await setEnabled(p, input.checked)) && input.isConnected)
     input.checked = !isPaused(props.profiles.find(profile => profile.id === p.id) ?? p);
 }
 function updatePause(p: EndpointProfile) {
@@ -1253,6 +1256,7 @@ onBeforeUnmount(() => {
                         )
                   }}</small></span
                 ><input
+                  :key="editingProfile.id"
                   type="checkbox"
                   class="preference-switch"
                   role="switch"

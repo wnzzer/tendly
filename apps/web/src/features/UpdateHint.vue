@@ -17,6 +17,7 @@ import {
   waitForVersion,
 } from "./update";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 /**
  * The top bar's update icon.
@@ -112,7 +113,7 @@ function outside(event: PointerEvent) {
   if (open.value && !root.value?.contains(target) && !panel.value?.contains(target)) close();
 }
 function escape(event: KeyboardEvent) {
-  if (event.key !== "Escape" || !open.value) return;
+  if (event.key !== "Escape" || !open.value || isComposingKey(event)) return;
   close();
   trigger.value?.focus();
 }

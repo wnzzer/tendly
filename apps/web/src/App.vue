@@ -130,6 +130,7 @@ import { WORKSPACE_GIT, useWorkspaceGit } from "./features/workspace-git";
 import { vMenuFit } from "./features/menu-fit";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
+import { isComposingKey } from "./features/ime";
 
 const { t, locale, setLocale } = useI18n();
 const workspaces = ref<Workspace[]>([]),
@@ -1472,6 +1473,7 @@ function onGlobalKey(event: KeyboardEvent) {
   // themselves first, and a field keeps it, but for the file filter Ctrl+B f opens.
   if (
     event.key === "Escape" &&
+    !isComposingKey(event) &&
     event.target instanceof Element &&
     event.target.closest(".workspace-sidebar, .explorer-panel") &&
     (!event.target.closest("input, textarea, select") ||

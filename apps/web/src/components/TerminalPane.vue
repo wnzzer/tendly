@@ -6,6 +6,7 @@ import TerminalKeyBar from "./TerminalKeyBar.vue";
 import TerminalSearchBar from "./TerminalSearchBar.vue";
 import TerminalUploads from "./TerminalUploads.vue";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "../features/ime";
 import { copyText, preserveNativeContextMenu } from "../features/clipboard";
 import {
   createSessionStream,
@@ -913,7 +914,7 @@ onUnmounted(() => {
         v-if="pasteDraft !== undefined"
         class="terminal-paste"
         @submit.prevent="sendPaste"
-        @keydown.esc.prevent="cancelPaste"
+        @keydown.esc.prevent="isComposingKey($event) || cancelPaste()"
       >
         <textarea
           ref="pasteField"

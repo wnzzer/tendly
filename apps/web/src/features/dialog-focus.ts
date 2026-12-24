@@ -1,3 +1,17 @@
+/** Hands the focus back to the dialog on top after what held it is gone: a
+ * dialog hears Esc and Tab only from inside. `before` is where it was, if known.
+ * False when no dialog is open. */
+export function returnFocusToDialog(before?: HTMLElement | null): boolean {
+  const open = Array.from(document.querySelectorAll<HTMLElement>(".modal-backdrop > .dialog")).filter(
+    // Off screen while hidden (v-show).
+    dialog => dialog.getClientRects().length,
+  );
+  const top = open[open.length - 1];
+  if (!top) return false;
+  (before?.isConnected && top.contains(before) ? before : top).focus({ preventScroll: true });
+  return true;
+}
+
 const FIELDS = ["input", "textarea", "select"]
   .map(tag => `.dialog-content ${tag}:not([disabled]):not([readonly]):not([tabindex="-1"])`)
   .join(", ");

@@ -146,11 +146,6 @@ function turnOn() {
   return act(() => switchTailnet(true));
 }
 async function turnOff() {
-  // From the phone itself, switching off is switching this page off too.
-  if (status.value?.via_tailnet && !confirmingOff.value) {
-    confirmingOff.value = true;
-    return;
-  }
   code.value = undefined;
   // The question stays, its buttons off, until the answer is carried out: the
   // switch can take the focus back only once it is enabled again.
@@ -160,7 +155,11 @@ async function turnOff() {
 /** The box has already flipped itself. It goes back to what is true when the
  * change was only asked about, or refused. */
 async function toggle(input: HTMLInputElement) {
-  await (input.checked ? turnOn() : turnOff());
+  if (input.checked) await turnOn();
+  // From the phone itself, switching off is switching this page off too. The
+  // switch only ever asks: a second press must not pass for the answer.
+  else if (status.value?.via_tailnet) confirmingOff.value = true;
+  else await turnOff();
   input.checked = !!status.value?.enabled;
 }
 const recheck = () => void act(recheckTailnet);

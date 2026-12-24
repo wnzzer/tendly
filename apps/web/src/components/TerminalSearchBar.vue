@@ -2,6 +2,7 @@
 import { onMounted, ref } from "vue";
 import Icon from "../features/Icon.vue";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "../features/ime";
 const { t } = useI18n();
 
 /**
@@ -22,13 +23,14 @@ onMounted(focus);
 defineExpose({ focus });
 
 function keydown(event: KeyboardEvent) {
+  if (isComposingKey(event)) return;
   if (event.key === "Escape") {
     event.preventDefault();
     event.stopPropagation();
     emit("close");
     return;
   }
-  if (event.key === "Enter" && !event.isComposing) {
+  if (event.key === "Enter") {
     event.preventDefault();
     emit("step", event.shiftKey ? -1 : 1);
   }

@@ -6,6 +6,7 @@ import { gitGet, gitPost, shortHash, useGit } from "./git-context";
 import { relativeTime } from "./git-model";
 import ModalDialog from "./ModalDialog.vue";
 import Icon from "./Icon.vue";
+import { vConfirmBar } from "./confirm-bar";
 import { useI18n } from "../i18n";
 
 /** The repository's remotes and tags: add, edit, fetch, push and remove them. */
@@ -119,7 +120,13 @@ onMounted(loadTags);
     </div>
     <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
     <div v-else-if="notice" class="inline-success" role="status">{{ notice }}</div>
-    <div v-if="confirming" class="confirmation-bar" role="alertdialog">
+    <div
+      v-if="confirming"
+      :key="confirming.kind + confirming.name"
+      v-confirm-bar
+      class="confirmation-bar"
+      role="alertdialog"
+    >
       <span>{{
         confirming.kind === "remote"
           ? t("Remove remote {remote}? Its remote-tracking branches go with it; nothing on the server changes.", {
@@ -129,7 +136,13 @@ onMounted(loadTags);
             ? t("Delete tag {tag} here? A copy already pushed stays on the remote.", { tag: confirming.name })
             : t("Delete tag {tag} from the remote? Others who fetched it keep their copy.", { tag: confirming.name })
       }}</span>
-      <span class="flex-spacer" /><button type="button" class="small-button" @click="confirming = undefined">
+      <span class="flex-spacer" /><button
+        type="button"
+        class="small-button"
+        data-cancel
+        :disabled="busy"
+        @click="confirming = undefined"
+      >
         {{ t("Cancel") }}</button
       ><button type="button" class="small-button danger" :disabled="busy" @click="confirm">{{ t("Delete") }}</button>
     </div>

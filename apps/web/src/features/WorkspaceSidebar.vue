@@ -17,6 +17,7 @@ import type { WorkspaceGroup } from "./workspace-groups";
 import { recentDays } from "./recent-sessions";
 import { isSessionArchived } from "./session-list";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { lastQuickProvider } from "./quick-session";
@@ -219,7 +220,7 @@ function history(id: string) {
   }
 }
 function escapeMenu(event: KeyboardEvent) {
-  if (event.key === "Escape" && openMenuId.value) {
+  if (event.key === "Escape" && openMenuId.value && !isComposingKey(event)) {
     event.preventDefault();
     event.stopPropagation();
     void closeMenu(true);
@@ -303,7 +304,7 @@ defineExpose({ revealSession });
         data-sidebar-search
         :aria-label="t('Search workspaces and sessions')"
         @keydown.down.prevent="sidebarElement?.querySelector<HTMLElement>('[data-sidebar-row-focus]')?.focus()"
-        @keydown.esc="query && ($event.stopPropagation(), (query = ''))"
+        @keydown.esc="query && !isComposingKey($event) && ($event.stopPropagation(), (query = ''))"
         :placeholder="t('Find a workspace or session…')"
       /><button v-if="query" class="icon-button" :aria-label="t('Clear navigation search')" @click="query = ''">
         <Icon name="close" :size="12" />

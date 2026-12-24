@@ -1,4 +1,5 @@
 import { nextTick, type Directive } from "vue";
+import { returnFocusToDialog } from "./dialog-focus";
 import { isComposingKey } from "./ime";
 
 /** Menus that take an Esc before anything under them. */
@@ -27,7 +28,7 @@ function onKey(event: KeyboardEvent) {
   // A field, a menu or a dialog over the bar uses its own Esc first.
   if (!inside && target.closest("input, textarea, select, [contenteditable='true']")) return;
   if (document.querySelector(".context-menu, " + OPEN_MENUS)) return;
-  const covering = document.querySelectorAll(".modal-backdrop, .bottom-sheet-backdrop");
+  const covering = document.querySelectorAll(".modal-backdrop, .bottom-sheet");
   if (Array.from(covering).some(backdrop => !backdrop.contains(bar))) return;
   event.preventDefault();
   event.stopPropagation();
@@ -55,7 +56,10 @@ export const vConfirmBar: Directive<HTMLElement> = {
     // focus went nowhere else in the meantime.
     void nextTick(() => {
       const now = document.activeElement;
-      if ((!now || now === document.body || bar.contains(now)) && trigger?.isConnected) trigger.focus();
+      if (now && now !== document.body && !bar.contains(now)) return;
+      // What asked may be gone with what it removed.
+      if (trigger?.isConnected) trigger.focus();
+      else returnFocusToDialog();
     });
   },
 };

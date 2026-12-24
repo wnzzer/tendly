@@ -165,11 +165,11 @@ const stage = (files: GitFile[], unstage: boolean) =>
  */
 const discardTarget = ref<GitFile[]>(),
   discardBar = ref<HTMLElement>();
-// Asking takes the focus, so Enter confirms and Esc keeps the changes.
+// Asking takes the focus to Cancel, so a stray Enter keeps the changes, as Esc does.
 watch(discardTarget, async files => {
   if (!files) return;
   await nextTick();
-  discardBar.value?.querySelector<HTMLElement>(".danger")?.focus();
+  discardBar.value?.querySelector<HTMLElement>("[data-cancel]")?.focus();
 });
 const discardNew = computed(() => (discardTarget.value ?? []).filter(file => file.worktree === "?").length);
 async function discard() {
@@ -381,7 +381,7 @@ onBeforeUnmount(() => {
           ></span
         >
         <div class="toolbar-buttons">
-          <button type="button" class="small-button" :disabled="busy" @click="discardTarget = undefined">
+          <button type="button" class="small-button" data-cancel :disabled="busy" @click="discardTarget = undefined">
             {{ t("Cancel") }}</button><button
             type="button"
             class="small-button danger"

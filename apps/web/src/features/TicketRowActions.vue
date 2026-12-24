@@ -9,6 +9,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { isPillAction, type RowAction, type RowActionId, type RowActions } from "./orchestrator";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 const props = defineProps<{
   ticketKey: string;
@@ -81,7 +82,7 @@ async function show() {
 function close(event: Event) {
   if (!opened.value) return;
   if (event instanceof KeyboardEvent) {
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || isComposingKey(event)) return;
     // Closes the menu only: a dialog around it keeps its own Escape for the next press.
     event.preventDefault();
     event.stopPropagation();
