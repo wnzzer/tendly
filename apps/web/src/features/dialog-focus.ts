@@ -3,7 +3,7 @@ const FIELDS = ["input", "textarea", "select"]
   .join(", ");
 /** Inputs that are pressed, not typed into. */
 const PRESSED = ["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"];
-const DANGER = ".dialog-content button:is(.danger, .danger-text, .git-danger-button)";
+const DANGER = ".dialog-content button:is(.danger, .danger-text)";
 
 /** Where a dialog puts the focus as it opens: what asks for it, else the first
  * field, else the main button, else the way out. A dialog holding a dangerous
@@ -23,6 +23,6 @@ export function initialDialogFocus(box: ParentNode): HTMLElement | undefined {
       : first(".dialog-content :is(.primary-button, .small-button.primary):not([disabled])")) ??
     first(".dialog-content [data-cancel]:not([disabled])") ??
     first(".dialog-header button") ??
-    first(".dialog-content button:not([disabled]):not(.danger):not(.danger-text):not(.git-danger-button)")
+    first(".dialog-content button:not([disabled]):not(.danger):not(.danger-text)")
   );
 }

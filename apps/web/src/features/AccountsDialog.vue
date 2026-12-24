@@ -1766,11 +1766,11 @@ onBeforeUnmount(() => {
 .account-confirm {
   margin-top: 17px;
   border: 1px solid var(--warn-line);
-  background: #fffaee;
+  background: var(--warn-soft);
   border-radius: var(--radius-lg);
   padding: 16px;
   font-size: var(--text-sm);
-  color: #86713e;
+  color: var(--warn-ink);
 }
 .account-confirm p {
   font-size: var(--text-xs);
@@ -1978,9 +1978,6 @@ onBeforeUnmount(() => {
 }
 .account-error {
   color: var(--danger-ink);
-}
-.account-confirm {
-  color: #86713e;
 }
 .account-create .shared-config-consent > label {
   display: flex;

@@ -163,6 +163,11 @@ function act(toast: Toast) {
   .toast-host {
     bottom: calc(80px + env(safe-area-inset-bottom));
   }
+  /* A dialog is a sheet at the bottom here: the toasts go above it, off its question and buttons. */
+  :global(body:has(> .modal-backdrop:not([style*="display: none"])) .toast-host) {
+    top: calc(12px + env(safe-area-inset-top));
+    bottom: auto;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .toast-enter-active,
