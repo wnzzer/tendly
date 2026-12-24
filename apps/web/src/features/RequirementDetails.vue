@@ -8,6 +8,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
+import { useModalDialog } from "./modal-layer";
 import Icon from "./Icon.vue";
 import RiskBadge from "./RiskBadge.vue";
 import TicketReviewBadge from "./TicketReviewBadge.vue";
@@ -134,8 +135,8 @@ function cancel() {
 }
 const scrolled = ref(false);
 
+useModalDialog(dialog);
 onMounted(() => {
-  dialog.value?.showModal();
   document.addEventListener("pointerdown", outside, true);
   if (props.focusId)
     void nextTick(() =>

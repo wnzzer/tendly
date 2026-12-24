@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useModalDialog } from "./modal-layer";
 import { isLongText, serverText } from "./server-text";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
@@ -351,8 +352,8 @@ function cancel() {
 /** Once the body scrolls, a hairline keeps the head apart from what passes under it. */
 const scrolled = ref(false);
 
+useModalDialog(dialog);
 onMounted(() => {
-  dialog.value?.showModal();
   document.addEventListener("pointerdown", outside, true);
 });
 onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true));
