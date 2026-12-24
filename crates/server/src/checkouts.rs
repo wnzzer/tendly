@@ -152,6 +152,12 @@ pub async fn resolve(
         }
         _ => return Err(ApiError::bad("Name a branch or a worktree, not both")),
     };
+    // Both where it was and where it is moved to for its last check.
+    if crate::worktree_cleanup::cleaning(&path.to_string_lossy()) {
+        return Err(ApiError::conflict(
+            "That worktree is being cleaned up. Try again in a moment.",
+        ));
+    }
     Ok(Checkout {
         path: recorded(state, &repo, path).await?,
         branch,
