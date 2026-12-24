@@ -754,10 +754,40 @@ fn journal(rig: &Rig) -> PathBuf {
     rig.f.state.state_dir.join("worktree-trash")
 }
 
+#[cfg(unix)]
+fn identity(path: &Path) -> [u64; 2] {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).unwrap();
+    [meta.dev(), meta.ino()]
+}
+
+#[cfg(windows)]
+fn identity(path: &Path) -> [u64; 2] {
+    use std::os::windows::fs::MetadataExt;
+    [0, fs::metadata(path).unwrap().creation_time()]
+}
+
+/// What the journal says of a worktree's `target`, now at `path`.
+fn entry_of(tree: &Path, path: &Path, of: [u64; 2], settled: bool) -> String {
+    json!({
+        "tree": tree, "home": identity(tree), "directory": "target",
+        "path": path, "identity": of, "settled": settled,
+    })
+    .to_string()
+}
+
+/// Its ticket goes on, so nothing cleans the worktree by itself.
+fn reopen(rig: &Rig, made: &Made) {
+    let mut open = rig.f.state.store.ticket(made.ticket).unwrap().unwrap();
+    open.stage = TicketStage::Review;
+    rig.f.state.store.update_ticket(&open).unwrap();
+}
+
 #[tokio::test]
 async fn only_what_was_set_aside_is_deleted_from_the_trash() {
     let rig = Rig::new();
     let made = rig.delivered("open", 1);
+    commit(&made.path, "work", "x");
     let trash = made.path.with_file_name(".tendly-trash");
     let journal = journal(&rig);
     fs::create_dir_all(&journal).unwrap();
@@ -769,20 +799,8 @@ async fn only_what_was_set_aside_is_deleted_from_the_trash() {
     };
     let note = |path: &Path, identity: [u64; 2]| {
         let file = journal.join(path.file_name().unwrap());
-        let text = json!({ "from": made.path.join("target"), "path": path, "identity": identity, "settled": true });
-        fs::write(&file, text.to_string()).unwrap();
+        fs::write(&file, entry_of(&made.path, path, identity, true)).unwrap();
         file
-    };
-    #[cfg(unix)]
-    let identity = |path: &Path| {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(path).unwrap();
-        [meta.dev(), meta.ino()]
-    };
-    #[cfg(windows)]
-    let identity = |path: &Path| {
-        use std::os::windows::fs::MetadataExt;
-        [0, fs::metadata(path).unwrap().creation_time()]
     };
     let unknown = entry(&Uuid::new_v4().to_string());
     let swapped = entry(&Uuid::new_v4().to_string());
@@ -1088,20 +1106,15 @@ async fn the_note_of_a_removal_never_replaces_what_is_there() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_directory_put_in_place_of_build_output_while_it_is_read_is_kept() {
-    use std::os::unix::fs::MetadataExt;
     let rig = Rig::new();
     let made = rig.delivered("open", 1);
     let name = Uuid::new_v4().to_string();
     let path = made.path.with_file_name(".tendly-trash").join(&name);
     fs::create_dir_all(&path).unwrap();
     fs::write(path.join("built"), "x").unwrap();
-    let meta = fs::metadata(&path).unwrap();
     fs::create_dir_all(journal(&rig)).unwrap();
-    let text = json!({
-        "from": made.path.join("target"), "path": path, "settled": true,
-        "identity": [meta.dev(), meta.ino()],
-    });
-    fs::write(journal(&rig).join(&name), text.to_string()).unwrap();
+    let text = entry_of(&made.path, &path, identity(&path), true);
+    fs::write(journal(&rig).join(&name), text).unwrap();
     let (place, away) = (path.clone(), rig.f.path.join("away"));
     at(&path, "walked", move || {
         fs::rename(&place, away).unwrap();
@@ -1124,24 +1137,11 @@ async fn build_output_set_aside_by_a_run_cut_off_before_its_last_check_goes_back
     fs::create_dir(&trash).unwrap();
     fs::rename(&from, trash.join(&name)).unwrap();
     fs::create_dir_all(journal(&rig)).unwrap();
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(trash.join(&name)).unwrap();
-        [meta.dev(), meta.ino()]
-    };
-    #[cfg(windows)]
-    let identity = {
-        use std::os::windows::fs::MetadataExt;
-        [0, fs::metadata(trash.join(&name)).unwrap().creation_time()]
-    };
     // Kept from being cleaned again by this very run.
-    let mut open = rig.f.state.store.ticket(made.ticket).unwrap().unwrap();
-    open.stage = TicketStage::Review;
-    rig.f.state.store.update_ticket(&open).unwrap();
-    let text =
-        json!({ "from": from, "path": trash.join(&name), "settled": false, "identity": identity });
-    fs::write(journal(&rig).join(&name), text.to_string()).unwrap();
+    reopen(&rig, &made);
+    let path = trash.join(&name);
+    let text = entry_of(&made.path, &path, identity(&path), false);
+    fs::write(journal(&rig).join(&name), text).unwrap();
     rig.sweep().await;
     assert!(from.join("debug/big").exists() && !trash.exists());
 }
@@ -1297,4 +1297,156 @@ async fn a_worktree_that_cannot_be_recorded_still_starts_its_ticket_and_is_never
         .await
         .unwrap();
     assert!(path.is_dir());
+}
+
+#[tokio::test]
+async fn build_output_no_longer_ignored_as_a_whole_stays() {
+    let rig = Rig::new();
+    let made = rig.delivered("partly", 30);
+    commit(&made.path, "work", "x");
+    build_output(&made.path);
+    let tree = made.path.clone();
+    at(&made.path, "moving", move || {
+        // Everything else in it is still ignored.
+        let rules = "target/*\n!target/keep\nnode_modules\n.env\ndist/\n";
+        fs::write(tree.join(".gitignore"), rules).unwrap();
+        fs::write(tree.join("target/keep"), "mine").unwrap();
+    });
+    let kept = rig.clean(&made.path, "artifacts").await;
+    assert_eq!(kept["reason"], "changed", "{kept}");
+    let text = fs::read_to_string(made.path.join("target/keep")).unwrap();
+    assert_eq!(text, "mine");
+    assert!(made.path.join("target/debug/big").exists());
+    assert!(made.path.join("web/node_modules/left/big").exists());
+    assert_eq!(fs::read_dir(journal(&rig)).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn build_output_of_another_worktree_put_at_the_path_meanwhile_stays() {
+    let rig = Rig::new();
+    // With build output of its own, or with the very directory checked before.
+    for same in [false, true] {
+        let key = if same { "same" } else { "own" };
+        let made = rig.delivered(key, 30);
+        commit(&made.path, "work", "x");
+        fs::create_dir(made.path.join("target")).unwrap();
+        fs::write(made.path.join("target/built"), "x").unwrap();
+        let (tree, repo) = (made.path.clone(), rig.repo.clone());
+        let away = rig.f.path.join(format!("away-{key}"));
+        let elsewhere = away.clone();
+        at(&made.path, "moving", move || {
+            fs::rename(&tree, &away).unwrap();
+            let branch = format!("by-hand-{same}");
+            let path = tree.to_str().unwrap();
+            git(&repo, &["worktree", "add", "-q", "-f", "-b", &branch, path]);
+            if same {
+                fs::rename(away.join("target"), tree.join("target")).unwrap();
+            } else {
+                fs::create_dir(tree.join("target")).unwrap();
+            }
+            fs::write(tree.join("target/mine"), "mine").unwrap();
+        });
+        let kept = rig.clean(&made.path, "artifacts").await;
+        assert_eq!(kept["outcome"], "skipped", "{kept}");
+        let text = fs::read_to_string(made.path.join("target/mine")).unwrap();
+        assert_eq!(text, "mine");
+        assert_eq!(elsewhere.join("target/built").exists(), !same);
+        assert_eq!(fs::read_dir(journal(&rig)).unwrap().count(), 0);
+        rig.sweep().await;
+        assert!(made.path.join("target/mine").exists());
+        let row = rig.listed(&made.path).await;
+        assert!(reasons(&row).contains(&"not_managed"), "{row}");
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_go_back_yet_is_kept_until_it_can() {
+    let rig = Rig::new();
+    for mode in ["artifacts", "worktree"] {
+        let made = rig.delivered(mode, 30);
+        fs::create_dir(made.path.join("target")).unwrap();
+        fs::write(made.path.join("target/x"), "built").unwrap();
+        if mode == "artifacts" {
+            let tree = made.path.clone();
+            at(&made.path, "moving", move || {
+                fs::write(tree.join("target/x"), "staged").unwrap();
+                git(&tree, &["add", "-f", "target/x"]);
+                fs::write(tree.join("target/x"), "unsaved").unwrap();
+            });
+        }
+        // A build that still runs makes it again, wherever the worktree is.
+        let place = if mode == "artifacts" {
+            made.path.clone()
+        } else {
+            PathBuf::from(format!("{}.tendly-removing", made.path.display()))
+        };
+        at(&made.path, "aside", move || {
+            fs::create_dir(place.join("target")).unwrap();
+            fs::write(place.join("target/new"), "new").unwrap();
+        });
+        let kept = rig.clean(&made.path, mode).await;
+        assert_eq!(kept["reason"], "changed", "{kept}");
+        let again = made.path.join("target/new");
+        assert_eq!(fs::read_to_string(&again).unwrap(), "new");
+        assert!(!made.path.join("target/x").exists());
+
+        // Neither lost nor put over the new one, and the worktree waits.
+        reopen(&rig, &made);
+        rig.sweep().await;
+        assert_eq!(fs::read_to_string(&again).unwrap(), "new");
+        assert_eq!(fs::read_dir(journal(&rig)).unwrap().count(), 1);
+        let mut ended = rig.f.state.store.ticket(made.ticket).unwrap().unwrap();
+        ended.stage = TicketStage::Delivered;
+        rig.f.state.store.update_ticket(&ended).unwrap();
+        let kept = rig.clean(&made.path, "worktree").await;
+        assert_eq!(kept["reason"], "changed", "{kept}");
+
+        reopen(&rig, &made);
+        fs::remove_file(&again).unwrap();
+        rig.sweep().await;
+        let text = fs::read_to_string(made.path.join("target/x")).unwrap();
+        let expected = if mode == "artifacts" {
+            "unsaved"
+        } else {
+            "built"
+        };
+        assert_eq!(text, expected);
+        assert_eq!(fs::read_dir(journal(&rig)).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_removal_cut_off_with_the_worktree_at_its_path_can_be_done_again() {
+    let rig = Rig::new();
+    let store = &rig.f.state.store;
+    // Ended before or after writing in the note.
+    for written in [true, false] {
+        let made = rig.delivered(&format!("cut-{written}"), 30);
+        let admin = output(&made.path, &["rev-parse", "--absolute-git-dir"]);
+        let id = made.record.unwrap().to_string();
+        let text = if written { id.as_str() } else { "" };
+        fs::write(Path::new(&admin).join("tendly-removing"), text).unwrap();
+        let gone = rig.clean(&made.path, "worktree").await;
+        assert_eq!(gone["outcome"], "removed", "{gone}");
+    }
+
+    // One from before the record: it is listed as that again, and still only
+    // goes when the person says so.
+    for swept in [true, false] {
+        let made = rig.made(&format!("old-{swept}"), TicketStage::Delivered, 30, false);
+        let id = rig.record(&made.path, &made.branch, made.ticket);
+        let admin = output(&made.path, &["rev-parse", "--absolute-git-dir"]);
+        let note = Path::new(&admin).join("tendly-removing");
+        fs::remove_file(Path::new(&admin).join("tendly-ticket-worktree")).unwrap();
+        fs::write(&note, id.to_string()).unwrap();
+        if swept {
+            rig.sweep().await;
+            assert!(made.path.join("file").exists() && !note.exists());
+            let records = store.ticket_worktrees().unwrap();
+            assert!(records.iter().all(|record| record.id != id));
+            assert!(reasons(&rig.listed(&made.path).await).contains(&"legacy"));
+        }
+        let gone = rig.clean(&made.path, "worktree").await;
+        assert_eq!(gone["outcome"], "removed", "{gone}");
+    }
 }

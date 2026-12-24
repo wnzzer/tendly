@@ -77,6 +77,8 @@ const JOURNAL: &str = "worktree-trash";
 /// Added to the path of a worktree while it is checked a last time, and the
 /// file in its Git directory naming the record it is removed under.
 const REMOVING: &str = "tendly-removing";
+/// The extension of a journal file about to replace the one it is named for.
+const NEXT: &str = "next";
 
 type FactsByPath = HashMap<String, (Instant, Arc<Facts>)>;
 
@@ -188,6 +190,9 @@ async fn raw(root: &Path, args: &[&str]) -> Result<String> {
 /// What a worktree holds, as Git and the disk say.
 #[derive(Debug, Default)]
 struct Facts {
+    /// Which directory this is, and which worktree Git says it is.
+    identity: Identity,
+    admin: PathBuf,
     marker: Option<String>,
     locked: bool,
     operation: bool,
@@ -199,6 +204,8 @@ struct Facts {
     hidden: bool,
     /// Rebuildable directories, relative.
     artifacts: Vec<String>,
+    /// Which directory each of those was.
+    artifact_identities: HashMap<String, Identity>,
     /// Other ignored files, by name only.
     ignored: Vec<String>,
     /// No commit past the one it started at.
@@ -228,6 +235,8 @@ async fn facts(
     let tree = Path::new(path);
     let admin = PathBuf::from(said(tree, &["rev-parse", "--absolute-git-dir"]).await?);
     let mut facts = Facts {
+        identity: identity(tree).map_err(ApiError::internal)?,
+        admin: admin.clone(),
         marker: tokio::fs::read_to_string(admin.join(MARKER)).await.ok(),
         locked: admin.join("locked").exists(),
         operation: workspace_io::git_operation(tree).await.is_some(),
@@ -267,6 +276,10 @@ async fn facts(
                             .await?
                             .is_empty() =>
                     {
+                        let found = identity(&tree.join(directory)).map_err(ApiError::internal)?;
+                        facts
+                            .artifact_identities
+                            .insert(directory.to_owned(), found);
                         facts.artifacts.push(directory.to_owned());
                     }
                     _ => facts.ignored.push(name.to_owned()),
@@ -950,12 +963,19 @@ fn skipped(path: &str, reason: &'static str) -> Cleaned {
     }
 }
 
+type Identity = (u64, u64);
+
 /// A rebuildable directory on its way out, as written down before it moved.
 #[derive(Debug, Serialize, Deserialize)]
 struct Aside {
-    from: PathBuf,
+    /// The worktree's own path, wherever it was at the moment.
+    tree: PathBuf,
+    /// Which directory that worktree is, so it is found again under either
+    /// path and nothing is put into another one made there.
+    home: Identity,
+    directory: String,
     path: PathBuf,
-    identity: (u64, u64),
+    identity: Identity,
     /// Checked once more since it moved: it may be deleted. Until then it
     /// goes back where it was.
     settled: bool,
@@ -965,22 +985,63 @@ impl Aside {
     fn read(file: &Path) -> Option<Self> {
         serde_json::from_slice(&std::fs::read(file).ok()?).ok()
     }
+    /// Replaces the file in one step, so a run that ends here leaves it
+    /// saying one or the other.
+    fn write(&self, file: &Path) -> std::io::Result<()> {
+        let next = file.with_extension(NEXT);
+        std::fs::write(&next, serde_json::to_vec(self)?)?;
+        std::fs::rename(&next, file)
+    }
     /// Whether what is there now is the very directory that was moved there.
     fn is_there(&self) -> bool {
         plain_directory(&self.path)
             && identity(&self.path).is_ok_and(|found| found == self.identity)
     }
-    fn put_back(&self) -> bool {
-        self.is_there()
-            && self.from.parent().is_some_and(plain_directory)
-            && std::fs::symlink_metadata(&self.from).is_err()
-            && std::fs::rename(&self.path, &self.from).is_ok()
+    /// Whether it is certain that nothing is left to put back.
+    fn is_gone(&self) -> bool {
+        let missing = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        let Some(trash) = self.path.parent() else {
+            return false;
+        };
+        missing(&self.path)
+            && (plain_directory(trash)
+                || missing(trash) && trash.parent().is_some_and(plain_directory))
     }
+    fn put_back(&self) -> bool {
+        if !self.is_there() {
+            return false;
+        }
+        let home = [moved_aside(&self.tree), self.tree.clone()]
+            .into_iter()
+            .find(|tree| {
+                plain_directory(tree) && identity(tree).is_ok_and(|found| found == self.home)
+            });
+        let Some(from) = home.map(|home| home.join(&self.directory)) else {
+            return false;
+        };
+        if !from.parent().is_some_and(plain_directory) {
+            return false;
+        }
+        // An empty directory made there since holds nothing; anything more
+        // keeps this one waiting.
+        let _ = std::fs::remove_dir(&from);
+        std::fs::symlink_metadata(&from).is_err() && std::fs::rename(&self.path, &from).is_ok()
+    }
+}
+
+/// Where a worktree is during its last check.
+fn moved_aside(tree: &Path) -> PathBuf {
+    let mut path = tree.as_os_str().to_owned();
+    path.push(format!(".{REMOVING}"));
+    path.into()
 }
 
 /// What stays the same about a directory when it is renamed, and differs for
 /// another one put in its place.
-fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+fn identity(path: &Path) -> std::io::Result<Identity> {
     let meta = std::fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {
@@ -1000,17 +1061,19 @@ fn plain_directory(path: &Path) -> bool {
         && dunce::canonicalize(path).is_ok_and(|canonical| canonical == path)
 }
 
-/// Move rebuildable directories out of `tree`, beside it, to delete later.
+/// Move rebuildable directories out of the worktree of `path`, now at `place`,
+/// beside it, to delete later. Only the very directories `facts` found go.
 /// Returns the journal's file for each; stops at the first that cannot go.
 fn set_aside(
     journal: &Path,
-    tree: &Path,
-    directories: &[String],
+    path: &Path,
+    place: &Path,
+    directories: &[(String, Identity)],
 ) -> (Vec<PathBuf>, std::io::Result<()>) {
     let mut moved = Vec::new();
     let mut run = || {
         let refused = || std::io::Error::from(std::io::ErrorKind::NotADirectory);
-        let parent = tree.parent().ok_or_else(refused)?;
+        let parent = place.parent().ok_or_else(refused)?;
         if !plain_directory(parent) {
             return Err(refused());
         }
@@ -1023,20 +1086,23 @@ fn set_aside(
             return Err(refused());
         }
         std::fs::create_dir_all(journal)?;
-        for directory in directories {
-            if !real_directory(tree, directory) {
+        for (directory, expected) in directories {
+            let from = place.join(directory);
+            if !real_directory(place, directory) || identity(&from)? != *expected {
                 return Err(refused());
             }
             let name = Uuid::new_v4().to_string();
             let aside = Aside {
-                from: tree.join(directory),
+                tree: path.to_owned(),
+                home: identity(place)?,
+                directory: directory.clone(),
                 path: trash.join(&name),
-                identity: identity(&tree.join(directory))?,
+                identity: *expected,
                 settled: false,
             };
             let file = journal.join(name);
-            std::fs::write(&file, serde_json::to_vec(&aside)?)?;
-            if let Err(error) = std::fs::rename(&aside.from, &aside.path) {
+            aside.write(&file)?;
+            if let Err(error) = std::fs::rename(&from, &aside.path) {
                 let _ = std::fs::remove_file(&file);
                 return Err(error);
             }
@@ -1048,33 +1114,62 @@ fn set_aside(
     (moved, outcome)
 }
 
-/// Let what was set aside be deleted. The journal is replaced in one step, so
-/// a run that ends here leaves it saying one or the other.
+/// Let what was set aside be deleted.
 fn settle(files: &[PathBuf]) -> std::io::Result<()> {
     for file in files {
         let mut aside = Aside::read(file).ok_or(std::io::ErrorKind::InvalidData)?;
         aside.settled = true;
-        let next = file.with_extension("next");
-        std::fs::write(&next, serde_json::to_vec(&aside)?)?;
-        std::fs::rename(&next, file)?;
+        aside.write(file)?;
     }
     Ok(())
 }
 
-/// Put one directory back where it was set aside from. One that cannot go
-/// back stays where it is, and is never deleted.
+/// Put one directory back where it was set aside from. While that cannot be
+/// done, because something else is there now, it is kept with its record and
+/// tried again later.
 fn give_back(file: &Path) {
-    let Some(aside) = Aside::read(file) else {
+    let Some(mut aside) = Aside::read(file) else {
         return;
     };
-    if !aside.put_back() {
-        tracing::warn!(path = %aside.path.display(), from = %aside.from.display(), "what was set aside could not be moved back; it is kept");
+    if !aside.put_back() && !aside.is_gone() {
+        tracing::warn!(path = %aside.path.display(), worktree = %aside.tree.display(), directory = %aside.directory, "what was set aside could not be moved back yet; it is kept");
+        if aside.settled {
+            aside.settled = false;
+            if let Err(error) = aside.write(file) {
+                // Without a record it is never deleted.
+                tracing::warn!(%error, "the journal could not be changed");
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        return;
     }
     let _ = std::fs::remove_file(file);
     if let Some(trash) = aside.path.parent() {
         // Only once it is empty.
         let _ = std::fs::remove_dir(trash);
     }
+}
+
+/// Go through what earlier runs set aside: delete what was settled, put back
+/// the rest.
+fn finish_all(journal: &Path) {
+    for file in std::fs::read_dir(journal).into_iter().flatten().flatten() {
+        let file = file.path();
+        if file.extension().is_some_and(|extension| extension == NEXT) {
+            // Never took its place; the one it is named for still holds.
+            let _ = std::fs::remove_file(file);
+        } else {
+            finish(&file);
+        }
+    }
+}
+
+/// Whether something set aside from this worktree still waits to go back.
+fn waiting(journal: &Path, path: &Path) -> bool {
+    let files = std::fs::read_dir(journal).into_iter().flatten().flatten();
+    files
+        .filter_map(|file| Aside::read(&file.path()))
+        .any(|aside| !aside.settled && aside.tree == path)
 }
 
 async fn give_all_back(moved: &mut Vec<PathBuf>) {
@@ -1164,22 +1259,36 @@ async fn clean(
     result
 }
 
-/// Set aside a worktree's build output, on a thread that may block.
+/// Set aside a worktree's build output, on a thread that may block. The
+/// worktree of `path` is at `place` now, where `facts` were read.
 async fn set_all_aside(
     state: &AppState,
-    tree: &str,
+    path: &str,
+    place: &str,
+    facts: &Facts,
     directories: Vec<String>,
     moved: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    let found = &facts.artifact_identities;
+    let directories: Vec<(String, Identity)> = directories
+        .into_iter()
+        .filter_map(|directory| {
+            let identity = *found.get(&directory)?;
+            Some((directory, identity))
+        })
+        .collect();
     if directories.is_empty() {
         return Ok(());
     }
-    let (journal, tree) = (state.state_dir.join(JOURNAL), PathBuf::from(tree));
+    let journal = state.state_dir.join(JOURNAL);
+    let entry_path = path.to_owned();
+    let (path, place) = (PathBuf::from(path), PathBuf::from(place));
     let (gone, outcome) =
-        tokio::task::spawn_blocking(move || set_aside(&journal, &tree, &directories))
+        tokio::task::spawn_blocking(move || set_aside(&journal, &path, &place, &directories))
             .await
             .map_err(ApiError::internal)?;
     moved.extend(gone);
+    reached("aside", &entry_path);
     outcome.map_err(|error| ApiError::conflict(error.to_string()))
 }
 
@@ -1210,6 +1319,25 @@ async fn clean_claimed(
         Claim::new(path)
     };
     reached("claimed", path);
+    let record = db(state, |store| store.ticket_worktrees())
+        .await?
+        .into_iter()
+        .find(|record| record.path == path);
+    if let Some(record) = record {
+        clear_leftover(state, &record).await?;
+    }
+    if mode == Mode::Worktree {
+        let (journal, tree) = (state.state_dir.join(JOURNAL), PathBuf::from(path));
+        let waits = tokio::task::spawn_blocking(move || {
+            finish_all(&journal);
+            waiting(&journal, &tree)
+        })
+        .await
+        .map_err(ApiError::internal)?;
+        if waits {
+            return Ok(skipped(path, "changed"));
+        }
+    }
     let entry = assess(state, repo, &ledger(state).await?, &all, tree, now, true).await?;
     if entry.legacy && asker != Asker::Person {
         return Ok(skipped(path, "legacy"));
@@ -1261,8 +1389,10 @@ async fn set_artifacts_aside(
     let path = entry.tree.path.as_str();
     let (base, start) = entry.start();
     let now = facts(repo, path, entry.branch.as_deref(), base, start).await?;
-    let marker = entry.facts.as_ref().and_then(|facts| facts.marker.as_ref());
-    if now.marker.as_ref() != marker
+    let Some(before) = &entry.facts else {
+        return Ok(Some("check_failed"));
+    };
+    if !same_worktree(&now, before)
         || !artifacts
             .iter()
             .all(|directory| now.artifacts.contains(directory))
@@ -1273,7 +1403,11 @@ async fn set_artifacts_aside(
         return Ok(Some(reason));
     }
     reached("moving", path);
-    set_all_aside(state, path, artifacts.clone(), moved).await?;
+    set_all_aside(state, path, path, &now, artifacts.clone(), moved).await?;
+    // Another worktree may have taken its place just before they moved.
+    if !is_worktree(Path::new(path), before).await? {
+        return Ok(Some("changed"));
+    }
     if !still_rebuildable(Path::new(path), &artifacts).await? {
         return Ok(Some("changed"));
     }
@@ -1284,27 +1418,46 @@ async fn set_artifacts_aside(
     Ok(None)
 }
 
-/// Whether Git still ignores directories that are gone from their place, and
-/// tracks nothing in them.
+fn same_worktree(now: &Facts, before: &Facts) -> bool {
+    now.identity == before.identity && now.admin == before.admin && now.marker == before.marker
+}
+
+/// Whether the worktree at `path` is still the one these facts are about.
+async fn is_worktree(path: &Path, facts: &Facts) -> Result<bool> {
+    let admin = PathBuf::from(said(path, &["rev-parse", "--absolute-git-dir"]).await?);
+    let marker = tokio::fs::read_to_string(admin.join(MARKER)).await.ok();
+    Ok(plain_directory(path)
+        && identity(path).is_ok_and(|found| found == facts.identity)
+        && admin == facts.admin
+        && marker == facts.marker)
+}
+
+/// Whether Git still ignores directories that are gone from their place, each
+/// as a whole, and tracks nothing in them.
 async fn still_rebuildable(tree: &Path, directories: &[String]) -> Result<bool> {
     for directory in directories {
         let tracked = raw(tree, &["ls-files", "-z", "--", directory]).await?;
-        // Asked of a name inside it: Git cannot see that it was a directory.
-        // check-ignore refuses the literal pathspecs run_git asks for, and
-        // `./` keeps a leading colon from meaning anything.
-        let inside = format!("./{directory}/{}", Uuid::new_v4());
-        let ignored = git_text(
-            tree,
-            &[
-                "--no-literal-pathspecs",
-                "check-ignore",
-                "--no-index",
-                "--",
-                &inside,
-            ],
-        )
-        .await?;
-        if !tracked.is_empty() || ignored.is_none_or(|name| name.is_empty()) {
+        let place = tree.join(directory);
+        if !tracked.is_empty() || !place.parent().is_some_and(plain_directory) {
+            return Ok(false);
+        }
+        // Git tells whether the directory itself is ignored, rather than some
+        // of what is in it, only while there is one: an empty one stands in.
+        let made = std::fs::create_dir(&place).is_ok();
+        let ignored = if made || real_directory(tree, directory) {
+            // check-ignore refuses the literal pathspecs run_git asks for,
+            // and `./` keeps a leading colon from meaning anything.
+            let name = format!("./{directory}");
+            let args = ["--no-literal-pathspecs", "check-ignore", "--no-index", "--"];
+            git_text(tree, &[&args[..], &[&name]].concat()).await
+        } else {
+            Ok(None)
+        };
+        if made {
+            // Only while it is still empty.
+            let _ = std::fs::remove_dir(&place);
+        }
+        if ignored?.is_none_or(|name| name.is_empty()) {
             return Ok(false);
         }
     }
@@ -1456,7 +1609,7 @@ async fn remove_aside(
     let branch = entry.branch.as_deref();
     let (base, start) = entry.start();
     let differs = |now: &Facts| {
-        let same = now.head == before.head && now.marker == before.marker;
+        let same = now.head == before.head && same_worktree(now, before);
         let held = holding(now, branch).first().copied();
         held.or((!same).then_some("changed"))
     };
@@ -1470,7 +1623,8 @@ async fn remove_aside(
     {
         return Ok(Err("nested_worktree"));
     }
-    set_all_aside(state, aside, now.artifacts, moved).await?;
+    let artifacts = now.artifacts.clone();
+    set_all_aside(state, &entry.tree.path, aside, &now, artifacts, moved).await?;
     let place = PathBuf::from(aside);
     let freed = tokio::task::spawn_blocking(move || walk(&place).bytes)
         .await
@@ -1501,6 +1655,32 @@ async fn put_back(
     move_worktree(repo, &format!("{path}.{REMOVING}"), path).await?;
     drop_note(note, id);
     if legacy {
+        db(state, move |store| store.forget_ticket_worktree(id)).await?;
+    }
+    Ok(())
+}
+
+/// Take away the note of a removal that ended before the worktree moved, or
+/// after it moved back: its worktree is at its own path. Only this record's
+/// own note counts, or an empty file: a run that ended before writing in it.
+async fn clear_leftover(state: &AppState, record: &TicketWorktree) -> Result<()> {
+    let admin = said(
+        Path::new(&record.path),
+        &["rev-parse", "--absolute-git-dir"],
+    )
+    .await?;
+    let admin = Path::new(&admin);
+    let note = admin.join(REMOVING);
+    let empty =
+        std::fs::symlink_metadata(&note).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+    if !empty && !is_note(&note, record.id) {
+        return Ok(());
+    }
+    // One from before the record was given its own only to be removed.
+    let legacy = std::fs::symlink_metadata(admin.join(MARKER)).is_err();
+    std::fs::remove_file(&note).map_err(ApiError::internal)?;
+    if legacy {
+        let id = record.id;
         db(state, move |store| store.forget_ticket_worktree(id)).await?;
     }
     Ok(())
@@ -1614,9 +1794,7 @@ pub(crate) async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<()> {
         .retain(|_, next| *next > now);
     let journal = state.state_dir.join(JOURNAL);
     let _ = tokio::task::spawn_blocking(move || {
-        for file in std::fs::read_dir(journal).into_iter().flatten().flatten() {
-            finish(&file.path());
-        }
+        finish_all(&journal);
     })
     .await;
     for record in records {
@@ -1673,6 +1851,7 @@ async fn sweep_one(
     else {
         return Ok(Some(later));
     };
+    clear_leftover(state, record).await?;
     // Looked at without the lock first; most have nothing to do.
     let entry = assess(state, &repo, &ledger(state).await?, &all, tree, now, true).await?;
     let mode = match entry.status {
