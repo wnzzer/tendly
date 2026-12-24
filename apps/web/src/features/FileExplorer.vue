@@ -13,9 +13,9 @@ import { nameTaken, newFilePath, renamedPath } from "./file-actions";
 import { directoriesToReload, onFilesChanged } from "./file-watch";
 import type { SearchResults } from "./file-search";
 import Icon from "./Icon.vue";
-import ContextMenu from "./ContextMenu.vue";
+import RowMenu from "./RowMenu.vue";
+import { openAt, type MaybeEntry } from "./row-menu";
 import { filePane } from "./pane-context";
-import { copyText as writeClipboard } from "./clipboard";
 import { useI18n } from "../i18n";
 import { isComposingKey } from "./ime";
 
@@ -46,17 +46,55 @@ const error = ref("");
  * a folder's blank area for a new file is how file managers have always worked,
  * and a tree with nothing in it yet has no row to ask instead.
  */
-const rowMenu = ref<{ entry: FileEntry | null; x: number; y: number } | null>(null);
-const copied = ref("");
-const deleting = ref(false);
-const confirmDelete = ref(false);
-function openRowMenu(event: MouseEvent, entry: FileEntry | null = null) {
-  event.preventDefault();
-  event.stopPropagation();
-  confirmDelete.value = false;
-  copied.value = "";
-  rowMenu.value = { entry, x: event.clientX, y: event.clientY };
+type MenuFile = Pick<FileEntry, "path" | "name" | "kind">;
+const rowMenu = ref<{ entry: MenuFile | null; x: number; y: number; ask?: string; hit?: boolean } | null>(null);
+/** `hit`: a search result, whose row is not in the tree, so what is typed over a row is done there. */
+function openRowMenu(event: MouseEvent, entry: MenuFile | null = null, hit = false) {
+  const line = event.currentTarget as HTMLElement;
+  const at = openAt(event, line.querySelector<HTMLElement>("[data-menu-focus]"));
+  if (at) rowMenu.value = { entry, hit, ...at };
 }
+const menuOpenOn = (path: string) => rowMenu.value?.entry?.path === path || undefined;
+function menuItems(): MaybeEntry[] {
+  const { entry, hit } = rowMenu.value ?? {};
+  if (!entry)
+    return [
+      { id: "new-file", label: t("New file"), icon: "file", run: () => startCreate("") },
+      { id: "new-folder", label: t("New folder"), icon: "folder", run: () => startCreate("", true) },
+      { id: "refresh", label: t("Refresh files"), icon: "refresh", run: refresh },
+    ];
+  const directory = entry.kind === "directory",
+    folder = directory ? entry.path : (treeParent(entry.path) ?? "");
+  return [
+    !directory && { id: "open", label: t("Open"), icon: "file", run: () => open(entry as FileEntry) },
+    hit && { id: "reveal", label: t("Show in the file tree"), icon: "locate", run: () => reveal(entry.path) },
+    { id: "copy-path", label: t("Copy path"), icon: "clipboard", copy: entry.path },
+    { id: "copy-name", label: t("Copy name"), icon: "clipboard", copy: entry.name },
+    !hit && { id: "new-file", label: t("New file here"), icon: "plus", run: () => startCreate(folder) },
+    !hit && { id: "new-folder", label: t("New folder here"), icon: "folder", run: () => startCreate(folder, true) },
+    !hit && { id: "rename", label: t("Rename…"), icon: "edit", run: () => startRename(entry as FileEntry) },
+    !hit && { id: "refresh", label: t("Refresh files"), icon: "refresh", run: () => loadDirectory(folder, true) },
+    "-",
+    !hit && {
+      id: "delete",
+      label: t("Delete…"),
+      icon: "trash",
+      danger: true,
+      off: deleting.value && t("Deleting…"),
+      confirm: {
+        text: t(
+          directory
+            ? "Delete {name} and everything inside it? This cannot be undone."
+            : "Delete {name}? This cannot be undone.",
+          { name: entry.name },
+        ),
+        label: t("Delete permanently"),
+      },
+      run: () => deleteEntry(entry),
+    },
+  ];
+}
+const deleting = ref(false);
 /**
  * The same menu, from a finger.
  *
@@ -72,8 +110,6 @@ function pressStart(event: PointerEvent, entry: FileEntry | null = null) {
   clearTimeout(pressTimer);
   pressTimer = setTimeout(() => {
     pressOrigin = undefined;
-    confirmDelete.value = false;
-    copied.value = "";
     rowMenu.value = { entry, x: event.clientX, y: event.clientY };
   }, 500);
 }
@@ -87,35 +123,14 @@ function pressEnd() {
   pressTimer = undefined;
   pressOrigin = undefined;
 }
-function closeRowMenu() {
-  rowMenu.value = null;
-  confirmDelete.value = false;
-}
-/** The shared copy falls back to the browser's own copy command where the
- * Clipboard API is refused (a plain-http page, a denied permission); if that
- * fails too, the failure says so rather than silently doing nothing. */
-async function copyText(value: string, label: string) {
-  try {
-    await writeClipboard(value);
-    copied.value = label;
-    setTimeout(() => {
-      if (copied.value === label) copied.value = "";
-    }, 1400);
-  } catch {
-    error.value = t("Could not copy to the clipboard in this browser.");
-    closeRowMenu();
-  }
-}
-async function deleteEntry() {
-  const entry = rowMenu.value?.entry;
-  if (!entry) return;
+async function deleteEntry(entry: MenuFile) {
+  if (deleting.value) return;
   deleting.value = true;
   try {
     await request(placeUrl(place.value, "/file?path=" + encodeURIComponent(entry.path)), {
       method: "DELETE",
       headers: { "X-Tendly-Client": "web" },
     });
-    closeRowMenu();
     await loadDirectory(treeParent(entry.path) ?? "", true);
   } catch (cause) {
     error.value = errorMessage(cause);
@@ -147,7 +162,6 @@ function baseDirectory() {
 async function startCreate(base?: string, directory = false) {
   error.value = "";
   renaming.value = null;
-  closeRowMenu();
   creating.value = { base: base ?? baseDirectory(), name: "", busy: false, directory };
   await nextTick();
   createInput.value?.focus();
@@ -181,7 +195,6 @@ async function createFile() {
 async function startRename(entry: FileEntry) {
   error.value = "";
   creating.value = null;
-  closeRowMenu();
   renaming.value = { entry, name: entry.name, busy: false };
   await nextTick();
   renameInput?.focus();
@@ -376,8 +389,7 @@ async function navigate(event: KeyboardEvent, row: TreeRow) {
       return;
     }
     const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    rowMenu.value = { entry: row.entry, x: box.left + 24, y: box.bottom };
-    confirmDelete.value = true;
+    rowMenu.value = { entry: row.entry, x: box.left + 24, y: box.bottom, ask: "delete" };
     return;
   }
   const action = treeKeyAction(event.key, event.altKey || event.ctrlKey || event.metaKey, rows.value, row);
@@ -653,23 +665,43 @@ defineExpose({ reveal });
       role="listbox"
       :aria-label="t('Workspace search results')"
     >
-      <button
+      <div
         v-for="hit in searchHits"
         :key="hit.path"
-        class="file-row search-hit"
-        role="option"
-        :aria-selected="selected === hit.path"
-        @click="openHit(hit)"
+        class="tree-line"
+        role="none"
+        data-menu-row
+        :data-menu-open="menuOpenOn(hit.path)"
+        @contextmenu="openRowMenu($event, hit, true)"
       >
-        <Icon :name="hit.kind === 'directory' ? 'folder' : 'file'" :size="15" />
-        <span class="search-hit-name"
-          ><template v-for="(part, index) in hitParts(hit)" :key="index"
-            ><mark v-if="part.match">{{ part.text }}</mark
-            ><template v-else>{{ part.text }}</template></template
-          ></span
+        <button
+          class="file-row search-hit"
+          data-menu-focus
+          role="option"
+          :aria-selected="selected === hit.path"
+          @click="openHit(hit)"
         >
-        <small class="search-hit-dir">{{ hitDirectory(hit.path) }}</small>
-      </button>
+          <Icon :name="hit.kind === 'directory' ? 'folder' : 'file'" :size="15" />
+          <span class="search-hit-name"
+            ><template v-for="(part, index) in hitParts(hit)" :key="index"
+              ><mark v-if="part.match">{{ part.text }}</mark
+              ><template v-else>{{ part.text }}</template></template
+            ></span
+          >
+          <small class="search-hit-dir">{{ hitDirectory(hit.path) }}</small></button
+        ><button
+          type="button"
+          class="tree-more"
+          tabindex="-1"
+          aria-haspopup="menu"
+          :aria-expanded="!!menuOpenOn(hit.path)"
+          :aria-label="t('More actions for {name}', { name: hit.name })"
+          :title="t('More actions')"
+          @click="openRowMenu($event, hit, true)"
+        >
+          <Icon name="more" :size="14" />
+        </button>
+      </div>
       <p v-if="!searchHits.length" class="group-empty">{{ t("No files match this search.") }}</p>
       <p v-else-if="workspaceResults?.truncated" class="group-empty">
         {{
@@ -715,42 +747,61 @@ defineExpose({ reveal });
           </button>
           <button type="button" class="text-button" @click="cancelRename">{{ t("Cancel") }}</button>
         </form>
-        <button
+        <div
           v-else
-          :ref="element => setRowRef(row.entry.path, element)"
-          class="file-row tree-row"
-          :class="{ 'is-selected': selected === row.entry.path, 'is-directory': row.entry.kind === 'directory' }"
-          role="treeitem"
-          :aria-level="row.depth + 1"
-          :aria-posinset="row.position"
-          :aria-setsize="row.siblings"
-          :aria-expanded="row.entry.kind === 'directory' ? row.expanded : undefined"
-          :aria-selected="selected === row.entry.path"
-          :aria-label="row.entry.name"
-          :aria-description="row.entry.path"
-          :aria-busy="row.entry.kind === 'directory' ? directories.get(row.entry.path)?.loading : undefined"
-          :tabindex="tabPath === row.entry.path ? 0 : -1"
-          :style="{ '--tree-depth': row.depth }"
-          :title="row.entry.path"
-          :draggable="row.entry.kind === 'file'"
+          class="tree-line"
+          role="none"
+          data-menu-row
+          :data-menu-open="menuOpenOn(row.entry.path)"
           @contextmenu="openRowMenu($event, row.entry)"
-          @pointerdown="pressStart($event, row.entry)"
-          @pointermove="pressMove"
-          @pointerup="pressEnd"
-          @pointercancel="pressEnd"
-          @dragstart="drag($event, row.entry)"
-          @click="open(row.entry)"
-          @focus="focusedPath = row.entry.path"
-          @keydown="navigate($event, row)"
         >
-          <i class="tree-disclosure" :class="{ expanded: row.expanded }"
-            ><Icon v-if="row.entry.kind === 'directory'" name="chevron" :size="11" /></i
-          ><Icon :name="row.entry.kind === 'directory' ? 'folder' : 'file'" :size="15" /><span>{{
-            row.entry.name
-          }}</span
-          ><small v-if="row.entry.kind === 'symlink'" :title="t('Symbolic link')">↗</small
-          ><small v-else-if="row.entry.kind !== 'directory'">{{ formatBytes(row.entry.size) }}</small>
-        </button>
+          <button
+            data-menu-focus
+            :ref="element => setRowRef(row.entry.path, element)"
+            class="file-row tree-row"
+            :class="{ 'is-selected': selected === row.entry.path, 'is-directory': row.entry.kind === 'directory' }"
+            role="treeitem"
+            :aria-level="row.depth + 1"
+            :aria-posinset="row.position"
+            :aria-setsize="row.siblings"
+            :aria-expanded="row.entry.kind === 'directory' ? row.expanded : undefined"
+            :aria-selected="selected === row.entry.path"
+            :aria-label="row.entry.name"
+            :aria-description="row.entry.path"
+            :aria-busy="row.entry.kind === 'directory' ? directories.get(row.entry.path)?.loading : undefined"
+            :tabindex="tabPath === row.entry.path ? 0 : -1"
+            :style="{ '--tree-depth': row.depth }"
+            :title="row.entry.path"
+            :draggable="row.entry.kind === 'file'"
+            @pointerdown="pressStart($event, row.entry)"
+            @pointermove="pressMove"
+            @pointerup="pressEnd"
+            @pointercancel="pressEnd"
+            @dragstart="drag($event, row.entry)"
+            @click="open(row.entry)"
+            @focus="focusedPath = row.entry.path"
+            @keydown="navigate($event, row)"
+          >
+            <i class="tree-disclosure" :class="{ expanded: row.expanded }"
+              ><Icon v-if="row.entry.kind === 'directory'" name="chevron" :size="11" /></i
+            ><Icon :name="row.entry.kind === 'directory' ? 'folder' : 'file'" :size="15" /><span>{{
+              row.entry.name
+            }}</span
+            ><small v-if="row.entry.kind === 'symlink'" :title="t('Symbolic link')">↗</small
+            ><small v-else-if="row.entry.kind !== 'directory'">{{ formatBytes(row.entry.size) }}</small></button
+          ><button
+            type="button"
+            class="tree-more"
+            tabindex="-1"
+            aria-haspopup="menu"
+            :aria-expanded="!!menuOpenOn(row.entry.path)"
+            :aria-label="t('More actions for {name}', { name: row.entry.name })"
+            :title="t('More actions')"
+            @click="openRowMenu($event, row.entry)"
+          >
+            <Icon name="more" :size="14" />
+          </button>
+        </div>
         <div
           v-if="row.expanded && !query.trim()"
           role="none"
@@ -776,78 +827,16 @@ defineExpose({ reveal });
         {{ t(query.trim() ? "No matching loaded files." : "This directory is empty.") }}
       </div>
     </div>
-    <ContextMenu
+    <RowMenu
       v-if="rowMenu"
+      :key="`${rowMenu.x}:${rowMenu.y}`"
       :x="rowMenu.x"
       :y="rowMenu.y"
-      :label="t('File actions')"
-      :width="198"
-      @close="closeRowMenu"
-      ><template v-if="!rowMenu.entry"
-        ><button role="menuitem" @click="startCreate('')">{{ t("New file") }}</button
-        ><button role="menuitem" @click="startCreate('', true)">{{ t("New folder") }}</button
-        ><button
-          role="menuitem"
-          @click="
-            closeRowMenu();
-            refresh();
-          "
-        >
-          {{ t("Refresh files") }}
-        </button></template
-      ><template v-else
-        ><button v-if="rowMenu.entry.kind === 'directory'" role="menuitem" @click="startCreate(rowMenu!.entry!.path)">
-          {{ t("New file here") }}</button
-        ><button role="menuitem" @click="startCreate(rowMenu!.entry!.path, true)">{{ t("New folder here") }}</button
-        ><button role="menuitem" @click="copyText(rowMenu.entry.path, 'path')">
-          {{ t(copied === "path" ? "Copied" : "Copy path") }}</button
-        ><button role="menuitem" @click="copyText(rowMenu.entry.name, 'name')">
-          {{ t(copied === "name" ? "Copied" : "Copy name") }}</button
-        ><button
-          v-if="rowMenu.entry.kind === 'file'"
-          role="menuitem"
-          @click="
-            closeRowMenu();
-            open(rowMenu!.entry);
-          "
-        >
-          {{ t("Open") }}</button
-        ><button
-          role="menuitem"
-          @click="
-            closeRowMenu();
-            loadDirectory(
-              rowMenu!.entry.kind === 'directory' ? rowMenu!.entry.path : (treeParent(rowMenu!.entry.path) ?? ''),
-              true,
-            );
-          "
-        >
-          {{ t("Refresh files") }}</button
-        ><button role="menuitem" @click="startRename(rowMenu!.entry)">{{ t("Rename…") }}</button>
-        <hr />
-        <template v-if="confirmDelete"
-          ><p class="context-menu-note">
-            {{
-              t(
-                rowMenu.entry.kind === "directory"
-                  ? "Delete {name} and everything inside it? This cannot be undone."
-                  : "Delete {name}? This cannot be undone.",
-                { name: rowMenu.entry.name },
-              )
-            }}
-          </p>
-          <button role="menuitem" class="danger" :disabled="deleting" :aria-busy="deleting" @click="deleteEntry">
-            {{ t(deleting ? "Deleting…" : "Delete permanently") }}</button><button
-            role="menuitem"
-            @click="confirmDelete = false"
-          >
-            {{ t("Cancel") }}
-          </button></template
-        ><button v-else role="menuitem" class="danger" @click="confirmDelete = true">
-          {{ t("Delete…") }}
-        </button></template
-      ></ContextMenu
-    >
+      :ask="rowMenu.ask"
+      :label="rowMenu.entry?.name ?? t('File actions')"
+      :items="menuItems()"
+      @close="rowMenu = null"
+    />
   </section>
 </template>
 <style scoped>
@@ -969,6 +958,63 @@ defineExpose({ reveal });
 .file-tree {
   padding-top: 2px;
   scroll-padding: 6px;
+}
+.tree-line {
+  position: relative;
+  border-radius: var(--radius-sm);
+}
+/* Over the row's end while it is pointed at, where the size was. */
+.tree-more {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  opacity: 0;
+  transform: translateY(-50%);
+  cursor: pointer;
+}
+.tree-more:hover {
+  background: var(--fill-hover);
+  color: var(--ink);
+}
+.tree-line:hover > .tree-more,
+.tree-line:focus-within > .tree-more,
+.tree-line[data-menu-open] > .tree-more {
+  opacity: 1;
+}
+.tree-line:hover small,
+.tree-line:focus-within small,
+.tree-line[data-menu-open] small {
+  visibility: hidden;
+}
+@media (hover: none), (pointer: coarse) {
+  .tree-line {
+    display: flex;
+    align-items: center;
+  }
+  .tree-line > .file-row {
+    flex: 1;
+    min-width: 0;
+  }
+  .tree-line small {
+    visibility: visible !important;
+  }
+  .tree-more {
+    position: static;
+    flex: none;
+    width: 40px;
+    height: 40px;
+    opacity: 1;
+    transform: none;
+  }
 }
 .tree-row {
   padding: 7px 7px 7px calc(3px + var(--tree-depth) * 15px);

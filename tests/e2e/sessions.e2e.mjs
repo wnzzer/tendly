@@ -36,16 +36,23 @@ async function rowButton(page, id, button) {
   await row.locator(button).click();
   return row;
 }
-async function rowMenu(page, id) {
-  const row = await rowButton(page, id, '.session-more-button');
-  await row.locator('.sidebar-session-menu').waitFor();
-  return row;
+const menuItem = (page, id) => page.locator(`.context-menu [data-action="${id}"]`);
+/** Opens a row's ··· menu and chooses from it. */
+async function chooseFromRow(page, id, action) {
+  await rowButton(page, id, '.session-more-button');
+  await menuItem(page, action).click();
+}
+/** The workspace's ··· menu, with what else can be made there beside its first row. */
+async function openNewMenu(page) {
+  const group = page.locator('section.workspace-group[aria-label="E2E"]');
+  // Shown while the header is under the pointer or holds the focus.
+  await group.locator('.workspace-group-title').hover();
+  await group.locator('.workspace-more-button').click();
+  await page.locator('.context-menu .menu-flyout-trigger').hover();
 }
 /** The workspace's ··· menu, then "New" → `label` in its flyout. */
 async function newFromWorkspaceMenu(page, label) {
-  const group = page.locator('section.workspace-group[aria-label="E2E"]');
-  await group.locator('.workspace-more-button').click();
-  await group.locator('.workspace-more-panel .menu-flyout-trigger').hover();
+  await openNewMenu(page);
   await page.locator('nav.menu-flyout button', { hasText: label }).click();
 }
 /** Waits for the one session the last gesture made, and returns it. */
@@ -115,7 +122,7 @@ test('the first message names a session, a rename in the sidebar outlasts the ne
   const row = sidebarRow(page, session.id), tab = page.locator(`[data-pane-tab-id="${paneId}"]`);
   await until(async () => (await row.innerText()).includes('帮我看看这个仓库的结构') && (await tab.innerText()).includes('帮我看看这个仓库的结构'), 10000, 'the title in the sidebar and the tab');
 
-  await (await rowMenu(page, session.id)).locator('.session-rename-action').click();
+  await chooseFromRow(page, session.id, 'rename');
   const input = row.locator('.sidebar-session-rename input');
   await input.fill('   ');
   await input.press('Enter');
@@ -166,7 +173,7 @@ test('archive from the row, undo, archive from the menu, then restore and delete
   await until(async () => !(await onServer(session.id)).archived_at, 5000, 'restored by undo');
   await row.waitFor();
 
-  await (await rowMenu(page, session.id)).locator('.session-archive-action').click();
+  await chooseFromRow(page, session.id, 'archive');
   await until(async () => !!(await onServer(session.id)).archived_at, 5000, 'archived from the menu');
   await row.waitFor({ state: 'detached' });
 
@@ -176,18 +183,18 @@ test('archive from the row, undo, archive from the menu, then restore and delete
   assert.equal(await entry.count(), 0, 'current sessions leave out an archived one');
   await page.locator('.sessions-segments button', { hasText: '已归档会话' }).click();
   await entry.locator('button.icon-button').click();
-  await page.getByRole('menuitem', { name: '恢复' }).click();
+  await menuItem(page, 'archive').click();
   await until(async () => !(await onServer(session.id)).archived_at, 5000, 'restored from the page');
   await entry.waitFor({ state: 'detached' });
 
   await page.locator('.sessions-segments button', { hasText: '未归档会话' }).click();
   await entry.locator('button.icon-button').click();
-  await page.getByRole('menuitem', { name: '归档' }).click();
+  await menuItem(page, 'archive').click();
   await until(async () => !!(await onServer(session.id)).archived_at, 5000, 'archived from the page');
   await page.locator('.sessions-segments button', { hasText: '已归档会话' }).click();
   await entry.locator('button.icon-button').click();
-  await page.getByRole('menuitem', { name: '删除', exact: true }).click();
-  await page.getByRole('menuitem', { name: '永久删除' }).click();
+  await menuItem(page, 'delete').click();
+  await menuItem(page, 'confirm').click();
   await until(async () => !(await onServer(session.id)), 5000, 'deleted');
   await entry.waitFor({ state: 'detached' });
   assert.deepEqual(browser.errors, []);
@@ -222,10 +229,8 @@ test('a temporary window is marked as one, and closing it discards the session',
   await newFromWorkspaceMenu(page, '新建终端');
   await createdSince(first);
   const before = await listed();
-  const group = page.locator('section.workspace-group[aria-label="E2E"]');
-  await group.locator('.workspace-more-button').click();
-  await group.locator('.workspace-more-panel .menu-flyout-trigger').hover();
-  await page.locator('nav.menu-flyout .workspace-scratch-action').click();
+  await openNewMenu(page);
+  await page.locator('nav.menu-flyout button', { hasText: '新建临时窗口' }).click();
   const temporary = await createdSince(before);
   assert.equal(temporary.ephemeral, true);
   assert.equal(temporary.provider, 'terminal', 'the temporary window is of the kind made last');
@@ -242,12 +247,10 @@ test('a kept temporary window stays when its tab is closed', async () => {
   await workspace(); await blankCanvas();
   const page = await openApp();
   const before = await listed();
-  const group = page.locator('section.workspace-group[aria-label="E2E"]');
-  await group.locator('.workspace-more-button').click();
-  await group.locator('.workspace-more-panel .menu-flyout-trigger').hover();
-  await page.locator('nav.menu-flyout .workspace-scratch-action').click();
+  await openNewMenu(page);
+  await page.locator('nav.menu-flyout button', { hasText: '新建临时窗口' }).click();
   const temporary = await createdSince(before);
-  await (await rowMenu(page, temporary.id)).locator('.session-keep-action').click();
+  await chooseFromRow(page, temporary.id, 'keep');
   await until(async () => (await onServer(temporary.id)).ephemeral === false, 5000, 'kept');
   await sidebarRow(page, temporary.id).locator('.session-temporary-badge').waitFor({ state: 'detached' });
   await page.locator(`[data-pane-tab-id="session-${temporary.id}"] .dock-tab-close`).click();
@@ -333,7 +336,7 @@ test('a rename on one page reaches another page open beside it', async () => {
   const { sessions: [session] } = await seed(browser.api, gateway, ['codex']);
   await setLayout(browser.api, paneFor('shared', session));
   const one = await openApp(), two = await openApp();
-  await (await rowMenu(one, session.id)).locator('.session-rename-action').click();
+  await chooseFromRow(one, session.id, 'rename');
   const input = sidebarRow(one, session.id).locator('.sidebar-session-rename input');
   await input.fill('两个页面');
   await input.press('Enter');
@@ -363,10 +366,8 @@ test('a temporary session is deleted from its sidebar menu', async () => {
   const temporary = await browser.api(`/workspaces/${ws.id}/sessions`, { provider: 'codex', title: '临时待删', interaction_mode: 'structured', ephemeral: true });
   await blankCanvas();
   const page = await openApp();
-  const row = await rowMenu(page, temporary.id);
-  await row.locator('.session-delete-action').click();
-  await row.locator('.session-delete-confirm').waitFor({ timeout: 2000 });
-  await row.locator('.session-delete-action').click();
+  await chooseFromRow(page, temporary.id, 'delete');
+  await menuItem(page, 'confirm').click({ timeout: 2000 });
   await until(async () => !(await onServer(temporary.id)), 5000, 'deleted');
   assert.deepEqual(browser.errors, []);
 });
@@ -407,10 +408,8 @@ test('closing an idle temporary conversation discards it without asking', async 
   await newFromWorkspaceMenu(page, '新建 Codex 会话');
   await createdSince(before);
   const again = await listed();
-  const group = page.locator('section.workspace-group[aria-label="E2E"]');
-  await group.locator('.workspace-more-button').click();
-  await group.locator('.workspace-more-panel .menu-flyout-trigger').hover();
-  await page.locator('nav.menu-flyout .workspace-scratch-action').click();
+  await openNewMenu(page);
+  await page.locator('nav.menu-flyout button', { hasText: '新建临时窗口' }).click();
   const temporary = await createdSince(again);
   const paneId = `session-${temporary.id}`;
   await sendMessage(page, paneId, 'hello');

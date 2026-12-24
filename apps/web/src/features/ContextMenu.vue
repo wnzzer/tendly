@@ -3,7 +3,9 @@
  * A menu opened at the pointer by a right-click.
  *
  * Teleported to the body so no overflow clipping can cut it off, with a
- * backdrop so any press elsewhere -- another right-click included -- closes it.
+ * backdrop so any press elsewhere closes it. The backdrop is gone by the time
+ * the browser asks what was right-clicked, so a right-click on another row
+ * closes this menu and opens that row's in one go.
  * Items are plain <button>s and <hr>s in the default slot, with
  * .context-menu-label headings and .context-menu-note text; an item closes the
  * menu itself by calling the owner's close. Every right-click and long-press
@@ -11,16 +13,24 @@
  * bottom sheet they become (styles.css), titled by `label`.
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { modalDialogs } from "./modal-layer";
 
 const props = withDefaults(defineProps<{ x: number; y: number; label: string; width?: number }>(), { width: 200 });
 const emit = defineEmits<{ close: [] }>();
 const menu = ref<HTMLElement>();
-const height = ref(0);
+const height = ref(0),
+  /** Long items make the menu wider than asked; it still stays inside the window. */
+  actualWidth = ref(0);
 const style = computed(() => ({
-  left: Math.max(4, Math.min(props.x, window.innerWidth - props.width - 8)) + "px",
+  left: Math.max(4, Math.min(props.x, window.innerWidth - Math.max(props.width, actualWidth.value) - 8)) + "px",
   top: Math.max(4, Math.min(props.y, window.innerHeight - height.value - 8)) + "px",
   minWidth: props.width + "px",
 }));
+/**
+ * Beneath an open modal dialog everything is inert, so a menu asked for in one
+ * opens inside it.
+ */
+const layer = computed(() => modalDialogs.value.at(-1) ?? "body");
 function items() {
   return Array.from(menu.value?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
 }
@@ -39,6 +49,7 @@ function move(event: KeyboardEvent) {
 onMounted(async () => {
   await nextTick();
   height.value = menu.value?.offsetHeight ?? 0;
+  actualWidth.value = menu.value?.offsetWidth ?? 0;
   items()[0]?.focus({ preventScroll: true });
 });
 /** Closing hands the focus back to whatever had it, unless an item sent it elsewhere. */
@@ -47,13 +58,15 @@ onBeforeUnmount(() => {
   const now = document.activeElement;
   if (!now || now === document.body || menu.value?.contains(now))
     void nextTick(() => {
-      if (returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+      // What the item opened may have taken the focus in the meantime.
+      const holder = document.activeElement;
+      if ((!holder || holder === document.body) && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
     });
 });
 </script>
 
 <template>
-  <Teleport to="body">
+  <Teleport :to="layer">
     <div class="context-menu-backdrop" @pointerdown="emit('close')" @contextmenu.prevent="emit('close')">
       <nav
         ref="menu"
@@ -81,6 +94,7 @@ onBeforeUnmount(() => {
 }
 .context-menu {
   position: fixed;
+  max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
   overflow: auto;
   padding: 5px;

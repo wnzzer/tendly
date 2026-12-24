@@ -26,6 +26,8 @@ import { vConfirmBar } from "./confirm-bar";
 import { isComposingKey } from "./ime";
 import { showToast } from "./toasts";
 import Icon from "./Icon.vue";
+import RowMore from "./RowMore.vue";
+import type { MaybeEntry } from "./row-menu";
 import ProviderIcon from "./ProviderIcon.vue";
 import QuotaMeter from "./QuotaMeter.vue";
 import { loadPreferences, preferences, savePreferences } from "./preferences";
@@ -126,6 +128,61 @@ function choose(id: string) {
   error.value = "";
   confirmAction.value = undefined;
   resetConfirmed.value = false;
+}
+/** An account's menu in the list: each shows the account first, where the outcome and any question appear. */
+function menuItems(account: AccountView): MaybeEntry[] {
+  const sign = accountSignInActions(account),
+    wait = checks.wait(account.id),
+    waiting = wait > 0 && t("It was checked just now; try again in a moment."),
+    on = (run: () => unknown) => () => {
+      choose(account.id);
+      return run();
+    };
+  return [
+    { id: "open", label: t("Open"), icon: "account", run: () => choose(account.id) },
+    !!account.email && { id: "copy-email", label: t("Copy email"), icon: "clipboard", copy: account.email },
+    {
+      id: "usage",
+      label: t("Check usage"),
+      icon: "gauge",
+      writes: true,
+      off: account.capabilities.usage ? waiting : t("This client does not report its usage."),
+      run: on(() => checkAccount("usage")),
+    },
+    {
+      id: "refresh",
+      label: t("Refresh official status"),
+      icon: "refresh",
+      writes: true,
+      off: account.provider === "gemini" && waiting,
+      run: on(() => checkAccount("refresh")),
+    },
+    !!sign?.refreshToken && {
+      id: "token",
+      label: t("Refresh login token"),
+      icon: "sync",
+      writes: true,
+      run: on(() => action("refresh-token")),
+    },
+    { id: "rename", label: t("Rename…"), icon: "edit", writes: true, run: on(beginRename) },
+    "-",
+    !!sign?.signOut && {
+      id: "logout",
+      label: t("Sign out…"),
+      icon: "back",
+      danger: true,
+      writes: true,
+      run: on(() => (confirmAction.value = "logout")),
+    },
+    {
+      id: "remove",
+      label: t("Remove account…"),
+      icon: "trash",
+      danger: true,
+      writes: true,
+      run: on(() => (confirmAction.value = "remove")),
+    },
+  ];
 }
 async function toggleQuotaBadge() {
   const account = selected.value;
@@ -622,38 +679,50 @@ onBeforeUnmount(() => {
               <Icon name="refresh" :size="16" />
             </button>
           </div>
-          <button
+          <div
             v-for="account in accounts"
             :key="account.id"
-            :class="['account-choice', { selected: selectedId === account.id && !adding }]"
-            :disabled="!!mutation"
-            :aria-busy="checks.pending.has(account.id)"
-            @click="choose(account.id)"
+            :class="['account-row', { selected: selectedId === account.id && !adding }]"
+            data-menu-row
           >
-            <span :class="['account-provider', account.provider]" :style="clientTone(account.provider)"
-              ><ProviderIcon :provider="account.provider" :size="19" /></span
-            ><span class="account-choice-text"
-              ><strong
-                >{{ account.name
-                }}<template v-if="checks.pending.has(account.id)"> · {{ t("Checking…") }}</template></strong
-              ><small
-                >{{ account.email ?? providerLabel(account.provider)
-                }}<template v-if="account.native_source_id"> · {{ t("Imported native config") }}</template></small
-              ><span
-                v-if="account.limits?.primary || account.limits?.secondary"
-                class="account-mini"
-                :title="t('Left in each quota window')"
-                ><template v-for="slot in ['primary', 'secondary'] as const" :key="slot"
-                  ><span
-                    v-if="displayedPercent(account, slot) !== undefined"
-                    :class="quotaLevel(displayedPercent(account, slot))"
-                    >{{ shortTitle(slot, account.limits?.[slot]) }}
-                    <b>{{ Math.max(0, Math.round(100 - displayedPercent(account, slot)!)) }}%</b></span
-                  ></template
-                ><span v-if="checks.isStale(account)">{{ t("Old data") }}</span></span
-              ></span
-            ><span :class="['account-dot', account.status]" />
-          </button>
+            <button
+              :class="['account-choice', { selected: selectedId === account.id && !adding }]"
+              data-menu-focus
+              :disabled="!!mutation"
+              :aria-busy="checks.pending.has(account.id)"
+              @click="choose(account.id)"
+            >
+              <span :class="['account-provider', account.provider]" :style="clientTone(account.provider)"
+                ><ProviderIcon :provider="account.provider" :size="19" /></span
+              ><span class="account-choice-text"
+                ><strong
+                  >{{ account.name
+                  }}<template v-if="checks.pending.has(account.id)"> · {{ t("Checking…") }}</template></strong
+                ><small
+                  >{{ account.email ?? providerLabel(account.provider)
+                  }}<template v-if="account.native_source_id"> · {{ t("Imported native config") }}</template></small
+                ><span
+                  v-if="account.limits?.primary || account.limits?.secondary"
+                  class="account-mini"
+                  :title="t('Left in each quota window')"
+                  ><template v-for="slot in ['primary', 'secondary'] as const" :key="slot"
+                    ><span
+                      v-if="displayedPercent(account, slot) !== undefined"
+                      :class="quotaLevel(displayedPercent(account, slot))"
+                      >{{ shortTitle(slot, account.limits?.[slot]) }}
+                      <b>{{ Math.max(0, Math.round(100 - displayedPercent(account, slot)!)) }}%</b></span
+                    ></template
+                  ><span v-if="checks.isStale(account)">{{ t("Old data") }}</span></span
+                ></span
+              ><span :class="['account-dot', account.status]" /></button
+            ><RowMore
+              class="account-row-more"
+              :items="() => menuItems(account)"
+              :label="account.name"
+              :button-label="t('More actions for {name}', { name: account.name })"
+              :busy="!!mutation || checks.pending.has(account.id)"
+            />
+          </div>
           <p v-if="loading" class="accounts-empty">{{ t("Loading accounts…") }}</p>
           <button
             class="account-add"
@@ -1357,14 +1426,53 @@ onBeforeUnmount(() => {
   background: none;
   color: var(--muted);
 }
+.account-row {
+  display: flex;
+  align-items: center;
+  margin: 5px 0;
+  padding-right: 5px;
+  border-radius: var(--radius-md);
+}
+.account-row.selected {
+  background: var(--selected);
+}
+.account-row-more {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.account-row-more:hover {
+  background: var(--fill-hover);
+  color: var(--ink);
+}
+@media (hover: hover) and (pointer: fine) {
+  [data-menu-row]:not(:hover, :focus-within, [data-menu-open]) > .account-row-more {
+    opacity: 0;
+  }
+}
+@media (pointer: coarse) {
+  .account-row-more {
+    width: 40px;
+    height: 40px;
+  }
+}
 .account-choice {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 9px;
   text-align: left;
   padding: 12px 9px;
-  margin: 5px 0;
+  margin: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: none;

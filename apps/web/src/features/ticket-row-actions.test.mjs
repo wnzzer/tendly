@@ -5,6 +5,7 @@ import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { menuEntries } from "./row-menu.ts";
 
 let server, Actions;
 before(async () => {
@@ -80,4 +81,37 @@ test("a delivered ticket with an open review shows an inline End review pill on 
   assert.match(html, /class="tr-pill end_review"[^>]*data-action="end_review"/);
   assert.match(html, />End review</);
   assert.doesNotMatch(html, /tr-main/);
+});
+
+test("a row's menu opens it first, then copies, then changes, and stops it last, in words that never move", async () => {
+  const menuOf = async props => {
+    let state;
+    const component = {
+      ...Actions,
+      setup(own, context) {
+        state = Actions.setup(own, context);
+        return state;
+      },
+    };
+    await renderToString(createSSRApp(component, { ticketKey: "A", ...props }));
+    return menuEntries(state.menuItems());
+  };
+  const swap = { id: "swap", label: "Switch endpoint" };
+  const ticket = await menuOf({
+    title: "Fix it",
+    quiet: true,
+    actions: { primary: answer, menu: [cancel, swap, open] },
+  });
+  assert.deepEqual(
+    ticket.map(entry => entry.id ?? entry),
+    ["details", "answer", "open", "copy-key", "copy-title", "swap", "-", "cancel"],
+    "what is on a pill is in the menu as well",
+  );
+  assert.equal(ticket[3].copy, "A");
+  assert.ok(ticket.at(-1).danger);
+  const requirement = await menuOf({ title: "Ship it", requirement: true, actions: { menu: [cancel] } });
+  assert.deepEqual(
+    requirement.map(entry => entry.label ?? entry),
+    ["Open requirement", "Copy title", "-", "Cancel ticket"],
+  );
 });

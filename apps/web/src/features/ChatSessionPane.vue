@@ -61,7 +61,8 @@ import ChatReferenceEditor from "./ChatReferenceEditor.vue";
 import { useChipFit } from "./chip-fit";
 import { composerDocument, composerMentions, type ComposerReference } from "./composer-references";
 import Icon from "./Icon.vue";
-import ContextMenu from "./ContextMenu.vue";
+import RowMenu from "./RowMenu.vue";
+import { keepsSystemMenu, openAt, type MaybeEntry } from "./row-menu";
 import ChipMenu from "./ChipMenu.vue";
 import CodexSpeed from "./CodexSpeed.vue";
 import ChatEffortChip from "./ChatEffortChip.vue";
@@ -1269,7 +1270,7 @@ async function pickModel(id: string) {
  * Claude Code's own command, which the server carries out for Codex and Pi
  * by starting them a new conversation.
  */
-const timelineMenu = ref<{ x: number; y: number; text: string } | null>(null);
+const timelineMenu = ref<{ x: number; y: number; label: string; items: MaybeEntry[]; row: Element | null }>();
 const clearAvailable = computed(() =>
   canClearContext({
     preview: isPreview.value,
@@ -1280,28 +1281,90 @@ const clearAvailable = computed(() =>
     commands: view.value.commands,
   }),
 );
+/** What was right-clicked, a tool call or a message, then what is always there. */
 function openTimelineMenu(event: MouseEvent) {
   if (isPreview.value || preserveNativeContextMenu(event, mobile.value)) return;
-  event.preventDefault();
-  timelineMenu.value = { x: event.clientX, y: event.clientY, text: String(window.getSelection() ?? "") };
+  const target = event.target as Element | null,
+    timeline = event.currentTarget as HTMLElement;
+  // An image keeps the browser's menu, which copies and saves it.
+  if (!target || target.closest("img")) return;
+  const row = target.closest("[data-tool-id], [data-message-id]");
+  if (keepsSystemMenu(target, row ?? timeline, window.getSelection())) return;
+  const at = openAt(event, timeline.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null);
+  if (!at) return;
+  timelineMenu.value = { ...at, row, ...rowMenuOf(row) };
 }
-function closeTimelineMenu() {
-  timelineMenu.value = null;
-}
-async function copyFromTimeline(value: string) {
-  closeTimelineMenu();
-  if (!value) return;
-  try {
-    await copyText(value);
-  } catch {
-    error.value = t("Could not copy to the clipboard in this browser.");
+function rowMenuOf(row: Element | null): { label: string; items: MaybeEntry[] } {
+  const message = row?.getAttribute("data-message-id"),
+    toolId = row?.getAttribute("data-tool-id");
+  if (toolId && row instanceof HTMLDetailsElement) {
+    const tool = findTool(toolId),
+      output = tool?.text || tool?.activity;
+    return {
+      label: tool ? toolName(tool.name) : t("Conversation actions"),
+      items: [
+        {
+          id: "toggle",
+          label: t(row.open ? "Collapse" : "Expand"),
+          icon: "chevron",
+          run: () => (row.open = !row.open),
+        },
+        {
+          id: "copy-output",
+          label: t("Copy output"),
+          icon: "clipboard",
+          off: !output && t("The client did not provide tool output."),
+          copy: output ?? "",
+        },
+      ],
+    };
   }
+  const item = message ? view.value.items.find(entry => entry.type === "message" && entry.id === message) : undefined;
+  return {
+    label: t("Conversation actions"),
+    items: [item?.type === "message" && { id: "copy", label: t("Copy message"), icon: "clipboard", copy: item.text }],
+  };
 }
+function findTool(id: string) {
+  for (const entry of view.value.items) {
+    if (entry.type !== "tool") continue;
+    if (entry.id === id) return entry;
+    const nested = descendants(entry).find(child => child.tool.id === id);
+    if (nested) return nested.tool;
+  }
+  return undefined;
+}
+const timelineItems = computed<MaybeEntry[]>(() => [
+  ...(timelineMenu.value?.items ?? []),
+  "-",
+  { id: "latest", label: t("Latest message"), icon: "arrow", run: () => scrollToLatest(true) },
+  { id: "search", label: t("Search conversation"), icon: "search", keys: findKey, run: () => openSearch() },
+  {
+    id: "refresh",
+    label: t("Refresh conversation"),
+    icon: "refresh",
+    off: loading.value && t("Loading…"),
+    run: () => load(),
+  },
+  "-",
+  clearAvailable.value && {
+    id: "clear",
+    label: t("Clear context"),
+    icon: "trash",
+    danger: true,
+    off: actionBusy.value && t("Another action on it is still running."),
+    title: t("Starts a new conversation: the transcript and the client's context are dropped together."),
+    run: clearContext,
+  },
+]);
+watch(timelineMenu, (now, before) => {
+  before?.row?.removeAttribute("data-menu-open");
+  now?.row?.setAttribute("data-menu-open", "");
+});
 /** Sends the client's own /clear rather than wiping the view locally: the
  * transcript and the client's context have to go together, and only the client
  * can drop its own. */
 async function clearContext() {
-  closeTimelineMenu();
   if (!clearAvailable.value) return;
   const messageId = randomId();
   await runAction(async id => {
@@ -2927,52 +2990,15 @@ function keydown(event: KeyboardEvent) {
     :aria-label="t('Conversation with {provider}', { provider: providerLabel(session.provider) })"
     @keydown="paneKeydown"
   >
-    <ContextMenu
+    <RowMenu
       v-if="timelineMenu"
+      :key="`${timelineMenu.x}:${timelineMenu.y}`"
       :x="timelineMenu.x"
       :y="timelineMenu.y"
-      :label="t('Conversation actions')"
-      @close="closeTimelineMenu"
-      ><button v-if="timelineMenu.text" role="menuitem" @click="copyFromTimeline(timelineMenu!.text)">
-        {{ t("Copy selection") }}</button
-      ><button
-        role="menuitem"
-        @click="
-          closeTimelineMenu();
-          scrollToLatest(true);
-        "
-      >
-        {{ t("Latest message") }}</button
-      ><button
-        v-if="!isPreview"
-        role="menuitem"
-        @click="
-          closeTimelineMenu();
-          openSearch();
-        "
-      >
-        {{ t("Search conversation") }} <kbd>{{ findKey }}</kbd></button
-      ><button
-        role="menuitem"
-        :disabled="loading"
-        @click="
-          closeTimelineMenu();
-          load();
-        "
-      >
-        {{ t("Refresh conversation") }}</button
-      ><template v-if="clearAvailable"
-        ><hr />
-        <button
-          role="menuitem"
-          :disabled="actionBusy"
-          :title="t('Starts a new conversation: the transcript and the client\'s context are dropped together.')"
-          @click="clearContext"
-        >
-          {{ t("Clear context") }}
-        </button></template
-      ></ContextMenu
-    >
+      :label="timelineMenu.label"
+      :items="timelineItems"
+      @close="timelineMenu = undefined"
+    />
     <Teleport v-if="!isPreview" to="body" :disabled="!paneId"
       ><details
         :data-session-menu-pane="paneId"
@@ -2993,7 +3019,6 @@ function keydown(event: KeyboardEvent) {
           </div>
           <div class="chat-menu-session">
             <button
-              v-if="mobile"
               @click="
                 closeSessionMenu();
                 load();
@@ -3060,9 +3085,9 @@ function keydown(event: KeyboardEvent) {
           <button v-if="running && !orchestrator" class="chat-end-button" :disabled="actionBusy" @click="requestEnd">
             <Icon name="stop" :size="14" />{{ t("End session…") }}
           </button>
-        </nav>
-      </details></Teleport
-    >
+          <slot name="session-delete" :close-menu="closeSessionMenu" />
+        </nav></details
+    ></Teleport>
     <Teleport v-if="!isPreview && orchestrator?.restartSlot?.value" :to="orchestrator.restartSlot.value">
       <SessionRestartEntry
         :status="restartStatus"
@@ -3250,7 +3275,11 @@ function keydown(event: KeyboardEvent) {
         @range="onRowsRange"
       >
         <OrchestratorReports v-if="item.type === 'message' && reportBatch(item)" :text="item.text" />
-        <article v-else-if="item.type === 'message'" :class="['chat-message', item.role, { 'has-sent': !!item.sent }]">
+        <article
+          v-else-if="item.type === 'message'"
+          :class="['chat-message', item.role, { 'has-sent': !!item.sent }]"
+          :data-message-id="item.id"
+        >
           <div class="chat-message-label">
             <Icon
               v-if="item.role === 'assistant' && orchestrator"
@@ -3428,10 +3457,16 @@ function keydown(event: KeyboardEvent) {
                     ><em v-if="quietLine(entry.tool)" class="chat-tool-stalled">{{ quietLine(entry.tool) }}</em>
                   </summary>
                   <pre v-if="entry.tool.activity" class="tool-activity">{{ entry.tool.activity }}</pre>
-                  <pre v-if="entry.tool.text">{{ entry.tool.text }}</pre>
+                  <div v-if="entry.tool.text" class="tool-output">
+                    <CopyButton :text="entry.tool.text" label="Copy output" compact />
+                    <pre>{{ entry.tool.text }}</pre>
+                  </div>
                 </details>
               </div>
-              <pre v-if="tool.text">{{ tool.text }}</pre>
+              <div v-if="tool.text" class="tool-output">
+                <CopyButton :text="tool.text" label="Copy output" compact />
+                <pre>{{ tool.text }}</pre>
+              </div>
               <p v-else-if="!tool.activity && !tool.children?.length">
                 {{ t("The client did not provide tool output.") }}
               </p>
@@ -3686,7 +3721,10 @@ function keydown(event: KeyboardEvent) {
                   }}</span>
                 </summary>
                 <pre v-if="entry.tool.activity" class="tool-activity">{{ entry.tool.activity }}</pre>
-                <pre v-if="entry.tool.text">{{ entry.tool.text }}</pre>
+                <div v-if="entry.tool.text" class="tool-output">
+                  <CopyButton :text="entry.tool.text" label="Copy output" compact />
+                  <pre>{{ entry.tool.text }}</pre>
+                </div>
               </details>
             </div>
             <template v-if="!agent.activity && !agent.children?.length">
@@ -7431,6 +7469,20 @@ function keydown(event: KeyboardEvent) {
 </style>
 
 <style scoped>
+/* A message has no box of its own: the mark of its open menu gives it one. */
+.chat-message[data-menu-open] {
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 6px var(--fill);
+}
+.tool-output {
+  position: relative;
+}
+.tool-output > :deep(.copy-icon-button) {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: var(--surface);
+}
 .chat-message-actions {
   display: flex;
   margin: 0 0 0 -4px;

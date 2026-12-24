@@ -41,7 +41,8 @@ import { isComposingKey } from "./ime";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import ModelPicker from "./ModelPicker.vue";
-import ContextMenu from "./ContextMenu.vue";
+import RowMore from "./RowMore.vue";
+import type { MaybeEntry } from "./row-menu";
 import ProfileCopyDialog from "./ProfileCopyDialog.vue";
 import { loadPreferences } from "./preferences";
 import { showToast } from "./toasts";
@@ -955,7 +956,6 @@ function cancelForm() {
 /** A new profile started from another, in a short form of its own (ProfileCopyDialog). */
 const copySource = ref<EndpointProfile>();
 function duplicate(p: EndpointProfile) {
-  menu.value = undefined;
   if (!p.native_config)
     requestLeave(() => {
       copySource.value = p;
@@ -970,19 +970,35 @@ function copied(saved: EndpointProfile) {
   emit("changed", saved);
 }
 
-/** Right-click on a profile in the list: rename it in place, copy it, or delete it. */
-const menu = ref<{ x: number; y: number; profile: EndpointProfile }>();
+/** A profile's menu in the list, by right-click or "⋯". */
+const menuItems = (p: EndpointProfile): MaybeEntry[] => [
+  { id: "edit", label: t("Edit"), icon: "settings", run: () => requestLeave(() => edit(p)) },
+  { id: "copy-name", label: t("Copy endpoint name"), icon: "clipboard", copy: p.name },
+  { id: "rename", label: t("Rename…"), icon: "edit", writes: true, run: () => startRename(p) },
+  {
+    id: "duplicate",
+    label: t("Duplicate as new profile"),
+    icon: "plus",
+    writes: true,
+    off: !!p.native_config && t("It uses the host's own sign-in, which cannot be duplicated."),
+    run: () => duplicate(p),
+  },
+  "-",
+  {
+    id: "delete",
+    label: t(p.native_config ? "Remove profile reference" : "Delete profile"),
+    icon: "trash",
+    danger: true,
+    writes: true,
+    off: !removable(p) && t("It comes with an official account; remove the account instead."),
+    run: () => askDelete(p),
+  },
+];
 const renamingId = ref<string>(),
   renameText = ref("");
 const renameInput = ref<HTMLInputElement[]>();
-function openMenu(event: MouseEvent, p: EndpointProfile) {
-  event.preventDefault();
-  if (busy.value) return;
-  menu.value = { x: event.clientX, y: event.clientY, profile: p };
-}
 const removable = (p: EndpointProfile) => !p.native_config?.source_id.startsWith("account:");
 function startRename(p: EndpointProfile) {
-  menu.value = undefined;
   renamingId.value = p.id;
   renameText.value = p.name;
   void nextTick(() => {
@@ -1017,7 +1033,6 @@ async function commitRename() {
   }
 }
 function askDelete(p: EndpointProfile) {
-  menu.value = undefined;
   deleteId.value = p.id;
 }
 
@@ -1084,12 +1099,12 @@ onBeforeUnmount(() => {
                 @blur="commitRename"
               />
             </div>
-            <div v-else :class="['profile-card-row', { paused: isPaused(p) }]">
+            <div v-else :class="['profile-card-row', { paused: isPaused(p) }]" data-menu-row>
               <button
                 :class="['profile-card', { selected: editing === p.id && formVisible }]"
                 :disabled="busy"
+                data-menu-focus
                 @click="requestLeave(() => edit(p))"
-                @contextmenu="openMenu($event, p)"
               >
                 <span :class="['provider-mark', p.provider]"><ProviderIcon :provider="p.provider" /></span>
                 <span
@@ -1109,6 +1124,13 @@ onBeforeUnmount(() => {
                 :title="t(isPaused(p) ? 'Enable endpoint' : 'Disable endpoint')"
                 :aria-label="t('Enable {profile}', { profile: p.name })"
                 @change="switchEnabled(p, $event.target as HTMLInputElement)"
+              />
+              <RowMore
+                class="profile-more"
+                :items="() => menuItems(p)"
+                :label="p.name"
+                :button-label="t('Actions for {profile}', { profile: p.name })"
+                :busy="busy"
               />
             </div>
           </template>
@@ -1841,26 +1863,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <ContextMenu
-      v-if="menu"
-      :x="menu.x"
-      :y="menu.y"
-      :label="t('Actions for {profile}', { profile: menu.profile.name })"
-      @close="menu = undefined"
-    >
-      <button role="menuitem" @click="startRename(menu!.profile)">
-        <Icon name="edit" :size="14" />{{ t("Rename") }}
-      </button>
-      <button v-if="!menu.profile.native_config" role="menuitem" @click="duplicate(menu!.profile)">
-        <Icon name="clipboard" :size="14" />{{ t("Duplicate as new profile") }}
-      </button>
-      <template v-if="removable(menu.profile)"
-        ><hr />
-        <button role="menuitem" class="danger" @click="askDelete(menu!.profile)">
-          {{ t(menu.profile.native_config ? "Remove profile reference" : "Delete profile") }}
-        </button></template
-      >
-    </ContextMenu>
     <ProfileCopyDialog
       v-if="copySource"
       :source="copySource"
@@ -1879,6 +1881,34 @@ onBeforeUnmount(() => {
 .profile-card-row .profile-card {
   flex: 1;
   min-width: 0;
+}
+.profile-more {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.profile-more:hover {
+  background: var(--fill-hover);
+  color: var(--ink);
+}
+@media (hover: hover) and (pointer: fine) {
+  [data-menu-row]:not(:hover, :focus-within, [data-menu-open]) > .profile-more {
+    opacity: 0;
+  }
+}
+@media (pointer: coarse) {
+  .profile-more {
+    width: 40px;
+    height: 40px;
+  }
 }
 .profile-card-row.paused .profile-card strong,
 .profile-card-row.paused .provider-mark {

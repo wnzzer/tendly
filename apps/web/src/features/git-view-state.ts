@@ -1,6 +1,7 @@
 import { reactive } from "vue";
+import type { TreeStatus } from "./worktree-cleanup";
 
-export type GitView = "changes" | "history" | "stashes";
+export type GitView = "changes" | "history" | "stashes" | "worktrees";
 /** `historyPath` narrows history to one file; `historyAll` shows every branch. */
 export interface GitViewState {
   message: string;
@@ -11,6 +12,9 @@ export interface GitViewState {
   historyPath?: string;
   commit?: string;
   stash?: string;
+  /** What the worktrees are narrowed to. */
+  treeQuery?: string;
+  treeStatus?: TreeStatus;
 }
 const views = reactive(new Map<string, GitViewState>());
 /** UI drafts must survive the layout projecting a split into tabs. */

@@ -13,6 +13,8 @@ export interface SessionActions {
   all(): Session[];
   open(session: Session): void;
   keepBusy(id: string): boolean;
+  /** What its archive and delete items wait for, if anything. */
+  state?(id: string): { archiveSupported: boolean; archiveBusy: boolean; deleteBusy: boolean };
   rename(id: string): void;
   archive(session: Session, archived: boolean): void;
   delete(session: Session): void;

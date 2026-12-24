@@ -7,33 +7,38 @@ import type {
   GitCleanupOutcome,
   GitOutcome,
   GitRef,
-  GitWorktree,
 } from "@tendly/protocol";
 import { ApiError, errorMessage, json, request, workspacePath } from "./api";
 import { claimPrune } from "./branch-prune";
 import { relativeTime } from "./git-model";
-import { SESSION_ACTIONS } from "./session-actions-context";
-import { useI18n } from "../i18n";
+import { copyText } from "./clipboard";
+import { vConfirmBar } from "./confirm-bar";
+import { gitViewState } from "./git-view-state";
 import { isComposingKey } from "./ime";
+import { isMenuKey, menuEntries, openAt } from "./git-menu";
+import { showToast } from "./toasts";
+import { WORKSPACE_GIT } from "./workspace-git";
+import GitMenu from "./GitMenu.vue";
+import Icon from "./Icon.vue";
+import { useI18n } from "../i18n";
 
 /** When each workspace was last pruned, shared across every menu instance so
  * the status bar, sidebar and Git pane throttle against one clock. */
 const prunedAt = new Map<string, number>();
 
 /**
- * The workspace directory's branch, and managing the repository's branches
- * and worktrees.
+ * The workspace directory's branch: switching it, and what is done to a branch.
  *
  * Shown wherever a workspace is named -- the status bar, the sidebar, the Git
  * pane -- as one control, so the three never disagree. Branches are grouped
  * by what can be done with them: the current one; recent ones a click
- * switches to; those a session's worktree holds, which open that session;
- * and those whose work is already on the base branch (merged, squashed or
- * rebased) or whose upstream is gone, which can be cleaned up. Right-click or
- * the row's "⋯" opens what else can be done to a branch (merge, rebase,
- * rename, delete) or a worktree (remove). A remote branch checks out as a
- * local branch that tracks it. A session on a branch of its own moves from
- * its own chip instead.
+ * switches to; and those whose work is already on the base branch (merged,
+ * squashed or rebased) or whose upstream is gone, which can be cleaned up.
+ * Everything else about a branch (merge, rebase, rename, delete) is in its
+ * row's menu, by right-click or "⋯". A remote branch checks out as a local
+ * branch that tracks it. Worktrees have a view of their own in the Git pane;
+ * here is only the way to it. A session on a branch of its own moves from its
+ * own chip instead.
  */
 type Repo = GitBranches;
 const props = defineProps<{ workspaceId: string; branch?: string | null; compact?: boolean }>();
@@ -47,18 +52,18 @@ const open = ref(false),
   filter = ref("");
 const repo = ref<Repo>();
 const anchor = ref<HTMLElement>(),
-  panel = ref<HTMLElement>();
+  panel = ref<HTMLElement>(),
+  search = ref<HTMLInputElement>();
 const place = ref<Record<string, string>>({});
-/** The row whose actions are showing, and what is being done to it. */
-const actions = ref<{ kind: "branch" | "worktree" | "remote"; key: string }>();
+/** The row whose menu is open, and what is being done to it. */
+const menu = ref<{ kind: "branch" | "remote" | "detached"; key: string; x: number; y: number }>();
 const renaming = ref(""),
   renameTo = ref("");
-const confirming = ref<{ kind: "delete" | "remove" | "remote"; key: string; force: boolean; reason?: string }>();
+const confirming = ref<{ kind: "delete" | "remote"; key: string; force: boolean }>();
 
-const sessionActions = inject(SESSION_ACTIONS, null);
+const workspaceGit = inject(WORKSPACE_GIT, null);
 const cleanup = ref<GitCleanup>();
-const searching = ref(false),
-  creating = ref(false),
+const creating = ref(false),
   showAll = ref(false),
   sweeping = ref(false);
 const sweepSkipped = ref<Array<{ name: string; reason?: string }>>([]);
@@ -82,11 +87,16 @@ const RECENT_LIMIT = 8;
 const recentShown = computed(() =>
   showAll.value || filter.value.trim() ? recent.value : recent.value.slice(0, RECENT_LIMIT),
 );
+/** Only while searching: a branch that is not in the lists because a worktree has it. */
 const held = computed(() =>
-  worktrees.value.filter(
-    tree => !(tree.branch && candidates.value.has(tree.branch)) && matches(tree.branch ?? tree.path),
-  ),
+  filter.value.trim()
+    ? worktrees.value
+        .filter(tree => !(tree.branch && candidates.value.has(tree.branch)) && matches(tree.branch ?? tree.path))
+        .slice(0, RECENT_LIMIT)
+    : [],
 );
+/** Those only lead to their worktree: there is no row here to rename them in. */
+const heldKeys = computed(() => new Set(held.value.map(tree => tree.branch)));
 const cleanable = computed(() => (cleanup.value?.branches ?? []).filter(entry => matches(entry.name)));
 /** What one press cleans up: only work found on the base, never a branch whose upstream is merely gone. */
 const merged = computed(() => (cleanup.value?.branches ?? []).filter(entry => entry.reason !== "gone"));
@@ -96,7 +106,6 @@ const groups = computed(() => {
   return [
     { key: "current", names: current && matches(current) ? [current] : [] },
     { key: "recent", names: recentShown.value },
-    { key: "held", names: held.value.map(tree => tree.path) },
     { key: "clean", names: cleanable.value.map(entry => entry.name) },
   ].filter(group => group.names.length);
 });
@@ -114,20 +123,14 @@ const REASONS: Record<GitCleanupCandidate["reason"], [label: string, how: string
   rebased: ["Merged", "The same changes are on {base}"],
   gone: ["Remote deleted · not merged", "Its upstream branch was deleted, and its changes were not found on {base}"],
 };
-/** The sessions that work in a worktree, most recently active first. */
-function sessionsIn(tree: GitWorktree) {
-  return (sessionActions?.all() ?? [])
-    .filter(
-      session =>
-        session.workspace_id === props.workspaceId && session.checkout_path === tree.path && !session.archived_at,
-    )
-    .sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
-}
-function openTree(tree: GitWorktree) {
-  const session = sessionsIn(tree)[0];
-  if (!session || !sessionActions) return;
+/** The worktrees, in the Git pane; `query` narrows them to one branch. */
+function openWorktrees(query = "") {
+  const view = gitViewState(props.workspaceId);
+  view.view = "worktrees";
+  view.treeQuery = query;
+  view.treeStatus = undefined;
   close();
-  sessionActions.open(session);
+  workspaceGit?.openGit(props.workspaceId);
 }
 /** `origin/feature/x` checks out as `feature/x`. */
 const localFor = (remote: string) => remote.slice(remote.indexOf("/") + 1);
@@ -136,9 +139,6 @@ const track = (entry?: GitRef) =>
   entry ? [entry.ahead ? `↑${entry.ahead}` : "", entry.behind ? `↓${entry.behind}` : ""].filter(Boolean).join(" ") : "";
 /** Git checks a branch out in one place at a time; one a worktree holds cannot come here. */
 const heldElsewhere = (name: string) => worktrees.value.some(tree => tree.branch === name);
-// Worktree paths are the host's own: `\`-separated on a Windows server.
-const shortPath = (path: string) => path.split(/[\\/]/).slice(-2).join("/");
-
 async function load() {
   void loadCleanup();
   try {
@@ -204,11 +204,12 @@ async function toggle() {
   error.value = "";
   resetRow();
   filter.value = "";
-  searching.value = false;
   creating.value = false;
   showAll.value = false;
   await nextTick();
   position();
+  // Typing narrows the list at once; on a phone it would only raise the keyboard.
+  if (!window.matchMedia("(pointer: coarse)").matches) search.value?.focus();
   void load();
   void prune();
   document.addEventListener("pointerdown", outside, true);
@@ -222,11 +223,11 @@ function anchorEscape(event: KeyboardEvent) {
 }
 function close() {
   open.value = false;
+  menu.value = undefined;
   resetRow();
   document.removeEventListener("pointerdown", outside, true);
 }
 function resetRow() {
-  actions.value = undefined;
   renaming.value = "";
   confirming.value = undefined;
   blocking.value = undefined;
@@ -234,20 +235,31 @@ function resetRow() {
   sweepSkipped.value = [];
   note.value = "";
 }
-/** Esc steps back one level: an open question or form first, then the menu. */
+/** Esc steps back one level: an open question or form first, then the search, then the menu. */
 function escape() {
-  if (actions.value || renaming.value || confirming.value || blocking.value || sweeping.value) resetRow();
+  if (renaming.value || confirming.value || blocking.value || sweeping.value) dismiss();
   else if (creating.value) creating.value = false;
-  else if (searching.value) {
-    searching.value = false;
-    filter.value = "";
-  } else close();
+  else if (filter.value) filter.value = "";
+  else {
+    close();
+    anchor.value?.focus();
+    return;
+  }
+  // The field the focus was in may have gone with its form.
+  void nextTick(() => {
+    if (!panel.value?.contains(document.activeElement)) search.value?.focus();
+  });
 }
-async function beginSearch() {
-  searching.value = !searching.value;
-  if (!searching.value) filter.value = "";
-  await nextTick();
-  panel.value?.querySelector<HTMLInputElement>(".ws-filter")?.focus();
+/** Closes the open question or form and hands the focus back to its row. */
+function dismiss() {
+  const key = renaming.value || confirming.value?.key;
+  resetRow();
+  void nextTick(() => {
+    const row = Array.from(panel.value?.querySelectorAll<HTMLElement>("[data-ref]") ?? []).find(
+      element => element.dataset.ref === key,
+    );
+    (row ?? search.value)?.focus();
+  });
 }
 async function beginCreate() {
   creating.value = true;
@@ -255,14 +267,16 @@ async function beginCreate() {
   panel.value?.querySelector<HTMLInputElement>(".ws-create input")?.focus();
 }
 function outside(event: Event) {
-  const target = event.target as Node;
+  const target = event.target as Element;
+  // A row's own menu is drawn outside the panel but belongs to it.
+  if (target.closest?.(".context-menu-backdrop")) return;
   if (!anchor.value?.contains(target) && !panel.value?.contains(target)) close();
 }
 /** Opens toward whichever side of the anchor has room: up from the status bar, down from the sidebar. */
 function position() {
   const box = anchor.value?.getBoundingClientRect();
   if (!box) return;
-  const width = Math.min(340, window.innerWidth - 16),
+  const width = Math.min(360, window.innerWidth - 16),
     left = Math.max(8, Math.min(box.left, window.innerWidth - width - 8));
   const below = window.innerHeight - box.bottom,
     above = box.top;
@@ -344,7 +358,6 @@ async function integrate(kind: "merge" | "rebase", rev: string) {
   busy.value = true;
   error.value = "";
   note.value = "";
-  actions.value = undefined;
   try {
     const outcome = await request<GitOutcome>(`${workspacePath(props.workspaceId)}/git/${kind}`, json("POST", { rev }));
     note.value = outcome.conflicts
@@ -358,13 +371,74 @@ async function integrate(kind: "merge" | "rebase", rev: string) {
     busy.value = false;
   }
 }
-function showActions(kind: "branch" | "worktree" | "remote", key: string) {
-  renaming.value = "";
-  confirming.value = undefined;
-  actions.value = actions.value?.key === key && actions.value.kind === kind ? undefined : { kind, key };
+function openMenu(event: MouseEvent | KeyboardEvent, kind: "branch" | "remote" | "detached", key: string) {
+  const row = (event.currentTarget as HTMLElement).closest(".ws-row")?.querySelector<HTMLElement>("[data-ref]");
+  const at = openAt(event, row);
+  if (!at) return;
+  resetRow();
+  menu.value = { ...at, kind, key };
+}
+const menuItems = computed(() => {
+  const target = menu.value,
+    current = repo.value?.current;
+  if (!target) return [];
+  const { kind, key } = target,
+    tree = kind === "detached" ? key : treeOf(key)?.path;
+  const isCurrent = kind === "branch" && key === current;
+  return menuEntries([
+    kind === "remote"
+      ? { label: t("Check out"), icon: "download", writes: true, run: () => checkoutRemote(key) }
+      : tree
+        ? { label: t("Show worktree"), icon: "folder", run: () => openWorktrees(key) }
+        : {
+            label: t("Switch to this branch"),
+            icon: "check",
+            writes: true,
+            off: isCurrent && t("Already on this branch"),
+            run: () => switchTo(key),
+          },
+    kind !== "detached" && { label: t("Copy branch name"), icon: "clipboard", run: () => copy(key) },
+    !!tree && { label: t("Copy path"), icon: "clipboard", run: () => copy(tree) },
+    ...(kind !== "detached" && current && !isCurrent
+      ? [
+          {
+            label: t("Merge into {branch}", { branch: current }),
+            icon: "git",
+            writes: true,
+            run: () => integrate("merge", key),
+          },
+          { label: t("Rebase onto this"), icon: "sync", writes: true, run: () => integrate("rebase", key) },
+        ]
+      : []),
+    kind === "branch" &&
+      !heldKeys.value.has(key) && { label: t("Rename…"), icon: "edit", writes: true, run: () => beginRename(key) },
+    "-",
+    kind === "branch" && {
+      label: t("Delete branch…"),
+      icon: "trash",
+      danger: true,
+      writes: true,
+      off: (isCurrent || !!tree) && t("A branch that is checked out cannot be deleted"),
+      run: () => (confirming.value = { kind: "delete", key, force: false }),
+    },
+    kind === "remote" && {
+      label: t("Delete from remote…"),
+      icon: "trash",
+      danger: true,
+      writes: true,
+      run: () => (confirming.value = { kind: "remote", key, force: false }),
+    },
+  ]);
+});
+async function copy(text: string) {
+  try {
+    await copyText(text);
+    showToast(t("Copied"));
+  } catch {
+    showToast(t("Could not copy to the clipboard in this browser."), { tone: "error" });
+  }
 }
 function beginRename(name: string) {
-  actions.value = undefined;
   renaming.value = name;
   renameTo.value = name;
 }
@@ -372,7 +446,7 @@ async function rename() {
   const from = renaming.value,
     to = renameTo.value.trim();
   if (!to || to === from) {
-    renaming.value = "";
+    dismiss();
     return;
   }
   await run(
@@ -382,9 +456,8 @@ async function rename() {
     },
   );
 }
-/** Deleting and removing ask first; if Git refuses for a reason force would
- * override -- unmerged commits, uncommitted files -- that reason is shown
- * and the second press is the forced one. */
+/** Deleting asks first; if Git refuses because the commits are merged nowhere
+ * else, that is said and the second press is the forced one. */
 async function confirm() {
   const target = confirming.value;
   if (!target) return;
@@ -406,17 +479,16 @@ async function confirm() {
     }
     return;
   }
-  const url = target.kind === "delete" ? "git/branches/delete" : "git/worktrees/remove";
-  const body =
-    target.kind === "delete" ? { branch: target.key, force: target.force } : { path: target.key, force: target.force };
   try {
-    repo.value = await request<Repo>(`${workspacePath(props.workspaceId)}/${url}`, json("POST", body));
+    repo.value = await request<Repo>(
+      `${workspacePath(props.workspaceId)}/git/branches/delete`,
+      json("POST", { branch: target.key, force: target.force }),
+    );
     resetRow();
     emit("changed");
   } catch (cause) {
     const reason = errorMessage(cause);
-    if (!target.force && /not fully merged|contains modified or untracked|is dirty|untracked files/i.test(reason))
-      confirming.value = { ...target, force: true, reason };
+    if (!target.force && /not fully merged/i.test(reason)) confirming.value = { ...target, force: true };
     else error.value = reason;
   } finally {
     busy.value = false;
@@ -431,20 +503,12 @@ onBeforeUnmount(close);
     type="button"
     :class="['ws-branch', { compact }]"
     :aria-expanded="open"
-    :title="t('Branch of the workspace directory · click to switch')"
+    :title="`${branch || t('Detached HEAD')} · ${t('Branch of the workspace directory · click to switch')}`"
     @click.stop="toggle"
     @keydown.esc="anchorEscape"
     @contextmenu.prevent.stop="open || toggle()"
   >
-    <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true">
-      <path
-        d="M5 3v7M5 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0-7a2 2 0 1 0 0-.01M11 5a2 2 0 1 0 0-.01M11 7c0 2-2 3-6 3"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.5"
-        stroke-linecap="round"
-      />
-    </svg>
+    <Icon name="branch" :size="compact ? 12 : 14" />
     <span>{{ branch || t("Detached HEAD") }}</span>
   </button>
   <Teleport to="body">
@@ -457,47 +521,22 @@ onBeforeUnmount(close);
       :aria-label="t('Switch the workspace branch')"
       @keydown.esc.stop="isComposingKey($event) || escape()"
     >
-      <header class="ws-head">
-        <span>{{ t("Workspace directory branch") }}</span>
-        <span
-          class="ws-tip"
-          tabindex="0"
-          role="note"
-          :title="
-            t(
-              'Switches the directory every session here shares. A session in its own worktree is not affected. Right-click a branch or worktree for more.',
-            )
-          "
-          :aria-label="
-            t(
-              'Switches the directory every session here shares. A session in its own worktree is not affected. Right-click a branch or worktree for more.',
-            )
-          "
-          >?</span
-        >
-        <button
-          type="button"
-          class="ws-icon"
-          :aria-pressed="searching"
-          :aria-label="t('Filter branches')"
-          :title="t('Filter branches')"
-          @click="beginSearch"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5" />
-            <path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          </svg>
-        </button>
+      <header
+        class="ws-head"
+        :title="t('Switches the directory every session here shares. A session in its own worktree is not affected.')"
+      >
+        {{ t("Workspace directory branch") }}
       </header>
-      <input
-        v-if="searching"
-        v-model="filter"
-        class="ws-filter"
-        :placeholder="t('Filter branches')"
-        :aria-label="t('Filter branches')"
-        spellcheck="false"
-        autocomplete="off"
-      />
+      <label class="ws-search"
+        ><Icon name="search" :size="14" /><input
+          ref="search"
+          v-model="filter"
+          class="ws-filter"
+          :placeholder="t('Filter branches')"
+          :aria-label="t('Filter branches')"
+          spellcheck="false"
+          autocomplete="off"
+      /></label>
       <p v-if="error" class="ws-branch-error" role="alert">{{ error }}</p>
       <div v-else-if="note" class="ws-branch-ok" role="status">
         {{ note }}
@@ -507,29 +546,25 @@ onBeforeUnmount(close);
           </li>
         </ul>
       </div>
-      <div v-if="blocking" class="ws-confirm ws-blocking" role="alertdialog">
+      <div v-if="blocking" v-confirm-bar class="ws-confirm ws-blocking" role="alertdialog">
         <p>
           {{ t("Switching to {branch} changes the files under these running sessions:", { branch: blocking.branch }) }}
         </p>
         <ul>
-          <li v-for="(title, index) in blocking.titles" :key="index">{{ title }}</li>
+          <li v-for="(title, index) in blocking.titles" :key="index" :title="title">{{ title }}</li>
         </ul>
         <p class="ws-branch-note">
           {{ t("End them and switch, or move a session to its own branch from its branch chip.") }}
         </p>
         <div>
-          <button
+          <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
+            {{ t("Cancel") }}</button><button
             type="button"
             class="ws-btn danger solid"
             :disabled="busy"
             @click="switchTo(blocking.branch, blocking.create, true, blocking.start)"
           >
-            {{ t("End them and switch") }}</button><button
-            type="button"
-            class="ws-btn quiet"
-            @click="blocking = undefined"
-          >
-            {{ t("Cancel") }}
+            {{ t("End them and switch") }}
           </button>
         </div>
       </div>
@@ -553,13 +588,10 @@ onBeforeUnmount(close);
               {{ t("Clean up merged") }}
             </button>
           </div>
-          <div v-else-if="group.key === 'held'" class="ws-group-head">
-            <span>{{ t("In their own directory") }} · {{ held.length }}</span>
-          </div>
           <div v-else-if="group.key === 'recent'" class="ws-group-head">
             <span>{{ t("Recent") }}</span>
           </div>
-          <div v-if="group.key === 'clean' && sweeping" class="ws-confirm" role="alertdialog">
+          <div v-if="group.key === 'clean' && sweeping" v-confirm-bar class="ws-confirm" role="alertdialog">
             <p>
               {{
                 t(
@@ -575,119 +607,22 @@ onBeforeUnmount(close);
               >
             </p>
             <div>
-              <button type="button" class="ws-btn danger solid" :disabled="busy" @click="sweep">
-                {{ t("Clean up") }}</button><button type="button" class="ws-btn quiet" @click="sweeping = false">
-                {{ t("Cancel") }}
+              <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="sweeping = false">
+                {{ t("Cancel") }}</button><button
+                type="button"
+                class="ws-btn danger solid"
+                :disabled="busy"
+                @click="sweep"
+              >
+                {{ t("Clean up") }}
               </button>
             </div>
           </div>
-          <template v-if="group.key === 'held'">
-            <div
-              v-for="tree in held"
-              :key="tree.path"
-              class="ws-row"
-              @contextmenu.prevent="showActions('worktree', tree.path)"
-            >
-              <form v-if="tree.branch && renaming === tree.branch" class="ws-rename" @submit.prevent="rename">
-                <input
-                  v-model="renameTo"
-                  :aria-label="t('New name for {branch}', { branch: tree.branch })"
-                  maxlength="200"
-                  spellcheck="false"
-                  autocomplete="off"
-                  @vue:mounted="
-                    ({ el }: { el: HTMLInputElement }) => {
-                      el.focus();
-                      el.select();
-                    }
-                  "
-                /><button type="submit" class="ws-btn primary" :disabled="busy">{{ t("Rename") }}</button
-                ><button type="button" class="ws-btn quiet" @click="renaming = ''">{{ t("Cancel") }}</button>
-              </form>
-              <template v-else>
-                <button
-                  type="button"
-                  class="ws-row-main"
-                  :disabled="!sessionsIn(tree).length"
-                  :title="
-                    sessionsIn(tree).length ? t('Open {session}', { session: sessionsIn(tree)[0].title }) : tree.path
-                  "
-                  @click="openTree(tree)"
-                >
-                  <span><i class="ws-glyph" aria-hidden="true">⎇</i>{{ tree.branch || t("Detached HEAD") }}</span>
-                  <small v-if="sessionsIn(tree).length" class="ws-session"
-                    >{{ sessionsIn(tree)[0].title
-                    }}<template v-if="sessionsIn(tree).length > 1"> +{{ sessionsIn(tree).length - 1 }}</template>
-                    →</small
-                  >
-                  <small v-else class="ws-path">{{ shortPath(tree.path) }}</small>
-                </button>
-                <button
-                  type="button"
-                  class="ws-more"
-                  :aria-label="t('More actions for {name}', { name: tree.branch || tree.path })"
-                  :aria-expanded="actions?.kind === 'worktree' && actions.key === tree.path"
-                  @click="showActions('worktree', tree.path)"
-                >
-                  ⋯
-                </button>
-              </template>
-              <div v-if="actions?.kind === 'worktree' && actions.key === tree.path" class="ws-actions" role="menu">
-                <button
-                  v-if="tree.branch"
-                  type="button"
-                  role="menuitem"
-                  class="ws-btn"
-                  @click="beginRename(tree.branch!)"
-                >
-                  {{ t("Rename branch…") }}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="ws-btn danger"
-                  @click="
-                    actions = undefined;
-                    confirming = { kind: 'remove', key: tree.path, force: false };
-                  "
-                >
-                  {{ t("Remove worktree…") }}
-                </button>
-              </div>
-              <div
-                v-if="confirming?.kind === 'remove' && confirming.key === tree.path"
-                class="ws-confirm"
-                role="alertdialog"
-              >
-                <p>
-                  {{
-                    confirming.force
-                      ? t("This worktree has uncommitted changes. Removing it anyway deletes them.")
-                      : t(
-                          "Remove this worktree? Its directory is deleted; the branch stays. Stopped sessions in it move back to the workspace directory.",
-                        )
-                  }}
-                </p>
-                <div>
-                  <button type="button" class="ws-btn danger solid" :disabled="busy" @click="confirm">
-                    {{ t(confirming.force ? "Remove anyway" : "Remove") }}</button><button
-                    type="button"
-                    class="ws-btn quiet"
-                    @click="confirming = undefined"
-                  >
-                    {{ t("Cancel") }}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </template>
           <div
             v-for="name in group.names"
-            v-else
             :key="name"
-            class="ws-row"
-            :class="{ current: name === repo.current }"
-            @contextmenu.prevent="showActions('branch', name)"
+            :class="['ws-row', { current: name === repo.current, 'has-menu': menu?.key === name }]"
+            @contextmenu="openMenu($event, 'branch', name)"
           >
             <form v-if="renaming === name" class="ws-rename" @submit.prevent="rename">
               <input
@@ -703,23 +638,25 @@ onBeforeUnmount(close);
                   }
                 "
               /><button type="submit" class="ws-btn primary" :disabled="busy">{{ t("Rename") }}</button
-              ><button type="button" class="ws-btn quiet" @click="renaming = ''">{{ t("Cancel") }}</button>
+              ><button type="button" class="ws-btn quiet" @click="dismiss">{{ t("Cancel") }}</button>
             </form>
             <template v-else>
               <button
                 type="button"
                 class="ws-row-main"
-                :disabled="busy || !!treeOf(name)"
+                :data-ref="name"
+                :aria-current="name === repo.current || undefined"
                 :title="
                   treeOf(name)
-                    ? t('Checked out in another worktree')
+                    ? `${name} · ${t('Checked out in another worktree')}`
                     : name === repo.current
-                      ? t('Current')
+                      ? `${name} · ${t('Current')}`
                       : t('Switch this checkout to {branch}', { branch: name })
                 "
-                @click="switchTo(name)"
+                @click="treeOf(name) ? openWorktrees(name) : switchTo(name)"
+                @keydown="isMenuKey($event) && openMenu($event, 'branch', name)"
               >
-                <span><i v-if="treeOf(name)" class="ws-glyph" aria-hidden="true">⎇</i>{{ name }}</span>
+                <Icon :name="name === repo.current ? 'check' : 'branch'" :size="14" /><span>{{ name }}</span>
                 <small
                   v-if="candidates.get(name)"
                   :class="['ws-reason', candidates.get(name)!.reason]"
@@ -737,55 +674,21 @@ onBeforeUnmount(close);
                 type="button"
                 class="ws-more"
                 :aria-label="t('More actions for {name}', { name })"
-                :aria-expanded="actions?.kind === 'branch' && actions.key === name"
-                @click="showActions('branch', name)"
+                :title="t('More actions')"
+                aria-haspopup="menu"
+                :aria-expanded="menu?.key === name"
+                @click="openMenu($event, 'branch', name)"
               >
-                ⋯
+                <Icon name="more" :size="16" />
               </button>
             </template>
-            <div v-if="actions?.kind === 'branch' && actions.key === name" class="ws-actions" role="menu">
-              <button
-                v-if="repo.current && name !== repo.current"
-                type="button"
-                role="menuitem"
-                class="ws-btn"
-                :disabled="busy"
-                @click="integrate('merge', name)"
-              >
-                {{ t("Merge into {branch}", { branch: repo.current }) }}
-              </button>
-              <button
-                v-if="repo.current && name !== repo.current"
-                type="button"
-                role="menuitem"
-                class="ws-btn"
-                :disabled="busy"
-                @click="integrate('rebase', name)"
-              >
-                {{ t("Rebase onto this") }}
-              </button>
-              <button type="button" role="menuitem" class="ws-btn" @click="beginRename(name)">
-                {{ t("Rename…") }}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="ws-btn danger"
-                :disabled="name === repo.current || !!treeOf(name)"
-                :title="
-                  name === repo.current || treeOf(name)
-                    ? t('A branch that is checked out cannot be deleted')
-                    : undefined
-                "
-                @click="
-                  actions = undefined;
-                  confirming = { kind: 'delete', key: name, force: false };
-                "
-              >
-                {{ t("Delete branch…") }}
-              </button>
-            </div>
-            <div v-if="confirming?.kind === 'delete' && confirming.key === name" class="ws-confirm" role="alertdialog">
+            <div
+              v-if="confirming?.kind === 'delete' && confirming.key === name"
+              :key="String(confirming.force)"
+              v-confirm-bar
+              class="ws-confirm"
+              role="alertdialog"
+            >
               <p>
                 {{
                   confirming.force
@@ -796,13 +699,14 @@ onBeforeUnmount(close);
                 }}
               </p>
               <div>
-                <button type="button" class="ws-btn danger solid" :disabled="busy" @click="confirm">
-                  {{ t(confirming.force ? "Delete anyway" : "Delete") }}</button><button
+                <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
+                  {{ t("Cancel") }}</button><button
                   type="button"
-                  class="ws-btn quiet"
-                  @click="confirming = undefined"
+                  class="ws-btn danger solid"
+                  :disabled="busy"
+                  @click="confirm"
                 >
-                  {{ t("Cancel") }}
+                  {{ t(confirming.force ? "Delete anyway" : "Delete") }}
                 </button>
               </div>
             </div>
@@ -816,78 +720,86 @@ onBeforeUnmount(close);
             {{ t("Show all {count}", { count: recent.length }) }}
           </button>
         </template>
-        <section v-if="repo.remote?.length" class="ws-trees ws-remotes">
+        <template v-if="held.length">
+          <div class="ws-group-head">
+            <span>{{ t("In a worktree") }}</span>
+          </div>
+          <div
+            v-for="tree in held"
+            :key="tree.path"
+            :class="['ws-row', { 'has-menu': menu?.key === (tree.branch || tree.path) }]"
+            @contextmenu="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)"
+          >
+            <button
+              type="button"
+              class="ws-row-main"
+              :data-ref="tree.branch || tree.path"
+              @keydown="
+                isMenuKey($event) && openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)
+              "
+              :title="`${tree.branch || t('Detached HEAD')} · ${tree.path}`"
+              @click="openWorktrees(tree.branch || tree.path)"
+            >
+              <Icon name="folder" :size="14" /><span>{{ tree.branch || t("Detached HEAD") }}</span
+              ><small>{{ t("Show worktree") }}</small>
+            </button>
+            <button
+              type="button"
+              class="ws-more"
+              :aria-label="t('More actions for {name}', { name: tree.branch || tree.path })"
+              :title="t('More actions')"
+              aria-haspopup="menu"
+              @click="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)"
+            >
+              <Icon name="more" :size="16" />
+            </button>
+          </div>
+        </template>
+        <section v-if="repo.remote?.length" class="ws-remotes">
           <button
             type="button"
             class="ws-section-toggle"
             :aria-expanded="showRemotes || !!filter.trim()"
             @click="showRemotes = !showRemotes"
           >
-            <span :class="{ open: showRemotes || !!filter.trim() }">›</span>{{ t("Remote branches") }}
+            <Icon name="chevron" :size="14" :class="{ open: showRemotes || !!filter.trim() }" />{{
+              t("Remote branches")
+            }}
             <small>{{ repo.remote.length }}</small>
           </button>
           <template v-if="showRemotes || filter.trim()">
             <div
               v-for="entry in remotes"
               :key="entry.name"
-              class="ws-row"
-              @contextmenu.prevent="showActions('remote', entry.name)"
+              :class="['ws-row', { 'has-menu': menu?.key === entry.name }]"
+              @contextmenu="openMenu($event, 'remote', entry.name)"
             >
               <button
                 type="button"
                 class="ws-row-main"
+                :data-ref="entry.name"
                 :disabled="busy"
                 :title="t('Check out {branch} as a local branch that tracks it', { branch: entry.name })"
                 @click="checkoutRemote(entry.name)"
+                @keydown="isMenuKey($event) && openMenu($event, 'remote', entry.name)"
               >
-                <span>{{ entry.name }}</span><small v-if="repo.branches.includes(localFor(entry.name))">{{
-                  t("Local")
-                }}</small>
+                <Icon name="globe" :size="14" /><span>{{ entry.name }}</span
+                ><small v-if="repo.branches.includes(localFor(entry.name))">{{ t("Local") }}</small>
               </button>
               <button
                 type="button"
                 class="ws-more"
                 :aria-label="t('More actions for {name}', { name: entry.name })"
-                :aria-expanded="actions?.kind === 'remote' && actions.key === entry.name"
-                @click="showActions('remote', entry.name)"
+                :title="t('More actions')"
+                aria-haspopup="menu"
+                :aria-expanded="menu?.key === entry.name"
+                @click="openMenu($event, 'remote', entry.name)"
               >
-                ⋯
+                <Icon name="more" :size="16" />
               </button>
-              <div v-if="actions?.kind === 'remote' && actions.key === entry.name" class="ws-actions" role="menu">
-                <button
-                  v-if="repo.current"
-                  type="button"
-                  role="menuitem"
-                  class="ws-btn"
-                  :disabled="busy"
-                  @click="integrate('merge', entry.name)"
-                >
-                  {{ t("Merge into {branch}", { branch: repo.current }) }}
-                </button>
-                <button
-                  v-if="repo.current"
-                  type="button"
-                  role="menuitem"
-                  class="ws-btn"
-                  :disabled="busy"
-                  @click="integrate('rebase', entry.name)"
-                >
-                  {{ t("Rebase onto this") }}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="ws-btn danger"
-                  @click="
-                    actions = undefined;
-                    confirming = { kind: 'remote', key: entry.name, force: false };
-                  "
-                >
-                  {{ t("Delete from remote…") }}
-                </button>
-              </div>
               <div
                 v-if="confirming?.kind === 'remote' && confirming.key === entry.name"
+                v-confirm-bar
                 class="ws-confirm"
                 role="alertdialog"
               >
@@ -900,45 +812,70 @@ onBeforeUnmount(close);
                   }}
                 </p>
                 <div>
-                  <button type="button" class="ws-btn danger solid" :disabled="busy" @click="confirm">
-                    {{ t("Delete") }}</button><button
+                  <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
+                    {{ t("Cancel") }}</button><button
                     type="button"
-                    class="ws-btn quiet"
-                    @click="confirming = undefined"
+                    class="ws-btn danger solid"
+                    :disabled="busy"
+                    @click="confirm"
                   >
-                    {{ t("Cancel") }}
+                    {{ t("Delete") }}
                   </button>
                 </div>
               </div>
             </div>
           </template>
         </section>
-        <form v-if="creating" class="ws-create" @submit.prevent="switchTo(created, true)">
-          <input
-            v-model="created"
-            :placeholder="t('New branch name')"
-            maxlength="200"
-            spellcheck="false"
-            autocomplete="off"
-            :aria-label="t('New branch name')"
-          /><button type="submit" class="ws-btn primary" :disabled="busy || !created.trim()">{{ t("Create") }}</button>
-        </form>
-        <button v-else type="button" class="ws-section-toggle ws-new" @click="beginCreate">
-          <span>＋</span>{{ t("New branch…") }}
-        </button>
+        <footer class="ws-foot">
+          <button v-if="workspaceGit" type="button" class="ws-section-toggle ws-worktrees" @click="openWorktrees()">
+            <Icon name="folder" :size="14" /><span>{{ t("Worktrees") }}</span
+            ><small>{{ worktrees.length }}</small
+            ><Icon name="chevron" :size="14" />
+          </button>
+          <form v-if="creating" class="ws-create" @submit.prevent="switchTo(created, true)">
+            <input
+              v-model="created"
+              :placeholder="t('New branch name')"
+              maxlength="200"
+              spellcheck="false"
+              autocomplete="off"
+              :aria-label="t('New branch name')"
+            /><button type="submit" class="ws-btn primary" :disabled="busy || !created.trim()">
+              {{ t("Create") }}
+            </button>
+          </form>
+          <button v-else type="button" class="ws-section-toggle ws-new" @click="beginCreate">
+            <Icon name="plus" :size="14" />{{ t("New branch…") }}
+          </button>
+        </footer>
       </template>
     </div>
   </Teleport>
+  <GitMenu
+    v-if="menu && repo"
+    :x="menu.x"
+    :y="menu.y"
+    :label="menu.key"
+    :items="menuItems"
+    :busy="busy"
+    @close="menu = undefined"
+  />
 </template>
 
+<style>
+/* A row's menu opens over the panel it belongs to. */
+body:has(> .ws-branch-panel) > .context-menu-backdrop {
+  z-index: 1201;
+}
+</style>
 <style scoped>
 .ws-branch {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
-  max-width: 160px;
-  padding: 1px 6px;
+  max-width: 200px;
+  padding: 2px 6px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: none;
@@ -958,6 +895,8 @@ onBeforeUnmount(close);
 }
 /* In the sidebar a branch is a label on a pale ground, not a bordered pill. */
 .ws-branch.compact {
+  gap: 4px;
+  padding: 1px 6px;
   font-size: var(--text-xs);
   color: var(--muted);
   background: var(--fill);
@@ -969,7 +908,7 @@ onBeforeUnmount(close);
   position: fixed;
   z-index: 1200;
   overflow-y: auto;
-  padding: 5px;
+  padding: 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
@@ -981,60 +920,61 @@ onBeforeUnmount(close);
   text-align: left;
 }
 .ws-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 6px 4px 10px;
+  padding: 6px 8px 8px;
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--ink-soft);
 }
-.ws-head > span:first-child {
-  flex: 1;
-}
-.ws-tip {
-  display: inline-grid;
-  place-items: center;
-  width: 15px;
-  height: 15px;
-  margin-right: 4px;
+.ws-search {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  margin: 0 2px 6px;
+  padding: 0 8px;
   border: 1px solid var(--line);
-  border-radius: 50%;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--muted);
-  cursor: help;
-}
-.ws-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 0;
   border-radius: var(--radius-sm);
-  background: none;
+  background: var(--surface);
   color: var(--muted);
-  cursor: pointer;
 }
-.ws-icon:hover,
-.ws-icon[aria-pressed="true"] {
-  background: var(--fill);
+.ws-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.ws-filter {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: none;
   color: var(--ink);
+  font: inherit;
 }
 .ws-branch-panel > p {
-  margin: 0 10px 6px;
+  margin: 0 8px 6px;
   font-size: var(--text-xs);
   line-height: 1.6;
   color: var(--muted);
 }
-.ws-branch-panel .ws-branch-ok {
-  margin: 0 3px 6px;
+.ws-branch-panel .ws-branch-ok,
+.ws-branch-panel .ws-branch-error {
+  margin: 0 2px 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
   font-size: var(--text-xs);
   line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.ws-branch-panel .ws-branch-ok {
   color: var(--ok-ink);
   background: var(--ok-soft);
-  border-radius: var(--radius-sm);
-  padding: 6px 8px;
+}
+.ws-branch-panel .ws-branch-error {
+  color: var(--danger-ink);
+  background: var(--danger-soft);
 }
 .ws-branch-ok ul {
   margin: 4px 0 0;
@@ -1046,132 +986,25 @@ onBeforeUnmount(close);
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 26px;
-  margin-top: 6px;
-  padding: 0 4px 0 10px;
+  min-height: 28px;
+  margin-top: 8px;
+  padding: 0 4px 0 8px;
   font-size: var(--text-xs);
   color: var(--muted);
 }
 .ws-sweep {
-  height: 22px;
-  padding: 0 8px;
   color: var(--accent-ink);
 }
-.ws-glyph {
-  margin-right: 5px;
-  font-style: normal;
-  color: var(--muted);
-}
-.ws-meta {
-  display: inline-flex;
-  gap: 6px;
-}
-.ws-meta b {
-  font-weight: 400;
-}
-.ws-session {
-  max-width: 45%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--accent-ink) !important;
-}
-.ws-path {
-  font-family: var(--mono) !important;
-}
-.ws-reason.merged,
-.ws-reason.squashed,
-.ws-reason.rebased {
-  color: var(--ok-ink) !important;
-}
-.ws-reason.gone {
-  color: var(--warn-ink) !important;
-}
-.ws-row.current .ws-row-main span::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-right: 7px;
-  border-radius: 50%;
-  background: currentColor;
-  vertical-align: middle;
-}
-.ws-new {
-  margin-top: 5px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-  border-radius: 0 0 var(--radius-md) var(--radius-md);
-}
-.ws-new > span {
-  color: var(--muted);
-}
-.ws-show-all {
-  padding-left: 20px;
-}
-.ws-filter {
-  display: block;
-  width: calc(100% - 6px);
-  height: 30px;
-  margin: 0 3px 5px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
-  font-size: var(--text-xs);
-}
-.ws-track {
-  color: var(--accent-ink) !important;
-  font-family: var(--mono) !important;
-}
-.ws-section-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  margin: 2px 0;
-  padding: 6px 10px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: none;
-  font-size: var(--text-xs);
-  color: var(--muted);
-  cursor: pointer;
-  text-align: left;
-}
-.ws-section-toggle:hover {
-  background: var(--fill);
-  color: var(--ink);
-}
-.ws-section-toggle > span {
-  display: inline-block;
-  width: 10px;
-  transition: transform var(--duration-fast);
-}
-.ws-section-toggle > span.open {
-  transform: rotate(90deg);
-}
-.ws-section-toggle small {
-  color: var(--faint);
-}
-.ws-branch-panel .ws-branch-error {
-  color: var(--danger-ink);
-  background: var(--danger-soft);
-  border-radius: var(--radius-sm);
-  padding: 6px 8px;
-}
 .ws-row {
+  -webkit-user-select: none;
+  user-select: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
 }
-.ws-row + .ws-row {
-  margin-top: 1px;
-}
-.ws-row:hover {
+.ws-row:hover,
+.ws-row.has-menu {
   background: var(--fill);
 }
 .ws-row.current {
@@ -1182,70 +1015,141 @@ onBeforeUnmount(close);
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  min-height: 36px;
-  padding: 8px 10px;
+  min-height: 34px;
+  padding: 0 8px;
   border: 0;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   background: none;
   cursor: pointer;
   text-align: left;
   font: inherit;
-  font-size: var(--text-sm);
   color: var(--ink-soft);
 }
-.ws-row-main span {
+.ws-row-main > svg {
+  color: var(--faint);
+}
+.ws-row-main > span {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .ws-row.current .ws-row-main {
-  color: var(--accent-ink);
+  color: var(--ink);
   font-weight: 600;
   cursor: default;
 }
-.ws-row-main:disabled {
-  cursor: not-allowed;
+.ws-row.current .ws-row-main > svg {
+  color: var(--accent-ink);
 }
-.ws-row:not(.current) .ws-row-main:disabled span {
-  color: var(--muted);
+.ws-row-main:focus-visible,
+.ws-more:focus-visible,
+.ws-section-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 .ws-row-main small {
-  flex-shrink: 0;
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-xs);
   font-weight: 400;
   color: var(--muted);
 }
+.ws-meta {
+  display: inline-flex;
+  gap: 6px;
+}
+.ws-meta b {
+  font-weight: 400;
+}
+.ws-row-main .ws-track {
+  color: var(--accent-ink);
+  font-family: var(--mono);
+}
+.ws-row-main .ws-reason:not(.gone) {
+  color: var(--ok-ink);
+}
+.ws-row-main .ws-reason.gone {
+  color: var(--warn-ink);
+}
 .ws-more {
-  flex-shrink: 0;
-  width: 26px;
-  height: 26px;
-  margin-right: 2px;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 3px;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
   background: none;
   color: var(--muted);
-  font-size: var(--text-base);
-  line-height: 1;
   cursor: pointer;
   opacity: 0;
 }
 .ws-row:hover .ws-more,
-.ws-more:focus-visible,
-.ws-more[aria-expanded="true"] {
+.ws-row:focus-within .ws-more,
+.ws-row.has-menu .ws-more {
   opacity: 1;
 }
 .ws-more:hover {
   background: var(--fill-hover);
   color: var(--ink);
 }
-.ws-actions {
-  flex-basis: 100%;
+.ws-section-toggle {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 2px 8px 8px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  font-size: var(--text-sm);
+  color: var(--ink-soft);
+  cursor: pointer;
+  text-align: left;
+}
+.ws-section-toggle:hover {
+  background: var(--fill);
+  color: var(--ink);
+}
+.ws-section-toggle > svg {
+  color: var(--muted);
+  transition: transform var(--duration-fast);
+}
+.ws-section-toggle > svg.open {
+  transform: rotate(90deg);
+}
+.ws-section-toggle small {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.ws-show-all {
+  padding-left: 30px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.ws-remotes {
+  margin-top: 8px;
+}
+.ws-foot {
+  position: sticky;
+  z-index: 1;
+  bottom: -6px;
+  margin: 8px -6px -6px;
+  padding: 6px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.ws-worktrees > span {
+  flex: 1;
 }
 /* One set of buttons for the whole menu: neutral by default, filled only to
    commit a form, red only for what destroys something. */
@@ -1269,21 +1173,13 @@ onBeforeUnmount(close);
   cursor: not-allowed;
 }
 .ws-btn.primary {
-  background: var(--teal);
-  border-color: var(--teal);
+  background: var(--accent);
+  border-color: var(--accent);
   color: var(--on-accent);
 }
 .ws-btn.primary:hover:not(:disabled) {
-  background: var(--teal-deep);
+  background: var(--accent-hover);
   color: var(--on-accent);
-}
-.ws-btn.danger {
-  color: var(--danger-ink);
-}
-.ws-btn.danger:hover:not(:disabled) {
-  background: var(--danger-soft);
-  border-color: var(--danger-line);
-  color: var(--danger-ink);
 }
 .ws-btn.danger.solid {
   background: var(--danger);
@@ -1301,12 +1197,15 @@ onBeforeUnmount(close);
 .ws-btn.quiet:hover:not(:disabled) {
   background: var(--fill);
 }
+.ws-btn.ws-sweep {
+  color: var(--accent-ink);
+}
 .ws-confirm {
   flex-basis: 100%;
-  margin: 2px 6px 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--danger-line);
-  border-radius: var(--radius-md);
+  min-width: 0;
+  margin: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
   background: var(--danger-soft);
 }
 .ws-confirm p {
@@ -1314,9 +1213,11 @@ onBeforeUnmount(close);
   font-size: var(--text-xs);
   line-height: 1.5;
   color: var(--danger-ink);
+  overflow-wrap: anywhere;
 }
 .ws-confirm div {
   display: flex;
+  justify-content: flex-end;
   gap: 6px;
 }
 .ws-blocking {
@@ -1336,49 +1237,42 @@ onBeforeUnmount(close);
 .ws-blocking .ws-branch-note {
   color: var(--ink-soft);
 }
-.ws-rename {
-  flex: 1;
+.ws-rename,
+.ws-create {
   display: flex;
+  flex: 1;
   gap: 6px;
-  padding: 4px;
+  min-width: 0;
+  padding: 3px;
 }
 .ws-rename input,
 .ws-create input {
   flex: 1;
   min-width: 0;
-  height: 30px;
+  height: 28px;
   padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   font: inherit;
-  font-size: var(--text-xs);
   background: var(--surface);
   color: var(--ink);
 }
-.ws-create {
-  display: flex;
-  gap: 6px;
-  margin: 5px 3px 3px;
-  padding-top: 6px;
-  border-top: 1px solid var(--line);
-}
-.ws-trees {
-  margin-top: 5px;
-  padding-top: 5px;
-  border-top: 1px solid var(--line);
-}
-.ws-trees header {
-  font-size: var(--text-xs);
-  color: var(--muted);
-  margin: 4px 10px;
-}
 @media (pointer: coarse) {
+  .ws-search {
+    height: 44px;
+  }
+  .ws-filter,
+  .ws-rename input,
+  .ws-create input {
+    font-size: var(--input-text);
+  }
   .ws-more {
     opacity: 1;
-    width: 36px;
-    height: 36px;
+    width: 40px;
+    height: 40px;
   }
-  .ws-row-main {
+  .ws-row-main,
+  .ws-section-toggle {
     min-height: 44px;
   }
   .ws-create input,

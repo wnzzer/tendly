@@ -35,6 +35,7 @@ import {
   swapDefault,
   swapDestinations,
   requirementCancellable,
+  requirementRowActions,
   ticketNote,
   waitingText,
   ticketStatus,
@@ -1179,4 +1180,14 @@ test("a finished requirement is one line that opens its tickets in place, a page
   assert.match(pane, /@click="finishedLimit \+= FINISHED_PAGE"/);
   assert.equal(zhCN["Show more ({count} left)"], "显示更多（剩余 {count}）");
   assert.equal(zhCN.Yesterday, "昨天");
+});
+
+test("a requirement offers the same moves on its row and on its page, by its state", () => {
+  const ids = item => requirementRowActions(item).menu.map(action => action.id);
+  assert.deepEqual(ids(requirement("draft")), ["cancel"]);
+  assert.deepEqual(ids(requirement("done")), []);
+  assert.deepEqual(ids({ ...requirement("active"), acceptance: [{ text: "Tests pass", kind: "command" }] }), [
+    "recheck",
+    "cancel",
+  ]);
 });

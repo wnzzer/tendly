@@ -15,6 +15,9 @@ const paths: Record<string, string> = {
   file: "M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8 M8 17h6",
   ticket: "M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4z M15 7v2 M15 11v2 M15 15v2",
   git: "M6 3v12a5 5 0 0 0 10 0V8 M3 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0 M13 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+  branch:
+    "M7 8v8 M4.5 18.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0 M4.5 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0 M14.5 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0 M17 8v1a4 4 0 0 1-4 4h-2a4 4 0 0 0-4 3",
+  trash: "M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v5 M14 11v5",
   superAgent: SUPER_AGENT_ICONS[SUPER_AGENT_ICON],
   bolt: "M13 2 4 14h7l-1 8 10-13h-8z",
   spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z",
@@ -53,6 +56,8 @@ const paths: Record<string, string> = {
   locate: "M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 12a7 7 0 1 0 14 0a7 7 0 1 0-14 0 M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
   archive: "M3 3h18v5H3z M5 8v13h14V8 M10 12h4",
   restore: "M4 8V3 M4 8h5 M4 8a9 9 0 1 1-1 8 M12 7v5l3 2",
+  // Back round to how it was: no dial, so it is not taken for history.
+  undo: "M9 14 4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 0 11H11",
   layout: "M3 4h18v16H3z M3 9h18 M10 9v11",
   splitHorizontal: "M3 4h18v16H3z M12 4v16",
   splitVertical: "M3 4h18v16H3z M3 12h18",

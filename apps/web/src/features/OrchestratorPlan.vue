@@ -10,7 +10,15 @@ import { computed, inject } from "vue";
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { InlineFileText } from "./MarkdownContent";
 import RiskBadge from "./RiskBadge.vue";
-import { reviewDeferredText, riskEditable, ticketStatus, ticketStatusText, type Ticket } from "./orchestrator";
+import TicketRowActions from "./TicketRowActions.vue";
+import {
+  reviewDeferredText,
+  riskEditable,
+  ticketStatus,
+  ticketStatusText,
+  type RowActions,
+  type Ticket,
+} from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
 import { useI18n } from "../i18n";
 
@@ -40,6 +48,11 @@ const rowTip = (ticket: Ticket) =>
   ]
     .filter(Boolean)
     .join("\n");
+/** All in the menu: the card itself asks for one thing only, starting the plan. */
+function menuOf(ticket: Ticket): RowActions {
+  const { primary, menu } = chat?.rowActions?.(ticket) ?? { menu: [] };
+  return { menu: primary ? [primary, ...menu] : menu };
+}
 const openFile = (ticketId: string) =>
   chat ? (reference: { path: string; line?: number }) => chat.openTicketFile(ticketId, reference) : undefined;
 /** A row opens its ticket; a file named in its title opens the file instead. */
@@ -71,11 +84,12 @@ function open(event: Event, ticketId: string) {
       </button>
     </div>
     <ul class="plan-rows">
-      <li v-for="ticket in tickets" :key="ticket.id">
+      <li v-for="ticket in tickets" :key="ticket.id" data-menu-row>
         <div
           role="button"
           tabindex="0"
           class="plan-row"
+          data-menu-focus
           :title="compact ? rowTip(ticket) : undefined"
           @click="open($event, ticket.id)"
           @keydown.enter.self="chat?.showTicket(ticket.id)"
@@ -97,6 +111,16 @@ function open(event: Event, ticketId: string) {
             t("after {keys}", { keys: ticket.depends_on_keys.join(", ") })
           }}</span>
         </div>
+        <TicketRowActions
+          v-if="chat?.rowActions"
+          quiet
+          :ticket-key="ticket.key"
+          :title="ticket.title"
+          :actions="menuOf(ticket)"
+          :disabled="!!chat.pendingLabel?.(ticket.id)"
+          @details="chat.showTicket(ticket.id)"
+          @act="id => chat?.perform?.(ticket, id)"
+        />
       </li>
     </ul>
   </div>
@@ -169,9 +193,21 @@ function open(event: Event, ticketId: string) {
 .compact .plan-rows {
   padding: 0 0 0 20px;
 }
+.plan-rows > li {
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+}
+@media (hover: hover) and (pointer: fine) {
+  .plan-rows > li:not(:hover):not(:focus-within) :deep(.tr-more-btn:not([aria-expanded="true"])) {
+    opacity: 0;
+  }
+}
 /* The drawer's ticket row: state dot and title, who runs it, then what it waits on. */
 .plan-row {
   display: grid;
+  flex: 1;
+  min-width: 0;
   grid-template-columns: 10px minmax(0, 1fr);
   align-items: baseline;
   gap: 1px 7px;
