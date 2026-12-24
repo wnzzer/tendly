@@ -6,6 +6,7 @@ import { errorMessage, json, request } from "./api";
 import { referencedSecret, secretNameFor, type SecretName } from "./secret-names";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 const { t } = useI18n();
 const props = withDefaults(
   defineProps<{
@@ -199,7 +200,7 @@ function remove(id: string) {
           :disabled="disabled || !supported"
           :placeholder="t(secretSet(row) ? 'Type a new value to replace it' : 'Type its value; it is kept in Tendly')"
           :aria-label="t('Secret value for {name}', { name: row.name || t('Variable name') })"
-          @keydown.enter.prevent="saveSecret(row)"
+          @keydown.enter.prevent="isComposingKey($event) || saveSecret(row)"
         />
         <button
           type="button"

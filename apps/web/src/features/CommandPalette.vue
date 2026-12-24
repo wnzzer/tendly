@@ -5,6 +5,7 @@ import { fuzzyFilter } from "./fuzzy-search";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { useI18n } from "../i18n";
+import { isComposingKey } from "./ime";
 
 /**
  * One box for going anywhere and doing anything: a session, a workspace, a
@@ -88,6 +89,7 @@ function run(item: PaletteItem | undefined) {
   item.run();
 }
 function onKey(event: KeyboardEvent) {
+  if (isComposingKey(event)) return;
   if (event.key === "ArrowDown") {
     event.preventDefault();
     active.value = Math.min(results.value.length - 1, active.value + 1);

@@ -37,7 +37,9 @@ const { t } = useI18n();
     </template>
     <p v-else>{{ t("{count} tickets are still running or queued.", { count: impact.active_tickets }) }}</p>
     <div class="brain-dialog-actions">
-      <button type="button" class="secondary-button" :disabled="busy" @click="emit('close')">{{ t("Cancel") }}</button>
+      <button type="button" class="secondary-button" data-cancel :disabled="busy" @click="emit('close')">
+        {{ t("Cancel") }}
+      </button>
       <template v-if="impact && !error">
         <button
           v-if="action === 'delete'"

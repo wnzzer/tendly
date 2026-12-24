@@ -2,6 +2,8 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
+import { initialDialogFocus } from "./dialog-focus";
+import { isComposingKey } from "./ime";
 const { t } = useI18n();
 /** `embedded` renders the content alone, for a dialog shown as one page inside
  * another dialog. The outer shell then owns the backdrop, heading and focus. */
@@ -31,7 +33,7 @@ function requestClose() {
 }
 let previousFocus: HTMLElement | null = null;
 function onKey(event: KeyboardEvent) {
-  if (event.key === "Escape" && props.closable) {
+  if (event.key === "Escape" && props.closable && !isComposingKey(event)) {
     event.preventDefault();
     if (confirming.value) confirming.value = false;
     else requestClose();
@@ -54,12 +56,8 @@ function onKey(event: KeyboardEvent) {
 }
 onMounted(() => {
   if (props.embedded) return;
-  previousFocus = document.activeElement as HTMLElement; // What asks for focus first, wherever it is; a field kept out of the tab order (a password form's hidden username) never.
-  const box = dialog.value;
-  (
-    box?.querySelector<HTMLElement>("[autofocus]") ??
-    box?.querySelector<HTMLElement>('input:not([readonly]):not([tabindex="-1"]), button')
-  )?.focus();
+  previousFocus = document.activeElement as HTMLElement;
+  if (dialog.value) initialDialogFocus(dialog.value)?.focus();
 });
 onUnmounted(() => {
   if (!props.embedded) previousFocus?.focus();
