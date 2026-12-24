@@ -151,9 +151,11 @@ async function turnOff() {
     confirmingOff.value = true;
     return;
   }
-  confirmingOff.value = false;
   code.value = undefined;
+  // The question stays, its buttons off, until the answer is carried out: the
+  // switch can take the focus back only once it is enabled again.
   await act(() => switchTailnet(false));
+  confirmingOff.value = false;
 }
 /** The box has already flipped itself. It goes back to what is true when the
  * change was only asked about, or refused. */
