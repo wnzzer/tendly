@@ -19,6 +19,13 @@ TENDLY_E2E_KEEP=1 …                            # keep the gateway's directory 
 (`apps/web/ui-motion.html`, default port 5199) on fixtures alone, without a
 gateway; Ctrl-C ends it. `motion.e2e.mjs` runs against the same page.
 
+`node tests/e2e/cleanup-preview.mjs` starts a real gateway on a temporary
+repository where a dozen tickets have ended, one worktree in each state, to try
+deleting and cleaning up by hand; Ctrl-C ends it and removes everything.
+`git-preview.mjs` is the same for a repository that has grown, with the
+clean-up's answers made up. `worktree-cleanup.e2e.mjs` and
+`git-worktrees.e2e.mjs` run against them.
+
 The browser runs headless and never takes a window. The gateway is stopped by
 its own PID, so a gateway running on this machine for real is left alone.
 

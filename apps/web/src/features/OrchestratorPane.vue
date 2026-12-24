@@ -3672,10 +3672,20 @@ async function setUp() {
 .tr-extras {
   display: none;
 }
+/* Over the row below, not between: a press takes the focus away, and what it
+   aims at must not move before the button is let go. */
 .tr:focus-visible > .tr-extras {
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  right: 0;
+  left: 0;
   display: block;
-  grid-column: 2 / -1;
-  padding-bottom: var(--space-1);
+  padding: var(--space-1) var(--space-2) var(--space-1) 26px;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+  background: var(--surface);
+  pointer-events: none;
   color: var(--muted);
   font-size: var(--text-xs);
   line-height: 1.5;
