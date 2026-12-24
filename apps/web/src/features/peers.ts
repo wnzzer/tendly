@@ -207,3 +207,23 @@ export function splitInvite(text: string): { address: string; code: string } | n
 export function readyToPair(address: string, code: string): boolean {
   return looksLikeInvite(address) || (address.trim() !== "" && code.trim() !== "");
 }
+/**
+ * Whether what is being typed has got as far as a host, so that the field for
+ * the code can come up beside it: `192.`, `box:`, `http://box.`. A name alone
+ * may still be the start of anything.
+ */
+export function looksLikeAddress(text: string): boolean {
+  return /[^\s.:][.:]/.test(text.trim().replace(/^https?(:\/{0,2})?/i, ""));
+}
+/**
+ * What went wrong with a pairing, from the server's words (crates/server/src/
+ * peers.rs): the field to put right, if it is one of them, and a line to say it.
+ */
+export function pairProblem(message: string): { field?: "address" | "code"; title: string } {
+  if (/invite is not valid|not an invite code|no invite code|from different invites/i.test(message))
+    return { field: "code", title: "This invite code does not work" };
+  if (/cannot be reached/i.test(message)) return { field: "address", title: "That machine did not answer" };
+  if (/not a link to Tendly|is from this machine|is this machine|paired already|is that Tendly/i.test(message))
+    return { field: "address", title: "This address cannot be paired" };
+  return { title: "Pairing did not go through" };
+}

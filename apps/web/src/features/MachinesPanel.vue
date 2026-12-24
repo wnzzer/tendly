@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import Icon from "./Icon.vue";
 import CopyButton from "./CopyButton.vue";
 import { errorMessage, providerLabel } from "./api";
@@ -10,6 +10,9 @@ import {
   discoverPeers,
   foundAction,
   invitePeer,
+  looksLikeAddress,
+  looksLikeInvite,
+  pairProblem,
   requestPairing,
   readyToPair,
   splitInvite,
@@ -35,9 +38,10 @@ import { isComposingKey } from "./ime";
  * what each other machine may do there. This page is where that is decided,
  * and where the other machines' sessions are seen and opened.
  *
- * Adding one happens here in one go: the machines of this Tailscale account
- * are listed and pair with a click, Remote access turning on first when it is
- * off. An invite link is for anyone else's machine, or one off the tailnet.
+ * Adding one happens here in one go: an invite link the other machine made is
+ * pasted into the one field, whoever's machine it is. The machines of this
+ * Tailscale account are listed too and pair with a click, Remote access
+ * turning on first when it is off.
  */
 const emit = defineEmits<{ remote: [] }>();
 const { t } = useI18n();
@@ -51,28 +55,70 @@ const loading = ref(false);
 // An invite carries the second already; a machine of the same account takes it.
 const here = ref<Grant>("view"),
   there = ref<Grant>("spawn");
-// Inviting: this machine makes a link the other one redeems.
-const invite = ref<Invite>(),
+// Inviting: this machine makes a link the other one redeems, which keeps the
+// grant it was made with.
+const invite = ref<Invite & { grant: Grant }>(),
   inviteError = ref(""),
   inviting = ref(false);
-// Adding: the link another machine made.
+/**
+ * Adding: the link another machine made. One field takes it, and opens where it
+ * stands into the address and the code (`apart`) once it holds either; the
+ * field stays the same element, so neither focus nor what is typed is lost.
+ */
 const link = ref(""),
   code = ref(""),
   addError = ref(""),
   adding = ref(false);
+const apart = ref(false),
+  manual = ref(false),
+  recognised = ref(false),
+  dragging = ref(false),
+  added = ref("");
+const uid = useId();
+const addressField = ref<HTMLInputElement>(),
+  codeField = ref<HTMLInputElement>(),
+  pairButton = ref<HTMLButtonElement>(),
+  guideButton = ref<HTMLButtonElement>(),
+  addStatus = ref<HTMLElement>();
 const linkOk = computed(() => readyToPair(link.value, code.value));
+const problem = computed(() => (addError.value ? pairProblem(addError.value) : undefined));
 /** An invite link in either field fills both: the address here, its code there. */
 function takeInvite(text: string): boolean {
   const parts = splitInvite(text);
   if (!parts) return false;
   link.value = parts.address;
   code.value = parts.code;
+  apart.value = recognised.value = true;
+  manual.value = false;
+  addError.value = added.value = "";
   return true;
+}
+/** On to the one thing left to do. Never done for the person: pairing lets the other machine in. */
+async function focusPair() {
+  await nextTick();
+  (guideButton.value ?? pairButton.value)?.focus();
 }
 /** Pasted or dropped whole, it replaces what the fields held, wherever the caret was. */
 function takeTransfer(event: ClipboardEvent | DragEvent) {
+  dragging.value = false;
+  if (adding.value) return event.preventDefault();
   const data = "clipboardData" in event ? event.clipboardData : (event as DragEvent).dataTransfer;
-  if (takeInvite(data?.getData("text") ?? "")) event.preventDefault();
+  if (!takeInvite(data?.getData("text") ?? "")) return;
+  event.preventDefault();
+  void focusPair();
+}
+/** The fields take a drop by themselves; the rest of the box has to say it does. */
+function dragOver(event: DragEvent) {
+  dragging.value = true;
+  if (!(event.target instanceof HTMLInputElement)) event.preventDefault();
+}
+function dragLeave(event: DragEvent) {
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) dragging.value = false;
+}
+function edited() {
+  addError.value = added.value = "";
+  recognised.value = false;
+  if (code.value || looksLikeAddress(link.value)) apart.value = true;
 }
 /**
  * Typed by hand, it is taken apart only once the field is left: splitting on the
@@ -81,12 +127,33 @@ function takeTransfer(event: ClipboardEvent | DragEvent) {
  */
 function leaveField(event: FocusEvent) {
   const field = event.target as HTMLInputElement;
-  if (field !== document.activeElement) takeInvite(field.value);
+  if (field === document.activeElement || adding.value || takeInvite(field.value)) return;
+  if (link.value.trim() || code.value.trim()) apart.value = true;
+  else if (!manual.value && !(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null))
+    apart.value = false;
 }
 function submitField(event: KeyboardEvent) {
   if (isComposingKey(event)) return;
   takeInvite((event.target as HTMLInputElement).value);
-  if (linkOk.value && !adding.value) void pair();
+  submit();
+}
+function submit() {
+  if (!linkOk.value || adding.value || checkingTailscale.value) return;
+  void (needsTailscale.value ? checkTailscaleAndPair() : pair());
+}
+function clearFields() {
+  link.value = code.value = addError.value = "";
+  apart.value = manual.value = recognised.value = tailnetUnknownHere.value = false;
+}
+function startOver() {
+  if (adding.value) return;
+  clearFields();
+  addressField.value?.focus();
+}
+function typeByHand() {
+  apart.value = manual.value = true;
+  added.value = "";
+  addressField.value?.focus();
 }
 /**
  * A link to a tailnet name opens only while Tailscale runs here, on the same
@@ -106,6 +173,10 @@ const tailnetLink = computed(() => linkHost.value.endsWith(".ts.net"));
 const tailnetUnknownHere = ref(false);
 const needsTailscale = computed(() => tailnetLink.value && (!!findError.value || tailnetUnknownHere.value));
 const checkingTailscale = ref(false);
+// Another machine's name says nothing about whether this one resolves.
+watch(linkHost, () => {
+  tailnetUnknownHere.value = false;
+});
 async function checkTailscaleAndPair() {
   checkingTailscale.value = true;
   try {
@@ -118,12 +189,13 @@ async function checkTailscaleAndPair() {
     await pair();
   }
 }
-const invitesOpen = ref(false);
 
 // The tailnet: how the machines find each other.
 const tailnet = ref<TailnetStatus>(),
   turningOn = ref(false);
 const live = computed(() => tailnet.value?.phase === "live");
+/** Only a machine of the same account takes what this one asks for there. */
+const asksThere = computed(() => !!found.value?.some(machine => foundAction(machine) === "pair"));
 const found = ref<Discovered[]>(),
   finding = ref(false),
   findError = ref("");
@@ -169,7 +241,8 @@ async function makeInvite() {
   inviting.value = true;
   inviteError.value = "";
   try {
-    invite.value = await invitePeer(here.value);
+    const grant = here.value;
+    invite.value = { ...(await invitePeer(grant)), grant };
   } catch (cause) {
     inviteError.value = errorMessage(cause);
   } finally {
@@ -178,21 +251,29 @@ async function makeInvite() {
 }
 async function pair() {
   adding.value = true;
-  addError.value = "";
+  addError.value = added.value = "";
   try {
-    await requestPairing({ address: link.value, code: code.value, grant: here.value });
-    link.value = "";
-    code.value = "";
-    tailnetUnknownHere.value = false;
+    const peer = await requestPairing({ address: link.value, code: code.value, grant: here.value });
+    clearFields();
+    added.value = peer.name;
+    await nextTick();
+    // The button just left; what it did is what to read next.
+    addStatus.value?.focus();
     await load(true);
   } catch (cause) {
-    addError.value = errorMessage(cause);
+    const said = errorMessage(cause);
     // The server says the name is unknown here: the card explains it, not the line.
-    if (addError.value.includes("tailnet name is unknown to this machine")) {
+    if (said.includes("tailnet name is unknown to this machine")) {
       tailnetUnknownHere.value = true;
-      addError.value = "";
       void find();
+      await focusPair();
+      return;
     }
+    addError.value = said;
+    await nextTick();
+    // Where to put it right: a code is replaced whole, an address corrected.
+    if (problem.value?.field === "code") codeField.value?.select();
+    else if (problem.value?.field === "address") addressField.value?.focus();
   } finally {
     adding.value = false;
   }
@@ -449,45 +530,178 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
     <article class="machine-card machine-add">
       <header>
         <span class="machine-mark"><Icon name="plus" :size="16" /></span><strong>{{ t("Add a machine") }}</strong>
-        <button type="button" class="small-button machine-refresh" :disabled="finding" @click="find">
-          <Icon name="search" :size="13" />{{ finding ? t("Looking…") : t("Look again") }}
-        </button>
       </header>
-      <div class="machine-grant-pair">
-        <label class="machine-field">
-          <span>{{ t("What it may do here") }}</span>
-          <select v-model="here" data-grant="here">
-            <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
-          </select>
-          <small>{{ t(GRANT_NOTES[here]) }}</small>
-        </label>
-        <label class="machine-field">
-          <span>{{ t("What this machine may do there") }}</span>
-          <select v-model="there" data-grant="there">
-            <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
-          </select>
-          <small>{{
-            t(
-              "A machine of your Tailscale account takes it as asked. With an invite link, the machine that made it decides.",
-            )
-          }}</small>
-        </label>
+
+      <div :class="['pair-link', { apart, ready: apart && !needsTailscale }]">
+        <div
+          :class="['pair-box', { dragging }]"
+          role="group"
+          :aria-label="t('Pair with the other machine\'s link')"
+          @paste="takeTransfer"
+          @drop="takeTransfer"
+          @dragover="dragOver"
+          @dragleave="dragLeave"
+          @focusout="leaveField"
+        >
+          <div :class="['pair-field', 'pair-address', { bad: problem?.field === 'address' }]">
+            <Icon name="clipboard" :size="16" />
+            <label :for="`${uid}-address`">{{ apart ? t("Address") : t("Invite link or address") }}</label>
+            <input
+              :id="`${uid}-address`"
+              ref="addressField"
+              v-model="link"
+              type="text"
+              inputmode="url"
+              spellcheck="false"
+              autocomplete="off"
+              autocapitalize="off"
+              :title="apart ? link : undefined"
+              :placeholder="apart ? '192.168.0.5:28789' : t('Paste the other machine\'s invite link')"
+              :readonly="adding"
+              :aria-invalid="problem?.field === 'address' || undefined"
+              :aria-describedby="addError ? `${uid}-error` : undefined"
+              @input="edited"
+              @keydown.enter="submitField"
+            />
+          </div>
+          <div :class="['pair-field', 'pair-code', { bad: problem?.field === 'code' }]" :inert="!apart">
+            <label :for="`${uid}-code`">{{ t("Invite code") }}</label>
+            <input
+              :id="`${uid}-code`"
+              ref="codeField"
+              v-model="code"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              autocapitalize="characters"
+              placeholder="AB12CD34EF56"
+              :readonly="adding"
+              :aria-invalid="problem?.field === 'code' || undefined"
+              :aria-describedby="addError ? `${uid}-error` : undefined"
+              @input="edited"
+              @keydown.enter="submitField"
+            />
+          </div>
+          <button
+            type="button"
+            class="icon-button pair-clear"
+            :inert="!apart"
+            :aria-disabled="adding"
+            :aria-label="t('Clear and start over')"
+            :title="t('Clear and start over')"
+            @click="startOver"
+          >
+            <Icon name="close" :size="14" />
+          </button>
+        </div>
+        <button
+          ref="pairButton"
+          type="button"
+          class="primary-button pair-go"
+          :inert="!apart || needsTailscale"
+          :disabled="!linkOk"
+          :aria-disabled="adding"
+          @click="submit"
+        >
+          {{ adding ? t("Pairing…") : t("Pair") }}
+        </button>
+
+        <div v-if="addError" :id="`${uid}-error`" class="inline-error pair-error" role="alert">
+          <strong>{{ t(problem!.title) }}</strong>
+          <span>{{ addError }}</span>
+        </div>
+        <div v-show="!addError && !needsTailscale" class="pair-note">
+          <span ref="addStatus" role="status" tabindex="-1" :class="{ good: added || recognised }">
+            <template v-if="adding">{{ t("Pairing with {host}…", { host: linkHost }) }}</template>
+            <template v-else-if="added"
+              ><Icon name="check" :size="14" />{{ t("Paired with {name}", { name: added }) }}</template
+            >
+            <template v-else-if="recognised"
+              ><Icon name="check" :size="14" />{{
+                t("Link recognised. That machine decides what you may do there.")
+              }}</template
+            >
+            <template v-else-if="apart && !looksLikeInvite(link)">{{
+              t("Make an invite under Settings → Machines there to see both.")
+            }}</template>
+          </span>
+          <span v-if="!apart && !added" class="pair-by-hand"
+            >{{ t("No link?")
+            }}<button type="button" class="text-button" @click="typeByHand">
+              {{ t("Type the address and the code") }}
+            </button></span
+          >
+        </div>
+
+        <div v-if="needsTailscale" class="machine-guide" role="alert">
+          <strong><Icon name="globe" :size="15" />{{ t("Connect Tailscale on this machine first") }}</strong>
+          <p>
+            {{
+              t(
+                "This link is a tailnet address, {host}. This machine can open it only while Tailscale runs here, signed in to the same tailnet as that machine.",
+                { host: linkHost },
+              )
+            }}
+          </p>
+          <ol>
+            <li>
+              {{ t("Open the Tailscale app and connect, or run this on this machine:") }}
+              <span class="machine-guide-command"
+                ><code>tailscale up</code><CopyButton compact text="tailscale up" :label="t('Copy')"
+              /></span>
+            </li>
+            <li>{{ t("Make sure it is signed in to the tailnet the other machine is on.") }}</li>
+            <li>{{ t("Then check again: Tendly pairs as soon as it can reach the other machine.") }}</li>
+          </ol>
+          <div class="machine-guide-actions">
+            <button
+              ref="guideButton"
+              type="button"
+              class="primary-button"
+              :disabled="!linkOk"
+              :aria-disabled="checkingTailscale || adding"
+              @click="submit"
+            >
+              {{ checkingTailscale ? t("Checking…") : adding ? t("Pairing…") : t("Check again and pair") }}
+            </button>
+            <button type="button" class="link-button" @click="emit('remote')">
+              {{ t("Set it up in Remote access") }}
+            </button>
+          </div>
+          <small v-if="findError">{{ findError }}</small>
+        </div>
       </div>
 
-      <div class="machine-tailnet">
+      <label class="machine-allow">
+        <span
+          ><strong>{{ t("Once paired, it may do this here") }}</strong
+          ><small>{{ t(GRANT_NOTES[here]) }}</small></span
+        >
+        <select v-model="here" data-grant="here">
+          <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
+        </select>
+      </label>
+
+      <section class="machine-way machine-tailnet">
+        <div class="machine-way-head">
+          <strong>{{ t("Machines on your tailnet") }}</strong>
+          <button type="button" class="small-button" :disabled="finding" @click="find">
+            <Icon name="search" :size="13" />{{ finding ? t("Looking…") : t("Look again") }}
+          </button>
+        </div>
         <p v-if="!findError" class="machine-self">
           <span :class="['machine-dot', { online: live }]" aria-hidden="true" />
-          <template v-if="live">{{
+          <span v-if="live">{{
             t("This machine is on the tailnet as {name}.", { name: tailnet?.machine?.name ?? "" })
-          }}</template>
-          <template v-else-if="turningOn">{{
+          }}</span>
+          <span v-else-if="turningOn">{{
             t(
               "Turning on Remote access here… The first time, Tailscale issues a certificate, which can take a minute or two.",
             )
-          }}</template>
-          <template v-else>{{
+          }}</span>
+          <span v-else>{{
             t("Remote access is off here. Pairing turns it on, so the other machine can reach this one back.")
-          }}</template>
+          }}</span>
         </p>
         <div v-if="findError" class="machine-no-tailnet" role="alert">
           <p>
@@ -502,143 +716,74 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
         <p v-else-if="!found.length" class="machine-hint">
           {{ t("No other machine on your tailnet answers as Tendly. Turn on Remote access on it, then look again.") }}
         </p>
-        <ul v-else class="machine-found">
-          <li v-for="machine in found" :key="machine.url" :data-machine="machine.name">
-            <div class="machine-name">
-              <strong>{{ machine.name }}</strong><small
-                >{{ machine.os }}<template v-if="machine.version"> · {{ machine.version }}</template></small
-              >
-            </div>
-            <span v-if="foundAction(machine) === 'paired'" class="machine-tag">{{ t("Paired") }}</span>
-            <span v-else-if="foundAction(machine) === 'update'" class="machine-tag">{{ t("Update it to pair") }}</span>
-            <button
-              v-else-if="foundAction(machine) === 'invite'"
-              type="button"
-              class="small-button"
-              :title="t('It is signed in to another Tailscale account.')"
-              @click="invitesOpen = true"
+        <template v-else>
+          <label v-if="asksThere" class="machine-allow">
+            <span
+              ><strong>{{ t("Once paired, this machine may do this there") }}</strong
+              ><small>{{ t("For machines of your Tailscale account, listed here.") }}</small></span
             >
-              {{ t("Use an invite") }}
-            </button>
-            <button v-else type="button" class="primary-button" :disabled="!!pairing" @click="pairWith(machine)">
-              <Icon name="check" :size="14" />{{ pairing === machine.url ? t("Pairing…") : t("Pair") }}
-            </button>
-            <p v-if="pairErrors[machine.url]" class="inline-error" role="alert">{{ pairErrors[machine.url] }}</p>
-          </li>
-        </ul>
-      </div>
-
-      <details
-        class="machine-invites"
-        :open="invitesOpen"
-        @toggle="invitesOpen = ($event.target as HTMLDetailsElement).open"
-      >
-        <summary>{{ t("Someone else's machine, or one off your tailnet: pair with an invite link") }}</summary>
-        <div class="machine-pair">
-          <div class="machine-invite-side">
-            <strong>{{ t("Invite from here") }}</strong>
-            <p class="machine-hint">
-              {{
-                t(
-                  "Make a link here and paste it into Settings → Machines on the other machine. It works once, for 10 minutes.",
-                )
-              }}
-            </p>
-            <button type="button" class="small-button" :disabled="inviting" @click="makeInvite">
-              <Icon name="plus" :size="13" />{{ t("Make invite link") }}
-            </button>
-            <div v-if="invite" class="machine-invite">
-              <code>{{ invite.link }}</code><CopyButton :text="invite.link" :label="t('Copy link')" />
-            </div>
-            <p v-if="invite" class="machine-hint">
-              {{ t("Or type the address and the code there:") }}
-              <code>{{ invite.url }}</code> · <code>{{ invite.code }}</code>
-            </p>
-            <p v-if="inviteError" class="inline-error" role="alert">
-              {{ inviteError }}
-              <button type="button" class="link-button" @click="emit('remote')">{{ t("Remote access") }}</button>
-            </p>
-          </div>
-          <div class="machine-invite-side">
-            <strong>{{ t("Use a link from there") }}</strong>
-            <p class="machine-hint">
-              {{ t("Paste the invite link the other machine made, or type its address and the invite code.") }}
-            </p>
-            <div class="machine-link-row">
-              <input
-                v-model="link"
-                class="machine-link"
-                type="text"
-                spellcheck="false"
-                autocomplete="off"
-                :placeholder="t('Invite link, or address like 192.168.0.5:28789')"
-                @paste="takeTransfer"
-                @drop="takeTransfer"
-                @blur="leaveField"
-                @keydown.enter="submitField"
-              />
-              <input
-                v-model="code"
-                class="machine-code"
-                type="text"
-                spellcheck="false"
-                autocomplete="off"
-                :aria-label="t('Invite code')"
-                :placeholder="t('Invite code')"
-                @paste="takeTransfer"
-                @drop="takeTransfer"
-                @blur="leaveField"
-                @keydown.enter="submitField"
-              />
+            <select v-model="there" data-grant="there">
+              <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
+            </select>
+          </label>
+          <ul class="machine-found">
+            <li v-for="machine in found" :key="machine.url" :data-machine="machine.name">
+              <div class="machine-name">
+                <strong>{{ machine.name }}</strong><small
+                  >{{ machine.os }}<template v-if="machine.version"> · {{ machine.version }}</template></small
+                >
+              </div>
+              <span v-if="foundAction(machine) === 'paired'" class="machine-tag">{{ t("Paired") }}</span>
+              <span v-else-if="foundAction(machine) === 'update'" class="machine-tag">{{
+                t("Update it to pair")
+              }}</span>
               <button
-                v-if="!needsTailscale"
+                v-else-if="foundAction(machine) === 'invite'"
                 type="button"
                 class="small-button"
-                :disabled="!linkOk || adding"
-                @click="pair"
+                :title="t('It is signed in to another Tailscale account.')"
+                @click="addressField?.focus()"
               >
-                {{ adding ? t("Pairing…") : t("Pair") }}
+                {{ t("Use an invite") }}
               </button>
-            </div>
-            <div v-if="needsTailscale" class="machine-guide" role="alert">
-              <strong><Icon name="globe" :size="15" />{{ t("Connect Tailscale on this machine first") }}</strong>
-              <p>
-                {{
-                  t(
-                    "This link is a tailnet address, {host}. This machine can open it only while Tailscale runs here, signed in to the same tailnet as that machine.",
-                    { host: linkHost },
-                  )
-                }}
-              </p>
-              <ol>
-                <li>
-                  {{ t("Open the Tailscale app and connect, or run this on this machine:") }}
-                  <span class="machine-guide-command"
-                    ><code>tailscale up</code><CopyButton text="tailscale up" :label="t('Copy')"
-                  /></span>
-                </li>
-                <li>{{ t("Make sure it is signed in to the tailnet the other machine is on.") }}</li>
-                <li>{{ t("Then check again: Tendly pairs as soon as it can reach the other machine.") }}</li>
-              </ol>
-              <div class="machine-guide-actions">
-                <button
-                  type="button"
-                  class="primary-button"
-                  :disabled="checkingTailscale || adding"
-                  @click="checkTailscaleAndPair"
-                >
-                  {{ checkingTailscale ? t("Checking…") : adding ? t("Pairing…") : t("Check again and pair") }}
-                </button>
-                <button type="button" class="link-button" @click="emit('remote')">
-                  {{ t("Set it up in Remote access") }}
-                </button>
-              </div>
-              <small v-if="findError">{{ findError }}</small>
-            </div>
-            <p v-if="addError" class="inline-error" role="alert">{{ addError }}</p>
-          </div>
+              <button v-else type="button" class="secondary-button" :disabled="!!pairing" @click="pairWith(machine)">
+                {{ pairing === machine.url ? t("Pairing…") : t("Pair") }}
+              </button>
+              <p v-if="pairErrors[machine.url]" class="inline-error" role="alert">{{ pairErrors[machine.url] }}</p>
+            </li>
+          </ul>
+        </template>
+      </section>
+
+      <section class="machine-way machine-invite-side">
+        <div class="machine-way-head">
+          <strong>{{ t("Invite from here") }}</strong>
+          <button type="button" class="secondary-button" :disabled="inviting" @click="makeInvite">
+            {{ t("Make invite link") }}
+          </button>
         </div>
-      </details>
+        <p class="machine-hint">
+          {{
+            t("Make a link and paste it into Settings → Machines on the other machine. It works once, for 10 minutes.")
+          }}
+        </p>
+        <template v-if="invite">
+          <div class="machine-invite">
+            <code>{{ invite.link }}</code><CopyButton :text="invite.link" :label="t('Copy link')" />
+          </div>
+          <p class="machine-hint">
+            {{ t("Pairing with this link lets that machine: {grant}", { grant: t(GRANT_LABELS[invite.grant]) }) }}
+          </p>
+          <p class="machine-hint">
+            {{ t("Or type the address and the code there:") }}
+            <code>{{ invite.url }}</code> · <code>{{ invite.code }}</code>
+          </p>
+        </template>
+        <p v-if="inviteError" class="inline-error" role="alert">
+          {{ inviteError }}
+          <button type="button" class="link-button" @click="emit('remote')">{{ t("Remote access") }}</button>
+        </p>
+      </section>
     </article>
   </section>
 </template>
@@ -864,15 +1009,317 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 .machine-activity.waiting_for_approval {
   background: var(--warn);
 }
-.machine-grant-pair {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+/* Laid out by its own width: beside the section list it can be as narrow as on a phone. */
+.machine-add {
+  container: machine-add / inline-size;
+  gap: 14px;
 }
-.machine-tailnet {
+.machine-add .inline-error {
+  margin: 0;
+}
+/* The address keeps its place; the code, clearing and Pair open beside it. */
+.pair-link {
+  --pair-height: 52px;
   display: grid;
-  gap: 6px;
-  padding-top: 4px;
+  grid-template-columns: minmax(0, 1fr) 0px;
+  min-width: 0;
+  transition:
+    grid-template var(--duration-normal) var(--ease-out),
+    column-gap var(--duration-normal) var(--ease-out);
+}
+.pair-link.ready {
+  grid-template-columns: minmax(0, 1fr) calc(88px * var(--text-scale));
+  column-gap: 8px;
+}
+.pair-error,
+.pair-note,
+.pair-link > .machine-guide {
+  grid-column: 1 / -1;
+  margin-top: 8px;
+}
+.machine-add .pair-error {
+  margin-top: 8px;
+}
+.pair-box {
+  display: grid;
+  grid-template: var(--pair-height) / minmax(0, 1fr) 0px 0px;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--elevated);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  transition:
+    grid-template var(--duration-normal) var(--ease-out),
+    background var(--duration-normal);
+}
+.apart > .pair-box {
+  grid-template-columns: minmax(0, 1fr) calc(128px * var(--text-scale)) 36px;
+}
+.pair-box.dragging {
+  background: var(--accent-soft);
+}
+.pair-field {
+  position: relative;
+  min-width: 0;
+  border-radius: var(--radius-md);
+}
+.pair-field > svg {
+  position: absolute;
+  top: 18px;
+  left: 14px;
+  --icon-color: var(--muted);
+  pointer-events: none;
+  transition: opacity var(--duration-fast);
+}
+.pair-field > label {
+  position: absolute;
+  top: 8px;
+  left: 12px;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  color: var(--muted);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--duration-normal);
+}
+.pair-field > input {
+  width: 100%;
+  height: 100%;
+  padding: 0 12px 0 40px;
+  border: 0;
+  border-radius: inherit;
+  outline: none;
+  background: none;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  text-overflow: ellipsis;
+  transition: padding var(--duration-normal) var(--ease-out);
+}
+.pair-field > input::placeholder {
+  color: var(--faint);
+  opacity: 1;
+}
+.pair-link:not(.apart) .pair-address > input::placeholder {
+  font-size: var(--text-md);
+  color: var(--muted);
+}
+.apart .pair-field > svg {
+  opacity: 0;
+}
+.apart .pair-field > label {
+  opacity: 1;
+}
+.apart .pair-field > input {
+  padding: 20px 12px 4px;
+}
+.pair-field:focus-within {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+.pair-field.bad {
+  box-shadow: inset 0 0 0 1.5px var(--danger);
+}
+.pair-field.bad > label {
+  color: var(--danger-ink);
+}
+.pair-code,
+.pair-clear,
+.pair-go {
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity var(--duration-normal);
+}
+.apart .pair-code,
+.apart .pair-clear,
+.ready > .pair-go {
+  visibility: visible;
+  opacity: 1;
+}
+.pair-code::before {
+  content: "";
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 0;
+  width: 1px;
+  background: var(--line);
+}
+.pair-field:focus-within::before,
+.pair-field:focus-within + .pair-code::before,
+.pair-field.bad::before {
+  background: none;
+}
+.pair-code > input {
+  font-family: var(--mono);
+  text-transform: uppercase;
+}
+.pair-clear {
+  place-self: center;
+  color: var(--muted);
+}
+.pair-clear:focus-visible {
+  outline-offset: -2px;
+}
+.pair-go {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  font-size: var(--text-md);
+}
+.ready > .pair-go:disabled {
+  opacity: 0.45;
+}
+.primary-button[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.7;
+}
+.pair-error {
+  display: grid;
+  gap: 2px;
+}
+.pair-error strong {
+  font-weight: 600;
+}
+.pair-error span {
+  font-size: var(--text-xs);
+}
+/* One line, whatever it says, so that what is under it stays put. */
+.pair-note {
+  display: flex;
+  min-height: 20px;
+  font-size: var(--text-xs);
+  line-height: 20px;
+  color: var(--muted);
+}
+.pair-note [role="status"] {
+  outline: none;
+}
+.pair-note [role="status"].good {
+  color: var(--ok-ink);
+}
+.pair-note [role="status"] svg {
+  margin-right: 5px;
+  vertical-align: -2px;
+}
+.pair-by-hand {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pair-by-hand > .text-button {
+  padding: 0;
+}
+.machine-allow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  min-width: 0;
+}
+.machine-allow > span {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.machine-allow strong {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+.machine-allow small {
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--muted);
+}
+.machine-allow select {
+  flex: 0 1 190px;
+}
+.machine-way {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.machine-way-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 30px;
+}
+.machine-way-head > strong {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+/* A quiet button's words, not its unseen edge, line up with the rest. */
+.machine-way-head > .small-button,
+.machine-found .small-button {
+  margin-right: -8px;
+}
+.machine-guide .link-button {
+  font-size: var(--text-xs);
+}
+.machine-add .secondary-button {
+  min-height: 30px;
+  padding: 0 12px;
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+@container machine-add (max-width: 480px) {
+  /* One under the other, with what went wrong between the fields and Pair. */
+  .pair-link,
+  .pair-link.ready {
+    grid-template-columns: minmax(0, 1fr);
+    column-gap: 0;
+  }
+  .pair-go {
+    order: 1;
+    height: 0;
+    transition:
+      opacity var(--duration-normal),
+      height var(--duration-normal) var(--ease-out);
+  }
+  .ready > .pair-go {
+    height: 44px;
+    margin-top: 10px;
+  }
+  .pair-box {
+    grid-template: var(--pair-height) 0px / minmax(0, 1fr) 0px;
+  }
+  .apart > .pair-box {
+    grid-template: var(--pair-height) var(--pair-height) / minmax(0, 1fr) 40px;
+  }
+  .pair-code {
+    grid-area: 2 / 1 / 3 / 3;
+  }
+  .pair-clear {
+    grid-area: 1 / 2;
+  }
+  .pair-code::before {
+    inset: 0 12px auto;
+    width: auto;
+    height: 1px;
+  }
+  .machine-allow select {
+    flex: 1 1 100%;
+  }
+}
+@media (pointer: coarse) {
+  /* Below 16px, iOS zooms the page to a field it focuses. */
+  .pair-field > input {
+    font-size: var(--input-text);
+  }
+  .machine-add .secondary-button {
+    min-height: 40px;
+  }
+  .machine-add .pair-clear {
+    width: 40px;
+    height: 40px;
+  }
 }
 .machine-self {
   margin: 0;
@@ -897,7 +1344,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 .machine-guide {
   display: grid;
   gap: 8px;
-  margin-top: 8px;
   padding: 12px 13px;
   border: 1px solid var(--warn-line);
   border-radius: var(--radius-md);
@@ -961,54 +1407,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   font-size: var(--text-xs);
   color: var(--muted);
 }
-.machine-invites {
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
-}
-.machine-invites summary {
-  cursor: pointer;
-  font-size: var(--text-xs);
-  color: var(--ink-soft);
-}
-.machine-pair {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin-top: 10px;
-}
-.machine-invite-side {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.machine-invite-side > strong {
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--ink);
-}
-.machine-invite-side > .small-button {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.machine-link-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-.machine-field {
-  display: grid;
-  gap: 4px;
-  font-size: var(--text-xs);
-  color: var(--ink-soft);
-}
-.machine-field small {
-  color: var(--muted);
-  line-height: 1.5;
-}
 .machine-card select {
   height: 32px;
   padding: 0 8px;
@@ -1019,41 +1417,10 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   font-size: var(--text-sm);
   color: var(--ink);
 }
-.machine-field select {
-  width: 100%;
-  max-width: 260px;
-}
 .machine-grants select {
   height: 28px;
   font-size: var(--text-xs);
 }
-.machine-link,
-.machine-code {
-  width: 100%;
-  min-width: 0;
-  height: 32px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  color: var(--ink);
-}
-/* The address has a line to itself, so a whole one shows; the code and Pair share the next. */
-.machine-link {
-  flex: 0 0 100%;
-}
-.machine-link-row .small-button {
-  flex-shrink: 0;
-}
-.machine-code {
-  flex: 1;
-  font-family: var(--font-mono, monospace);
-  text-transform: uppercase;
-}
-.machine-link:focus-visible,
-.machine-code:focus-visible,
 .machine-card select:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
@@ -1096,6 +1463,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   align-items: center;
   gap: 6px 10px;
   min-height: 44px;
+  padding: 5px 0;
   border-top: 1px solid var(--border);
   font-size: var(--text-sm);
 }
@@ -1115,10 +1483,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   color: var(--muted);
 }
 @media (max-width: 700px) {
-  .machine-pair,
-  .machine-grant-pair {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .machine-remove {
     margin-left: 0;
   }
