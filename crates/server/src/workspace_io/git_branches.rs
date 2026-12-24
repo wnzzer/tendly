@@ -476,7 +476,7 @@ const MAX_CLEANUP_BRANCHES: usize = 200;
 
 /// Where merged work lands: the remote's default branch, as a pull request
 /// merges into it, else its main or master, else the local ones, else HEAD.
-pub(crate) async fn cleanup_base(root: &Path) -> Result<Option<String>, IoError> {
+async fn cleanup_base(root: &Path) -> Result<Option<String>, IoError> {
     if let Some(remote) = git_text(
         root,
         &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],

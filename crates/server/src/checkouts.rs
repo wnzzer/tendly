@@ -383,6 +383,11 @@ pub async fn session_cwd(state: &AppState, session: &Session) -> Result<PathBuf>
             "This session's worktree is still being prepared. It starts when that is done.",
         ));
     }
+    if crate::worktree_cleanup::cleaning(path) {
+        return Err(ApiError::conflict(
+            "This session's worktree is being cleaned up. Try again in a moment.",
+        ));
+    }
     let listed = workspace_io::git_branches(&repo).await.ok();
     let valid = listed.is_some_and(|l| l.worktrees.iter().any(|w| w.path == path));
     let canonical = crate::paths::canonicalize_async(path)

@@ -8,10 +8,15 @@
 //! but not rebuildable, or committed only here is ever removed, and nothing a
 //! session or an open ticket may still need.
 //!
-//! What may go is decided twice: once to list it, and again, from nothing
-//! remembered, with the operations lock held just before it goes, so no
-//! session starts there meanwhile. Build output is only renamed under the
-//! lock and deleted after it, since deleting gigabytes takes a while.
+//! What may go is decided again, from nothing remembered, before it goes. The
+//! operations lock is held only to claim the worktree, which keeps sessions
+//! from starting there; reading, measuring and deleting gigabytes happens
+//! outside it. A worktree is first moved aside in one step, so nothing can be
+//! written to its path any more, then checked a last time where it is now, and
+//! moved back unless all still holds.
+//!
+//! A record stays when its worktree goes: whatever is made at that path later
+//! without a record of its own is then known not to be the ticket's.
 //!
 //! Sessions stay bound to a worktree removed here. Reopening one is then
 //! refused (`checkouts::session_cwd`) rather than letting a finished worker
@@ -61,8 +66,7 @@ const LOOK_AGAIN_HOURS: i64 = 6;
 /// How long a listing may reuse what Git said, and a size stays good.
 const FACTS_TTL: StdDuration = StdDuration::from_secs(60);
 const SIZE_TTL: StdDuration = StdDuration::from_secs(30 * 60);
-/// Changes to tickets wait this long at most for a cleanup, and the reverse.
-/// Bounded because others take this lock and `operations` in either order.
+/// How long deleting an empty branch waits for the ledger before keeping it.
 const LEDGER_WAIT: StdDuration = StdDuration::from_secs(2);
 const MAX_PATHS: usize = 200;
 const MAX_NAMES: usize = 20;
@@ -70,6 +74,11 @@ const MAX_NAMES: usize = 20;
 const MARKER: &str = "tendly-ticket-worktree";
 /// Beside the worktrees: build output on its way out.
 const TRASH: &str = ".tendly-trash";
+/// In Tendly's state: what was moved there, and nothing else is deleted there.
+const JOURNAL: &str = "worktree-trash";
+/// Added to the path of a worktree while it is checked a last time, and the
+/// file in its Git directory naming the record it is removed under.
+const REMOVING: &str = "tendly-removing";
 
 type FactsByPath = HashMap<String, (Instant, Arc<Facts>)>;
 
@@ -80,6 +89,41 @@ static SIZES: LazyLock<Mutex<HashMap<String, Sized>>> = LazyLock::new(Mutex::def
 static PENDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 static MEASURER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 static NEXT_LOOK: LazyLock<Mutex<HashMap<Uuid, DateTime<Utc>>>> = LazyLock::new(Mutex::default);
+
+/// Worktrees being cleaned up, which nothing may start in.
+static CLAIMED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+struct Claim(String);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        CLAIMED.lock().expect("claims").remove(&self.0);
+    }
+}
+
+pub(crate) fn cleaning(path: &str) -> bool {
+    CLAIMED.lock().expect("claims").contains(path)
+}
+
+/// Where a test steps in, as another program would.
+#[cfg(test)]
+pub(crate) type Step = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+pub(crate) static STEPS: LazyLock<Mutex<HashMap<(String, &'static str), Step>>> =
+    LazyLock::new(Mutex::default);
+
+fn reached(_step: &'static str, _path: &str) {
+    #[cfg(test)]
+    {
+        let step = STEPS
+            .lock()
+            .expect("steps")
+            .remove(&(_path.to_owned(), _step));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
 
 /// Record a worktree just made for a ticket. One that cannot be recorded is
 /// left out of automatic cleanup, which is no reason to fail the ticket.
@@ -252,23 +296,19 @@ async fn facts(
     Ok(facts)
 }
 
-/// Whether the branch's work is in its base or the repository's main branch,
-/// squashed or not. Anything Git cannot tell counts as not merged.
+/// Whether the branch's work is in the base it was started from, squashed or
+/// not. Anything Git cannot tell, a base that is gone included, counts as not
+/// merged; another branch holding the work is not the base.
 async fn merged(repo: &Path, branch: &str, base: Option<&str>) -> Result<bool> {
-    let fallback = workspace_io::cleanup_base(repo).await?;
-    for base in [base, fallback.as_deref()].into_iter().flatten() {
-        if base == branch {
-            continue;
-        }
-        if let Ok(commit) = workspace_io::valid_rev(repo, base).await
-            && workspace_io::merged_into(repo, &commit, branch)
-                .await?
-                .is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let Some(base) = base.filter(|base| *base != branch) else {
+        return Ok(false);
+    };
+    let Ok(commit) = workspace_io::valid_rev(repo, base).await else {
+        return Ok(false);
+    };
+    Ok(workspace_io::merged_into(repo, &commit, branch)
+        .await?
+        .is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -292,13 +332,42 @@ struct Assessed {
     reasons: Vec<&'static str>,
     auto_at: Option<DateTime<Utc>>,
     facts: Option<Arc<Facts>>,
+    /// The branch it was made on.
+    branch: Option<String>,
+    /// Rebuildable directories that hold, or may hold, another checkout.
+    nested: Vec<String>,
     /// Its rebuildable directories may go now.
     artifacts_may_go: bool,
 }
 
 impl Assessed {
-    fn artifacts(&self) -> &[String] {
-        self.facts.as_ref().map_or(&[], |facts| &facts.artifacts)
+    /// The rebuildable directories that may be deleted.
+    fn artifacts(&self) -> Vec<String> {
+        let found = self.facts.iter().flat_map(|facts| &facts.artifacts);
+        found
+            .filter(|directory| !self.nested.contains(directory))
+            .cloned()
+            .collect()
+    }
+    /// What it was started from: the base, and the commit.
+    fn start(&self) -> (Option<&str>, Option<&str>) {
+        match &self.record {
+            Some(record) => (Some(&record.base), Some(&record.base_commit)),
+            None => (
+                self.sessions
+                    .iter()
+                    .find_map(|session| session.checkout_base.as_deref()),
+                self.ticket
+                    .as_ref()
+                    .and_then(|ticket| ticket.review_base.as_deref()),
+            ),
+        }
+    }
+    fn why(&self) -> &'static str {
+        let mut reasons = self.reasons.iter().copied();
+        reasons
+            .find(|reason| *reason != "legacy")
+            .unwrap_or("legacy")
     }
     /// What a cleanup now would free, once measured.
     fn reclaimable(&self, size: Option<&Sized>) -> Option<u64> {
@@ -344,16 +413,13 @@ fn finished(ticket: &Ticket) -> bool {
     )
 }
 
-/// Apply the rules to one worktree. `fresh` asks Git again whatever a listing
-/// remembers.
-async fn assess(
+/// Whose a worktree is, and whether anything may still need it: what the
+/// ledger and memory say, without looking at the disk.
+async fn standing(
     state: &AppState,
-    repo: &Path,
     ledger: &Ledger,
     all: &[GitWorktree],
     tree: &GitWorktree,
-    now: DateTime<Utc>,
-    fresh: bool,
 ) -> Result<Assessed> {
     let place = Path::new(&tree.path);
     let sessions: Vec<Session> = ledger
@@ -411,6 +477,8 @@ async fn assess(
         reasons: Vec::new(),
         auto_at: None,
         facts: None,
+        branch,
+        nested: Vec::new(),
         artifacts_may_go: false,
         ticket: own,
     };
@@ -434,7 +502,7 @@ async fn assess(
         reasons.push("review_open");
     }
     if let Some(id) = assessed.ticket.as_ref().map(|ticket| ticket.id) {
-        let name = branch.clone().unwrap_or_default();
+        let name = assessed.branch.clone().unwrap_or_default();
         if db(state, move |store| store.ticket_needed(id, &name)).await? {
             reasons.push("needed_by_ticket");
         }
@@ -448,9 +516,60 @@ async fn assess(
     {
         reasons.push("nested_worktree");
     }
-    if !reasons.is_empty() {
+    Ok(assessed)
+}
+
+/// Why what a worktree holds keeps it.
+fn holding(facts: &Facts, branch: Option<&str>) -> Vec<&'static str> {
+    let on_branch = facts.branch.is_some() && facts.branch.as_deref() == branch;
+    [
+        (facts.locked, "locked"),
+        (facts.operation, "git_operation"),
+        (facts.uncommitted, "uncommitted_changes"),
+        (facts.untracked, "untracked_files"),
+        (facts.hidden, "hidden_changes"),
+        (!facts.ignored.is_empty(), "ignored_files"),
+        (!on_branch, "branch_changed"),
+        (on_branch && !facts.saved, "local_commits"),
+    ]
+    .into_iter()
+    .filter_map(|(holds, reason)| holds.then_some(reason))
+    .collect()
+}
+
+/// The directories among these that hold another checkout, of any repository.
+async fn with_checkouts(tree: &str, directories: Vec<String>) -> Result<Vec<String>> {
+    let tree = PathBuf::from(tree);
+    tokio::task::spawn_blocking(move || {
+        directories
+            .into_iter()
+            .filter(|directory| walk(&tree.join(directory)).checkout)
+            .collect()
+    })
+    .await
+    .map_err(ApiError::internal)
+}
+
+/// Apply the rules to one worktree. `fresh` asks Git and the disk again
+/// whatever a listing remembers.
+async fn assess(
+    state: &AppState,
+    repo: &Path,
+    ledger: &Ledger,
+    all: &[GitWorktree],
+    tree: &GitWorktree,
+    now: DateTime<Utc>,
+    fresh: bool,
+) -> Result<Assessed> {
+    let place = Path::new(&tree.path);
+    let mut assessed = standing(state, ledger, all, tree).await?;
+    if !assessed.reasons.is_empty() {
         return Ok(assessed);
     }
+    let legacy = assessed.legacy;
+    let (base, commit) = assessed.start();
+    let start = (base.map(str::to_owned), commit.map(str::to_owned));
+    let reasons = &mut assessed.reasons;
 
     assessed.status = Status::NeedsDecision;
     let ticket = match &assessed.ticket {
@@ -487,22 +606,13 @@ async fn assess(
     let facts = match remembered {
         Some((_, facts)) => facts,
         None => {
-            let (base, start) = match &assessed.record {
-                Some(record) => (Some(&record.base), Some(&record.base_commit)),
-                None => (
-                    assessed
-                        .sessions
-                        .iter()
-                        .find_map(|session| session.checkout_base.as_ref()),
-                    ticket.review_base.as_ref(),
-                ),
-            };
+            let (base, start) = start;
             match facts(
                 repo,
                 &tree.path,
-                branch.as_deref(),
-                base.map(String::as_str),
-                start.map(String::as_str),
+                assessed.branch.as_deref(),
+                base.as_deref(),
+                start.as_deref(),
             )
             .await
             {
@@ -530,21 +640,18 @@ async fn assess(
         return Ok(assessed);
     }
     assessed.artifacts_may_go = true;
-    let on_branch = facts.branch.is_some() && facts.branch == branch;
     let held = reasons.len();
-    for (holds, reason) in [
-        (facts.locked, "locked"),
-        (facts.operation, "git_operation"),
-        (facts.uncommitted, "uncommitted_changes"),
-        (facts.untracked, "untracked_files"),
-        (facts.hidden, "hidden_changes"),
-        (!facts.ignored.is_empty(), "ignored_files"),
-        (!on_branch, "branch_changed"),
-        (on_branch && !facts.saved, "local_commits"),
-    ] {
-        if holds {
-            reasons.push(reason);
-        }
+    reasons.extend(holding(&facts, assessed.branch.as_deref()));
+    assessed.nested = if fresh {
+        with_checkouts(&tree.path, facts.artifacts.clone()).await?
+    } else {
+        // Found while measuring; a listing does not search the disk.
+        let sizes = SIZES.lock().expect("sizes");
+        let size = sizes.get(&tree.path);
+        size.map_or_else(Vec::new, |size| size.nested.clone())
+    };
+    if !assessed.nested.is_empty() {
+        reasons.push("nested_worktree");
     }
     if reasons.len() == held {
         // A ticket's last change is its end: nothing changes it afterwards.
@@ -573,39 +680,58 @@ struct Sized {
     at: Instant,
     total: u64,
     artifacts: Vec<String>,
+    /// Those of them another checkout keeps, which are not in the bytes.
+    nested: Vec<String>,
     artifact_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct Walk {
+    bytes: u64,
+    /// A Git checkout is in it, or part of it could not be read.
+    checkout: bool,
 }
 
 /// Bytes on disk under `path`, links not followed. A file linked twice in
 /// here counts once; one also linked from elsewhere (a pnpm store) counts,
 /// so this is an estimate of what removing it frees.
-fn disk_usage(path: &Path) -> u64 {
-    let mut total = 0;
+fn walk(path: &Path) -> Walk {
+    let mut found = Walk::default();
     #[cfg(unix)]
     let mut linked = HashSet::new();
     let mut left = vec![path.to_owned()];
     while let Some(path) = left.pop() {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            found.checkout = true;
             continue;
         };
-        if meta.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&path)
-        {
-            left.extend(entries.flatten().map(|entry| entry.path()));
+        found.checkout |= path.file_name().is_some_and(|name| name == ".git");
+        if meta.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => left.push(entry.path()),
+                            Err(_) => found.checkout = true,
+                        }
+                    }
+                }
+                Err(_) => found.checkout = true,
+            }
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.is_dir() || meta.nlink() < 2 || linked.insert((meta.dev(), meta.ino())) {
-                total += meta.blocks() * 512;
+                found.bytes += meta.blocks() * 512;
             }
         }
         #[cfg(not(unix))]
         {
-            total += meta.len();
+            found.bytes += meta.len();
         }
     }
-    total
+    found
 }
 
 /// Measure in the background, one worktree at a time.
@@ -626,14 +752,20 @@ fn measure(wanted: Vec<(String, Vec<String>)>) {
             let place = path.clone();
             let measured = tokio::task::spawn_blocking(move || {
                 let tree = Path::new(&place);
-                let artifact_bytes = artifacts
-                    .iter()
-                    .map(|directory| disk_usage(&tree.join(directory)))
-                    .sum();
+                let (mut nested, mut artifact_bytes) = (Vec::new(), 0);
+                for directory in &artifacts {
+                    let found = walk(&tree.join(directory));
+                    if found.checkout {
+                        nested.push(directory.clone());
+                    } else {
+                        artifact_bytes += found.bytes;
+                    }
+                }
                 Sized {
                     at: Instant::now(),
-                    total: disk_usage(tree),
+                    total: walk(tree).bytes,
                     artifacts,
+                    nested,
                     artifact_bytes,
                 }
             })
@@ -708,7 +840,16 @@ fn view(entry: &Assessed, size: Option<&Sized>) -> Value {
 /// Every added worktree of a workspace's repository, in one order.
 async fn added(repo: &Path) -> Result<(Vec<GitWorktree>, Vec<GitWorktree>)> {
     let all = workspace_io::git_branches(repo).await?.worktrees;
-    let mut shown: Vec<_> = all.iter().filter(|tree| !tree.main).cloned().collect();
+    // One moved aside for its last check is there only for that moment.
+    let moving = |tree: &GitWorktree| {
+        let original = tree.path.strip_suffix(&format!(".{REMOVING}"));
+        original.is_some_and(cleaning)
+    };
+    let mut shown: Vec<_> = all
+        .iter()
+        .filter(|tree| !tree.main && !moving(tree))
+        .cloned()
+        .collect();
     shown.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((all, shown))
 }
@@ -720,7 +861,8 @@ fn views(state: &AppState, entries: &[Assessed]) -> (Vec<Value>, bool) {
     for entry in entries {
         let (size, stale) = size_of(entry);
         if stale && !entry.reasons.contains(&"missing") {
-            wanted.push((entry.tree.path.clone(), entry.artifacts().to_vec()));
+            let artifacts = entry.facts.as_ref().map(|facts| facts.artifacts.clone());
+            wanted.push((entry.tree.path.clone(), artifacts.unwrap_or_default()));
         }
         let mut row = view(entry, size.as_ref());
         row["sessions"] = entry
@@ -803,29 +945,76 @@ fn skipped(path: &str, reason: &'static str) -> Cleaned {
     }
 }
 
-/// Move rebuildable directories out of a worktree, beside it, to delete later.
-/// Returns where each went; stops at the first that cannot be moved.
-fn set_aside(tree: &Path, directories: &[String]) -> (Vec<PathBuf>, std::io::Result<()>) {
+/// A rebuildable directory on its way out, as written down before it moved.
+#[derive(Debug, Serialize, Deserialize)]
+struct Aside {
+    from: PathBuf,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+/// What stays the same about a directory when it is renamed, and differs for
+/// another one put in its place.
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok((0, meta.creation_time()))
+    }
+}
+
+/// Whether `path` is a directory with no link anywhere on the way to it.
+fn plain_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        && dunce::canonicalize(path).is_ok_and(|canonical| canonical == path)
+}
+
+/// Move rebuildable directories out of `tree`, beside it, to delete later.
+/// Returns the journal's file for each; stops at the first that cannot go.
+fn set_aside(
+    journal: &Path,
+    tree: &Path,
+    directories: &[String],
+) -> (Vec<PathBuf>, std::io::Result<()>) {
     let mut moved = Vec::new();
     let mut run = || {
-        let trash = tree
-            .parent()
-            .ok_or(std::io::ErrorKind::NotFound)?
-            .join(TRASH);
+        let refused = || std::io::Error::from(std::io::ErrorKind::NotADirectory);
+        let parent = tree.parent().ok_or_else(refused)?;
+        if !plain_directory(parent) {
+            return Err(refused());
+        }
+        let trash = parent.join(TRASH);
         match std::fs::create_dir(&trash) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
             _ => {}
         }
-        if !std::fs::symlink_metadata(&trash)?.is_dir() {
-            return Err(std::io::ErrorKind::NotADirectory.into());
+        if !plain_directory(&trash) {
+            return Err(refused());
         }
+        std::fs::create_dir_all(journal)?;
         for directory in directories {
             if !real_directory(tree, directory) {
-                return Err(std::io::ErrorKind::NotADirectory.into());
+                return Err(refused());
             }
-            let to = trash.join(Uuid::new_v4().to_string());
-            std::fs::rename(tree.join(directory), &to)?;
-            moved.push(to);
+            let name = Uuid::new_v4().to_string();
+            let aside = Aside {
+                from: tree.join(directory),
+                path: trash.join(&name),
+                identity: identity(&tree.join(directory))?,
+            };
+            let file = journal.join(name);
+            std::fs::write(&file, serde_json::to_vec(&aside)?)?;
+            if let Err(error) = std::fs::rename(&aside.from, &aside.path) {
+                let _ = std::fs::remove_file(&file);
+                return Err(error);
+            }
+            moved.push(file);
         }
         Ok(())
     };
@@ -833,64 +1022,46 @@ fn set_aside(tree: &Path, directories: &[String]) -> (Vec<PathBuf>, std::io::Res
     (moved, outcome)
 }
 
-/// Delete what was set aside; how much that freed.
-async fn delete(moved: Vec<PathBuf>) -> u64 {
-    tokio::task::spawn_blocking(move || {
-        moved
-            .iter()
-            .map(|path| {
-                let size = disk_usage(path);
-                match std::fs::remove_dir_all(path) {
-                    Ok(()) => size,
-                    Err(error) => {
-                        tracing::warn!(%error, path = %path.display(), "build output was not deleted; it is tried again later");
-                        size.saturating_sub(disk_usage(path))
-                    }
-                }
-            })
-            .sum()
-    })
-    .await
-    .unwrap_or(0)
-}
-
-/// Delete what an earlier run set aside and did not get to.
-async fn empty_trash(repo: &Path) {
-    let Ok(all) = workspace_io::git_branches(repo).await else {
-        return;
+/// Delete one directory the journal says was set aside, if it is still that
+/// one; how much that freed. Anything else found there is kept.
+fn finish(file: &Path) -> Option<u64> {
+    let aside: Aside = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let settled = || {
+        let _ = std::fs::remove_file(file);
     };
-    let Some(parent) = all
-        .worktrees
-        .iter()
-        .find(|tree| tree.main)
-        .and_then(|tree| workspace_io::worktree_path(Path::new(&tree.path), "x").ok())
-        .and_then(|path| path.parent().map(Path::to_owned))
-    else {
-        return;
-    };
-    let trash = parent.join(TRASH);
-    let left = tokio::task::spawn_blocking(move || {
-        if !std::fs::symlink_metadata(&trash).is_ok_and(|meta| meta.is_dir()) {
-            return Vec::new();
-        }
-        // Gone once empty; otherwise this does nothing.
-        let _ = std::fs::remove_dir(&trash);
-        std::fs::read_dir(&trash)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            // Only names given here.
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| Uuid::parse_str(name).is_ok())
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default();
-    delete(left).await;
+    if std::fs::symlink_metadata(&aside.path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        settled();
+        return None;
+    }
+    if !plain_directory(&aside.path)
+        || !identity(&aside.path).is_ok_and(|found| found == aside.identity)
+    {
+        tracing::warn!(path = %aside.path.display(), "not the build output set aside; it is kept");
+        settled();
+        return None;
+    }
+    let before = walk(&aside.path);
+    if before.checkout {
+        // One made in it just before it moved goes back where it was.
+        let back = aside.from.parent().is_some_and(plain_directory)
+            && std::fs::symlink_metadata(&aside.from).is_err()
+            && std::fs::rename(&aside.path, &aside.from).is_ok();
+        tracing::warn!(path = %aside.path.display(), back, "another checkout is in this build output; it is kept");
+        settled();
+        return None;
+    }
+    if let Err(error) = std::fs::remove_dir_all(&aside.path) {
+        tracing::warn!(%error, path = %aside.path.display(), "build output was not deleted; it is tried again later");
+        return Some(before.bytes.saturating_sub(walk(&aside.path).bytes));
+    }
+    settled();
+    if let Some(trash) = aside.path.parent() {
+        // Only once it is empty.
+        let _ = std::fs::remove_dir(trash);
+    }
+    Some(before.bytes)
 }
 
 /// Clean one worktree if the rules allow it now. Never forces anything.
@@ -903,30 +1074,25 @@ async fn clean(
     now: DateTime<Utc>,
 ) -> Cleaned {
     let mut moved = Vec::new();
-    let mut result = {
-        // No session starts, and no ticket changes, until this is done.
-        let _operations = state.operations.lock().await;
-        let Ok(_changes) =
-            tokio::time::timeout(LEDGER_WAIT, crate::orchestrator::CHANGES.lock()).await
-        else {
-            return skipped(path, "busy");
-        };
-        match clean_locked(state, repo, path, mode, asker, now, &mut moved).await {
-            Ok(result) => result,
-            Err(error) => {
-                tracing::warn!(worktree = %path, "worktree was not cleaned up: {}", error.message);
-                skipped(path, "failed")
-            }
+    let mut result = match clean_claimed(state, repo, path, mode, asker, now, &mut moved).await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(worktree = %path, "worktree was not cleaned up: {}", error.message);
+            skipped(path, "failed")
         }
     };
     if !moved.is_empty() {
-        // Build output that did go counts, even when the rest had to stay.
-        if result.outcome == Outcome::Skipped {
+        let freed: Vec<u64> = tokio::task::spawn_blocking(move || {
+            moved.iter().filter_map(|file| finish(file)).collect()
+        })
+        .await
+        .unwrap_or_default();
+        result.freed_bytes += freed.iter().sum::<u64>();
+        if freed.is_empty() && result.outcome == Outcome::ArtifactsRemoved {
+            result = skipped(path, "nested_worktree");
+        } else if !freed.is_empty() && result.outcome == Outcome::Skipped {
+            // Build output that did go counts, even when the rest had to stay.
             result.outcome = Outcome::ArtifactsRemoved;
-        }
-        result.freed_bytes += delete(moved).await;
-        if let Some(trash) = Path::new(path).parent().map(|parent| parent.join(TRASH)) {
-            let _ = tokio::fs::remove_dir(trash).await;
         }
     }
     if result.outcome != Outcome::Skipped {
@@ -936,7 +1102,26 @@ async fn clean(
     result
 }
 
-async fn clean_locked(
+/// Set aside a worktree's build output, on a thread that may block.
+async fn set_all_aside(
+    state: &AppState,
+    tree: &str,
+    directories: Vec<String>,
+    moved: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if directories.is_empty() {
+        return Ok(());
+    }
+    let (journal, tree) = (state.state_dir.join(JOURNAL), PathBuf::from(tree));
+    let (gone, outcome) =
+        tokio::task::spawn_blocking(move || set_aside(&journal, &tree, &directories))
+            .await
+            .map_err(ApiError::internal)?;
+    moved.extend(gone);
+    outcome.map_err(|error| ApiError::conflict(error.to_string()))
+}
+
+async fn clean_claimed(
     state: &AppState,
     repo: &Path,
     path: &str,
@@ -952,15 +1137,19 @@ async fn clean_locked(
     if tree.main {
         return Ok(skipped(path, "main_checkout"));
     }
-    let entry = assess(state, repo, &ledger(state).await?, &all, tree, now, true).await?;
-    let why = |entry: &Assessed| {
-        entry
-            .reasons
-            .iter()
-            .copied()
-            .find(|reason| *reason != "legacy")
-            .unwrap_or("legacy")
+    // A session starts with this lock held, so one is either seen here or
+    // finds the claim. Nothing under it asks Git or walks the disk.
+    let _claim = {
+        let _operations = state.operations.lock().await;
+        let entry = standing(state, &ledger(state).await?, &all, tree).await?;
+        if !entry.reasons.is_empty() {
+            return Ok(skipped(path, entry.why()));
+        }
+        CLAIMED.lock().expect("claims").insert(path.to_owned());
+        Claim(path.to_owned())
     };
+    reached("claimed", path);
+    let entry = assess(state, repo, &ledger(state).await?, &all, tree, now, true).await?;
     if entry.legacy && asker != Asker::Person {
         return Ok(skipped(path, "legacy"));
     }
@@ -968,21 +1157,24 @@ async fn clean_locked(
         Mode::Artifacts => entry.artifacts_may_go,
         Mode::Worktree => entry.status == Status::Removable,
     };
-    let (Some(before), true) = (&entry.facts, allowed) else {
-        return Ok(skipped(path, why(&entry)));
-    };
-    if mode == Mode::Artifacts && before.artifacts.is_empty() {
-        return Ok(skipped(path, "no_artifacts"));
+    if !allowed {
+        return Ok(skipped(path, entry.why()));
     }
-    if !before.artifacts.is_empty() {
-        let (place, directories) = (PathBuf::from(path), before.artifacts.clone());
-        let (gone, outcome) = tokio::task::spawn_blocking(move || set_aside(&place, &directories))
-            .await
-            .map_err(ApiError::internal)?;
-        *moved = gone;
-        outcome.map_err(|error| ApiError::conflict(error.to_string()))?;
-    }
+    reached("checked", path);
     if mode == Mode::Artifacts {
+        let artifacts = entry.artifacts();
+        if artifacts.is_empty() {
+            let nested = !entry.nested.is_empty();
+            return Ok(skipped(
+                path,
+                if nested {
+                    "nested_worktree"
+                } else {
+                    "no_artifacts"
+                },
+            ));
+        }
+        set_all_aside(state, path, artifacts, moved).await?;
         return Ok(Cleaned {
             path: path.to_owned(),
             outcome: Outcome::ArtifactsRemoved,
@@ -990,66 +1182,213 @@ async fn clean_locked(
             reason: None,
         });
     }
-    // Once more: something outside Tendly may have written there meanwhile.
-    let entry = assess(state, repo, &ledger(state).await?, &all, tree, now, true).await?;
-    let same = entry
-        .facts
-        .as_ref()
-        .is_some_and(|facts| facts.head == before.head && facts.artifacts.is_empty());
-    if entry.status != Status::Removable || !same {
-        return Ok(skipped(
-            path,
-            if entry.status == Status::Removable {
-                "changed"
-            } else {
-                why(&entry)
-            },
-        ));
+    remove(state, repo, &all, &entry, moved).await
+}
+
+async fn move_worktree(repo: &Path, from: &str, to: &str) -> Result<()> {
+    // Git would move it into a directory already there.
+    if tokio::fs::symlink_metadata(to).await.is_ok() {
+        return Err(ApiError::conflict(format!("{to} already exists")));
     }
-    let place = PathBuf::from(path);
-    let freed_bytes = tokio::task::spawn_blocking(move || disk_usage(&place))
+    raw(repo, &["worktree", "move", from, to]).await.map(drop)
+}
+
+/// Remove a worktree the rules allow to go: move it aside, check it a last
+/// time where nothing writes to it by its path, and move it back if anything
+/// is different.
+async fn remove(
+    state: &AppState,
+    repo: &Path,
+    all: &[GitWorktree],
+    entry: &Assessed,
+    moved: &mut Vec<PathBuf>,
+) -> Result<Cleaned> {
+    let path = entry.tree.path.as_str();
+    let (Some(before), Some(ticket)) = (&entry.facts, &entry.ticket) else {
+        return Ok(skipped(path, "check_failed"));
+    };
+    let admin = said(Path::new(path), &["rev-parse", "--absolute-git-dir"]).await?;
+    let note = Path::new(&admin).join(REMOVING);
+    // One from before the record gets one as it goes, for its path's sake.
+    let id = match &entry.record {
+        Some(record) => record.id,
+        None => {
+            let row = TicketWorktree {
+                id: Uuid::new_v4(),
+                path: path.to_owned(),
+                workspace_id: ticket.workspace_id,
+                ticket_id: ticket.id,
+                branch: entry.branch.clone().unwrap_or_default(),
+                base: entry.start().0.unwrap_or_default().to_owned(),
+                base_commit: before.head.clone(),
+                created_at: Utc::now(),
+            };
+            let id = row.id;
+            db(state, move |store| store.record_ticket_worktree(&row)).await?;
+            id
+        }
+    };
+    let aside = format!("{path}.{REMOVING}");
+    let started = async {
+        tokio::fs::write(&note, id.to_string())
+            .await
+            .map_err(ApiError::internal)?;
+        move_worktree(repo, path, &aside).await
+    };
+    if let Err(error) = started.await {
+        let _ = tokio::fs::remove_file(&note).await;
+        if entry.legacy {
+            db(state, move |store| store.forget_ticket_worktree(id)).await?;
+        }
+        return Err(error);
+    }
+    reached("moved", path);
+    let kept = match remove_aside(state, repo, all, entry, before, &aside, moved).await {
+        Ok(Ok(freed_bytes)) => {
+            if before.unchanged
+                && let Err(error) = drop_empty_branch(state, repo, entry, &before.head).await
+            {
+                tracing::warn!(worktree = %path, "branch without work was kept: {}", error.message);
+            }
+            return Ok(Cleaned {
+                path: path.to_owned(),
+                outcome: Outcome::Removed,
+                freed_bytes,
+                reason: None,
+            });
+        }
+        Ok(Err(reason)) => Ok(skipped(path, reason)),
+        Err(error) => Err(error),
+    };
+    put_back(state, repo, path, &note, id, entry.legacy).await?;
+    kept
+}
+
+/// The last check and the removal; what it freed, or why it has to stay.
+async fn remove_aside(
+    state: &AppState,
+    repo: &Path,
+    all: &[GitWorktree],
+    entry: &Assessed,
+    before: &Facts,
+    aside: &str,
+    moved: &mut Vec<PathBuf>,
+) -> Result<std::result::Result<u64, &'static str>> {
+    let artifacts = entry.artifacts();
+    if !with_checkouts(aside, artifacts.clone()).await?.is_empty() {
+        return Ok(Err("nested_worktree"));
+    }
+    set_all_aside(state, aside, artifacts, moved).await?;
+    let place = PathBuf::from(aside);
+    let freed = tokio::task::spawn_blocking(move || walk(&place).bytes)
         .await
-        .unwrap_or(0);
+        .map_err(ApiError::internal)?;
+    let (base, start) = entry.start();
+    let now = facts(repo, aside, entry.branch.as_deref(), base, start).await?;
+    if let Some(reason) = holding(&now, entry.branch.as_deref()).first() {
+        return Ok(Err(reason));
+    }
+    if now.head != before.head || now.marker != before.marker || !now.artifacts.is_empty() {
+        return Ok(Err("changed"));
+    }
+    let needed = standing(state, &ledger(state).await?, all, &entry.tree).await?;
+    // Its own record, made just now, is no reason.
+    if let Some(reason) = needed.reasons.first() {
+        return Ok(Err(reason));
+    }
     // Without force, Git itself refuses changed and untracked files again.
-    workspace_io::git_worktree_remove(repo, path, false).await?;
-    if let Some(id) = entry.record.as_ref().map(|record| record.id) {
+    workspace_io::git_worktree_remove(repo, aside, false).await?;
+    Ok(Ok(freed))
+}
+
+/// Move a worktree back to its path, as it was before its removal began.
+async fn put_back(
+    state: &AppState,
+    repo: &Path,
+    path: &str,
+    note: &Path,
+    id: Uuid,
+    legacy: bool,
+) -> Result<()> {
+    move_worktree(repo, &format!("{path}.{REMOVING}"), path).await?;
+    tokio::fs::remove_file(note)
+        .await
+        .map_err(ApiError::internal)?;
+    if legacy {
         db(state, move |store| store.forget_ticket_worktree(id)).await?;
     }
-    if before.unchanged
-        && let Some(branch) = &before.branch
-        && let Err(error) = drop_empty_branch(repo, branch, &before.head).await
+    Ok(())
+}
+
+/// Move back a worktree whose removal was cut off, if it is this record's.
+async fn recover(state: &AppState, record: &TicketWorktree) -> Result<()> {
+    let aside = format!("{}.{REMOVING}", record.path);
+    let place = PathBuf::from(&aside);
+    if !tokio::task::spawn_blocking(move || plain_directory(&place))
+        .await
+        .map_err(ApiError::internal)?
     {
-        tracing::warn!(%branch, "branch without work was kept: {}", error.message);
+        return Ok(());
     }
-    Ok(Cleaned {
-        path: path.to_owned(),
-        outcome: Outcome::Removed,
-        freed_bytes,
-        reason: None,
-    })
+    let admin = said(Path::new(&aside), &["rev-parse", "--absolute-git-dir"]).await?;
+    let admin = Path::new(&admin);
+    let note = admin.join(REMOVING);
+    let id = tokio::fs::read_to_string(&note).await.unwrap_or_default();
+    if id != record.id.to_string() {
+        return Ok(());
+    }
+    let legacy = tokio::fs::symlink_metadata(admin.join(MARKER))
+        .await
+        .is_err();
+    let repo = root(state, record.workspace_id).await?;
+    put_back(state, &repo, &record.path, &note, record.id, legacy).await
 }
 
 /// Delete a task's branch that never had a commit and whose tip another ref
 /// also holds. Its reflog is checked too: commits made and reset away are
-/// still found there, and nowhere else.
-async fn drop_empty_branch(repo: &Path, branch: &str, head: &str) -> Result<()> {
+/// still found there, and nowhere else. Git deletes it only while it is still
+/// at `head`, so a commit made on it meanwhile keeps it.
+async fn drop_empty_branch(
+    state: &AppState,
+    repo: &Path,
+    entry: &Assessed,
+    head: &str,
+) -> Result<()> {
+    let (Some(branch), Some(ticket)) = (entry.branch.clone(), &entry.ticket) else {
+        return Ok(());
+    };
     let name = format!("refs/heads/{branch}");
-    if !branch.starts_with("tendly/")
-        || said(repo, &["rev-parse", "--verify", &name]).await? != head
-        || !workspace_io::git_never_committed(repo, branch).await
-    {
+    if !branch.starts_with("tendly/") || !workspace_io::git_never_committed(repo, &branch).await {
         return Ok(());
     }
     let exclude = format!("--exclude={name}");
     let own = said(
         repo,
-        &["rev-list", "--count", &name, "--not", &exclude, "--all"],
+        &["rev-list", "--count", head, "--not", &exclude, "--all"],
     )
     .await?;
-    if own == "0" {
-        workspace_io::git_branch_delete(repo, branch, true).await?;
+    let listed = workspace_io::git_branches(repo).await?;
+    if own != "0"
+        || listed
+            .worktrees
+            .iter()
+            .any(|tree| tree.branch.as_deref() == Some(branch.as_str()))
+    {
+        return Ok(());
     }
-    Ok(())
+    // No ticket starts to need it between asking and deleting.
+    let Ok(_changes) = tokio::time::timeout(LEDGER_WAIT, crate::orchestrator::CHANGES.lock()).await
+    else {
+        return Ok(());
+    };
+    let id = ticket.id;
+    if db(state, move |store| store.ticket_needed(id, &branch)).await? {
+        return Ok(());
+    }
+    reached("branch", &entry.tree.path);
+    raw(repo, &["update-ref", "-d", &name, head])
+        .await
+        .map(drop)
 }
 
 async fn clean_all(
@@ -1135,8 +1474,21 @@ pub(crate) async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<()> {
         .lock()
         .expect("next looks")
         .retain(|_, next| *next > now);
-    let mut emptied = HashSet::new();
+    let journal = state.state_dir.join(JOURNAL);
+    let _ = tokio::task::spawn_blocking(move || {
+        for file in std::fs::read_dir(journal).into_iter().flatten().flatten() {
+            finish(&file.path());
+        }
+    })
+    .await;
     for record in records {
+        // Gone, by cleanup or by hand; or left halfway by a run that ended.
+        if tokio::fs::symlink_metadata(&record.path).await.is_err() {
+            if let Err(error) = recover(state, &record).await {
+                tracing::warn!(worktree = %record.path, "worktree was not moved back: {}", error.message);
+            }
+            continue;
+        }
         if NEXT_LOOK
             .lock()
             .expect("next looks")
@@ -1151,7 +1503,7 @@ pub(crate) async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<()> {
         {
             continue;
         }
-        let next = match sweep_one(state, &record, now, &mut emptied).await {
+        let next = match sweep_one(state, &record, now).await {
             Ok(next) => next,
             Err(error) => {
                 tracing::warn!(worktree = %record.path, "worktree cleanup: {}", error.message);
@@ -1173,23 +1525,14 @@ async fn sweep_one(
     state: &AppState,
     record: &TicketWorktree,
     now: DateTime<Utc>,
-    emptied: &mut HashSet<WorkspaceId>,
 ) -> Result<Option<DateTime<Utc>>> {
     let repo = root(state, record.workspace_id).await?;
-    if emptied.insert(record.workspace_id) {
-        empty_trash(&repo).await;
-    }
     let later = now + Duration::hours(LOOK_AGAIN_HOURS);
     let all = workspace_io::git_branches(&repo).await?.worktrees;
     let Some(tree) = all
         .iter()
         .find(|tree| tree.path == record.path && !tree.main)
     else {
-        // Removed by hand, or with its task.
-        if matches!(tokio::fs::try_exists(&record.path).await, Ok(false)) {
-            let id = record.id;
-            db(state, move |store| store.forget_ticket_worktree(id)).await?;
-        }
         return Ok(Some(later));
     };
     // Looked at without the lock first; most have nothing to do.
