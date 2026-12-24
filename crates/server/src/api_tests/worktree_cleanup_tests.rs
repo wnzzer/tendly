@@ -1654,3 +1654,222 @@ async fn work_saved_late_is_kept_as_long_from_then_on() {
     assert!(!look(10).await);
     assert!(rig.has_branch(&made.branch));
 }
+
+// What a second review found.
+
+#[tokio::test]
+async fn finishing_a_task_needs_the_confirmation_until_the_very_deletion() {
+    let rig = Rig::new();
+    for action in ["close", "merge"] {
+        let made = rig.delivered(action, 1);
+        commit(&made.path, action, "x");
+        let url = format!("/api/sessions/{}/task", made.session.id);
+        let finish = async |confirm: Option<&Value>| {
+            let mut input = json!({});
+            if action == "close" {
+                input["discard"] = json!(true);
+            }
+            if let Some(confirm) = confirm {
+                input["confirm"] = confirm.clone();
+            }
+            call(rig.f.app(), "POST", &format!("{url}/{action}"), input).await
+        };
+        let env = made.path.join(".env");
+        fs::write(&env, "KEY=x").unwrap();
+        // Its own branch in its own place, but nobody said what they saw.
+        let (code, refused) = finish(None).await;
+        assert!(env.exists(), "{action}: {refused}");
+        assert_eq!(code, StatusCode::CONFLICT, "{action}: {refused}");
+        // Written while the agent there is being stopped.
+        fs::remove_file(&env).unwrap();
+        let (_, shown) = call(rig.f.app(), "GET", &url, Value::Null).await;
+        let to = env.clone();
+        at(&made.path, "settled", move || {
+            fs::write(to, "KEY=y").unwrap()
+        });
+        let (code, refused) = finish(Some(&shown["confirm"])).await;
+        assert!(env.exists(), "{action}: {refused}");
+        assert_eq!(code, StatusCode::CONFLICT, "{action}: {refused}");
+        assert!(rig.has_branch(&made.branch));
+        assert!(!rig.repo.join(action).exists(), "merged all the same");
+        // On what it holds now, it goes.
+        let (_, shown) = call(rig.f.app(), "GET", &url, Value::Null).await;
+        let (code, done) = finish(Some(&shown["confirm"])).await;
+        assert_eq!(code, StatusCode::OK, "{action}: {done}");
+        assert!(!made.path.exists());
+    }
+}
+
+impl Rig {
+    /// Archive a session and delete it.
+    async fn delete_session(&self, session: &Session) {
+        let store = &self.f.state.store;
+        store.set_session_archived(session.id, true).unwrap();
+        let url = format!("/api/sessions/{}", session.id);
+        let (code, done) = call(self.f.app(), "DELETE", &url, Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{done}");
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_session_takes_only_its_own_empty_worktree() {
+    let rig = Rig::new();
+    // Another branch where its worktree was.
+    let moved = rig.delivered("moved", 1);
+    let path = moved.path.to_str().unwrap();
+    let away = rig.f.path.join("away");
+    let to = away.to_str().unwrap();
+    git(&rig.repo, &["worktree", "move", path, to]);
+    git(&rig.repo, &["worktree", "add", "-q", "-b", "second", path]);
+    commit(&moved.path, "work", "x");
+    rig.delete_session(&moved.session).await;
+    assert!(moved.path.join("work").exists() && away.exists());
+    assert!(rig.has_branch("second") && rig.has_branch(&moved.branch));
+    // Switched to another branch in place.
+    let switched = rig.delivered("switched", 1);
+    git(&switched.path, &["checkout", "-q", "-b", "third"]);
+    rig.delete_session(&switched.session).await;
+    assert!(switched.path.exists() && rig.has_branch(&switched.branch));
+    // Files Git says nothing of.
+    let env = rig.delivered("env", 1);
+    fs::write(env.path.join(".env"), "KEY=x").unwrap();
+    rig.delete_session(&env.session).await;
+    assert!(env.path.join(".env").exists() && rig.has_branch(&env.branch));
+    let hidden = rig.delivered("hidden", 1);
+    hide_a_change(&hidden.path);
+    rig.delete_session(&hidden.session).await;
+    assert!(hidden.path.join("file").exists() && rig.has_branch(&hidden.branch));
+    // An empty one goes, build output or not.
+    let empty = rig.delivered("empty", 1);
+    build_output(&empty.path);
+    rig.delete_session(&empty.session).await;
+    assert!(!empty.path.exists() && !rig.has_branch(&empty.branch));
+}
+
+fn hide_a_change(tree: &Path) {
+    git(tree, &["update-index", "--assume-unchanged", "file"]);
+    fs::write(tree.join("file"), "only here\n").unwrap();
+    assert_eq!(output(tree, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
+async fn deleting_a_session_searches_its_worktree_without_the_shared_lock() {
+    let rig = Rig::new();
+    let made = rig.delivered("slow", 1);
+    let operations = rig.f.state.operations.clone();
+    let path = made.path.to_str().unwrap().to_owned();
+    let (tell, told) = std::sync::mpsc::channel();
+    at(&made.path, "forgetting", move || {
+        let free = operations.try_lock().is_ok();
+        let kept = crate::worktree_cleanup::unclaimed(&path).is_err();
+        tell.send((free, kept)).unwrap();
+    });
+    rig.delete_session(&made.session).await;
+    assert_eq!(told.try_recv(), Ok((true, true)), "(lock free, path kept)");
+    assert!(!made.path.exists());
+    assert!(crate::worktree_cleanup::unclaimed(made.path.to_str().unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn only_a_build_directory_is_left_out_of_a_confirmation() {
+    let rig = Rig::new();
+    let path = rig.added("names", "names");
+    fs::create_dir_all(path.join("dist/sub/node_modules")).unwrap();
+    for name in ["dist/target", "dist/sub/.turbo"] {
+        fs::write(path.join(name), "old").unwrap();
+        for force in [false, true] {
+            let row = rig.shown(&path).await;
+            fs::write(path.join(name), format!("mine {force}")).unwrap();
+            let (code, error) = rig.delete(&row, force).await;
+            assert!(path.exists(), "{name}: {error}");
+            assert_eq!(code, StatusCode::CONFLICT, "{name}: {error}");
+        }
+    }
+    let row = rig.shown(&path).await;
+    fs::write(path.join("dist/sub/node_modules/built"), "x").unwrap();
+    let (code, error) = rig.delete(&row, false).await;
+    assert_eq!(code, StatusCode::OK, "{error}");
+}
+
+#[tokio::test]
+async fn staging_something_else_asks_again() {
+    let rig = Rig::new();
+    let path = rig.added("staged", "staged");
+    let stage = |text: &str, mode: &str| {
+        let source = rig.f.path.join("staged-text");
+        fs::write(&source, text).unwrap();
+        let id = output(&path, &["hash-object", "-w", source.to_str().unwrap()]);
+        let entry = format!("{mode},{id},file");
+        git(&path, &["update-index", "--cacheinfo", &entry]);
+        assert!(output(&path, &["status", "--porcelain"]).starts_with("MM"));
+    };
+    fs::write(path.join("file"), "one\ntwo\nthree\n").unwrap();
+    for (text, mode) in [("one\nthree\n", "100644"), ("one\nthree\n", "100755")] {
+        stage("one\ntwo\n", "100644");
+        let row = rig.shown(&path).await;
+        stage(text, mode);
+        let (code, error) = rig.delete(&row, true).await;
+        assert!(path.exists(), "{error}");
+        assert_eq!(code, StatusCode::CONFLICT, "{error}");
+    }
+    let (code, error) = rig.delete(&rig.shown(&path).await, true).await;
+    assert_eq!(code, StatusCode::OK, "{error}");
+}
+
+#[tokio::test]
+async fn cleaning_up_merged_branches_keeps_changes_git_was_told_to_hide() {
+    let rig = Rig::new();
+    let path = rig.added("hidden", "hidden");
+    commit(&path, "work", "x");
+    git(&rig.repo, &["merge", "-q", "--no-edit", "hidden"]);
+    hide_a_change(&path);
+    let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
+    let input = json!({ "branches": ["hidden"] });
+    let (code, done) = call(rig.f.app(), "POST", &url, input).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert!(path.exists() && rig.has_branch("hidden"), "{done}");
+    assert_eq!(
+        fs::read_to_string(path.join("file")).unwrap(),
+        "only here\n"
+    );
+    assert!(done.to_string().contains("told to hide"), "{done}");
+}
+
+#[tokio::test]
+async fn a_session_moved_away_during_a_deletion_stays_where_it_went() {
+    let rig = Rig::new();
+    let there = rig.added("there", "there");
+    for way in ["remove", "cleanup"] {
+        let path = rig.added(way, way);
+        commit(&path, way, "x");
+        git(&rig.repo, &["merge", "-q", "--no-edit", way]);
+        let store = rig.f.state.store.clone();
+        let [moves, stays] = ["moves", "stays"].map(|title| {
+            let made = store.create_session(rig.workspace, ProviderKind::Terminal, title);
+            let id = made.unwrap().id;
+            store
+                .set_session_checkout(id, path.to_str(), Some(way), None, way)
+                .unwrap();
+            id
+        });
+        let (to, other) = (there.clone(), store.clone());
+        at(&path, "searched", move || {
+            other
+                .set_session_checkout(moves, to.to_str(), Some("there"), None, "there")
+                .unwrap();
+        });
+        if way == "remove" {
+            let (code, error) = rig.delete(&rig.shown(&path).await, false).await;
+            assert_eq!(code, StatusCode::OK, "{error}");
+        } else {
+            let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
+            let input = json!({ "branches": [way] });
+            let (code, done) = call(rig.f.app(), "POST", &url, input).await;
+            assert_eq!(code, StatusCode::OK, "{done}");
+        }
+        assert!(!path.exists(), "{way}");
+        let bound = |id| store.get_session(id).unwrap().unwrap().checkout_path;
+        assert_eq!(bound(moves).as_deref(), there.to_str(), "{way}");
+        assert_eq!(bound(stays), None, "{way}");
+    }
+}

@@ -588,13 +588,17 @@ pub(crate) fn running(state: &AppState, sessions: &[Session]) -> usize {
 }
 
 /// Stopped sessions of a removed worktree go back to the workspace directory,
-/// so none is left pointing at a directory that is gone.
+/// so none is left pointing at a directory that is gone. Which ones they are is
+/// asked now: one may have been moved elsewhere since. Called with the path
+/// still claimed, so nothing new is bound to it.
 async fn send_home(
     state: &AppState,
-    sessions: Vec<Session>,
+    id: WorkspaceId,
+    path: &str,
     listed: &workspace_io::GitBranches,
 ) -> Result<()> {
-    for session in sessions {
+    let _guard = state.operations.lock().await;
+    for session in bound_to(state, id, path).await? {
         let sid = session.id;
         let branch = listed.current.clone();
         let label = branch.clone().unwrap_or_else(|| "Detached HEAD".into());
@@ -613,7 +617,7 @@ async fn claim(
     state: &AppState,
     id: WorkspaceId,
     path: &str,
-) -> Result<(crate::worktree_cleanup::Claim, Vec<Session>)> {
+) -> Result<crate::worktree_cleanup::Claim> {
     let _guard = state.operations.lock().await;
     crate::worktree_cleanup::unclaimed(path)?;
     let bound = bound_to(state, id, path).await?;
@@ -623,7 +627,7 @@ async fn claim(
             "{running} session(s) are running in this worktree. End them or move them to another branch first."
         )));
     }
-    Ok((crate::worktree_cleanup::Claim::take(path)?, bound))
+    crate::worktree_cleanup::Claim::take(path)
 }
 
 /// Remove a worktree. A session running in it refuses the removal; stopped
@@ -638,11 +642,11 @@ async fn remove_worktree(
     tokio::spawn(async move {
         let repo = root(&state, id).await?;
         let (path, confirm) = (input.path.as_str(), input.confirm.as_deref());
-        let (_claim, bound) = claim(&state, id, path).await?;
+        let _claim = claim(&state, id, path).await?;
         crate::worktree_cleanup::nothing_inside(&state, &repo, path).await?;
         crate::worktree_cleanup::remove(&state, &repo, path, input.force, confirm).await?;
         let listed = workspace_io::git_branches(&repo).await?;
-        send_home(&state, bound, &listed).await?;
+        send_home(&state, id, path, &listed).await?;
         Ok(Json(listed))
     })
     .await
@@ -711,32 +715,16 @@ async fn remove_merged(
     repo: &std::path::Path,
     path: &str,
     branch: &str,
-) -> Result<Vec<Session>> {
+) -> Result<()> {
     if running(state, &bound_to(state, id, path).await?) > 0 {
         return Err(ApiError::conflict("A session is running in its worktree."));
     }
-    let (_claim, bound) = claim(state, id, path).await?;
-    let confirm = crate::worktree_cleanup::confirmation(path).await?;
-    let tree = std::path::Path::new(path);
-    let on = workspace_io::git_text(tree, &["symbolic-ref", "--short", "-q", "HEAD"]).await?;
-    if on.as_deref() != Some(branch) {
-        return Err(ApiError::conflict("Its worktree is on another branch now."));
-    }
-    let changes = workspace_io::git_text(tree, &["status", "--porcelain"]);
-    if changes.await?.is_none_or(|changes| !changes.is_empty()) {
-        return Err(ApiError::conflict("Its worktree has uncommitted changes."));
-    }
-    let ignored = crate::worktree_cleanup::ignored_files(path).await?;
-    if !ignored.is_empty() {
-        let names = ignored.iter().take(3).cloned().collect::<Vec<_>>();
-        return Err(ApiError::conflict(format!(
-            "Its worktree has files Git ignores: {}",
-            names.join(", ")
-        )));
-    }
+    let _claim = claim(state, id, path).await?;
+    let confirm = crate::worktree_cleanup::holds_nothing(path, branch).await?;
     crate::worktree_cleanup::nothing_inside(state, repo, path).await?;
     crate::worktree_cleanup::remove(state, repo, path, false, Some(&confirm)).await?;
-    Ok(bound)
+    let listed = workspace_io::git_branches(repo).await?;
+    send_home(state, id, path, &listed).await
 }
 
 /// Delete branches whose work is already on the base branch, checked again
@@ -759,7 +747,6 @@ async fn cleanup_branches(
     names.sort();
     names.dedup();
     let mut results = Vec::new();
-    let mut homeless = Vec::new();
     for name in names.into_iter().take(200) {
         let skip = |reason: &str| CleanupResult {
             name: name.clone(),
@@ -793,14 +780,11 @@ async fn cleanup_branches(
             results.push(skip("It has new commits."));
             continue;
         }
-        if let Some(path) = &candidate.worktree {
-            match remove_merged(&state, id, &repo, path, &name).await {
-                Ok(bound) => homeless.extend(bound),
-                Err(error) => {
-                    results.push(skip(&error.message));
-                    continue;
-                }
-            }
+        if let Some(path) = &candidate.worktree
+            && let Err(error) = remove_merged(&state, id, &repo, path, &name).await
+        {
+            results.push(skip(&error.message));
+            continue;
         }
         if moved().await {
             results.push(skip("It has new commits."));
@@ -817,7 +801,6 @@ async fn cleanup_branches(
         }
     }
     let listed = workspace_io::git_branches(&repo).await?;
-    send_home(&state, homeless, &listed).await?;
     Ok(Json(CleanupOutcome {
         results,
         branches: listed,

@@ -10,6 +10,7 @@
 use crate::{
     ApiError, AppState, Result, db, root, session_record,
     workspace_io::{self, COMMIT_TIMEOUT, GIT_TIMEOUT, GitDiff, git_error, git_text, run_git},
+    worktree_cleanup::Claim,
 };
 use axum::{
     Json, Router,
@@ -42,6 +43,10 @@ async fn task_of(state: &AppState, session: &Session) -> Result<Task> {
     };
     crate::worktree_cleanup::unclaimed(&worktree)?;
     let repo = root(state, session.workspace_id).await?;
+    valid_task(repo, worktree, branch, base).await
+}
+
+async fn valid_task(repo: PathBuf, worktree: String, branch: String, base: String) -> Result<Task> {
     workspace_io::valid_branch(&repo, &branch).await?;
     if workspace_io::valid_branch(&repo, &base).await.is_err() {
         workspace_io::valid_rev(&repo, &base).await?;
@@ -117,15 +122,15 @@ async fn search(state: &AppState, id: SessionId) -> Result<()> {
     Ok(())
 }
 
-/// Stop the task's session for good, if its worktree is the task's own and,
-/// where the page said what it showed, still holds that. Answers what the
-/// deletion is bound to from here on.
+/// Stop the task's session for good, if its worktree is the task's own and
+/// holds what the page showed, before that and after it. The deletion compares
+/// with the same `shown` once more.
 async fn settle_confirmed(
     state: &AppState,
     session: &Session,
     task: &Task,
     shown: Option<&str>,
-) -> Result<String> {
+) -> Result<()> {
     // Another worktree may have been made at the same path.
     let own = checked_out(&task.repo, &task.branch).await?;
     if own.as_deref() != Some(task.worktree.as_str()) && FsPath::new(&task.worktree).exists() {
@@ -134,11 +139,10 @@ async fn settle_confirmed(
             task.worktree, task.branch
         )));
     }
-    if shown.is_some() {
-        crate::worktree_cleanup::still_confirmed(&task.worktree, shown).await?;
-    }
+    crate::worktree_cleanup::still_confirmed(&task.worktree, shown).await?;
     settle(state, session).await?;
-    crate::worktree_cleanup::confirmation(&task.worktree).await
+    crate::worktree_cleanup::reached("settled", &task.worktree);
+    crate::worktree_cleanup::still_confirmed(&task.worktree, shown).await
 }
 
 /// Where a branch is checked out, if anywhere.
@@ -493,7 +497,7 @@ async fn merge_task(
             "Review and finish can merge a task only into a local branch",
         ));
     }
-    let confirm = settle_confirmed(&state, &session, &task, confirm).await?;
+    settle_confirmed(&state, &session, &task, confirm).await?;
     let dirty = uncommitted(&task).await?;
     if dirty > 0 {
         return Err(ApiError::conflict(format!(
@@ -608,7 +612,7 @@ async fn merge_task(
             }
         }
     }
-    put_away(&state, &session, &task, false, &confirm).await
+    put_away(&state, &session, &task, false, confirm).await
 }
 
 #[derive(Deserialize)]
@@ -639,7 +643,7 @@ async fn close_task(
         ));
     }
     workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await?;
-    let confirm = settle_confirmed(&state, &session, &task, confirm).await?;
+    settle_confirmed(&state, &session, &task, confirm).await?;
     if !input.discard {
         let dirty = uncommitted(&task).await?;
         let (ahead, _) = ahead_behind(&task).await?;
@@ -650,7 +654,7 @@ async fn close_task(
             )));
         }
     }
-    put_away(&state, &session, &task, input.discard, &confirm).await
+    put_away(&state, &session, &task, input.discard, confirm).await
 }
 
 /// The worktree removed, the branch deleted, the session back in the
@@ -665,7 +669,7 @@ async fn put_away(
     session: &Session,
     task: &Task,
     discard: bool,
-    confirm: &str,
+    confirm: Option<&str>,
 ) -> Result<Json<Session>> {
     let workspace_id = session.workspace_id;
     let (own, path) = (session.id, task.worktree.clone());
@@ -686,9 +690,10 @@ async fn put_away(
         ));
     }
     if workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await? {
-        crate::worktree_cleanup::remove(state, &task.repo, &task.worktree, discard, Some(confirm))
+        crate::worktree_cleanup::remove(state, &task.repo, &task.worktree, discard, confirm)
             .await?;
     } else {
+        crate::worktree_cleanup::still_confirmed(&task.worktree, confirm).await?;
         let _ = git_text(&task.repo, &["worktree", "prune"]).await;
     }
     workspace_io::git_branch_delete(&task.repo, &task.branch, true).await?;
@@ -708,50 +713,62 @@ async fn put_away(
     Ok(Json(archived))
 }
 
-/// A temporary isolated session is being discarded: its worktree and branch
-/// go with it when they hold nothing -- no commits past the base, nothing
-/// uncommitted. Work is never thrown away this way; it stays for the person.
-pub async fn forget(state: &AppState, session: &Session) {
-    let Ok(task) = task_of(state, session).await else {
-        return;
-    };
-    // Kept from the cleanup and from new sessions until it is done; what it
-    // holds is read before it is judged empty.
-    let Ok(_claim) = crate::worktree_cleanup::Claim::take(&task.worktree) else {
-        return;
-    };
-    let Ok(confirm) = crate::worktree_cleanup::confirmation(&task.worktree).await else {
-        return;
-    };
-    let empty = matches!(ahead_behind(&task).await, Ok((0, _)))
-        && matches!(uncommitted(&task).await, Ok(0));
-    let workspace_id = session.workspace_id;
-    let (own, path) = (session.id, task.worktree.clone());
+/// Keep the worktree of an isolated session being deleted, for `forget`. Taken
+/// under the operations lock, as sessions start: none comes there afterwards.
+/// None where another session has it, or it is still being prepared.
+pub async fn leave(state: &AppState, session: &Session) -> Option<Claim> {
+    let path = session.checkout_path.clone()?;
+    session.checkout_base.as_ref()?;
+    let (own, workspace_id, place) = (session.id, session.workspace_id, path.clone());
     let shared = db(state, move |s| s.list_sessions(Some(workspace_id)))
         .await
-        .map(|all| {
+        .map_or(true, |all| {
             all.iter().any(|other| {
-                other.id != own && other.checkout_path.as_deref() == Some(path.as_str())
+                other.id != own && other.checkout_path.as_deref() == Some(place.as_str())
             })
-        })
-        .unwrap_or(true);
-    if !empty || shared || crate::worktree_setup::preparing(state, &task.worktree) {
-        return;
+        });
+    if shared || crate::worktree_setup::preparing(state, &path) {
+        return None;
     }
-    let (repo, path) = (&task.repo, &task.worktree);
-    let removed = async {
-        crate::worktree_cleanup::nothing_inside(state, repo, path).await?;
-        crate::worktree_cleanup::remove(state, repo, path, false, Some(&confirm)).await
+    Claim::take(&path).ok()
+}
+
+/// An isolated session was deleted: its worktree and branch go with it when
+/// they are still its own and hold nothing -- no commits past the base, and no
+/// file the cleanup would keep. Work is never thrown away this way; it stays
+/// for the person. Searching it may take a while, so no lock is held.
+pub async fn forget(state: &AppState, session: &Session, _claim: Claim) {
+    if let Err(error) = forget_empty(state, session).await {
+        tracing::warn!(session = %session.id, "Task worktree was not removed: {}", error.message);
+    }
+}
+
+async fn forget_empty(state: &AppState, session: &Session) -> Result<()> {
+    let (Some(path), Some(branch), Some(base)) = (
+        session.checkout_path.clone(),
+        session.checkout_branch.clone(),
+        session.checkout_base.clone(),
+    ) else {
+        return Ok(());
     };
-    match removed.await {
-        Ok(()) => {
-            // Nothing past the base, checked above; Git would ask for it merged into HEAD.
-            let _ = workspace_io::git_branch_delete(&task.repo, &task.branch, true).await;
-        }
-        Err(error) => {
-            tracing::warn!(worktree = %task.worktree, "Task worktree was not removed: {}", error.message)
-        }
+    let repo = root(state, session.workspace_id).await?;
+    let task = valid_task(repo, path, branch, base).await?;
+    let (repo, path) = (&task.repo, task.worktree.as_str());
+    crate::worktree_cleanup::reached("forgetting", path);
+    // What it holds is read before it is judged empty.
+    let confirm = crate::worktree_cleanup::holds_nothing(path, &task.branch).await?;
+    // Also where the directory is gone and only Git's record is left.
+    if checked_out(repo, &task.branch).await?.as_deref() != Some(path) {
+        return Err(ApiError::conflict("Its worktree is on another branch now."));
     }
+    if ahead_behind(&task).await?.0 > 0 {
+        return Ok(());
+    }
+    crate::worktree_cleanup::nothing_inside(state, repo, path).await?;
+    crate::worktree_cleanup::remove(state, repo, path, false, Some(&confirm)).await?;
+    // Nothing past the base, checked above; Git would ask for it merged into HEAD.
+    workspace_io::git_branch_delete(repo, &task.branch, true).await?;
+    Ok(())
 }
 
 pub fn routes() -> Router<AppState> {

@@ -2518,6 +2518,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Delete {count} branches whose work is already on {base}?": "删除 {count} 个改动已在 {base} 上的分支？",
   "A worktree holding one goes too, unless a session runs there or it holds uncommitted changes or files Git ignores, such as .env.":
     "检出了这些分支的独立目录会一起删除；有会话在跑、有未提交改动或有 .env 等被 Git 忽略的文件时保留。",
+  "Its worktree has changes Git was told to hide.": "它的独立目录里有让 Git 不检查改动的文件。",
   "Its worktree has files Git ignores: {path}": "它的独立目录里有被 Git 忽略的文件：{path}",
   "Its worktree is on another branch now.": "它的独立目录已切换到别的分支。",
   "It has new commits.": "它有新的提交。",

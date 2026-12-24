@@ -132,7 +132,7 @@ pub(crate) type Step = Box<dyn FnOnce() + Send>;
 pub(crate) static STEPS: LazyLock<Mutex<HashMap<(String, &'static str), Step>>> =
     LazyLock::new(Mutex::default);
 
-fn reached(_step: &'static str, _path: &str) {
+pub(crate) fn reached(_step: &'static str, _path: &str) {
     #[cfg(test)]
     {
         let step = STEPS
@@ -309,8 +309,9 @@ fn real_directory(root: &Path, relative: &str) -> bool {
 }
 
 /// Add what is at `path` to a seal, without following links or reading files:
-/// each file under it by name, size and time. What a build makes again is left
-/// out, so that building does not undo a confirmation.
+/// each file under it by name, size and time. A directory a build makes again
+/// is left out, so that building does not undo a confirmation; a file or a link
+/// that only has the name is not.
 fn seal_path(seal: &mut Sha256, path: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return seal.update(b"\0gone");
@@ -324,8 +325,11 @@ fn seal_path(seal: &mut Sha256, path: &Path) {
         seal.update(b"\0(");
         for name in names {
             seal.update(name.as_encoded_bytes());
-            if !REBUILDABLE.iter().any(|one| name == *one) {
-                seal_path(seal, &path.join(name));
+            let place = path.join(&name);
+            let built = REBUILDABLE.iter().any(|one| name == *one)
+                && std::fs::symlink_metadata(&place).is_ok_and(|meta| meta.is_dir());
+            if !built {
+                seal_path(seal, &place);
             }
             seal.update(b"\0");
         }
@@ -342,8 +346,8 @@ fn seal_path(seal: &mut Sha256, path: &Path) {
 /// What a worktree holds now, its commits aside.
 ///
 /// `seal` changes with the worktree itself (its Git directory, the directory's
-/// identity, its branch and commit) and with every changed, untracked and
-/// ignored file in it, build output aside.
+/// identity, its branch and commit), with what is staged, and with every
+/// changed, untracked and ignored file in it, build output aside.
 async fn contents(tree: &Path) -> Result<Facts> {
     let admin = PathBuf::from(said(tree, &["rev-parse", "--absolute-git-dir"]).await?);
     let mut facts = Facts {
@@ -423,10 +427,24 @@ async fn contents(tree: &Path) -> Result<Facts> {
             places.push(place);
         }
     }
+    // The mode and object each changed file has in the index, which the letters
+    // above do not tell: staging another part of a file leaves them as they are.
+    let staged = raw(
+        tree,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--no-show-stash",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await?;
     let mut seal = Sha256::new();
     let own = (&admin, facts.identity, identity(&admin).ok());
     seal.update(format!(
-        "{own:?} {:?} {:?} {listed:?}",
+        "{own:?} {:?} {:?} {listed:?} {staged:?}",
         facts.branch, facts.head
     ));
     facts.seal = tokio::task::spawn_blocking(move || {
@@ -1562,9 +1580,28 @@ pub(crate) async fn confirmation(path: &str) -> Result<String> {
     Ok(contents(tree).await?.seal)
 }
 
-/// The names of files Git ignores in a worktree, build output aside.
-pub(crate) async fn ignored_files(path: &str) -> Result<Vec<String>> {
-    Ok(contents(Path::new(path)).await?.ignored)
+/// Refuse a worktree that is not on `branch`, or has any file the cleanup would
+/// keep it for: for one that goes without the person being shown what is in it.
+/// Answers what its deletion is bound to.
+pub(crate) async fn holds_nothing(path: &str, branch: &str) -> Result<String> {
+    let tree = Path::new(path);
+    if !workspace_io::check_worktree_for_removal(tree).await? {
+        return Ok("missing".to_owned());
+    }
+    let facts = contents(tree).await?;
+    let why = if facts.branch.as_deref() != Some(branch) {
+        "Its worktree is on another branch now.".to_owned()
+    } else if facts.uncommitted || facts.untracked {
+        "Its worktree has uncommitted changes.".to_owned()
+    } else if facts.hidden {
+        "Its worktree has changes Git was told to hide.".to_owned()
+    } else if !facts.ignored.is_empty() {
+        let names = facts.ignored.iter().take(3).cloned().collect::<Vec<_>>();
+        format!("Its worktree has files Git ignores: {}", names.join(", "))
+    } else {
+        return Ok(facts.seal);
+    };
+    Err(ApiError::conflict(why))
 }
 
 /// Refuse a worktree with another checkout or a workspace in it, whoever asks
