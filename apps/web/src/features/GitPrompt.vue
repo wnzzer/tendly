@@ -75,6 +75,13 @@ function submit() {
 </template>
 
 <style>
+.git-prompt .form-description {
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
 .git-prompt input:not([type="checkbox"]),
 .git-prompt textarea {
   font-family: var(--mono);

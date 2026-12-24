@@ -33,7 +33,8 @@ export function branchesByWorkspace(statuses: Readonly<Record<string, GitStatus>
  */
 export interface WorkspaceGitContext {
   branch(workspaceId: string): string | undefined;
-  openGit(workspaceId: string): void;
+  /** With `checkout`, the changes in that worktree instead of the workspace directory. */
+  openGit(workspaceId: string, checkout?: string): void;
 }
 export const WORKSPACE_GIT: InjectionKey<WorkspaceGitContext> = Symbol("workspace-git");
 

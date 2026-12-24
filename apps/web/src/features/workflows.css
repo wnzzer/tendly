@@ -1157,22 +1157,22 @@
 .commit-form {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 10px 9px;
+  gap: var(--space-2);
+  padding: var(--space-3);
   border-bottom: 1px solid var(--fill);
   flex-shrink: 0;
 }
 .commit-form > textarea {
-  padding: 8px;
-  font-size: var(--text-xs);
-  line-height: 17px;
-  color: var(--ink-soft);
+  padding: 8px 10px;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--ink);
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   width: 100%;
   resize: vertical;
-  min-height: 53px;
+  min-height: 58px;
   max-height: 150px;
 }
 .commit-form > textarea::placeholder {
@@ -1187,14 +1187,15 @@
   min-height: 0;
 }
 .git-group {
-  padding: 7px 0;
+  padding: var(--space-2) 0 var(--space-1);
 }
 .git-group > header {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-2);
   justify-content: space-between;
-  padding: 5px 9px;
+  min-height: 28px;
+  padding: 0 var(--space-3);
 }
 .git-group > header > strong {
   font-size: var(--text-xs);
@@ -1202,7 +1203,8 @@
   color: var(--muted);
 }
 .git-group > header > strong > span {
-  color: var(--faint);
+  color: var(--muted);
+  font-weight: 400;
   margin-left: 4px;
 }
 .git-group .text-button {
@@ -1213,26 +1215,27 @@
   display: flex;
   align-items: center;
   min-width: 0;
-  margin: 1px 4px;
-  border-radius: var(--radius-xs);
+  margin: 1px 6px;
+  border-radius: var(--radius-sm);
 }
 .git-file:hover {
   background: var(--fill);
 }
 .git-file.selected {
-  background: var(--ok-soft);
+  background: var(--selected);
 }
 .git-file-open {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 8px 6px;
+  gap: var(--space-2);
+  min-height: 32px;
+  padding: 0 6px;
   border: 0;
   background: none;
   flex: 1;
   min-width: 0;
-  font-size: var(--text-xs);
-  color: var(--muted);
+  font-size: var(--text-sm);
+  color: var(--ink-soft);
 }
 .git-file-open > span:last-child {
   overflow: hidden;
@@ -1242,23 +1245,23 @@
 }
 /* Change letters and line counts are neutral: the diff itself carries the colour. */
 .git-file-code {
-  color: var(--faint);
+  color: var(--muted);
   font-size: var(--text-xs);
   font-family: var(--mono);
-  min-width: 9px;
+  min-width: 12px;
+  text-align: center;
 }
 .git-file-code.staged {
   color: var(--muted);
 }
 .git-file .icon-button {
-  font-size: var(--text-md);
-  width: 25px;
-  height: 24px;
-  color: var(--faint);
+  width: 28px;
+  height: 28px;
+  color: var(--muted);
 }
 .group-empty {
-  color: var(--faint);
-  padding: 5px 10px 9px;
+  color: var(--muted);
+  padding: 4px var(--space-3) 10px;
   font-size: var(--text-xs);
 }
 .diff-view {
@@ -1269,16 +1272,16 @@
   overflow: hidden;
 }
 .diff-title {
-  min-height: 37px;
+  min-height: 40px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 11px;
+  gap: var(--space-2);
+  padding: 4px var(--space-2) 4px var(--space-3);
   border-bottom: 1px solid var(--fill);
   background: var(--surface);
   font-family: var(--mono);
   font-size: var(--text-xs);
-  color: var(--muted);
+  color: var(--ink-soft);
   flex-shrink: 0;
 }
 .diff-title > span:first-child {
@@ -1286,11 +1289,11 @@
 }
 .diff-badge {
   background: var(--fill);
-  color: var(--faint);
+  color: var(--muted);
   font-size: var(--text-xs);
   font-family: var(--font-body);
-  border-radius: var(--radius-xs);
-  padding: 2px 4px;
+  border-radius: var(--radius-full);
+  padding: 1px 8px;
   white-space: nowrap;
 }
 .diff-lines {
@@ -1345,53 +1348,19 @@
 .diff-line.removed .line-number {
   color: var(--faint);
 }
+/* Narrow: the list over the diff, each with the pane's whole width. */
 @container git (max-width: 570px) {
   .git-content {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(110px, 40%) minmax(100px, 1fr);
+    grid-template-rows: minmax(200px, 55%) minmax(100px, 1fr);
   }
   .git-sidebar {
     border-right: 0;
     border-bottom: 1px solid var(--fill-hover);
-    display: grid;
-    grid-template-columns: minmax(105px, 39%) minmax(0, 1fr);
-  }
-  .commit-form {
-    border: 0;
-    border-right: 1px solid var(--fill);
-    justify-content: flex-start;
-    align-self: start;
-  }
-  .git-groups {
-    overflow: auto;
-  }
-  .git-file-open {
-    padding-top: 5px;
-    padding-bottom: 5px;
-  }
-  .git-group {
-    padding: 2px 0;
-  }
-  .git-group > header {
-    padding: 3px 8px;
-  }
-  .git-group > header > strong {
-    font-size: var(--text-xs);
   }
   .git-pane .pane-empty {
-    padding: 18px 12px;
+    padding: 20px 16px;
     gap: 8px;
-  }
-  .git-pane .empty-icon {
-    width: 43px;
-    height: 43px;
-    border-radius: var(--radius-lg);
-  }
-  .git-pane .pane-empty h3 {
-    font-size: var(--text-sm);
-  }
-  .git-pane .pane-empty p {
-    font-size: var(--text-xs);
   }
 }
 .modal-backdrop {
@@ -1712,7 +1681,7 @@
   padding: 6px 0;
 }
 .git-pane.is-phone .git-group > header {
-  padding: 8px 14px;
+  padding: 4px 14px;
 }
 .git-pane.is-phone .git-group > header > strong {
   font-size: var(--text-md);
@@ -1739,7 +1708,6 @@
 .git-pane.is-phone .git-file .icon-button {
   width: 40px;
   height: 44px;
-  font-size: var(--text-xl);
 }
 .git-pane.is-phone .group-empty {
   font-size: var(--text-md);

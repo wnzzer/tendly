@@ -197,7 +197,7 @@ onMounted(loadTags);
               :disabled="busy"
               @click="confirming = { kind: 'remote', name: remote.name }"
             >
-              <Icon name="close" :size="14" />
+              <Icon name="trash" :size="14" />
             </button>
           </span>
         </template>
@@ -225,7 +225,7 @@ onMounted(loadTags);
           class="small-button primary"
           :disabled="busy || !adding.name.trim() || !adding.url.trim()"
         >
-          <Icon name="plus" :size="13" />{{ t("Add remote") }}
+          <Icon name="plus" :size="14" />{{ t("Add remote") }}
         </button>
       </form>
       <p class="form-help">
@@ -283,7 +283,7 @@ onMounted(loadTags);
             :disabled="busy"
             @click="confirming = { kind: 'tag', name: tag.name }"
           >
-            <Icon name="close" :size="14" />
+            <Icon name="trash" :size="14" />
           </button>
         </span>
       </div>
@@ -294,19 +294,19 @@ onMounted(loadTags);
 
 <style>
 .git-repo-tabs {
-  margin-bottom: 12px;
+  margin-bottom: var(--space-4);
 }
 .git-repo-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--space-2);
 }
 .git-repo-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--fill-hover);
+  gap: var(--space-3);
+  padding: 10px var(--space-2) 10px var(--space-3);
+  border: 1px solid var(--border);
   border-radius: var(--radius-md);
 }
 .git-repo-main {
@@ -336,13 +336,22 @@ onMounted(loadTags);
 .git-repo-edit input {
   flex: 1;
   min-width: 120px;
-  height: 30px;
+  height: 32px;
   padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--ink);
   font: var(--text-sm) var(--mono);
+}
+@media (max-width: 520px) {
+  .git-repo-row:not(:has(form)) {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .git-repo-main {
+    flex-basis: 100%;
+  }
 }
 .git-repo-edit input:first-child {
   flex: 0 1 120px;

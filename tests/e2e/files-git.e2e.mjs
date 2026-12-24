@@ -475,7 +475,10 @@ test('a session\'s new branch is not offered for clean-up as merged', async () =
   const page = await open(gitPane(workspace));
   await page.locator('.git-pane .ws-branch').click();
   const panel = page.locator('.ws-branch-panel');
+  // A branch a worktree holds is listed when searched for; otherwise under Worktrees.
+  await panel.locator('.ws-filter').fill('feat/fresh');
   await panel.locator('.ws-row', { hasText: 'feat/fresh' }).waitFor();
+  await panel.locator('.ws-filter').fill('');
   // What can be cleaned up is read after the list; give it time to arrive.
   await until(async () => (await panel.innerText()).includes('可清理'), 5000).catch(() => {});
   const offered = await panel.getByRole('button', { name: '清理已合并的' }).count();

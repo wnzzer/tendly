@@ -18,6 +18,7 @@ import { gitViewState, type GitView } from "./git-view-state";
 import GitChanges from "./GitChanges.vue";
 import GitHistory from "./GitHistory.vue";
 import GitStashes from "./GitStashes.vue";
+import GitWorktrees from "./GitWorktrees.vue";
 import GitPrompt from "./GitPrompt.vue";
 import GitRepoDialog from "./GitRepoDialog.vue";
 import Icon from "./Icon.vue";
@@ -28,8 +29,8 @@ import { showToast } from "./toasts";
 import { useI18n } from "../i18n";
 
 /**
- * A workspace's repository: the working tree, its history and its stashes,
- * with syncing against remotes in the toolbar. Every action goes through one
+ * A workspace's repository: the working tree, its history, its stashes and its
+ * worktrees, with syncing against remotes in the toolbar. Every action goes through one
  * `run`, so one thing happens at a time and the status always follows.
  */
 const { t } = useI18n();
@@ -54,7 +55,8 @@ const loading = ref(false),
 /** Why the status itself could not be read: not a repository, or no Git. The pane then has nothing to act on. */
 const unavailable = ref("");
 const revision = ref(0),
-  stashCount = ref(0);
+  stashCount = ref(0),
+  treeCount = ref(0);
 /** A phone shows the list or one detail, not both: picking opens the detail over the list. */
 const mobile = useMobile(),
   detailOpen = ref(false);
@@ -81,15 +83,29 @@ async function refresh() {
   }
 }
 async function loadRepo() {
+  let repository = true;
   try {
     remotes.value = await gitGet<GitRemote[]>(place.value, "remotes");
   } catch {
     remotes.value = [];
+    repository = false;
   }
   try {
     stashCount.value = (await gitGet<GitStash[]>(place.value, "stashes")).length;
   } catch {
     stashCount.value = 0;
+  }
+  // The view itself counts what it lists; this is for the tab before it is opened.
+  if (view.value === "worktrees") return;
+  if (!repository) {
+    treeCount.value = 0;
+    return;
+  }
+  try {
+    const { worktrees } = await gitGet<GitBranches>(place.value, "branches");
+    treeCount.value = worktrees.filter(tree => !tree.main).length;
+  } catch {
+    treeCount.value = 0;
   }
 }
 
@@ -405,7 +421,8 @@ watch(
   () => {
     if (busy.value) return;
     void refresh();
-    if (view.value !== "changes") revision.value++;
+    // Files moving in here say nothing about the other worktrees, and measuring those is not cheap.
+    if (view.value === "history" || view.value === "stashes") revision.value++;
   },
 );
 onBeforeUnmount(() => {
@@ -417,6 +434,7 @@ const tabs = computed(() => [
   { id: "changes" as const, label: t("Changes"), count: status.value.files.length },
   { id: "history" as const, label: t("History") },
   { id: "stashes" as const, label: t("Stashes"), count: stashCount.value },
+  { id: "worktrees" as const, label: t("Worktrees"), count: treeCount.value },
 ]);
 </script>
 
@@ -425,15 +443,7 @@ const tabs = computed(() => [
     <div class="content-toolbar git-toolbar">
       <span class="git-branch-bar"
         ><span v-if="checkout" class="git-worktree" :title="t('Works in worktree {path}', { path: checkout })"
-          ><svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true">
-            <path
-              d="M5 3v7M5 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0-7a2 2 0 1 0 0-.01M11 5a2 2 0 1 0 0-.01M11 7c0 2-2 3-6 3"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-            /></svg
-          ><span>{{ status.branch || t("Detached HEAD") }}</span
+          ><Icon name="branch" :size="14" /><span>{{ status.branch || t("Detached HEAD") }}</span
           ><small>{{ t("Own directory") }}</small></span
         ><WorkspaceBranchMenu
           v-else-if="!unavailable"
@@ -458,7 +468,7 @@ const tabs = computed(() => [
             :aria-label="t('Pull from {upstream}', { upstream: status.upstream })"
             @click="pull()"
           >
-            <Icon name="download" :size="14" /><span v-if="status.behind">{{ status.behind }}</span>
+            <Icon name="download" :size="16" /><span v-if="status.behind">{{ status.behind }}</span>
           </button>
           <button
             type="button"
@@ -468,7 +478,7 @@ const tabs = computed(() => [
             :aria-label="t('Push to {upstream}', { upstream: status.upstream })"
             @click="push"
           >
-            <Icon name="upload" :size="14" /><span v-if="status.ahead">{{ status.ahead }}</span>
+            <Icon name="upload" :size="16" /><span v-if="status.ahead">{{ status.ahead }}</span>
           </button>
         </template>
         <button
@@ -479,7 +489,7 @@ const tabs = computed(() => [
           :title="t('Push {branch} and track it', { branch: status.branch })"
           @click="publish"
         >
-          <Icon name="upload" :size="13" />{{ t("Publish branch") }}
+          <Icon name="upload" :size="14" />{{ t("Publish branch") }}
         </button>
         <button
           v-if="remotes.length"
@@ -490,7 +500,7 @@ const tabs = computed(() => [
           :aria-label="t('Fetch from every remote')"
           @click="fetchAll"
         >
-          <Icon name="sync" :size="15" />
+          <Icon name="sync" :size="16" />
         </button>
         <button
           type="button"
@@ -499,7 +509,7 @@ const tabs = computed(() => [
           :title="t('More Git actions')"
           @click="openMore"
         >
-          <Icon name="more" :size="15" />
+          <Icon name="more" :size="16" />
         </button>
         <button
           class="icon-button"
@@ -508,7 +518,7 @@ const tabs = computed(() => [
           :title="t('Refresh Git changes')"
           @click="reload"
         >
-          <Icon name="refresh" :size="15" />
+          <Icon name="refresh" :size="16" />
         </button>
       </span>
     </div>
@@ -556,7 +566,7 @@ const tabs = computed(() => [
     </div>
     <div v-if="error" class="inline-error git-message" role="alert">
       <span>{{ error }}</span><button type="button" class="icon-button" :aria-label="t('Dismiss')" @click="error = ''">
-        <Icon name="close" :size="13" />
+        <Icon name="close" :size="14" />
       </button>
     </div>
     <div v-else-if="warning && !status.operation" class="inline-notice git-message" role="alert">
@@ -566,7 +576,7 @@ const tabs = computed(() => [
         :aria-label="t('Dismiss')"
         @click="warning = ''"
       >
-        <Icon name="close" :size="13" />
+        <Icon name="close" :size="14" />
       </button>
     </div>
     <div v-if="unavailable" class="pane-empty git-unavailable">
@@ -589,6 +599,7 @@ const tabs = computed(() => [
     </div>
     <GitChanges v-else-if="view === 'changes'" @stash="stash" />
     <GitHistory v-else-if="view === 'history'" />
+    <GitWorktrees v-else-if="view === 'worktrees'" @count="count => (treeCount = count)" />
     <GitStashes v-else @stash="stash()" @count="count => (stashCount = count)" />
     <ContextMenu
       v-if="moreMenu"
@@ -601,41 +612,41 @@ const tabs = computed(() => [
       <template v-if="remotes.length">
         <div class="context-menu-label">{{ t("Sync") }}</div>
         <button role="menuitem" :disabled="busy" @click="menuAction(fetchAll)">
-          <Icon name="sync" :size="13" />{{ t("Fetch from every remote") }}
+          <Icon name="sync" :size="14" />{{ t("Fetch from every remote") }}
         </button>
         <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(() => pull('merge'))">
-          <Icon name="download" :size="13" />{{ t("Pull (merge)") }}
+          <Icon name="download" :size="14" />{{ t("Pull (merge)") }}
         </button>
         <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(() => pull('rebase'))">
-          {{ t("Pull (rebase)") }}
+          <Icon name="download" :size="14" /> {{ t("Pull (rebase)") }}
         </button>
         <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(() => pull('ff-only'))">
-          {{ t("Pull (fast-forward only)") }}
+          <Icon name="download" :size="14" /> {{ t("Pull (fast-forward only)") }}
         </button>
         <button role="menuitem" :disabled="busy || !status.upstream" @click="menuAction(push)">
-          <Icon name="upload" :size="13" />{{ t("Push") }}
+          <Icon name="upload" :size="14" />{{ t("Push") }}
         </button>
         <button role="menuitem" :disabled="busy || !status.branch" @click="menuAction(publish)">
-          {{ t("Publish branch to…") }}
+          <Icon name="globe" :size="14" /> {{ t("Publish branch to…") }}
         </button>
         <button role="menuitem" class="danger" :disabled="busy || !status.upstream" @click="menuAction(forcePush)">
-          {{ t("Force push…") }}
+          <Icon name="upload" :size="14" /> {{ t("Force push…") }}
         </button>
         <hr />
       </template>
       <div class="context-menu-label">{{ t("Branch") }}</div>
       <button role="menuitem" :disabled="busy || !!status.operation" @click="menuAction(() => integrate('merge'))">
-        {{ t("Merge a branch into this one…") }}
+        <Icon name="git" :size="14" /> {{ t("Merge a branch into this one…") }}
       </button>
       <button
         role="menuitem"
         :disabled="busy || !!status.operation || !status.branch"
         @click="menuAction(() => integrate('rebase'))"
       >
-        {{ t("Rebase this branch onto…") }}
+        <Icon name="sync" :size="14" /> {{ t("Rebase this branch onto…") }}
       </button>
       <button role="menuitem" :disabled="busy || !status.files.length" @click="menuAction(() => stash())">
-        <Icon name="archive" :size="13" />{{ t("Stash all changes…") }}
+        <Icon name="archive" :size="14" />{{ t("Stash all changes…") }}
       </button>
       <hr />
       <button
@@ -646,7 +657,7 @@ const tabs = computed(() => [
           })
         "
       >
-        <Icon name="settings" :size="13" />{{ t("Remotes and tags…") }}
+        <Icon name="settings" :size="14" />{{ t("Remotes and tags…") }}
       </button>
     </ContextMenu>
     <GitPrompt v-if="prompt" :key="prompt.spec.title" :spec="prompt.spec" @answer="prompt.answer" />
@@ -656,7 +667,9 @@ const tabs = computed(() => [
 
 <style>
 .git-toolbar {
-  gap: 6px;
+  gap: var(--space-2);
+  min-height: 44px;
+  padding: 0 var(--space-2) 0 var(--space-3);
 }
 .git-branch-bar {
   display: flex;
@@ -727,22 +740,25 @@ const tabs = computed(() => [
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 4px 8px;
+  padding: var(--space-1) var(--space-2) var(--space-2);
   border-bottom: 1px solid var(--fill);
   flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 .git-tabs > button {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 12px;
   border: 0;
   border-radius: var(--radius-full);
   background: none;
   color: var(--muted);
-  font-size: var(--text-xs);
-  font-weight: 600;
+  font-size: var(--text-sm);
+  font-weight: 500;
   cursor: pointer;
 }
 .git-tabs > button:hover {
@@ -750,18 +766,23 @@ const tabs = computed(() => [
   color: var(--ink);
 }
 .git-tabs > button.selected {
-  background: var(--fill-hover);
+  background: var(--selected);
   color: var(--ink);
+  font-weight: 600;
 }
 .git-tabs .count-badge {
-  min-width: 17px;
-  padding: 1px 4px;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  font-weight: 400;
 }
 .git-working {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 6px;
   margin-left: auto;
+  padding: 0 var(--space-2);
   font-size: var(--text-xs);
   color: var(--muted);
 }
@@ -786,8 +807,8 @@ const tabs = computed(() => [
   transition: opacity 0.15s ease 0.25s;
 }
 .git-message > .icon-button {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   color: inherit;
   opacity: 0.7;
 }
@@ -799,8 +820,8 @@ const tabs = computed(() => [
 }
 .git-pane .segmented button,
 .git-repo-tabs button {
-  height: 22px;
-  padding: 0 9px;
+  height: 24px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--radius-full);
   background: none;
@@ -854,9 +875,8 @@ const tabs = computed(() => [
   padding: 6px 10px;
 }
 .git-pane.is-phone .git-tabs > button {
-  height: 34px;
-  padding: 0 14px;
-  font-size: var(--text-sm);
+  height: 40px;
+  padding: 0 12px;
 }
 .git-pane.is-phone.show-diff > .git-tabs,
 .git-pane.is-phone.show-diff > .git-operation {

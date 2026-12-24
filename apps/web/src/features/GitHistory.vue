@@ -247,7 +247,7 @@ async function reset(commit: GitCommit) {
           </button>
         </div>
         <label class="git-search"
-          ><Icon name="search" :size="13" /><input
+          ><Icon name="search" :size="14" /><input
             v-model="query"
             :placeholder="t('Filter commits…')"
             :aria-label="t('Filter commits')"
@@ -255,9 +255,9 @@ async function reset(commit: GitCommit) {
         /></label>
       </div>
       <div v-if="path" class="git-path-filter">
-        <Icon name="file" :size="12" /><span class="truncate" :title="path">{{ path }}</span
+        <Icon name="file" :size="14" /><span class="truncate" :title="path">{{ path }}</span
         ><button type="button" class="icon-button" :aria-label="t('Show all files')" @click="path = undefined">
-          <Icon name="close" :size="12" />
+          <Icon name="close" :size="14" />
         </button>
       </div>
       <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
@@ -344,9 +344,16 @@ async function reset(commit: GitCommit) {
         <p>{{ t("Choose a commit to see what it changed.") }}</p>
       </div>
     </div>
-    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :width="230" :label="subject(menu.commit)">
+    <ContextMenu
+      v-if="menu"
+      :x="menu.x"
+      :y="menu.y"
+      :width="230"
+      :label="subject(menu.commit)"
+      @close="menu = undefined"
+    >
       <button role="menuitem" @click="act(commit => git.copy(commit.hash))">
-        <Icon name="clipboard" :size="13" />{{ t("Copy hash") }}
+        <Icon name="clipboard" :size="14" />{{ t("Copy hash") }}
       </button>
       <button role="menuitem" @click="act(commit => git.copy(commit.subject))">{{ t("Copy message") }}</button>
       <hr />
@@ -354,7 +361,7 @@ async function reset(commit: GitCommit) {
         {{ t("Check out this commit…") }}
       </button>
       <button role="menuitem" :disabled="git.busy.value" @click="act(branchHere)">
-        <Icon name="plus" :size="13" />{{ t("Create branch here…") }}
+        <Icon name="plus" :size="14" />{{ t("Create branch here…") }}
       </button>
       <button role="menuitem" :disabled="git.busy.value" @click="act(tagHere)">{{ t("Create tag here…") }}</button>
       <hr />
@@ -362,7 +369,7 @@ async function reset(commit: GitCommit) {
         {{ t("Cherry-pick onto current branch") }}
       </button>
       <button role="menuitem" :disabled="git.busy.value || !!git.status.value.operation" @click="act(revert)">
-        <Icon name="restore" :size="13" />{{ t("Revert this commit…") }}
+        <Icon name="restore" :size="14" />{{ t("Revert this commit…") }}
       </button>
       <button
         role="menuitem"
@@ -389,8 +396,8 @@ async function reset(commit: GitCommit) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 8px 9px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--fill);
 }
 .git-search {
@@ -398,12 +405,12 @@ async function reset(commit: GitCommit) {
   min-width: 110px;
   display: flex;
   align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 8px;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-full);
-  color: var(--faint);
+  color: var(--muted);
 }
 .git-search input {
   flex: 1;
@@ -411,7 +418,7 @@ async function reset(commit: GitCommit) {
   border: 0;
   background: none;
   outline: 0;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   color: var(--ink);
 }
 .git-search:focus-within {
@@ -422,7 +429,7 @@ async function reset(commit: GitCommit) {
   display: flex;
   align-items: center;
   gap: 5px;
-  margin: 6px 9px 0;
+  margin: var(--space-2) var(--space-3) 0;
   padding: 2px 2px 2px 8px;
   border-radius: var(--radius-sm);
   background: var(--info-soft);
@@ -433,8 +440,8 @@ async function reset(commit: GitCommit) {
   flex: 1;
 }
 .git-path-filter .icon-button {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
 }
 .git-log {
   flex: 1;
@@ -446,17 +453,17 @@ async function reset(commit: GitCommit) {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 8px 0 4px;
+  height: 32px;
+  padding: 0 var(--space-3) 0 6px;
   cursor: pointer;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   color: var(--ink-soft);
 }
 .git-log-row:hover {
   background: var(--fill);
 }
 .git-log-row.selected {
-  background: var(--ok-soft);
+  background: var(--selected);
 }
 .git-graph {
   flex: none;
@@ -490,7 +497,8 @@ async function reset(commit: GitCommit) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--faint);
+  font-size: var(--text-xs);
+  color: var(--muted);
 }
 .git-more {
   display: block;
@@ -507,7 +515,7 @@ async function reset(commit: GitCommit) {
 @container git (max-width: 570px) {
   .git-history.git-content {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(150px, 45%) minmax(100px, 1fr);
+    grid-template-rows: minmax(180px, 45%) minmax(100px, 1fr);
   }
   .git-sidebar.git-list {
     display: flex;

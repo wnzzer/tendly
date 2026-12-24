@@ -209,7 +209,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
   overflow: auto;
 }
 .git-commit-head {
-  padding: 12px 14px 10px;
+  padding: var(--space-3);
   border-bottom: 1px solid var(--fill);
 }
 .git-commit-head h3 {
@@ -243,7 +243,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
 .git-commit-meta dt {
   flex: none;
   width: 72px;
-  color: var(--faint);
+  color: var(--muted);
 }
 .git-commit-meta dd {
   margin: 0;
@@ -315,7 +315,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 14px 6px;
+  padding: 4px var(--space-3) 6px;
   font-size: var(--text-xs);
   color: var(--muted);
 }
@@ -326,14 +326,15 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
   display: flex;
   align-items: center;
   gap: 8px;
-  width: calc(100% - 8px);
-  margin: 0 4px;
-  padding: 5px 10px;
+  width: calc(100% - 12px);
+  min-height: 32px;
+  margin: 1px 6px;
+  padding: 0 6px;
   border: 0;
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: none;
   text-align: left;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   color: var(--ink-soft);
   cursor: pointer;
 }
@@ -341,7 +342,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
   background: var(--fill);
 }
 .git-commit-file.selected {
-  background: var(--ok-soft);
+  background: var(--selected);
 }
 .git-commit-file-name {
   flex: 1;
@@ -352,7 +353,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
 }
 .git-commit-file-name small {
   margin-left: 6px;
-  color: var(--faint);
+  color: var(--muted);
 }
 .git-counts {
   display: flex;

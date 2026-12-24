@@ -360,7 +360,7 @@ onBeforeUnmount(() => {
             :disabled="busy"
             @click="openCommitMenu"
           >
-            <Icon name="chevron" :size="12" />
+            <Icon name="chevron" :size="14" />
           </button>
         </div>
       </form>
@@ -414,7 +414,7 @@ onBeforeUnmount(() => {
               :title="t('Open in editor to resolve')"
               @click="git.openFile(file.path)"
             >
-              <Icon name="edit" :size="13" />
+              <Icon name="edit" :size="14" />
             </button>
             <button
               class="icon-button"
@@ -423,7 +423,7 @@ onBeforeUnmount(() => {
               :disabled="busy"
               @click="stage([file], false)"
             >
-              <Icon name="check" :size="13" />
+              <Icon name="check" :size="14" />
             </button>
           </div>
         </section>
@@ -476,14 +476,14 @@ onBeforeUnmount(() => {
               :disabled="busy"
               @click="discardTarget = [file]"
             >
-              ↺</button
+              <Icon name="restore" :size="14" /></button
             ><button
               class="icon-button"
               :aria-label="t(group.staged ? 'Unstage {path}' : 'Stage {path}', { path: file.path })"
               :disabled="busy"
               @click="stage([file], group.staged)"
             >
-              {{ group.staged ? "−" : "+" }}
+              <Icon :name="group.staged ? 'minus' : 'plus'" :size="14" />
             </button>
           </div>
           <p v-if="!group.files.length" class="group-empty">
@@ -550,21 +550,21 @@ onBeforeUnmount(() => {
       @close="commitMenu = undefined"
     >
       <button role="menuitem" :disabled="!canCommit" @click="menuAction(() => commit('push'))">
-        <Icon name="upload" :size="13" />{{ t("Commit and push") }}
+        <Icon name="upload" :size="14" />{{ t("Commit and push") }}
       </button>
       <button
         role="menuitem"
         :disabled="!message.trim() || !changedFiles.length || amend"
         @click="menuAction(commitAll)"
       >
-        <Icon name="check" :size="13" />{{ t("Stage everything and commit") }}
+        <Icon name="check" :size="14" />{{ t("Stage everything and commit") }}
       </button>
       <hr />
       <button role="menuitem" @click="menuAction(undoCommit)">
-        <Icon name="restore" :size="13" />{{ t("Undo last commit…") }}
+        <Icon name="restore" :size="14" />{{ t("Undo last commit…") }}
       </button>
       <button role="menuitem" :disabled="!status.files.length" @click="menuAction(() => emit('stash'))">
-        <Icon name="archive" :size="13" />{{ t("Stash all changes…") }}
+        <Icon name="archive" :size="14" />{{ t("Stash all changes…") }}
       </button>
     </ContextMenu>
     <ContextMenu
@@ -579,14 +579,14 @@ onBeforeUnmount(() => {
           {{ t("Show diff") }}
         </button>
         <button role="menuitem" @click="menuAction(() => git.openFile(fileMenu!.file!.path))">
-          <Icon name="file" :size="13" />{{ t("Open changed file in editor") }}
+          <Icon name="file" :size="14" />{{ t("Open changed file in editor") }}
         </button>
         <button
           v-if="fileMenu.file.worktree !== '?'"
           role="menuitem"
           @click="menuAction(() => git.showHistory(fileMenu!.file!.path))"
         >
-          <Icon name="clock" :size="13" />{{ t("Show file history") }}
+          <Icon name="clock" :size="14" />{{ t("Show file history") }}
         </button>
         <button role="menuitem" @click="menuAction(() => git.copy(fileMenu!.file!.path))">{{ t("Copy path") }}</button>
         <hr />
@@ -598,7 +598,7 @@ onBeforeUnmount(() => {
             {{ t("Take incoming (theirs)") }}
           </button>
           <button role="menuitem" :disabled="busy" @click="menuAction(() => stage([fileMenu!.file!], false))">
-            <Icon name="check" :size="13" />{{ t("Mark resolved (stage)") }}
+            <Icon name="check" :size="14" />{{ t("Mark resolved (stage)") }}
           </button>
         </template>
         <template v-else>
@@ -615,7 +615,7 @@ onBeforeUnmount(() => {
             :disabled="busy"
             @click="menuAction(() => emit('stash', pathsForGitFiles([fileMenu!.file!])))"
           >
-            <Icon name="archive" :size="13" />{{ t("Stash this file…") }}
+            <Icon name="archive" :size="14" />{{ t("Stash this file…") }}
           </button>
           <button
             v-if="fileMenu.file.worktree === '?'"
@@ -649,7 +649,7 @@ onBeforeUnmount(() => {
           {{ t(fileMenu.staged ? "Unstage all" : "Stage all") }}
         </button>
         <button role="menuitem" :disabled="busy || !status.files.length" @click="menuAction(() => emit('stash'))">
-          <Icon name="archive" :size="13" />{{ t("Stash all changes…") }}
+          <Icon name="archive" :size="14" />{{ t("Stash all changes…") }}
         </button>
         <button
           v-if="!fileMenu.staged"
@@ -667,7 +667,7 @@ onBeforeUnmount(() => {
       </template>
       <hr />
       <button role="menuitem" :disabled="busy" @click="menuAction(git.refresh)">
-        <Icon name="refresh" :size="13" />{{ t("Refresh Git changes") }}
+        <Icon name="refresh" :size="14" />{{ t("Refresh Git changes") }}
       </button>
     </ContextMenu>
   </div>
@@ -675,7 +675,7 @@ onBeforeUnmount(() => {
 
 <style>
 .git-changes.git-content {
-  grid-template-columns: minmax(200px, min(32%, 300px)) minmax(0, 1fr);
+  grid-template-columns: minmax(240px, min(34%, 340px)) minmax(0, 1fr);
 }
 .git-diff-body {
   display: flex;
@@ -705,7 +705,6 @@ onBeforeUnmount(() => {
 }
 .git-discard {
   color: var(--muted);
-  font-size: var(--text-base);
 }
 .git-discard:hover:not(:disabled) {
   color: var(--danger);
@@ -742,7 +741,7 @@ onBeforeUnmount(() => {
 }
 .git-commit-buttons > .git-commit-more {
   flex: none;
-  width: 26px;
+  width: 32px;
   padding: 0;
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;

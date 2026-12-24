@@ -787,7 +787,10 @@ provide(SESSION_ACTIONS, {
     runInfoSessionId.value = id;
   },
 });
-provide(WORKSPACE_GIT, { branch: id => workspaceBranches.value[id], openGit: id => openChanges(id, null) });
+provide(WORKSPACE_GIT, {
+  branch: id => workspaceBranches.value[id],
+  openGit: (id, checkout) => openChanges(id, checkout ?? null),
+});
 async function saveRenameSession(title: string) {
   const session = renameSessionTarget.value;
   if (!session) return;

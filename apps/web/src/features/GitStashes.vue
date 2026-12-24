@@ -91,7 +91,7 @@ function choose(stash: GitStash) {
           :disabled="git.busy.value || !git.status.value.files.length"
           @click="emit('stash')"
         >
-          <Icon name="archive" :size="13" />{{ t("Stash changes…") }}
+          <Icon name="archive" :size="14" />{{ t("Stash changes…") }}
         </button>
       </div>
       <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
@@ -125,7 +125,7 @@ function choose(stash: GitStash) {
               :disabled="git.busy.value"
               @click.stop="apply(stash, false)"
             >
-              <Icon name="download" :size="13" /></button
+              <Icon name="download" :size="14" /></button
           ></span>
         </div>
         <div v-if="!loading && !stashes.length && !error" class="pane-empty">
@@ -183,17 +183,17 @@ function choose(stash: GitStash) {
 .git-stash-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin: 1px 4px;
-  padding: 6px 6px 6px 10px;
-  border-radius: var(--radius-xs);
+  gap: var(--space-2);
+  margin: 1px 6px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .git-stash-row:hover {
   background: var(--fill);
 }
 .git-stash-row.selected {
-  background: var(--ok-soft);
+  background: var(--selected);
 }
 .git-stash-text {
   flex: 1;
@@ -206,7 +206,7 @@ function choose(stash: GitStash) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   font-weight: 600;
   color: var(--ink);
 }
@@ -215,12 +215,13 @@ function choose(stash: GitStash) {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--text-xs);
-  color: var(--faint);
+  color: var(--muted);
 }
 .git-stash-actions {
   opacity: 0;
 }
 .git-stash-row:hover .git-stash-actions,
+.git-stash-row:focus-within .git-stash-actions,
 .git-stash-row.selected .git-stash-actions {
   opacity: 1;
 }
@@ -233,7 +234,7 @@ function choose(stash: GitStash) {
 @container git (max-width: 570px) {
   .git-stashes.git-content {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(120px, 35%) minmax(100px, 1fr);
+    grid-template-rows: minmax(140px, 40%) minmax(100px, 1fr);
   }
 }
 .git-pane.is-phone .git-stash-row {

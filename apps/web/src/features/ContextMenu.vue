@@ -15,9 +15,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 const props = withDefaults(defineProps<{ x: number; y: number; label: string; width?: number }>(), { width: 200 });
 const emit = defineEmits<{ close: [] }>();
 const menu = ref<HTMLElement>();
-const height = ref(0);
+const height = ref(0),
+  /** Long items make the menu wider than asked; it still stays inside the window. */
+  actualWidth = ref(0);
 const style = computed(() => ({
-  left: Math.max(4, Math.min(props.x, window.innerWidth - props.width - 8)) + "px",
+  left: Math.max(4, Math.min(props.x, window.innerWidth - Math.max(props.width, actualWidth.value) - 8)) + "px",
   top: Math.max(4, Math.min(props.y, window.innerHeight - height.value - 8)) + "px",
   minWidth: props.width + "px",
 }));
@@ -39,6 +41,7 @@ function move(event: KeyboardEvent) {
 onMounted(async () => {
   await nextTick();
   height.value = menu.value?.offsetHeight ?? 0;
+  actualWidth.value = menu.value?.offsetWidth ?? 0;
   items()[0]?.focus({ preventScroll: true });
 });
 /** Closing hands the focus back to whatever had it, unless an item sent it elsewhere. */
@@ -47,7 +50,9 @@ onBeforeUnmount(() => {
   const now = document.activeElement;
   if (!now || now === document.body || menu.value?.contains(now))
     void nextTick(() => {
-      if (returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+      // What the item opened may have taken the focus in the meantime.
+      const holder = document.activeElement;
+      if ((!holder || holder === document.body) && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
     });
 });
 </script>
@@ -81,6 +86,7 @@ onBeforeUnmount(() => {
 }
 .context-menu {
   position: fixed;
+  max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
   overflow: auto;
   padding: 5px;
