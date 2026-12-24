@@ -152,12 +152,7 @@ pub async fn resolve(
         }
         _ => return Err(ApiError::bad("Name a branch or a worktree, not both")),
     };
-    // Both where it was and where it is moved to for its last check.
-    if crate::worktree_cleanup::cleaning(&path.to_string_lossy()) {
-        return Err(ApiError::conflict(
-            "That worktree is being cleaned up. Try again in a moment.",
-        ));
-    }
+    crate::worktree_cleanup::unclaimed(&path.to_string_lossy())?;
     Ok(Checkout {
         path: recorded(state, &repo, path).await?,
         branch,
@@ -389,11 +384,7 @@ pub async fn session_cwd(state: &AppState, session: &Session) -> Result<PathBuf>
             "This session's worktree is still being prepared. It starts when that is done.",
         ));
     }
-    if crate::worktree_cleanup::cleaning(path) {
-        return Err(ApiError::conflict(
-            "This session's worktree is being cleaned up. Try again in a moment.",
-        ));
-    }
+    crate::worktree_cleanup::unclaimed(path)?;
     let listed = workspace_io::git_branches(&repo).await.ok();
     let valid = listed.is_some_and(|l| l.worktrees.iter().any(|w| w.path == path));
     let canonical = crate::paths::canonicalize_async(path)
@@ -621,6 +612,7 @@ async fn remove_worktree(
     Json(input): Json<RemoveWorktreeInput>,
 ) -> Result<Json<workspace_io::GitBranches>> {
     let _guard = state.operations.lock().await;
+    crate::worktree_cleanup::unclaimed(&input.path)?;
     let repo = root(&state, id).await?;
     let bound = bound_to(&state, id, &input.path).await?;
     let running = running(&state, &bound);
@@ -733,6 +725,10 @@ async fn cleanup_branches(
             continue;
         }
         if let Some(path) = &candidate.worktree {
+            if let Err(error) = crate::worktree_cleanup::unclaimed(path) {
+                results.push(skip(&error.message));
+                continue;
+            }
             let bound = bound_to(&state, id, path).await?;
             if running(&state, &bound) > 0 {
                 results.push(skip("A session is running in its worktree."));

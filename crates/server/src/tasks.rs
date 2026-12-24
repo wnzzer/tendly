@@ -40,6 +40,7 @@ async fn task_of(state: &AppState, session: &Session) -> Result<Task> {
     ) else {
         return Err(ApiError::bad("This session is not an isolated task"));
     };
+    crate::worktree_cleanup::unclaimed(&worktree)?;
     let repo = root(state, session.workspace_id).await?;
     workspace_io::valid_branch(&repo, &branch).await?;
     if workspace_io::valid_branch(&repo, &base).await.is_err() {

@@ -63,14 +63,6 @@ impl Store {
         statement.query_map([], worktree_row)?.collect()
     }
 
-    pub fn forget_ticket_worktree(&self, id: Uuid) -> Result<()> {
-        self.connection
-            .lock()
-            .expect("sqlite lock")
-            .execute("DELETE FROM ticket_worktrees WHERE id=?1", [id.to_string()])?;
-        Ok(())
-    }
-
     /// Whether a ticket not yet finished depends on this one, follows it up,
     /// or starts from its branch.
     pub fn ticket_needed(&self, id: TicketId, branch: &str) -> Result<bool> {

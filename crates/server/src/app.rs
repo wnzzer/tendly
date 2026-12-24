@@ -178,6 +178,7 @@ pub(super) async fn checkout_root(
             "Not a worktree of this workspace's repository",
         ));
     }
+    crate::worktree_cleanup::unclaimed(&wanted.to_string_lossy())?;
     Ok(wanted)
 }
 pub(super) fn bounded_name(s: &str) -> Result<String> {

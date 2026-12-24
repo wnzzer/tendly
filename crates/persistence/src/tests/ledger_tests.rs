@@ -1525,9 +1525,4 @@ fn a_worktree_made_again_at_the_same_path_replaces_the_record() {
         .map(|row| row.id)
         .collect();
     assert_eq!(kept, [second.id]);
-    // The first one's id no longer names anything.
-    store.forget_ticket_worktree(first.id).unwrap();
-    assert_eq!(store.ticket_worktrees().unwrap().len(), 1);
-    store.forget_ticket_worktree(second.id).unwrap();
-    assert_eq!(store.ticket_worktrees().unwrap(), []);
 }
