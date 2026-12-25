@@ -918,7 +918,7 @@ export const zhCN: Readonly<Record<string, string>> = {
     "此原生确认需要在原客户端处理，系统没有自动授予任何权限。",
   "New native context": "新的原生上下文",
   "Earlier display history is not forwarded to the new endpoint.": "之前的展示历史不会发送给新端点。",
-  "Sending…": "发送中",
+  "Sending…": "发送中…",
   "Not sent: {reason}": "没有发出：{reason}",
   "Waiting for delivery confirmation.": "正在确认消息是否送达。",
   "Message accepted. Refresh the conversation if its event has not appeared.":
@@ -3576,7 +3576,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Accepting…": "正在验收…",
   "Switching…": "切换中…",
   "Cancelling…": "取消中…",
-  "Sending…": "发送中…",
   "Interrupting…": "中断中…",
   "No answer yet": "还没答复",
   "No answer from the server yet: {action}.": "服务端还没答复：{action}。",
