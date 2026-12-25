@@ -597,10 +597,11 @@ export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
  * ticket's session and taking them all out again; a failed read ends the wait.
  */
 export const brainsPending = ref(false);
-let brainsRead = false;
+/** The brains have been read at least once: none listed then means there are none. */
+export const brainsRead = ref(false);
 let refreshingBrains: Promise<BrainSummary[]> | undefined;
 export function refreshBrains(): Promise<BrainSummary[]> {
-  if (!brainsRead) brainsPending.value = true;
+  if (!brainsRead.value) brainsPending.value = true;
   return (refreshingBrains ??= request<{
     brains: BrainSummary[];
     archived_brain_ids?: string[];
@@ -609,7 +610,7 @@ export function refreshBrains(): Promise<BrainSummary[]> {
     .then(({ brains, archived_brain_ids, managed_session_ids }) => {
       archivedBrainIds.value = archived_brain_ids ?? [];
       managedTicketSessions.value = new Set(managed_session_ids ?? brains.flatMap(brain => brain.worker_session_ids));
-      brainsRead = true;
+      brainsRead.value = true;
       return (knownBrains.value = brains);
     })
     .finally(() => {
