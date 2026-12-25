@@ -70,16 +70,10 @@
   border-radius: var(--radius-md);
   margin: 5px 10px 8px;
   color: var(--faint);
-  transition:
-    border-color var(--duration-fast, 0.12s),
-    background var(--duration-fast, 0.12s);
+  transition: border-color var(--duration-fast, 0.12s);
 }
 .file-search:hover {
   border-color: var(--line-strong);
-}
-.file-search:focus-within {
-  background: var(--surface);
-  color: var(--muted);
 }
 .file-search input {
   border: 0;

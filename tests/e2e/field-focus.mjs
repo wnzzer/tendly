@@ -73,8 +73,18 @@ function install(exceptions) {
       }),
       outline: outlined ? `${style.outlineWidth} ${style.outlineColor}` : '',
       shadow: style.boxShadow === 'none' ? '' : style.boxShadow,
+      widths: SIDES.map(side => style[`border${side}Width`]).join(' '),
+      corners: ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map(at => style[`border${at}Radius`]).join(' | '),
+      // As painted, so the same colour written another way is no change.
+      background: `${rgba(style.backgroundColor)} ${style.backgroundImage}`,
+      // An icon is drawn in one of these.
+      ink: `${rgba(style.color)} fill ${style.fill} stroke ${style.stroke}`,
+      opacity: style.opacity,
     };
   };
+  /** What of a look the focus must leave alone, wherever it is. */
+  const STEADY = { widths: 'border width', corners: 'corners', background: 'background', ink: 'text or icon colour', opacity: 'opacity' };
+  const altered = (now, was) => Object.keys(STEADY).filter(key => now[key] !== was[key]).map(key => `${STEADY[key]}: ${was[key]} → ${now[key]}`);
   const rect = element => {
     const { left, top, right, bottom, width, height } = element.getBoundingClientRect();
     return { left, top, right, bottom, width, height };
@@ -100,7 +110,7 @@ function install(exceptions) {
   }
   const held = new Map();
   window.fieldFocus = {
-    clippers,
+    clippers, rgba, over, ground, contrast,
     /** Marks and names each field on show that can take the focus. */
     list() {
       const modals = [...document.querySelectorAll(':modal, [aria-modal=true]')].filter(shown);
@@ -113,6 +123,29 @@ function install(exceptions) {
           field.dataset.focusCheck ??= String((window.fieldFocusCount = (window.fieldFocusCount ?? 0) + 1));
           return { id: field.dataset.focusCheck, name: place(field), select: field.tagName === 'SELECT' };
         });
+    },
+    /** Selects the field's pane, as a click on its edge would. A selected pane may bring its file panel and move everything, which is not the field's doing. */
+    selectPane(id) {
+      const pane = document.querySelector(`[data-focus-check="${id}"]`)?.closest('[data-pane-id]');
+      if (!pane || pane.classList.contains('is-selected')) return false;
+      pane.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      return true;
+    },
+    /** Focuses the control before the field in its dialog or pane, or after it; for the first field, the dialog or pane itself. */
+    beside(id, before) {
+      const field = document.querySelector(`[data-focus-check="${id}"]`);
+      const around = field.closest('dialog, [role=dialog], [data-pane-id]') ?? document.body;
+      const stops = [...around.querySelectorAll('a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]:not([contenteditable=false])')]
+        .filter(element => element === field || (element.tabIndex >= 0 && !element.disabled && shown(element) && !element.closest('[inert]')));
+      const next = stops[stops.indexOf(field) + (before ? -1 : 1)] ?? (before ? around : undefined);
+      if (next === around && !around.hasAttribute('tabindex')) around.tabIndex = -1;
+      next?.focus({ preventScroll: true });
+      return !!next && document.activeElement === next;
+    },
+    /** Whether the field holds the focus, the way the keyboard gives it. */
+    holds(id) {
+      const field = document.querySelector(`[data-focus-check="${id}"]`);
+      return !!field && document.activeElement === field && field.matches(':focus-visible');
     },
     /** The page as it looks with nothing focused. */
     rest(id) {
@@ -129,6 +162,11 @@ function install(exceptions) {
       held.set(id, { looks, rects });
       return true;
     },
+    /** Where the field's box is, for a picture; at rest its border may be transparent. */
+    frame(id) {
+      const field = document.querySelector(`[data-focus-check="${id}"]`);
+      return field && rect(field.closest('.field-box') ?? frameOf(field) ?? field);
+    },
     /** What is wrong with the field now that it holds the focus. */
     focused(id) {
       const field = document.querySelector(`[data-focus-check="${id}"]`);
@@ -138,6 +176,7 @@ function install(exceptions) {
       const frame = frameOf(field);
       if (!frame) return { problems: ['nothing around it has a visible border on all four sides'] };
       const now = look(frame), before = looks.get(frame);
+      if (!before) return { problems: [`its box ${name(frame)} was not there before the focus`] };
       const outer = rect(frame);
       const says = frame === field ? 'its border' : `its box ${name(frame)}`;
 
@@ -148,6 +187,7 @@ function install(exceptions) {
       if (seen < 3) problems.push(`${says} is hard to see: ${seen.toFixed(2)}:1 against its background`);
       if (now.outline) problems.push(`${says} also has an outline: ${now.outline}`);
       if (now.shadow !== before.shadow) problems.push(`${says} also gets a shadow: ${now.shadow}`);
+      for (const change of altered(now, before)) problems.push(`${says} changes more than its colour, ${change}`);
 
       // Nothing inside the box, or around it, shows the focus as well.
       const inside = [...frame.querySelectorAll('*')];
@@ -157,6 +197,8 @@ function install(exceptions) {
         if (outline && (own || outline !== was?.outline)) problems.push(`${name(element)} inside it has an outline: ${outline}`);
         if (shadow && (own || (was && shadow !== was.shadow))) problems.push(`${name(element)} inside it has a shadow: ${shadow}`);
         if (was && border.some((side, i) => side !== was.border[i])) problems.push(`${name(element)} inside it changes its border`);
+        // An editor marks the line the caret is on, which a click moves.
+        if (was && !element.matches('.cm-line, .cm-gutterElement')) for (const change of altered(look(element), was)) problems.push(`${name(element)} inside it changes its ${change}`);
       }
       for (let node = frame.parentElement; node && node !== document.body; node = node.parentElement) {
         const { outline, shadow, border } = look(node), was = looks.get(node), at = rect(node);
@@ -165,6 +207,7 @@ function install(exceptions) {
         const close = outer.left - at.left < 24 && at.right - outer.right < 24 && outer.top - at.top < 24 && at.bottom - outer.bottom < 24;
         if (close && border.every(Boolean)) problems.push(`it is a box in a box: ${name(node)} has a border too`);
         if (close && was && (shadow !== was.shadow || border.some((side, i) => side !== was.border[i]))) problems.push(`${name(node)} around it changes too`);
+        if (close && was) for (const change of altered(look(node), was)) problems.push(`${name(node)} around it changes its ${change}`);
       }
 
       for (const node of [field, frame]) if (rects.get(node) && moved(rects.get(node), rect(node))) problems.push(`${name(node)} moves or changes size: ${JSON.stringify(rects.get(node))} → ${JSON.stringify(rect(node))}`);
@@ -206,35 +249,66 @@ function install(exceptions) {
   };
 }
 
-/** Runs in the page, after a key press: the buttons and links in `within` whose keyboard focus is unseen or cut off. */
-function rings(within) {
-  const wrong = [];
-  let checked = 0;
-  for (const element of document.querySelectorAll(`${within} :is(button, summary, a[href])`)) {
-    if (!element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || element.disabled || element.tabIndex < 0) continue;
-    element.focus();
-    if (document.activeElement !== element) continue;
-    checked++;
-    const style = getComputedStyle(element), label = (element.getAttribute('aria-label') || element.textContent).trim().slice(0, 24);
-    const width = style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth);
-    if (!width) { wrong.push(`${label}: no ring`); continue; }
-    const room = Math.max(0, width + parseFloat(style.outlineOffset)), at = element.getBoundingClientRect();
-    for (const node of window.fieldFocus.clippers(element)) {
-      const box = node.getBoundingClientRect(), left = box.left + node.clientLeft, top = box.top + node.clientTop;
-      if (at.left - room < left - 0.5 || at.top - room < top - 0.5 || at.right + room > left + node.clientWidth + 0.5 || at.bottom + room > top + node.clientHeight + 0.5) wrong.push(`${label}: its ring is cut off by .${node.classList[0]}`);
-    }
+/** Runs in the page: what the keyboard has focused, and what is wrong with its ring if it is a button or link in `within`. */
+function ring(within) {
+  const element = document.activeElement;
+  if (!element || element === document.body || element.id === 'focus-start') return { end: true };
+  const seen = element.dataset.ringSeen;
+  element.dataset.ringSeen = '1';
+  if (seen) return { end: true };
+  if (!element.matches(`${within} :is(button, summary, a[href])`)) return {};
+  const { clippers, rgba, over, ground, contrast } = window.fieldFocus;
+  const style = getComputedStyle(element), label = (element.getAttribute('aria-label') || element.textContent).trim().slice(0, 24);
+  const width = style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth), wrong = [];
+  if (!width) return { ring: true, wrong: [`${label}: no ring`] };
+  const offset = parseFloat(style.outlineOffset), color = rgba(style.outlineColor);
+  // Drawn inwards it lies on the button, outwards on what is behind it.
+  const back = ground(offset < 0 ? element : element.parentElement);
+  const visible = contrast(over(color, back), back);
+  // The palette's own ring is 2.6:1 on a grey fill; this is for one that is transparent or lost.
+  if (visible < 2) wrong.push(`${label}: its ring cannot be seen, ${style.outlineColor} is ${visible.toFixed(2)}:1`);
+  const room = Math.max(0, width + offset), at = element.getBoundingClientRect();
+  for (const node of clippers(element)) {
+    const box = node.getBoundingClientRect(), left = box.left + node.clientLeft, top = box.top + node.clientTop;
+    if (at.left - room < left - 0.5 || at.top - room < top - 0.5 || at.right + room > left + node.clientWidth + 0.5 || at.bottom + room > top + node.clientHeight + 0.5) wrong.push(`${label}: its ring is cut off by .${node.classList[0]}`);
   }
-  return { wrong, checked };
+  return { ring: true, wrong };
 }
-/** Checks the keyboard's focus ring on the buttons and links in `within`. */
-export async function checkRings(page, within) {
+/**
+ * Presses Tab from the top of the page to its end, and checks the keyboard's
+ * focus ring on each button and link in `within` it comes by. `reach` names
+ * controls Tab has to come by; one it does not is wrong, never focused by hand.
+ */
+export async function checkRings(page, within, { reach = [] } = {}) {
   await page.evaluate(install, EXCEPTIONS);
   const style = await page.addStyleTag({ content: STILL });
-  await page.keyboard.press('Tab');
-  const found = await page.evaluate(rings, within);
+  // Tab goes on from here, whatever had the focus before.
+  await page.evaluate(() => {
+    const start = document.createElement('span');
+    start.id = 'focus-start'; start.tabIndex = -1; start.style.cssText = 'position:fixed;top:0;left:0';
+    document.body.prepend(start);
+    start.focus();
+  });
+  const wrong = [];
+  let checked = 0, ended = false;
+  for (let press = 0; press < 300 && !ended; press++) {
+    await page.keyboard.press('Tab');
+    const found = await page.evaluate(ring, within);
+    ended = !!found.end;
+    if (found.ring) { checked++; wrong.push(...found.wrong); }
+  }
+  if (!ended) wrong.push('Tab did not come to the end of the page');
+  wrong.push(...await page.evaluate(reach => reach.filter(selector => !document.querySelector(`:is(${selector})[data-ring-seen]`)).map(selector => `Tab does not reach ${selector}`), reach));
+  await page.evaluate(() => {
+    document.getElementById('focus-start')?.remove();
+    for (const element of document.querySelectorAll('[data-ring-seen]')) delete element.dataset.ringSeen;
+  });
   await style.evaluate(element => element.remove());
-  return found;
+  return { wrong, checked };
 }
+
+/** Runs in the page: where to click a field; at its far end if it can hold tags, which have a button of their own. */
+const inTheText = element => ({ x: element.isContentEditable ? element.clientWidth - 8 : Math.min(element.clientWidth / 2, 60), y: element.clientHeight / 2 });
 
 /** Nothing moves while it is measured. */
 const STILL = '*, *::before, *::after { transition: none !important; animation: none !important; caret-color: transparent !important; scroll-behavior: auto !important; }';
@@ -257,7 +331,8 @@ async function settled(page, id) {
 /**
  * Checks every field on `page`, focused with the mouse and with the keyboard,
  * in the light and the dark theme. Returns what is wrong, one line each, and
- * the fields it looked at. `shot(field, page, theme, rect)` may take a picture.
+ * the fields it looked at. `shot({ name, theme, rect, state, wrong })` may take
+ * a picture: of the field at rest (state 'blur') and focused ('focus').
  */
 export async function checkFields(page, { themes = ['light', 'dark'], within, shot } = {}) {
   await page.evaluate(install, EXCEPTIONS);
@@ -270,28 +345,42 @@ export async function checkFields(page, { themes = ['light', 'dark'], within, sh
     for (const { id, name, select } of fields) {
       const field = page.locator(`[data-focus-check="${id}"]`);
       if (within && !(await field.evaluate((element, selector) => !!element.closest(selector), within).catch(() => false))) continue;
-      // The first focus selects the pane, which may bring its file panel and
-      // move everything. That is not the field's doing: let it pass first.
-      await field.focus();
-      await settled(page, id);
+      // What it looks like at rest is taken before anything focuses it, so a
+      // shift that only the first focus makes, and that then stays, shows up.
+      if (await page.evaluate(id => window.fieldFocus.selectPane(id), id) || !checked.has(id)) await settled(page, id);
       for (const how of ['mouse', 'keyboard']) {
-        if (!(await page.evaluate(id => window.fieldFocus.rest(id), id))) { wrong.push(`${name}: gone once the focus left it (${theme}, ${how})`); continue; }
-        // A click opens a native select's own list, which is not the page's.
-        if (how === 'mouse' && !select) {
-          await field.click({ timeout: 3000, position: await field.evaluate(element => ({ x: Math.min(element.clientWidth / 2, 60), y: element.clientHeight / 2 })) }).catch(async () => { await field.focus(); });
-          await page.mouse.move(0, 0);
-        } else {
-          await field.focus();
-          if (how === 'keyboard') {
-            // Tab away and back, so the browser counts it as keyboard focus.
-            await page.keyboard.press('Tab');
-            await page.keyboard.press('Shift+Tab');
-            if (await field.count() && !(await field.evaluate(element => element === document.activeElement))) await field.focus();
-          }
+        const report = problem => wrong.push(`${name}: ${problem} (${theme}, ${how})`);
+        await page.mouse.move(0, 0); // nothing is hovered, at rest or focused
+        if (!(await page.evaluate(id => window.fieldFocus.rest(id), id))) { report('gone once the focus left it'); continue; }
+        if (how === 'mouse' && shot) {
+          const rect = await page.evaluate(id => window.fieldFocus.frame(id), id);
+          if (rect) await shot({ name, theme, state: 'blur', rect });
         }
+        // Neither way falls back on focus(): a field a click or Tab does not reach is wrong.
+        if (how === 'keyboard') {
+          let there = false;
+          for (const before of [true, false]) {
+            if (there || !(await page.evaluate(([id, before]) => window.fieldFocus.beside(id, before), [id, before]))) continue;
+            // A radio button on the way takes a Tab of its own.
+            for (let press = 0; press < 4 && !there; press++) {
+              await page.keyboard.press(before ? 'Tab' : 'Shift+Tab');
+              there = await page.evaluate(id => window.fieldFocus.holds(id), id);
+            }
+          }
+          if (!there) { report('Tab does not reach it'); continue; }
+        } else if (select) {
+          // A click opens a native select's own list, which is not the page's.
+          await field.focus();
+        } else {
+          const missed = await field.click({ timeout: 5000, position: await field.evaluate(inTheText) }).then(() => {}, error => error.message.split('\n')[0]);
+          if (missed) { report(`a click does not reach it: ${missed}`); continue; }
+          await page.mouse.move(0, 0);
+        }
+        if (!checked.has(id)) await settled(page, id);
         const { problems, rect } = await page.evaluate(id => window.fieldFocus.focused(id), id);
-        for (const problem of problems) wrong.push(`${name}: ${problem} (${theme}, ${how})`);
-        if (how === 'mouse') { checked.set(id, name); if (rect) await shot?.({ name, theme, rect }); }
+        problems.forEach(report);
+        if (how === 'mouse') checked.set(id, name);
+        if (rect && (how === 'mouse' || problems.length)) await shot?.({ name, theme, state: 'focus', rect, wrong: problems.length > 0 });
       }
     }
   }
