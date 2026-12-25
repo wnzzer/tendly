@@ -1,0 +1,248 @@
+// Files closed with changes not saved: nothing is asked, one notice opens them
+// again, the file tree marks them until they are saved or given up, and no
+// draft ends up in another file. TENDLY_E2E_SHOTS=dir keeps pictures.
+import { after, afterEach, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { openBrowser, row, setLayout, startGateway, until } from './harness.mjs';
+
+const { TENDLY_E2E_SHOTS: SHOTS } = process.env;
+let gateway, browser;
+before(async () => { gateway = await startGateway(); browser = await openBrowser(gateway, { width: 1600, height: 900 }); });
+afterEach(() => browser.reset());
+after(async () => { await browser?.close(); await gateway?.stop(); });
+
+const LONG = Array.from({ length: 300 }, (_, index) => `line ${index + 1}\n`).join('');
+let count = 0;
+async function folder(files) {
+  const root = join(gateway.home, `files-${++count}`);
+  for (const [path, content] of Object.entries(files)) { await mkdir(dirname(join(root, path)), { recursive: true }); await writeFile(join(root, path), content); }
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root });
+  return { root, workspace: await browser.api('/workspaces', { name: `Files ${count}`, root_path: root }) };
+}
+const file = (workspace, path) => ({ type: 'pane', id: `file-${workspace.id}:${encodeURIComponent(path)}`, kind: 'editor', title: path.split('/').pop(), metadata: { workspace_id: workspace.id, path } });
+const stack = (id, ...panes) => ({ type: 'stack', kind: 'stack', id, panes, activePaneId: panes[0].id });
+async function open(root) {
+  await setLayout(browser.api, root);
+  const page = await browser.newPage(); page.setDefaultTimeout(8000);
+  await page.goto(gateway.base);
+  await page.locator('.dock-pane, .dock-compact-content').first().waitFor();
+  return page;
+}
+const tab = (page, name) => page.locator(`.dock-tab:has(.dock-tab-title:text-is("${name}"))`);
+const tabs = page => page.locator('.dock-tab-title').allInnerTexts();
+const editor = (page, path) => page.locator(`textarea.code-editor[aria-label="编辑 ${path}"]`);
+const treeRow = (page, path) => page.locator(`.explorer-panel .tree-row[title="${path}"]`);
+const dot = (page, path) => treeRow(page, path).locator('.tree-unsaved');
+const toast = page => page.locator('.toast');
+/** Types at the end of a file, once its tab is in front. */
+async function edit(page, path, text = 'mine') {
+  await tab(page, path.split('/').pop()).click();
+  await editor(page, path).click();
+  await page.keyboard.press('ControlOrMeta+End');
+  await page.keyboard.type(text);
+}
+async function tabAction(page, name, action) {
+  await tab(page, name).click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '关闭此标签页' }).hover();
+  await page.getByRole('menuitem', { name: action, exact: true }).click();
+}
+const gone = (locator, what) => until(async () => await locator.count() === 0, 5000, what);
+const focused = page => page.evaluate(() => { const at = document.activeElement; return at?.dataset.paneTabId ? `tab ${at.querySelector('.dock-tab-title').textContent}` : at?.getAttribute('aria-label') ?? at?.tagName; });
+async function shot(page, name) {
+  if (!SHOTS) return;
+  await mkdir(SHOTS, { recursive: true });
+  for (const colorScheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme });
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(SHOTS, `${name}-${colorScheme}.png`) });
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+}
+
+test('a file closed unsaved says so, comes back where it was, and is marked until it is saved', async () => {
+  const { root, workspace } = await folder({ 'README.md': '# Read me\n', 'long.txt': LONG, 'plain.txt': 'plain\n' });
+  const page = await open(stack('s', file(workspace, 'README.md'), file(workspace, 'long.txt'), file(workspace, 'plain.txt')));
+  // Nothing to say about a file that was not changed.
+  await tab(page, 'plain.txt').click();
+  await editor(page, 'plain.txt').waitFor();
+  await tab(page, 'plain.txt').locator('.dock-tab-close').click();
+  await gone(tab(page, 'plain.txt'), 'plain.txt to close');
+  await tab(page, 'long.txt').click();
+  await editor(page, 'long.txt').click();
+  // Line 200, with its line shown in the middle.
+  const caret = LONG.indexOf('line 200\n');
+  await editor(page, 'long.txt').evaluate((input, at) => { input.setSelectionRange(at, at); input.scrollTop = 3600; }, caret);
+  await page.keyboard.type('mine ');
+  const before = await editor(page, 'long.txt').evaluate(input => [input.selectionStart, input.selectionEnd, input.scrollTop]);
+  assert.ok(before[2] > 1000, 'scrolled well into the file');
+  await dot(page, 'long.txt').waitFor();
+  assert.equal(await toast(page).count(), 0);
+  await tab(page, 'long.txt').locator('.dock-tab-close').click();
+  await gone(tab(page, 'long.txt'), 'long.txt to close without a question');
+  await toast(page).waitFor();
+  assert.match(await toast(page).innerText(), /long\.txt 有未保存的修改，已保留\s+重新打开/);
+  assert.equal(await focused(page), 'tab README.md');
+  assert.equal(await dot(page, 'long.txt').count(), 1);
+  assert.equal(await dot(page, 'README.md').count(), 0);
+  await shot(page, 'desktop-closed-one');
+  await toast(page).getByRole('button', { name: '重新打开' }).click();
+  await editor(page, 'long.txt').waitFor();
+  assert.equal(await editor(page, 'long.txt').inputValue(), LONG.replace('line 200\n', 'mine line 200\n'));
+  await until(async () => await focused(page) === '编辑 long.txt', 5000, 'the editor to have the focus');
+  assert.deepEqual(await editor(page, 'long.txt').evaluate(input => [input.selectionStart, input.selectionEnd, input.scrollTop]), before);
+  await shot(page, 'desktop-reopened');
+  await page.keyboard.press('ControlOrMeta+s');
+  await gone(dot(page, 'long.txt'), 'the dot to go once saved');
+  assert.match(await readFile(join(root, 'long.txt'), 'utf8'), /mine line 200\n/);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('closing the others or all of them is one notice that opens them all again', async () => {
+  const { workspace } = await folder({ 'a.txt': 'a\n', 'src/deep/b.txt': 'b\n', 'c.txt': 'c\n', 'd.txt': 'd\n' });
+  const paths = ['a.txt', 'src/deep/b.txt', 'c.txt', 'd.txt'];
+  const page = await open(stack('s', ...paths.map(path => file(workspace, path))));
+  for (const path of paths.slice(0, 3)) await edit(page, path);
+  // The folder says it for what is folded inside, and leaves it to the rows once open.
+  await dot(page, 'src').waitFor();
+  await treeRow(page, 'src').click();
+  await dot(page, 'src/deep').waitFor();
+  assert.equal(await dot(page, 'src').count(), 0);
+  await treeRow(page, 'src/deep').click();
+  await dot(page, 'src/deep/b.txt').waitFor();
+  await treeRow(page, 'src').click();
+  await dot(page, 'src').waitFor();
+
+  await tabAction(page, 'd.txt', '关闭其他标签页');
+  await until(async () => (await tabs(page)).join() === 'd.txt', 5000, 'the others to close');
+  await toast(page).first().waitFor();
+  assert.equal(await toast(page).count(), 1);
+  assert.match(await toast(page).innerText(), /^3 个文件有未保存的修改，已保留/);
+  await until(async () => await focused(page) === 'tab d.txt', 5000, 'the focus on the tab left');
+  await shot(page, 'desktop-closed-others');
+  await toast(page).getByRole('button', { name: '重新打开' }).click();
+  await until(async () => (await tabs(page)).length === 4, 5000, 'all three to open again');
+  assert.deepEqual((await tabs(page)).sort(), ['a.txt', 'b.txt', 'c.txt', 'd.txt']);
+
+  await gone(toast(page), 'the first notice to go');
+  await tabAction(page, 'c.txt', '关闭全部标签页');
+  await page.locator('.dock-empty').waitFor();
+  await toast(page).first().waitFor();
+  assert.equal(await toast(page).count(), 1);
+  assert.match(await toast(page).innerText(), /^3 个文件有未保存的修改，已保留/);
+  assert.notEqual(await focused(page), 'BODY');
+  await shot(page, 'desktop-closed-all');
+  await toast(page).getByRole('button', { name: '重新打开' }).click();
+  await until(async () => (await tabs(page)).length === 3, 5000, 'the three unsaved to open again');
+  for (const path of paths.slice(0, 3)) {
+    await tab(page, path.split('/').pop()).click();
+    assert.equal(await editor(page, path).inputValue(), `${path.split('/').pop()[0]}\nmine`);
+  }
+  // Given up: the file is read again, and nothing marks it.
+  await page.getByRole('button', { name: '重新加载宿主机文件' }).click();
+  await page.getByRole('button', { name: '丢弃草稿并重新加载' }).click();
+  await gone(dot(page, 'c.txt'), 'the dot to go with the draft');
+  assert.equal(await dot(page, 'a.txt').count(), 1);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('a file changed on disk while closed comes back with the draft and the warning, and is not overwritten', async () => {
+  const { root, workspace } = await folder({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  const page = await open(stack('s', file(workspace, 'a.txt'), file(workspace, 'b.txt')));
+  await edit(page, 'a.txt');
+  await tab(page, 'a.txt').locator('.dock-tab-close').click();
+  await toast(page).waitFor();
+  await writeFile(join(root, 'a.txt'), 'theirs\n');
+  await toast(page).getByRole('button', { name: '重新打开' }).click();
+  await page.locator('.file-pane .inline-error', { hasText: '宿主机上的文件已被修改' }).waitFor();
+  assert.equal(await editor(page, 'a.txt').inputValue(), 'a\nmine');
+  await shot(page, 'desktop-reopened-conflict');
+  await editor(page, 'a.txt').press('ControlOrMeta+s');
+  await until(() => browser.errors.some(error => error.startsWith('409 PUT')), 5000, 'the save to be refused');
+  assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'theirs\n');
+  assert.equal(await dot(page, 'a.txt').count(), 1);
+  assert.deepEqual(browser.errors.filter(error => !error.startsWith('409 PUT')), []);
+});
+
+test('the same name in two workspaces, and one file in two panes, keep to their own', async () => {
+  const one = await folder({ 'README.md': 'one\n', 'other.txt': 'other\n' }), two = await folder({ 'README.md': 'two\n' });
+  await browser.context.addInitScript(() => { try { localStorage.setItem('tendly.markdown-mode.v1', 'source'); } catch { /* A sandboxed page has none. */ } });
+  const second = { ...file(one.workspace, 'other.txt'), id: 'second-view' };
+  const page = await open(row(stack('left', file(one.workspace, 'other.txt'), file(one.workspace, 'README.md')), stack('right', file(two.workspace, 'README.md'), second)));
+  const left = page.locator('.dock-pane').nth(0), right = page.locator('.dock-pane').nth(1);
+  const input = side => side.locator('textarea.code-editor');
+  const write = async (side, text) => { await input(side).click(); await page.keyboard.press('ControlOrMeta+End'); await page.keyboard.type(text); };
+  await tab(left, 'README.md').click();
+  await write(left, 'mine');
+  await dot(page, 'README.md').waitFor();
+  // The other workspace's tree has a README.md too, and it is not the one changed.
+  await input(right).click();
+  await page.locator('.explorer-panel', { hasNotText: 'other.txt' }).locator('.tree-row').first().waitFor();
+  assert.equal(await dot(page, 'README.md').count(), 0);
+  assert.equal(await input(right).inputValue(), 'two\n');
+  await tab(left, 'README.md').locator('.dock-tab-close').click();
+  await toast(page).waitFor();
+  await input(right).click();
+  await toast(page).getByRole('button', { name: '重新打开' }).click();
+  await until(async () => (await tabs(left)).includes('README.md'), 5000, 'it to open where it was');
+  assert.deepEqual([await input(left).inputValue(), await input(right).inputValue()], ['one\nmine', 'two\n']);
+  await gone(toast(page), 'the notice to go');
+
+  // One file in two panes is one draft: closing one of them leaves it on screen.
+  await tab(left, 'other.txt').click();
+  await tab(right, 'other.txt').click();
+  await write(left, 'both');
+  assert.equal(await input(right).inputValue(), 'other\nboth');
+  await tab(right, 'other.txt').locator('.dock-tab-close').click();
+  await gone(tab(right, 'other.txt'), 'the second view to close');
+  await page.waitForTimeout(300);
+  assert.equal(await toast(page).count(), 0, 'it is still open beside');
+  await tab(left, 'other.txt').locator('.dock-tab-close').click();
+  await toast(page).waitFor();
+  assert.match(await toast(page).innerText(), /^other\.txt 有未保存的修改/);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('the notice opens the file again from a page over the canvas, and an unsaved web page as its source', async () => {
+  const { workspace } = await folder({ 'page.html': '<p>saved</p>\n', 'b.txt': 'b\n' });
+  const page = await open(stack('s', file(workspace, 'page.html'), file(workspace, 'b.txt')));
+  await page.getByRole('button', { name: '源码', exact: true }).click();
+  await edit(page, 'page.html', '<p>mine</p>');
+  await tab(page, 'page.html').locator('.dock-tab-close').click();
+  await toast(page).waitFor();
+  await toast(page).hover();
+  await page.getByRole('button', { name: '设置', exact: true }).first().click();
+  await page.locator('.settings-layout').waitFor();
+  await toast(page).getByRole('button', { name: '重新打开' }).click();
+  await editor(page, 'page.html').waitFor();
+  assert.equal(await editor(page, 'page.html').inputValue(), '<p>saved</p>\n<p>mine</p>');
+  assert.deepEqual(browser.errors, []);
+});
+
+test('on a phone, closing from the list of views says so and opens it again', async () => {
+  const { workspace } = await folder({ 'docs/a.txt': 'a\n', 'b.txt': 'b\n' });
+  const phone = await openBrowser(gateway, { width: 390, height: 844 }, { context: { hasTouch: true, isMobile: true } });
+  try {
+    await setLayout(phone.api, stack('s', file(workspace, 'docs/a.txt'), file(workspace, 'b.txt')));
+    const page = await phone.newPage(); page.setDefaultTimeout(8000);
+    await page.goto(gateway.base);
+    await editor(page, 'docs/a.txt').fill('a\nmine');
+    await page.locator('.mobile-title').tap();
+    await page.locator('.switcher-list').waitFor();
+    await page.locator('.switcher-item', { hasText: 'a.txt' }).locator('.switcher-close').tap();
+    await toast(page).waitFor();
+    assert.match(await toast(page).innerText(), /^a\.txt 有未保存的修改，已保留/);
+    await shot(page, 'phone-closed-one');
+    await toast(page).getByRole('button', { name: '重新打开' }).tap();
+    await page.locator('.switcher-list').waitFor({ state: 'detached' });
+    await editor(page, 'docs/a.txt').waitFor();
+    assert.equal(await editor(page, 'docs/a.txt').inputValue(), 'a\nmine');
+    await page.locator('.mobile-title').tap();
+    await page.locator('.sheet-row', { hasText: '文件' }).last().tap();
+    await dot(page, 'docs').waitFor();
+    await shot(page, 'phone-tree');
+    assert.deepEqual(phone.errors, []);
+  } finally { await phone.close(); }
+});

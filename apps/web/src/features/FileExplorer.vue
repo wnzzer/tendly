@@ -5,7 +5,16 @@ import type { FileEntry } from "@tendly/protocol";
 import { errorMessage, formatBytes, request } from "./api";
 import { placeKey, placeUrl } from "./checkout-place";
 import { isRemove, isRename } from "./shortcuts";
-import { flattenTree, isTreeChild, sortTreeEntries, treeAncestors, treeKeyAction, treeParent } from "./tree-model";
+import {
+  flattenTree,
+  isTreeChild,
+  rowsLeadingTo,
+  sortTreeEntries,
+  treeAncestors,
+  treeKeyAction,
+  treeParent,
+} from "./tree-model";
+import { dirtyPaths } from "./file-drafts";
 import type { TreeDirectory, TreeRow } from "./tree-model";
 import { readTreeViewState, saveTreeViewState } from "./tree-state";
 import { createFileSearch, highlight } from "./file-search";
@@ -291,6 +300,17 @@ function openHit(hit: { path: string; name: string; kind: "file" | "directory" }
 }
 
 const rows = computed(() => flattenTree(directories.value, expanded.value, query.value));
+/** As one string, so that typing on in a file already marked does not draw the tree again. */
+const unsavedPaths = computed(() => dirtyPaths(place.value).sort().join("\u0000"));
+const unsavedRows = computed(() =>
+  rowsLeadingTo(unsavedPaths.value ? unsavedPaths.value.split("\u0000") : [], directories.value),
+);
+/** What the dot on a row says; an open folder leaves it to the rows inside. */
+function unsavedHint(row: TreeRow): string | undefined {
+  if (!unsavedRows.value.has(row.entry.path)) return undefined;
+  if (row.entry.kind !== "directory") return t("Unsaved changes");
+  return row.expanded ? undefined : t("Contains files with unsaved changes");
+}
 const root = computed(() => directories.value.get(""));
 const loading = computed(
   () => refreshing.value || [...directories.value.values()].some(directory => directory.loading),
@@ -689,6 +709,7 @@ defineExpose({ reveal });
               ><template v-else>{{ part.text }}</template></template
             ></span
           >
+          <i v-if="unsavedRows.has(hit.path)" class="tree-unsaved" :title="t('Unsaved changes')" />
           <small class="search-hit-dir">{{ hitDirectory(hit.path) }}</small></button
         ><button
           type="button"
@@ -768,7 +789,7 @@ defineExpose({ reveal });
             :aria-expanded="row.entry.kind === 'directory' ? row.expanded : undefined"
             :aria-selected="selected === row.entry.path"
             :aria-label="row.entry.name"
-            :aria-description="row.entry.path"
+            :aria-description="[row.entry.path, unsavedHint(row)].filter(Boolean).join(' · ')"
             :aria-busy="row.entry.kind === 'directory' ? directories.get(row.entry.path)?.loading : undefined"
             :tabindex="tabPath === row.entry.path ? 0 : -1"
             :style="{ '--tree-depth': row.depth }"
@@ -788,7 +809,10 @@ defineExpose({ reveal });
             ><Icon :name="row.entry.kind === 'directory' ? 'folder' : 'file'" :size="15" /><span>{{
               row.entry.name
             }}</span
-            ><small v-if="row.entry.kind === 'symlink'" :title="t('Symbolic link')">↗</small
+            ><i v-if="unsavedHint(row)" class="tree-unsaved" :title="unsavedHint(row)" /><small
+              v-if="row.entry.kind === 'symlink'"
+              :title="t('Symbolic link')"
+              >↗</small
             ><small v-else-if="row.entry.kind !== 'directory'">{{ formatBytes(row.entry.size) }}</small></button
           ><button
             type="button"
@@ -1048,6 +1072,13 @@ defineExpose({ reveal });
   outline: 1px solid var(--focus);
   outline-offset: -2px;
   background: var(--ok-soft);
+}
+.tree-unsaved {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
 }
 .tree-disclosure {
   display: flex;

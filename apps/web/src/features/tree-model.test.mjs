@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { flattenTree, isTreeChild, sortTreeEntries, treeAncestors, treeParent } from "./tree-model.ts";
+import { flattenTree, isTreeChild, rowsLeadingTo, sortTreeEntries, treeAncestors, treeParent } from "./tree-model.ts";
 
 const file = (path, kind = "file") => ({ path, name: path.split("/").at(-1), kind, size: 10 });
 const directory = entries => ({ entries, loaded: true, loading: false, error: "" });
@@ -171,4 +171,16 @@ test("the tree keys move, open, expand and collapse as a tree view does", async 
   // Not the tree's keys.
   assert.equal(treeKeyAction("a", false, rows, main), "ignore");
   assert.equal(treeKeyAction("ArrowDown", true, rows, main), "ignore", "a modified key is left alone");
+});
+
+test("the rows leading to a file are the file and every folder above it, loaded or not", () => {
+  const entry = (path, kind = "file") => ({ path, name: path.split("/").pop(), kind, size: 0 });
+  const directories = new Map([
+    ["", { entries: [entry("src", "directory"), entry("README.md")], loaded: true, loading: false, error: "" }],
+  ]);
+  assert.deepEqual([...rowsLeadingTo(["src/deep/a.ts"], directories)], ["src", "src/deep", "src/deep/a.ts"]);
+  assert.deepEqual([...rowsLeadingTo(["README.md"], directories)], ["README.md"]);
+  // Deleted on the host: no folder points at what cannot be found in it.
+  directories.set("src", { entries: [], loaded: true, loading: false, error: "" });
+  assert.deepEqual([...rowsLeadingTo(["src/deep/a.ts", "gone.md"], directories)], []);
 });

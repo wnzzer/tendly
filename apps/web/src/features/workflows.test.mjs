@@ -3,7 +3,8 @@ import { afterEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { toRaw } from "vue";
 import { ApiError, assetUrl, errorMessage, json, request } from "./api.ts";
-import { fileDraft, hasDirtyDrafts } from "./file-drafts.ts";
+import { dirtyPaths, fileDraft, hasDirtyDrafts, isDirtyDraft, moveFileDrafts } from "./file-drafts.ts";
+import { placeKey } from "./checkout-place.ts";
 import { gitViewState, hasGitDrafts } from "./git-view-state.ts";
 import { isChangedFile, isStagedFile, parseUnifiedDiff, pathsForGitFiles } from "./git-model.ts";
 
@@ -70,6 +71,24 @@ test("file drafts survive remount lookup and are isolated by workspace and path"
   assert.equal(fileDraft("draft-test-a", "other.ts").content, "");
   draft.original = draft.content;
   assert.equal(hasDirtyDrafts("draft-test-a"), false);
+});
+
+test("unsaved files are listed by place: a worktree, another workspace and the same name elsewhere stay apart", () => {
+  const home = placeKey("draft-places"),
+    tree = placeKey("draft-places", "/work/tree:a");
+  const edit = (place, path) =>
+    Object.assign(fileDraft(place, path), { content: "mine", original: "theirs", version: "one", loaded: true });
+  edit(home, "README.md");
+  edit(tree, "docs/README.md");
+  assert.deepEqual([dirtyPaths(home), dirtyPaths(tree)], [["README.md"], ["docs/README.md"]]);
+  // "tree" with "a:docs/…" is not "tree:a" with "docs/…".
+  assert.deepEqual(dirtyPaths(placeKey("draft-places", "/work/tree")), []);
+  assert.equal(isDirtyDraft(home, "docs/README.md"), false);
+  moveFileDrafts(tree, "docs", "guide");
+  assert.deepEqual([dirtyPaths(home), dirtyPaths(tree)], [["README.md"], ["guide/README.md"]]);
+  for (const draft of [fileDraft(home, "README.md"), fileDraft(tree, "guide/README.md")])
+    draft.original = draft.content;
+  assert.deepEqual([dirtyPaths(home), dirtyPaths(tree)], [[], []]);
 });
 
 test("a partly staged file appears in both Git groups; untracked is unstaged only", () => {

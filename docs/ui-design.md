@@ -225,6 +225,7 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 | 列表增删 | 点开或选中不改变顺序，行不跳走再回来（自动）；新增淡入，删除收拢 | `useFreshKeys`、`LeavingRows` |
 | 键盘与焦点 | 操作结束或按 Esc 后，焦点不落在页面空白处（自动）：弹层回到打开它的地方，聊天操作回到输入框，关标签落到下一个标签 | `returnFocusToDialog`、`vConfirmBar` |
 | 确认与撤销 | 能撤销的直接做，并给「撤销」；不能撤销的才确认，确认紧挨被点的地方，不高于 200px，默认焦点在「取消」 | `vConfirmBar`、`showToast` 的 `action` |
+| 没保存的文件 | 关掉不问，草稿留着（只在这个页面里，刷新前浏览器会提醒）；一次关掉的只出一条提示，带「重新打开」，回到原来的内容和光标处；文件树给它一个点，折叠的上级文件夹也有，保存或放弃后消失（自动） | `isDirtyDraft`、`dirtyPaths`、`showToast` 的 `action` |
 | 错误 | 在操作发生的地方说清什么没做成、现在怎样、能做什么；原文折叠；控件回到真实状态，页面不只剩原文（自动，限已登记的）；没有回音的写入说「没能确认」，不说失败；同一错误只出现一次 | `InlineError`、`explainError`、`showToast` |
 | 空状态 | 一句说明，加一个能点的下一步；筛选无结果时给「清除筛选」 | 参照 `SessionsPage` |
 | 右键与更多 | 两处内容一致，菜单不超出窗口，关闭后焦点回到那一行 | `RowMenu`、`RowMore`、`MenuItems` |

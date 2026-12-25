@@ -47,6 +47,28 @@ export function sortTreeEntries(entries: readonly FileEntry[]): FileEntry[] {
   );
 }
 
+/**
+ * The rows that lead to `paths`: each file, and every folder above it. A file
+ * a loaded folder no longer lists is left out, or its folders would point at
+ * something that cannot be found in them.
+ */
+export function rowsLeadingTo(
+  paths: readonly string[],
+  directories: ReadonlyMap<string, TreeDirectory>,
+): ReadonlySet<string> {
+  const marked = new Set<string>();
+  for (const path of paths) {
+    const folders = treeAncestors(path);
+    const steps = [...folders.slice(1), path];
+    const listed = steps.every((step, index) => {
+      const folder = directories.get(folders[index]);
+      return !folder?.loaded || folder.entries.some(entry => entry.path === step);
+    });
+    if (listed) for (const step of steps) marked.add(step);
+  }
+  return marked;
+}
+
 /** Project the cached hierarchy only: filtering never crawls the filesystem. */
 export function flattenTree(
   directories: ReadonlyMap<string, TreeDirectory>,

@@ -134,7 +134,36 @@ watch(editor, element => {
   });
   watcher.observe(element);
   measureGutter();
+  restoreView(element);
 });
+/**
+ * A file shown again is where it was left: its tab was behind another, or
+ * closed and opened again. Once, and not when a line was asked for.
+ */
+let restored = false;
+function restoreView(input: HTMLTextAreaElement) {
+  const last = draft.value.view;
+  if (restored || !last || pendingJump(place.value, props.path ?? "")) return;
+  restored = true;
+  input.setSelectionRange(last.start, last.end);
+  input.scrollTop = last.top;
+  input.scrollLeft = last.left;
+  syncScroll({ target: input } as unknown as Event);
+}
+function keepView() {
+  const target = draft.value,
+    input = editor.value;
+  if (!target.loaded) return;
+  if (input)
+    target.view = {
+      start: input.selectionStart,
+      end: input.selectionEnd,
+      top: input.scrollTop,
+      left: input.scrollLeft,
+    };
+  else if (preview.value)
+    target.view = { start: 0, end: 0, top: 0, left: 0, ...target.view, preview: preview.value.scrollTop };
+}
 /**
  * The overlay follows the textarea by moving its content, not by scrolling.
  *
@@ -247,17 +276,17 @@ const view = computed<MarkdownMode>(() => visibleMode(isMarkdown.value, mode.val
  * The frame shows what is saved; a draft is seen by saving it.
  */
 const htmlMode = ref<"rendered" | "source">("rendered");
+/** Changes not saved are only in the source: the frame would show the file without them. */
+const resetHtmlMode = () => {
+  htmlMode.value = dirty.value ? "source" : "rendered";
+};
+resetHtmlMode();
 const isHtml = computed(() => rendersAsPage(props.path ?? "", kind.value, "rendered"));
 const showPage = computed(() => rendersAsPage(props.path ?? "", kind.value, htmlMode.value));
 const pageUrl = ref(""),
   pageError = ref("");
 let pageRequest = 0;
-watch(
-  () => [props.path, place.value] as const,
-  () => {
-    htmlMode.value = "rendered";
-  },
-);
+watch(() => [props.path, place.value] as const, resetHtmlMode);
 // The saved text is a key only once read, so opening a page asks for one link,
 // and saving it asks for a fresh one.
 watch(
@@ -286,6 +315,12 @@ watch(
 const showEditor = computed(() => view.value !== "preview" && !showPage.value);
 const showPreview = computed(() => isMarkdown.value && view.value !== "source");
 const choices = computed(() => modeChoices(canSplit.value));
+watch(preview, element => {
+  const top = draft.value.view?.preview;
+  if (!element || restored || top === undefined || view.value !== "preview") return;
+  restored = true;
+  element.scrollTop = top;
+});
 let paneWatcher: ResizeObserver | undefined;
 watch(pane, element => {
   paneWatcher?.disconnect();
@@ -498,7 +533,8 @@ let revision = 0;
 async function read() {
   if (!props.path || kind.value !== "text") return;
   const requestId = ++revision,
-    target = draft.value;
+    target = draft.value,
+    first = !target.loaded;
   loading.value = true;
   error.value = "";
   saveProblem.value = undefined;
@@ -507,6 +543,8 @@ async function read() {
   try {
     const file = await request<TextFile>(placeUrl(place.value, `/file?path=${encodeURIComponent(props.path)}`));
     if (requestId !== revision) return;
+    // Another pane on this file had it first, and it has been typed in since.
+    if (first && dirty.value) return;
     Object.assign(target, { content: file.content, original: file.content, version: file.version, loaded: true });
     conflict.value = false;
   } catch (cause) {
@@ -639,6 +677,7 @@ watch(
   [place, () => props.path],
   () => {
     revision++;
+    restored = false;
     saving.value = false;
     error.value = "";
     saveProblem.value = undefined;
@@ -660,6 +699,7 @@ watch([() => draft.value.content, wrapped, showEditor, editor], measureRows, { f
 // A band or column drawn anew starts where the text already is.
 watch([numbersTrack, bandTrack], followScroll, { flush: "post" });
 onBeforeUnmount(() => {
+  keepView();
   revision++;
   document.removeEventListener("selectionchange", trackCaret);
   cancelAnimationFrame(rowsFrame);
