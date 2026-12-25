@@ -31,16 +31,9 @@ export interface Peer {
   version?: string | null;
   problem?: string | null;
 }
-/** Whether a machine paired from here could call back: from anywhere, or from the same LAN. */
-export interface CallBack {
-  anywhere: boolean;
-  lan: boolean;
-}
 export interface Peers {
   name: string;
   peers: Peer[];
-  /** Not from an older server. */
-  back?: CallBack;
 }
 export interface Invite {
   link: string;
@@ -87,6 +80,9 @@ export const invitePeer = (grant: Grant) => request<Invite>("/peers/invite", jso
  */
 export const requestPairing = (pairing: { address: string; code?: string; grant: Grant; asked?: Grant }) =>
   request<Peer>("/peers", json("POST", { ...pairing, origin: origin() }));
+/** Whether the machine at `address` could reach this one back, were it paired with. */
+export const reachesBack = (address: string) =>
+  request<{ back: boolean }>("/peers/back", json("POST", { address, origin: origin() }));
 export const regrantPeer = (id: string, grant: Grant) =>
   request<Peer>(`/peers/${encodeURIComponent(id)}`, json("PUT", { grant }));
 export const removePeer = (id: string) => request<void>(`/peers/${encodeURIComponent(id)}`, json("DELETE"));
@@ -201,16 +197,6 @@ export function reachedAt(peer: Pick<Peer, "url" | "via">): { key: string; host:
   if (peer.via === "lan") return { key: "LAN {host}", host: url.hostname };
   if (peer.via === "tailnet") return { key: "Tailscale {host}", host: url.hostname };
   return { key: "{host}", host: url.host };
-}
-/**
- * Whether pairing with `host` would go one way only: nothing the server could
- * tell it reaches back, and this page is open at an address of this machine's
- * own alone. Unsure, it says no.
- */
-export function pairsOneWay(back: CallBack | undefined, host: string, page: string): boolean {
-  if (!back || !host || back.anywhere) return false;
-  if (!/^(localhost|127(\.\d+){3}|\[::1\])$/i.test(page)) return false;
-  return !back.lan || host.endsWith(".ts.net");
 }
 /** Whether a pasted text is an invite link, its code inside, before asking the server. */
 export function looksLikeInvite(text: string): boolean {

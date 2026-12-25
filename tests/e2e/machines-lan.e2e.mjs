@@ -81,6 +81,14 @@ test('paired over the LAN, the other machine shows and uses the LAN address, not
   const said = await row.innerText();
   assert.match(said, new RegExp(`内网 ${lan.replaceAll('.', '\\.')}`), said);
   assert.doesNotMatch(said, /ts\.net/);
+
+  // Changing what it may do leaves the address and what it is together.
+  const saved = back.waitForResponse(r => r.request().method() === 'PUT');
+  await row.locator('.machine-grants select').selectOption('spawn');
+  await saved;
+  await back.waitForTimeout(200);
+  assert.match(await row.innerText(), new RegExp(`内网 ${lan.replaceAll('.', '\\.')}`));
+  assert.doesNotMatch(await row.innerText(), /ts\.net/);
 });
 
 /** The row of `name` on `page`, once it says `said`. */
@@ -103,7 +111,17 @@ test('with Tailscale off, a page open at localhost still pairs both ways over th
     const page = await machinesPage(browser, plain);
     await page.locator('.pair-address input').fill(link);
     await page.locator('.pair-go').waitFor();
-    assert.equal(await page.locator('.pair-one-way').count(), 0, 'nothing to warn of');
+    // Off this LAN nothing here can be reached; on it, it can.
+    const note = page.locator('.pair-one-way'), address = page.locator('.pair-address input');
+    for (const away of ['https://8.8.8.8', 'http://100.64.0.9:28789']) {
+      await address.fill(`${away}/#tendly-pair=AB12CD34EF56`);
+      await note.waitFor();
+      const asked = page.waitForResponse(/\/api\/peers\/back$/);
+      await address.fill(link);
+      await asked;
+      await note.waitFor({ state: 'detached' });
+    }
+    assert.equal(await note.count(), 0, 'nothing to warn of');
     await page.locator('.pair-go').click();
     await page.locator('.machine-row').waitFor();
     const back = await machinesPage(theirs, there);
@@ -133,7 +151,7 @@ test('listening on this machine alone, it says pairing goes one way, and pairs a
 test('the way in use is what the row says, a tailnet address by its name', { skip }, async () => {
   const page = await theirs.newPage();
   const peer = { id: 'one', name: 'mac-here', url: 'https://mac-here.tail0.ts.net/', via: 'tailnet', grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z', online: true, version: '0.0.0' };
-  await page.route(/\/api\/peers$/, route => route.fulfill({ json: { name: 'box-there', peers: [peer], back: { anywhere: false, lan: true } } }));
+  await page.route(/\/api\/peers$/, route => route.fulfill({ json: { name: 'box-there', peers: [peer]} }));
   await page.goto(there.base + '/settings/machines');
   const row = page.locator('.machine-row');
   await row.waitFor();

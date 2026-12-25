@@ -109,16 +109,25 @@ pub(crate) struct Peer {
     /// Another address it says it has: its tailnet one, when `url` is not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) away: Option<String>,
-    /// It has proved itself at `url`, and is held to that from then on.
-    #[serde(default)]
-    pub(crate) proven: bool,
+    /// The address the person there set for it, which goes before the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) set: Option<String>,
+    /// Whether it is a version that takes no channel (`peer_route`), as it
+    /// said itself; `None` while it has said nothing. Only one known to be
+    /// older is sent the key over plain HTTP; one that took a channel once is
+    /// never taken for older again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) old: Option<bool>,
 }
 
 impl Peer {
     /// Where it may be reached, best first.
     pub(crate) fn addresses(&self) -> Vec<String> {
         let mut all: Vec<String> = Vec::new();
-        for url in [&self.lan, &self.url, &self.away].into_iter().flatten() {
+        for url in [&self.set, &self.lan, &self.url, &self.away]
+            .into_iter()
+            .flatten()
+        {
             if !all.contains(url) {
                 all.push(url.clone());
             }
@@ -280,9 +289,9 @@ impl Peers {
     fn presenting(&self, headers: &HeaderMap) -> Option<Peer> {
         let presented = bearer(headers)?;
         let hash = digest(presented);
-        self.list().into_iter().find(|peer| {
-            equal(&peer.inbound, &hash) || peer_route::credential_holds(&peer.inbound, presented)
-        })
+        self.list()
+            .into_iter()
+            .find(|peer| equal(&peer.inbound, &hash))
     }
 
     /// Whether a request carries a paired machine's key. The guard lets these
@@ -653,19 +662,30 @@ async fn send(
 ) -> std::result::Result<Value, Failure> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
     let request = client().request(method, url).timeout(limit);
-    answered(base, request, body).await
+    answered(base, None, request, body).await
 }
 
 async fn answered(
     base: &str,
+    channel: Option<peer_route::Channel>,
     request: reqwest::RequestBuilder,
     body: Option<&Value>,
 ) -> std::result::Result<Value, Failure> {
-    let mut request = request.header("X-Tendly-Client", "peer");
+    let mut request = request
+        .header("X-Tendly-Client", "peer")
+        .header(peer_route::CHANNEL_HEADER, "1");
     if let Some(body) = body {
         request = request.json(body);
     }
-    let response = match request.send().await {
+    let sent = match channel {
+        None => request.send().await,
+        Some(channel) => {
+            let lost = |why: String| Failure::Unreachable { why, sent: true };
+            let request = request.build().map_err(|error| lost(error.to_string()))?;
+            Ok(channel.send(request).await.map_err(lost)?)
+        }
+    };
+    let response = match sent {
         Ok(response) => response,
         Err(error) => {
             let sent = !error.is_connect();
@@ -767,16 +787,13 @@ async fn call_by(
         )));
     }
     let mut walk = Walk::new(state, peer);
-    while let Some(route) = walk.next().await {
+    while let Some(mut route) = walk.next().await {
         let url = format!("{}{path}", route.base.trim_end_matches('/'));
-        let mut request = if route.proved {
-            peer_route::direct().request(method.clone(), url)
-        } else {
-            client().request(method.clone(), url)
-        }
-        .timeout(limit)
-        .bearer_auth(&route.secret);
-        // Read again: a proof just given may have said where it is.
+        let mut request = client()
+            .request(method.clone(), url)
+            .timeout(limit)
+            .bearer_auth(&route.secret);
+        // Read again: the handshake just made may have said where it is.
         let told = state
             .peers
             .get(peer.id)
@@ -786,7 +803,16 @@ async fn call_by(
             Some(Told::Never) => request = request.header(peer_route::LAN_HEADER, ""),
             Some(Told::Unknown) | None => {}
         }
-        match answered(&route.base, request, body).await {
+        let channel = route.channel.take();
+        let outcome =
+            tokio::time::timeout(limit, answered(&route.base, channel, request, body)).await;
+        let outcome = outcome.unwrap_or_else(|_| {
+            Err(Failure::Unreachable {
+                why: "it did not answer in time".into(),
+                sent: true,
+            })
+        });
+        match outcome {
             Ok(answer) => {
                 if let Some(peer) = state.peers.get(peer.id) {
                     peer_route::consider_answer(state, &peer, &route, &answer);
@@ -794,7 +820,7 @@ async fn call_by(
                 return Ok((answer, route));
             }
             Err(Failure::Unreachable { why, sent }) => {
-                walk.failed(&route, why);
+                walk.failed(&route.base, why);
                 if sent && method != reqwest::Method::GET {
                     break;
                 }
@@ -877,13 +903,30 @@ async fn list(State(state): State<AppState>) -> Json<Value> {
         .into_iter()
         .map(|peer| glance(&state, peer));
     let peers = futures_util::future::join_all(looks).await;
-    // Whether a machine paired from here could reach this one back, for the
-    // page to say before pairing: from anywhere, or from the same LAN.
-    let back = json!({
-        "anywhere": own_url(&state).is_some(),
-        "lan": state.security.listens_beyond_loopback(),
-    });
-    Json(json!({ "name": own_name(&state), "peers": peers, "back": back }))
+    Json(json!({ "name": own_name(&state), "peers": peers }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackInput {
+    address: String,
+    #[serde(default)]
+    origin: Option<String>,
+}
+
+/// Whether the machine at an address could reach this one back, were it
+/// paired with from here: for the page to say before that is done.
+async fn back(State(state): State<AppState>, Json(input): Json<BackInput>) -> Result<Json<Value>> {
+    let (url, _) = pairing_target(&input.address, None)?;
+    let near = peer_route::near(&url).await;
+    let own = url_for(&state, near, input.origin.as_deref());
+    Ok(Json(json!({ "back": leads_back(own.as_deref(), near) })))
+}
+
+/// Whether `own`, the address given to a machine, is one it can use: a LAN's
+/// is none to a machine that is not on one, as `near` says.
+fn leads_back(own: Option<&str>, near: Option<IpAddr>) -> bool {
+    own.is_some_and(|own| near.is_some() || peer_route::lan_ip(own).is_none())
 }
 
 #[derive(Deserialize)]
@@ -961,7 +1004,7 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
     }
     if state.peers.list().iter().any(|peer| {
         // A LAN address it has since left may be another machine's by now.
-        [&peer.url, &peer.away]
+        [&peer.url, &peer.away, &peer.set]
             .into_iter()
             .flatten()
             .any(|url| *url == base)
@@ -1012,7 +1055,8 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
         paired_at: chrono::Utc::now().to_rfc3339(),
         lan: None,
         away: None,
-        proven: false,
+        set: None,
+        old: Some(answer["channel"].as_u64().is_none()),
     };
     let saved = peer.clone();
     state
@@ -1061,7 +1105,7 @@ async fn regrant(
         .ok_or_else(|| ApiError::missing("Machine"))?;
     // Only so the other side's window says it; what is allowed here is
     // decided here whether or not it hears of it.
-    let _ = call(
+    let told = call_by(
         &state,
         &changed,
         reqwest::Method::POST,
@@ -1070,7 +1114,18 @@ async fn regrant(
         GLANCE,
     )
     .await;
-    Ok(Json(view(&changed)))
+    // The address and what it is go together, or neither is said.
+    let mut out = view(&changed);
+    match told {
+        Ok((_, route)) => {
+            out["url"] = json!(route.base);
+            out["via"] = json!(state.peers.via(&changed, &route.base));
+        }
+        Err(_) => {
+            out.as_object_mut().map(|out| out.remove("url"));
+        }
+    }
+    Ok(Json(out))
 }
 
 async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<StatusCode> {
@@ -1198,6 +1253,7 @@ async fn open(
     // The browser goes there itself. One that came here over the tailnet may
     // be nowhere near the LAN this machine reaches it on.
     let base = via
+        .filter(|_| peer.set.as_ref() != Some(&route.base))
         .and_then(|_| {
             let mut all = peer.addresses().into_iter();
             all.find(|url| peer_route::kind(url) == "tailnet")
@@ -1251,6 +1307,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/peers", get(list).post(add))
         .route("/api/peers/invite", post(invite))
+        .route("/api/peers/back", post(back))
         .route("/api/peers/discover", get(discover))
         .route("/api/peers/sessions", get(all_sessions))
         .route("/api/peers/{id}", put(regrant).delete(remove))
@@ -1258,7 +1315,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/peers/{id}/open", post(open))
         // What other machines call, with the key this machine issued them.
         .route("/api/peer/pair", post(pair))
-        .route("/api/peer/prove", post(peer_route::prove))
+        .route(peer_route::CHANNEL, get(peer_route::channel))
         .route("/api/peer/hello", get(hello))
         .route("/api/peer/granted", post(granted))
         .route("/api/peer/unpair", post(unpair))
@@ -1373,7 +1430,8 @@ async fn pair(
         paired_at: chrono::Utc::now().to_rfc3339(),
         lan: None,
         away: None,
-        proven: false,
+        set: None,
+        old: Some(!headers.contains_key(peer_route::CHANNEL_HEADER)),
     };
     // A machine pairing again replaces the pairing it had: the other side
     // has forgotten it.
@@ -1396,6 +1454,8 @@ async fn pair(
         "grant": grant,
         "peer_api": PEER_API,
         "version": env!("CARGO_PKG_VERSION"),
+        // It takes channels: see `peer_route`.
+        "channel": 1,
     })))
 }
 
@@ -1914,7 +1974,8 @@ mod tests {
             paired_at: String::new(),
             lan: None,
             away: None,
-            proven: false,
+            set: None,
+            old: None,
         }
     }
 
@@ -1979,6 +2040,31 @@ mod tests {
             None
         );
         assert_eq!(choose_url(None, None, None, None), None);
+    }
+
+    #[test]
+    fn a_lan_address_leads_back_only_from_a_lan() {
+        let near = Some("192.168.0.9".parse().unwrap());
+        let lan = Some("http://192.168.0.5:28789/");
+        assert!(leads_back(lan, near));
+        assert!(!leads_back(lan, None), "the target is not on this LAN");
+        assert!(leads_back(Some("https://mac.tail1.ts.net/"), None));
+        assert!(!leads_back(None, near) && !leads_back(None, None));
+    }
+
+    #[test]
+    fn an_address_set_there_goes_before_the_others() {
+        let mut peer = peer("box", Some("https://box.tail1.ts.net/"));
+        peer.lan = Some("http://192.168.0.9:1/".into());
+        peer.set = Some("https://box.example.com/".into());
+        assert_eq!(
+            peer.addresses(),
+            [
+                "https://box.example.com/",
+                "http://192.168.0.9:1/",
+                "https://box.tail1.ts.net/"
+            ]
+        );
     }
 
     #[test]
@@ -2123,7 +2209,7 @@ mod tests {
         }]);
         let read: Vec<Peer> = serde_json::from_value(old).unwrap();
         assert_eq!(read[0].addresses(), ["https://box.tail1.ts.net/"]);
-        assert!(!read[0].proven);
+        assert_eq!(read[0].old, None, "not known, so not assumed");
     }
 
     #[test]
@@ -2142,7 +2228,8 @@ mod tests {
             paired_at: String::new(),
             lan: None,
             away: None,
-            proven: false,
+            set: None,
+            old: None,
         };
         peers.change(|all| all.push(peer)).unwrap();
         let saved = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();

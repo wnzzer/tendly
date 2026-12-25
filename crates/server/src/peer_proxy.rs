@@ -26,8 +26,9 @@ use axum::{
     response::Response,
     routing::any,
 };
-use futures_util::{SinkExt, StreamExt};
-use std::{net::SocketAddr, sync::LazyLock, time::Duration};
+use futures_util::{Sink, SinkExt, StreamExt, stream::BoxStream};
+use std::{net::SocketAddr, pin::Pin, sync::LazyLock, time::Duration};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -129,12 +130,11 @@ async fn forward(
     }
     let (asked, body) = request.into_parts();
     // What changes something is sent once: its body is a stream, and it may
-    // have arrived. So where it goes is made sure of just before.
+    // have arrived.
     let mut walk = Walk::new(&state, &peer);
     let mut body = if matches!(asked.method, Method::GET | Method::HEAD) {
         None
     } else {
-        walk = walk.trusting(peer_route::TRUSTED_ONCE);
         Some(body)
     };
     let once = body.is_some();
@@ -143,13 +143,8 @@ async fn forward(
             status: StatusCode::BAD_GATEWAY,
             message: format!("{} cannot be reached", peer.name),
         };
-        let route = walk.next().await.ok_or_else(unreachable)?;
-        let client = if route.proved {
-            peer_route::direct()
-        } else {
-            &*CLIENT
-        };
-        let mut outgoing = client
+        let mut route = walk.next().await.ok_or_else(unreachable)?;
+        let mut outgoing = CLIENT
             .request(asked.method.clone(), format!("{}{rest}", route.base))
             .bearer_auth(&route.secret)
             .header("X-Tendly-Client", "peer");
@@ -161,10 +156,17 @@ async fn forward(
         if let Some(body) = body.take() {
             outgoing = outgoing.body(reqwest::Body::wrap_stream(body.into_data_stream()));
         }
-        match outgoing.send().await {
+        let sent = match route.channel.take() {
+            None => outgoing.send().await.map_err(|error| error.to_string()),
+            Some(channel) => match outgoing.build() {
+                Ok(outgoing) => channel.send(outgoing).await,
+                Err(error) => Err(error.to_string()),
+            },
+        };
+        match sent {
             Ok(answer) => break answer,
-            Err(error) => {
-                walk.failed(&route, error.to_string());
+            Err(why) => {
+                walk.failed(&route.base, why);
                 if once {
                     return Err(unreachable());
                 }
@@ -205,25 +207,36 @@ async fn tunnel(
         message: format!("{} did not take the connection", peer.name),
     };
     let mut walk = Walk::new(state, peer);
-    while let Some(route) = walk.next().await {
+    while let Some(mut route) = walk.next().await {
         let from = peer_route::network_toward(&route.base);
-        match connect(&route, rest).await.ok_or_else(refused)? {
+        match connect(&mut route, rest).await.ok_or_else(refused)? {
             Ok(there) => {
                 let lan = route.proved.then_some((route.base, from));
                 return Ok(socket.on_upgrade(move |here| relay(here, there, lan)));
             }
-            Err(why) => walk.failed(&route, why),
+            Err(why) => walk.failed(&route.base, why),
         }
     }
     Err(refused())
 }
 
-type There =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+/// The socket there, whichever kind of connection it is on.
+type There = (
+    Pin<Box<dyn Sink<tungstenite::Message, Error = tungstenite::Error> + Send>>,
+    BoxStream<'static, tungstenite::Result<tungstenite::Message>>,
+);
+
+fn halves<S>(socket: tokio_tungstenite::WebSocketStream<S>) -> There
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (to, from) = socket.split();
+    (Box::pin(to), from.boxed())
+}
 
 /// The socket there: `Err` when nothing took the connection, and `None` when
 /// the machine did and said no.
-async fn connect(route: &Route, rest: &str) -> Option<std::result::Result<There, String>> {
+async fn connect(route: &mut Route, rest: &str) -> Option<std::result::Result<There, String>> {
     let address = format!("{}{rest}", route.base)
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
@@ -234,8 +247,18 @@ async fn connect(route: &Route, rest: &str) -> Option<std::result::Result<There,
         .headers_mut()
         .insert("x-tendly-client", HeaderValue::from_static("peer"));
     let limit = Duration::from_secs(if route.proved { 3 } else { 15 });
-    match tokio::time::timeout(limit, tokio_tungstenite::connect_async(outgoing)).await {
-        Ok(Ok((there, _))) => Some(Ok(there)),
+    let channel = route.channel.take();
+    let connecting = async {
+        Ok(match channel {
+            Some(channel) => {
+                let there = tokio_tungstenite::client_async(outgoing, channel.stream()).await?;
+                halves(there.0)
+            }
+            None => halves(tokio_tungstenite::connect_async(outgoing).await?.0),
+        })
+    };
+    match tokio::time::timeout(limit, connecting).await {
+        Ok(Ok(there)) => Some(Ok(there)),
         Ok(Err(tungstenite::Error::Io(error))) => Some(Err(error.to_string())),
         Ok(Err(tungstenite::Error::Tls(error))) => Some(Err(error.to_string())),
         Ok(Err(_)) => None,
@@ -271,7 +294,7 @@ fn inbound(message: tungstenite::Message) -> Option<Message> {
 async fn relay(here: WebSocket, there: There, lan: Option<(String, Option<std::net::IpAddr>)>) {
     let heard = std::sync::Mutex::new(tokio::time::Instant::now());
     let (mut to_page, mut from_page) = here.split();
-    let (mut to_machine, mut from_machine) = there.split();
+    let (mut to_machine, mut from_machine) = there;
     // Either side ending ends both: the pane reconnects as it does anyway.
     let up = async {
         let mut tick = tokio::time::interval(Duration::from_secs(5));

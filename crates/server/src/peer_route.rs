@@ -2,110 +2,95 @@
 //! really it, its Tailscale or public address otherwise.
 //!
 //! A LAN address is plain HTTP and says nothing about who answers there: on
-//! another network the same address is a stranger's. So nothing of a pairing
-//! is sent to one before the machine there has shown that it holds the
-//! pairing, and the key itself is never sent there at all.
+//! another network the same address is a stranger's. So every call to one goes
+//! through a connection of its own ([`Channel`]) on which both machines have
+//! first shown that they hold the pairing, and which is encrypted from there
+//! on. There is no proof that holds for the next connection, and nothing on
+//! the network that could be used again.
 //!
 //! Both sides of a pairing know the SHA-256 of the key one presents to the
-//! other: the caller holds the key, the called keeps its hash. With that as
-//! the HMAC key (`K`):
+//! other: the caller holds the key, the called keeps its hash. That is the
+//! pre-shared key of a Noise handshake (`NNpsk0`), carried as the messages of
+//! a WebSocket at [`CHANNEL`]; HTTP is then spoken inside. Whoever passes it
+//! on, a forwarded port or someone in between, passes on what they can
+//! neither read nor change.
 //!
-//! 1. The caller asks `POST /api/peer/prove` with a fresh random `nonce`, and
-//!    `who`, an HMAC of it that tells the called which pairing is meant.
-//! 2. The called answers with an HMAC over the nonce, the address the
-//!    connection was accepted at, how long the proof holds, and the addresses
-//!    it says it has.
-//! 3. The caller checks the HMAC, and that the address in it is the one it is
-//!    connected to. An answer fetched from the real machine by someone in
-//!    between names that machine's address, not theirs.
-//! 4. Calls then carry a credential made from `K` that ends within a minute,
-//!    in place of the key.
-//!
-//! The rest of a call is as readable on the network as plain HTTP is.
+//! An older version cannot do this. That it is one is never concluded from a
+//! handshake that failed, which anyone can bring about: only from the machine
+//! itself, when it pairs or calls here with its key ([`Peer::old`]).
 use crate::{
-    ApiError, AppState, Result,
-    peers::{Peer, digest, equal, not_connected},
+    AppState,
+    peers::{Peer, digest, not_connected},
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Router,
+    body::{Body, Bytes},
     extract::{
         ConnectInfo, Request, State,
-        connect_info::{Connected, IntoMakeServiceWithConnectInfo},
+        connect_info::IntoMakeServiceWithConnectInfo,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
-    serve::IncomingStream,
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use futures_util::{Sink, SinkExt, Stream, StreamExt, future::ready};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use snow::{HandshakeState, StatelessTransportState};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr, UdpSocket},
-    sync::{LazyLock, Mutex},
+    sync::Mutex,
     time::Duration,
 };
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    net::TcpStream,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{self, client::IntoClientRequest},
+};
+use tower::ServiceExt;
 use uuid::Uuid;
 
-/// How long a machine that proved itself is taken to still be there.
-const TRUSTED: Duration = Duration::from_secs(10);
-/// The same for a call that cannot be sent twice, as its body is a stream.
-pub(crate) const TRUSTED_ONCE: Duration = Duration::from_secs(2);
 /// How long an address that failed is left alone while there is another.
 const RETRY: Duration = Duration::from_secs(30);
-/// How long a proof may take where there is another address to use instead.
+/// How long a handshake may take where there is another address to use instead.
 const PROOF: Duration = Duration::from_millis(1200);
 /// And where there is none.
 const PROOF_ONLY: Duration = Duration::from_secs(4);
-/// How long a credential made after a proof is good for.
-const CREDENTIAL_SECONDS: i64 = 60;
-const CREDENTIAL: &str = "tdl_";
+/// Where a paired machine opens a channel.
+pub(crate) const CHANNEL: &str = "/api/peer/channel";
+/// Sent with every call to another machine, as its answer to `pair` has
+/// `channel`: this version takes channels. An older one says neither.
+pub(crate) const CHANNEL_HEADER: &str = "X-Tendly-Channel";
+const NOISE: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
+const PROLOGUE: &[u8] = b"tendly-peer-1";
+/// The longest message of a channel, which is Noise's own limit.
+const MESSAGE: usize = 65535;
+/// How much is put in one.
+const CHUNK: usize = 32 * 1024;
 /// The header a caller names its own LAN address in; empty when it has none.
 /// Only a hint: the address is kept once the machine there has proved itself.
 pub(crate) const LAN_HEADER: &str = "X-Tendly-Lan";
 
-/// Where a request was accepted, as this machine's own socket says.
-#[derive(Clone, Copy)]
-pub(crate) struct Ends {
-    local: Option<SocketAddr>,
-    remote: SocketAddr,
-}
+/// The app as it is served, for what comes through a channel.
+#[derive(Clone)]
+pub(crate) struct Served(Router);
 
-impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Ends {
-    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self {
-            local: stream.io().local_addr().ok(),
-            remote: *stream.remote_addr(),
-        }
-    }
-}
-
-/// The app, told both ends of each connection.
-pub(crate) fn listening(app: Router) -> IntoMakeServiceWithConnectInfo<Router, Ends> {
+/// The app, told who is at the other end, and itself where a channel opens.
+pub(crate) fn listening(app: Router) -> IntoMakeServiceWithConnectInfo<Router, SocketAddr> {
+    let served = Served(app.clone());
     app.layer(axum::middleware::map_request(
-        |mut request: Request| async move {
-            if let Some(ConnectInfo(ends)) = request.extensions().get::<ConnectInfo<Ends>>() {
-                let remote = ends.remote;
-                request.extensions_mut().insert(ConnectInfo(remote));
+        move |mut request: Request| {
+            if request.uri().path() == CHANNEL {
+                request.extensions_mut().insert(served.clone());
             }
-            request
+            ready(request)
         },
     ))
-    .into_make_service_with_connect_info::<Ends>()
-}
-
-/// Straight there: a proxy would be the one answering, and a connection kept
-/// open could outlast the network it was made on.
-static DIRECT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_millis(1500))
-        .pool_max_idle_per_host(0)
-        .build()
-        .unwrap_or_default()
-});
-
-pub(crate) fn direct() -> &'static reqwest::Client {
-    &DIRECT
+    .into_make_service_with_connect_info::<SocketAddr>()
 }
 
 /// Whether an address is one of a private network, other than Tailscale's.
@@ -184,84 +169,305 @@ fn plain(base: &str) -> bool {
     base.starts_with("http://")
 }
 
-/// HMAC-SHA-256 over the parts as a JSON list, so where one ends and the next
-/// begins is never in doubt.
-fn seal(key: &str, parts: &[&str]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut block = [0u8; 64];
-    if key.len() > block.len() {
-        block[..32].copy_from_slice(&Sha256::digest(key.as_bytes()));
-    } else {
-        block[..key.len()].copy_from_slice(key.as_bytes());
+// ---- A channel.
+
+/// The hash of a pairing's key, as the handshake takes it.
+fn shared(hash: &str) -> Option<[u8; 32]> {
+    let mut key = [0; 32];
+    if hash.len() != 64 || !hash.is_ascii() {
+        return None;
     }
-    let inner = Sha256::new()
-        .chain_update(block.map(|byte| byte ^ 0x36))
-        .chain_update(json!(parts).to_string())
-        .finalize();
-    Sha256::new()
-        .chain_update(block.map(|byte| byte ^ 0x5c))
-        .chain_update(inner)
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    for (byte, pair) in key.iter_mut().zip(hash.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
 }
 
-fn who(key: &str, nonce: &str) -> String {
-    seal(key, &["tendly-prove-1", "ask", nonce])
+fn noise(hash: &str, asking: bool) -> Option<HandshakeState> {
+    let key = shared(hash)?;
+    let builder = snow::Builder::new(NOISE.parse().ok()?)
+        .prologue(PROLOGUE)
+        .ok()?
+        .psk(0, &key)
+        .ok()?;
+    if asking {
+        builder.build_initiator().ok()
+    } else {
+        builder.build_responder().ok()
+    }
 }
 
-/// What the called machine puts its name to.
-fn proof(key: &str, nonce: &str, answer: &Value) -> String {
-    // Left out and null are two things to say.
-    let text = |name: &str| {
-        answer
-            .get(name)
-            .map_or_else(|| "absent".to_owned(), Value::to_string)
+/// A connection both ends proved themselves on. Used for one call.
+pub(crate) struct Channel {
+    keys: StatelessTransportState,
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+/// Why no channel was opened.
+enum Closed {
+    /// Nothing took the connection, or it went quiet.
+    Unreachable(String),
+    /// Something answered, and did not take part in the handshake.
+    Unproven,
+}
+
+impl Channel {
+    /// Open one to the machine that keeps `hash`, at `base`.
+    async fn open(
+        base: &str,
+        hash: &str,
+        limit: Duration,
+    ) -> std::result::Result<(Self, Option<IpAddr>), Closed> {
+        match tokio::time::timeout(limit, Self::shake(base, hash)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(Closed::Unreachable("it did not answer in time".into())),
+        }
+    }
+
+    async fn shake(base: &str, hash: &str) -> std::result::Result<(Self, Option<IpAddr>), Closed> {
+        let mut noise = noise(hash, true)
+            .ok_or_else(|| Closed::Unreachable("its key is not readable".into()))?;
+        let address = format!("{}{CHANNEL}", base.trim_end_matches('/')).replacen("http", "ws", 1);
+        let mut request = address
+            .into_client_request()
+            .map_err(|_| Closed::Unproven)?;
+        request
+            .headers_mut()
+            .insert("x-tendly-client", HeaderValue::from_static("peer"));
+        let config = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MESSAGE))
+            .max_frame_size(Some(MESSAGE));
+        let connected =
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true).await;
+        let (mut socket, _) = match connected {
+            Ok(connected) => connected,
+            Err(tungstenite::Error::Io(_)) => {
+                return Err(Closed::Unreachable(not_connected(base).await));
+            }
+            Err(_) => return Err(Closed::Unproven),
+        };
+        let mut buffer = vec![0; MESSAGE];
+        let length = noise
+            .write_message(&[], &mut buffer)
+            .map_err(|_| Closed::Unproven)?;
+        let first = Bytes::copy_from_slice(&buffer[..length]);
+        let sent = socket.send(tungstenite::Message::Binary(first)).await;
+        sent.map_err(|_| Closed::Unproven)?;
+        let Some(Ok(tungstenite::Message::Binary(answer))) = socket.next().await else {
+            return Err(Closed::Unproven);
+        };
+        noise
+            .read_message(&answer, &mut buffer)
+            .map_err(|_| Closed::Unproven)?;
+        let at = match socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.peer_addr().ok().map(|at| at.ip()),
+            _ => None,
+        };
+        let keys = noise
+            .into_stateless_transport_mode()
+            .map_err(|_| Closed::Unproven)?;
+        Ok((Self { keys, socket }, at))
+    }
+
+    /// The channel as a plain stream of bytes. It ends when that is dropped.
+    pub(crate) fn stream(self) -> DuplexStream {
+        let (near, far) = tokio::io::duplex(2 * CHUNK);
+        let (to, from) = self.socket.split();
+        let from = from
+            .take_while(|message| ready(matches!(message, Ok(message) if !message.is_close())))
+            .filter_map(|message| {
+                ready(match message {
+                    Ok(tungstenite::Message::Binary(bytes)) => Some(bytes),
+                    _ => None,
+                })
+            });
+        let to = to.with(|bytes| {
+            ready(Ok::<_, tungstenite::Error>(tungstenite::Message::Binary(
+                bytes,
+            )))
+        });
+        tokio::spawn(carry(self.keys, far, to, from));
+        near
+    }
+
+    /// Make a call through it, in place of a connection of `request`'s own.
+    pub(crate) async fn send(
+        self,
+        request: reqwest::Request,
+    ) -> std::result::Result<reqwest::Response, String> {
+        let (mut caller, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(self.stream()))
+                .await
+                .map_err(|error| error.to_string())?;
+        tokio::spawn(connection);
+        let mut request: axum::http::Request<reqwest::Body> = request
+            .try_into()
+            .map_err(|error: reqwest::Error| error.to_string())?;
+        // As a connection made for the address would have it.
+        let host = request.uri().authority().map(|host| host.to_string());
+        if let Some(host) = host.and_then(|host| HeaderValue::from_str(&host).ok()) {
+            request.headers_mut().insert(header::HOST, host);
+        }
+        if let Some(path) = request.uri().path_and_query().cloned() {
+            *request.uri_mut() = Uri::from(path);
+        }
+        let answer = caller
+            .send_request(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(answer.map(reqwest::Body::wrap).into())
+    }
+}
+
+/// Move bytes between a plain stream and the encrypted messages of a channel
+/// until either ends. Messages are numbered from nothing on each side, so one
+/// given twice, left out or moved does not open, and ends it.
+async fn carry<To, From>(keys: StatelessTransportState, plain: DuplexStream, to: To, from: From)
+where
+    To: Sink<Bytes>,
+    From: Stream<Item = Bytes>,
+{
+    let (mut reading, mut writing) = tokio::io::split(plain);
+    let (mut to, mut from) = (std::pin::pin!(to), std::pin::pin!(from));
+    let out = async {
+        let (mut text, mut sealed) = (vec![0; CHUNK], vec![0; MESSAGE]);
+        for number in 0u64.. {
+            let Ok(length @ 1..) = reading.read(&mut text).await else {
+                break;
+            };
+            let Ok(length) = keys.write_message(number, &text[..length], &mut sealed) else {
+                break;
+            };
+            let message = Bytes::copy_from_slice(&sealed[..length]);
+            if to.send(message).await.is_err() {
+                break;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), to.close()).await;
     };
-    seal(
-        key,
-        &[
-            "tendly-prove-1",
-            "answer",
-            nonce,
-            &text("at"),
-            &text("until"),
-            &text("url"),
-            &text("lan"),
-        ],
-    )
-}
-
-fn credential(key: &str, until: i64) -> String {
-    let mac = seal(key, &["tendly-prove-1", "call", &until.to_string()]);
-    format!("{CREDENTIAL}{until}_{mac}")
-}
-
-/// Whether `presented` is a credential made from `key` that still holds, by
-/// this machine's own clock, which also set when it ends.
-pub(crate) fn credential_holds(key: &str, presented: &str) -> bool {
-    let Some(until) = presented
-        .strip_prefix(CREDENTIAL)
-        .and_then(|rest| rest.split_once('_'))
-        .and_then(|(until, _)| until.parse::<i64>().ok())
-    else {
-        return false;
+    let back = async {
+        let mut text = vec![0; MESSAGE];
+        for number in 0u64.. {
+            let Some(message) = from.next().await else {
+                break;
+            };
+            let Ok(length) = keys.read_message(number, &message, &mut text) else {
+                break;
+            };
+            if writing.write_all(&text[..length]).await.is_err() {
+                break;
+            }
+        }
     };
-    let left = until - chrono::Utc::now().timestamp();
-    (0..=CREDENTIAL_SECONDS).contains(&left) && equal(presented, &credential(key, until))
+    tokio::select! { _ = out => {}, _ = back => {} }
+}
+
+/// Where another machine opens a channel. Anyone may ask; the handshake says
+/// who it is, and one that does not hold a pairing's key gets nothing.
+pub(crate) async fn channel(
+    State(state): State<AppState>,
+    served: Option<Extension<Served>>,
+    from: Option<Extension<ConnectInfo<SocketAddr>>>,
+    via: Option<Extension<crate::security::ViaTailnet>>,
+    socket: WebSocketUpgrade,
+) -> Response {
+    let app = served.map_or_else(
+        || state.peers.app(&state),
+        |Extension(Served(app))| app.clone(),
+    );
+    socket
+        .max_message_size(MESSAGE)
+        .max_frame_size(MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let shaken = tokio::time::timeout(Duration::from_secs(5), accept(&state, socket)).await;
+            let Ok(Some((peer, keys, socket))) = shaken else {
+                return;
+            };
+            let (near, far) = tokio::io::duplex(2 * CHUNK);
+            let (to, from_there) = socket.split();
+            let from_there = from_there
+                .take_while(|message| {
+                    ready(matches!(message, Ok(message) if !matches!(message, Message::Close(_))))
+                })
+                .filter_map(|message| {
+                    ready(match message {
+                        Ok(Message::Binary(bytes)) => Some(bytes),
+                        _ => None,
+                    })
+                });
+            let to = to.with(|bytes| ready(Ok::<_, axum::Error>(Message::Binary(bytes))));
+            let inside = hyper::service::service_fn(move |request| {
+                let (state, app) = (state.clone(), app.clone());
+                let mut request: Request = request_body(request);
+                if let Some(Extension(from)) = &from {
+                    request.extensions_mut().insert(*from);
+                }
+                if let Some(Extension(via)) = &via {
+                    request.extensions_mut().insert(*via);
+                }
+                async move { inside(&state, peer, app, request).await }
+            });
+            let serving = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(near), inside)
+                .with_upgrades();
+            // `carry` ends once what was answered is on its way.
+            let _ = tokio::join!(serving, carry(keys, far, to, from_there));
+        })
+}
+
+fn request_body(request: axum::http::Request<hyper::body::Incoming>) -> Request {
+    request.map(Body::new)
+}
+
+async fn accept(
+    state: &AppState,
+    mut socket: WebSocket,
+) -> Option<(Uuid, StatelessTransportState, WebSocket)> {
+    let Message::Binary(first) = socket.recv().await?.ok()? else {
+        return None;
+    };
+    let mut buffer = vec![0; MESSAGE];
+    // The first message opens only with the key of the pairing it is about.
+    let (peer, mut noise) = state.peers.list().into_iter().find_map(|peer| {
+        let mut noise = noise(&peer.inbound, false)?;
+        noise.read_message(&first, &mut buffer).ok()?;
+        Some((peer.id, noise))
+    })?;
+    let length = noise.write_message(&[], &mut buffer).ok()?;
+    let answer = Bytes::copy_from_slice(&buffer[..length]);
+    socket.send(Message::Binary(answer)).await.ok()?;
+    Some((peer, noise.into_stateless_transport_mode().ok()?, socket))
+}
+
+/// A call through the channel `peer` opened: only what is for paired
+/// machines, and only with that machine's own key.
+async fn inside(
+    state: &AppState,
+    peer: Uuid,
+    app: Router,
+    request: Request,
+) -> std::result::Result<Response, std::convert::Infallible> {
+    let path = request.uri().path();
+    if !path.starts_with("/api/peer/") || path == CHANNEL {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    match crate::peers::calling(state, request.headers()) {
+        Ok(caller) if caller.id == peer => app.oneshot(request).await,
+        Ok(_) => Ok(StatusCode::UNAUTHORIZED.into_response()),
+        Err(error) => Ok(error.into_response()),
+    }
 }
 
 // ---- What is known of each address, while running.
 
 #[derive(Clone)]
 enum Seen {
-    /// It proved itself: the credential for calls there.
-    Proved(String),
-    /// It answers, but as a version that cannot prove itself does.
-    Unproven,
+    /// It proved itself there. Each call has it do so again.
+    Proved,
+    /// The older version it is known to be: it answers, without a channel.
+    Older,
     /// Nothing there, or something else.
-    Bad(String),
+    Bad,
 }
 
 #[derive(Clone)]
@@ -325,7 +531,7 @@ impl Lines {
     /// Whether this machine is known to be at `base` right now.
     pub(crate) fn proved(&self, id: Uuid, base: &str) -> bool {
         self.get(id, base).is_some_and(|line| {
-            matches!(line.seen, Seen::Proved(_)) && line.within(RETRY, local_toward(base))
+            matches!(line.seen, Seen::Proved) && line.within(RETRY, local_toward(base))
         })
     }
 }
@@ -372,6 +578,8 @@ pub(crate) fn told(state: &AppState, peer: &Peer) -> Told {
 /// nothing to say, and null when it has none.
 pub(crate) fn introduce(state: &AppState, peer: &Peer, answer: &mut Value) {
     answer["url"] = json!(crate::peers::own_url(state));
+    // The person set it, so it goes before every other.
+    answer["set"] = json!(crate::peers::configured_url().is_some());
     match told(state, peer) {
         Told::At(lan) => answer["lan"] = json!(lan),
         Told::Never => answer["lan"] = Value::Null,
@@ -408,10 +616,10 @@ pub(crate) fn consider(state: &AppState, peer: &Peer, said: &str) {
         return;
     }
     // Marked first, so that calls meanwhile do not each try it.
-    lines.set(peer.id, &base, Seen::Bad("not tried yet".into()), from);
+    lines.set(peer.id, &base, Seen::Bad, from);
     let (state, peer) = (state.clone(), peer.clone());
     tokio::spawn(async move {
-        if let Seen::Proved(_) = probe(&state, &peer, &base, PROOF_ONLY).await {
+        if let Ok(Some(_)) = probe(&state, &peer, &base, PROOF_ONLY).await {
             tracing::info!(peer = %peer.name, "reached on this network");
             state
                 .peers
@@ -420,7 +628,18 @@ pub(crate) fn consider(state: &AppState, peer: &Peer, said: &str) {
     });
 }
 
+/// What a call that came with a paired machine's key says of it.
 pub(crate) fn consider_header(state: &AppState, peer: &Peer, headers: &HeaderMap) {
+    let old = !headers.contains_key(CHANNEL_HEADER);
+    // Once it took a channel, nothing less will do: a key read off the
+    // network while it was older must not make it look so again.
+    if peer.old != Some(false) && peer.old != Some(old) {
+        state.peers.amend(peer.id, |peer| {
+            if peer.old != Some(false) {
+                peer.old = Some(old);
+            }
+        });
+    }
     if let Some(said) = headers.get(LAN_HEADER).and_then(|v| v.to_str().ok()) {
         consider(state, peer, said);
     }
@@ -432,148 +651,94 @@ pub(crate) fn consider_answer(state: &AppState, peer: &Peer, route: &Route, answ
         consider(state, peer, lan);
     }
     // What anyone on the network could have written is not taken at its word.
-    if plain(&route.base) {
+    if plain(&route.base) && !route.proved {
         return;
     }
     if answer.get("lan").is_some_and(Value::is_null) {
         consider(state, peer, "");
     }
     if let Some(url) = answer.get("url") {
-        learn_away(state, peer, url);
+        learn_url(state, peer, url, &answer["set"]);
     }
 }
 
-fn learn_away(state: &AppState, peer: &Peer, url: &Value) {
-    let away = url
+fn learn_url(state: &AppState, peer: &Peer, url: &Value, set: &Value) {
+    let said = url
         .as_str()
         .and_then(|url| crate::peers::base_url(url).ok())
-        .map(|url| url.to_string())
-        .filter(|url| peer.url.as_ref() != Some(url));
-    if away != peer.away {
-        state.peers.amend(peer.id, move |peer| peer.away = away);
-    }
-}
-
-// ---- Asking for a proof, and giving one.
-
-/// Ask what answers at `base` to show that it is `peer`.
-async fn probe(state: &AppState, peer: &Peer, base: &str, limit: Duration) -> Seen {
-    let from = local_toward(base);
-    let seen = ask(state, peer, base, limit).await;
-    state.peers.lines().set(peer.id, base, seen.clone(), from);
-    seen
-}
-
-async fn ask(state: &AppState, peer: &Peer, base: &str, limit: Duration) -> Seen {
-    let Some(token) = &peer.token else {
-        return Seen::Bad("it gave no key".into());
-    };
-    let key = digest(token);
-    let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let sent = DIRECT
-        .post(format!("{base}api/peer/prove"))
-        .timeout(limit)
-        .header("X-Tendly-Client", "peer")
-        .json(&json!({ "nonce": nonce, "who": who(&key, &nonce) }))
-        .send()
-        .await;
-    let response = match sent {
-        Ok(response) => response,
-        Err(error) if error.is_timeout() => {
-            return Seen::Bad("it did not answer in time".into());
-        }
-        Err(_) => return Seen::Bad(not_connected(base).await),
-    };
-    let (status, connected) = (response.status(), response.remote_addr());
-    let answer: Value = response.json().await.unwrap_or(Value::Null);
-    let genuine = answer["proof"]
-        .as_str()
-        .is_some_and(|given| equal(given, &proof(&key, &nonce, &answer)));
-    let at = answer["at"]
-        .as_str()
-        .and_then(|at| at.parse::<SocketAddr>().ok());
-    if genuine
-        && at.zip(connected).is_some_and(|(at, connected)| {
-            at.port() == connected.port() && at.ip().to_canonical() == connected.ip().to_canonical()
-        })
-        && let Some(until) = answer["until"].as_i64()
-    {
-        if let Some(ip) = connected
-            .map(|address| address.ip())
-            .filter(|ip| is_lan(*ip))
-        {
-            state.peers.lines().met(peer.id, ip);
-        }
-        if peer.url.as_deref() == Some(base) && !peer.proven {
-            state.peers.amend(peer.id, |peer| peer.proven = true);
-        }
-        learn_away(state, peer, &answer["url"]);
-        match answer.get("lan") {
-            Some(Value::String(lan)) => consider(state, peer, lan),
-            Some(Value::Null) => consider(state, peer, ""),
-            _ => {}
-        }
-        return Seen::Proved(credential(&key, until));
-    }
-    // The address the person gave, of a machine that never proved itself
-    // there: an older version, or one behind a forwarded port. It is used as
-    // it always was. Once it has proved itself, nothing less will do.
-    if peer.url.as_deref() == Some(base) && !peer.proven {
-        return Seen::Unproven;
-    }
-    Seen::Bad(if status == StatusCode::UNAUTHORIZED {
-        "what answers at its address does not know this machine. If it was unpaired there, remove it here and pair again.".into()
+        .map(|url| url.to_string());
+    let (set, away) = if set == &Value::Bool(true) {
+        // What it was reached at before stays, for when this does not answer.
+        (said, peer.away.clone())
     } else {
-        "something else answers at its address on this network".into()
-    })
+        (None, said.filter(|url| peer.url.as_ref() != Some(url)))
+    };
+    if set != peer.set || away != peer.away {
+        state.peers.amend(peer.id, move |peer| {
+            peer.set = set;
+            peer.away = away;
+        });
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ProveInput {
-    nonce: String,
-    who: String,
+/// Open a channel to `peer` at `base`, and keep how that went. `None` when it
+/// is an older version there, by its own word, that is called without one.
+async fn probe(
+    state: &AppState,
+    peer: &Peer,
+    base: &str,
+    limit: Duration,
+) -> std::result::Result<Option<Channel>, String> {
+    let from = local_toward(base);
+    let (seen, outcome) = match ask(state, peer, base, limit).await {
+        Ok(Some(channel)) => (Seen::Proved, Ok(Some(channel))),
+        Ok(None) => (Seen::Older, Ok(None)),
+        Err(why) => (Seen::Bad, Err(why)),
+    };
+    state.peers.lines().set(peer.id, base, seen, from);
+    outcome
 }
 
-pub(crate) async fn prove(
-    State(state): State<AppState>,
-    ends: Option<Extension<ConnectInfo<Ends>>>,
-    Json(input): Json<ProveInput>,
-) -> Result<Json<Value>> {
-    let peer = Some(&input.nonce)
-        .filter(|nonce| (32..=128).contains(&nonce.len()))
-        .and_then(|nonce| {
-            state
-                .peers
-                .list()
-                .into_iter()
-                .find(|peer| equal(&input.who, &who(&peer.inbound, nonce)))
-        })
-        .ok_or_else(|| ApiError {
-            status: StatusCode::UNAUTHORIZED,
-            message: "This machine does not know yours".into(),
-        })?;
-    let at = ends
-        .and_then(|Extension(ConnectInfo(ends))| ends.local)
-        .ok_or_else(|| ApiError::conflict("Where this was asked is not known"))?;
-    let mut answer = json!({
-        "at": SocketAddr::new(at.ip().to_canonical(), at.port()).to_string(),
-        "until": chrono::Utc::now().timestamp() + CREDENTIAL_SECONDS,
-    });
-    introduce(&state, &peer, &mut answer);
-    answer["proof"] = json!(proof(&peer.inbound, &input.nonce, &answer));
-    Ok(Json(answer))
+async fn ask(
+    state: &AppState,
+    peer: &Peer,
+    base: &str,
+    limit: Duration,
+) -> std::result::Result<Option<Channel>, String> {
+    let token = peer.token.as_ref().ok_or("it gave no key")?;
+    match Channel::open(base, &digest(token), limit).await {
+        Ok((channel, at)) => {
+            if let Some(ip) = at.filter(|ip| is_lan(*ip)) {
+                state.peers.lines().met(peer.id, ip);
+            }
+            if peer.old != Some(false) {
+                state.peers.amend(peer.id, |peer| peer.old = Some(false));
+            }
+            Ok(Some(channel))
+        }
+        Err(Closed::Unreachable(why)) => Err(why),
+        // Only at the address it was paired with, and only as it said itself
+        // that it is older. Not because of how this went.
+        Err(Closed::Unproven) => {
+            // As it is now: it may have shown otherwise meanwhile.
+            let now = state.peers.get(peer.id);
+            if now.is_some_and(|now| now.old == Some(true) && now.url.as_deref() == Some(base)) {
+                return Ok(None);
+            }
+            Err("what answers at its address did not show that it is the paired machine, so no key was sent. Update Tendly there, or remove it here and pair again.".into())
+        }
+    }
 }
 
 // ---- Choosing.
 
 /// One way to reach a machine, and what to present there.
-#[derive(Clone, Debug)]
 pub(crate) struct Route {
     /// Ends in `/`.
     pub(crate) base: String,
     pub(crate) secret: String,
-    /// It proved itself: the calls go straight there.
+    /// The connection it proved itself on, which the call has to use.
+    pub(crate) channel: Option<Channel>,
     pub(crate) proved: bool,
 }
 
@@ -584,7 +749,6 @@ pub(crate) struct Walk<'a> {
     left: VecDeque<String>,
     /// Failed a moment ago: tried again only when nothing else is left.
     put_off: VecDeque<String>,
-    trusted: Duration,
     pub(crate) why: String,
 }
 
@@ -597,14 +761,8 @@ impl<'a> Walk<'a> {
             left: peer.addresses().into(),
             put_off: VecDeque::new(),
             peer,
-            trusted: TRUSTED,
             why: "nothing answered at its address".into(),
         }
-    }
-
-    pub(crate) fn trusting(mut self, trusted: Duration) -> Self {
-        self.trusted = trusted;
-        self
     }
 
     pub(crate) async fn next(&mut self) -> Option<Route> {
@@ -614,30 +772,23 @@ impl<'a> Walk<'a> {
                 Some(base) => (base, false),
                 None => (self.put_off.pop_front()?, true),
             };
-            let route = |secret: String, proved| Route {
+            let route = |channel: Option<Channel>| Route {
                 base: base.clone(),
-                secret,
-                proved,
+                secret: token.clone(),
+                proved: channel.is_some(),
+                channel,
             };
-            // A certificate says who answers there.
-            if !plain(&base) {
-                return Some(route(token, false));
-            }
             let from = local_toward(&base);
             let line = self.state.peers.lines().get(self.peer.id, &base);
-            match line.as_ref().map(|line| &line.seen) {
-                Some(Seen::Proved(credential))
-                    if line.as_ref()?.within(self.trusted, from) && !last_resort =>
-                {
-                    return Some(route(credential.clone(), true));
-                }
-                Some(Seen::Unproven) if line.as_ref()?.within(RETRY, from) && !last_resort => {
-                    return Some(route(token, false));
-                }
+            let recent = line.as_ref().is_some_and(|line| line.within(RETRY, from));
+            match line.map(|line| line.seen) {
+                Some(Seen::Older) if recent && !last_resort => return Some(route(None)),
                 // No one waits for an address that was not there a moment ago
                 // while there is another: it is looked at alongside.
-                Some(Seen::Bad(_)) if !self.left.is_empty() && !last_resort => {
-                    if !line.as_ref()?.within(RETRY, from) {
+                Some(Seen::Bad)
+                    if (recent || plain(&base)) && !self.left.is_empty() && !last_resort =>
+                {
+                    if !recent {
                         self.look_again(&base, from);
                     }
                     self.put_off.push_back(base);
@@ -645,33 +796,32 @@ impl<'a> Walk<'a> {
                 }
                 _ => {}
             }
+            // A certificate says who answers there.
+            if !plain(&base) {
+                return Some(route(None));
+            }
             let others = !self.left.is_empty() || !self.put_off.is_empty() || last_resort;
             let limit = if others { PROOF } else { PROOF_ONLY };
             match probe(self.state, &self.peer, &base, limit).await {
-                Seen::Proved(credential) => return Some(route(credential, true)),
-                Seen::Unproven => return Some(route(token, false)),
-                Seen::Bad(why) => self.why = why,
+                Ok(channel) => return Some(route(channel)),
+                Err(why) => self.why = why,
             }
         }
     }
 
     fn look_again(&self, base: &str, from: Option<IpAddr>) {
         let lines = self.state.peers.lines();
-        lines.set(self.peer.id, base, Seen::Bad("tried again".into()), from);
+        lines.set(self.peer.id, base, Seen::Bad, from);
         let (state, peer, base) = (self.state.clone(), self.peer.clone(), base.to_owned());
-        tokio::spawn(async move { probe(&state, &peer, &base, PROOF_ONLY).await });
+        tokio::spawn(async move { drop(probe(&state, &peer, &base, PROOF_ONLY).await) });
     }
 
     /// A call there came to nothing.
-    pub(crate) fn failed(&mut self, route: &Route, why: String) {
-        if plain(&route.base) {
-            self.state.peers.lines().set(
-                self.peer.id,
-                &route.base,
-                Seen::Bad(why.clone()),
-                local_toward(&route.base),
-            );
-        }
+    pub(crate) fn failed(&mut self, base: &str, why: String) {
+        self.state
+            .peers
+            .lines()
+            .set(self.peer.id, base, Seen::Bad, local_toward(base));
         self.why = why;
     }
 }
@@ -688,55 +838,37 @@ pub(crate) fn network_toward(base: &str) -> Option<IpAddr> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_seal_is_hmac_sha256_over_the_parts() {
-        assert_eq!(
-            seal("key", &["a", "b"]),
-            "4c9c68cc21ef697376ec27566b925e01f361aa92acb3008fac1053cbb7a30acf"
-        );
-        assert_eq!(
-            seal(&"k".repeat(70), &["a", "b"]),
-            "62175ef6b145fa1476369f001984a778d0c1f14a08fc447c8547f15dfd83f061"
-        );
-        assert_ne!(seal("key", &["a", "b"]), seal("key", &["ab"]));
+    /// Both ends after a handshake between a caller and a called machine.
+    fn shaken(asking: &str, asked: &str) -> Option<[StatelessTransportState; 2]> {
+        let (mut here, mut there) = (noise(asking, true)?, noise(asked, false)?);
+        let (mut wire, mut text) = (vec![0; MESSAGE], vec![0; MESSAGE]);
+        let length = here.write_message(&[], &mut wire).unwrap();
+        there.read_message(&wire[..length], &mut text).ok()?;
+        let length = there.write_message(&[], &mut wire).unwrap();
+        here.read_message(&wire[..length], &mut text).ok()?;
+        Some([here, there].map(|side| side.into_stateless_transport_mode().unwrap()))
     }
 
     #[test]
-    fn a_credential_ends_and_is_good_for_one_pairing() {
-        let now = chrono::Utc::now().timestamp();
-        let good = credential("key", now + 30);
-        assert!(credential_holds("key", &good));
-        assert!(!credential_holds("other", &good));
-        assert!(!credential_holds("key", &credential("key", now - 1)));
-        assert!(
-            !credential_holds("key", &credential("key", now + 3600)),
-            "none is made to last longer"
-        );
-        let stretched = good.replacen(&(now + 30).to_string(), &(now + 50).to_string(), 1);
-        assert!(!credential_holds("key", &stretched));
-        assert!(!credential_holds("key", "tdl_"));
-        assert!(!credential_holds("key", "tdp_key"));
+    fn only_the_two_ends_of_one_pairing_get_through_the_handshake() {
+        let (key, other) = (digest("one"), digest("another"));
+        assert!(shaken(&key, &key).is_some());
+        assert!(shaken(&key, &other).is_none());
+        assert!(noise("", true).is_none() && noise("00", false).is_none());
     }
 
     #[test]
-    fn nothing_said_in_a_proof_can_be_changed() {
-        let answer = json!({ "at": "192.168.0.5:1", "until": 5, "url": null, "lan": null });
-        let given = proof("key", "nonce", &answer);
-        for (name, value) in [
-            ("at", json!("192.168.0.6:1")),
-            ("until", json!(6)),
-            ("url", json!("https://evil.example/")),
-            ("lan", json!("http://192.168.0.7:1/")),
-        ] {
-            let mut changed = answer.clone();
-            changed[name] = value;
-            assert_ne!(proof("key", "nonce", &changed), given, "{name}");
-        }
-        let mut without = answer.clone();
-        without.as_object_mut().unwrap().remove("lan");
-        assert_ne!(proof("key", "nonce", &without), given);
-        assert_ne!(proof("key", "another", &answer), given);
-        assert_ne!(who("key", "nonce"), given);
+    fn what_a_channel_carried_opens_once_in_its_place_and_on_no_other() {
+        let key = digest("one");
+        let [here, there] = shaken(&key, &key).unwrap();
+        let [_, another] = shaken(&key, &key).unwrap();
+        let (mut wire, mut text) = (vec![0; MESSAGE], vec![0; MESSAGE]);
+        let length = here.write_message(0, b"a call", &mut wire).unwrap();
+        let sent = &wire[..length];
+        assert!(!sent.windows(4).any(|part| part == b"call"));
+        assert!(there.read_message(1, sent, &mut text).is_err());
+        assert!(another.read_message(0, sent, &mut text).is_err());
+        assert_eq!(there.read_message(0, sent, &mut text).unwrap(), 6);
     }
 
     #[test]

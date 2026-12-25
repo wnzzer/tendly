@@ -466,7 +466,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // The peer address lets a few routes answer only this machine (`launch-plan`).
     axum::serve(
         listener,
-        // And both ends let a paired machine tell which address it reached.
+        // And the app itself serves what comes through a channel (`peer_route`).
         peer_route::listening(app),
     )
     .with_graceful_shutdown(async move {

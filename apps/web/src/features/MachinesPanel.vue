@@ -19,8 +19,8 @@ import {
   looksLikeInvite,
   pairProblem,
   pairReason,
-  pairsOneWay,
   reachedAt,
+  reachesBack,
   requestPairing,
   readyToPair,
   splitInvite,
@@ -29,7 +29,6 @@ import {
   readPeers,
   regrantPeer,
   removePeer,
-  type CallBack,
   type Discovered,
   type Grant,
   type Invite,
@@ -57,7 +56,6 @@ const { t } = useI18n();
 
 const name = ref(""),
   peers = ref<Peer[]>(),
-  back = ref<CallBack>(),
   error = ref("");
 const loading = ref(false);
 
@@ -181,9 +179,6 @@ const linkHost = computed(() => {
 });
 const tailnetLink = computed(() => linkHost.value.endsWith(".ts.net"));
 const tailnetUnknownHere = ref(false);
-const oneWay = computed(
-  () => linkOk.value && !live.value && pairsOneWay(back.value, linkHost.value, location.hostname),
-);
 const needsTailscale = computed(() => tailnetLink.value && (!!findError.value || tailnetUnknownHere.value));
 const checkingTailscale = ref(false);
 // Another machine's name says nothing about whether this one resolves.
@@ -207,6 +202,22 @@ async function checkTailscaleAndPair() {
 const tailnet = ref<TailnetStatus>(),
   turningOn = ref(false);
 const live = computed(() => tailnet.value?.phase === "live");
+/** The server says, for this very address, what it would give that machine to call back. */
+const oneWay = ref(false);
+watch([linkOk, () => link.value.trim(), () => tailnet.value?.phase], ([ready, address], _, onCleanup) => {
+  oneWay.value = false;
+  if (!ready) return;
+  let stale = false;
+  const ask = async () => {
+    const answer = await reachesBack(address).catch(() => undefined);
+    if (!stale) oneWay.value = answer?.back === false;
+  };
+  const waiting = setTimeout(() => void ask(), recognised.value ? 0 : 300);
+  onCleanup(() => {
+    stale = true;
+    clearTimeout(waiting);
+  });
+});
 /** Only a machine of the same account takes what this one asks for there. */
 const asksThere = computed(() => !!found.value?.some(machine => foundAction(machine) === "pair"));
 const found = ref<Discovered[]>(),
@@ -229,7 +240,6 @@ async function load(quiet = false) {
     const before = removals,
       next = await readPeers();
     name.value = next.name;
-    back.value = next.back;
     // A removal that finished meanwhile reads the list again itself.
     if (before === removals) peers.value = next.peers;
     if (!quiet) error.value = "";

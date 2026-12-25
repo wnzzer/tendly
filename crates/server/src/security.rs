@@ -406,11 +406,10 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
     }
     if path.starts_with("/api/") {
         // Pairing is authenticated by the invite code it carries (peers.rs),
-        // and a proof is given only to who shows it holds a pairing's key
-        // (peer_route.rs).
+        // and a channel by the handshake that opens it (peer_route.rs).
         let public = matches!(
             path,
-            "/api/health" | "/api/auth" | "/api/peer/pair" | "/api/peer/prove"
+            "/api/health" | "/api/auth" | "/api/peer/pair" | crate::peer_route::CHANNEL
         ) || preview;
         // A session's agent token opens the agent tools and nothing else; the
         // rest of the API still takes the deployment's own credentials.
@@ -447,6 +446,7 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
             .is_some_and(|v| v == "websocket")
             && headers.get(header::ORIGIN).is_none()
             && !proxied
+            && path != crate::peer_route::CHANNEL
             && state.security.required(via_tailnet)
             && headers.get(header::AUTHORIZATION).is_none()
         {

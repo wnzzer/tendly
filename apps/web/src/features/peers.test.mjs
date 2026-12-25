@@ -9,7 +9,6 @@ import {
   looksLikeInvite,
   pairProblem,
   pairReason,
-  pairsOneWay,
   reachedAt,
   readyToPair,
   remoteState,
@@ -234,16 +233,4 @@ test("a machine is shown at the address it is reached at, and what that is", () 
   // Not answering, or from an older server: the address alone.
   assert.equal(said("http://192.168.0.5:28789/"), "192.168.0.5:28789");
   assert.equal(said(null), null);
-});
-
-test("pairing says it will go one way only when nothing reaches back", () => {
-  const none = { anywhere: false, lan: false };
-  assert.equal(pairsOneWay(none, "192.168.0.5", "localhost"), true);
-  assert.equal(pairsOneWay(none, "192.168.0.5", "127.0.0.1"), true);
-  assert.equal(pairsOneWay(none, "192.168.0.5", "192.168.0.9"), false, "the page's own address does");
-  assert.equal(pairsOneWay({ anywhere: true, lan: false }, "192.168.0.5", "localhost"), false);
-  assert.equal(pairsOneWay({ anywhere: false, lan: true }, "192.168.0.5", "localhost"), false);
-  assert.equal(pairsOneWay({ anywhere: false, lan: true }, "box.tail1.ts.net", "localhost"), true);
-  assert.equal(pairsOneWay(undefined, "192.168.0.5", "localhost"), false, "an older server");
-  assert.equal(pairsOneWay(none, "", "localhost"), false, "nothing typed yet");
 });
