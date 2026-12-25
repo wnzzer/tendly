@@ -10,6 +10,7 @@ import { DEFAULT_CLIENT } from "./clients";
 import { useI18n } from "../i18n";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import SessionBadge from "./SessionBadge.vue";
 import { useSessionMenuPosition } from "./session-menu-position";
 import { escapeHatchSource } from "./terminal-reopen";
 const TerminalPane = defineAsyncComponent(() => import("../components/TerminalPane.vue"));
@@ -198,7 +199,7 @@ function reconnect() {
         @click="emit('select', s)"
       >
         <ProviderIcon :provider="s.provider" :size="15" /><span>{{ s.title }}</span
-        ><span :class="['state-dot', s.status]" />
+        ><SessionBadge inline :session="s" />
       </button>
     </div>
   </section>

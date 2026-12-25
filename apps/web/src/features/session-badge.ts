@@ -2,62 +2,91 @@ import type { Session } from "@tendly/protocol";
 import type { StatusKind } from "./status-indicator";
 
 /**
- * The corner mark a sidebar row puts on its client icon.
+ * How a session stands, and the mark that says so -- the one rule for every
+ * place a session is shown: the sidebar, All sessions, the canvas tabs, the
+ * phone's open views, and the worker behind a ticket row.
  *
- * It is the same four-way split the row's status dot already made -- every
- * status except `stopped`, which draws nothing -- so the mark adds no state of
- * its own. Each kind differs in shape as well as colour (a ring, a solid dot,
- * a "!", a "×"), so it still reads without telling teal from amber. How each
- * kind is drawn, and which of them move (`live`), is `status-indicator.ts`: the
- * same language the ticket rows speak.
+ * The breathing mark means work under way, not a process left open: a client
+ * stays up between turns, so its `status` is "running" long after it finished.
+ * Whether a turn is running is the server's to say (`activity`).
+ *
+ *   waiting    it asked something: yours to answer, whatever else it is doing
+ *   starting   its client is coming up
+ *   working    a turn is under way
+ *   idle       nothing under way, its client still open: no mark
+ *   open       a terminal: it has no turns and does not say when it is busy, so
+ *              no mark is made up for it
+ *   failed, stopped
+ *
+ * Each kind of mark differs in shape as well as colour (`status-indicator.ts`).
  */
-export type SessionBadgeKind = "starting" | "running" | "waiting" | "failed";
+export type SessionState = "waiting" | "starting" | "working" | "idle" | "open" | "failed" | "stopped";
+type Standing = Pick<Session, "status"> & Partial<Pick<Session, "activity" | "interaction_mode" | "provider">>;
 
-/** The label text key: the status itself, except that "waiting" says whose move it is. */
-export interface SessionBadge<K extends StatusKind = SessionBadgeKind> {
+export function sessionState(session: Standing): SessionState {
+  const { status, activity } = session;
+  if (status === "stopped" || status === "failed") return status;
+  if (status === "waiting" || activity === "waiting_for_approval") return "waiting";
+  if (status === "starting") return "starting";
+  if (session.provider === "terminal" || session.interaction_mode === "pty") return "open";
+  if (activity === "starting" || activity === "working") return activity;
+  // Said to be idle, or not said at all (an older server): nothing is claimed.
+  return "idle";
+}
+
+/** The word for each state, a text key. */
+export const STATE_LABEL: Record<SessionState, string> = {
+  waiting: "Needs you",
+  starting: "starting",
+  working: "At work",
+  idle: "Idle",
+  open: "Terminal open",
+  failed: "failed",
+  stopped: "stopped",
+};
+/** What a tooltip says beyond the word, where there is no mark to look at. */
+export const STATE_HINT: Partial<Record<SessionState, string>> = {
+  idle: "Nothing under way; its client is still open",
+  open: "Open; a terminal does not say whether it is working",
+};
+
+/** The label text key says the state in a word, except that a review names itself. */
+export interface SessionBadge<K extends StatusKind = StatusKind> {
   kind: K;
   labelKey: string;
   /** Something is under way right now: running/review breathe, starting turns. */
   live: boolean;
 }
 
-export function sessionBadge(status: Session["status"]): SessionBadge | undefined {
-  switch (status) {
-    case "starting":
-    case "running":
-      return { kind: status, labelKey: status, live: true };
-    case "failed":
-      return { kind: status, labelKey: status, live: false };
+/**
+ * The mark a session wears, or none. A reviewer speaks the shared review
+ * vocabulary (a half-violet dot while it reads, a ring once stopped); every
+ * other session leaves "stopped" unmarked.
+ */
+export function sessionBadge(
+  session: Standing & Pick<Partial<Session>, "stop_reason">,
+  role?: "worker" | "reviewer" | "verifier",
+): SessionBadge | undefined {
+  const state = sessionState(session),
+    labelKey = STATE_LABEL[state];
+  switch (state) {
     case "waiting":
-      return { kind: "waiting", labelKey: "Needs you", live: false };
+    case "failed":
+      return { kind: state, labelKey, live: false };
+    case "starting":
+      return { kind: "starting", labelKey, live: true };
+    case "working":
+      return role === "reviewer"
+        ? { kind: "review", labelKey: "Under review", live: true }
+        : { kind: "running", labelKey, live: true };
+    case "stopped":
+      return role === "reviewer"
+        ? { kind: "stopped", labelKey: session.stop_reason ? "Asleep" : labelKey, live: false }
+        : undefined;
     default:
       return undefined;
   }
 }
 
-/**
- * Badge for a sidebar session row: reviewer sessions speak the shared review
- * vocabulary (`review` half-violet dot when running, `stopped` ring when
- * stopped) while ordinary and worker sessions keep `sessionBadge`.
- */
-export function sessionRowBadge(
-  status: Session["status"],
-  role?: "worker" | "reviewer" | "verifier",
-  asleep = false,
-): SessionBadge<StatusKind> | undefined {
-  if (role === "reviewer") {
-    switch (status) {
-      case "running":
-        return { kind: "review", labelKey: "Under review", live: true };
-      case "starting":
-        return { kind: "starting", labelKey: "starting", live: true };
-      case "waiting":
-        return { kind: "waiting", labelKey: "Needs you", live: false };
-      case "failed":
-        return { kind: "failed", labelKey: "failed", live: false };
-      case "stopped":
-        return { kind: "stopped", labelKey: asleep ? "Asleep" : "stopped", live: false };
-    }
-  }
-  return sessionBadge(status);
-}
+/** A ticket row's worker between turns is a session with nothing under way: no mark either, only the tooltip's word. */
+export const drawsMark = (kind: StatusKind): boolean => kind !== "idle";

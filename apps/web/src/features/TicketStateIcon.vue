@@ -5,6 +5,7 @@ import { providerLabel } from "./api";
 import ProviderIcon from "./ProviderIcon.vue";
 import StatusBadge from "./StatusBadge.vue";
 import type { Ticket } from "./orchestrator";
+import { drawsMark } from "./session-badge";
 import { ticketBadge } from "./ticket-badge";
 
 /**
@@ -28,7 +29,10 @@ const label = computed(() => `${providerLabel(props.ticket.provider)} · ${t(bad
     :aria-label="label"
     :data-badge="badge.kind"
     :style="{ '--ts-size': `${size}px` }"
-    ><ProviderIcon :provider="ticket.provider" :size="size" /><StatusBadge :kind="badge.kind" :live="badge.live"
+    ><ProviderIcon :provider="ticket.provider" :size="size" /><StatusBadge
+      v-if="drawsMark(badge.kind)"
+      :kind="badge.kind"
+      :live="badge.live"
   /></span>
 </template>
 

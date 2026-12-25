@@ -1,20 +1,21 @@
 import { computed, reactive, ref } from "vue";
 import type { Session } from "@tendly/protocol";
 import { providerLabel } from "./clients";
+import { sessionState, type SessionState } from "./session-badge";
 import { showToast } from "./toasts";
 
 /**
  * Which sessions are waiting on you -- an approval, a question -- as opposed to
  * merely running, and saying so where you will see it.
  *
- * The statuses live here, outside any one view, so a tab, a sidebar row and
+ * The states live here, outside any one view, so a tab, a sidebar row and
  * the page title all read the same answer without it being passed down to
  * them. A session that starts waiting while you look elsewhere gets a toast;
  * while the page is in the background, a desktop notification if you asked
  * for them.
  */
-export const sessionStatuses = reactive<Record<string, Session["status"]>>({});
-export const waitingIds = computed(() => Object.keys(sessionStatuses).filter(id => sessionStatuses[id] === "waiting"));
+export const sessionStates = reactive<Record<string, SessionState>>({});
+export const waitingIds = computed(() => Object.keys(sessionStates).filter(id => sessionStates[id] === "waiting"));
 
 const KEY = "tendly.notifications";
 function stored(): boolean {
@@ -63,12 +64,12 @@ export interface AttentionContext {
 /** Record a fresh session list, and announce each session that has just begun waiting. */
 export function trackSessions(list: readonly Session[], context: AttentionContext) {
   const started = list.filter(session => {
-    const before = sessionStatuses[session.id];
-    return before !== undefined && before !== "waiting" && session.status === "waiting";
+    const before = sessionStates[session.id];
+    return before !== undefined && before !== "waiting" && sessionState(session) === "waiting";
   });
   const present = new Set(list.map(session => session.id));
-  for (const id of Object.keys(sessionStatuses)) if (!present.has(id)) delete sessionStatuses[id];
-  for (const session of list) sessionStatuses[session.id] = session.status;
+  for (const id of Object.keys(sessionStates)) if (!present.has(id)) delete sessionStates[id];
+  for (const session of list) sessionStates[session.id] = sessionState(session);
   for (const session of started) if (!context.managedSessions?.has(session.id)) announce(session, context);
 }
 

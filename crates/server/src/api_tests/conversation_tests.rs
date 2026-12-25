@@ -2456,3 +2456,90 @@ async fn a_session_goes_back_to_the_default_depth_and_stays_there() {
 
     assert_eq!(pick("extreme").await.0, StatusCode::BAD_REQUEST);
 }
+
+/// What the session list says a client is doing, and what an open window is
+/// told of it: at work only while a turn is.
+#[tokio::test]
+async fn the_session_list_says_whether_a_turn_is_under_way_and_windows_hear_it_change() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let listed = async || {
+        let (_, sessions) = call(fixture.app(), "GET", "/api/sessions", Value::Null).await;
+        let of = sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["id"] == json!(id))
+            .cloned()
+            .unwrap();
+        (of["status"].clone(), of["activity"].clone())
+    };
+    let mut events = fixture.state.activity.subscribe();
+    // The next change that leaves it like this; what it passes through is not asked.
+    let mut heard = async |status: &str, activity: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event["type"] == "session"
+                    && event["session"]["id"] == json!(id)
+                    && event["session"]["status"] == status
+                    && event["session"]["activity"] == activity
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no window was told it is {status}, {activity}"));
+    };
+    let base = format!("/api/sessions/{id}");
+    let send = async |path: &str, body: Value| {
+        let (status, answer) = call(fixture.app(), "POST", &format!("{base}{path}"), body).await;
+        assert!(status.is_success(), "{path}: {answer}");
+    };
+    let message = |content: &str| json!({"id": Uuid::new_v4().to_string(), "content": content});
+
+    assert_eq!(listed().await, (json!("stopped"), json!("stopped")));
+    send("/start", json!({})).await;
+    heard("running", "idle").await;
+    assert_eq!(listed().await, (json!("running"), json!("idle")));
+
+    send("/conversation/message", message("WAIT")).await;
+    heard("running", "working").await;
+    assert_eq!(listed().await, (json!("running"), json!("working")));
+    // A record answered to another request says the same as the list.
+    let (_, renamed) = call(fixture.app(), "PATCH", &base, json!({"title": "Named"})).await;
+    assert_eq!(renamed["activity"], "working");
+    send("/conversation/interrupt", json!({})).await;
+    heard("running", "idle").await;
+    assert_eq!(listed().await, (json!("running"), json!("idle")));
+
+    send("/conversation/message", message("APPROVAL")).await;
+    heard("waiting", "waiting_for_approval").await;
+    assert_eq!(
+        listed().await,
+        (json!("waiting"), json!("waiting_for_approval"))
+    );
+    send(
+        "/conversation/approval",
+        json!({"request_id": "fixture-approval", "decision": "accept"}),
+    )
+    .await;
+    heard("running", "idle").await;
+
+    send("/stop", json!({})).await;
+    heard("stopped", "stopped").await;
+    assert_eq!(listed().await, (json!("stopped"), json!("stopped")));
+
+    // A terminal has no turns: nothing is said of one.
+    let workspace = fixture.state.store.list_workspaces().unwrap()[0].id;
+    let (_, terminal) = call(
+        fixture.app(),
+        "POST",
+        &format!("/api/workspaces/{workspace}/sessions"),
+        json!({"provider": "terminal", "title": "Shell"}),
+    )
+    .await;
+    assert!(terminal["id"].is_string(), "{terminal}");
+    assert!(terminal.get("activity").is_none(), "{terminal}");
+}

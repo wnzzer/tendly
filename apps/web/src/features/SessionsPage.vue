@@ -11,6 +11,8 @@ import { invertSelection, selectRange } from "./session-selection";
 import { isBrain, ticketMarks } from "./orchestrator";
 import PageShell from "./PageShell.vue";
 import RowMore from "./RowMore.vue";
+import SessionBadge from "./SessionBadge.vue";
+import { STATE_HINT, STATE_LABEL, sessionState, type SessionState } from "./session-badge";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import { sessionMenu } from "./session-menu";
 import Icon from "./Icon.vue";
@@ -66,7 +68,7 @@ const { t } = useI18n();
 const query = ref(""),
   workspaceId = ref(""),
   provider = ref<ProviderKind | "">(""),
-  status = ref<Session["status"] | "">("");
+  status = ref<SessionState | "">("");
 const archive = ref<SessionArchiveFilter>(props.initialArchive),
   ephemeral = ref<SessionEphemeralFilter>("all");
 watch(
@@ -75,7 +77,7 @@ watch(
     archive.value = value;
   },
 );
-const statuses: Session["status"][] = ["starting", "running", "waiting", "stopped", "failed"];
+const statuses: SessionState[] = ["waiting", "working", "starting", "idle", "open", "stopped", "failed"];
 const filtered = computed(() =>
   filterSessionList(props.sessions, props.workspaces, {
     query: query.value,
@@ -84,7 +86,7 @@ const filtered = computed(() =>
     status: status.value,
     archive: archive.value,
     ephemeral: ephemeral.value,
-    statusLabels: Object.fromEntries(statuses.map(entry => [entry, t(entry)])),
+    statusLabels: Object.fromEntries(statuses.map(entry => [entry, t(STATE_LABEL[entry])])),
   }),
 );
 const hasFilters = computed(() =>
@@ -272,6 +274,11 @@ onBeforeUnmount(() => document.removeEventListener("keydown", pageKeydown));
 const busySessions = computed(() => [...props.archiveBusyIds, ...props.deleteBusyIds]);
 type Entry = (typeof filtered.value)[number];
 const entryId = (entry: Entry) => entry.session.id;
+/** Why there is no mark, where the word alone leaves it open. */
+const stateHint = (session: Session) => {
+  const hint = STATE_HINT[sessionState(session)];
+  return hint && t(hint);
+};
 /** What is being done to a session, in place of its status. */
 const doing = (session: Session) =>
   props.deleteBusyIds.includes(session.id)
@@ -355,7 +362,7 @@ function relative(at?: string | null) {
         </select>
         <select v-model="status" :aria-label="t('Filter sessions by status')">
           <option value="">{{ t("All statuses") }}</option>
-          <option v-for="entry in statuses" :key="entry" :value="entry">{{ t(entry) }}</option>
+          <option v-for="entry in statuses" :key="entry" :value="entry">{{ t(STATE_LABEL[entry]) }}</option>
         </select>
         <select v-model="ephemeral" :aria-label="t('Filter temporary windows')">
           <option value="all">{{ t("Permanent and temporary") }}</option>
@@ -446,8 +453,8 @@ function relative(at?: string | null) {
             <span role="cell"
               ><span v-if="doing(entry.session)" class="status-pill"
                 ><Spinner :size="11" />{{ doing(entry.session) }}</span
-              ><span v-else :class="['status-pill', entry.session.status]"
-                ><i />{{ t(entry.session.status) }}</span
+              ><span v-else :class="['status-pill', sessionState(entry.session)]" :title="stateHint(entry.session)"
+                ><SessionBadge inline :session="entry.session" />{{ t(STATE_LABEL[sessionState(entry.session)]) }}</span
               ></span
             >
             <span role="cell" class="sessions-muted">{{ relative(entry.session.updated_at) }}</span>
@@ -729,29 +736,13 @@ function relative(at?: string | null) {
   color: var(--ink-soft);
   font-size: var(--text-xs);
 }
-.status-pill i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--muted);
-}
-.status-pill.running i,
-.status-pill.starting i {
-  background: var(--ok);
-}
 .status-pill.waiting {
   background: var(--warn-soft);
   color: var(--warn-ink);
 }
-.status-pill.waiting i {
-  background: var(--warn);
-}
 .status-pill.failed {
   background: var(--danger-soft);
   color: var(--danger-ink);
-}
-.status-pill.failed i {
-  background: var(--danger);
 }
 .sessions-empty {
   padding: var(--space-6);

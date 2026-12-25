@@ -23,7 +23,7 @@ test("only running, review and starting can move, and the breathing ones have a 
 });
 
 test("a state looks the same whether a session or a ticket is in it", () => {
-  const session = sessionBadge("running");
+  const session = sessionBadge({ status: "running", activity: "working" });
   const worker = ticketBadge(ticket({ activity: "working" }));
   assert.equal(session.kind, worker.kind);
   assert.equal(session.live, true);
@@ -33,16 +33,16 @@ test("a state looks the same whether a session or a ticket is in it", () => {
     ["waiting", "waiting"],
     ["failed", "failed"],
   ]) {
-    assert.equal(sessionBadge(status).kind, kind);
+    assert.equal(sessionBadge({ status, activity: "working" }).kind, kind);
     assert.ok(kind in STATUS_SHAPE, `${kind} is drawn`);
   }
-  assert.equal(sessionBadge("waiting").live, false);
-  assert.equal(sessionBadge("failed").live, false);
+  assert.equal(sessionBadge({ status: "waiting" }).live, false);
+  assert.equal(sessionBadge({ status: "failed" }).live, false);
 });
 
 test("every badge a session or ticket can wear is one the shared component draws, and live implies it can move", () => {
   for (const status of ["starting", "running", "waiting", "failed"]) {
-    const badge = sessionBadge(status);
+    const badge = sessionBadge({ status, activity: "working" });
     assert.ok(badge.kind in STATUS_SHAPE);
     assert.equal(badge.live, canMove(badge.kind));
   }
@@ -61,7 +61,7 @@ test("the one component owns the breathing and honours reduced motion; no row ca
   assert.match(badge, /@keyframes status-breathe/);
   assert.match(badge, /@media \(prefers-reduced-motion: reduce\)[^]*animation: none/);
   for (const file of [
-    "./SidebarSessionRow.vue",
+    "./SessionBadge.vue",
     "./TicketStateIcon.vue",
     "./TicketReviewBadge.vue",
     "./TicketPanelSummary.vue",
@@ -70,6 +70,16 @@ test("the one component owns the breathing and honours reduced motion; no row ca
     assert.match(source, /<StatusBadge/, file);
     assert.doesNotMatch(source, /@keyframes/, `${file} defines no animation of its own`);
   }
+  // A session is marked through the one component that asks the one rule, wherever it is listed.
+  for (const file of [
+    "./SidebarSessionRow.vue",
+    "./SessionsPage.vue",
+    "./NativeSessionPane.vue",
+    "./GitWorktrees.vue",
+    "../components/LayoutNode.vue",
+    "../App.vue",
+  ])
+    assert.match(read(file), /<SessionBadge/, file);
 });
 
 test("what is over is neutral grey, never green: delivered draws like cancelled and a stopped session", async () => {

@@ -476,6 +476,7 @@ pub(super) async fn send_now_locked(
         speed.failed = false;
     }
     runtime.busy.store(true, Ordering::Release);
+    crate::activity::session_changed(state, id).await;
     // What the client is told ahead of the message, which is stored as sent.
     let content = carried.unwrap_or_default()
         + &preamble.map(|text| text + "\n\n").unwrap_or_default()
@@ -487,6 +488,7 @@ pub(super) async fn send_now_locked(
         // try_send failed before the value entered the queue. Keep the durable
         // receipt to prevent replay, but do not leave an imaginary active turn.
         runtime.busy.store(false, Ordering::Release);
+        crate::activity::session_changed(state, id).await;
         persist(state,id,json!({"type":"error","message":"Message dispatch failed. Inspect conversation state before resending; the message is never replayed automatically."})).await?;
         persist(
             state,

@@ -1,24 +1,71 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sessionBadge, sessionRowBadge } from "./session-badge.ts";
+import { STATE_LABEL, drawsMark, sessionBadge, sessionState } from "./session-badge.ts";
 
-test("every status but stopped has a badge, and each says its own word", () => {
-  assert.deepEqual(sessionBadge("starting"), { kind: "starting", labelKey: "starting", live: true });
-  assert.deepEqual(sessionBadge("running"), { kind: "running", labelKey: "running", live: true });
-  assert.deepEqual(sessionBadge("waiting"), { kind: "waiting", labelKey: "Needs you", live: false });
-  assert.deepEqual(sessionBadge("failed"), { kind: "failed", labelKey: "failed", live: false });
-  assert.equal(sessionBadge("stopped"), undefined);
+const chat = (status, activity, changes = {}) => ({
+  provider: "claude_code",
+  interaction_mode: "structured",
+  status,
+  activity,
+  ...changes,
+});
+const kind = (session, role) => {
+  const badge = sessionBadge(session, role);
+  return badge && `${badge.kind}${badge.live ? "*" : ""}`;
+};
+
+test("only a turn under way breathes; a client left open after it wears no mark", () => {
+  assert.equal(kind(chat("running", "working")), "running*");
+  assert.equal(kind(chat("running", "idle")), undefined);
+  assert.equal(sessionState(chat("running", "idle")), "idle");
+  // Its record says running, but the server has no client for it.
+  assert.equal(kind(chat("running", "stopped")), undefined);
+  // A server that does not say: nothing is claimed.
+  assert.equal(kind(chat("running", undefined)), undefined);
 });
 
-test("reviewer sessions use the review StatusBadge when running and show stopped/asleep explicitly", () => {
-  assert.deepEqual(sessionRowBadge("running", "reviewer"), { kind: "review", labelKey: "Under review", live: true });
-  assert.deepEqual(sessionRowBadge("failed", "reviewer"), { kind: "failed", labelKey: "failed", live: false });
-  assert.deepEqual(sessionRowBadge("waiting", "reviewer"), { kind: "waiting", labelKey: "Needs you", live: false });
-  assert.deepEqual(sessionRowBadge("stopped", "reviewer", false), {
-    kind: "stopped",
-    labelKey: "stopped",
-    live: false,
+test("waiting for you comes before anything else a live session is doing", () => {
+  assert.equal(kind(chat("waiting", "working")), "waiting");
+  // Whichever of the two is heard first.
+  assert.equal(kind(chat("running", "waiting_for_approval")), "waiting");
+  assert.equal(sessionBadge(chat("waiting", "waiting_for_approval")).labelKey, "Needs you");
+});
+
+test("starting turns, failed is marked, stopped is not, and neither is mistaken for the other", () => {
+  assert.equal(kind(chat("starting", "stopped")), "starting*");
+  assert.equal(kind(chat("running", "starting")), "starting*");
+  assert.equal(kind(chat("failed", "stopped")), "failed");
+  assert.equal(kind(chat("stopped", "stopped")), undefined);
+  // News of the stop may come before the client is quite gone.
+  assert.equal(sessionState(chat("stopped", "working")), "stopped");
+});
+
+test("a terminal is open or it is not: it is never said to be working", () => {
+  for (const session of [
+    chat("running", undefined, { provider: "terminal", interaction_mode: "pty" }),
+    chat("running", undefined, { interaction_mode: "pty" }),
+  ]) {
+    assert.equal(sessionState(session), "open");
+    assert.equal(kind(session), undefined);
+  }
+  assert.equal(kind(chat("failed", undefined, { provider: "terminal" })), "failed");
+});
+
+test("a reviewer uses the review mark while it reads, and says stopped and asleep", () => {
+  assert.deepEqual(sessionBadge(chat("running", "working"), "reviewer"), {
+    kind: "review",
+    labelKey: "Under review",
+    live: true,
   });
-  assert.deepEqual(sessionRowBadge("stopped", "reviewer", true), { kind: "stopped", labelKey: "Asleep", live: false });
-  assert.equal(sessionRowBadge("stopped", "worker"), undefined);
+  assert.equal(kind(chat("running", "idle"), "reviewer"), undefined);
+  assert.equal(kind(chat("waiting", "waiting_for_approval"), "reviewer"), "waiting");
+  assert.equal(sessionBadge(chat("stopped", "stopped"), "reviewer").labelKey, "stopped");
+  assert.equal(sessionBadge(chat("stopped", "stopped", { stop_reason: "Idle" }), "reviewer").labelKey, "Asleep");
+  assert.equal(kind(chat("stopped", "stopped"), "worker"), undefined);
+});
+
+test("every state has a word, and a ticket's idle worker is as unmarked as its session", () => {
+  assert.equal(new Set(Object.values(STATE_LABEL)).size, 7);
+  assert.equal(drawsMark("idle"), false);
+  for (const drawn of ["running", "review", "waiting", "failed", "delivered"]) assert.equal(drawsMark(drawn), true);
 });

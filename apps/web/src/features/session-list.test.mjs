@@ -20,7 +20,12 @@ const workspaces = [workspace("frontend", "Frontend app"), workspace("backend", 
 const sessions = [
   session("one", "frontend", { title: "Fix toolbar", status: "running" }),
   session("two", "backend", { title: "修复实名认证", provider: "claude_code", status: "waiting" }),
-  session("old", "frontend", { title: "Archived payment", archived_at: "2026-09-02T00:00:00Z", status: "running" }),
+  session("old", "frontend", {
+    title: "Archived payment",
+    archived_at: "2026-09-02T00:00:00Z",
+    status: "running",
+    activity: "working",
+  }),
   session("shell", "backend", { title: "Host shell", provider: "terminal" }),
 ];
 const ids = (options = {}, items = sessions) =>
@@ -46,9 +51,12 @@ test("global search combines fuzzy title, provider, workspace and localized stat
 test("workspace, provider, status and archive filters intersect without changing session ownership", () => {
   assert.deepEqual(ids({ workspaceId: "backend", provider: "claude_code", status: "waiting" }), ["two"]);
   assert.deepEqual(ids({ workspaceId: "frontend", provider: "claude_code" }), []);
-  assert.deepEqual(ids({ workspaceId: "frontend", provider: "codex", status: "running", archive: "archived" }), [
+  assert.deepEqual(ids({ workspaceId: "frontend", provider: "codex", status: "working", archive: "archived" }), [
     "old",
   ]);
+  // "one" has its client open and nothing under way: listed as idle, not as at work.
+  assert.deepEqual(ids({ status: "idle" }), ["one"]);
+  assert.deepEqual(ids({ status: "working" }), []);
   assert.equal(filterSessionList(sessions, workspaces)[1].workspace.name, "后端服务");
 });
 

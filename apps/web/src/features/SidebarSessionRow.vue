@@ -14,8 +14,8 @@ import { sessionMenu } from "./session-menu";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { isBrain, ticketMarks } from "./orchestrator";
-import { sessionRowBadge } from "./session-badge";
-import StatusBadge from "./StatusBadge.vue";
+import { STATE_HINT, STATE_LABEL, sessionState, type SessionState } from "./session-badge";
+import SessionBadge from "./SessionBadge.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -79,29 +79,33 @@ const ticketMark = computed(() => {
   return { role: mark.role, text: part ? `${mark.ticket_key} · ${part}` : mark.ticket_key };
 });
 const asleep = computed(() => props.session.status === "stopped" && !!props.session.stop_reason);
-const badge = computed(() => sessionRowBadge(props.session.status, ticketMark.value?.role, asleep.value));
+const state = computed(() => sessionState(props.session));
 const reviewerStatus = computed(() => {
   if (ticketMark.value?.role !== "reviewer") return undefined;
-  const status = props.session.status;
-  if (status === "stopped" && asleep.value) {
+  if (asleep.value) {
     return { tone: "idle", label: t("Asleep"), tip: props.session.stop_reason || t("Asleep") };
   }
-  const map: Record<Session["status"], { tone: string; label: string }> = {
-    running: { tone: "review", label: t("Reviewing") },
-    starting: { tone: "run", label: t("starting") },
-    waiting: { tone: "wait", label: t("Needs you") },
-    failed: { tone: "danger", label: t("failed") },
-    stopped: { tone: "idle", label: t("stopped") },
+  const tones: Record<SessionState, string> = {
+    working: "review",
+    starting: "run",
+    waiting: "wait",
+    failed: "danger",
+    stopped: "idle",
+    idle: "idle",
+    open: "idle",
   };
-  const entry = map[status];
+  const entry = {
+    tone: tones[state.value],
+    label: t(state.value === "working" ? "Reviewing" : STATE_LABEL[state.value]),
+  };
   return { ...entry, tip: props.session.error || props.session.stop_reason || entry.label };
 });
 const statusTip = computed(() =>
   asleep.value
     ? `${t("Asleep")}\n${props.session.stop_reason}`
     : props.session.error
-      ? `${t(props.session.status)}\n${props.session.error}`
-      : t(props.session.status),
+      ? `${t(STATE_LABEL[state.value])}\n${props.session.error}`
+      : t(STATE_HINT[state.value] ?? STATE_LABEL[state.value]),
 );
 const renaming = ref(false),
   titleDraft = ref(props.session.title),
@@ -339,12 +343,17 @@ function submitRename() {
         @dragstart="dragSession"
         @click="openRow"
       >
-        <span :class="['workspace-session-provider', session.provider, { brain: isBrain(session.id) }]"
+        <span
+          :class="[
+            'workspace-session-provider',
+            session.provider,
+            { brain: isBrain(session.id), off: state === 'stopped' },
+          ]"
           ><Icon v-if="isBrain(session.id)" name="superAgent" :size="14" /><ProviderIcon
             v-else
             :provider="session.provider"
             :size="14"
-          /><StatusBadge v-if="badge" :kind="badge.kind" :live="badge.live" :label="t(badge.labelKey)" />
+          /><SessionBadge :session="session" />
         </span>
         <span class="workspace-session-text"
           ><strong class="workspace-session-title">{{ session.title }}</strong
@@ -487,6 +496,10 @@ function submitRename() {
 }
 .workspace-session-provider.brain {
   color: var(--accent);
+}
+/* Stopped wears no mark; its icon steps back, so it is not taken for one that only finished its turn. */
+.workspace-session-provider.off > svg {
+  opacity: 0.45;
 }
 .workspace-session-title {
   flex: 1;

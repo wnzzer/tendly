@@ -1169,6 +1169,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Last progress {n} min ago": "最后进展 {n} 分钟前",
   "Turn in progress": "回合进行中",
   "At work": "工作中",
+  "Terminal open": "终端开着",
+  "Nothing under way; its client is still open": "没有在干活，客户端还开着",
+  "Open; a terminal does not say whether it is working": "开着；终端不会说明自己是否在干活",
   "Current tools": "正在调用的工具",
   "Reported tokens of workers and their reviewers across all tickets. + indicates incomplete data.":
     "该超级 agent 下所有工单的 worker 及其复审已上报的 Token，+ 表示统计不完整。",

@@ -276,6 +276,15 @@ impl Activity {
             .send(json!({ "type": "canvas", "revision": revision }));
     }
 
+    /// A session began or ended a turn, asked something, came up or stopped:
+    /// windows put this record in place of theirs without waiting for a poll.
+    fn session(&self, session: &tendly_domain::Session) {
+        let _ = self
+            .inner
+            .events
+            .send(json!({ "type": "session", "session": session }));
+    }
+
     fn take_undo(&self, id: Uuid) -> Option<Undo> {
         let mut kept = self.inner.undo.lock().expect("undo");
         let index = kept.iter().position(|(entry, _)| *entry == id)?;
@@ -285,6 +294,21 @@ impl Activity {
     fn snapshot(&self, window: &str) -> Value {
         let pending = self.inner.pending.lock().expect("pending");
         json!({ "type": "snapshot", "window": window, "requests": pending.values().map(|p| p.view.clone()).collect::<Vec<_>>() })
+    }
+}
+
+/// Tell every open window how a session stands now. What its client is doing is
+/// read last, right before it is sent, so the latest news is the last to arrive.
+/// It is a courtesy on top of the session list: a failure only means the page
+/// hears at its next poll.
+pub(crate) async fn session_changed(state: &AppState, id: Uuid) {
+    if !state.activity.watched() {
+        return;
+    }
+    if let Ok(Some(session)) = db(state, move |store| store.get_session(id)).await {
+        state
+            .activity
+            .session(&crate::app::with_activity(state, session));
     }
 }
 

@@ -55,7 +55,12 @@ export interface Session {
   /** Why Tendly stopped it on its own -- a worker or reviewer idle after its
    * work was over -- until its status next changes. It resumes as usual. */
   stop_reason?: string | null;
+  /** What its client is doing this moment, read from the running client and
+   * never stored. Absent for a terminal, which has no turns to tell of, and
+   * from a server that does not say. */
+  activity?: SessionActivity;
 }
+export type SessionActivity = "starting" | "working" | "waiting_for_approval" | "idle" | "stopped";
 
 export interface EndpointProfile {
   environment?: EnvironmentOverrides;

@@ -47,7 +47,7 @@ export async function startGateway({ host = '127.0.0.1', env = () => ({}) } = {}
   const port = await freePort(), base = `http://${host}:${port}`;
   const server = process.env.TENDLY_E2E_SERVER ?? join(ROOT, 'target/debug/tendly-server');
   const output = [];
-  const child = spawn(server, ['serve'], {
+  const launch = async () => spawn(server, ['serve'], {
     cwd: home,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
@@ -69,23 +69,33 @@ export async function startGateway({ host = '127.0.0.1', env = () => ({}) } = {}
       ...env(base),
     },
   });
-  child.stdout.on('data', chunk => output.push(String(chunk)));
-  child.stderr.on('data', chunk => output.push(String(chunk)));
-  const exited = new Promise(done => child.once('exit', done));
+  let child, exited;
   // A test process that dies without stopping it must not leave the gateway behind.
   const orphan = () => { if (child.exitCode === null) child.kill('SIGKILL'); };
   process.once('exit', orphan);
-  for (let i = 0; ; i++) {
-    try { if ((await fetch(base + '/api/auth')).status < 500) break; } catch {}
-    if (child.exitCode !== null || i > 300) throw Error(`gateway did not start:\n${output.join('')}`);
-    await new Promise(done => setTimeout(done, 100));
+  async function up() {
+    child = await launch();
+    child.stdout.on('data', chunk => output.push(String(chunk)));
+    child.stderr.on('data', chunk => output.push(String(chunk)));
+    exited = new Promise(done => child.once('exit', done));
+    for (let i = 0; ; i++) {
+      try { if ((await fetch(base + '/api/auth')).status < 500) break; } catch {}
+      if (child.exitCode !== null || i > 300) throw Error(`gateway did not start:\n${output.join('')}`);
+      await new Promise(done => setTimeout(done, 100));
+    }
   }
+  async function down() {
+    if (child.exitCode === null) { child.kill('SIGTERM'); await Promise.race([exited, new Promise(done => setTimeout(done, 5000))]); }
+    if (child.exitCode === null) { child.kill('SIGKILL'); await exited; }
+  }
+  await up();
   return {
     base, home, workspace, token: TOKEN, output,
+    /** The same gateway again: its address, its state, and pages left open on it. */
+    async restart() { await down(); await up(); },
     async stop() {
       process.off('exit', orphan);
-      if (child.exitCode === null) { child.kill('SIGTERM'); await Promise.race([exited, new Promise(done => setTimeout(done, 5000))]); }
-      if (child.exitCode === null) child.kill('SIGKILL');
+      await down();
       if (!process.env.TENDLY_E2E_KEEP) await rm(home, { recursive: true, force: true });
     },
   };

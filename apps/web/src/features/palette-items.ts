@@ -1,6 +1,7 @@
 import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
 import type { PaletteItem } from "./CommandPalette.vue";
 import { PROVIDER_KINDS, providerLabel } from "./clients";
+import { sessionState } from "./session-badge";
 import { isSessionArchived } from "./session-list";
 import { PREFIX_COMMANDS, formatChord, formatPrefix, platformShortcuts } from "./shortcuts";
 import type { SettingsSection } from "../router";
@@ -59,7 +60,7 @@ export function paletteItems(
     .map(session => session.id);
   const items: PaletteItem[] = [];
   for (const session of listed) {
-    const waiting = session.status === "waiting";
+    const waiting = sessionState(session) === "waiting";
     items.push({
       id: `session:${session.id}`,
       title: session.title,
