@@ -1249,7 +1249,8 @@ const ROW = {
   open: { id: "open", label: "Open session" },
   message: { id: "message", label: "Send message" },
   answer: { id: "answer", label: "Answer" },
-  accept: { id: "accept", label: "Accept" },
+  /** Only opens the details, where the button that accepts is: named apart from it. */
+  accept: { id: "accept", label: "Open to accept" },
   conditions: { id: "conditions", label: "View conditions" },
   failure: { id: "conditions", label: "See failure" },
   force: { id: "force", label: "Accept anyway" },

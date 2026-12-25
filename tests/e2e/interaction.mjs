@@ -1,5 +1,5 @@
 // What using the app has to feel like, measured in the browser. The rules are
-// in docs/ui-design.md, 5.0.1 交互规则; the four that can be told apart by a machine
+// in docs/ui-design.md, 5.0.1 交互规则; those that can be told apart by a machine
 // are here:
 //
 //   missed()    a row that can be clicked is clickable at its left, middle and right
@@ -7,6 +7,7 @@
 //   shifted()   what is on show stays put while slower answers come in
 //   focusLost() the keyboard focus is somewhere after every action and every Esc
 //   feedback()  what was pressed says it is busy, and no other button changes its words
+//   refused()   a box or switch whose write failed shows what the server holds, and why, once
 //
 // Nothing here compares milliseconds: only what is where, and in which order.
 // `PAGES` comes from the router, so a new route is checked by existing; a new
@@ -261,6 +262,10 @@ function install() {
       const others = [...said].filter(([button, text]) => button.isConnected && shown(button) && !row.contains(button) && !button.contains(element) && plain(button.innerText) !== plain(text)).map(([button, text]) => `${kind(button)} "${text.trim()}" → "${button.innerText.trim()}"`);
       return { name: name(element), busy, others };
     },
+    /** The texts on the page that hold `words`, one for each place, behind a dialog too. */
+    said(words) {
+      return [...document.querySelectorAll('body *')].filter(element => shown(element) && [...element.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.data.includes(words))).map(element => element.textContent.trim().replace(/\s+/g, ' '));
+    },
     focus() {
       const element = document.activeElement;
       return !element || element === document.body || element === document.documentElement ? null : name(element);
@@ -410,4 +415,40 @@ export async function feedback(page, control, url, { press = () => control.click
   await held.abort().catch(() => {});
   await page.unroute(url);
   return [...(state.busy ? [] : [`${state.name} does not say it is busy, nor does its row`]), ...state.others.map(other => `another button changes its words: ${other}`)];
+}
+
+/**
+ * 失败后回到真实状态: presses the box or switch `control` and answers its write
+ * (`url`) with a 500. It has to end up as the server has it (`truth`), and the
+ * page has to say once what did not happen, in more words than the server's
+ * own. `kept`: the write went through and only its answer is a 500, so the box
+ * keeps what was asked for and nothing is said to have failed.
+ */
+export async function refused(page, control, url, truth, { kept = false, retry } = {}) {
+  const wrong = [], reason = 'disk is full (e2e)';
+  const answer = async route => {
+    if (route.request().method() === 'GET') return route.fallback();
+    if (kept) await route.fetch();
+    await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: reason }) });
+  };
+  const before = await truth();
+  if (await control.isChecked() !== before) return [`it does not show what the server holds (${before}) to begin with`];
+  await page.route(url, answer);
+  try {
+    const answered = page.waitForResponse(response => response.request().method() !== 'GET' && response.status() === 500);
+    await control.click();
+    await answered;
+    await quiet(page);
+    const holds = await truth();
+    if (holds !== (kept ? !before : before)) wrong.push(`the server holds ${holds}, which this check did not expect`);
+    let shows;
+    for (let turn = 0; turn < 20 && (shows = await control.isChecked()) !== holds; turn++) await page.waitForTimeout(50);
+    if (shows !== holds) wrong.push(`it shows ${shows} after the 500, and the server holds ${holds}`);
+    if (!await control.isEnabled()) wrong.push('it cannot be pressed again');
+    const said = await page.evaluate(reason => window.interaction.said(reason), reason);
+    if (said.length !== (kept ? 0 : 1)) wrong.push(`the failure is said ${said.length} times: ${said.join(' | ')}`);
+    if (said.some(text => text.replace(reason, '').replace(/[\s:：.。]/g, '').length < 4)) wrong.push(`only the server's own words are shown: ${said.join(' | ')}`);
+    if (retry && !kept && !await retry.count()) wrong.push('there is no way to try again beside it');
+  } finally { await page.unroute(url, answer); }
+  return wrong;
 }

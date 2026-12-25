@@ -99,7 +99,7 @@ export interface LedgerActionTarget {
   repeatable?: boolean;
 }
 /** A requirement's own condition, held apart from the requirement and its other conditions. */
-export const conditionKey = (requirementId: string, index: number) => `${requirementId}#${index}`;
+export const conditionKey = (requirementId: string, index: number | "") => `${requirementId}#${index}`;
 
 /** How long an action may go unanswered before the server is asked how things stand. */
 export const ANSWER_WAIT = 10_000;

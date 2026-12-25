@@ -29,7 +29,7 @@ export interface RequirementNoticeState {
 
 const copy = {
   approval: { title: "{key} needs approval: {request}", icon: "shield", tone: "warn", action: "View" },
-  review: { title: "{key} ready for acceptance", icon: "clipboard", tone: "wait", action: "Accept" },
+  review: { title: "{key} ready for acceptance", icon: "clipboard", tone: "wait", action: "Open to accept" },
   blocked: { title: "{key} blocked", icon: "shield", tone: "warn", action: "View" },
   quota: { title: "{key} blocked: quota exhausted", icon: "shield", tone: "warn", action: "View" },
   endpoint: { title: "{key} blocked", icon: "shield", tone: "warn", action: "Change endpoint" },

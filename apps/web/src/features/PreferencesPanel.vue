@@ -78,7 +78,7 @@ function reviewDurationLabel(seconds: number) {
   return seconds === DEFAULT_REVIEW_MAX_DURATION_SECS ? t("{n} (default)", { n: label }) : label;
 }
 
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import {
   setTerminalThemePreference,
   setThemePreference,
@@ -112,6 +112,7 @@ import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
 import { errorMessage, json, providerLabel, request } from "./api";
+import { returnFocusToOpener } from "./dialog-focus";
 import { showToast } from "./toasts";
 import { REASONING_EFFORTS, effortLabel } from "./reasoning-effort";
 import {
@@ -198,8 +199,9 @@ async function update(provider: PreferenceProvider, field: "effort" | "permissio
 /** Off is stored as `false`; on is the default, so it is stored as nothing. */
 async function setSwitch(
   key: "agent_tools" | "resource_monitoring" | "cross_review" | "auto_deliver_low_risk",
-  on: boolean,
+  input: HTMLInputElement,
 ) {
+  const on = input.checked;
   const next: Preferences = JSON.parse(JSON.stringify(preferences.value));
   if (on) delete next[key];
   else next[key] = false;
@@ -208,9 +210,17 @@ async function setSwitch(
     await savePreferences(next);
     showToast(t("Saved"));
   } catch (cause) {
-    error.value = errorMessage(cause);
+    // It may have been saved with only the answer lost: the server says which it is.
+    await loadPreferences(true);
+    if ((preferences.value[key] !== false) === on) showToast(t("Saved"));
+    else error.value = t("Not saved, so it is back as it was: {reason}", { reason: errorMessage(cause) });
   } finally {
     saving.value = false;
+    // The box has flipped itself, and is drawn again only when what it stands for changes.
+    input.checked = preferences.value[key] !== false;
+    // Being disabled meanwhile took the focus from it.
+    await nextTick();
+    returnFocusToOpener(input);
   }
 }
 /** Clearing asks twice: the first press arms it for a few seconds. */
@@ -799,7 +809,8 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             :checked="preferences.agent_tools !== false"
             :disabled="saving"
             :aria-label="t('Tendly tools for agents')"
-            @change="setSwitch('agent_tools', ($event.target as HTMLInputElement).checked)"
+            data-preference="agent_tools"
+            @change="setSwitch('agent_tools', $event.target as HTMLInputElement)"
           />
         </label>
         <label class="preference-row">
@@ -814,7 +825,8 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             :checked="preferences.cross_review !== false"
             :disabled="saving"
             :aria-label="t('Cross-review code tickets')"
-            @change="setSwitch('cross_review', ($event.target as HTMLInputElement).checked)"
+            data-preference="cross_review"
+            @change="setSwitch('cross_review', $event.target as HTMLInputElement)"
           />
         </label>
         <label class="preference-row">
@@ -833,7 +845,8 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             :checked="preferences.auto_deliver_low_risk !== false"
             :disabled="saving"
             :aria-label="t('Deliver low-risk tickets automatically')"
-            @change="setSwitch('auto_deliver_low_risk', ($event.target as HTMLInputElement).checked)"
+            data-preference="auto_deliver_low_risk"
+            @change="setSwitch('auto_deliver_low_risk', $event.target as HTMLInputElement)"
           />
         </label>
         <template v-if="backendCapabilities.resourceMonitoring">
@@ -853,7 +866,8 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
               :checked="preferences.resource_monitoring !== false"
               :disabled="saving"
               :aria-label="t('Resource monitoring')"
-              @change="setSwitch('resource_monitoring', ($event.target as HTMLInputElement).checked)"
+              data-preference="resource_monitoring"
+              @change="setSwitch('resource_monitoring', $event.target as HTMLInputElement)"
             />
           </label>
           <div class="preference-row">

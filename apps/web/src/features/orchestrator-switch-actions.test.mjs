@@ -121,7 +121,9 @@ test("a refusal shows with its ticket while its super agent is the one shown", a
   void state.handleAccept(shown("a1"));
   held[0].refuse("The ready report changed");
   await settled();
-  assert.deepEqual(state.actionErrorLines, [{ id: "a1", text: "The ready report changed", name: "A1" }]);
+  assert.deepEqual(state.actionErrorLines, [
+    { id: "a1", text: "「验收」没有完成：The ready report changed", name: "A1" },
+  ]);
   assert.equal(state.pending.size, 0);
 });
 

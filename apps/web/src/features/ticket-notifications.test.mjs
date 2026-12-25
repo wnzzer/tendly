@@ -47,7 +47,7 @@ test("routine changes and automatic checks do not announce", () => {
 
 test("important outcomes have short translated copy and actions matched to their targets", () => {
   const cases = [
-    [{ stage: "review" }, "FIX2 等你验收", "验收", "clipboard"],
+    [{ stage: "review" }, "FIX2 等你验收", "去验收", "clipboard"],
     [{ report: "blocked" }, "FIX2 受阻", "查看", "shield"],
     [{ stall: "exited" }, "FIX2 受阻", "换端点", "shield"],
     [{ stall: "quota" }, "FIX2 受阻：额度用尽", "换端点", "shield"],

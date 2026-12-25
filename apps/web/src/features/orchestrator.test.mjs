@@ -927,8 +927,8 @@ test("a list row's pill is what the person must do: accepting, or seeing what fa
   const person = { kind: "person", label: "Looks right", met: false };
   const failed = { kind: "command", label: "pnpm test", status: "failed", met: false };
   const pending = { kind: "review", label: "Cross-review", status: "pending", met: false };
-  assert.deepEqual(main([]), { id: "accept", label: "Accept" });
-  assert.deepEqual(main([person]), { id: "accept", label: "Accept" });
+  assert.deepEqual(main([]), { id: "accept", label: "Open to accept" });
+  assert.deepEqual(main([person]), { id: "accept", label: "Open to accept" });
   assert.deepEqual(main([person, failed]), { id: "conditions", label: "See failure" });
   assert.deepEqual(main([person, pending]), { id: "conditions", label: "View conditions" });
   assert.deepEqual([[person], [failed], [pending]].map(main).map(isPillAction), [true, true, false]);
