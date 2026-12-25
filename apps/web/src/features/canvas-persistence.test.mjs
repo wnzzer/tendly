@@ -171,3 +171,67 @@ test("an agent's change to the canvas loads, unless this window has one of its o
   assert.equal(canvas.canvasConflict.value, true);
   assert.equal(canvas.layout.value.root.id, "b", "the window's own change is not overwritten");
 });
+
+test("a session deleted between saves is in none sent after it, and every other change is", async t => {
+  setBackendCapabilities({ ok: true, api_version: 2, capabilities: ["shared_canvas"] });
+  const bound = id => ({ ...pane(id), metadata: { workspace_id: "w", session_id: id } });
+  const order = [];
+  let revision = 1,
+    arrive;
+  const slow = new Promise(resolve => {
+    arrive = resolve;
+  });
+  const canvas = harness(t, {
+    respond: async request => {
+      if (request.method === "GET") return Response.json({ revision, layout: doc(bound("doomed")) });
+      order.push("save");
+      if (revision === 1) await slow;
+      return Response.json({ revision: ++revision });
+    },
+  });
+  await canvas.initializeCanvas(workspace);
+  canvas.layout.value = doc(split(bound("doomed"), bound("one")));
+  await nextTick();
+  const first = canvas.flushLayout();
+  const removal = canvas.deleteBetweenSaves(async () => {
+    order.push("delete");
+    return ["doomed"];
+  });
+  // Changed and flushed before the delete had its turn, with the doomed pane still on the canvas.
+  canvas.layout.value = doc(split(bound("doomed"), bound("two")));
+  await nextTick();
+  const second = canvas.flushLayout();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(order, ["save"], "the delete waits for the save under way");
+  arrive();
+  await Promise.all([first, removal, second]);
+  assert.deepEqual(order, ["save", "delete", "save"]);
+  assert.deepEqual(canvas.requests.at(-1).body, { layout: doc(bound("two")), expected_revision: 2 });
+  assert.equal(canvas.layoutStatus.value, "Saved");
+  assert.deepEqual(canvas.reports, []);
+});
+
+test("a refused delete changes no save, and a 404 the page did not cause is still reported", async t => {
+  setBackendCapabilities({ ok: true, api_version: 2, capabilities: ["shared_canvas"] });
+  const bound = id => ({ ...pane(id), metadata: { workspace_id: "w", session_id: id } });
+  const canvas = harness(t, {
+    respond: request =>
+      request.method === "GET"
+        ? Response.json({ revision: 1, layout: doc(bound("a")) })
+        : Response.json({ error: "Canvas session not found" }, { status: 404 }),
+  });
+  await canvas.initializeCanvas(workspace);
+  await canvas.deleteBetweenSaves(async () => []);
+  await assert.rejects(
+    canvas.deleteBetweenSaves(async () => {
+      throw Error("broken");
+    }),
+  );
+  canvas.layout.value = doc(split(bound("a"), bound("b")));
+  await nextTick();
+  await canvas.flushLayout();
+  assert.deepEqual(canvas.requests.at(-1).body.layout, doc(split(bound("a"), bound("b"))));
+  assert.equal(canvas.layoutStatus.value, "Save failed");
+  assert.equal(canvas.reports.length, 1);
+  assert.equal(canvas.reports[0].status, 404);
+});

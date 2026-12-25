@@ -6,7 +6,7 @@ import { backendCapabilities } from "./backend-capabilities";
 import { chatDrafts, conversationView, type ChatEvent } from "./chat-model";
 import { conversationCache } from "./conversation-cache";
 import { messageQueue } from "./message-queue";
-import { paneSession, paneString, renameSessionPanes } from "./pane-context";
+import { paneSession, renameSessionPanes, sessionPanes } from "./pane-context";
 import { sessionConnections } from "./session-connection";
 import { isEphemeralSession } from "./session-list";
 import { escapeHatchSource } from "./terminal-reopen";
@@ -76,11 +76,22 @@ export interface SessionChangesOptions {
   t: (key: string, values?: Record<string, string | number>) => string;
   /** The list is about to change here: a poll already under way must not overwrite it with what it fetched before. */
   touch: () => void;
+  /** Runs a delete where no canvas save can cross it, given the ids of the sessions that are gone (canvas-persistence.ts). */
+  deleteBetweenSaves: (run: () => Promise<readonly string[]>) => Promise<void>;
   /** Show the conversation an escape-hatch terminal came from, once its tab has closed. */
   returnTo?: (sourceId: string) => void;
 }
 
-export function useSessionChanges({ sessions, layout, canvas, report, t, touch, returnTo }: SessionChangesOptions) {
+export function useSessionChanges({
+  sessions,
+  layout,
+  canvas,
+  report,
+  t,
+  touch,
+  deleteBetweenSaves,
+  returnTo,
+}: SessionChangesOptions) {
   const archiveBusyIds = ref<string[]>([]),
     keepBusyIds = ref<string[]>([]),
     deleteBusyIds = ref<string[]>([]);
@@ -114,6 +125,25 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
       chatDrafts.forget(id);
       messageQueue.forget(id);
     }
+  }
+  /** Asks the server to delete `list`; the ids now gone, the rest reported. One already gone is as wanted: a restart discards temporary sessions. */
+  async function deleteOnServer(list: readonly Session[]): Promise<string[]> {
+    const gone: string[] = [];
+    await deleteBetweenSaves(async () => {
+      await Promise.all(
+        list.map(async session => {
+          try {
+            await request<{ id: string }>(`/sessions/${encodeURIComponent(session.id)}`, json("DELETE"));
+            gone.push(session.id);
+          } catch (cause) {
+            if (isAlreadyGone(cause)) gone.push(session.id);
+            else report(cause);
+          }
+        }),
+      );
+      return gone;
+    });
+    return gone;
   }
   async function archiveSession(
     session: Session,
@@ -188,28 +218,13 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
     deleteBusyIds.value = [...deleteBusyIds.value, ...targets.map(session => session.id)];
     touch();
     notice("");
-    const deleted: string[] = [];
-    await Promise.all(
-      targets.map(async session => {
-        try {
-          await request<{ id: string }>(`/sessions/${encodeURIComponent(session.id)}`, json("DELETE"));
-          deleted.push(session.id);
-        } catch (cause) {
-          if (isAlreadyGone(cause)) deleted.push(session.id);
-          else report(cause);
-        }
-      }),
-    );
+    const deleted = await deleteOnServer(targets);
     deleteBusyIds.value = deleteBusyIds.value.filter(id => !targets.some(session => session.id === id));
     if (!deleted.length) return false;
     touch();
     forget(deleted);
     // Removed from `sessions` first, so the close guard has no record left to discard again.
-    const gone = new Set(deleted);
-    for (const pane of flattenPanes(layout.value.root).filter(pane =>
-      gone.has(paneString(pane, "session_id") ?? paneString(pane, "brain_session_id") ?? ""),
-    ))
-      await canvas.value?.closePane(pane.id);
+    for (const pane of sessionPanes(layout.value.root, new Set(deleted))) await canvas.value?.closePane(pane.id);
     // The reason of a failure is in the page's error; this says how many are still there.
     if (deleted.length < targets.length)
       showToast(t("Deleted {count}, kept {kept}", { count: deleted.length, kept: targets.length - deleted.length }), {
@@ -221,22 +236,11 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
   /** The one place where closing a view ends a process — allowed only because the
    * user chose "temporary window" when the session was created. */
   async function discardEphemeral(session: Session): Promise<boolean> {
-    try {
-      await request<{ id: string }>(`/sessions/${encodeURIComponent(session.id)}`, json("DELETE"));
-      touch();
-      forget([session.id]);
-      return true;
-    } catch (cause) {
-      // Already gone (a restart discards temporary sessions) is the wanted end
-      // state, so the view may close; anything else keeps the pane and reports.
-      if (isAlreadyGone(cause)) {
-        touch();
-        forget([session.id]);
-        return true;
-      }
-      report(cause);
-      return false;
-    }
+    // Refused, the pane stays with its record.
+    if (!(await deleteOnServer([session])).length) return false;
+    touch();
+    forget([session.id]);
+    return true;
   }
   /** Close guard. A non-ephemeral pane keeps its existing view-only behaviour and
    * issues no request at all. A temporary window goes with its tab, unless it is
