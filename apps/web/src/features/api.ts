@@ -1,4 +1,5 @@
 import { useI18n } from "../i18n";
+import { processLimitText } from "./process-limit";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -66,6 +67,8 @@ const REFUSALS = [
   "Not deleted: {path} in this worktree is the directory of a workspace in Tendly.",
 ];
 export function refusal(message: string): string {
+  const limit = processLimitText(message, useI18n().t);
+  if (limit) return limit;
   for (const known of REFUSALS) {
     const [start = "", end] = known.split("{path}");
     if (end === undefined ? message === known : message.startsWith(start) && message.endsWith(end))

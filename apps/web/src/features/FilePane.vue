@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { CHORDS, formatChord, matches } from "./shortcuts";
 import type { TextFile } from "@tendly/protocol";
 import { ApiError, assetUrl, errorMessage, json, request } from "./api";
+import InlineError from "./InlineError.vue";
+import { explainError, type Explained } from "./explain-error";
 import { placeKey, placeUrl } from "./checkout-place";
 import { fileDraft } from "./file-drafts";
 import {
@@ -490,6 +492,8 @@ watch(
   { immediate: true },
 );
 
+/** Why the last save did not go through; the draft stays as it was. */
+const saveProblem = ref<Explained>();
 let revision = 0;
 async function read() {
   if (!props.path || kind.value !== "text") return;
@@ -497,6 +501,7 @@ async function read() {
     target = draft.value;
   loading.value = true;
   error.value = "";
+  saveProblem.value = undefined;
   success.value = "";
   confirmReload.value = false;
   try {
@@ -526,6 +531,7 @@ async function save() {
     path = props.path;
   saving.value = true;
   error.value = "";
+  saveProblem.value = undefined;
   success.value = "";
   try {
     const file = await request<TextFile>(
@@ -542,11 +548,11 @@ async function save() {
   } catch (cause) {
     if (own === revision) {
       conflict.value = cause instanceof ApiError && cause.status === 409;
-      error.value = conflict.value
-        ? fileGone(cause)
+      if (conflict.value)
+        error.value = fileGone(cause)
           ? FILE_GONE
-          : "This file changed on the host. Your draft is kept. Copy your draft, or reload the host version before saving."
-        : errorMessage(cause);
+          : "This file changed on the host. Your draft is kept. Copy your draft, or reload the host version before saving.";
+      else saveProblem.value = explainError(t("save {name}", { name: fileName.value }), cause);
     }
   } finally {
     if (own === revision) saving.value = false;
@@ -635,6 +641,7 @@ watch(
     revision++;
     saving.value = false;
     error.value = "";
+    saveProblem.value = undefined;
     success.value = "";
     mediaFailed.value = false;
     binary.value = false;
@@ -724,6 +731,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div v-if="error" class="inline-error" role="alert">{{ conflict ? t(error) : error }}</div>
+    <InlineError v-else-if="saveProblem" :error="saveProblem" dismissible @dismiss="saveProblem = undefined" />
     <div v-if="success" class="inline-success" role="status">{{ t(success) }}</div>
     <div v-if="confirmReload" class="confirmation-bar">
       {{ t("Reloading discards this unsaved draft.")

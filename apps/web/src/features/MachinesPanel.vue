@@ -38,6 +38,8 @@ import {
 import { readTailnet, switchTailnet, type TailnetStatus } from "./tailnet";
 import { useI18n } from "../i18n";
 import { isComposingKey } from "./ime";
+import InlineError from "./InlineError.vue";
+import { explainError, type Explained } from "./explain-error";
 
 /**
  * Other machines running Tendly, paired with this one.
@@ -272,7 +274,9 @@ watch([linkOk, target, () => tailnet.value?.phase], ([ready], _, onCleanup) => {
 const asksThere = computed(() => !!found.value?.some(machine => foundAction(machine) === "pair"));
 const found = ref<Discovered[]>(),
   finding = ref(false),
-  findError = ref("");
+  findError = ref<Explained>();
+/** This machine's own Tailscale is in the way (peers.rs), rather than Tendly or the connection to it. */
+const tailnetUnread = computed(() => !!findError.value?.original.includes("The tailnet could not be read"));
 const pairing = ref<string>(),
   pairErrors = ref<Record<string, string>>({});
 const open = ref<Record<string, RemoteSessions | "loading" | { error: string }>>({});
@@ -282,16 +286,16 @@ const confirmRemove = ref<string>(),
 
 let timer: ReturnType<typeof setTimeout> | undefined,
   disposed = false,
-  /** Counts removals: a list read before one still has the machine in it. */
-  removals = 0;
+  /** Counts removals and saved grants: a list read before one does not have it yet. */
+  changes = 0;
 async function load(quiet = false) {
   if (!quiet) loading.value = true;
   try {
-    const before = removals,
+    const before = changes,
       next = await readPeers();
     name.value = next.name;
-    // A removal that finished meanwhile reads the list again itself.
-    if (before === removals) peers.value = next.peers;
+    // The change that finished meanwhile has put the list right itself.
+    if (before === changes) peers.value = next.peers;
     if (!quiet) error.value = "";
   } catch (cause) {
     if (!quiet) error.value = errorMessage(cause);
@@ -358,15 +362,26 @@ async function pair() {
     adding.value = false;
   }
 }
-async function regrant(peer: Peer, grant: Grant) {
+/** Why a machine's grant was not changed, said on its own row. */
+const grantProblems = ref(new Map<string, Explained>());
+async function regrant(peer: Peer, control: HTMLSelectElement) {
   busy.value.add(peer.id);
+  grantProblems.value.delete(peer.id);
   try {
-    Object.assign(peer, await regrantPeer(peer.id, grant));
+    const saved = await regrantPeer(peer.id, control.value as Grant);
+    changes++;
+    // The list may have been read again meanwhile, and `peer` be of the one before.
+    Object.assign(peers.value?.find(other => other.id === peer.id) ?? peer, saved);
   } catch (cause) {
-    error.value = errorMessage(cause);
+    grantProblems.value.set(peer.id, explainError(t("change what {name} may do here", { name: peer.name }), cause));
+    // What it may do now is the server's to say: an answer that was lost may have been a yes.
+    await load(true);
   } finally {
     busy.value.delete(peer.id);
   }
+  await nextTick();
+  // It was disabled meanwhile, which takes the focus off it.
+  if (document.activeElement === document.body) control.focus();
 }
 /** The machines being removed, and why one was not: each said on its own row. */
 const removing = ref(new Set<string>()),
@@ -382,7 +397,7 @@ async function remove(peer: Peer) {
   removeProblems.value.delete(peer.id);
   try {
     await removePeer(peer.id);
-    removals++;
+    changes++;
     delete open.value[peer.id];
     peers.value = peers.value?.filter(other => other.id !== peer.id);
     showToast(t("Removed {name}", { name: peer.name }));
@@ -426,11 +441,11 @@ async function openWindow(peer: Peer, sessionId?: string) {
 }
 async function find() {
   finding.value = true;
-  findError.value = "";
+  findError.value = undefined;
   try {
     found.value = (await discoverPeers()).filter(machine => machine.tendly);
   } catch (cause) {
-    findError.value = errorMessage(cause);
+    findError.value = explainError(t("look for machines on your tailnet"), cause, { reads: true });
   } finally {
     finding.value = false;
   }
@@ -548,7 +563,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 <select
                   :value="peer.grant"
                   :disabled="busy.has(peer.id) || removing.has(peer.id)"
-                  @change="regrant(peer, ($event.target as HTMLSelectElement).value as Grant)"
+                  @change="regrant(peer, $event.target as HTMLSelectElement)"
                 >
                   <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
                 </select>
@@ -578,6 +593,12 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 </button>
               </span>
             </div>
+            <InlineError
+              v-if="grantProblems.has(peer.id)"
+              :error="grantProblems.get(peer.id)!"
+              dismissible
+              @dismiss="grantProblems.delete(peer.id)"
+            />
             <div v-if="open[peer.id]" class="machine-sessions">
               <Skeleton v-if="open[peer.id] === 'loading'" kind="rows" :count="2" />
               <p v-else-if="'error' in (open[peer.id] as object)" class="inline-error">
@@ -772,7 +793,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               {{ t("Set it up in Remote access") }}
             </button>
           </div>
-          <small v-if="findError">{{ findError }}</small>
         </div>
       </div>
 
@@ -807,15 +827,11 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             t("Remote access is off here. Pairing turns it on, so the other machine can reach this one back.")
           }}</span>
         </p>
-        <div v-if="findError" class="machine-no-tailnet" role="alert">
-          <p>
-            {{ t("Tailscale is not connected on this machine, so the machines on your tailnet cannot be listed.") }}
-            <button type="button" class="link-button" @click="emit('remote')">
-              {{ t("Set it up in Remote access") }}
-            </button>
-          </p>
-          <small>{{ findError }}</small>
-        </div>
+        <InlineError v-if="findError" :error="findError">
+          <button v-if="tailnetUnread" type="button" class="link-button" @click="emit('remote')">
+            {{ t("Set it up in Remote access") }}
+          </button>
+        </InlineError>
         <Skeleton v-else-if="!found" kind="rows" :count="2" :label="t('Looking on your tailnet…')" />
         <p v-else-if="!found.length" class="machine-hint">
           {{ t("No other machine on your tailnet answers as Tendly. Turn on Remote access on it, then look again.") }}
@@ -1129,6 +1145,9 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .machine-add .inline-error {
   margin: 0;
+}
+.machine-row > .explained-error {
+  margin: 0 0 0 19px;
 }
 /* The address keeps its place; the code, clearing and Pair open beside it. */
 .pair-link {
@@ -1491,28 +1510,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-}
-.machine-guide small {
-  font-size: var(--text-xs);
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.machine-no-tailnet {
-  display: grid;
-  gap: 3px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--fill);
-}
-.machine-no-tailnet p {
-  margin: 0;
-  font-size: var(--text-xs);
-  line-height: 1.6;
-  color: var(--ink-soft);
-}
-.machine-no-tailnet small {
-  font-size: var(--text-xs);
-  color: var(--muted);
 }
 .machine-card select {
   height: 32px;
