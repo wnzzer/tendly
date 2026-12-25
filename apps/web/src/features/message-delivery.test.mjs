@@ -4,6 +4,7 @@ import { ApiConnectionError, ApiError } from "./api.ts";
 import { acknowledgeDraft, restoreSent, takeSent } from "./chat-model.ts";
 import {
   after,
+  cannotBeAsked,
   deliveryUncertain,
   forgetFailed,
   outgoingMessages,
@@ -303,24 +304,43 @@ test("only a turn or a client switch under way is worth waiting out", () => {
   assert.equal(turnStillGoing(new ApiConnectionError("POST")), false);
 });
 
+test("only a server without the route cannot be asked, not one without the session", () => {
+  assert.equal(cannotBeAsked(new ApiError("API route not found", 404)), true);
+  assert.equal(cannotBeAsked(new ApiError("Session not found", 404)), false);
+  assert.equal(cannotBeAsked(new ApiError("Machine not found", 404)), false);
+  assert.equal(cannotBeAsked(new ApiError("box cannot be reached", 502)), false);
+  assert.equal(cannotBeAsked(new ApiConnectionError("GET")), false);
+});
+
+test("a retry the other machine is too old for leaves the message as it was, and says so until the next one", () => {
+  const draft = taken();
+  settleFailed(draft, "m1", "hello", new ApiConnectionError("POST"));
+  assert.equal(step(draft, "m1", "outdated"), "unknown");
+  assert.match(outgoingMessages(draft)[0].said.key, /older version/);
+  assert.equal(wordsOf(draft, "m1").item.text, "hello");
+  assert.deepEqual(uncertainMessages(draft), ["m1"]);
+  assert.equal(step(draft, "m1", "retry"), "resending");
+  assert.equal(outgoingMessages(draft)[0].said, undefined);
+});
+
 // The table in full. Each line is a stage, and where each thing that can happen takes it.
-const HAPPENINGS = "accepted refused closed lost found absent unchecked retry letGo remove reload".split(" ");
+const HAPPENINGS = "accepted refused closed lost found absent unchecked retry letGo remove reload outdated".split(" ");
 const TABLE = {
-  //          accepted  refused    closed     lost      found     absent     unchecked  retry        letGo      remove     reload
+  //          accepted  refused    closed     lost      found     absent     unchecked  retry        letGo      remove     reload     outdated
   sending:
-    "  arrived   returned   returned   unknown   arrived   sending    sending    sending      sending    sending    unknown",
+    "  arrived   returned   returned   unknown   arrived   sending    sending    sending      sending    sending    unknown    sending",
   resending:
-    "arrived   unknown    unknown    unknown   arrived   resending  resending  resending    resending  resending  unknown",
+    "arrived   unknown    unknown    unknown   arrived   resending  resending  resending    resending  resending  unknown    resending",
   unknown:
-    "  unknown   unknown    unknown    unknown   arrived   returned   unknown    resending    aside      unknown    unknown",
+    "  unknown   unknown    unknown    unknown   arrived   returned   unknown    resending    aside      unknown    unknown    unknown",
   aside:
-    "    aside     aside      aside      aside     arrived   returned   aside      aside        aside      removed    aside",
+    "    aside     aside      aside      aside     arrived   returned   aside      aside        aside      removed    aside    aside",
   returned:
-    " returned  returned   returned   returned  returned  returned   returned   returned     returned   returned   returned",
+    " returned  returned   returned   returned  returned  returned   returned   returned     returned   returned   returned    returned",
   arrived:
-    "  arrived   arrived    arrived    arrived   arrived   arrived    arrived    arrived      arrived    arrived    arrived",
+    "  arrived   arrived    arrived    arrived   arrived   arrived    arrived    arrived      arrived    arrived    arrived    arrived",
   removed:
-    "  removed   removed    removed    removed   removed   removed    removed    removed      removed    removed    removed",
+    "  removed   removed    removed    removed   removed   removed    removed    removed      removed    removed    removed    removed",
 };
 test("every stage goes where the table says for everything that can happen", () => {
   for (const [stage, line] of Object.entries(TABLE)) {

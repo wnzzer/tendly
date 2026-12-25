@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createSession, openBrowser, paneFor, sendMessage, setLayout, startGateway, until } from './harness.mjs';
+import { createSession, endpointFor, openBrowser, paneFor, sendMessage, setLayout, startGateway, until } from './harness.mjs';
 
 const SHOTS = process.env.TENDLY_E2E_SHOTS;
 const PHONE = { width: 390, height: 844 };
@@ -711,7 +711,7 @@ test('set aside with a file, a message has it back after a reload', async () => 
 
 /** Two endpoints the fixture tells apart, a session on the first, and what each was given. */
 async function twoEndpoints() {
-  const { endpoint_url } = await browser.api('/endpoint-profiles').then(list => list.find(one => one.endpoint_url));
+  const { endpoint_url } = await endpointFor(browser.api, 'claude_code');
   const make = name => browser.api('/endpoint-profiles', { name, provider: 'claude_code', endpoint_url, environment: { FIXTURE_NAMED: { kind: 'literal', value: name } } });
   const tag = randomUUID().slice(0, 8), [first, second] = [await make(`A-${tag}`), await make(`B-${tag}`)];
   const chat = await open({ endpoint_profile_id: first.id });

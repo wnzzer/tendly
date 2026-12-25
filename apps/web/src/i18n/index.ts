@@ -287,6 +287,8 @@ export const zhCN: Readonly<Record<string, string>> = {
     "最近一次重试被拒：{reason}。更早的那次仍可能已经发出。",
   "Could not check whether it was sent: {reason}. Nothing was changed, and its words stay here.":
     "没能核对这条是否已发出：{reason}。什么都没有改动，原文仍在这里。",
+  "Not retried: Tendly on the other machine is an older version, which could send this to another endpoint. Its words stay here; update Tendly there, then retry.":
+    "没有重试：对方机器的 Tendly 版本较旧，重试可能投到别的端点。原文仍在这里，请先升级对方机器，再重试。",
   "The server cannot be reached": "连不上服务端",
   "The server did not say": "服务端没有给出结果",
   "This message was sent already, so it is not put back.": "这条消息已经发出，没有放回输入框。",

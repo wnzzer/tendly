@@ -823,6 +823,78 @@ async fn conversations_give_up_the_id_of_a_message_they_do_not_have() {
     fixture.state.chats.stop(id).await.unwrap();
 }
 
+/// Sending, steering, asking and giving up read one ID as the same message
+/// whether it is written in lower case, in upper case or without its hyphens.
+#[tokio::test]
+async fn conversations_know_a_message_id_in_every_spelling() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let ask = async |method: &str, message: &str, more: &str| {
+        let path = format!("/api/sessions/{id}/conversation/message/{message}{more}");
+        let (status, found) = call(fixture.app(), method, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        found["state"].clone()
+    };
+    say(
+        &fixture,
+        id,
+        "message",
+        json!({"id":Uuid::new_v4(),"content":"WAIT"}),
+    )
+    .await;
+    let spellings = |id: Uuid| {
+        [
+            id.to_string(),
+            id.to_string().to_uppercase(),
+            id.simple().to_string(),
+        ]
+    };
+    let mut lost = Vec::new();
+    for written in 0..3 {
+        // Taken first, then asked after.
+        let (known, text) = (spellings(Uuid::new_v4()), format!("known {written}"));
+        let (status, ack) = say(
+            &fixture,
+            id,
+            "steer",
+            json!({"id":known[written],"content":text}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+        assert_eq!(ack["id"], known[written], "answered as it was asked");
+        for spelling in &known {
+            assert_eq!(ask("GET", spelling, "").await, "arrived", "{spelling}");
+            assert_eq!(ask("POST", spelling, "/release").await, "arrived");
+            for route in ["steer", "message"] {
+                let input = json!({"id":spelling,"content":text});
+                let (status, repeat) = say(&fixture, id, route, input).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{repeat}");
+                assert_eq!(repeat["duplicate"], true);
+            }
+        }
+        assert_eq!(stored(&fixture, id, &text), 1);
+        // Given up first; the request comes after.
+        let given_up = spellings(Uuid::new_v4());
+        assert_eq!(ask("POST", &given_up[written], "/release").await, "absent");
+        for spelling in &given_up {
+            let input = json!({"id":spelling,"content":"lost"});
+            let (status, _) = say(&fixture, id, "steer", input).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{spelling}");
+            assert_eq!(ask("GET", spelling, "").await, "absent");
+        }
+        lost.extend(given_up);
+    }
+    say(&fixture, id, "interrupt", json!({})).await;
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    for spelling in lost {
+        let input = json!({"id":spelling,"content":"lost"});
+        let (status, _) = say(&fixture, id, "message", input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{spelling}");
+    }
+    assert_eq!(stored(&fixture, id, "lost"), 0);
+    fixture.state.chats.stop(id).await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bridge_exit_closes_its_owned_group_and_records_only_one_exit() {
