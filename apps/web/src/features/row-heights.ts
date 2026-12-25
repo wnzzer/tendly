@@ -1,45 +1,61 @@
 import type { DisplayItem } from "./tool-runs";
 
 /**
- * How tall a row will be before it has been seen, close enough that the
- * conversation does not have to correct the scroll position much when it is:
- * every correction while scrolling is a forced layout, and a visible hitch on
- * a phone's momentum scroll. Rough on purpose: the real height replaces it.
+ * How tall a row will be before it has been measured. VirtualRows.vue measures
+ * the rows out of view while nothing else goes on; this stands in until then,
+ * and for a view scrolled at once. Rough on purpose, but close: what it is off
+ * by is what the scroll position is corrected by.
  */
 export function estimateRowHeight(item: DisplayItem, width: number): number {
-  if (item.type === "tool_run") return item.tools.length > 1 ? 46 : 46 * item.tools.length;
+  if (item.type === "tool_run") return item.tools.length ? 40 : 0;
   if (item.type !== "message") return 64;
   const text = item.text,
     user = item.role === "user";
-  // About 7.5px a character at the body size; a user's bubble is narrower and padded.
-  const chars = Math.max(20, Math.floor(((user ? width * 0.8 : Math.min(width, 820)) - (user ? 34 : 0)) / 7.5));
-  let height = user ? 32 : 58,
-    fence = false;
+  // About 7.5px a letter at the body size; a user's bubble is narrower and padded.
+  const chars = Math.max(20, Math.floor(((user ? width * 0.8 : Math.min(width, 768)) - (user ? 34 : 0)) / 7.5));
+  let height = user ? 32 : 65,
+    fence = false,
+    table = false,
+    blank = false;
   for (const line of text.split("\n")) {
     if (line.trimStart().startsWith("```")) {
-      height += fence ? 22 : 44;
+      // The block's head and margins, then the padding under its last line.
+      height += fence ? 14 : 44;
       fence = !fence;
+      blank = false;
       continue;
     }
     if (fence) {
-      height += 20;
+      height += 23.8;
       continue;
     }
     if (!line.trim()) {
-      height += 8;
+      // Blocks are one margin apart, however many lines are left between them.
+      if (!blank) height += 11;
+      blank = true;
+      table = false;
       continue;
     }
+    blank = false;
     if (/^\s*\|/.test(line)) {
-      height += 34;
+      // The line under a table's head is not a row of it.
+      if (!/^[\s|:-]+$/.test(line)) height += table ? 40 : 44;
+      table = true;
       continue;
     }
     if (/^#{1,6}\s/.test(line)) {
-      height += 38;
+      height += 36;
       continue;
     }
-    height += 24 * Math.max(1, Math.ceil(line.length / chars));
+    height += 24 * Math.max(1, Math.ceil(lettersWide(line) / chars));
   }
   return Math.round(height);
+}
+/** How many letters wide a line is: one of Chinese, Japanese or Korean is almost two. */
+function lettersWide(line: string): number {
+  let wide = 0;
+  for (let index = 0; index < line.length; index++) if (line.charCodeAt(index) >= 0x2e80) wide++;
+  return line.length + wide * 0.87;
 }
 
 /** A plan's card (OrchestratorPlan.vue): its head and a row a ticket; nothing without tickets. */

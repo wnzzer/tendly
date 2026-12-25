@@ -204,7 +204,18 @@ function close(focus = false) {
 /** Opened from somewhere else: the top bar on a phone, for a chip it does not show. */
 function toggle() {
   const menu = root.value;
-  if (menu && menu.dataset.locked !== "true") menu.open = !menu.open;
+  if (!menu || menu.dataset.locked === "true") return;
+  if (menu.open) menu.open = false;
+  else openAt(menu);
+}
+/**
+ * Opened here rather than by the browser, which tells of it (`toggle`) only
+ * after a frame is painted: the panel showed at the window's foot first, then
+ * jumped up to its chip. Placed in the same task, its first frame is the last.
+ */
+function openAt(menu: HTMLDetailsElement) {
+  menu.open = true;
+  void place();
 }
 /** The panel's own scrolling moves nothing it is placed by. */
 function onScroll(event: Event) {
@@ -223,9 +234,11 @@ function onOutside(event: PointerEvent) {
   if (!props.inlinePanel && menu?.open && !menu.contains(event.target as Node)) menu.open = false;
 }
 /** A disabled chip must not open; `<summary>` has no disabled attribute. */
-function guard(event: Event) {
+function onSummary(event: Event) {
   const menu = root.value;
-  if (menu && !menu.open && menu.dataset.locked === "true") event.preventDefault();
+  if (!menu || menu.open) return;
+  event.preventDefault();
+  if (menu.dataset.locked !== "true") openAt(menu);
 }
 // Scrolling anything -- the chip row, the page -- moves the chip; the panel follows.
 // A phone keyboard coming or going moves the composer, and the card with it.
@@ -262,7 +275,7 @@ onBeforeUnmount(() => {
       :title="hint"
       :aria-label="caption ? (named ?? described) : undefined"
       :aria-disabled="disabled ? 'true' : undefined"
-      @click="guard"
+      @click="onSummary"
       @mouseenter="revealLabel"
       @mouseleave="labelScroll = 0"
     >

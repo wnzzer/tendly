@@ -92,9 +92,9 @@ import {
   brainTargets,
   choiceStands,
   closedTarget,
+  refKey,
   targetState,
   type BrainTarget,
-  type ComposerChoice,
 } from "./brain-targets";
 import { loadMessageDelivery, loadRecentRefs, withdrawBrainMessage } from "./orchestrator";
 import { loadPreferences } from "./preferences";
@@ -398,19 +398,22 @@ const view = computed(() => conversationView(events.value, running.value));
 const orchestrator = inject(ORCHESTRATOR_CHAT, undefined);
 const serverRouted = computed(() => !!orchestrator || managedTicketSessions.value.has(props.session.id));
 const sentReceipts = computed(() => brainReceipts(draft.value));
-// The person's explicit choice of target. Without one the composer sends to
-// the super agent (a focused requirement is the super agent's too).
-const composerChoice = ref<ComposerChoice>();
+/** The session whose conversation has been read. Until then an empty pane says nothing of what is in it. */
+const readOf = ref("");
+const conversationRead = computed(() => readOf.value === props.session.id);
 const composerTargets = computed(() => brainTargets(orchestrator?.views.value ?? []));
-/** The brain's last message: a choice of a ticket lapses once the brain speaks after it. */
+/**
+ * The brain's last message: a choice of a ticket lapses once the brain speaks
+ * after it. "" when there is none, undefined while the conversation is not read.
+ */
 const brainTurn = computed(() => {
-  if (!orchestrator) return undefined;
+  if (!orchestrator || !conversationRead.value) return undefined;
   const items = view.value.items;
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
     if (item.type === "message" && item.role === "assistant") return item.id;
   }
-  return undefined;
+  return "";
 });
 /** Whether the brain said the last word, so what is typed next answers it. */
 const brainSpokeLast = computed(() => {
@@ -423,41 +426,94 @@ const brainSpokeLast = computed(() => {
   }
   return false;
 });
+// The person's explicit choice of target, kept with the draft. Without one the
+// composer sends to the super agent (a focused requirement is the super agent's too).
 const composerTargetValue = computed(() =>
-  choiceStands(composerChoice.value, brainTurn.value)
-    ? composerChoice.value!.value
+  choiceStands(draft.value.recipient, brainTurn.value)
+    ? draft.value.recipient!.value
     : orchestrator?.focusedRequirement?.value
       ? `requirement:${orchestrator.focusedRequirement?.value}`
       : "",
 );
-/** A ticket the composer went back from when the brain replied, offered back for one click. */
-const lapsedTarget = ref<string>();
-watch(brainTurn, turn => {
-  const choice = composerChoice.value;
-  if (!choice || choice.value === "" || choice.brainTurn === turn) return;
-  composerChoice.value = undefined;
-  lapsedTarget.value = choice.value;
-});
-const lapsedTicket = computed(() => {
-  const target = composerTargets.value.find(item => item.value === lapsedTarget.value);
-  return target && !closedTarget(target.state) && target.value !== composerTargetValue.value ? target : undefined;
-});
+watch(
+  [brainTurn, () => draft.value.recipient],
+  ([turn, choice]) => {
+    if (!orchestrator || !choice?.value || turn === undefined) return;
+    // Chosen, or put back, before the conversation was here to say what the brain said last.
+    if (choice.brainTurn === undefined) return void (choice.brainTurn = turn);
+    if (choiceStands(choice, turn)) return;
+    draft.value.recipient = undefined;
+    draft.value.passedOver = { value: choice.value, label: choice.label, why: "replied" };
+  },
+  { immediate: true },
+);
 function pickTarget(value: string) {
-  composerChoice.value = { value, brainTurn: brainTurn.value };
-  lapsedTarget.value = undefined;
+  address(draft.value, value);
 }
+/** Has a draft go to `value` from now on, by the person's choice or because it went there before. */
+function address(target: ChatDraft, value: string, known?: string) {
+  const found = composerTargets.value.find(item => item.value === value);
+  target.recipient = {
+    value,
+    brainTurn: target === draft.value ? brainTurn.value : undefined,
+    label: found ? targetName(found) : known,
+  };
+  target.passedOver = undefined;
+}
+const isEmptyDraft = (target: ChatDraft) =>
+  !target.text.trim() && !target.references?.length && !target.attachments?.length;
+/**
+ * A message's words are back in the composer. Alone there, they go where they
+ * went before, be it closed by now: that is said above the composer, and
+ * nothing is sent. Below words for someone else, they go with those, and it
+ * says so.
+ */
+function readdress(target: ChatDraft, ref: ObjectRef | undefined, alone: boolean) {
+  if (!orchestrator) return;
+  const value = ref ? refKey(ref) : "",
+    now = target === draft.value ? composerTargetValue.value : (target.recipient?.value ?? "");
+  if (value === now) return;
+  if (alone) address(target, value);
+  else {
+    const found = composerTargets.value.find(item => item.value === value);
+    target.passedOver = { value, label: found && targetName(found), why: "joined" };
+  }
+}
+/** Whom the draft was written for, when it goes to someone else now: named, and offered back while it takes messages. */
+const passedOver = computed(() => {
+  const passed = orchestrator && draft.value.passedOver;
+  if (!passed || passed.value === composerTargetValue.value) return undefined;
+  const found = composerTargets.value.find(item => item.value === passed.value),
+    open = passed.value === "" || (!!found && !closedTarget(found.state));
+  // With nothing written, only a ticket that can still be written to is worth offering.
+  if ((!open || passed.why === "joined") && isEmptyDraft(draft.value)) return undefined;
+  return {
+    ...passed,
+    open,
+    name: found ? targetName(found) : passed.value ? passed.label || t("the target") : t("Super agent"),
+  };
+});
 const composerTarget = computed(() => composerTargets.value.find(target => target.value === composerTargetValue.value));
 const composerTargetClosed = computed(
   () => composerTargetValue.value !== "" && (!composerTarget.value || closedTarget(composerTarget.value.state)),
 );
+/** What a chosen target that takes no message is called, and why it takes none; no reason yet while the list is on its way. */
+const composerTargetGone = computed(() => {
+  if (!orchestrator || !composerTargetClosed.value) return undefined;
+  // A finished requirement that is only looked at says nothing until something is written to it.
+  if (draft.value.recipient?.value !== composerTargetValue.value && isEmptyDraft(draft.value)) return undefined;
+  const target = composerTarget.value,
+    name = target ? targetName(target) : draft.value.recipient?.label || t("the target");
+  return { name, why: target ? "closed" : composerTargets.value.length ? "missing" : "unread" };
+});
 /** The name a message to `target` is shown going to: a ticket with its requirement. */
-const targetName = (target?: BrainTarget) =>
-  !target ? t("Super agent") : target.ref.kind === "ticket" ? `${target.requirement} › ${target.label}` : target.label;
+function targetName(target?: BrainTarget) {
+  if (!target) return t("Super agent");
+  return target.ref.kind === "ticket" ? `${target.requirement} › ${target.label}` : target.label;
+}
 watch(
   () => props.session.id,
   () => {
-    composerChoice.value = undefined;
-    lapsedTarget.value = undefined;
     candidatesDismissed.value = "";
     deliveryNote.value = undefined;
     void loadRecentTargets();
@@ -595,7 +651,11 @@ async function withdrawSent(id: string, restore = true): Promise<boolean> {
       error.value = t("The worker already has this message, so it cannot be withdrawn.");
       return false;
     }
-    if (restore && !draft.value.text.trim() && !draft.value.pending) draft.value.text = receipt.text;
+    if (restore && !draft.value.text.trim() && !draft.value.pending) {
+      const alone = isEmptyDraft(draft.value);
+      draft.value.text = receipt.text;
+      readdress(draft.value, receipt.targetRef, alone);
+    }
     return true;
   } catch (cause) {
     error.value = t(errorMessage(cause));
@@ -616,8 +676,8 @@ async function sendToBrainInstead(id: string) {
   draft.value.text = receipt.text;
   await send();
 }
-function restoreLapsed() {
-  if (lapsedTicket.value) pickTarget(lapsedTicket.value.value);
+function restorePassedOver() {
+  if (passedOver.value) address(draft.value, passedOver.value.value, passedOver.value.label);
   void nextTick(() => focusComposer());
 }
 
@@ -645,9 +705,6 @@ const mentionsOf = (refs: readonly ObjectRef[]) =>
     .map(reference => mentionOf(composerTargets.value, reference))
     .filter((mention): mention is MessageMention => !!mention);
 const conversationEmpty = computed(() => !view.value.items.length && !outgoing.value.length);
-/** The session whose conversation has been read. Until then an empty pane says nothing of what is in it. */
-const readOf = ref("");
-const conversationRead = computed(() => readOf.value === props.session.id);
 /** There is a conversation (the list has its last words), and it is not here yet: no welcome to a new one. */
 const conversationUnread = computed(
   () => supported.value && conversationEmpty.value && !conversationRead.value && !!props.session.preview,
@@ -695,13 +752,13 @@ const rowsMargin = ref(0),
 // A row not yet seen is laid out at the height it was last measured at here
 // (row-heights.ts), or an estimate from what it holds: the closer, the less
 // the view is corrected as rows are measured while scrolling.
+const knownRowHeight = (index: number) => {
+  const key = rows.value.keys[index];
+  return key ? rowHeights.get(props.session.id, key, timelineWidth.value) : undefined;
+};
 const rowHeight = (index: number) => {
-  const key = rows.value.keys[index],
-    item = rows.value.rows[index];
-  return (
-    (key ? rowHeights.get(props.session.id, key, timelineWidth.value) : undefined) ??
-    (item ? estimateRowHeight(item, timelineWidth.value) + plansHeight(item) : 160)
-  );
+  const item = rows.value.rows[index];
+  return knownRowHeight(index) ?? (item ? estimateRowHeight(item, timelineWidth.value) + plansHeight(item) : 160);
 };
 const rememberRowHeight = (index: number, height: number) => {
   const key = rows.value.keys[index];
@@ -717,6 +774,8 @@ function measureRowsMargin() {
   if (el && rowsEl)
     rowsMargin.value = Math.round(rowsEl.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop);
 }
+/** While a move still counts as the person's, one of ours would be taken for theirs. */
+const viewHeld = () => !!pointerHeld || performance.now() - personAt < PERSON_WINDOW_MS;
 // Rows measured while the view follows the newest output keep it at the bottom.
 function onRowsResize() {
   if (followBottom.value) void scrollToLatest();
@@ -763,6 +822,23 @@ const {
   },
   left: () => returnToComposer(),
   t,
+});
+// The search box floats over the top of the conversation. Its first rows cannot
+// be scrolled out from under it, so while it is open they start below it
+// (.is-searching); what is being read, further down, stays where it is.
+watch(searchOpen, async () => {
+  const el = viewport.value;
+  if (!el) return;
+  const room = () => parseFloat(getComputedStyle(el).paddingTop) || 0,
+    before = room(),
+    top = el.scrollTop,
+    follows = followBottom.value;
+  await nextTick();
+  const more = room() - before;
+  if (!more || viewport.value !== el) return;
+  measureRowsMargin();
+  if (top > 0 && !follows) el.scrollTop = top + more;
+  else if (follows) void scrollToLatest();
 });
 // Opened from a search across conversations: find the same words here, once
 // the conversation has loaded, and land on the newest match.
@@ -2456,8 +2532,10 @@ async function turnedDown(id: string, target: ChatDraft, messageId: string, why?
   await compositionOver(id);
   const pending = target.pending;
   if (pending?.id !== messageId) return;
+  const alone = isEmptyDraft(target);
   restoreSent(target);
   refuseSent(target, reason);
+  readdress(target, pending.targetRef, alone);
   if (!orchestrator) return;
   forgetSent(target, messageId);
   if (props.session.id === id) recordReceipt(messageId, { ...receiptOf(pending), delivery: "closed", reason });
@@ -2548,15 +2626,12 @@ async function putBack(messageId: string) {
   await checkThen(id, target, messageId, async () => {
     await compositionOver(id);
     if (!stageOf(target, messageId)) return;
-    const empty = !target.text.trim() && !target.references?.length && !target.attachments?.length,
+    const alone = isEmptyDraft(target),
       here = mounted.value && props.session.id === id;
     if (!putInComposer(target, words.item)) return here && mentionsFull();
     step(target, messageId, "absent");
-    if (!here) return;
-    // Addressed as it was, unless what is being written goes somewhere already.
-    if (orchestrator && empty)
-      pickTarget(composerTargets.value.find(item => item.ref.id === words.item.targetRef?.id)?.value ?? "");
-    void nextTick(focusComposerEnd);
+    readdress(target, words.item.targetRef, alone);
+    if (here) void nextTick(focusComposerEnd);
   });
 }
 /** Nothing waits for it any more. It stays where it is, with its words. */
@@ -2581,7 +2656,9 @@ const steerMenu = ref<InstanceType<typeof ChipMenu>>();
 function editQueued(id: string) {
   const item = messageQueue.get(props.session.id).find(item => item.id === id);
   if (!item) return;
+  const alone = isEmptyDraft(draft.value);
   if (!putInComposer(draft.value, item)) return mentionsFull();
+  readdress(draft.value, item.targetRef, alone);
   messageQueue.remove(props.session.id, id);
   void nextTick(focusComposerEnd);
 }
@@ -2750,7 +2827,7 @@ async function send(queue = false) {
   target.pending = pendingMessage(messageId, content, typed, props.session, lastChatSeq(events.value) ?? 0);
   target.pending.targetRef = composerTarget.value?.ref;
   if (orchestrator) target.pending.mentions = mentionedRefs.value;
-  lapsedTarget.value = undefined;
+  target.passedOver = undefined;
   if (!queue && (composerTarget.value?.ref.kind === "ticket" || canQueue.value)) {
     target.pending.steer = true;
   }
@@ -2963,7 +3040,9 @@ async function deliver(id: string, target: ChatDraft) {
       return;
     }
     if (after(stage, happened) === "returned") await compositionOver(id);
+    const alone = isEmptyDraft(target);
     if (settleFailed(target, messageId, content, cause) === "returned" && routed) {
+      if (!pending.again) readdress(target, pending.targetRef, alone);
       // Refused, it does not stay in the super agent's conversation (docs/super-agent.md): the toast says why.
       forgetSent(target, messageId);
       if (props.session.id === id) recordReceipt(messageId, { ...routed, delivery: "failed", reason });
@@ -3633,7 +3712,7 @@ function keydown(event: KeyboardEvent) {
     <div
       ref="viewport"
       tabindex="-1"
-      :class="['chat-timeline', { 'is-empty': conversationEmpty && !conversationUnread }]"
+      :class="['chat-timeline', { 'is-empty': conversationEmpty && !conversationUnread, 'is-searching': searchOpen }]"
       @wheel.passive="timelineWheel"
       @touchstart.passive="timelineTouchStart"
       @touchmove.passive="timelineTouchMove"
@@ -3717,6 +3796,9 @@ function keydown(event: KeyboardEvent) {
         :scroll-margin="rowsMargin"
         :estimate="rowHeight"
         :measured="rememberRowHeight"
+        :known="knownRowHeight"
+        :width="timelineWidth"
+        :held="viewHeld"
         :memo="[
           running,
           slowNow,
@@ -4542,8 +4624,24 @@ function keydown(event: KeyboardEvent) {
           }}</small>
           <small v-else-if="!queuePaused && !queued[0]?.held">{{ t("Sent in order when the agent finishes.") }}</small>
         </div>
+        <div v-if="!isPreview && composerTargetGone" class="chat-target-strip is-gone" role="status">
+          <Icon name="ticket" :size="13" /><span class="chat-target-strip-name is-whole">{{
+            composerTargetGone.why === "closed"
+              ? t("{target} is closed and takes no more messages. Nothing is sent until you choose who gets this.", {
+                  target: composerTargetGone.name,
+                })
+              : composerTargetGone.why === "missing"
+                ? t("{target} cannot be found any more. Nothing is sent until you choose who gets this.", {
+                    target: composerTargetGone.name,
+                  })
+                : t("Checking whether {target} still takes messages…", { target: composerTargetGone.name })
+          }}</span
+          ><button type="button" @click="pickTarget('')">
+            <Icon name="superAgent" :size="12" />{{ t("Send to the super agent instead") }}
+          </button>
+        </div>
         <div
-          v-if="orchestrator && !isPreview && composerTarget?.ref.kind === 'ticket'"
+          v-else-if="orchestrator && !isPreview && composerTarget?.ref.kind === 'ticket'"
           :class="['chat-target-strip', { 'is-parked': !composerTarget.worker }]"
           role="status"
         >
@@ -4558,17 +4656,30 @@ function keydown(event: KeyboardEvent) {
             <Icon name="superAgent" :size="12" />{{ t("Send to the super agent instead") }}
           </button>
         </div>
-        <div v-else-if="orchestrator && !isPreview && lapsedTicket" class="chat-target-strip is-lapsed" role="status">
-          <Icon name="superAgent" :size="13" /><span class="chat-target-strip-name">{{
-            t("The super agent replied, so this now goes to the super agent.")
-          }}</span
-          ><button type="button" @click="restoreLapsed">
-            <Icon name="ticket" :size="12" />{{ t("Keep sending to {target}", { target: lapsedTicket.label }) }}</button
+        <div v-if="!isPreview && passedOver" class="chat-target-strip is-lapsed" role="status">
+          <Icon :name="composerTargetValue ? 'ticket' : 'superAgent'" :size="13" /><span
+            class="chat-target-strip-name is-whole"
+            >{{
+              passedOver.why === "joined"
+                ? t("Part of this was written for {target}. All of it now goes to {now}.", {
+                    target: passedOver.name,
+                    now: composerTarget ? targetName(composerTarget) : t("Super agent"),
+                  })
+                : t("The super agent replied, so this now goes to the super agent.")
+            }}<template v-if="!passedOver.open">
+              {{ t("{target} takes no more messages.", { target: passedOver.name }) }}</template
+            ></span
+          ><button v-if="passedOver.open" type="button" @click="restorePassedOver">
+            <Icon :name="passedOver.value ? 'ticket' : 'superAgent'" :size="12" />{{
+              passedOver.why === "joined"
+                ? t("Send all of it to {target}", { target: passedOver.name })
+                : t("Keep sending to {target}", { target: passedOver.name })
+            }}</button
           ><button
             type="button"
             class="chat-target-strip-close"
             :aria-label="t('Dismiss')"
-            @click="lapsedTarget = undefined"
+            @click="draft.passedOver = undefined"
           >
             <Icon name="close" :size="11" />
           </button>
@@ -4704,6 +4815,7 @@ function keydown(event: KeyboardEvent) {
               :targets="composerTargets"
               :value="composerTargetValue"
               :recent="recentTargets"
+              :gone="composerTargetGone"
               @pick="pickTarget"
               @copy="copyComposerReference"
             /><ChatBranchChip
@@ -5606,11 +5718,22 @@ function keydown(event: KeyboardEvent) {
   background: var(--warn-soft);
   color: var(--warn-ink);
 }
+.chat-target-strip.is-gone {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
 .chat-target-strip-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* What has changed is read to its end, however long the name in it is. */
+.chat-target-strip-name.is-whole {
+  flex: 1 1 14em;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .chat-target-strip > small {
   color: var(--muted);
@@ -7076,6 +7199,10 @@ function keydown(event: KeyboardEvent) {
   text-align: center;
   color: var(--muted);
   font-size: var(--text-xs);
+}
+/* The box ends 46px down: the first rows, which no scroll brings further down, start under it. */
+.chat-pane .chat-timeline.is-searching.is-searching {
+  padding-top: 64px;
 }
 .chat-search {
   position: absolute;

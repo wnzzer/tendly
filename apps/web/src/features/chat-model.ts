@@ -2,6 +2,7 @@ import { reactive } from "vue";
 import type { ObjectRef } from "./orchestrator";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { Attachment } from "./attachment-state";
+import { keptChoice, keptPassedOver, type ComposerChoice, type PassedOver } from "./brain-targets";
 import { validMentions, type MessageMention } from "./brain-mentions";
 import { dropKept, keep, readKept } from "./chat-storage";
 import type { ComposerReference } from "./composer-references";
@@ -980,16 +981,31 @@ export interface ChatDraft {
     reason?: string;
   };
   notice?: string;
+  /** Whom the person chose to write to, in the super agent's composer; none is the super agent. */
+  recipient?: ComposerChoice;
+  /** Whom it was written for, while it goes to someone else; said above the composer. */
+  passedOver?: PassedOver;
   /** Messages `pending` is through with that the conversation still lacks, oldest first; only ever shown. */
   sent?: SentMessage[];
 }
 /** What a reload must not lose of a draft; nothing when there is nothing. */
 function draftToKeep(draft: ChatDraft): ChatDraft | undefined {
-  const { text, references, attachments, pending, notice } = draft;
+  const { text, references, attachments, pending, notice, recipient, passedOver } = draft;
   // One the server took is in the conversation, and one it refused has its words back in the composer.
   const sent = draft.sent?.filter(({ request, state }) => request && ["sending", "unknown", "aside"].includes(state));
-  if (!text && !references?.length && !attachments?.length && !pending && !sent?.length) return undefined;
-  return { text, references, attachments, pending, sent, ...(pending ? { notice } : {}) };
+  // A ticket chosen before the first word is kept as well: the words come next.
+  const empty = !text && !references?.length && !attachments?.length;
+  if (empty && !pending && !sent?.length && !recipient?.value) return undefined;
+  return {
+    text,
+    references,
+    attachments,
+    pending,
+    sent,
+    recipient,
+    passedOver: empty ? undefined : passedOver,
+    ...(pending ? { notice } : {}),
+  };
 }
 /**
  * The draft a reload left. A message on its way then has no answer to wait for
@@ -998,6 +1014,9 @@ function draftToKeep(draft: ChatDraft): ChatDraft | undefined {
 function keptDraft(id: string): ChatDraft {
   const kept = readKept("draft", id) as ChatDraft | undefined;
   if (!kept || typeof kept !== "object" || typeof kept.text !== "string") return { text: "" };
+  // A draft kept before these were has neither, and goes to the super agent as it did.
+  kept.recipient = keptChoice(kept.recipient);
+  kept.passedOver = keptPassedOver(kept.passedOver);
   const { pending } = kept;
   if (pending?.state === "sending") {
     pending.state = "unknown";
@@ -1028,7 +1047,12 @@ export function createChatDraftStore(kept = false) {
             id,
             made,
             () => draftToKeep(made),
-            () => [made.pending, ...(made.sent ?? [])].map(message => message && message.id + message.state).join(),
+            () =>
+              [
+                made.recipient?.value,
+                made.passedOver?.value,
+                ...[made.pending, ...(made.sent ?? [])].map(message => message && message.id + message.state),
+              ].join(),
           );
       }
       return draft;

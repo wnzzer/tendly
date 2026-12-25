@@ -94,6 +94,15 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Also send to the super agent": "也发给超级 Agent",
   "The super agent replied, so this now goes to the super agent.": "超级 Agent 刚回复过，这条改为发给超级 Agent。",
   "Keep sending to {target}": "仍发给 {target}",
+  "Send all of it to {target}": "全部发给 {target}",
+  "Part of this was written for {target}. All of it now goes to {now}.":
+    "其中一部分原来是写给 {target} 的，现在会一起发给 {now}。",
+  "{target} takes no more messages.": "{target} 已不能再收消息。",
+  "{target} is closed and takes no more messages. Nothing is sent until you choose who gets this.":
+    "{target} 已关闭，不能再收消息。选好发给谁之前，这条不会发出。",
+  "{target} cannot be found any more. Nothing is sent until you choose who gets this.":
+    "找不到 {target} 了。选好发给谁之前，这条不会发出。",
+  "Checking whether {target} still takes messages…": "正在确认 {target} 还能不能收消息…",
   "The worker has not read it yet: take it back into the box": "worker 还没读到：撤回并放回输入框",
   "Take it back from the ticket and send it to the super agent": "从工单撤回，改发给超级 Agent",
   "The worker already read it and it cannot be taken back; send the same words to the super agent":
