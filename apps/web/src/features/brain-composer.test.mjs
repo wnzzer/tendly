@@ -174,6 +174,10 @@ test("an explicit choice of a ticket lapses once the brain speaks after it", () 
   assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, "a1"), true);
   // The brain relayed the ticket's conclusion: the next message is for it.
   assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, "a2"), false);
+  // Until its conversation is read, nothing says that it spoke.
+  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, undefined), true);
+  assert.equal(choiceStands({ value: "ticket:tz" }, "a2"), true);
+  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "" }, "a1"), false, "its first words count");
   // Choosing the super agent itself never lapses.
   assert.equal(choiceStands({ value: "", brainTurn: "a1" }, "a2"), true);
 });

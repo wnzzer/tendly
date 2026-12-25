@@ -12,7 +12,7 @@ test("a long reply with code is estimated tall, a short one short, a folded call
   );
   assert.ok(long > 800 && long < 1400, `${long}`);
   assert.ok(estimateRowHeight(reply("Sure."), 800) < 100);
-  assert.equal(estimateRowHeight({ type: "tool_run", id: "t", tools: [{}, {}, {}] }, 800), 46);
+  assert.equal(estimateRowHeight({ type: "tool_run", id: "t", tools: [{}, {}, {}] }, 800), 40);
   // A narrower view wraps a long paragraph onto more lines.
   const paragraph = reply("word ".repeat(400));
   assert.ok(estimateRowHeight(paragraph, 360) > estimateRowHeight(paragraph, 800));

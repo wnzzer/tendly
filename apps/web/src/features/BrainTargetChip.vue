@@ -21,6 +21,8 @@ const props = defineProps<{
   /** Values of the objects most recently addressed, newest first. */
   recent: readonly string[];
   disabled?: boolean;
+  /** The bound target takes no message: what it is called, and whether that is certain yet. */
+  gone?: { name: string; why: string };
 }>();
 const emit = defineEmits<{ pick: [value: string]; copy: [] }>();
 const { t } = useI18n();
@@ -29,9 +31,11 @@ const filter = ref("");
 const search = ref<HTMLInputElement>();
 
 const current = computed(() => props.targets.find(target => target.value === props.value));
-const unavailable = computed(() => props.value !== "" && (!current.value || closedTarget(current.value.state)));
+const unavailable = computed(
+  () => props.value !== "" && props.gone?.why !== "unread" && (!current.value || closedTarget(current.value.state)),
+);
 const label = computed(() =>
-  props.value === "" ? t("Super agent") : current.value ? current.value.label : t("Target unavailable"),
+  props.value === "" ? t("Super agent") : (current.value?.label ?? props.gone?.name ?? t("Target unavailable")),
 );
 const iconOf = (target?: BrainTarget) =>
   !target ? "superAgent" : target.ref.kind === "requirement" ? "layout" : "ticket";

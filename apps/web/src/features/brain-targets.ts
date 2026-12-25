@@ -80,11 +80,22 @@ export const inferable = (target: BrainTarget) => !closedTarget(target.state) &&
 
 /**
  * The person's explicit choice of target, and the brain's last message when
- * it was made (or last used). "" as the value is the super agent itself.
+ * it was made. "" as the value is the super agent itself. Kept with the draft
+ * (ChatDraft.recipient), so words never outlive whom they were written for.
  */
 export interface ComposerChoice {
   value: string;
+  /** "" when the brain had said nothing; none when its conversation had not been read then. */
   brainTurn?: string;
+  /** What it was called, to name it when it cannot be found any more. */
+  label?: string;
+}
+/** Whom the draft was written for, when that is not where it goes now, and why. */
+export interface PassedOver {
+  value: string;
+  label?: string;
+  /** The brain replied since; or the words came back into a draft for someone else. */
+  why: "replied" | "joined";
 }
 
 /**
@@ -94,7 +105,22 @@ export interface ComposerChoice {
  * (and says so) instead of sending a follow-up to a ticket unseen.
  */
 export function choiceStands(choice: ComposerChoice | undefined, brainTurn: string | undefined) {
-  return !!choice && (choice.value === "" || choice.brainTurn === brainTurn);
+  if (!choice) return false;
+  // Before its conversation is read, nothing says that the brain replied.
+  return choice.value === "" || !brainTurn || choice.brainTurn === undefined || choice.brainTurn === brainTurn;
+}
+
+const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+const isTarget = (value: unknown): value is string =>
+  typeof value === "string" && /^$|^(?:ticket|requirement):./.test(value);
+/** A choice read back from storage; anything else is none. */
+export function keptChoice(kept: unknown): ComposerChoice | undefined {
+  const { value, brainTurn, label } = (kept ?? {}) as Record<string, unknown>;
+  return isTarget(value) ? { value, brainTurn: text(brainTurn), label: text(label) } : undefined;
+}
+export function keptPassedOver(kept: unknown): PassedOver | undefined {
+  const { value, label, why } = (kept ?? {}) as Record<string, unknown>;
+  return isTarget(value) && (why === "replied" || why === "joined") ? { value, label: text(label), why } : undefined;
 }
 
 const normalize = (text: string) => text.normalize("NFKC").toLowerCase().trim();

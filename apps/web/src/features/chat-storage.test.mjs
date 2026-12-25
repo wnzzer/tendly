@@ -56,6 +56,41 @@ test("typing writes once in a while, and leaving the page writes the rest", t =>
   assert.equal(kept.writes, 2, "and not again");
 });
 
+test("whom a draft is for is kept with it, at once and before its first word", async () => {
+  store();
+  const recipient = { value: "ticket:t1", brainTurn: "a1", label: "Plan › T-1" },
+    before = createChatDraftStore(true).get("addressed");
+  before.recipient = recipient;
+  await Promise.resolve();
+  assert.deepEqual(readKept("draft", "addressed").recipient, recipient);
+  before.text = "for the ticket";
+  before.passedOver = { value: "ticket:t2", label: "T-2", why: "joined" };
+  flushKept();
+  const after = createChatDraftStore(true).get("addressed");
+  assert.deepEqual(
+    [after.text, after.recipient, after.passedOver],
+    ["for the ticket", recipient, { value: "ticket:t2", label: "T-2", why: "joined" }],
+  );
+});
+
+test("a draft kept before it had a recipient still reads, and what is no recipient is none", () => {
+  const kept = store();
+  for (const [id, extra] of [
+    ["old", {}],
+    ["broken", { recipient: { value: 5 }, passedOver: { value: "ticket:t1", why: "?" } }],
+    ["other", { recipient: "ticket:t1", passedOver: null }],
+  ]) {
+    kept.entries.set(
+      `tendly.chat.draft.${id}`,
+      JSON.stringify({ version: 1, value: { text: "old words", attachments: [{ name: "a", path: "/a" }], ...extra } }),
+    );
+    const draft = createChatDraftStore(true).get(id);
+    assert.equal(draft.text, "old words", id);
+    assert.equal(draft.attachments.length, 1, id);
+    assert.deepEqual([draft.recipient, draft.passedOver], [undefined, undefined], id);
+  }
+});
+
 test("a message sent is kept at once, not with the next letter", async () => {
   store();
   const draft = createChatDraftStore(true).get("sent");
