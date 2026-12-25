@@ -516,6 +516,56 @@ async fn branches_rename_and_delete_and_worktrees_are_removed_but_never_the_main
 }
 
 #[tokio::test]
+async fn a_branch_is_deleted_at_a_commit_only_while_no_worktree_uses_it() {
+    let repo = TempRepo::new();
+    fs::write(repo.path.join("a.txt"), "a\n").unwrap();
+    git_stage(&repo.path, &["a.txt".into()]).await.unwrap();
+    git_commit(&repo.path, "first", false).await.unwrap();
+    let tree = git_worktree_add(&repo.path, "side", true).await.unwrap();
+    // The same file on both, so that a rebase stops at it.
+    for (place, text) in [(&repo.path, "main\n"), (&tree, "side\n")] {
+        fs::write(place.join("a.txt"), text).unwrap();
+        git_stage(place, &["a.txt".into()]).await.unwrap();
+        git_commit(place, "second", false).await.unwrap();
+    }
+    let base = valid_rev(&repo.path, "HEAD").await.unwrap();
+    let tip = valid_rev(&repo.path, "side").await.unwrap();
+    let refused = async |why: &str| {
+        let error = git_branch_delete_at(&repo.path, "side", &tip).await;
+        let error = error.expect_err(why);
+        assert_eq!(error.status, 409, "{why}");
+        assert!(error.message.contains("is using it"), "{why}: {error:?}");
+        assert_eq!(valid_rev(&repo.path, "side").await.unwrap(), tip, "{why}");
+    };
+    refused("checked out").await;
+    // In the middle of these HEAD is detached, and goes back to the branch.
+    git_text(&tree, &["bisect", "start"])
+        .await
+        .unwrap()
+        .unwrap();
+    git_switch(&tree, "side", false, None, true).await.unwrap();
+    refused("bisecting").await;
+    git_text(&tree, &["bisect", "reset"])
+        .await
+        .unwrap()
+        .unwrap();
+    let rebase = git_text(&tree, &["rebase", &base]).await.unwrap();
+    assert!(rebase.is_none());
+    assert_eq!(git_branches(&tree).await.unwrap().current, None);
+    refused("rebasing").await;
+    git_text(&tree, &["rebase", "--abort"])
+        .await
+        .unwrap()
+        .unwrap();
+    git_switch(&tree, "side", false, None, true).await.unwrap();
+    git_branch_delete_at(&repo.path, "side", &tip)
+        .await
+        .unwrap();
+    assert!(valid_rev(&repo.path, "refs/heads/side").await.is_err());
+    let _ = fs::remove_dir_all(tree.parent().unwrap());
+}
+
+#[tokio::test]
 async fn discarding_restores_what_is_staged_and_removes_what_git_never_knew() {
     let repo = TempRepo::new();
     fs::write(repo.path.join("kept.txt"), "one\n").unwrap();

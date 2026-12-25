@@ -266,6 +266,95 @@ pub async fn git_branch_delete(root: &Path, branch: &str, force: bool) -> Result
     }
 }
 
+/// Delete a local branch, merged or not, only while it is still at `tip`: Git
+/// compares and deletes in one step, so a commit that lands on it meanwhile,
+/// from here or any other program, keeps it. `git branch -D` cannot be told
+/// what it expects to find, so what else it does is done here: a branch in use
+/// in any worktree is refused, and its configuration goes with it.
+pub(crate) async fn git_branch_delete_at(
+    root: &Path,
+    branch: &str,
+    tip: &str,
+) -> Result<(), IoError> {
+    let root = dunce::canonicalize(root).map_err(IoError::from)?;
+    valid_branch(&root, branch).await?;
+    if branch_in_use(&root, branch).await? {
+        return Err(IoError::new(
+            409,
+            format!("Cannot delete branch '{branch}': a worktree is using it"),
+        ));
+    }
+    crate::worktree_cleanup::reached("deleting branch", &root.to_string_lossy());
+    let full = format!("refs/heads/{branch}");
+    let args = ["update-ref", "--no-deref", "-d", &full, tip].map(str::to_owned);
+    let (_stdout, stderr, success) = run_git(&root, args.into(), GIT_TIMEOUT).await?;
+    if !success {
+        let now = valid_rev(&root, &full).await.ok();
+        return Err(if now.as_deref() == Some(tip) {
+            IoError::new(409, git_error(&stderr))
+        } else {
+            IoError::new(409, "It has new commits.")
+        });
+    }
+    // Most often there is none, which Git calls a failure.
+    let section = format!("branch.{branch}");
+    let _ = git_text(&root, &["config", "--local", "--remove-section", &section]).await;
+    Ok(())
+}
+
+/// Whether any worktree has the branch checked out, or is in the middle of a
+/// rebase or bisect that goes back to it: HEAD is detached then.
+async fn branch_in_use(root: &Path, branch: &str) -> Result<bool, IoError> {
+    let not_git = || IoError::new(400, "Not a Git repository");
+    let listing = git_text(root, &["worktree", "list", "--porcelain"])
+        .await?
+        .ok_or_else(not_git)?;
+    if parse_worktrees(&listing)
+        .iter()
+        .any(|tree| tree.branch.as_deref() == Some(branch))
+    {
+        return Ok(true);
+    }
+    let common = git_text(root, &["rev-parse", "--git-common-dir"])
+        .await?
+        .ok_or_else(not_git)?;
+    // Relative to `root` when Git says it so.
+    let common = root.join(common);
+    let mut dirs = vec![common.clone()];
+    match std::fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => {
+            for entry in entries {
+                dirs.push(entry?.path());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let full = format!("refs/heads/{branch}");
+    for dir in dirs {
+        for (file, name) in [
+            ("rebase-merge/head-name", full.as_str()),
+            ("rebase-merge/update-refs", &full),
+            ("rebase-apply/head-name", &full),
+            ("BISECT_START", branch),
+        ] {
+            match std::fs::read(dir.join(file)) {
+                Ok(text) => {
+                    if String::from_utf8_lossy(&text)
+                        .lines()
+                        .any(|line| line.trim_end() == name)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Remove a worktree of this repository -- its directory, not its branch.
 /// Git refuses one with uncommitted changes unless `force`; the repository's
 /// own checkout can never be removed this way.

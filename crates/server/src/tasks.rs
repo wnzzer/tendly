@@ -761,13 +761,16 @@ async fn forget_empty(state: &AppState, session: &Session) -> Result<()> {
     if checked_out(repo, &task.branch).await?.as_deref() != Some(path) {
         return Err(ApiError::conflict("Its worktree is on another branch now."));
     }
+    let tip = workspace_io::valid_rev(repo, &format!("refs/heads/{}", task.branch)).await?;
     if ahead_behind(&task).await?.0 > 0 {
         return Ok(());
     }
     crate::worktree_cleanup::nothing_inside(state, repo, path).await?;
     crate::worktree_cleanup::remove(state, repo, path, false, Some(&confirm)).await?;
-    // Nothing past the base, checked above; Git would ask for it merged into HEAD.
-    workspace_io::git_branch_delete(repo, &task.branch, true).await?;
+    // Nothing past the base at `tip`, checked above; Git would ask for it merged
+    // into HEAD. Another task may have been merged into it since.
+    let _guard = state.operations.lock().await;
+    workspace_io::git_branch_delete_at(repo, &task.branch, &tip).await?;
     Ok(())
 }
 

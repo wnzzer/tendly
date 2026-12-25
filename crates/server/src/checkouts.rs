@@ -739,8 +739,8 @@ async fn cleanup_branches(
     Json(input): Json<CleanupInput>,
 ) -> Result<Json<CleanupOutcome>> {
     let repo = root(&state, id).await?;
-    // What each branch was at before it was found merged. No lock is held, so
-    // it is compared before anything of it goes.
+    // What each branch was at before it was found merged. No lock is held while
+    // looking, so it is compared before anything of it goes.
     let before = workspace_io::git_branches(&repo).await?.local;
     let found = workspace_io::git_cleanup(&repo).await?;
     let mut names = input.branches;
@@ -771,27 +771,30 @@ async fn cleanup_branches(
             ));
             continue;
         }
-        let tip = before.iter().find(|one| one.name == name);
-        let moved = async || {
-            let now = workspace_io::valid_rev(&repo, &format!("refs/heads/{name}")).await;
-            now.ok().as_deref() != tip.map(|one| one.hash.as_str())
-        };
-        if moved().await {
+        let now = workspace_io::valid_rev(&repo, &format!("refs/heads/{name}")).await;
+        let Some(tip) = before
+            .iter()
+            .find(|one| one.name == name)
+            .map(|one| one.hash.as_str())
+            .filter(|tip| now.is_ok_and(|now| now == *tip))
+        else {
             results.push(skip("It has new commits."));
             continue;
-        }
+        };
         if let Some(path) = &candidate.worktree
             && let Err(error) = remove_merged(&state, id, &repo, path, &name).await
         {
             results.push(skip(&error.message));
             continue;
         }
-        if moved().await {
-            results.push(skip("It has new commits."));
-            continue;
-        }
-        // -D, since Git does not count a squash as merged; the check above did.
-        match workspace_io::git_branch_delete(&repo, &name, true).await {
+        // By force, since Git does not count a squash as merged, but only at the
+        // commit found merged. The lock keeps a session from being moved onto
+        // the branch between the look at the worktrees and the deletion.
+        let deleted = {
+            let _guard = state.operations.lock().await;
+            workspace_io::git_branch_delete_at(&repo, &name, tip).await
+        };
+        match deleted {
             Ok(()) => results.push(CleanupResult {
                 name,
                 removed: true,

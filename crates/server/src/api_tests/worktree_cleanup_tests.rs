@@ -1884,3 +1884,63 @@ async fn a_session_moved_away_during_a_deletion_stays_where_it_went() {
         assert_eq!(bound(stays), None, "{way}");
     }
 }
+
+#[tokio::test]
+async fn a_merged_branch_that_moves_right_before_its_deletion_is_kept() {
+    let rig = Rig::new();
+    let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
+    let clean = async |branch: &str| {
+        let input = json!({ "branches": [branch] });
+        let (code, done) = call(rig.f.app(), "POST", &url, input).await;
+        assert_eq!(code, StatusCode::OK, "{done}");
+        done["results"][0].clone()
+    };
+    git(&rig.repo, &["branch", "topic"]);
+    // Work that is on no branch yet, as a merge makes it before moving its base.
+    git(&rig.repo, &["checkout", "-q", "--detach"]);
+    commit(&rig.repo, "late", "x");
+    let late = output(&rig.repo, &["rev-parse", "HEAD"]);
+    git(&rig.repo, &["checkout", "-q", "main"]);
+    let (repo, to) = (rig.repo.clone(), late.trim().to_owned());
+    let operations = rig.f.state.operations.clone();
+    let (tell, told) = std::sync::mpsc::channel();
+    at(&rig.repo, "deleting branch", move || {
+        tell.send(operations.try_lock().is_err()).unwrap();
+        git(&repo, &["update-ref", "refs/heads/topic", &to]);
+    });
+    let row = clean("topic").await;
+    assert_eq!(told.try_recv(), Ok(true), "the shared lock is held");
+    assert_eq!(row["removed"], false, "{row}");
+    assert_eq!(row["reason"], "It has new commits.");
+    assert_eq!(output(&rig.repo, &["rev-parse", "topic"]), late);
+
+    // Left alone, a merged one goes, and its configuration with it.
+    git(&rig.repo, &["branch", "still.here"]);
+    git(&rig.repo, &["config", "branch.still.here.note", "x"]);
+    git(&rig.repo, &["config", "branch.topic.note", "x"]);
+    let row = clean("still.here").await;
+    assert_eq!(row["removed"], true, "{row}");
+    assert!(!rig.has_branch("still.here"));
+    let config = fs::read_to_string(rig.repo.join(".git/config")).unwrap();
+    assert!(!config.contains("still.here"), "{config}");
+    assert!(config.contains("[branch \"topic\"]"), "{config}");
+    assert!(rig.f.state.operations.try_lock().is_ok());
+}
+
+#[tokio::test]
+async fn a_deleted_sessions_branch_that_moves_right_before_its_deletion_is_kept() {
+    let rig = Rig::new();
+    let made = rig.delivered("target", 1);
+    git(&rig.repo, &["checkout", "-q", "--detach"]);
+    commit(&rig.repo, "late", "x");
+    let late = output(&rig.repo, &["rev-parse", "HEAD"]);
+    git(&rig.repo, &["checkout", "-q", "main"]);
+    let full = format!("refs/heads/{}", made.branch);
+    let (repo, name, to) = (rig.repo.clone(), full.clone(), late.trim().to_owned());
+    at(&rig.repo, "deleting branch", move || {
+        git(&repo, &["update-ref", &name, &to]);
+    });
+    rig.delete_session(&made.session).await;
+    assert!(!made.path.exists());
+    assert_eq!(output(&rig.repo, &["rev-parse", &full]), late);
+}
