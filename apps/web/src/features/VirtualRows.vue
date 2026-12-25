@@ -1,6 +1,6 @@
 <script setup lang="ts" generic="T">
 import { computed, watch } from "vue";
-import { measureElement, useVirtualizer } from "@tanstack/vue-virtual";
+import { measureElement, observeElementOffset, useVirtualizer, type Virtualizer } from "@tanstack/vue-virtual";
 
 /**
  * A conversation as a window onto its rows, like OpenClaw's: only those near
@@ -32,6 +32,9 @@ const emit = defineEmits<{
   range: [];
 }>();
 
+/** Tells the virtualizer where the view is, as a scroll does. */
+type Tell = (offset: number, scrolling: boolean) => void;
+let tellOffset: Tell | undefined;
 const virtualizer = useVirtualizer(
   computed(() => ({
     count: props.rows.length,
@@ -53,6 +56,10 @@ const virtualizer = useVirtualizer(
     // been measured (and when rendered on the server) the window is the last ones.
     initialRect: { width: 0, height: 1200 },
     initialOffset: Number.MAX_SAFE_INTEGER,
+    observeElementOffset: (instance: Virtualizer<HTMLElement, Element>, tell: Tell) => {
+      tellOffset = tell;
+      return observeElementOffset(instance, tell);
+    },
   })),
 );
 
@@ -104,6 +111,20 @@ watch(
 watch(
   () => visible.value.map(row => row.key).join("\n"),
   () => emit("range"),
+);
+
+// It only learns where the view is from a scroll, and a conversation that fits
+// has none: still taken to be at its end, its first rows would be left out.
+watch(
+  () => [props.scrollElement, props.scrollMargin, props.rows.length, virtualizer.value.getTotalSize()],
+  () => {
+    const el = props.scrollElement,
+      { scrollOffset, isScrolling } = virtualizer.value;
+    if (!el || isScrolling || scrollOffset === null) return;
+    const end = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (scrollOffset > end) tellOffset?.(end, false);
+  },
+  { flush: "post", immediate: true },
 );
 
 defineExpose({ virtualizer });

@@ -2,11 +2,11 @@
 // a trackpad's single pixels, PageUp, the scrollbar, a finger), the view stops
 // following at once and stays where they left it while the reply grows; back
 // at the bottom, by hand or by the button, it follows again. In a plain
-// conversation and in the super agent's.
+// conversation and in the super agent's. One that fits is shown whole.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, afterEach, before, test } from 'node:test';
-import { openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
+import { openBrowser, paneFor, sendMessage, setLayout, startGateway, until } from './harness.mjs';
 
 let gateway, browser, workspace, profile;
 const started = [];
@@ -156,4 +156,22 @@ test('earlier history read in while a reply streams leaves the view where it was
   assert.ok(now && Math.abs(now.at - before[0].at) <= 30, `${JSON.stringify(before[0])} is now at ${now?.at}`);
   assert.equal((await look(timeline)).follows, false);
   assert.deepEqual(browser.errors, []);
+});
+
+test('a conversation that fits on the screen shows its first message, though nothing ever scrolls', async () => {
+  const session = await newSession();
+  await setLayout(browser.api, paneFor('chat', session));
+  const page = await browser.newPage();
+  await page.setViewportSize({ width: 1400, height: 1800 });
+  await page.goto(gateway.base);
+  const asked = page.locator('[data-pane-id="chat"] article.chat-message.user');
+  const failures = page.locator('[data-pane-id="chat"] .chat-timeline .chat-failure');
+  for (let turn = 1; turn <= 6; turn++) {
+    await sendMessage(page, 'chat', 'fail-401');
+    await failures.nth(turn - 1).waitFor({ timeout: 8000 });
+    assert.equal(await asked.count(), turn, `every message, after turn ${turn}`);
+  }
+  await page.reload();
+  await failures.nth(5).waitFor({ timeout: 8000 });
+  assert.equal(await asked.count(), 6, 'and after a reload');
 });
