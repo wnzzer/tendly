@@ -133,7 +133,7 @@ pub(crate) fn session_row(r: &rusqlite::Row<'_>) -> Result<Session> {
         id: parse_uuid(r.get(0)?)?,
         workspace_id: parse_uuid(r.get(1)?)?,
         provider: parse_provider(r.get(2)?)?,
-        title: r.get(3)?,
+        title: conversations::shown_title(r.get(3)?, &r.get::<_, String>(25)?),
         status,
         created_at: parse_time(r.get(5)?)?,
         updated_at: parse_time(r.get(6)?)?,

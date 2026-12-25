@@ -1507,6 +1507,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Unassigned workspace": "未绑定工作区",
   "Fixed to this pane": "固定于此窗格",
   "Pane source unavailable": "窗格来源不可用",
+  "Could not open the session: it is not on this machine. It may have been deleted.":
+    "没能打开会话：这台机器上没有它，可能已删除。",
   "This pane cannot resolve its original workspace or session. It will not use another workspace automatically.":
     "无法找到此窗格原来的工作区或会话，不会自动改用其他工作区。",
   "Choose a workspace source": "选择工作区来源",

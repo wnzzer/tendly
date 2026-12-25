@@ -75,6 +75,7 @@ import type { PaletteItem } from "./features/CommandPalette.vue";
 import { setThemePreference } from "./features/theme";
 import { isSessionArchived } from "./features/session-list";
 import { attentionTitle, desktopNotifications, notifyDesktop, trackSessions, waitingIds } from "./features/attention";
+import { showToast } from "./features/toasts";
 import { useMobile } from "./features/mobile";
 import { useI18n } from "./i18n";
 import {
@@ -671,10 +672,16 @@ watch([knownBrains, canvasRevision, canvasReady], () => {
   const root = withoutBrainTabs(layout.value.root, isBrain);
   if (root !== layout.value.root) layout.value = { ...layout.value, root };
 });
+/** What is known of a session, put in the list: in its own place when it is there, so opening one moves no row; first when it is new. */
+function listSession(session: Session) {
+  sessions.value = sessions.value.some(item => item.id === session.id)
+    ? sessions.value.map(item => (item.id === session.id ? session : item))
+    : [session, ...sessions.value];
+}
 function openSession(session: Session) {
   // The brain is the super agent's conversation: it opens in that pane, never as a plain chat.
   if (isBrain(session.id)) {
-    sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)];
+    listSession(session);
     openOrchestrator(session.id);
     return;
   }
@@ -692,7 +699,7 @@ function openSession(session: Session) {
       });
     return;
   }
-  sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)];
+  listSession(session);
   // Opening a session from a page lands on the canvas, where it opens.
   if (route.name !== "canvas") void router.push({ name: "canvas" });
   // Opening a session selects its bound view. A legacy PTY shown in the
@@ -1680,25 +1687,51 @@ watch(
   { immediate: true },
 );
 /**
- * A link to one session (/session/:id) opens it on the canvas once sessions
- * have loaded, and the address goes back to the canvas's.
+ * A link to one session (/session/:id) opens it on the canvas, and the address
+ * goes back to the canvas's. It waits for the canvas itself, not only its
+ * layout: before then there is nothing to open a tab in.
  */
-watch(
-  [() => route.name, () => route.params.id, () => sessions.value.length, canvasReady],
-  () => {
-    if (route.name !== "session" || !canvasReady.value) return;
-    const session = sessions.value.find(item => item.id === route.params.id);
-    if (!session) return;
+let linkOpening: string | undefined;
+async function openLink() {
+  const id = String(route.params.id ?? "");
+  if (route.name !== "session" || linkOpening === id) return;
+  // While the page loads, a layout being put in place is not saved, and the tab would not be either.
+  if (!signedIn.value || loading.value || refreshingResources.value) return;
+  // Without a workspace there is never a canvas, nor a session: that is said rather than waited out.
+  if (!canvas.value && (workspaces.value.length || !apiOnline.value)) return;
+  const here = () => route.name === "session" && route.params.id === id;
+  linkOpening = id;
+  try {
+    let session = sessions.value.find(item => item.id === id);
+    if (!session) {
+      // It may be newer than the list; what the server lists now settles it.
+      session = (await request<Session[]>("/sessions")).find(item => item.id === id);
+      if (!here()) return;
+    }
     const { orchestrator, requirement, ticket } = route.query;
-    void router.replace({ name: "canvas" });
-    if (orchestrator === "1")
-      openOrchestrator(
+    // The address first: opening goes to the canvas too, and would leave the link behind the back button.
+    await router.replace({ name: "canvas" });
+    if (!session)
+      showToast(t("Could not open the session: it is not on this machine. It may have been deleted."), {
+        tone: "error",
+        action: { label: t("All sessions"), run: () => openPage("sessions") },
+      });
+    else if (orchestrator === "1")
+      await openOrchestrator(
         session.id,
         typeof requirement === "string" ? requirement : undefined,
         typeof ticket === "string" ? ticket : undefined,
       );
     else openSession(session);
-  },
+  } catch (cause) {
+    report(cause);
+  } finally {
+    if (linkOpening === id) linkOpening = undefined;
+  }
+}
+watch(
+  [() => route.name, () => route.params.id, sessions, canvas, signedIn, loading, refreshingResources],
+  () => void openLink(),
   { immediate: true },
 );
 /** Reached from a phone, the sign-in dialog says where the token is (link-sign-in.ts). */
