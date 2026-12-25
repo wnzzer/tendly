@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { STATE_LABEL, drawsMark, sessionBadge, sessionState } from "./session-badge.ts";
+import { STATE_LABEL, drawsMark, sessionBadge, sessionState, unmarkedLabel } from "./session-badge.ts";
 
 const chat = (status, activity, changes = {}) => ({
   provider: "claude_code",
@@ -62,6 +62,15 @@ test("a reviewer uses the review mark while it reads, and says stopped and aslee
   assert.equal(sessionBadge(chat("stopped", "stopped"), "reviewer").labelKey, "stopped");
   assert.equal(sessionBadge(chat("stopped", "stopped", { stop_reason: "Idle" }), "reviewer").labelKey, "Asleep");
   assert.equal(kind(chat("stopped", "stopped"), "worker"), undefined);
+});
+
+test("a session without a mark is told apart by its word, and one with a mark has no second", () => {
+  assert.equal(unmarkedLabel(chat("running", "idle")), "Idle");
+  assert.equal(unmarkedLabel(chat("stopped", "stopped")), "stopped");
+  assert.equal(unmarkedLabel(chat("running", undefined, { provider: "terminal" })), "Terminal open");
+  for (const session of [chat("running", "working"), chat("waiting", "working"), chat("failed", "stopped")])
+    assert.equal(unmarkedLabel(session), undefined);
+  assert.equal(unmarkedLabel(chat("stopped", "stopped"), "reviewer"), undefined);
 });
 
 test("every state has a word, and a ticket's idle worker is as unmarked as its session", () => {

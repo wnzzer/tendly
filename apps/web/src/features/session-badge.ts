@@ -111,5 +111,14 @@ export function sessionBadge(
   }
 }
 
+/**
+ * The word for a session that wears no mark, a text key. Idle, stopped and an
+ * open terminal look alike without one, so a list with room for it says which
+ * (`SessionBadge` with `worded`); where there is none, the icon of a stopped
+ * session steps back and the name or tooltip has the word.
+ */
+export const unmarkedLabel = (...of: Parameters<typeof sessionBadge>): string | undefined =>
+  sessionBadge(...of) ? undefined : STATE_LABEL[sessionState(of[0])];
+
 /** A ticket row's worker between turns is a session with nothing under way: no mark either, only the tooltip's word. */
 export const drawsMark = (kind: StatusKind): boolean => kind !== "idle";

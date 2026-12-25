@@ -5,7 +5,9 @@
 // stay apart as two machines' would; each says where the other reaches it.
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openBrowser, seed, startGateway, until } from './harness.mjs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createSession, openBrowser, seed, startGateway, until } from './harness.mjs';
 
 let here, there, mine, theirs, remote;
 before(async () => {
@@ -344,3 +346,121 @@ async function peerId() {
   const { peers } = await mine.api('/peers');
   return peers.find(peer => peer.name === 'box-there').id;
 }
+
+/** Holds the next answer to `method` at `path`: the server has given it, the page has not heard it. */
+async function hold(page, path, method = 'GET') {
+  let release, arrived, taken = false;
+  const wait = new Promise(done => { release = done; }), ready = new Promise(done => { arrived = done; });
+  await page.route(url => path.test(url.pathname), async route => {
+    if (taken || route.request().method() !== method) return route.fallback();
+    taken = true;
+    const response = await route.fetch();
+    arrived();
+    await wait;
+    await route.fulfill({ response });
+  });
+  return { ready, async release() { release(); await page.waitForTimeout(500); } };
+}
+
+test('a list read before a grant changed never puts the old grant back, whoever asked for it', async () => {
+  const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+  await mine.api('/peers', { address: link, grant: 'view' });
+  const page = await mine.newPage();
+  await page.clock.install();
+  await page.goto(here.base + '/settings/machines');
+  const peer = row(page, 'box-there'), grant = peer.locator('.machine-grants select');
+  await peer.waitFor();
+  const stored = async () => (await mine.api('/peers')).peers[0].grant;
+  // The server takes the change and its answer is lost on the way.
+  let lose = false;
+  await page.route(/\/api\/peers\/[^/]+$/, async route => {
+    if (!lose || route.request().method() !== 'PUT') return route.fallback();
+    await route.fetch();
+    await route.abort('connectionreset');
+  });
+  const asks = {
+    'the refresh button': () => page.locator('.machine-refresh').click(),
+    'the 30 s refresh': () => page.clock.fastForward(31000),
+  };
+  for (const [who, ask] of Object.entries(asks)) for (const lost of [true, false]) {
+    const what = `${who}, ${lost ? 'answer lost' : 'answered'}`;
+    lose = false;
+    if (await grant.inputValue() !== 'view') {
+      await grant.selectOption('view');
+      await until(() => grant.isEnabled(), 8000, 'the grant to be back');
+    }
+    const old = await hold(page, /\/api\/peers$/);
+    await ask(); await old.ready;
+    lose = lost;
+    await grant.selectOption('control');
+    await until(() => grant.isEnabled(), 8000, 'the change to end');
+    assert.equal(await stored(), 'control', what);
+    await until(async () => await grant.inputValue() === 'control', 5000, `${what}: the new grant`);
+    await old.release();
+    assert.equal(await grant.inputValue(), 'control', `${what}: the old list came last`);
+    assert.equal(await peer.locator('.explained-error').count(), lost ? 1 : 0, what);
+  }
+  const { peers: [{ id }] } = await mine.api('/peers');
+  await mine.api(`/peers/${id}`, undefined, 'DELETE');
+  await page.close();
+});
+
+test('checking one machine again is not lost to a change of another, and a closed session list stays closed', async () => {
+  const page = await mine.newPage();
+  const peers = ['one', 'two'].map(id => ({ id, name: `box-${id}`, url: `http://${id}.invalid`, grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z', online: true }));
+  let recheck, sessions, holding = false;
+  await page.route(/\/api\/peers$/, async route => {
+    const json = structuredClone({ name: 'mac-here', peers });
+    if (holding) { holding = false; await new Promise(done => { recheck = done; }); }
+    await route.fulfill({ json });
+  });
+  await page.route(/\/api\/peers\/(one|two)$/, async route => {
+    const peer = peers.find(({ id }) => route.request().url().endsWith(id));
+    peer.grant = route.request().postDataJSON().grant;
+    if (peer.id === 'two') return route.fulfill({ json: peer });
+    holding = true;
+    await route.abort('connectionreset');
+  });
+  await page.route(/\/api\/peers\/one\/sessions$/, async route => {
+    await new Promise(done => { sessions = done; });
+    await route.fulfill({ json: { workspaces: [], sessions: [] } });
+  });
+  await page.goto(here.base + '/settings/machines');
+  const grant = id => row(page, `box-${id}`).locator('.machine-grants select');
+  await grant('one').selectOption('control');
+  await until(() => !!recheck, 5000, 'the check after the lost answer');
+  await grant('two').selectOption('spawn');
+  await until(() => grant('two').isEnabled(), 5000, 'the other change');
+  recheck();
+  await until(() => grant('one').isEnabled(), 5000, 'the check to end');
+  assert.deepEqual([await grant('one').inputValue(), await grant('two').inputValue()], ['control', 'spawn']);
+
+  const toggle = row(page, 'box-one').getByRole('button', { name: '会话' });
+  await toggle.click();
+  await until(() => !!sessions, 5000, 'the sessions to be asked for');
+  await toggle.click();
+  sessions();
+  await page.waitForTimeout(400);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  await page.close();
+});
+
+test('a session that failed on the other machine says so, as one here does', async () => {
+  const failed = await createSession(theirs.api, remote.workspace.id, { provider: 'codex', title: 'broken there', interaction_mode: 'structured' });
+  await theirs.api(`/sessions/${failed.id}`, { title: 'broken there' }, 'PATCH');
+  const db = new DatabaseSync(join(there.home, 'state', 'tendly.db'));
+  db.exec('PRAGMA busy_timeout = 5000');
+  db.prepare("UPDATE sessions SET status = 'failed', error = 'Native chat failed to initialize' WHERE id = ?").run(failed.id);
+  db.close();
+  const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+  await mine.api('/peers', { address: link, grant: 'view' });
+  const page = await machinesPage(mine, here);
+  await row(page, 'box-there').getByRole('button', { name: '会话' }).click();
+  const line = page.locator('.machine-workspace li', { hasText: 'broken there' });
+  await line.waitFor();
+  assert.match(await line.locator('small').innerText(), /^失败 · /);
+  assert.equal(await line.locator('.machine-activity.failed').count(), 1);
+  const { peers: [{ id }] } = await mine.api('/peers');
+  await mine.api(`/peers/${id}`, undefined, 'DELETE');
+  await page.close();
+});

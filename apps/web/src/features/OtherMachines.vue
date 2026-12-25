@@ -4,7 +4,7 @@ import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { errorMessage } from "./api";
 import { backendCapabilities } from "./backend-capabilities";
-import { allPeerSessions, sidebarMachine, type MachineRow, type MachineSessions } from "./peers";
+import { REMOTE_STATE_LABELS, allPeerSessions, sidebarMachine, type MachineRow, type MachineSessions } from "./peers";
 import type { ProviderKind } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 
@@ -89,14 +89,6 @@ const shown = computed(() =>
     .filter(({ view }) => !view.hidden),
 );
 
-const STATE_LABELS = {
-  waiting: "Waiting for you",
-  working: "Working",
-  idle: "Idle",
-  open: "Terminal open",
-  stopped: "Stopped",
-} as const;
-
 /** A tab here, like one of this machine's sessions. What it holds is fetched then, not before. */
 function open(machine: MachineSessions, row: MachineRow) {
   if (machine.granted === "control") emit("openSession", { id: machine.id, name: machine.name }, row);
@@ -152,11 +144,11 @@ function open(machine: MachineSessions, row: MachineRow) {
           <button
             :class="['other-machine-session', { viewonly: machine.granted !== 'control' }]"
             :data-state="row.state"
-            :title="`${row.title}${row.workspace ? ` · ${row.workspace}` : ''}\n${machine.granted === 'control' ? t('Open here') : t('It lets this machine see its sessions only')}`"
+            :title="`${row.title}${row.workspace ? ` · ${row.workspace}` : ''} · ${t(REMOTE_STATE_LABELS[row.state])}\n${machine.granted === 'control' ? t('Open here') : t('It lets this machine see its sessions only')}`"
             :aria-disabled="machine.granted !== 'control'"
             @click="open(machine, row)"
           >
-            <i :class="['other-machine-state', row.state]" :aria-label="t(STATE_LABELS[row.state])" />
+            <i :class="['other-machine-state', row.state]" role="img" :aria-label="t(REMOTE_STATE_LABELS[row.state])" />
             <ProviderIcon :provider="row.provider as ProviderKind" :size="13" />
             <span class="other-machine-title">{{ row.title }}</span>
             <Icon v-if="machine.granted === 'control'" name="arrow" :size="11" class="other-machine-open" />
@@ -347,6 +339,9 @@ function open(machine: MachineSessions, row: MachineRow) {
 }
 .other-machine-state.waiting {
   background: var(--warn);
+}
+.other-machine-state.failed {
+  background: var(--danger);
 }
 .other-machine-note {
   padding: 5px 8px;

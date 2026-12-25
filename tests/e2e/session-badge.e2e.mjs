@@ -85,6 +85,9 @@ const moving = page => page.evaluate(() => document.getAnimations()
   .filter(animation => animation.playState === 'running' && animation.effect.getTiming().iterations === Infinity)
   .map(animation => animation.effect.target.closest('[data-sidebar-session-id]')?.dataset.sidebarSessionId).filter(Boolean));
 
+/** Whether the client's icon is drawn faint, as a stopped session's is. */
+const stepsBack = place => place.locator('.tab-icon > svg').first().evaluate(icon => Number(getComputedStyle(icon).opacity) < 0.6);
+
 async function open(options = {}, path = '/') {
   const context = await browser.browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 1000 }, ...options, storageState: await browser.context.storageState() });
   const page = await context.newPage();
@@ -120,7 +123,7 @@ test('every state is told apart, and fifteen finished sessions are quiet', async
   assert.deepEqual(browser.errors, []);
 });
 
-test('All sessions, the tabs, the ticket row and the phone say what the sidebar says', async () => {
+test('All sessions, the tabs and the ticket row say what the sidebar says', async () => {
   const wanted = { ...STATES(), done: 'none' }, sessions = { ...named, done: done[0] };
   const all = await open({}, '/sessions');
   const words = { working: '工作中', waiting: '等你处理', failed: '失败', stopped: '已停止', terminal: '终端开着', done: '空闲' };
@@ -140,13 +143,12 @@ test('All sessions, the tabs, the ticket row and the phone say what the sidebar 
     const tab = page.locator(`[data-pane-tab-id="${state}"]`).first();
     await tab.waitFor();
     assert.equal(await markIn(tab), wanted[state], `tab: ${state}`);
+    // A tab has no room for the word: its icon steps back as in the sidebar, and its name says it.
+    assert.equal(await stepsBack(tab), state === 'stopped', `tab: ${state}`);
+    assert.ok((await tab.getAttribute('aria-label')).endsWith(` · ${words[state]}`), `tab: ${state}`);
+    assert.match(await tab.getAttribute('title'), new RegExp(words[state]), `tab: ${state}`);
     await page.context().close();
   }
-
-  await setLayout(api, paneFor('one', named.working));
-  const phone = await open(PHONE);
-  for (const [state, session] of Object.entries(sessions)) assert.equal(await mark(phone, session), wanted[state], `phone: ${state}`);
-  await phone.context().close();
 
   // The same worker, in its ticket's row: between turns, then at work. A
   // ticket has troubles of its own to show (a worker that said nothing is
@@ -165,6 +167,39 @@ test('All sessions, the tabs, the ticket row and the phone say what the sidebar 
   await api(`/sessions/${ticketSession}/conversation/interrupt`, {});
   await until(async () => await markIn(ticket) !== 'running*', 15000, 'the ticket to stop saying it is at work');
   await page.context().close();
+});
+
+test("the phone's open views tell the states apart, by more than colour, and to a screen reader", async () => {
+  const wanted = { ...STATES(), done: 'none' }, sessions = { ...named, done: done[0] };
+  // What stands at the end of a row: a mark of its own shape, or the word.
+  const shown = { working: '', waiting: '', failed: '', stopped: '已停止', terminal: '终端开着', done: '空闲' };
+  const said = { ...shown, working: '工作中', waiting: '等你处理', failed: '失败' };
+  await setLayout(api, { type: 'stack', kind: 'stack', id: 's', panes: Object.entries(sessions).map(([state, session]) => paneFor(state, session)).concat({ type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } }), activePaneId: 'working' });
+  for (const colorScheme of ['light', 'dark']) {
+    const phone = await open({ ...PHONE, colorScheme });
+    for (const [state, session] of Object.entries(sessions)) assert.equal(await mark(phone, session), wanted[state], `phone sidebar: ${state}`);
+    await phone.goto(gateway.base);
+    await phone.locator('.mobile-title').tap();
+    const items = phone.locator('.switcher-item');
+    await items.nth(Object.keys(sessions).length).waitFor();
+    await phone.waitForTimeout(400);
+    if (SHOTS) await phone.screenshot({ path: join(SHOTS, `open-views-phone-${colorScheme}.png`) });
+    for (const [state, session] of Object.entries(sessions)) {
+      const item = items.filter({ has: phone.locator('strong', { hasText: new RegExp(`^${session.title}$`) }) }), button = item.locator('.sheet-row');
+      assert.equal(await markIn(item), wanted[state], `open views: ${state}`);
+      assert.equal(await stepsBack(item), state === 'stopped', `open views: ${state}`);
+      const word = item.locator('.session-state-word');
+      assert.equal(await word.count() ? await word.innerText() : '', shown[state], `open views: ${state}`);
+      const [, name] = (await button.ariaSnapshot()).match(/^- button "(.*?)"/);
+      assert.ok(name.replace(session.title, '').includes(said[state]), `open views: ${state} is read as ${name}`);
+      const box = await button.evaluate(row => { const end = row.lastElementChild.getBoundingClientRect(), all = row.getBoundingClientRect(); return end.width > 0 && end.right <= all.right && row.scrollWidth <= row.clientWidth; });
+      assert.ok(box, `open views: ${state} fits its row`);
+    }
+    // The super agent's view says how its own session stands.
+    assert.equal(await items.last().locator('.session-state-word').innerText(), '空闲', 'open views: super agent');
+    await phone.context().close();
+  }
+  assert.deepEqual(browser.errors, []);
 });
 
 test('the mark follows a turn as it happens, without waiting for the list to be read again', async () => {

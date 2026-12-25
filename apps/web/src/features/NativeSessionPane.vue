@@ -209,8 +209,10 @@ function reconnect() {
         :key="s.id"
         @click="emit('select', s)"
       >
-        <ProviderIcon :provider="s.provider" :size="15" /><span>{{ s.title }}</span
-        ><SessionBadge inline :session="s" />
+        <ProviderIcon :class="{ off: s.status === 'stopped' }" :provider="s.provider" :size="15" /><span>{{
+          s.title
+        }}</span
+        ><SessionBadge inline worded :session="s" />
       </button>
     </div>
   </section>

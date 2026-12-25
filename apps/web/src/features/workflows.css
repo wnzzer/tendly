@@ -1116,6 +1116,10 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* Stopped, as in the sidebar. */
+.session-choices > button > .off {
+  opacity: 0.45;
+}
 .session-choices > button:hover {
   background: var(--violet-soft);
 }

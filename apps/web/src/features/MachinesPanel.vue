@@ -28,6 +28,8 @@ import {
   peerSessions,
   readPeers,
   regrantPeer,
+  REMOTE_STATE_LABELS,
+  remoteState,
   removePeer,
   type Discovered,
   type Grant,
@@ -286,16 +288,31 @@ const confirmRemove = ref<string>(),
 
 let timer: ReturnType<typeof setTimeout> | undefined,
   disposed = false,
-  /** Counts removals and saved grants: a list read before one does not have it yet. */
-  changes = 0;
-async function load(quiet = false) {
+  /**
+   * Lists asked for, in order; the newest one shown; and the last asked for
+   * before something was changed here. One from before either may say what no
+   * longer holds, however late it comes.
+   */
+  asks = 0,
+  shown = 0,
+  outdated = 0;
+/** Something is being changed, or was: the lists on their way do not have it. */
+const changed = () => {
+  outdated = asks;
+};
+async function load(quiet = false): Promise<void> {
+  const turn = ++asks;
   if (!quiet) loading.value = true;
   try {
-    const before = changes,
-      next = await readPeers();
-    name.value = next.name;
-    // The change that finished meanwhile has put the list right itself.
-    if (before === changes) peers.value = next.peers;
+    const next = await readPeers();
+    if (turn > shown && turn > outdated) {
+      shown = turn;
+      name.value = next.name;
+      peers.value = next.peers;
+    } else if (turn === asks && !disposed) {
+      // Nothing newer is on its way, and what this was asked for is still not known.
+      return await load(quiet);
+    }
     if (!quiet) error.value = "";
   } catch (cause) {
     if (!quiet) error.value = errorMessage(cause);
@@ -309,7 +326,8 @@ onMounted(() => {
   void load();
   void readTailnet().then(
     status => {
-      tailnet.value = status;
+      // Turned on meanwhile: that answer is the newer one.
+      tailnet.value ??= status;
     },
     () => {},
   );
@@ -367,14 +385,16 @@ const grantProblems = ref(new Map<string, Explained>());
 async function regrant(peer: Peer, control: HTMLSelectElement) {
   busy.value.add(peer.id);
   grantProblems.value.delete(peer.id);
+  changed();
   try {
     const saved = await regrantPeer(peer.id, control.value as Grant);
-    changes++;
+    changed();
     // The list may have been read again meanwhile, and `peer` be of the one before.
     Object.assign(peers.value?.find(other => other.id === peer.id) ?? peer, saved);
   } catch (cause) {
     grantProblems.value.set(peer.id, explainError(t("change what {name} may do here", { name: peer.name }), cause));
     // What it may do now is the server's to say: an answer that was lost may have been a yes.
+    changed();
     await load(true);
   } finally {
     busy.value.delete(peer.id);
@@ -397,7 +417,7 @@ async function remove(peer: Peer) {
   removeProblems.value.delete(peer.id);
   try {
     await removePeer(peer.id);
-    changes++;
+    changed();
     delete open.value[peer.id];
     peers.value = peers.value?.filter(other => other.id !== peer.id);
     showToast(t("Removed {name}", { name: peer.name }));
@@ -410,17 +430,19 @@ async function remove(peer: Peer) {
     removing.value.delete(peer.id);
   }
 }
+let opened = 0;
+const openedAt = new Map<string, number>();
 async function toggleSessions(peer: Peer) {
   if (open.value[peer.id]) {
     delete open.value[peer.id];
     return;
   }
   open.value[peer.id] = "loading";
-  try {
-    open.value[peer.id] = await peerSessions(peer.id);
-  } catch (cause) {
-    open.value[peer.id] = { error: errorMessage(cause) };
-  }
+  const turn = ++opened;
+  openedAt.set(peer.id, turn);
+  const answer = await peerSessions(peer.id).catch((cause: unknown) => ({ error: errorMessage(cause) }));
+  // Closed meanwhile, or closed and opened again: this answer is no longer waited for.
+  if (open.value[peer.id] && openedAt.get(peer.id) === turn) open.value[peer.id] = answer;
 }
 /**
  * The other machine's own window, signed in by a ticket good once. The tab is
@@ -439,16 +461,28 @@ async function openWindow(peer: Peer, sessionId?: string) {
     error.value = errorMessage(cause);
   }
 }
-async function find() {
+let finds = 0,
+  lastFind: Promise<void> | undefined;
+/** Machines paired from the list, and the look that was the last one out then: up to it they are not said to be. */
+const pairedSince = new Map<string, number>();
+/** Of several looks the last one asked for counts, and whoever waits for an earlier one waits for it. */
+const find = (): Promise<void> => (lastFind = look(++finds));
+async function look(turn: number): Promise<void> {
   finding.value = true;
   findError.value = undefined;
+  let machines: Discovered[] | undefined, problem: Explained | undefined;
   try {
-    found.value = (await discoverPeers()).filter(machine => machine.tendly);
+    machines = (await discoverPeers()).filter(machine => machine.tendly);
   } catch (cause) {
-    findError.value = explainError(t("look for machines on your tailnet"), cause, { reads: true });
-  } finally {
-    finding.value = false;
+    problem = explainError(t("look for machines on your tailnet"), cause, { reads: true });
   }
+  if (turn !== finds) return lastFind;
+  if (machines) {
+    for (const machine of machines) if (turn <= (pairedSince.get(machine.url) ?? 0)) machine.paired = true;
+    found.value = machines;
+  }
+  findError.value = problem;
+  finding.value = false;
 }
 /**
  * Remote access on, and live: the other machine pairs back through it. Turning
@@ -479,7 +513,9 @@ async function pairWith(machine: Discovered) {
       return;
     }
     await requestPairing({ address: machine.url, grant: here.value, asked: there.value });
-    machine.paired = true;
+    pairedSince.set(machine.url, finds);
+    // The list may have been looked up again meanwhile, and `machine` be of the one before.
+    (found.value?.find(other => other.url === machine.url) ?? machine).paired = true;
     await load(true);
   } catch (cause) {
     pairErrors.value[machine.url] = errorMessage(cause);
@@ -617,10 +653,10 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                   <span class="machine-workspace-name"><Icon name="folder" :size="13" />{{ workspace.name }}</span>
                   <ul>
                     <li v-for="session in sessionsOf(open[peer.id] as RemoteSessions, workspace.id)" :key="session.id">
-                      <span :class="['machine-activity', session.activity]" :title="session.activity" />
+                      <i :class="['machine-activity', remoteState(session)]" aria-hidden="true" />
                       <span class="machine-session-title">{{ session.title }}</span>
                       <small
-                        >{{ providerLabel(session.provider)
+                        >{{ t(REMOTE_STATE_LABELS[remoteState(session)]) }} · {{ providerLabel(session.provider)
                         }}<template v-if="session.branch"> · {{ session.branch }}</template></small
                       >
                       <button
@@ -1128,15 +1164,18 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   flex-shrink: 0;
   background: var(--line-strong);
 }
-.machine-activity.working,
-.machine-activity.running {
+.machine-activity.working {
   background: var(--accent);
 }
-.machine-activity.idle {
-  background: var(--teal);
+/* As for the sessions here: nothing under way, no mark. */
+.machine-activity:is(.idle, .open) {
+  background: none;
 }
-.machine-activity.waiting_for_approval {
+.machine-activity.waiting {
   background: var(--warn);
+}
+.machine-activity.failed {
+  background: var(--danger);
 }
 /* Laid out by its own width: beside the section list it can be as narrow as on a phone. */
 .machine-add {

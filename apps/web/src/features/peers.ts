@@ -125,14 +125,24 @@ export const allPeerSessions = () => request<{ machines: MachineSessions[] }>("/
  * How a session there is doing, by the rule for the ones here (session-badge.ts):
  * a chat session says so itself, a terminal says only that it is open.
  */
-export type RemoteState = "waiting" | "working" | "idle" | "open" | "stopped";
+export type RemoteState = "waiting" | "working" | "idle" | "open" | "failed" | "stopped";
 export function remoteState(session: RemoteSession): RemoteState {
+  if (session.status === "stopped" || session.status === "failed") return session.status;
   if (session.activity === "waiting_for_approval" || session.status === "waiting") return "waiting";
   if (session.activity === "working" || session.activity === "starting") return "working";
   if (session.status === "starting") return "working";
   if (session.status === "running" && session.provider === "terminal") return "open";
   return session.activity === "idle" || session.status === "running" ? "idle" : "stopped";
 }
+/** The word for each, a text key. */
+export const REMOTE_STATE_LABELS: Record<RemoteState, string> = {
+  waiting: "Needs you",
+  working: "At work",
+  idle: "Idle",
+  open: "Terminal open",
+  failed: "failed",
+  stopped: "stopped",
+};
 export interface MachineRow extends RemoteSession {
   workspace: string;
   state: RemoteState;
@@ -154,7 +164,7 @@ export function sidebarMachine(machine: MachineSessions, query = "", limit = 8) 
       : all.filter(
           row => row.title.toLocaleLowerCase().includes(needle) || row.workspace.toLocaleLowerCase().includes(needle),
         );
-  const rank: Record<RemoteState, number> = { waiting: 0, working: 1, idle: 2, open: 2, stopped: 2 };
+  const rank: Record<RemoteState, number> = { waiting: 0, working: 1, idle: 2, open: 2, failed: 2, stopped: 2 };
   const ordered = matches
     .map((row, index) => ({ row, index }))
     .sort((a, b) => rank[a.row.state] - rank[b.row.state] || a.index - b.index)
