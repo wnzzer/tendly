@@ -1,17 +1,28 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { CHORDS, formatChord, isRemove, matches } from "./shortcuts";
-import type { GitCommitDetail, GitDiff, GitFile } from "@tendly/protocol";
+import type { GitCommitDetail, GitDiff, GitFile, GitStatus } from "@tendly/protocol";
 import { errorMessage } from "./api";
-import { gitGet, gitPost, useGit } from "./git-context";
-import { hunkPatch, isChangedFile, isConflictedFile, isStagedFile, pathsForGitFiles } from "./git-model";
+import { gitGet, gitPost, useGit, type GitRunning } from "./git-context";
+import {
+  hunkPatch,
+  isChangedFile,
+  isConflictedFile,
+  isStagedFile,
+  pathsForGitFiles,
+  stillToDiscard,
+} from "./git-model";
 import { gitViewState } from "./git-view-state";
+import ActionButton from "./ActionButton.vue";
 import GitDiffLines from "./GitDiffLines.vue";
+import GitDiscardConfirm from "./GitDiscardConfirm.vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
+import Spinner from "./Spinner.vue";
 import GitMenu from "./GitMenu.vue";
 import { isMenuKey, menuEntries, openAt, type GitMenuSpec } from "./git-menu";
 import { useMobile } from "./mobile";
+import { showToast } from "./toasts";
 import { useI18n } from "../i18n";
 
 /**
@@ -21,9 +32,12 @@ import { useI18n } from "../i18n";
  */
 const { t } = useI18n();
 const git = useGit();
-const emit = defineEmits<{ stash: [paths?: string[]] }>();
+const emit = defineEmits<{ stash: [paths?: string[], from?: string] }>();
 const status = git.status,
   busy = git.busy;
+/** Whether the action under way is one of these: only the control it was started at shows it. */
+const isRunning = (...names: string[]) => !!git.running.value && names.includes(git.running.value.name);
+const fileKey = (staged: boolean, file?: GitFile) => `${staged}:${file?.path ?? ""}`;
 const viewState = computed(() => gitViewState(git.place()));
 const selected = computed({
   get: () => viewState.value.selected,
@@ -127,12 +141,12 @@ function fileKeydown(event: KeyboardEvent, file: GitFile, staged: boolean) {
     if (busy.value) return;
     // The row moves to the other group; the one after it takes its place under the focus.
     (rows[index + 1] ?? rows[index - 1])?.focus();
-    void stage([file], staged);
+    void stage([file], staged, file);
     return;
   }
   if (isRemove(event) && !staged) {
     event.preventDefault();
-    discardTarget.value = [file];
+    askDiscard([file], file);
   }
 }
 /** After every status: keep the file being read if it is still listed, else take the first. */
@@ -159,9 +173,14 @@ function reconcile() {
 }
 watch(status, reconcile, { immediate: true });
 
-const stage = (files: GitFile[], unstage: boolean) =>
+/** `file`: the row it was asked at; without one, the group's header. */
+const stage = (files: GitFile[], unstage: boolean, file?: GitFile) =>
   files.length
-    ? git.run(() => gitPost(git.place(), unstage ? "unstage" : "stage", { paths: pathsForGitFiles(files) }))
+    ? git.run(
+        () => gitPost(git.place(), unstage ? "unstage" : "stage", { paths: pathsForGitFiles(files) }),
+        undefined,
+        { name: `stage:${fileKey(unstage, file)}`, label: t(unstage ? "Unstaging…" : "Staging…") },
+      )
     : undefined;
 /**
  * Throwing away working-tree changes cannot be undone, so it always asks
@@ -169,25 +188,70 @@ const stage = (files: GitFile[], unstage: boolean) =>
  * deleted, not reverted). Only the unstaged group offers it: staged work is
  * never discarded from here.
  */
-const discardTarget = ref<GitFile[]>(),
-  discardBar = ref<HTMLElement>();
-// Asking takes the focus to Cancel, so a stray Enter keeps the changes, as Esc does.
-watch(discardTarget, async files => {
-  if (!files) return;
-  await nextTick();
-  discardBar.value?.querySelector<HTMLElement>("[data-cancel]")?.focus();
-});
-const discardNew = computed(() => (discardTarget.value ?? []).filter(file => file.worktree === "?").length);
-async function discard() {
-  const files = discardTarget.value;
-  if (!files?.length) return;
-  await git.run(async () => {
-    await gitPost(git.place(), "discard", { paths: files.map(file => file.path) });
-    discardTarget.value = undefined;
+const discardTarget = ref<{ files: GitFile[]; row?: string; place: string; changed?: boolean; done?: boolean }>();
+const discarding = computed(() => isRunning("discard"));
+const list = ref<HTMLElement>();
+/** `file`: the row it was asked at, and is asked under; without one, under the group's header. */
+function askDiscard(files: GitFile[], file?: GitFile) {
+  if (busy.value || discarding.value || !files.length) return;
+  discardTarget.value = { files: [...files], row: file?.path, place: git.place() };
+}
+const changeRows = () => Array.from(list.value?.querySelectorAll<HTMLElement>("[data-change] .git-file-open") ?? []);
+/** Takes the question away, and leaves the focus at the row or group it was about, or at what took its place. */
+function closeDiscard(index = -1) {
+  const target = discardTarget.value;
+  if (!target) return;
+  const held = document.activeElement;
+  const ours = !held || held === document.body || !!held.closest(".git-discard-confirm");
+  discardTarget.value = undefined;
+  if (!ours) return;
+  void nextTick(() => {
+    const rows = changeRows();
+    const group = list.value?.querySelector<HTMLElement>("[data-discard-all]:not(:disabled)");
+    const at = target.row === undefined ? group : rows.find(row => row.dataset.path === target.row);
+    (at ?? rows[Math.min(Math.max(index, 0), rows.length - 1)] ?? list.value)?.focus({ preventScroll: !at });
   });
 }
+/**
+ * Files keep changing while the question is open. What it names only ever
+ * shrinks, to what is still as it was when it was asked: nothing is discarded
+ * that was not on it.
+ */
+function recheckDiscard() {
+  const target = discardTarget.value;
+  if (!target || target.done || discarding.value) return;
+  const files = stillToDiscard(target.files, status.value.files);
+  if (!files.length) {
+    closeDiscard();
+    showToast(t("Nothing was discarded: the files changed in the meantime."), { tone: "warn" });
+  } else if (files.length < target.files.length) discardTarget.value = { ...target, files, changed: true };
+}
+watch(status, recheckDiscard);
+// Another checkout: the question was not about its files. Synchronous, ahead of its empty first status.
+watch(git.place, () => (discardTarget.value = undefined), { flush: "sync" });
+async function discard() {
+  const target = discardTarget.value;
+  if (!target || busy.value || target.place !== git.place()) return;
+  const index = changeRows().findIndex(row => row.dataset.path === target.files[0].path);
+  await git.run(
+    async () => {
+      // The list on screen may be a moment old, and this cannot be undone.
+      const now = await gitGet<GitStatus>(target.place, "status");
+      if (stillToDiscard(target.files, now.files).length < target.files.length) return;
+      await gitPost(target.place, "discard", { paths: target.files.map(file => file.path) });
+      target.done = true;
+    },
+    undefined,
+    { name: "discard", label: t("Discarding…") },
+  );
+  if (!alive || discardTarget.value !== target) return;
+  if (target.done) closeDiscard(index);
+  else recheckDiscard();
+}
+/** Asked from a row's menu: its "⋯" shows it. */
+const moreOf = (file: GitFile): GitRunning => ({ name: `more:${fileKey(false, file)}` });
 const resolve = (file: GitFile, side: "ours" | "theirs") =>
-  git.run(() => gitPost(git.place(), "resolve", { path: file.path, side }));
+  git.run(() => gitPost(git.place(), "resolve", { path: file.path, side }), undefined, moreOf(file));
 
 /** One hunk of the diff on screen, applied to the index or the working tree. */
 async function hunk(action: string, index: number) {
@@ -206,13 +270,19 @@ async function hunk(action: string, index: number) {
     });
     if (!answer) return;
   }
-  await git.run(() =>
-    gitPost(git.place(), "apply", {
-      path: choice.path,
-      patch,
-      cached: action !== "discard",
-      reverse: action !== "stage",
-    }),
+  await git.run(
+    () =>
+      gitPost(git.place(), "apply", {
+        path: choice.path,
+        patch,
+        cached: action !== "discard",
+        reverse: action !== "stage",
+      }),
+    undefined,
+    {
+      name: `hunk:${action}:${index}`,
+      label: t(action === "discard" ? "Discarding…" : action === "stage" ? "Staging…" : "Unstaging…"),
+    },
   );
 }
 const hunkActions = computed(() => {
@@ -230,9 +300,10 @@ const hunkActions = computed(() => {
 const canCommit = computed(
   () => !!message.value.trim() && (stagedFiles.value.length > 0 || amend.value) && !conflicted.value.length,
 );
+const committing = computed(() => isRunning("commit"));
 const commitLabel = computed(() =>
-  busy.value
-    ? t("Working…")
+  committing.value
+    ? git.running.value!.label!
     : amend.value
       ? t("Amend commit")
       : t("Commit staged ({count})", { count: stagedFiles.value.length }),
@@ -260,6 +331,7 @@ async function commit(then?: "push", stageFirst: GitFile[] = []) {
         hash: done.commit.slice(0, 10),
         message: sent.split("\n")[0],
       }),
+    { name: "commit", label: t(then === "push" ? "Committing and pushing…" : "Committing…") },
   );
 }
 /** Stage every change, new files included, and commit them. */
@@ -301,6 +373,7 @@ async function undoCommit() {
       if (!message.value.trim()) message.value = head.message;
     },
     t("Undid {hash}. Its changes are staged.", { hash: head.hash.slice(0, 10) }),
+    { name: "commit-more" },
   );
 }
 
@@ -336,14 +409,13 @@ const commitItems = computed(() => {
       icon: "archive",
       writes: true,
       off: !status.value.files.length && t("No changes to stash"),
-      run: () => emit("stash"),
+      run: () => emit("stash", undefined, "commit-more"),
     },
     { label: t("Undo last commit…"), icon: "undo", writes: true, run: undoCommit },
   ]);
 });
 /** The menu of a changed file, or of a group of them: by right-click, "⋯" or the Menu key. */
 const fileMenu = ref<GitMenuSpec & { staged: boolean; conflict?: boolean; file?: GitFile }>();
-const fileKey = (staged: boolean, file?: GitFile) => `${staged}:${file?.path ?? ""}`;
 function openFileMenu(event: MouseEvent | KeyboardEvent, staged: boolean, file?: GitFile, conflict = false) {
   const row = (event.currentTarget as HTMLElement).closest(".git-file")?.querySelector<HTMLElement>(".git-file-open");
   const at = openAt(event, row);
@@ -386,7 +458,7 @@ const fileItems = computed(() => {
         danger: true,
         writes: true,
         off: !files.length && t("Nothing to discard"),
-        run: () => (discardTarget.value = files),
+        run: () => askDiscard(files),
       },
     ]);
   }
@@ -405,20 +477,20 @@ const fileItems = computed(() => {
       ? [
           { label: t("Keep current (ours)"), icon: "back", writes: true, run: () => resolve(file, "ours") },
           { label: t("Take incoming (theirs)"), icon: "arrow", writes: true, run: () => resolve(file, "theirs") },
-          { label: t("Mark resolved (stage)"), icon: "check", writes: true, run: () => stage([file], false) },
+          { label: t("Mark resolved (stage)"), icon: "check", writes: true, run: () => stage([file], false, file) },
         ]
       : [
           {
             label: t(staged ? "Unstage" : "Stage"),
             icon: staged ? "minus" : "plus",
             writes: true,
-            run: () => stage([file], staged),
+            run: () => stage([file], staged, file),
           },
           !staged && {
             label: t("Stash this file…"),
             icon: "archive",
             writes: true,
-            run: () => emit("stash", pathsForGitFiles([file])),
+            run: () => emit("stash", pathsForGitFiles([file]), moreOf(file).name),
           },
           fresh && { label: t("Add to .gitignore"), icon: "edit", writes: true, run: () => ignore(file) },
           "-" as const,
@@ -427,7 +499,7 @@ const fileItems = computed(() => {
             icon: "undo",
             danger: true,
             writes: true,
-            run: () => (discardTarget.value = [file]),
+            run: () => askDiscard([file], file),
           },
         ]),
   ]);
@@ -436,6 +508,7 @@ const ignore = (file: GitFile) =>
   git.run(
     () => gitPost(git.place(), "ignore", { path: file.path }),
     t("Added {path} to .gitignore", { path: file.path }),
+    moreOf(file),
   );
 const conflictCode = (file: GitFile) => file.index + file.worktree;
 onBeforeUnmount(() => {
@@ -455,60 +528,37 @@ onBeforeUnmount(() => {
           :aria-label="t('Commit message')"
           :placeholder="t(amend ? 'Message for the amended commit…' : 'Commit message…')"
           rows="2"
-          :disabled="busy"
+          :disabled="committing"
           @keydown="matches($event, CHORDS.confirm) && ($event.preventDefault(), commit())"
         />
         <label class="git-amend"
-          ><input v-model="amend" type="checkbox" :disabled="busy" />{{ t("Amend last commit") }}</label
+          ><input v-model="amend" type="checkbox" :disabled="committing" />{{ t("Amend last commit") }}</label
         >
         <div class="git-commit-buttons">
           <button
             class="primary-button"
             :title="`${commitLabel} (${formatChord(CHORDS.confirm)})`"
             :disabled="busy || !canCommit"
+            :data-off="canCommit || committing ? undefined : ''"
+            :aria-busy="committing || undefined"
           >
-            <Icon name="check" :size="14" /><span class="git-commit-label">{{ commitLabel }}</span>
+            <Spinner v-if="committing" :size="13" /><Icon v-else name="check" :size="14" /><span
+              class="git-commit-label"
+              >{{ commitLabel }}</span
+            >
           </button>
-          <button
-            type="button"
+          <ActionButton
             class="primary-button git-commit-more"
+            :busy="isRunning('commit-more')"
             :aria-label="t('More commit actions')"
             :disabled="busy"
             @click="openCommitMenu"
           >
             <Icon name="chevron" :size="14" />
-          </button>
+          </ActionButton>
         </div>
       </form>
-      <div
-        v-if="discardTarget"
-        ref="discardBar"
-        class="confirmation-bar git-discard-confirm"
-        role="alertdialog"
-        @keydown.esc.stop.prevent="discardTarget = undefined"
-      >
-        <span
-          >{{
-            discardTarget.length === 1
-              ? t("Discard changes to {path}? This cannot be undone.", { path: discardTarget[0].path })
-              : t("Discard changes to {count} files? This cannot be undone.", { count: discardTarget.length })
-          }}<template v-if="discardNew">
-            {{ t("{count} new files will be deleted.", { count: discardNew }) }}</template
-          ></span
-        >
-        <div class="toolbar-buttons">
-          <button type="button" class="small-button" data-cancel :disabled="busy" @click="discardTarget = undefined">
-            {{ t("Cancel") }}</button><button
-            type="button"
-            class="small-button danger"
-            :disabled="busy"
-            @click="discard"
-          >
-            {{ t(busy ? "Working…" : "Discard") }}
-          </button>
-        </div>
-      </div>
-      <div class="git-groups">
+      <div ref="list" class="git-groups" tabindex="-1">
         <section v-if="conflicted.length" class="git-group git-conflicts">
           <header>
             <strong
@@ -524,6 +574,7 @@ onBeforeUnmount(() => {
               {
                 selected: selected?.path === file.path && !selected.staged,
                 'has-menu': fileMenu?.key === fileKey(false, file),
+                working: isRunning(`stage:${fileKey(false, file)}`, moreOf(file).name),
               },
             ]"
             @contextmenu="openFileMenu($event, false, file, true)"
@@ -545,23 +596,24 @@ onBeforeUnmount(() => {
               >
                 <Icon name="edit" :size="14" />
               </button>
-              <button
+              <ActionButton
                 class="icon-button"
+                :busy="isRunning(`stage:${fileKey(false, file)}`)"
                 :aria-label="t('Mark {path} resolved', { path: file.path })"
                 :title="t('Mark resolved (stage)')"
                 :disabled="busy"
-                @click="stage([file], false)"
+                @click="stage([file], false, file)"
               >
-                <Icon name="check" :size="14" /></button
-              ><button
-                type="button"
+                <Icon name="check" :size="14" /></ActionButton
+              ><ActionButton
                 class="icon-button"
+                :busy="isRunning(moreOf(file).name)"
                 :aria-label="t('More actions for {name}', { name: file.path })"
                 :title="t('More actions')"
                 aria-haspopup="menu"
                 @click="openFileMenu($event, false, file, true)"
               >
-                <Icon name="more" :size="16" /></button
+                <Icon name="more" :size="16" /></ActionButton
             ></span>
           </div>
         </section>
@@ -577,70 +629,97 @@ onBeforeUnmount(() => {
             ><span class="git-group-actions"
               ><button
                 v-if="!group.staged"
+                data-discard-all
                 class="text-button danger-text"
                 :disabled="busy || !group.files.length"
-                @click="discardTarget = group.files"
+                :data-off="group.files.length ? undefined : ''"
+                @click="askDiscard(group.files)"
               >
                 {{ t("Discard all") }}</button
-              ><button
+              ><ActionButton
                 class="text-button"
+                :busy="isRunning(`stage:${fileKey(group.staged)}`)"
+                :busy-label="t(group.staged ? 'Unstaging…' : 'Staging…')"
                 :disabled="busy || !group.files.length"
+                :data-off="group.files.length ? undefined : ''"
                 @click="stage(group.files, group.staged)"
               >
                 {{ t(group.staged ? "Unstage all" : "Stage all") }}
-              </button></span
+              </ActionButton></span
             >
           </header>
-          <div
-            v-for="file in group.files"
-            :key="file.path"
-            :class="[
-              'git-file',
-              'git-row',
-              {
-                selected: selected?.path === file.path && selected.staged === group.staged,
-                'has-menu': fileMenu?.key === fileKey(group.staged, file),
-              },
-            ]"
-            @contextmenu="openFileMenu($event, group.staged, file)"
-          >
-            <button
-              class="git-file-open"
-              :title="file.original_path ? `${file.original_path} → ${file.path}` : file.path"
-              @click="show(file.path, group.staged)"
-              @keydown="fileKeydown($event, file, group.staged)"
+          <GitDiscardConfirm
+            v-if="!group.staged && discardTarget && discardTarget.row === undefined"
+            :files="discardTarget.files"
+            :changed="discardTarget.changed"
+            :running="discarding"
+            :busy="busy"
+            @cancel="closeDiscard()"
+            @confirm="discard"
+          />
+          <template v-for="file in group.files" :key="file.path"
+            ><div
+              :data-change="group.staged ? undefined : ''"
+              :class="[
+                'git-file',
+                'git-row',
+                {
+                  selected: selected?.path === file.path && selected.staged === group.staged,
+                  'has-menu': fileMenu?.key === fileKey(group.staged, file),
+                  asking: !group.staged && discardTarget?.row === file.path,
+                  working: isRunning(`stage:${fileKey(group.staged, file)}`, `more:${fileKey(group.staged, file)}`),
+                },
+              ]"
+              @contextmenu="openFileMenu($event, group.staged, file)"
             >
-              <span :class="['git-file-code', { staged: group.staged }]">{{
-                group.staged ? file.index : file.worktree
-              }}</span><span>{{ file.path }}</span></button
-            ><span class="git-row-quick"
-              ><button
-                v-if="!group.staged"
-                class="icon-button danger hover-only"
-                :aria-label="t('Discard changes to {path}', { path: file.path })"
-                :title="t('Discard changes')"
-                :disabled="busy"
-                @click="discardTarget = [file]"
+              <button
+                class="git-file-open"
+                :data-path="file.path"
+                :title="file.original_path ? `${file.original_path} → ${file.path}` : file.path"
+                @click="show(file.path, group.staged)"
+                @keydown="fileKeydown($event, file, group.staged)"
               >
-                <Icon name="undo" :size="14" /></button
-              ><button
-                class="icon-button"
-                :aria-label="t(group.staged ? 'Unstage {path}' : 'Stage {path}', { path: file.path })"
-                :disabled="busy"
-                @click="stage([file], group.staged)"
-              >
-                <Icon :name="group.staged ? 'minus' : 'plus'" :size="14" /></button
-              ><button
-                type="button"
-                class="icon-button"
-                :aria-label="t('More actions for {name}', { name: file.path })"
-                :title="t('More actions')"
-                aria-haspopup="menu"
-                @click="openFileMenu($event, group.staged, file)"
-              >
-                <Icon name="more" :size="16" /></button
-            ></span>
-          </div>
+                <span :class="['git-file-code', { staged: group.staged }]">{{
+                  group.staged ? file.index : file.worktree
+                }}</span><span>{{ file.path }}</span></button
+              ><span class="git-row-quick"
+                ><button
+                  v-if="!group.staged"
+                  class="icon-button danger hover-only"
+                  :aria-label="t('Discard changes to {path}', { path: file.path })"
+                  :title="t('Discard changes')"
+                  :disabled="busy"
+                  @click="askDiscard([file], file)"
+                >
+                  <Icon name="undo" :size="14" /></button
+                ><ActionButton
+                  class="icon-button"
+                  :busy="isRunning(`stage:${fileKey(group.staged, file)}`)"
+                  :aria-label="t(group.staged ? 'Unstage {path}' : 'Stage {path}', { path: file.path })"
+                  :disabled="busy"
+                  @click="stage([file], group.staged, file)"
+                >
+                  <Icon :name="group.staged ? 'minus' : 'plus'" :size="14" /></ActionButton
+                ><ActionButton
+                  class="icon-button"
+                  :busy="isRunning(`more:${fileKey(group.staged, file)}`)"
+                  :aria-label="t('More actions for {name}', { name: file.path })"
+                  :title="t('More actions')"
+                  aria-haspopup="menu"
+                  @click="openFileMenu($event, group.staged, file)"
+                >
+                  <Icon name="more" :size="16" /></ActionButton
+              ></span>
+            </div>
+            <GitDiscardConfirm
+              v-if="!group.staged && discardTarget?.row === file.path"
+              :files="discardTarget.files"
+              :changed="discardTarget.changed"
+              :running="discarding"
+              :busy="busy"
+              @cancel="closeDiscard()"
+              @confirm="discard"
+          /></template>
           <p v-if="!group.files.length" class="group-empty">
             {{ t(group.staged ? "Nothing staged" : "Working tree clean") }}
           </p>
@@ -688,7 +767,14 @@ onBeforeUnmount(() => {
         <div v-if="diff.truncated" class="inline-notice">
           {{ t("This diff was truncated by the server output limit.") }}
         </div>
-        <GitDiffLines v-if="diff.diff" :diff="diff.diff" :actions="hunkActions" :busy="busy" @hunk="hunk" />
+        <GitDiffLines
+          v-if="diff.diff"
+          :diff="diff.diff"
+          :actions="hunkActions"
+          :busy="busy"
+          :running="git.running.value?.name.replace(/^hunk:/, '')"
+          @hunk="hunk"
+        />
         <div v-else class="pane-empty">
           <p>{{ t("No textual diff for this change.") }}</p>
         </div>
@@ -745,8 +831,15 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
 }
-.git-discard-confirm {
-  margin: 0 0 10px;
+.git-groups:focus {
+  outline: none;
+}
+/* The row being asked about, and one at work, keep their mark while the pointer is elsewhere. */
+.git-file.asking {
+  background: var(--fill-hover);
+}
+.git-file.working > .git-row-quick {
+  opacity: 1;
 }
 .git-amend {
   display: flex;

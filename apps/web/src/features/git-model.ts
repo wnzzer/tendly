@@ -12,6 +12,15 @@ export const isChangedFile = (file: GitFile) =>
 export const pathsForGitFiles = (files: GitFile[]) => [
   ...new Set(files.flatMap(file => (file.original_path ? [file.path, file.original_path] : [file.path]))),
 ];
+/**
+ * Of the files a discard was asked about, those it would still do the same to.
+ * One that left the list, or that is now deleted instead of put back (or the
+ * other way round), was not what was agreed to.
+ */
+export const stillToDiscard = (asked: GitFile[], files: GitFile[]) =>
+  asked.filter(file =>
+    files.some(now => now.path === file.path && now.worktree === file.worktree && isChangedFile(now)),
+  );
 /** `hunk` numbers the hunk a header row opens, counting from 0. */
 export interface DiffRow {
   text: string;

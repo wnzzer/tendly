@@ -10,6 +10,7 @@ import {
   gitPost,
   isOutcome,
   type GitContext,
+  type GitRunning,
   type PromptAnswer,
   type PromptSpec,
 } from "./git-context";
@@ -21,6 +22,7 @@ import GitStashes from "./GitStashes.vue";
 import GitWorktrees from "./GitWorktrees.vue";
 import GitPrompt from "./GitPrompt.vue";
 import GitRepoDialog from "./GitRepoDialog.vue";
+import ActionButton from "./ActionButton.vue";
 import Icon from "./Icon.vue";
 import Spinner from "./Spinner.vue";
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
@@ -52,6 +54,7 @@ const view = computed<GitView>({
 });
 const loading = ref(false),
   busy = ref(false),
+  running = ref<GitRunning>(),
   error = ref(""),
   warning = ref("");
 /** Why the status itself could not be read: not a repository, or no Git. The pane then has nothing to act on. */
@@ -64,9 +67,23 @@ const mobile = useMobile(),
   detailOpen = ref(false);
 const conflicts = computed(() => status.value.files.filter(isConflictedFile).length);
 let statusRevision = 0,
+  runs = 0,
   alive = true;
 
-async function refresh() {
+let reading: Promise<void> | undefined;
+function refresh() {
+  return (reading = readStatus());
+}
+/** Reads the status, and waits for the newer reading that took over if files moved meanwhile: a few at most. */
+async function refreshed() {
+  let own = refresh();
+  for (let turn = 0; turn < 3; turn++) {
+    await own;
+    if (!alive || !reading || reading === own) return;
+    own = reading;
+  }
+}
+async function readStatus() {
   const requestId = ++statusRevision;
   loading.value = true;
   unavailable.value = "";
@@ -118,12 +135,16 @@ function reload() {
   void refresh();
   void loadRepo();
 }
+/** `as` names the control that shows it is working; the others only wait, and keep their words. */
 async function run<T>(
   work: () => Promise<T>,
   success?: string | ((result: T) => string | undefined),
+  as: GitRunning = { name: "" },
 ): Promise<T | undefined> {
   if (busy.value) return undefined;
+  const id = ++runs;
   busy.value = true;
+  running.value = as;
   error.value = "";
   warning.value = "";
   try {
@@ -142,9 +163,12 @@ async function run<T>(
     return undefined;
   } finally {
     if (alive) {
-      busy.value = false;
+      // The pane may show another checkout by now, with an action of its own.
+      if (id === runs) busy.value = false;
       revision.value++;
-      await refresh();
+      await refreshed();
+      // Until here the list still shows what was: its control goes on saying so.
+      if (id === runs) running.value = undefined;
       void loadRepo();
     }
   }
@@ -182,6 +206,7 @@ const context: GitContext = {
   status,
   remotes,
   busy,
+  running,
   revision,
   detailOpen,
   run,
@@ -197,16 +222,24 @@ provide(GIT_CONTEXT, context);
 const remoteName = computed(
   () => remotes.value.find(remote => remote.name === "origin")?.name ?? remotes.value[0]?.name,
 );
-const fetchAll = () => run(() => gitPost(place.value, "fetch", {}), t("Fetched from every remote"));
+const isRunning = (...names: string[]) => !!running.value && names.includes(running.value.name);
+const fetchAll = () =>
+  run(() => gitPost(place.value, "fetch", {}), t("Fetched from every remote"), {
+    name: "fetch",
+    label: t("Fetching…"),
+  });
 const pull = (mode?: string) =>
   run(
     () => gitPost<GitOutcome>(place.value, "pull", mode ? { mode } : {}),
     outcome => (outcome.conflicts ? undefined : t("Pulled {upstream}", { upstream: status.value.upstream ?? "" })),
+    { name: "pull", label: t("Pulling…") },
   );
+const pushing = (): GitRunning => ({ name: "push", label: t("Pushing…") });
 const push = () =>
   run(
     () => gitPost<GitOutcome>(place.value, "push", {}),
     t("Pushed to {upstream}", { upstream: status.value.upstream ?? "" }),
+    pushing(),
   );
 async function publish() {
   if (!status.value.branch) return;
@@ -230,6 +263,7 @@ async function publish() {
   await run(
     () => gitPost(place.value, "push", { remote, set_upstream: true }),
     t("Published {branch} to {remote}", { branch: status.value.branch!, remote: remote! }),
+    { name: "push", label: t("Publishing…") },
   );
 }
 async function forcePush() {
@@ -246,6 +280,7 @@ async function forcePush() {
     await run(
       () => gitPost(place.value, "push", { force: true }),
       t("Force-pushed {branch}", { branch: status.value.branch ?? "" }),
+      pushing(),
     );
 }
 /** Merge another branch into this one, or rebase this one onto it. */
@@ -314,9 +349,11 @@ async function integrate(kind: "merge" | "rebase") {
       outcome.conflicts
         ? undefined
         : t(kind === "merge" ? "Merged {branch}" : "Rebased onto {branch}", { branch: rev }),
+    { name: "more" },
   );
 }
-async function stash(paths?: string[]) {
+/** `from`: the control it was asked at, which shows it. */
+async function stash(paths?: string[], from = "") {
   const answer = await ask({
     title: paths?.length ? t("Stash {path}", { path: paths[0] }) : t("Stash changes"),
     fields: [{ key: "message", label: t("Message"), placeholder: t("What is this work?") }],
@@ -338,6 +375,7 @@ async function stash(paths?: string[]) {
         paths: paths ?? [],
       }),
     t("Changes stashed"),
+    { name: from },
   );
 }
 const operationLabels: Record<string, string> = {
@@ -388,9 +426,10 @@ async function operation(action: "continue" | "abort" | "skip") {
   await run(
     () => gitPost<GitOutcome>(place.value, "operation", { action }),
     outcome => (outcome.conflicts ? undefined : t(action === "abort" ? aborted : completed)),
+    { name: action },
   );
 }
-const init = () => run(() => gitPost(place.value, "init"), t("Created a Git repository here"));
+const init = () => run(() => gitPost(place.value, "init"), t("Created a Git repository here"), { name: "init" });
 
 const moreMenu = ref<{ x: number; y: number }>();
 function openMore(event: MouseEvent) {
@@ -421,7 +460,12 @@ const moreItems = computed(() => {
     { heading: t("Branch") },
     item(t("Merge a branch into this one…"), "git", () => integrate("merge"), operation),
     item(t("Rebase this branch onto…"), "sync", () => integrate("rebase"), operation || detached),
-    item(t("Stash all changes…"), "archive", () => stash(), !status.value.files.length && t("No changes to stash")),
+    item(
+      t("Stash all changes…"),
+      "archive",
+      () => stash(undefined, "more"),
+      !status.value.files.length && t("No changes to stash"),
+    ),
     { label: t("Remotes and tags…"), icon: "settings", run: () => (showRepo.value = true) },
     "-",
     remote && { ...item(t("Force push…"), "upload", forcePush, upstream), danger: true },
@@ -432,7 +476,9 @@ watch(
   place,
   () => {
     statusRevision++;
+    runs++;
     busy.value = false;
+    running.value = undefined;
     status.value = { branch: null, files: [] };
     error.value = "";
     warning.value = "";
@@ -466,7 +512,9 @@ const tabs = computed(() => [
 </script>
 
 <template>
-  <section :class="['git-pane', { 'is-phone': mobile, 'show-diff': mobile && detailOpen }]">
+  <section
+    :class="['git-pane', { 'is-phone': mobile, 'show-diff': mobile && detailOpen, 'is-working': busy || running }]"
+  >
     <div class="content-toolbar git-toolbar">
       <span class="git-branch-bar"
         ><span v-if="checkout" class="git-worktree" :title="t('Works in worktree {path}', { path: checkout })"
@@ -488,57 +536,62 @@ const tabs = computed(() => [
       >
       <span v-if="!unavailable" class="toolbar-buttons git-sync">
         <template v-if="status.upstream">
-          <button
-            type="button"
+          <ActionButton
             :class="['git-sync-button', { due: status.behind }]"
+            :busy="isRunning('pull')"
+            :busy-label="t('Pulling…')"
             :disabled="busy"
             :title="t('Pull from {upstream}', { upstream: status.upstream })"
             :aria-label="t('Pull from {upstream}', { upstream: status.upstream })"
             @click="pull()"
           >
             <Icon name="download" :size="16" /><span v-if="status.behind">{{ status.behind }}</span>
-          </button>
-          <button
-            type="button"
+          </ActionButton>
+          <ActionButton
             :class="['git-sync-button', { due: status.ahead }]"
+            :busy="isRunning('push')"
+            :busy-label="t('Pushing…')"
             :disabled="busy"
             :title="t('Push to {upstream}', { upstream: status.upstream })"
             :aria-label="t('Push to {upstream}', { upstream: status.upstream })"
             @click="push"
           >
             <Icon name="upload" :size="16" /><span v-if="status.ahead">{{ status.ahead }}</span>
-          </button>
+          </ActionButton>
         </template>
-        <button
+        <ActionButton
           v-else-if="status.branch && remotes.length"
-          type="button"
           class="small-button"
+          :busy="isRunning('push')"
+          :busy-label="t('Publishing…')"
           :disabled="busy"
           :title="t('Push {branch} and track it', { branch: status.branch })"
           @click="publish"
         >
           <Icon name="upload" :size="14" />{{ t("Publish branch") }}
-        </button>
-        <button
+        </ActionButton>
+        <ActionButton
           v-if="remotes.length"
-          type="button"
           class="icon-button"
+          :busy="isRunning('fetch')"
+          :busy-label="t('Fetching…')"
           :disabled="busy"
           :title="t('Fetch from every remote')"
           :aria-label="t('Fetch from every remote')"
           @click="fetchAll"
         >
           <Icon name="sync" :size="16" />
-        </button>
-        <button
-          type="button"
+        </ActionButton>
+        <ActionButton
           class="icon-button"
+          :busy="isRunning('more')"
+          :busy-label="t('Working…')"
           :aria-label="t('More Git actions')"
           :title="t('More Git actions')"
           @click="openMore"
         >
           <Icon name="more" :size="16" />
-        </button>
+        </ActionButton>
         <button
           class="icon-button"
           :disabled="busy || loading"
@@ -562,7 +615,9 @@ const tabs = computed(() => [
       >
         {{ tab.label }}<span v-if="tab.count" class="count-badge">{{ tab.count }}</span>
       </button>
-      <span v-if="busy" class="git-working"><Spinner :size="11" />{{ t("Working…") }}</span>
+      <span v-if="running" class="git-working" role="status"
+        ><Spinner :size="11" /><span>{{ running.label ?? t("Working…") }}</span></span
+      >
     </nav>
     <div v-if="status.operation" class="confirmation-bar git-operation" role="status">
       <span
@@ -576,21 +631,27 @@ const tabs = computed(() => [
         }}</span
       >
       <span class="flex-spacer" />
-      <button type="button" class="small-button primary" :disabled="busy || !!conflicts" @click="operation('continue')">
+      <ActionButton
+        class="small-button primary"
+        :busy="isRunning('continue')"
+        :disabled="busy || !!conflicts"
+        :data-off="conflicts ? '' : undefined"
+        @click="operation('continue')"
+      >
         {{ t("Continue") }}
-      </button>
-      <button
+      </ActionButton>
+      <ActionButton
         v-if="status.operation !== 'merge'"
-        type="button"
         class="small-button"
+        :busy="isRunning('skip')"
         :disabled="busy"
         @click="operation('skip')"
       >
         {{ t("Skip") }}
-      </button>
-      <button type="button" class="small-button danger" :disabled="busy" @click="operation('abort')">
+      </ActionButton>
+      <ActionButton class="small-button danger" :busy="isRunning('abort')" :disabled="busy" @click="operation('abort')">
         {{ t("Abort") }}
-      </button>
+      </ActionButton>
     </div>
     <div v-if="error" class="inline-error git-message" role="alert">
       <span>{{ error }}</span><button type="button" class="icon-button" :aria-label="t('Dismiss')" @click="error = ''">
@@ -617,9 +678,9 @@ const tabs = computed(() => [
           )
         }}
       </p>
-      <button type="button" class="primary-button" :disabled="busy" @click="init">
+      <ActionButton class="primary-button" :busy="isRunning('init')" :disabled="busy" @click="init">
         <Icon name="plus" :size="14" />{{ t("Initialize repository") }}
-      </button>
+      </ActionButton>
       <details>
         <summary>{{ t("Details") }}</summary>
         <code>{{ unavailable }}</code>
@@ -758,13 +819,19 @@ const tabs = computed(() => [
   background: none;
   font-weight: 400;
 }
+/* Held at the end of the strip: with little room it lies over the tabs instead of being cut off. */
 .git-working {
+  position: sticky;
+  right: 0;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   flex: none;
   gap: 6px;
+  align-self: stretch;
   margin-left: auto;
   padding: 0 var(--space-2);
+  background: var(--surface);
   font-size: var(--text-xs);
   color: var(--muted);
 }
@@ -787,6 +854,11 @@ const tabs = computed(() => [
    they fade, so the pane does not blink on every stage, pull or refresh. */
 .git-pane :is(button, textarea, input):disabled {
   transition: opacity 0.15s ease 0.25s;
+}
+/* The one at work shows it. The others take no press but keep their looks,
+   except one that could not be used anyway (`data-off`). */
+.git-pane.is-working :is(.git-toolbar, .git-operation, .git-changes) button:disabled:not([data-off]) {
+  opacity: 1;
 }
 .git-message > .icon-button {
   width: 24px;

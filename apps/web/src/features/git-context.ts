@@ -37,6 +37,12 @@ export interface PromptSpec {
 }
 export type PromptAnswer = Record<string, string | boolean>;
 
+/** The Git action under way: `name` tells the control that started it, `label` says it ("Pushing…"). */
+export interface GitRunning {
+  name: string;
+  label?: string;
+}
+
 /**
  * What the Git pane shares with its views: the status everyone reads, one
  * `run` for every action -- so one thing happens at a time, errors land in
@@ -47,12 +53,19 @@ export interface GitContext {
   place: () => string;
   status: Ref<GitStatus>;
   remotes: Ref<GitRemote[]>;
+  /** An action is running, whichever it is: no other may start. */
   busy: Ref<boolean>;
+  /** Which one, until the status it changed has been read again. Only its own control shows it. */
+  running: Ref<GitRunning | undefined>;
   /** Bumped after anything that may move history, so views reload. */
   revision: Ref<number>;
   /** On a phone: a detail is open over the list. */
   detailOpen: Ref<boolean>;
-  run<T>(work: () => Promise<T>, success?: string | ((result: T) => string | undefined)): Promise<T | undefined>;
+  run<T>(
+    work: () => Promise<T>,
+    success?: string | ((result: T) => string | undefined),
+    as?: GitRunning,
+  ): Promise<T | undefined>;
   refresh(): Promise<void>;
   ask(spec: PromptSpec): Promise<PromptAnswer | undefined>;
   openFile(path: string): void;
