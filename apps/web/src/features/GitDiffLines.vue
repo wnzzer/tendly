@@ -19,7 +19,7 @@ const rows = computed(() => parseUnifiedDiff(props.diff));
 </script>
 
 <template>
-  <div class="diff-lines" tabindex="0" :aria-label="t('Unified Git diff')">
+  <div :class="['diff-lines', { 'has-actions': actions?.length }]" tabindex="0" :aria-label="t('Unified Git diff')">
     <div v-for="(line, index) in rows" :key="index" :class="['diff-line', line.kind]">
       <span class="line-number">{{ line.before }}</span><span class="line-number">{{ line.after }}</span
       ><code>{{ line.text || " " }}</code>
@@ -40,12 +40,36 @@ const rows = computed(() => parseUnifiedDiff(props.diff));
 </template>
 
 <style>
-.diff-line.hunk {
-  position: relative;
+/* With buttons, a hunk's header is as wide as the view and stays in it while
+   the lines scroll sideways: its words wrap and the buttons have a place of
+   their own, beside them or, where it is narrow, under them. */
+.diff-lines.has-actions {
+  display: grid;
+  grid-template-columns: max-content;
+  align-content: start;
+  container-type: inline-size;
+}
+.diff-lines.has-actions > .diff-line {
+  box-sizing: border-box;
+  min-width: 100cqw;
+}
+.diff-lines.has-actions > .diff-line.hunk {
+  position: sticky;
+  left: 0;
+  width: 100cqw;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  row-gap: 4px;
+  padding-right: 6px;
+}
+.diff-lines.has-actions > .diff-line.hunk > code {
+  flex: 1 1 160px;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .diff-hunk-actions {
-  position: sticky;
-  right: 6px;
+  flex: none;
   margin-left: auto;
   display: inline-flex;
   gap: 4px;
@@ -53,6 +77,7 @@ const rows = computed(() => parseUnifiedDiff(props.diff));
   font-family: var(--font-body);
 }
 .diff-hunk-actions button {
+  position: relative;
   height: 20px;
   padding: 0 7px;
   border: 1px solid var(--line);
@@ -62,11 +87,6 @@ const rows = computed(() => parseUnifiedDiff(props.diff));
   font-size: var(--text-xs);
   line-height: 1;
   cursor: pointer;
-  opacity: 0.75;
-}
-.diff-line.hunk:hover .diff-hunk-actions button,
-.diff-hunk-actions button:focus-visible {
-  opacity: 1;
 }
 .diff-hunk-actions button:hover:not(:disabled) {
   background: var(--fill);
@@ -82,10 +102,19 @@ const rows = computed(() => parseUnifiedDiff(props.diff));
   cursor: not-allowed;
 }
 @media (pointer: coarse) {
+  .diff-hunk-actions {
+    gap: 8px;
+  }
   .diff-hunk-actions button {
     height: 30px;
+    min-width: 44px;
     padding: 0 10px;
-    opacity: 1;
+  }
+  /* A finger's worth, without a taller header. */
+  .diff-hunk-actions button::after {
+    content: "";
+    position: absolute;
+    inset: -6px -4px;
   }
 }
 </style>

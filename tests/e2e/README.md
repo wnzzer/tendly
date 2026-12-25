@@ -73,6 +73,12 @@ that writes as it is pressed.
 `node --test --test-name-pattern="dialog GitPrompt" tests/e2e/interaction.e2e.mjs`
 runs one check. `TENDLY_E2E_SHOTS=dir` keeps a picture of each page that failed. If one fails only on a busy machine, run it alone.
 
+## Git history
+
+`git-history.e2e.mjs` opens a commit with 28 branches and a hunk with a long
+header, on a desktop, in a pane of 300 pixels and on a phone: the subject stays
+in view and the hunk's buttons overlap none of its words.
+
 ## Toasts
 
 `toast-place.e2e.mjs` puts a ticket's toast and a plain one on the page and

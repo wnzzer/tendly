@@ -5,6 +5,7 @@ import { errorMessage } from "./api";
 import { gitGet, shortHash, useGit } from "./git-context";
 import { commitRefs } from "./git-model";
 import GitDiffLines from "./GitDiffLines.vue";
+import GitRefs from "./GitRefs.vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
 import { useI18n } from "../i18n";
@@ -101,9 +102,7 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
     <template v-else>
       <header class="git-commit-head">
         <h3>{{ detail.message.split("\n")[0] }}</h3>
-        <div v-if="refs.length" class="git-refs">
-          <span v-for="ref in refs" :key="ref.kind + ref.name" :class="['git-ref', ref.kind]">{{ ref.name }}</span>
-        </div>
+        <GitRefs :refs="refs" :commit="detail.hash" expandable />
         <pre v-if="body" class="git-commit-body">{{ body }}</pre>
         <dl class="git-commit-meta">
           <div>
@@ -268,43 +267,6 @@ const folder = (path: string) => (path.includes("/") ? path.slice(0, path.lastIn
 }
 .git-hash.link {
   color: var(--accent-ink);
-}
-.git-refs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 6px;
-}
-.git-ref {
-  display: inline-flex;
-  align-items: center;
-  max-width: 180px;
-  padding: 0 6px;
-  height: 18px;
-  border-radius: var(--radius-full);
-  background: var(--fill);
-  color: var(--ink-soft);
-  font: 600 var(--text-xs)/18px var(--mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  flex: none;
-}
-.git-ref.head {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.git-ref.branch {
-  background: var(--info-soft);
-  color: var(--ink-soft);
-}
-.git-ref.remote {
-  background: var(--violet-soft);
-  color: var(--violet);
-}
-.git-ref.tag {
-  background: var(--warn-soft);
-  color: var(--warn-ink);
 }
 .git-commit-files {
   padding: 6px 0;

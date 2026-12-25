@@ -8,6 +8,7 @@ import { commitGraph, commitRefs, relativeTime } from "./git-model";
 import { gitViewState } from "./git-view-state";
 import GitCommitDetail from "./GitCommitDetail.vue";
 import GitMenu from "./GitMenu.vue";
+import GitRefs from "./GitRefs.vue";
 import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
@@ -331,13 +332,7 @@ async function reset(commit: GitCommit) {
             />
           </svg>
           <span class="git-log-text">
-            <span
-              v-for="ref in commitRefs(commit.refs, remoteNames)"
-              :key="ref.kind + ref.name"
-              :class="['git-ref', ref.kind]"
-              :title="ref.name"
-              >{{ ref.name }}</span
-            >
+            <GitRefs :refs="commitRefs(commit.refs, remoteNames)" :commit="commit.hash" :query="query" />
             <span class="git-log-subject" :title="commit.subject">{{ commit.subject }}</span>
           </span>
           <span
@@ -492,6 +487,7 @@ async function reset(commit: GitCommit) {
   stroke-width: 1.6;
 }
 .git-log-text {
+  container: git-log-text / inline-size;
   flex: 1;
   min-width: 0;
   display: flex;
