@@ -17,7 +17,10 @@ export const GRANT_NOTES: Record<Grant, string> = {
 export interface Peer {
   id: string;
   name: string;
+  /** The address it is reached at just now, or the one it is known by while it is not. */
   url: string | null;
+  /** What that address is; only while it answers, and not from an older server. */
+  via?: "lan" | "tailnet" | "other" | null;
   /** What it may do here. */
   grant: Grant;
   /** What it lets this machine do there, as it last said. */
@@ -28,9 +31,16 @@ export interface Peer {
   version?: string | null;
   problem?: string | null;
 }
+/** Whether a machine paired from here could call back: from anywhere, or from the same LAN. */
+export interface CallBack {
+  anywhere: boolean;
+  lan: boolean;
+}
 export interface Peers {
   name: string;
   peers: Peer[];
+  /** Not from an older server. */
+  back?: CallBack;
 }
 export interface Invite {
   link: string;
@@ -178,6 +188,29 @@ export const TICKET_FRAGMENT = "tendly-ticket";
 export function ticketFromHash(hash: string): string | null {
   const value = new URLSearchParams(hash.replace(/^#/, "")).get(TICKET_FRAGMENT);
   return value?.trim() || null;
+}
+/** How a machine is reached, as a key to translate and the host to put in it. */
+export function reachedAt(peer: Pick<Peer, "url" | "via">): { key: string; host: string } | null {
+  if (!peer.url) return null;
+  let url: URL;
+  try {
+    url = new URL(peer.url);
+  } catch {
+    return { key: "{host}", host: peer.url };
+  }
+  if (peer.via === "lan") return { key: "LAN {host}", host: url.hostname };
+  if (peer.via === "tailnet") return { key: "Tailscale {host}", host: url.hostname };
+  return { key: "{host}", host: url.host };
+}
+/**
+ * Whether pairing with `host` would go one way only: nothing the server could
+ * tell it reaches back, and this page is open at an address of this machine's
+ * own alone. Unsure, it says no.
+ */
+export function pairsOneWay(back: CallBack | undefined, host: string, page: string): boolean {
+  if (!back || !host || back.anywhere) return false;
+  if (!/^(localhost|127(\.\d+){3}|\[::1\])$/i.test(page)) return false;
+  return !back.lan || host.endsWith(".ts.net");
 }
 /** Whether a pasted text is an invite link, its code inside, before asking the server. */
 export function looksLikeInvite(text: string): boolean {

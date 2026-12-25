@@ -19,6 +19,8 @@ import {
   looksLikeInvite,
   pairProblem,
   pairReason,
+  pairsOneWay,
+  reachedAt,
   requestPairing,
   readyToPair,
   splitInvite,
@@ -27,6 +29,7 @@ import {
   readPeers,
   regrantPeer,
   removePeer,
+  type CallBack,
   type Discovered,
   type Grant,
   type Invite,
@@ -54,6 +57,7 @@ const { t } = useI18n();
 
 const name = ref(""),
   peers = ref<Peer[]>(),
+  back = ref<CallBack>(),
   error = ref("");
 const loading = ref(false);
 
@@ -177,6 +181,9 @@ const linkHost = computed(() => {
 });
 const tailnetLink = computed(() => linkHost.value.endsWith(".ts.net"));
 const tailnetUnknownHere = ref(false);
+const oneWay = computed(
+  () => linkOk.value && !live.value && pairsOneWay(back.value, linkHost.value, location.hostname),
+);
 const needsTailscale = computed(() => tailnetLink.value && (!!findError.value || tailnetUnknownHere.value));
 const checkingTailscale = ref(false);
 // Another machine's name says nothing about whether this one resolves.
@@ -222,6 +229,7 @@ async function load(quiet = false) {
     const before = removals,
       next = await readPeers();
     name.value = next.name;
+    back.value = next.back;
     // A removal that finished meanwhile reads the list again itself.
     if (before === removals) peers.value = next.peers;
     if (!quiet) error.value = "";
@@ -407,12 +415,9 @@ async function pairWith(machine: Discovered) {
 
 const sessionsOf = (listing: RemoteSessions, workspace: string) =>
   listing.sessions.filter(session => session.workspace_id === workspace);
-const host = (url: string | null) => {
-  try {
-    return url ? new URL(url).host : "";
-  } catch {
-    return url ?? "";
-  }
+const address = (peer: Peer) => {
+  const at = reachedAt(peer);
+  return at ? t(at.key, { host: at.host }) : t("No address this machine can reach");
 };
 const state = (peer: Peer) => (peer.online === true ? "online" : peer.online === false ? "offline" : "one-way");
 const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "Calls here only" } as const;
@@ -453,9 +458,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               <span :class="['machine-dot', state(peer)]" aria-hidden="true" />
               <div class="machine-name">
                 <strong>{{ peer.name }}</strong>
-                <small
-                  >{{ host(peer.url) || t("No address this machine can reach")
-                  }}<template v-if="peer.version"> · {{ peer.version }}</template> ·
+                <small :title="peer.url ?? undefined"
+                  >{{ address(peer) }}<template v-if="peer.version"> · {{ peer.version }}</template> ·
                   {{ t(STATE_LABELS[state(peer)]) }}</small
                 >
               </div>
@@ -661,6 +665,15 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             </button></span
           >
         </div>
+
+        <p v-if="oneWay && !needsTailscale" class="machine-hint pair-one-way" role="status">
+          {{
+            t(
+              "The other machine has no address to reach this one at, so this pairing will go one way: only from here to there. For both ways, turn on Remote access here, or start Tendly with --lan on a shared network.",
+            )
+          }}
+          <button type="button" class="link-button" @click="emit('remote')">{{ t("Remote access") }}</button>
+        </p>
 
         <div v-if="needsTailscale" class="machine-guide" role="alert">
           <strong><Icon name="globe" :size="15" />{{ t("Connect Tailscale on this machine first") }}</strong>
@@ -1071,6 +1084,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .pair-error,
 .pair-note,
+.pair-one-way,
 .pair-link > .machine-guide {
   grid-column: 1 / -1;
   margin-top: 8px;

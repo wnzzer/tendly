@@ -565,7 +565,9 @@ POST   /api/peers/{id}/open            { session_id? } a link to its window, sig
 GET    /api/peers/discover             machines on the tailnet, whether they run Tendly and whether they are this account's (mine)
 ```
 
-Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listing is what the other machine allows this one. Machines call each other under `/api/peer/` (`pair`, `hello`, `granted`, `unpair`, `sessions`, `ticket`, `call`) with `X-Tendly-Client: peer` and the key the called machine issued; nothing else accepts that key. `POST /api/auth` takes `{ ticket }` as well as `{ token }`. See [Security → Paired machines](security.md#paired-machines).
+Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listing is what the other machine allows this one. Machines call each other under `/api/peer/` (`pair`, `prove`, `hello`, `granted`, `unpair`, `sessions`, `ticket`, `call`) with `X-Tendly-Client: peer` and the key the called machine issued; nothing else accepts that key. `POST /api/auth` takes `{ ticket }` as well as `{ token }`. See [Security → Paired machines](security.md#paired-machines).
+
+In a listing, `url` is the address in use just now and `via` what it is (`lan`, `tailnet` or `other`); while the machine does not answer, `via` is absent and `url` is the one it is known by. `back` says whether a machine paired from here could reach this one: `anywhere`, or from the same `lan`. `hello`, `sessions` and `prove` answer with the called machine's `url` and `lan`, and a caller names its own LAN address in `X-Tendly-Lan` (empty for none); older versions ignore all of these, and `peer_api` stays 1.
 
 ## Updates
 
