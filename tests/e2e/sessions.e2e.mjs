@@ -336,7 +336,24 @@ test('many sessions: the list shows them all and the page archives a filtered se
   await allSessions(page);
   await page.locator('input[type=search]').fill('批量');
   await until(async () => (await page.locator('.sessions-row:not(.head)').count()) === 40, 5000, '40 rows');
+  // Only the first has it twice. Not a number: a workspace's path or an id may have that too.
+  await page.locator('input[type=search]').fill('很长的标题很长的标题');
+  await until(async () => (await page.locator('.page-heading p').innerText()) === `1 / ${(await listed()).length} 个会话`, 5000, 'the title to count what is listed');
+  await page.getByRole('button', { name: '清除搜索' }).click();
+  assert.ok(await page.locator('input[type=search]').evaluate(input => input.value === '' && input === document.activeElement), 'cleared, and ready for another word');
+  await page.locator('input[type=search]').fill('批量');
+  await until(async () => (await page.locator('.sessions-row:not(.head)').count()) === 40, 5000, '40 rows again');
+  // The bar for several at once pushes no row aside, is there wherever the list is, and covers no row at its end.
+  const place = selector => page.locator(selector).last().evaluate(element => { const { top, bottom } = element.getBoundingClientRect(); return { top, bottom }; });
+  const first = await place('.sessions-row.head');
   await page.locator('.sessions-row.head input[type=checkbox]').check();
+  await page.locator('.sessions-bulk').waitFor();
+  assert.deepEqual(await place('.sessions-row.head'), first);
+  const edge = (await place('.page-body')).bottom;
+  assert.ok((await place('.sessions-bulk')).bottom <= edge, 'in sight at the top of the list');
+  await page.locator('.page-body').evaluate(body => { body.scrollTop = body.scrollHeight; });
+  const bar = await place('.sessions-bulk');
+  assert.ok(bar.bottom <= edge && bar.top >= (await place('.sessions-row')).bottom, 'in sight at the end, below the last row');
   assert.match(await page.locator('.sessions-bulk strong').innerText(), /40/);
   await page.locator('.sessions-bulk .small-button', { hasText: '归档' }).click();
   await until(async () => (await listed()).filter(session => many.some(item => item.id === session.id)).every(session => session.archived_at), 15000, 'all archived');

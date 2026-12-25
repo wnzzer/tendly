@@ -416,9 +416,12 @@ export const zhCN: Readonly<Record<string, string>> = {
     "新会话会不经询问直接运行工具。只在完全信任的目录中使用。",
   "Switching to {branch} changes the files under these running sessions:":
     "切换到 {branch} 会改动这些运行中会话正在使用的文件：",
-  "End them and switch, or move a session to its own branch from its branch chip.":
-    "可以结束它们再切换，或者从会话的分支卡片把它移到自己的分支。",
+  "Or move a session to its own branch from its branch chip.": "也可以从会话的分支卡片把它移到自己的分支。",
   "End them and switch": "结束并切换",
+  "{count} running session uses these files:": "{count} 个运行中的会话正在用这些文件：",
+  "{count} running sessions use these files:": "{count} 个运行中的会话正在用这些文件：",
+  "{count} more": "还有 {count} 个",
+  "Last active {time}": "最后活动：{time}",
   Delete: "删除",
   "Rename branch…": "重命名分支…",
   // Git worktrees
@@ -2229,6 +2232,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "This backend does not report system details. Update Tendly on the host to see them.":
     "当前后端不提供系统详情，请在主机上更新 Tendly。",
   "{count} sessions": "{count} 个会话",
+  "{shown} / {count} sessions": "{shown} / {count} 个会话",
+  "Clear the search": "清除搜索",
   Refresh: "刷新",
   "Refresh allowance": "刷新额度",
   "Allowance updated for {name}.": "{name} 的额度已更新。",

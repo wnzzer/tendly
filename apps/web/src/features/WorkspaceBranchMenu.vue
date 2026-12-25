@@ -21,6 +21,7 @@ import { showToast } from "./toasts";
 import { WORKSPACE_GIT } from "./workspace-git";
 import { vLeaving } from "./leaving-rows";
 import ActionButton from "./ActionButton.vue";
+import BranchSwitchConfirm from "./BranchSwitchConfirm.vue";
 import GitMenu from "./GitMenu.vue";
 import Icon from "./Icon.vue";
 import LeavingRows from "./LeavingRows.vue";
@@ -617,7 +618,8 @@ function escape() {
 const rowId = (group: string, key: string) => `${group}:${key}`;
 /** Closes the open question or form and hands the focus back to its row. */
 function dismiss() {
-  const asked = confirming.value;
+  const asked = confirming.value ?? blocking.value;
+  const form = blocking.value?.group === CREATE;
   const key = renaming.value || (asked && rowId(asked.group, asked.key));
   const line = !!sweeping.value;
   resetRow();
@@ -626,7 +628,8 @@ function dismiss() {
       element => rowId(element.dataset.group ?? "", element.dataset.ref ?? "") === key,
     );
     const sweepButton = line ? panel.value?.querySelector<HTMLElement>(".ws-sweep") : undefined;
-    (sweepButton ?? row ?? search.value)?.focus();
+    const field = form ? panel.value?.querySelector<HTMLElement>(".ws-create input") : undefined;
+    (sweepButton ?? field ?? row ?? search.value)?.focus();
   });
 }
 async function beginCreate() {
@@ -677,10 +680,31 @@ async function run(work: () => Promise<Repo | unknown>, after?: () => void) {
     acting.value = false;
   }
 }
-/** Sessions in the workspace directory that a switch would change the files under. */
-const blocking = ref<{ branch: string; create: boolean; start?: string; titles: string[] }>();
-async function switchTo(branch: string, create = false, stopSessions = false, start?: string) {
-  branch = branch.trim();
+/** A switch, and where it was asked for: a row in one of the lists, or the form for a new branch. */
+interface Switch {
+  branch: string;
+  create?: boolean;
+  start?: string;
+  group: string;
+  key: string;
+}
+const CREATE = "create";
+/** Sessions in the workspace directory that this switch would change the files under. */
+const blocking = ref<Switch & { sessions: Array<{ title: string; updated_at: string }> }>();
+const asksUnder = (group: string, key: string) => blocking.value?.group === group && blocking.value.key === key;
+/** Opened upward, the panel would grow by the question and carry the row that was
+ * pressed away from under the pointer, with a button in its place. So it keeps
+ * the height it had, unless that leaves no room for the question. */
+const heldHeight = ref<number>();
+const ROOM_TO_ASK = 400;
+const panelStyle = computed(() =>
+  blocking.value && heldHeight.value
+    ? { ...place.value, maxHeight: `min(${place.value.maxHeight}, ${heldHeight.value}px)` }
+    : place.value,
+);
+async function switchTo(asked: Switch, stopSessions = false) {
+  const branch = asked.branch.trim(),
+    { create = false, start } = asked;
   if (!branch || branch === repo.value?.current || heldElsewhere(branch) || busy.value) return;
   acting.value = true;
   error.value = "";
@@ -695,21 +719,27 @@ async function switchTo(branch: string, create = false, stopSessions = false, st
     emit("switched");
     emit("changed");
   } catch (cause) {
-    const titles = cause instanceof ApiError && cause.status === 409 && !stopSessions ? await runningHere() : [];
-    if (titles.length && open.value) blocking.value = { branch, create, start, titles };
-    else tell(errorMessage(cause));
+    const sessions = cause instanceof ApiError && cause.status === 409 && !stopSessions ? await runningHere() : [];
+    if (sessions.length && open.value) {
+      // One question at a time.
+      resetRow();
+      const upward = "bottom" in place.value;
+      heldHeight.value = upward ? Math.max(panel.value?.getBoundingClientRect().height ?? 0, ROOM_TO_ASK) : undefined;
+      blocking.value = { ...asked, branch, sessions };
+    } else tell(errorMessage(cause));
   } finally {
     acting.value = false;
   }
 }
+/** Most recently active first. */
 async function runningHere() {
   try {
-    const sessions = await request<Array<{ title: string; status: string; checkout_path?: string | null }>>(
-      `/sessions?workspace_id=${encodeURIComponent(workspace)}`,
-    );
+    const sessions = await request<
+      Array<{ title: string; status: string; updated_at: string; checkout_path?: string | null }>
+    >(`/sessions?workspace_id=${encodeURIComponent(workspace)}`);
     return sessions
       .filter(session => !session.checkout_path && ["running", "starting", "waiting"].includes(session.status))
-      .map(session => session.title);
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
   } catch {
     return [];
   }
@@ -717,8 +747,8 @@ async function runningHere() {
 /** A remote branch: its local branch if there is one, else a new one tracking it. */
 function checkoutRemote(name: string) {
   const local = localFor(name);
-  if (repo.value?.branches.includes(local)) void switchTo(local);
-  else void switchTo(local, true, false, name);
+  const at = { branch: local, group: "remote", key: name };
+  void switchTo(repo.value?.branches.includes(local) ? at : { ...at, create: true, start: name });
 }
 /** Merge a branch into the current one, or rebase the current one onto it. */
 async function integrate(kind: "merge" | "rebase", rev: string) {
@@ -768,7 +798,7 @@ const menuItems = computed(() => {
             icon: "check",
             writes: true,
             off: isCurrent && t("Already on this branch"),
-            run: () => switchTo(key),
+            run: () => switchTo({ branch: key, group, key }),
           },
     kind !== "detached" && { label: t("Copy branch name"), icon: "clipboard", run: () => copy(key) },
     !!tree && { label: t("Copy path"), icon: "clipboard", run: () => copy(tree) },
@@ -928,7 +958,7 @@ onBeforeUnmount(() => {
       v-if="open"
       ref="panel"
       class="ws-branch-panel"
-      :style="place"
+      :style="panelStyle"
       role="dialog"
       tabindex="-1"
       :aria-label="t('Switch the workspace branch')"
@@ -954,28 +984,6 @@ onBeforeUnmount(() => {
       <div v-else-if="note" class="ws-branch-ok" role="status">{{ note }}</div>
       <p v-if="work.notice" class="ws-branch-error" role="alert">{{ work.notice }}</p>
       <p class="ws-said" role="status">{{ said }}</p>
-      <div v-if="blocking" v-confirm-bar class="ws-confirm ws-blocking" role="alertdialog">
-        <p>
-          {{ t("Switching to {branch} changes the files under these running sessions:", { branch: blocking.branch }) }}
-        </p>
-        <ul>
-          <li v-for="(title, index) in blocking.titles" :key="index" :title="title">{{ title }}</li>
-        </ul>
-        <p class="ws-branch-note">
-          {{ t("End them and switch, or move a session to its own branch from its branch chip.") }}
-        </p>
-        <div>
-          <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
-            {{ t("Cancel") }}</button><button
-            type="button"
-            class="ws-btn danger solid"
-            :disabled="busy"
-            @click="switchTo(blocking.branch, blocking.create, true, blocking.start)"
-          >
-            {{ t("End them and switch") }}
-          </button>
-        </div>
-      </div>
       <Skeleton v-if="!repo && !error" kind="rows" :count="4" />
       <template v-else-if="repo">
         <template v-for="group in [...groups, ...cleanGroups]" :key="group.key">
@@ -1130,7 +1138,11 @@ onBeforeUnmount(() => {
                         ? `${row.name} · ${t('Current')}`
                         : t('Switch this checkout to {branch}', { branch: row.name })
                   "
-                  @click="treeOf(row.name) ? openWorktrees(row.name) : switchTo(row.name)"
+                  @click="
+                    treeOf(row.name)
+                      ? openWorktrees(row.name)
+                      : switchTo({ branch: row.name, group: group.key, key: row.name })
+                  "
                   @keydown="isMenuKey($event) && openMenu($event, 'branch', row.name, group.key)"
                 >
                   <Icon :name="row.name === repo.current ? 'check' : 'branch'" :size="14" /><span>{{ row.name }}</span>
@@ -1188,6 +1200,14 @@ onBeforeUnmount(() => {
                   </ActionButton>
                 </div>
               </div>
+              <BranchSwitchConfirm
+                v-if="blocking && asksUnder(group.key, row.name)"
+                :branch="blocking.branch"
+                :sessions="blocking.sessions"
+                :busy="busy"
+                @cancel="dismiss"
+                @confirm="switchTo(blocking, true)"
+              />
               <p v-if="problems.get(row.name) && !leaving" :id="`${uid}-${group.key}-${row.name}`" class="ws-problem">
                 {{ problems.get(row.name) }}
               </p>
@@ -1315,6 +1335,14 @@ onBeforeUnmount(() => {
                     </ActionButton>
                   </div>
                 </div>
+                <BranchSwitchConfirm
+                  v-if="blocking && asksUnder('remote', entry.name)"
+                  :branch="blocking.branch"
+                  :sessions="blocking.sessions"
+                  :busy="busy"
+                  @cancel="dismiss"
+                  @confirm="switchTo(blocking, true)"
+                />
                 <p v-if="problems.get(entry.name) && !leaving" :id="`${uid}-remote-${entry.name}`" class="ws-problem">
                   {{ problems.get(entry.name) }}
                 </p>
@@ -1328,7 +1356,11 @@ onBeforeUnmount(() => {
             ><small>{{ worktrees.length }}</small
             ><Icon name="chevron" :size="14" />
           </button>
-          <form v-if="creating" class="ws-create" @submit.prevent="switchTo(created, true)">
+          <form
+            v-if="creating"
+            class="ws-create"
+            @submit.prevent="switchTo({ branch: created, create: true, group: CREATE, key: CREATE })"
+          >
             <input
               v-model="created"
               :placeholder="t('New branch name')"
@@ -1343,6 +1375,14 @@ onBeforeUnmount(() => {
           <button v-else type="button" class="ws-section-toggle ws-new" @click="beginCreate">
             <Icon name="plus" :size="14" />{{ t("New branch…") }}
           </button>
+          <BranchSwitchConfirm
+            v-if="blocking && asksUnder(CREATE, CREATE)"
+            :branch="blocking.branch"
+            :sessions="blocking.sessions"
+            :busy="busy"
+            @cancel="dismiss"
+            @confirm="switchTo(blocking, true)"
+          />
         </footer>
       </template>
     </div>
@@ -1812,23 +1852,6 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
   display: flex;
   justify-content: flex-end;
   gap: 6px;
-}
-.ws-blocking {
-  margin: 0 0 8px;
-}
-.ws-blocking ul {
-  margin: 0 0 8px;
-  padding-left: 18px;
-  font-size: var(--text-sm);
-  color: var(--ink);
-}
-.ws-blocking li {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ws-blocking .ws-branch-note {
-  color: var(--ink-soft);
 }
 .ws-rename,
 .ws-create {

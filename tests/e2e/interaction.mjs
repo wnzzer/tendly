@@ -6,6 +6,7 @@
 //   follow()    what was clicked keeps its place, and does not go away and come back
 //   shifted()   what is on show stays put while slower answers come in
 //   focusLost() the keyboard focus is somewhere after every action and every Esc
+//   asked()     a question that opens in place is at most 200px high and starts on Cancel
 //   feedback()  what was pressed says it is busy, and no other button changes its words
 //   refused()   a box or switch whose write failed shows what the server holds, and why, once
 //
@@ -266,6 +267,16 @@ function install() {
     said(words) {
       return [...document.querySelectorAll('body *')].filter(element => shown(element) && [...element.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.data.includes(words))).map(element => element.textContent.trim().replace(/\s+/g, ' '));
     },
+    /** The questions on show in the page itself, not in a dialog of their own; `fresh` leaves out those already noted. */
+    questions(fresh) {
+      const all = [...document.querySelectorAll('[role=alertdialog]:not([aria-modal=true])')].filter(shown);
+      const known = window.interaction.known ?? [];
+      if (!fresh) window.interaction.known = all;
+      return all.filter(element => !fresh || !known.includes(element)).map(element => ({
+        name: name(element), height: Math.round(element.getBoundingClientRect().height),
+        cancel: !!document.activeElement?.closest('[data-cancel]') && element.contains(document.activeElement),
+      }));
+    },
     focus() {
       const element = document.activeElement;
       return !element || element === document.body || element === document.documentElement ? null : name(element);
@@ -388,6 +399,23 @@ export async function focusLost(page) {
     await page.waitForTimeout(50);
   }
   return true;
+}
+
+/** 确认不大: does `act`, which asks something in place; what is wrong with the question. */
+export async function asked(page, act, { limit = 200 } = {}) {
+  await page.evaluate(() => { window.interaction.questions(); });
+  await act();
+  let found = [];
+  for (let turn = 0; turn < 200 && !found.length; turn++) {
+    await page.waitForTimeout(50);
+    found = await page.evaluate(() => window.interaction.questions(true));
+  }
+  if (!found.length) return ['nothing was asked'];
+  await quiet(page);
+  return (await page.evaluate(() => window.interaction.questions(true))).flatMap(({ name, height, cancel }) => [
+    ...(height > limit ? [`${name} is ${height}px high, more than ${limit}px`] : []),
+    ...(cancel ? [] : [`${name} does not start on Cancel`]),
+  ]);
 }
 
 /**

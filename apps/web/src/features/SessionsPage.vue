@@ -97,6 +97,16 @@ const hasFilters = computed(() =>
     ephemeral.value !== "all",
   ),
 );
+/** The number is of what is listed; of how many, once that is not all. */
+const counted = computed(() =>
+  filtered.value.length === props.sessions.length
+    ? t("{count} sessions", { count: props.sessions.length })
+    : t("{shown} / {count} sessions", { shown: filtered.value.length, count: props.sessions.length }),
+);
+function clearSearch() {
+  query.value = "";
+  searchInput.value?.focus();
+}
 function clearFilters() {
   query.value = "";
   workspaceId.value = "";
@@ -140,6 +150,12 @@ function check(session: Session, event: { shiftKey: boolean }) {
     event.shiftKey ? lastChecked : undefined,
   );
   lastChecked = session.id;
+}
+/** The bar may come up over the very row that was ticked. */
+async function keepInView(event: Event) {
+  const row = (event.currentTarget as HTMLElement).closest(".sessions-row");
+  await nextTick();
+  row?.scrollIntoView({ block: "nearest" });
 }
 function checkAll() {
   checkedIds.value = allChecked.value ? [] : [...visibleIds.value];
@@ -226,6 +242,7 @@ function rowKeydown(event: KeyboardEvent, session: Session) {
   if (event.key === " ") {
     event.preventDefault();
     check(session, event);
+    void keepInView(event);
     return;
   }
   if (isRename(event)) {
@@ -276,12 +293,7 @@ function relative(at?: string | null) {
 </script>
 
 <template>
-  <PageShell
-    named-above
-    :title="t('All sessions')"
-    :subtitle="t('{count} sessions', { count: sessions.length })"
-    @back="emit('back')"
-  >
+  <PageShell named-above :title="t('All sessions')" :subtitle="counted" @back="emit('back')">
     <template #actions
       ><ActionButton class="secondary-button" :busy="sessionsLoading" @click="emit('refreshSessions')">
         <Icon name="refresh" :size="14" />{{ t("Refresh") }}
@@ -289,8 +301,8 @@ function relative(at?: string | null) {
     >
     <div class="sessions-page">
       <div class="sessions-toolbar">
-        <label class="sessions-search field-box"
-          ><Icon name="search" :size="15" /><input
+        <div class="sessions-search field-box">
+          <Icon name="search" :size="15" /><input
             ref="searchInput"
             v-model="query"
             type="search"
@@ -302,7 +314,17 @@ function relative(at?: string | null) {
                 ?.focus()
             "
             :placeholder="t('Find a session…')"
-        /></label>
+          /><button
+            v-if="query"
+            type="button"
+            class="icon-button"
+            :aria-label="t('Clear the search')"
+            :title="t('Clear the search')"
+            @click="clearSearch"
+          >
+            <Icon name="close" :size="14" />
+          </button>
+        </div>
         <div class="sessions-segments" role="group" :aria-label="t('Filter sessions by archive state')">
           <button
             v-for="entry in ['current', 'archived', 'all'] as const"
@@ -343,51 +365,12 @@ function relative(at?: string | null) {
         <button v-if="hasFilters" class="text-button" @click="clearFilters">{{ t("Clear session filters") }}</button>
       </div>
 
-      <div v-if="checked.length || bulk" class="sessions-bulk" role="toolbar" :aria-label="t('Selected sessions')">
-        <strong v-if="bulk" class="sessions-bulk-running" role="status"
-          ><Spinner :size="13" />{{ t(BULK_LABELS[bulk.kind], { count: bulk.ids.length }) }}</strong
-        >
-        <strong v-else>{{ t("{count} selected", { count: checked.length }) }}</strong>
-        <button class="text-button" :disabled="!!bulk" @click="invert">{{ t("Invert selection") }}</button>
-        <span class="flex-spacer" />
-        <template v-if="confirmBulkDelete">
-          <span class="sessions-bulk-warning">{{
-            t("Delete {count} sessions? Their records and conversations are removed and cannot be restored.", {
-              count: toDelete.length,
-            })
-          }}</span>
-          <ActionButton class="small-button danger" :busy="!!bulk" :busy-label="t('Deleting…')" @click="bulkDelete">{{
-            t("Delete permanently")
-          }}</ActionButton>
-          <button class="small-button" :disabled="!!bulk" @click="confirmBulkDelete = false">{{ t("Cancel") }}</button>
-        </template>
-        <template v-else>
-          <button
-            class="small-button"
-            :disabled="!archiveSupported || !!bulk || !toArchive.length"
-            @click="bulkArchive(true)"
-          >
-            <Icon name="archive" :size="13" />{{ t("Archive") }}
-          </button>
-          <button
-            class="small-button"
-            :disabled="!archiveSupported || !!bulk || !toRestore.length"
-            @click="bulkArchive(false)"
-          >
-            <Icon name="restore" :size="13" />{{ t("Restore") }}
-          </button>
-          <button
-            class="small-button danger"
-            :disabled="!!bulk || !toDelete.length"
-            :title="t('Only archived or temporary sessions can be deleted.')"
-            @click="confirmBulkDelete = true"
-          >
-            {{ t("Delete") }}
-          </button>
-        </template>
-      </div>
-
-      <div class="sessions-table" role="table" :aria-label="t('All sessions')" :aria-busy="sessionsLoading">
+      <div
+        :class="['sessions-table', { 'has-bar': checked.length || bulk }]"
+        role="table"
+        :aria-label="t('All sessions')"
+        :aria-busy="sessionsLoading"
+      >
         <div class="sessions-row head" role="row">
           <span role="columnheader"
             ><input
@@ -422,7 +405,10 @@ function relative(at?: string | null) {
                 type="checkbox"
                 :checked="checkedSet.has(entry.session.id)"
                 :aria-label="t('Select {session}', { session: entry.session.title })"
-                @click="check(entry.session, $event)"
+                @click="
+                  check(entry.session, $event);
+                  keepInView($event);
+                "
             /></span>
             <button
               role="cell"
@@ -479,6 +465,51 @@ function relative(at?: string | null) {
         <p v-else-if="!filtered.length" class="sessions-empty" role="status">
           {{ t(hasFilters ? "No session matches these filters." : "No sessions yet.") }}
         </p>
+      </div>
+
+      <!-- After the list, so that it pushes no row aside as it comes and covers none at the end. -->
+      <div v-if="checked.length || bulk" class="sessions-bulk" role="toolbar" :aria-label="t('Selected sessions')">
+        <strong v-if="bulk" class="sessions-bulk-running" role="status"
+          ><Spinner :size="13" />{{ t(BULK_LABELS[bulk.kind], { count: bulk.ids.length }) }}</strong
+        >
+        <strong v-else>{{ t("{count} selected", { count: checked.length }) }}</strong>
+        <button class="text-button" :disabled="!!bulk" @click="invert">{{ t("Invert selection") }}</button>
+        <span class="flex-spacer" />
+        <template v-if="confirmBulkDelete">
+          <span class="sessions-bulk-warning">{{
+            t("Delete {count} sessions? Their records and conversations are removed and cannot be restored.", {
+              count: toDelete.length,
+            })
+          }}</span>
+          <ActionButton class="small-button danger" :busy="!!bulk" :busy-label="t('Deleting…')" @click="bulkDelete">{{
+            t("Delete permanently")
+          }}</ActionButton>
+          <button class="small-button" :disabled="!!bulk" @click="confirmBulkDelete = false">{{ t("Cancel") }}</button>
+        </template>
+        <template v-else>
+          <button
+            class="small-button"
+            :disabled="!archiveSupported || !!bulk || !toArchive.length"
+            @click="bulkArchive(true)"
+          >
+            <Icon name="archive" :size="13" />{{ t("Archive") }}
+          </button>
+          <button
+            class="small-button"
+            :disabled="!archiveSupported || !!bulk || !toRestore.length"
+            @click="bulkArchive(false)"
+          >
+            <Icon name="restore" :size="13" />{{ t("Restore") }}
+          </button>
+          <button
+            class="small-button danger"
+            :disabled="!!bulk || !toDelete.length"
+            :title="t('Only archived or temporary sessions can be deleted.')"
+            @click="confirmBulkDelete = true"
+          >
+            {{ t("Delete") }}
+          </button>
+        </template>
       </div>
 
       <Teleport to="body"
@@ -560,7 +591,20 @@ function relative(at?: string | null) {
   color: var(--ink-soft);
   font-size: var(--text-sm);
 }
+/* The browser's own, blue and unlike any other here. */
+.sessions-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.sessions-search > .icon-button {
+  position: relative;
+  margin-right: -6px;
+}
+/* Held at the bottom of the window while there are rows below it. */
 .sessions-bulk {
+  position: sticky;
+  z-index: 1;
+  /* Into the page's own padding: 8px from its edge. */
+  bottom: -16px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -568,8 +612,13 @@ function relative(at?: string | null) {
   padding: 8px 12px;
   border-radius: var(--radius-md);
   background: var(--accent-soft);
+  box-shadow: var(--shadow-md);
   font-size: var(--text-sm);
   color: var(--accent-ink);
+}
+/* What is scrolled to, by a key or a tick, stops clear of the bar. */
+.sessions-table.has-bar :is(.sessions-row, .sessions-title, input, .icon-button) {
+  scroll-margin-bottom: 64px;
 }
 .sessions-bulk-running {
   display: inline-flex;
@@ -726,6 +775,18 @@ function relative(at?: string | null) {
   }
   .sessions-row {
     min-height: 60px;
+  }
+  /* 40px to a finger, whatever it looks like. */
+  .sessions-search > .icon-button::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+  .sessions-bulk {
+    bottom: -8px;
+  }
+  .sessions-table.has-bar :is(.sessions-row, .sessions-title, input, .icon-button) {
+    scroll-margin-bottom: 104px;
   }
   .sessions-filters select {
     flex: 1 1 140px;

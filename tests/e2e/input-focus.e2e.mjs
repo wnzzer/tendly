@@ -230,6 +230,10 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     const page = await open(options, '/sessions');
     await page.locator('.sessions-search').waitFor();
     await check(page, 'sessions', { within: '.page-shell', atLeast: 5 });
+    // With something in it, the search has a button of its own beside the field.
+    await page.locator('.sessions-search input').fill('a');
+    await page.locator('.sessions-search button').waitFor();
+    await check(page, 'sessions, searched', { within: '.sessions-search' });
   });
 
   test(`${device}: Git changes, history and worktrees`, async () => {
