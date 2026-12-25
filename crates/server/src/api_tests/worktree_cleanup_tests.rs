@@ -2,7 +2,9 @@
 //! what must stay stays. Everything here is a temporary repository.
 
 use super::agent_roles_tests::{agent_call, names, running, tools_of};
-use super::orchestrator_tests::{approved, git, stall_fixture, ticket as planned, token_of};
+#[cfg(unix)]
+use super::orchestrator_tests::token_of;
+use super::orchestrator_tests::{approved, git, stall_fixture, ticket as planned};
 use super::*;
 use chrono::Utc;
 use std::path::Path;
@@ -1242,6 +1244,7 @@ async fn an_old_worktree_that_cannot_be_recorded_is_not_removed() {
     // Nothing there is written over or through, nor another one's id taken.
     let other = rig.delivered("other", 1);
     let other_id = other.record.unwrap().to_string();
+    #[cfg(unix)]
     let sentinel = rig.f.path.join("sentinel");
     let half = Uuid::new_v4().to_string();
     #[cfg(unix)]
