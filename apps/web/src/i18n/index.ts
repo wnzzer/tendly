@@ -2208,6 +2208,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "This backend does not report system details. Update Tendly on the host to see them.":
     "当前后端不提供系统详情，请在主机上更新 Tendly。",
   "{count} sessions": "{count} 个会话",
+  "{shown} / {count} sessions": "{shown} / {count} 个会话",
+  "Clear the search": "清除搜索",
   Refresh: "刷新",
   "Refresh allowance": "刷新额度",
   "Allowance updated for {name}.": "{name} 的额度已更新。",
