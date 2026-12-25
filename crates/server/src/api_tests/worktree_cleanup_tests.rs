@@ -1325,6 +1325,11 @@ async fn uploads_wait_for_the_lock_only_once_they_have_arrived() {
 // ---------------------------------------------------------------------------
 // Deleting one by hand.
 
+/// `relative` under `root` with this system's separators, as a refusal names it.
+fn native(root: &Path, relative: &str) -> PathBuf {
+    root.join(relative).components().collect()
+}
+
 impl Rig {
     fn added(&self, name: &str, branch: &str) -> PathBuf {
         let path = self.path_of(name);
@@ -1366,7 +1371,7 @@ async fn deleting_by_hand_never_takes_a_checkout_inside_along() {
     ] {
         for kind in ["worktree", "clone", "bare", "foreign"] {
             let outer = rig.added(key, key);
-            let inner = outer.join(inside);
+            let inner = native(&outer, inside);
             fs::create_dir_all(inner.parent().unwrap()).unwrap();
             let to = inner.to_str().unwrap();
             match kind {
@@ -1563,7 +1568,7 @@ async fn cleaning_up_merged_branches_keeps_what_is_only_in_their_worktrees() {
     });
     build_output(&trees[0]);
     fs::write(trees[1].join(".env"), "KEY=x").unwrap();
-    let inner = trees[2].join("target/inner");
+    let inner = native(&trees[2], "target/inner");
     git(&rig.repo, &["init", "-q", inner.to_str().unwrap()]);
     let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
     // An agent commits there while the disk is searched.
@@ -1576,7 +1581,9 @@ async fn cleaning_up_merged_branches_keeps_what_is_only_in_their_worktrees() {
     assert!(trees[1].join(".env").exists() && rig.has_branch("env"));
     assert!(inner.join(".git").exists() && rig.has_branch("nested"));
     assert!(trees[3].join("late").exists() && rig.has_branch("moving"));
-    let said = done["results"].to_string();
+    // The reasons as written: in the JSON text a Windows path is escaped.
+    let said = done["results"].as_array().unwrap().iter();
+    let said: String = said.filter_map(|row| row["reason"].as_str()).collect();
     assert!(said.contains("files Git ignores: .env"), "{said}");
     assert!(said.contains(inner.to_str().unwrap()), "{said}");
 }
@@ -1595,13 +1602,14 @@ async fn finishing_a_task_is_bound_to_its_worktree_too() {
     fs::write(made.path.join(".env"), "KEY=x").unwrap();
     let (code, refused) = close(&shown["confirm"]).await;
     assert_eq!(code, StatusCode::CONFLICT, "{refused}");
-    let inner = made.path.join("dist/inner");
+    let inner = native(&made.path, "dist/inner");
     git(&rig.repo, &["init", "-q", inner.to_str().unwrap()]);
     for action in ["close", "merge"] {
         let input = json!({ "confirm": state().await["confirm"] });
         let (code, refused) = call(rig.f.app(), "POST", &format!("{url}/{action}"), input).await;
         assert_eq!(code, StatusCode::CONFLICT, "{refused}");
-        assert!(refused.to_string().contains(inner.to_str().unwrap()));
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(inner.to_str().unwrap()), "{error}");
     }
     fs::remove_dir_all(&inner).unwrap();
     // Unchanged since it was shown, it goes.
