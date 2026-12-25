@@ -675,4 +675,10 @@ function reconnect() {
   margin-top: 7px;
   line-height: 17px;
 }
+@media (max-width: 760px) {
+  /* Out in the body, yet under the drawers (.app-body, 40) and over the title bar (30). */
+  .session-tab-menu:not([open]) {
+    z-index: 35;
+  }
+}
 </style>

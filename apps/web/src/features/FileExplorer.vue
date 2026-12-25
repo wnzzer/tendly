@@ -1067,7 +1067,9 @@ defineExpose({ reveal });
     visibility: visible !important;
   }
   .tree-more {
-    position: static;
+    position: relative;
+    top: auto;
+    right: auto;
     flex: none;
     width: 40px;
     height: 40px;
@@ -1160,6 +1162,12 @@ defineExpose({ reveal });
 @media (prefers-reduced-motion: reduce) {
   .tree-disclosure > svg {
     transition: none;
+  }
+}
+@media (max-width: 760px) {
+  .file-breadcrumb > button {
+    min-width: 40px;
+    min-height: 40px;
   }
 }
 </style>

@@ -148,4 +148,9 @@ function bytes(value: number) {
     white-space: nowrap;
   }
 }
+@media (max-width: 760px) {
+  .host-usage-chip {
+    min-height: 40px;
+  }
+}
 </style>

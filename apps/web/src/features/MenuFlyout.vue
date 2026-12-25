@@ -35,26 +35,44 @@ const style = computed(() => ({
 }));
 let timer: ReturnType<typeof setTimeout> | undefined;
 
+const EDGE = 8;
+let sizes: ResizeObserver | undefined;
+/**
+ * Beside its row: on the right, on the left where only that has the room, and
+ * over the menu where neither has. Kept on screen by its real size: moved up as
+ * far as it must, and never taller than the window, so a long list scrolls to
+ * its last row. On a phone it opens inline in the sheet, which scrolls instead.
+ */
+function place() {
+  const row = trigger.value?.getBoundingClientRect();
+  if (!row) return;
+  const menu = flyout.value,
+    width = Math.max(props.width, menu?.offsetWidth ?? 0),
+    height = menu ? menu.scrollHeight + menu.offsetHeight - menu.clientHeight : 0,
+    right = window.innerWidth - EDGE,
+    bottom = (window.visualViewport?.height ?? window.innerHeight) - EDGE,
+    left = row.right + 4 + width <= right ? row.right + 4 : row.left - 4 - width;
+  const top = Math.max(EDGE, Math.min(row.top - 5, bottom - height));
+  position.value = {
+    left: left >= EDGE ? left : Math.max(EDGE, right - width),
+    top,
+    ...(menu && { maxHeight: Math.max(0, bottom - top) }),
+  };
+}
 async function show(focus: boolean) {
   clearTimeout(timer);
-  const row = trigger.value?.getBoundingClientRect();
-  if (row) {
-    const left = row.right + 4 + props.width <= window.innerWidth - 8 ? row.right + 4 : row.left - 4 - props.width;
-    position.value = { left: Math.max(4, left), top: Math.max(4, row.top - 5) };
-  }
+  place();
   open.value = true;
   await nextTick();
-  // Kept on screen once its real height is known: moved up as far as it must,
-  // and never taller than the window, so a long list scrolls to its last row.
-  // On a phone it opens inline in the sheet, which scrolls instead.
+  place();
   const menu = flyout.value;
-  if (menu && getComputedStyle(menu).position === "fixed") {
-    const bottom = (window.visualViewport?.height ?? window.innerHeight) - 8;
-    const top = Math.max(8, Math.min(position.value.top, bottom - menu.scrollHeight));
-    position.value = { ...position.value, top, maxHeight: Math.max(0, bottom - top) };
-    await nextTick();
-    revealItem(menu, menu.querySelector(SELECTED_ITEM));
+  if (menu && typeof ResizeObserver !== "undefined") {
+    sizes?.disconnect();
+    sizes = new ResizeObserver(place);
+    sizes.observe(menu);
   }
+  await nextTick();
+  if (menu && getComputedStyle(menu).position === "fixed") revealItem(menu, menu.querySelector(SELECTED_ITEM));
   if (focus) flyout.value?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
 }
 function keep() {
@@ -75,7 +93,10 @@ function click() {
   if (props.onActivate) props.onActivate();
   else void show(true);
 }
-onBeforeUnmount(() => clearTimeout(timer));
+onBeforeUnmount(() => {
+  clearTimeout(timer);
+  sizes?.disconnect();
+});
 </script>
 
 <template>
@@ -172,7 +193,9 @@ onBeforeUnmount(() => clearTimeout(timer));
 .menu-flyout {
   position: fixed;
   z-index: 71;
-  overflow-y: auto;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  overflow: hidden auto;
   overscroll-behavior: contain;
   padding: 5px;
   background: var(--surface);
@@ -193,7 +216,7 @@ onBeforeUnmount(() => clearTimeout(timer));
   text-align: left;
   font-size: var(--text-sm);
   color: var(--ink-soft);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .menu-flyout > button > svg {
@@ -225,6 +248,7 @@ onBeforeUnmount(() => clearTimeout(timer));
 @media (max-width: 760px) {
   .menu-flyout {
     position: static;
+    width: auto;
     max-height: none !important;
     overflow: visible;
     min-width: 0 !important;

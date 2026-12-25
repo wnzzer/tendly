@@ -1433,4 +1433,10 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
     display: none;
   }
 }
+@media (max-width: 760px) {
+  .filters,
+  .filter-row {
+    gap: 12px 6px;
+  }
+}
 </style>

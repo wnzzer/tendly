@@ -2689,6 +2689,51 @@ body[data-page] .session-tab-menu {
   visibility: hidden !important;
 }
 
+/*
+ * What a finger takes. On a phone everything that can be pressed answers on at
+ * least 40 by 40, however small it is drawn: the rest is an unseen area around
+ * it, so nothing moves. Fields have no such area and are drawn that high.
+ * Where two stand closer than that, their own component makes the room: the
+ * areas must not lie over one another (tests/e2e/interaction.mjs, `small`).
+ * One property places it, so a component that uses `::after` itself or sets
+ * another `inset` has the last word. Links are left out: most are within text.
+ */
+@media (max-width: 760px) {
+  :where(button, summary, [role="button"], [role="switch"], label:has(input:is([type="checkbox"], [type="radio"]))) {
+    position: relative;
+  }
+  :where(
+    button,
+    summary:not(:has(button, a, input)),
+    [role="button"]:not(:has(button, a, input)),
+    label:has(input:is([type="checkbox"], [type="radio"]))
+  )::after {
+    content: "";
+    position: absolute;
+    inset: min(0px, (100% - 40px) / 2);
+  }
+  :where(
+    select,
+    textarea,
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"])
+  ) {
+    min-height: 40px;
+  }
+  .icon-button {
+    width: 40px;
+    height: 40px;
+  }
+  /* Its ::after is the thumb. */
+  .preference-switch::before {
+    content: "";
+    position: absolute;
+    inset: min(0px, (100% - 40px) / 2);
+  }
+  .drawer-git .ws-branch {
+    min-height: 40px;
+  }
+}
+
 /* Present for assistive tech and password managers, invisible on screen. */
 .sr-only {
   position: absolute;

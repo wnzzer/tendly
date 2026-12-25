@@ -224,4 +224,14 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onOutside));
   font-size: var(--text-xs);
   color: var(--muted);
 }
+@media (max-width: 760px) {
+  .model-picker-input > input {
+    padding-right: 44px;
+  }
+  .model-picker-toggle {
+    width: 40px;
+    height: 40px;
+    margin: 0 0 0 -40px;
+  }
+}
 </style>

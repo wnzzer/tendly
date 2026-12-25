@@ -885,4 +885,12 @@ onBeforeUnmount(() => {
   color: var(--danger);
   min-width: 16px;
 }
+@media (max-width: 760px) {
+  .git-amend {
+    min-height: 40px;
+  }
+  .git-commit-buttons > .git-commit-more {
+    width: 40px;
+  }
+}
 </style>

@@ -1163,7 +1163,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
   white-space: normal;
 }
 .git-pane.is-phone .git-tree-statuses button {
-  min-height: 36px;
+  min-height: 40px;
 }
 .git-pane.is-phone .git-tree-session {
   min-height: 32px;
@@ -1266,6 +1266,16 @@ label.git-clean-row {
   }
   .git-clean-row {
     min-height: 44px;
+  }
+}
+@media (max-width: 760px) {
+  .git-tree-statuses button {
+    min-height: 40px;
+  }
+}
+@media (max-width: 760px) {
+  .git-clean h3 .text-button {
+    min-height: 40px;
   }
 }
 </style>

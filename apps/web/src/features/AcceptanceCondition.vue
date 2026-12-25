@@ -143,17 +143,17 @@ const more = computed(
 
 <template>
   <div :class="['ac-item', state]">
-    <input
-      v-if="editable"
-      ref="box"
-      type="checkbox"
-      class="ac-mark ac-check"
-      :checked="condition.met"
-      :disabled="busy"
-      :aria-label="condition.label"
-      :aria-busy="saving || undefined"
-      @change="toggle(($event.target as HTMLInputElement).checked)"
-    />
+    <label v-if="editable" class="ac-tick"
+      ><input
+        ref="box"
+        type="checkbox"
+        class="ac-mark ac-check"
+        :checked="condition.met"
+        :disabled="busy"
+        :aria-label="condition.label"
+        :aria-busy="saving || undefined"
+        @change="toggle(($event.target as HTMLInputElement).checked)"
+    /></label>
     <span v-else :class="['ac-mark', state]" aria-hidden="true">
       <Icon v-if="state === 'passed'" name="check" :size="14" />
       <Icon v-else-if="state === 'failed'" name="close" :size="13" />
@@ -258,6 +258,10 @@ const more = computed(
 }
 .ac-mark.failed {
   color: var(--danger);
+}
+.ac-tick {
+  display: flex;
+  align-items: flex-start;
 }
 .ac-check {
   width: 14px;
@@ -434,5 +438,11 @@ const more = computed(
   font-size: var(--text-xs);
   line-height: 1.6;
   white-space: pre;
+}
+@media (max-width: 760px) {
+  /* The box answers all around it; the next one stays clear of that. */
+  .ac-item:has(> .ac-tick) {
+    min-height: 40px;
+  }
 }
 </style>

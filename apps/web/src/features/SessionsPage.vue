@@ -380,13 +380,14 @@ function relative(at?: string | null) {
       >
         <div class="sessions-row head" role="row">
           <span role="columnheader"
-            ><input
-              type="checkbox"
-              :checked="allChecked"
-              :indeterminate="checked.length > 0 && !allChecked"
-              :aria-label="t(allChecked ? 'Select none' : 'Select all')"
-              @change="checkAll"
-          /></span>
+            ><label class="sessions-check"
+              ><input
+                type="checkbox"
+                :checked="allChecked"
+                :indeterminate="checked.length > 0 && !allChecked"
+                :aria-label="t(allChecked ? 'Select none' : 'Select all')"
+                @change="checkAll" /></label
+          ></span>
           <span role="columnheader">{{ t("Session") }}</span><span role="columnheader">{{ t("Workspace") }}</span
           ><span role="columnheader">{{ t("Status") }}</span
           ><span role="columnheader">{{ t("Updated") }}</span
@@ -408,15 +409,16 @@ function relative(at?: string | null) {
             data-menu-row
           >
             <span role="cell"
-              ><input
-                type="checkbox"
-                :checked="checkedSet.has(entry.session.id)"
-                :aria-label="t('Select {session}', { session: entry.session.title })"
-                @click="
-                  check(entry.session, $event);
-                  keepInView($event);
-                "
-            /></span>
+              ><label class="sessions-check"
+                ><input
+                  type="checkbox"
+                  :checked="checkedSet.has(entry.session.id)"
+                  :aria-label="t('Select {session}', { session: entry.session.title })"
+                  @click="
+                    check(entry.session, $event);
+                    keepInView($event);
+                  " /></label
+            ></span>
             <button
               role="cell"
               type="button"
@@ -757,8 +759,16 @@ function relative(at?: string | null) {
 }
 @media (max-width: 760px) {
   .sessions-row {
-    grid-template-columns: 32px minmax(0, 1fr) auto 40px;
-    padding-left: var(--space-2);
+    grid-template-columns: 40px minmax(0, 1fr) auto 40px;
+    padding-left: 0;
+  }
+  .sessions-row.head {
+    min-height: 40px;
+  }
+  .sessions-check {
+    display: grid;
+    place-items: center;
+    height: 40px;
   }
   .sessions-row > :nth-child(3),
   .sessions-row > :nth-child(5) {

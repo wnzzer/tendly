@@ -167,4 +167,10 @@ const openNotice = (notice: { ticketId?: string; requirementId?: string }) => {
 .orch-batch-open:hover {
   background: var(--fill);
 }
+@media (max-width: 760px) {
+  .orch-batch summary,
+  .orch-batch-row:has(button) {
+    min-height: 40px;
+  }
+}
 </style>

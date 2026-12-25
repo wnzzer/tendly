@@ -324,4 +324,17 @@ function open(event: Event, ticketId: string) {
 .compact .plan-key {
   color: var(--faint);
 }
+@media (max-width: 760px) {
+  .plan-row,
+  .compact .plan-row {
+    min-height: 40px;
+    align-items: center;
+  }
+  /* Room around the risk level for a finger: the line clips what reaches out of it. */
+  .plan-row > .nm:has(.risk-badge) {
+    margin-left: -9px;
+    padding-left: 9px;
+    line-height: 40px;
+  }
+}
 </style>

@@ -942,4 +942,38 @@ defineExpose({ revealSession });
     transition: none;
   }
 }
+@media (max-width: 760px) {
+  /* The lists reach to the drawer's edge, so that they do not cut off what is pressed there. */
+  .workspace-sidebar,
+  .workspace-groups {
+    margin-left: calc(var(--space-2) * -1);
+    padding-left: var(--space-2);
+  }
+  /* From the drawer's edge to the name, which stays where it was. */
+  .workspace-disclosure {
+    width: 40px;
+    margin: 0 -4px 0 -14px;
+  }
+  .workspace-group-title {
+    align-items: center;
+  }
+  .workspace-group-name {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .workspace-group-title :deep(.ws-branch.compact) {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .workspace-group-actions > .icon-button {
+    width: 40px;
+  }
+  .workspace-group-label {
+    height: 40px;
+  }
+  .workspace-group-label > .icon-button {
+    width: 40px;
+    height: 40px;
+  }
+}
 </style>

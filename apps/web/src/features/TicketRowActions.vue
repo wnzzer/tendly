@@ -278,4 +278,13 @@ const hasMenu = computed(() => !!(props.title ?? props.copy) || !!props.actions.
     height: 34px;
   }
 }
+@media (max-width: 760px) {
+  .tr-main {
+    min-height: 40px;
+  }
+  .tr-more-btn {
+    width: 40px;
+    height: 40px;
+  }
+}
 </style>

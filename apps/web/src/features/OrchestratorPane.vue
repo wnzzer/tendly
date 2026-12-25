@@ -4047,4 +4047,15 @@ async function setUp() {
   line-height: 1.6;
   text-align: center;
 }
+@media (max-width: 760px) {
+  .gh-row,
+  .gh,
+  .tr {
+    min-height: 40px;
+  }
+  .gh-info {
+    width: 40px;
+    height: 40px;
+  }
+}
 </style>

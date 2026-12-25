@@ -879,6 +879,24 @@
     padding: 0;
   }
 }
+/* A finger needs 40px for a key, which one row has no room for: the arrows,
+   Enter and the rest go on a line of their own. */
+@media (max-width: 760px) {
+  .terminal-keys-row {
+    flex-wrap: wrap;
+  }
+  .terminal-keys button,
+  .terminal-keys button.key-text {
+    min-width: 40px;
+  }
+}
+@media (max-width: 440px) {
+  .terminal-keys-sep:has(+ [data-key="left"]) {
+    flex-basis: 100%;
+    height: 0;
+    margin: 0;
+  }
+}
 /* Back down to the newest output after reading up through a long answer. It
    floats above the on-screen keys, whose height depends on how many rows are open. */
 .terminal-latest {
@@ -2305,4 +2323,18 @@ label.setting-row.stack {
   text-overflow: ellipsis;
   vertical-align: middle;
   white-space: nowrap;
+}
+
+/* On a phone: a finger's 40px where the rows around leave no unseen room for it (styles.css). */
+@media (max-width: 760px) {
+  .git-group > header {
+    min-height: 40px;
+  }
+  .git-pane.is-phone .git-group > header {
+    padding-block: 0;
+  }
+  .terminal-attach,
+  .terminal-find {
+    min-height: 40px;
+  }
 }
