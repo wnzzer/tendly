@@ -48,3 +48,20 @@ new dialog or page with a field needs a test here that opens it.
 `TENDLY_E2E_FAILURES=dir` only of what is wrong, `TENDLY_E2E_FIELDS=1` lists
 them. It is the one file here that CI runs (the `input-focus` job of
 `check.yml`), so it has to pass on Linux as well: `pnpm test:input-focus`.
+
+## Interaction
+
+`interaction.e2e.mjs` opens every page and every dialog and checks four things:
+rows can be clicked at their left, middle and right; nothing on show moves when
+slow answers come in or a row is opened; the focus is somewhere after each
+action and each Esc; what was pressed is what looks busy. The rules are in
+`docs/ui-design.md`, 5.0.1, the measuring in `interaction.mjs`. It compares
+places and order, never milliseconds.
+
+Pages come from `router.ts`. A dialog has to be in `DIALOGS`, with how to open
+it or why it cannot be; `interaction-coverage.test.mjs` in the unit tests fails
+for one that is not. Add an action to the `actions` group when it changes what
+is on show or writes to the server.
+
+`node --test --test-name-pattern="dialog GitPrompt" tests/e2e/interaction.e2e.mjs`
+runs one check. If one fails only on a busy machine, run it alone.
