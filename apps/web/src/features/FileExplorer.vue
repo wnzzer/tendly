@@ -267,12 +267,12 @@ const refreshing = ref(false);
 const restoring = ref(false);
 const restoredLate = useDelayed(() => restoring.value, 5000);
 const held = computed(() => restoring.value && !restoredLate.value);
+const reading = (state?: TreeDirectory) => !!state?.loading && !state.loaded;
 /**
  * A folder that takes a while says so in its own row: the rows below it move
  * once, when its files are there. A quick one shows nothing in between.
  */
 const slowFolder = useDelayed(() => [...directories.value.values()].some(reading));
-const reading = (state?: TreeDirectory) => !!state?.loading && !state.loaded;
 const treeElement = ref<HTMLElement>();
 const rowElements = new Map<string, HTMLElement>();
 let generation = 0,

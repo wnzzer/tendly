@@ -67,7 +67,9 @@ async function visit(browser, size) {
   await context.addInitScript(record);
   const page = await context.newPage();
   page.setDefaultTimeout(20000);
-  return { page, close: () => context.close() };
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.stack ?? String(error)));
+  return { page, close: async () => { await context.close(); assert.deepEqual(errors, [], 'the page raised no error'); } };
 }
 const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`) }); };
 before(async () => { if (SHOTS) await mkdir(SHOTS, { recursive: true }); });
