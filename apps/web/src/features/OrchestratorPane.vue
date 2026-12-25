@@ -3014,7 +3014,7 @@ async function setUp() {
   inset: 0;
   z-index: 4;
   border: 0;
-  background: color-mix(in srgb, var(--ink) 22%, transparent);
+  background: var(--overlay);
 }
 .orch-main {
   position: relative;
