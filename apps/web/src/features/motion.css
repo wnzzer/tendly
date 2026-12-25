@@ -83,6 +83,19 @@
   animation: row-leave var(--duration-normal) var(--ease-out) forwards;
 }
 
+/* A long section folded away and opened again: a `<Transition name="fold">`
+   round its content. It opens as any fold does; shut, it closes up in one
+   piece, so that what is below does not jump. */
+.fold-enter-active {
+  animation: reveal var(--duration-normal) var(--ease-out);
+}
+.fold-leave-active {
+  interpolate-size: allow-keywords;
+  overflow: hidden;
+  pointer-events: none;
+  animation: row-leave var(--duration-normal) var(--ease-out) forwards;
+}
+
 /* Menus and dialogs. The context menu and the branch menu are not listed: they
    place themselves by measuring, and are looked after elsewhere. */
 .tr-menu,

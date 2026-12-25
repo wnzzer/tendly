@@ -11,7 +11,7 @@ import { computed, inject, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
 import { SESSION_ACTIONS } from "./session-actions-context";
-import { archivedBrainIds, knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
+import { archivedBrainIds, brainWaiting, knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
@@ -53,7 +53,7 @@ async function refresh() {
 defineExpose({ refresh });
 
 const running = computed(() => brains.value.reduce((sum, brain) => sum + brain.running, 0));
-const waiting = computed(() => brains.value.reduce((sum, brain) => sum + brain.waiting, 0));
+const waiting = computed(() => brains.value.reduce((sum, brain) => sum + brainWaiting(brain), 0));
 
 // A session appears in one place: the super agent's under it, unless the
 // person asks to see them in their workspaces too.
@@ -142,7 +142,9 @@ const brainItems = (brain: (typeof brains.value)[number]) =>
     <div v-for="brain in brains" :key="brain.session.id" class="sa-row" data-menu-row>
       <button class="sa-h sa-brain" data-menu-focus @click="emit('open', brain.session.id)">
         <span class="sa-brain-name">{{ nameOf(brain) }}</span>
-        <span v-if="brain.waiting" class="sa-count wait" :title="t('Waiting for you')"><i />{{ brain.waiting }}</span>
+        <span v-if="brainWaiting(brain)" class="sa-count wait" :title="t('Waiting for you')"
+          ><i />{{ brainWaiting(brain) }}</span
+        >
         <i v-else-if="brain.running" class="sa-running" :title="t('Running')" />
       </button>
       <div v-if="actions" class="sa-more">

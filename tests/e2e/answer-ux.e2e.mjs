@@ -104,7 +104,8 @@ test('quick replies, a copied command and an automatic check answer a worker', a
       await look.request.post(gateway.base + '/api/auth', { headers: { 'X-Tendly-Client': 'web' }, data: { token: gateway.token } });
       const shot = await look.newPage();
       await shot.goto(gateway.base);
-      // The "waiting for you" list opened: the same replies, command and status as under the rows.
+      // The "waiting for you" list opened, as it is while the panel is shut: the same replies, command and status as under the rows.
+      if (!phone) await shot.locator('.dh-close').click();
       await shot.locator('.att-toggle').first().click();
       await shot.locator('.att-row').first().waitFor();
       await shot.getByRole('button', { name: '可以发布' }).first().waitFor();

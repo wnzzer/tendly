@@ -6,7 +6,7 @@
  */
 import { serverText } from "./server-text";
 import type { EndpointProfile, ProviderKind, Session } from "@tendly/protocol";
-import { computed, ref, shallowRef } from "vue";
+import { computed, reactive, ref, shallowRef } from "vue";
 import { json, request } from "./api";
 import { permissionTarget, type PermissionRequest } from "./chat-approvals";
 import { profileUsable } from "./profile-preferences";
@@ -589,6 +589,17 @@ export const withdrawBrainMessage = (brainId: string, messageId: string) =>
 export const knownBrains = shallowRef<BrainSummary[]>([]);
 /** The ticket a session belongs to and its part in it, for the sidebar row's mark. */
 export const ticketMarks = computed(() => ticketSessionMarks(knownBrains.value));
+/**
+ * What an open super agent's pane says waits for the person, by pane: read more
+ * often than the brains are, and by the screen's own rules, so the sidebar
+ * takes that number over the server's while there is one.
+ */
+export const paneWaiting = reactive(new Map<string, { brain: string; count: number }>());
+/** How much waits for the person at a super agent, its own requests included. */
+export function brainWaiting(brain: Pick<BrainSummary, "session" | "waiting" | "approvals">): number {
+  for (const shown of paneWaiting.values()) if (shown.brain === brain.session.id) return shown.count;
+  return brain.waiting + (brain.approvals?.length ?? 0);
+}
 export const archivedBrainIds = ref<string[]>([]);
 export const managedTicketSessions = ref<ReadonlySet<string>>(new Set());
 /**

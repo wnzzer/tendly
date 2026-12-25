@@ -73,6 +73,15 @@ that writes as it is pressed.
 `node --test --test-name-pattern="dialog GitPrompt" tests/e2e/interaction.e2e.mjs`
 runs one check. `TENDLY_E2E_SHOTS=dir` keeps a picture of each page that failed. If one fails only on a busy machine, run it alone.
 
+## What waits for the person
+
+`waiting-once.e2e.mjs` has twelve things wait at a super agent (work to accept,
+questions, blocked workers, a plan, approvals) and checks that they are listed in
+one place at a time, that the top, the ticket panel and the sidebar show the same
+number, that the number leads to each of them, folded or filtered away as they
+may be, and that a requirement folds with the shared motion. Run it for any
+change to the panel or to what counts as waiting.
+
 ## Toasts
 
 `toast-place.e2e.mjs` puts a ticket's toast and a plain one on the page and
