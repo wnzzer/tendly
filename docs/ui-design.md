@@ -121,7 +121,7 @@ pnpm build:web && cargo build -p tendly-server
 TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 ```
 
-它用鼠标点击和真实的 Tab 键聚焦页面上每一个可见输入框，覆盖桌面和手机宽度、浅色和深色。新加的页面或弹窗有输入框时，在这个文件里加一个打开它的场景，并用 `atLeast` 写明最少有几个输入框；确实没有的用 `none` 写原因。CI 的 Check 里有一个 Linux 任务 `input-focus` 只跑这一项，失败时把出错的输入框和页面截图传到该次运行的 artifact。其余 `tests/e2e` 不在 CI 里跑，仍要在本地跑。
+它用鼠标点击和真实的 Tab 键聚焦页面上每一个可见输入框，覆盖桌面和手机宽度、浅色和深色。新加的页面或弹窗有输入框时，在这个文件里加一个打开它的场景，并用 `atLeast` 写明最少有几个输入框；确实没有的用 `none` 写原因。CI 的 Check 里有一个 Linux 任务 `input-focus`，每次推送跑这一项和 5.0.1 的交互检查，失败时把截图传到该次运行的 artifact。其余 `tests/e2e` 不在 CI 里跑，仍要在本地跑。
 
 ### 操作之后的焦点
 
@@ -235,10 +235,10 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 
 ```sh
 pnpm build:web && cargo build -p tendly-server
-TENDLY_E2E_SHOTS=/tmp/interaction node --test tests/e2e/interaction.e2e.mjs
+TENDLY_E2E_SHOTS=/tmp/interaction pnpm test:interaction
 ```
 
-页面清单取自 `router.ts`，新路由自动进入检查。新弹窗要登记到 `tests/e2e/interaction.mjs` 的 `DIALOGS`，写明怎么打开；打不开的写理由。漏登记时 `pnpm test` 会失败。CI 目前不跑这项浏览器检查。
+页面清单取自 `router.ts`，新路由自动进入检查。新弹窗要登记到 `tests/e2e/interaction.mjs` 的 `DIALOGS`，写明怎么打开；打不开的写理由。漏登记时 `pnpm test` 会失败。CI 的 `input-focus` 任务每次推送也跑这项检查，和输入框聚焦检查共用一次构建。
 
 ## 5.1 Workspace canvas
 

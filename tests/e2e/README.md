@@ -46,8 +46,8 @@ measuring is in `field-focus.mjs`). Run it for any change to a field's style. A
 new dialog or page with a field needs a test here that opens it.
 `TENDLY_E2E_SHOTS=dir` saves a picture of each field at rest and focused,
 `TENDLY_E2E_FAILURES=dir` only of what is wrong, `TENDLY_E2E_FIELDS=1` lists
-them. It is the one file here that CI runs (the `input-focus` job of
-`check.yml`), so it has to pass on Linux as well: `pnpm test:input-focus`.
+them. CI runs this file and the next one (the `input-focus` job of `check.yml`),
+so both have to pass on Linux as well: `pnpm test:input-focus`.
 
 ## Interaction
 
@@ -63,5 +63,6 @@ it or why it cannot be; `interaction-coverage.test.mjs` in the unit tests fails
 for one that is not. Add an action to the `actions` group when it changes what
 is on show or writes to the server.
 
+`pnpm test:interaction` runs all of it, in about a minute;
 `node --test --test-name-pattern="dialog GitPrompt" tests/e2e/interaction.e2e.mjs`
-runs one check. If one fails only on a busy machine, run it alone.
+runs one check. `TENDLY_E2E_SHOTS=dir` keeps a picture of each page that failed. If one fails only on a busy machine, run it alone.

@@ -63,8 +63,9 @@ jobs:
       - run: cargo test --workspace
       - run: pnpm test
 
-  # How a focused text field looks, in a real browser (docs/ui-design.md,
-  # 输入框聚焦). Only this one of tests/e2e: the others are not kept green.
+  # How a focused text field looks and how the app feels to use, in a real
+  # browser (docs/ui-design.md, 输入框聚焦 and 5.0.1 交互规则), on one build and
+  # one browser. Only these two of tests/e2e: the others are not kept green.
   # Linux only, since the page is the same everywhere. release.yml reuses a
   # Check only if every job in it passed, this one included.
   input-focus:
@@ -87,6 +88,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:web
       - run: cargo build -p tendly-server
+        id: built
       # playwright-core brings no browser; the runner's own Chrome is used.
       - name: Check focused fields in Chrome
         timeout-minutes: 15
@@ -94,10 +96,20 @@ jobs:
           TENDLY_E2E_CHROME: /usr/bin/google-chrome
           TENDLY_E2E_FAILURES: ${{ runner.temp }}/input-focus
         run: pnpm test:input-focus
+      # Also after the check above failed: each says what is wrong on its own.
+      - name: Check interaction in Chrome
+        if: ${{ !cancelled() && steps.built.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          TENDLY_E2E_CHROME: /usr/bin/google-chrome
+          TENDLY_E2E_SHOTS: ${{ runner.temp }}/interaction
+        run: pnpm test:interaction
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: input-focus-screenshots
-          path: ${{ runner.temp }}/input-focus
+          name: browser-check-screenshots
+          path: |
+            ${{ runner.temp }}/input-focus
+            ${{ runner.temp }}/interaction
           if-no-files-found: ignore
           retention-days: 7
