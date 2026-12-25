@@ -1,5 +1,6 @@
 import { reactive } from "vue";
-import type { TreeStatus } from "./worktree-cleanup";
+import type { GitBranches } from "@tendly/protocol";
+import type { CleanupListing, TreeStatus } from "./worktree-cleanup";
 
 export type GitView = "changes" | "history" | "stashes" | "worktrees";
 /** `historyPath` narrows history to one file; `historyAll` shows every branch. */
@@ -15,6 +16,8 @@ export interface GitViewState {
   /** What the worktrees are narrowed to. */
   treeQuery?: string;
   treeStatus?: TreeStatus;
+  /** The worktrees as last listed: shown on coming back to them, while they are read again. */
+  trees?: { branches?: GitBranches; cleanup?: CleanupListing };
 }
 const views = reactive(new Map<string, GitViewState>());
 /** UI drafts must survive the layout projecting a split into tabs. */

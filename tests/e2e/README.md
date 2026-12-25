@@ -73,6 +73,12 @@ that writes as it is pressed.
 `node --test --test-name-pattern="dialog GitPrompt" tests/e2e/interaction.e2e.mjs`
 runs one check. `TENDLY_E2E_SHOTS=dir` keeps a picture of each page that failed. If one fails only on a busy machine, run it alone.
 
+## Loading
+
+`load-shift.e2e.mjs` records every frame's place of what is on show in the
+worktrees, the file tree and Preferences, System and Usage while answers come
+in a second late, one after another: more than 8px fails.
+
 ## Toasts
 
 `toast-place.e2e.mjs` puts a ticket's toast and a plain one on the page and

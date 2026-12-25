@@ -429,7 +429,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   // Git worktrees
   "Measuring…": "计算中…",
   "Running now": "运行中",
-  "still measuring": "仍在计算",
   "Cleaned up by itself after {date}": "{date} 之后自动清理",
   "A session is running in it. End the session or move it to another branch first.":
     "有会话正在这里运行，请先结束会话，或把它移到别的分支。",

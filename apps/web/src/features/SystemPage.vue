@@ -250,9 +250,12 @@ const fanMax = computed(() => Math.max(0, ...(detail.value?.fans ?? []).map(fan 
 const clockMax = computed(
   () => Math.max(0, ...(detail.value?.cpu_frequencies ?? []).map(item => item.max_mhz ?? 0)) || undefined,
 );
+/** The first reading is still out. */
+const reading = computed(() => !detail.value && !off.value && !unsupported.value);
 const subtitle = computed(() => {
   const host = detail.value?.host;
-  if (!host) return undefined;
+  // Its line is there from the start: what is below it stays where it is.
+  if (!host) return reading.value ? t("Reading this host…") : undefined;
   return [host.os, host.kernel && !host.os?.includes(host.kernel) ? host.kernel : undefined, host.arch]
     .filter(Boolean)
     .join(" · ");
@@ -280,7 +283,13 @@ const subtitle = computed(() => {
         </p>
         <HostHistory :sessions="sessions" :cores="0" off-noted @open-session="emit('openSession', $event)" />
       </template>
-      <Skeleton v-else-if="!detail && !unsupported" kind="cards" :count="6" :label="t('Reading this host…')" />
+      <!-- Laid out as what takes its place: the line of facts, then the figures. -->
+      <template v-else-if="reading">
+        <Skeleton class="system-facts-held" :count="2" :label="t('Reading this host…')" />
+        <div class="system-tiles" aria-hidden="true">
+          <Skeleton v-for="index in 6" :key="index" class="system-tile-held" kind="cards" :count="1" />
+        </div>
+      </template>
       <template v-if="detail">
         <div class="system-facts">
           <span
@@ -608,6 +617,12 @@ const subtitle = computed(() => {
   overflow: hidden;
   min-height: 128px;
 }
+.system-tile-held > :deep(.skeleton-item) {
+  min-height: 128px;
+}
+.system-facts-held > :deep(.skeleton-item + .skeleton-item) {
+  display: none;
+}
 .system-tile.warn {
   --tone: var(--warn);
 }
@@ -882,6 +897,13 @@ const subtitle = computed(() => {
   .system-tile {
     min-height: 112px;
     padding: var(--space-3);
+  }
+  .system-tile-held > :deep(.skeleton-item) {
+    min-height: 112px;
+  }
+  /* The facts take two lines here. */
+  .system-facts-held > :deep(.skeleton-item + .skeleton-item) {
+    display: flex;
   }
   .system-tile strong {
     font-size: var(--text-2xl);

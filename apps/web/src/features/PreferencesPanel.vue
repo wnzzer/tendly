@@ -111,6 +111,7 @@ import type { EndpointProfile } from "@tendly/protocol";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
+import { useDelayed } from "./delayed";
 import InlineError from "./InlineError.vue";
 import { explainError, type Explained } from "./explain-error";
 import { errorMessage, json, providerLabel, request } from "./api";
@@ -299,13 +300,13 @@ async function toggleNotifications(on: boolean) {
 }
 /** Temporary read-only grants for the file preview, so they can be seen and ended. */
 const hostGrants = ref<Array<{ path: string; directory: boolean }>>([]);
-onMounted(async () => {
+async function loadGrants() {
   try {
     hostGrants.value = await request("/host/grants");
   } catch {
     hostGrants.value = [];
   }
-});
+}
 async function revokeGrants() {
   try {
     hostGrants.value = await request("/host/grants/all", json("DELETE"));
@@ -317,13 +318,17 @@ async function revokeGrants() {
 const hostRoots = ref<HostRoots | null>(null),
   newRoot = ref(""),
   rootBusy = ref(false);
-onMounted(async () => {
+async function loadRoots() {
   if (backendCapabilities.hostRoots)
     try {
       hostRoots.value = await loadHostRoots();
     } catch {
       hostRoots.value = null;
     }
+}
+onMounted(async () => {
+  await Promise.all([loadGrants(), loadRoots()]);
+  placed.value = true;
 });
 async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
   rootBusy.value = true;
@@ -337,6 +342,13 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
     rootBusy.value = false;
   }
 }
+/**
+ * How tall the temporary grants and the folders are is known once they have
+ * answered. What is below them is drawn after that, so that it stays where it
+ * is; but one that never answers does not keep the rest away.
+ */
+const placed = ref(false);
+const waited = useDelayed(() => !placed.value, 5000);
 /** An older server leaves out what it cannot change. Until it has answered, the row holds its place. */
 const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || schedulerSettings.value[key] !== undefined;
 </script>
@@ -600,7 +612,7 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
         <button type="button" class="small-button danger" @click="revokeGrants">{{ t("Revoke all") }}</button>
       </div>
     </article>
-    <article v-if="hostRoots" class="preference-card">
+    <article v-if="hostRoots && (placed || waited)" class="preference-card">
       <header>
         <span class="preference-mark general"><Icon name="folder" :size="17" /></span
         ><strong>{{ t("Available folders") }}</strong>
@@ -652,7 +664,7 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
         {{ t("Folders can be added only from a browser on the machine Tendly runs on.") }}
       </p>
     </article>
-    <Skeleton v-if="!loaded" class="preferences-loading" kind="rows" :count="6" />
+    <Skeleton v-if="!loaded || !(placed || waited)" class="preferences-loading" kind="rows" :count="6" />
     <template v-else>
       <!-- Light and dark are kept by the server with the other preferences;
            the palette, faces and type size belong to this browser, like the
