@@ -1,4 +1,4 @@
-import { shallowRef, type InjectionKey, type Ref } from "vue";
+import { shallowRef } from "vue";
 import { approvalCommand, permissionKey, permissionTarget, type PermissionRequest } from "./chat-approvals";
 import type { BrainSummary, ReportState, RequirementStatus, StallKind, TicketStage } from "./orchestrator";
 
@@ -226,8 +226,6 @@ export function ticketToastCopy(updates: readonly TicketUpdate[], t: Translate) 
   const approval = updates.find(update => update.approval);
   return ticketBatchCopy(approval ? [approval] : updates, t);
 }
-
-export const ticketToastTarget = Symbol() as InjectionKey<Ref<HTMLElement | undefined>>;
 
 export function createTicketNoticeQueue() {
   const pending = shallowRef<TicketUpdate[]>([]);

@@ -54,7 +54,6 @@ import PermissionRequest from "./PermissionRequest.vue";
 import { approvalTitle, permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
 import { runChipSaysRunning, tokensSummary } from "./ticket-run";
-import { ticketToastTarget } from "./ticket-notifications";
 import { errorMessage } from "./api";
 import { AGENT_CLIENTS, agentClient, providerLabel } from "./clients";
 import {
@@ -1517,14 +1516,6 @@ const drawerScope = computed(() =>
     .filter(Boolean)
     .join(" · "),
 );
-const toastAnchor = ref<HTMLElement>();
-const layer = inject(ticketToastTarget, undefined);
-watch(toastAnchor, node => {
-  if (layer) layer.value = node;
-});
-onBeforeUnmount(() => {
-  if (layer && layer.value === toastAnchor.value) layer.value = undefined;
-});
 /** A notice about an approval opens its whole card, not only the row that waits for it. */
 async function showApproval() {
   const asked = detailTicketId.value;
@@ -1822,7 +1813,7 @@ async function setUp() {
     </div>
 
     <template v-else>
-      <div ref="toastAnchor" class="orch-main">
+      <div class="orch-main">
         <!-- One line: what waits for the person (folds on a phone), the drawer when it is shut, and a menu. -->
         <div class="orch-top">
           <button

@@ -75,7 +75,7 @@ export function placeToasts(tries: readonly Try[], viewport: Box, need: number):
 const INPUTS = ".chat-composer, .chat-composer-wrap.has-dock, .commit-form";
 /** What waits for an answer, and what is open to choose from. */
 const ANSWERS =
-  "[role=alertdialog], .confirmation-bar, .chat-approval-dock, .orch-permission, .orch-bar, .chat-delivery-toast, .chat-latest";
+  "[role=alertdialog], .confirmation-bar, .chat-approval-dock, .orch-permission, .orch-bar, .chat-delivery-toast, .chat-latest, .sessions-bulk";
 const MENUS = "[role=menu], .chip-menu-panel, .chat-commands, .chat-candidates, .ws-branch-panel, .palette";
 /** Dialogs and sheets, but for a sheet on its way out. */
 const DIALOGS = ".modal-backdrop > .dialog, .bottom-sheet:not(.sheet-rise-leave-active), dialog:modal";
