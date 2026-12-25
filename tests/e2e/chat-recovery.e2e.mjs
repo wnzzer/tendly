@@ -82,12 +82,17 @@ const hold = async (page, pane) => { await sendMessage(page, 'chat', 'hold'); aw
 const enter = async (input, text, key = 'Enter') => { await input.fill(text); await input.press(key); };
 const reload = async (page, pane) => { await page.reload(); await pane.locator('[data-pane-input]').waitFor(); await pane.locator('.chat-message.assistant, .chat-message.user, .chat-welcome').first().waitFor(); await wait(700); };
 
-/** Keeps from the page what the server says of `text`, asked or not, so that it cannot know better; `show()` ends it. */
-async function hideEvent(page, input, text) {
+/** Keeps from the page what the server says of `text`, asked or not, so that it cannot know better; `show()` ends it. With `stall` the stream says nothing more from there on, until it is attached again. */
+async function hideEvent(page, input, text, stall = false) {
   let hidden = true;
   await page.routeWebSocket(/\/chat\/ws/, socket => {
     const server = socket.connectToServer();
-    server.onMessage(message => { if (!(hidden && String(message).includes(`"text":"${text}"`))) socket.send(message); });
+    let stalled = false;
+    server.onMessage(message => {
+      const hides = hidden && String(message).includes(`"text":"${text}"`);
+      stalled ||= hides && stall;
+      if (!hides && !stalled) socket.send(message);
+    });
   });
   await page.route(/\/conversation\/message\/[^/]+$/, route => hidden ? route.abort('connectionfailed') : route.fallback());
   await page.reload();
@@ -543,7 +548,7 @@ for (const way of Object.keys(WAYS)) {
   const text = `kept-${way}`;
   test(`${way}, arrived without an answer and refused when tried again: it may still have been sent, and is there once`, async () => {
     const chat = await open(), { session, page, pane, sends, input } = chat;
-    const { show } = await hideEvent(page, input, text);
+    const { show } = await hideEvent(page, input, text, way === 'direct');
     sends.answer = (route, body) => body.content === text ? loseAnswer(route) : route.continue();
     await WAYS[way](chat, text);
     await unknown(pane, text).waitFor();
@@ -559,11 +564,16 @@ for (const way of Object.keys(WAYS)) {
     if (way === 'steered') await shot(page, 'refused-after-unknown');
     // To write it again it has to be known not to be there: it is, so it is simply shown as sent.
     sends.answer = route => route.continue();
+    show();
     await putBack(pane, text).click();
     await page.getByText('这条消息已经发出').waitFor();
-    show();
     await pane.locator('.chat-outgoing').waitFor({ state: 'detached' });
-    if (way === 'steered') await shot(page, 'put-back-already-sent');
+    if (way === 'direct') {
+      // The page reads on from where its stream stopped, and has the message.
+      await mine(pane, text).waitFor();
+      await wait(400);
+      await shot(page, 'put-back-already-sent');
+    }
     assert.equal(await input.inputValue(), '');
     await reload(page, pane);
     assert.equal(await mine(pane, text).count(), 1);
@@ -664,13 +674,16 @@ test('set aside, a message that did arrive is not put back, and leaves for its o
     if (text === texts[0]) {
       await putBack(pane, text).click();
       await page.getByText('这条消息已经发出').waitFor();
-    } else await page.reload();
-    show();
-    await pane.locator('.chat-outgoing').waitFor({ state: 'detached' });
+      show();
+    } else {
+      show();
+      await reload(page, pane);
+      await mine(pane, text).waitFor();
+    }
+    await until(async () => !new RegExp(text).test(await kept(page)), 5000, 'nothing of it to be kept');
+    assert.equal(await pane.locator('.chat-outgoing').count(), 0);
     assert.equal(await input.inputValue(), '');
     assert.equal((await said(session, text)).length, 1);
-    assert.doesNotMatch(await kept(page), new RegExp(text));
-    await wait(800);
   }
 });
 
