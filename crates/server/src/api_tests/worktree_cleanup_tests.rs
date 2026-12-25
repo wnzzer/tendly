@@ -1338,6 +1338,44 @@ impl Rig {
         path
     }
 
+    /// A branch that is merged into main, in no worktree.
+    fn merged(&self, name: &str) {
+        git(&self.repo, &["checkout", "-qb", name]);
+        commit(&self.repo, name, "x");
+        git(&self.repo, &["checkout", "-q", "main"]);
+        git(&self.repo, &["merge", "-q", "--no-edit", name]);
+    }
+
+    /// Check an existing branch out in a new, clean worktree.
+    fn hold(&self, branch: &str) -> PathBuf {
+        let path = self.path_of(branch);
+        let to = path.to_str().unwrap();
+        git(&self.repo, &["worktree", "add", "-q", to, branch]);
+        path
+    }
+
+    async fn clean_up(&self, input: Value) -> (StatusCode, Value) {
+        let url = format!("/api/workspaces/{}/git/branches/cleanup", self.workspace);
+        call(self.f.app(), "POST", &url, input).await
+    }
+
+    /// What the page sends for `names`, having just read the list.
+    async fn confirmed(&self, names: &[&str]) -> Value {
+        let url = format!("/api/workspaces/{}/git/branches/cleanup", self.workspace);
+        let (code, list) = call(self.f.app(), "GET", &url, Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{list}");
+        let rows = list["branches"].as_array().unwrap();
+        let trees: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name| {
+                let row = rows.iter().find(|row| row["name"] == *name);
+                let tree = row.unwrap_or_else(|| panic!("{name} in {list}"))["worktree"].clone();
+                (name.to_string(), tree)
+            })
+            .collect();
+        json!({ "branches": names, "confirmed": { "base": list["base"], "worktrees": trees } })
+    }
+
     /// What a page holds of a worktree: its row in the list.
     async fn shown(&self, path: &Path) -> Value {
         crate::worktree_cleanup::forget_facts();
@@ -1570,12 +1608,11 @@ async fn cleaning_up_merged_branches_keeps_what_is_only_in_their_worktrees() {
     fs::write(trees[1].join(".env"), "KEY=x").unwrap();
     let inner = native(&trees[2], "target/inner");
     git(&rig.repo, &["init", "-q", inner.to_str().unwrap()]);
-    let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
     // An agent commits there while the disk is searched.
     let tree = trees[3].clone();
     at(&trees[3], "searched", move || commit(&tree, "late", "x"));
-    let input = json!({ "branches": ["plain", "env", "nested", "moving"] });
-    let (code, done) = call(rig.f.app(), "POST", &url, input).await;
+    let input = rig.confirmed(&["plain", "env", "nested", "moving"]).await;
+    let (code, done) = rig.clean_up(input).await;
     assert_eq!(code, StatusCode::OK, "{done}");
     assert!(!trees[0].exists() && !rig.has_branch("plain"), "{done}");
     assert!(trees[1].join(".env").exists() && rig.has_branch("env"));
@@ -1834,9 +1871,8 @@ async fn cleaning_up_merged_branches_keeps_changes_git_was_told_to_hide() {
     commit(&path, "work", "x");
     git(&rig.repo, &["merge", "-q", "--no-edit", "hidden"]);
     hide_a_change(&path);
-    let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
-    let input = json!({ "branches": ["hidden"] });
-    let (code, done) = call(rig.f.app(), "POST", &url, input).await;
+    let input = rig.confirmed(&["hidden"]).await;
+    let (code, done) = rig.clean_up(input).await;
     assert_eq!(code, StatusCode::OK, "{done}");
     assert!(path.exists() && rig.has_branch("hidden"), "{done}");
     assert_eq!(
@@ -1873,9 +1909,8 @@ async fn a_session_moved_away_during_a_deletion_stays_where_it_went() {
             let (code, error) = rig.delete(&rig.shown(&path).await, false).await;
             assert_eq!(code, StatusCode::OK, "{error}");
         } else {
-            let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
-            let input = json!({ "branches": [way] });
-            let (code, done) = call(rig.f.app(), "POST", &url, input).await;
+            let input = rig.confirmed(&[way]).await;
+            let (code, done) = rig.clean_up(input).await;
             assert_eq!(code, StatusCode::OK, "{done}");
         }
         assert!(!path.exists(), "{way}");
@@ -1888,10 +1923,8 @@ async fn a_session_moved_away_during_a_deletion_stays_where_it_went() {
 #[tokio::test]
 async fn a_merged_branch_that_moves_right_before_its_deletion_is_kept() {
     let rig = Rig::new();
-    let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
     let clean = async |branch: &str| {
-        let input = json!({ "branches": [branch] });
-        let (code, done) = call(rig.f.app(), "POST", &url, input).await;
+        let (code, done) = rig.clean_up(rig.confirmed(&[branch]).await).await;
         assert_eq!(code, StatusCode::OK, "{done}");
         done["results"][0].clone()
     };
@@ -1943,4 +1976,104 @@ async fn a_deleted_sessions_branch_that_moves_right_before_its_deletion_is_kept(
     rig.delete_session(&made.session).await;
     assert!(!made.path.exists());
     assert_eq!(output(&rig.repo, &["rev-parse", &full]), late);
+}
+
+#[tokio::test]
+async fn a_cleanup_that_is_not_what_was_confirmed_deletes_nothing() {
+    let rig = Rig::new();
+    let refused = async |input: &Value, why: &str| {
+        let (code, error) = rig.clean_up(input.clone()).await;
+        assert_eq!(code, StatusCode::PRECONDITION_FAILED, "{why}: {error}");
+        assert!(rig.has_branch("one") && rig.has_branch("two"), "{why}");
+    };
+    rig.merged("one");
+    rig.merged("two");
+    let both = ["one", "two"];
+
+    // A worktree where there was none.
+    let input = rig.confirmed(&both).await;
+    let tree = rig.hold("two");
+    refused(&input, "new worktree").await;
+    assert!(tree.join("two").exists());
+
+    // Another path than the one confirmed.
+    let input = rig.confirmed(&both).await;
+    let moved = rig.path_of("moved");
+    let (from, to) = (tree.to_str().unwrap(), moved.to_str().unwrap());
+    git(&rig.repo, &["worktree", "move", from, to]);
+    refused(&input, "moved worktree").await;
+    assert!(moved.join("two").exists());
+
+    // Another base, with the same branches merged into it.
+    let input = rig.confirmed(&both).await;
+    git(&rig.repo, &["branch", "-m", "main", "master"]);
+    refused(&input, "another base").await;
+    assert!(moved.join("two").exists());
+
+    // Asked again about what is there now, it goes.
+    let (code, done) = rig.clean_up(rig.confirmed(&both).await).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert!(!moved.exists() && !rig.has_branch("one") && !rig.has_branch("two"));
+}
+
+#[tokio::test]
+async fn a_worktree_made_after_the_scope_was_checked_is_kept_with_its_branch() {
+    let rig = Rig::new();
+    rig.merged("free");
+    rig.merged("held");
+    let elsewhere = rig.path_of("elsewhere");
+    let tree = rig.added("tree", "tree");
+    commit(&tree, "tree", "x");
+    git(&rig.repo, &["merge", "-q", "--no-edit", "tree"]);
+    let input = rig.confirmed(&["free", "held", "tree"]).await;
+    let (repo, new, from) = (rig.repo.clone(), rig.path_of("held"), tree.clone());
+    let to = elsewhere.clone();
+    at(&rig.repo, "scope checked", move || {
+        git(
+            &repo,
+            &["worktree", "add", "-q", new.to_str().unwrap(), "held"],
+        );
+        let (from, to) = (from.to_str().unwrap(), to.to_str().unwrap());
+        git(&repo, &["worktree", "move", from, to]);
+    });
+    let (code, done) = rig.clean_up(input).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert!(!rig.has_branch("free"), "{done}");
+    assert!(rig.path_of("held").join("held").exists() && rig.has_branch("held"));
+    assert!(elsewhere.join("tree").exists() && rig.has_branch("tree"));
+    for row in &done["results"].as_array().unwrap()[1..] {
+        assert_eq!(row["removed"], false);
+        assert!(row["reason"].as_str().unwrap().contains("did not confirm"));
+    }
+}
+
+#[tokio::test]
+async fn a_cleanup_without_what_was_confirmed_deletes_no_worktree() {
+    let rig = Rig::new();
+    rig.merged("free");
+    rig.merged("held");
+    let tree = rig.hold("held");
+    let (code, done) = rig.clean_up(json!({ "branches": ["free", "held"] })).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert!(!rig.has_branch("free"), "{done}");
+    assert!(tree.join("held").exists() && rig.has_branch("held"));
+
+    // Half an answer is none: a branch has to be there, if only with null.
+    let input = json!({ "branches": ["held"], "confirmed": { "base": "main", "worktrees": {} } });
+    let (code, error) = rig.clean_up(input).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{error}");
+    assert!(tree.join("held").exists() && rig.has_branch("held"));
+}
+
+#[tokio::test]
+async fn a_confirmed_worktree_that_is_gone_already_does_not_keep_its_branch() {
+    let rig = Rig::new();
+    rig.merged("held");
+    let tree = rig.hold("held");
+    let input = rig.confirmed(&["held"]).await;
+    git(&rig.repo, &["worktree", "remove", tree.to_str().unwrap()]);
+    let (code, done) = rig.clean_up(input).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert_eq!(done["results"][0]["removed"], true, "{done}");
+    assert!(!rig.has_branch("held"));
 }

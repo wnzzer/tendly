@@ -127,6 +127,16 @@ pub async fn git_branches(root: &Path) -> Result<GitBranches, IoError> {
     })
 }
 
+/// The worktrees of this repository besides its main checkout, as they are now.
+pub(crate) async fn git_worktrees(root: &Path) -> Result<Vec<GitWorktree>, IoError> {
+    let listing = git_text(root, &["worktree", "list", "--porcelain"])
+        .await?
+        .ok_or_else(|| IoError::new(400, "Not a Git repository"))?;
+    let mut trees = parse_worktrees(&listing);
+    trees.retain(|tree| !tree.main);
+    Ok(trees)
+}
+
 pub(crate) fn parse_worktrees(listing: &str) -> Vec<GitWorktree> {
     listing
         .split("\n\n")

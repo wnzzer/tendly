@@ -57,6 +57,7 @@ export function onMachineOf(sessionId: string, path: string): string {
  * keeps the server's words, which some callers read.
  */
 const REFUSALS = [
+  "What would be deleted has changed, so nothing was deleted. Look again and confirm.",
   "This worktree is being cleaned up. Try again in a moment.",
   "This worktree changed since it was shown. Check it again before deleting it.",
   "Not deleted: {path} is another Git checkout inside this worktree, or cannot be read. Move or remove it first.",

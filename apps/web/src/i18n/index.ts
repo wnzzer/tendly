@@ -2544,8 +2544,12 @@ export const zhCN: Readonly<Record<string, string>> = {
     "删除范围有变化，请核对新名单后重新确认。",
   "What would be deleted has changed, so nothing was deleted. Look again and confirm.":
     "删除范围有变化，没有删除任何内容，请查看后重新确认。",
-  "You switched workspace before the clean-up began, so nothing was deleted.":
-    "清理开始前切换了工作区，没有删除任何分支。",
+  "Nothing is left to clean up: the list has changed. Nothing was deleted.":
+    "名单有变化，已经没有可清理的分支了。没有删除任何内容。",
+  "It has a worktree you did not confirm, so both were kept. Refresh and check again.":
+    "它有一个你没有确认过的工作树，两者都已保留。请刷新后重新核对。",
+  "This page is newer than the Tendly service it is talking to, so nothing was deleted. Update or restart Tendly, then refresh this page.":
+    "当前页面比 Tendly 服务的版本新，没有删除任何内容。请更新或重启 Tendly，再刷新页面。",
   "Some of what you ticked would now be deleted differently, so it is no longer ticked. Check the list and confirm again.":
     "部分已勾选项的清理范围有变化，已取消勾选，请核对后重新确认。",
   "Cleaning up {count}…": "正在清理 {count} 个…",

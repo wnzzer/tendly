@@ -117,6 +117,8 @@ export interface GitWorktree { path: string; branch?: string | null; main: boole
 /** A branch whose work is already on `GitCleanup.base`: merged, squashed or rebased; or one whose upstream is gone and whose work was not found there. */
 export interface GitCleanupCandidate { name: string; reason: 'merged' | 'squashed' | 'rebased' | 'gone'; worktree?: string; }
 export interface GitCleanup { base?: string | null; branches: GitCleanupCandidate[]; }
+/** Sent with a clean-up: the base and each branch's worktree as they were confirmed. A 412 says they are not so any more, and nothing was deleted. */
+export interface GitCleanupConfirmed { base: string; worktrees: Record<string, string | null>; }
 export interface GitCleanupOutcome { results: Array<{ name: string; removed: boolean; reason?: string }>; branches: GitBranches; }
 export interface GitBranches { current?: string | null; branches: string[]; worktrees: GitWorktree[]; local?: GitRef[]; remote?: GitRef[]; }
 /** One file an isolated task changed since it left its base; counts are absent for binary and untracked files. */

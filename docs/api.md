@@ -367,7 +367,7 @@ A session works in the workspace directory or in a Git worktree of the same repo
 ```text
 POST /api/workspaces/:id/git/worktrees/remove   {path,confirm,force?}   -> branches
 GET  /api/workspaces/:id/git/branches/cleanup
-POST /api/workspaces/:id/git/branches/cleanup   {branches:[...]}
+POST /api/workspaces/:id/git/branches/cleanup   {branches:[...],confirmed?:{base,worktrees:{<branch>:path|null}}}
 ```
 
 `remove` deletes the directory and keeps the branch. A running session refuses it; stopped sessions bound there move back to the workspace directory. `force` only gives up uncommitted and untracked files. Forced or not, it is a 409 and nothing is deleted when:
@@ -377,7 +377,11 @@ POST /api/workspaces/:id/git/branches/cleanup   {branches:[...]}
 
 The worktree is claimed as in a cleanup while this goes on, and the search of the disk, which can take seconds in a big one, holds no shared lock. `confirm` is computed again after that search, right before `git worktree remove`. What remains is the moment between the two, and the time Git itself takes to delete: something another program writes into an ignored directory just then goes too, and so does a checkout made inside build output after the search passed it.
 
-`branches/cleanup` applies the same checks to the worktree of each merged branch and also leaves one with ignored files other than build output, named in its `reason`, or with changes hidden from Git (assume-unchanged, skip-worktree), and any branch that got new commits meanwhile. Deleting an isolated session does the same checks, also that the worktree is still on the session's branch and has no commit past its base, and leaves the worktree and branch if any fails; so one with a copied `.env` stays.
+`branches/cleanup` applies the same checks to the worktree of each merged branch and also leaves one with ignored files other than build output, named in its `reason`, or with changes hidden from Git (assume-unchanged, skip-worktree), and any branch that got new commits meanwhile.
+
+`confirmed` is what the person was shown: `base` from the `GET`, and for every branch in `branches` its `worktree`, or `null` for none (a branch left out is a 400). It is compared before anything goes. If the base is another, or a branch has a worktree it did not have or at another path, the answer is 412 and nothing is deleted; the page reads the list again and asks again. A confirmed worktree that is gone by then is no such change: less goes than was confirmed, and the branch is checked as ever. Each branch's worktrees are looked up again when its turn comes, and one with a worktree that was not confirmed is skipped with a `reason`. Without `confirmed`, as an older page asks, no branch with a worktree is deleted. An older server answers 422 to the field and deletes nothing; the page says to update it and does not ask the old way. Paired machines do not pass this route on (`permitted` in `peer_proxy.rs`), so it is always a page and its own server.
+
+Deleting an isolated session does the same checks as a clean-up, also that the worktree is still on the session's branch and has no commit past its base, and leaves the worktree and branch if any fails; so one with a copied `.env` stays.
 
 ### Worktree cleanup
 

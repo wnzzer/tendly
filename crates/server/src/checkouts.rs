@@ -16,10 +16,11 @@ use crate::{ApiError, AppState, Result, db, directories, root, session_record, w
 use axum::{
     Json, Router,
     extract::{Path, State},
+    http::StatusCode,
     routing::post,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 use tendly_domain::{Session, SessionId, WorkspaceId};
 
 /// A checkout, chosen by branch or by an existing worktree's directory.
@@ -664,7 +665,8 @@ async fn cleanup_candidates(
     let mut found = workspace_io::git_cleanup(&repo).await?;
     let mut kept = Vec::with_capacity(found.branches.len());
     for candidate in found.branches {
-        if !just_moved_to(&state, id, &repo, &candidate).await? {
+        let tree = candidate.worktree.as_deref();
+        if !just_moved_to(&state, id, &repo, &candidate.name, tree).await? {
             kept.push(candidate);
         }
     }
@@ -679,19 +681,41 @@ async fn just_moved_to(
     state: &AppState,
     id: WorkspaceId,
     repo: &std::path::Path,
-    candidate: &workspace_io::CleanupCandidate,
+    branch: &str,
+    worktree: Option<&str>,
 ) -> Result<bool> {
-    let Some(path) = &candidate.worktree else {
+    let Some(path) = worktree else {
         return Ok(false);
     };
     Ok(!bound_to(state, id, path).await?.is_empty()
-        && workspace_io::git_never_committed(repo, &candidate.name).await)
+        && workspace_io::git_never_committed(repo, branch).await)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CleanupInput {
     branches: Vec<String>,
+    /// Absent from a page older than this: nothing with a worktree goes then.
+    confirmed: Option<Confirmed>,
+}
+
+/// What the person was shown when they confirmed a clean-up.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmed {
+    base: String,
+    /// Every branch asked for: the worktree that goes with it, or null for none.
+    worktrees: HashMap<String, Option<String>>,
+}
+
+/// The page asks again on this status alone; see `sweep` in `WorkspaceBranchMenu.vue`.
+fn scope_changed() -> ApiError {
+    ApiError {
+        status: StatusCode::PRECONDITION_FAILED,
+        message:
+            "What would be deleted has changed, so nothing was deleted. Look again and confirm."
+                .into(),
+    }
 }
 
 #[derive(Serialize)]
@@ -733,6 +757,12 @@ async fn remove_merged(
 /// files Git ignores included, since the page does not name them; a branch
 /// whose upstream is merely gone is never deleted this way, since its work
 /// was not found upstream.
+///
+/// What was confirmed is compared with what is there before anything goes, and
+/// a difference refuses all of it. A worktree that is gone meanwhile is none:
+/// less goes than was confirmed, and the branch is checked like any other.
+/// Each branch's worktrees are looked up once more when its turn comes, so one
+/// made in between is kept, and its branch with it.
 async fn cleanup_branches(
     State(state): State<AppState>,
     Path(id): Path<WorkspaceId>,
@@ -746,6 +776,30 @@ async fn cleanup_branches(
     let mut names = input.branches;
     names.sort();
     names.dedup();
+    let mut agreed = HashMap::new();
+    if let Some(confirmed) = input.confirmed {
+        agreed = confirmed.worktrees;
+        if names.iter().any(|name| !agreed.contains_key(name)) {
+            return Err(ApiError::bad(
+                "Each branch needs the worktree it was confirmed with, or null.",
+            ));
+        }
+        let trees = workspace_io::git_worktrees(&repo).await?;
+        // One worktree to a branch, as the list showed it; Git can be forced
+        // to more, and those are kept below.
+        let held: HashMap<_, _> = trees
+            .iter()
+            .filter_map(|tree| Some((tree.branch.as_ref()?, &tree.path)))
+            .collect();
+        let another = names.iter().any(|name| {
+            let now = held.get(name).copied();
+            now.is_some() && now != agreed[name].as_ref()
+        });
+        if another || found.base.as_deref() != Some(confirmed.base.as_str()) {
+            return Err(scope_changed());
+        }
+    }
+    crate::worktree_cleanup::reached("scope checked", &repo.to_string_lossy());
     let mut results = Vec::new();
     for name in names.into_iter().take(200) {
         let skip = |reason: &str| CleanupResult {
@@ -765,7 +819,24 @@ async fn cleanup_branches(
             results.push(skip("Its work was not found on the base branch."));
             continue;
         }
-        if just_moved_to(&state, id, &repo, candidate).await? {
+        let agreed = agreed.get(&name).and_then(Option::as_deref);
+        let mut trees = match workspace_io::git_worktrees(&repo).await {
+            Ok(trees) => trees,
+            // Others may be gone already, so it is said of this one alone.
+            Err(error) => {
+                results.push(skip(&error.message));
+                continue;
+            }
+        };
+        trees.retain(|tree| tree.branch.as_ref() == Some(&name));
+        if trees.iter().any(|tree| Some(tree.path.as_str()) != agreed) {
+            results.push(skip(
+                "It has a worktree you did not confirm, so both were kept. Refresh and check again.",
+            ));
+            continue;
+        }
+        let tree = agreed.filter(|_| !trees.is_empty());
+        if just_moved_to(&state, id, &repo, &name, tree).await? {
             results.push(skip(
                 "A session was just moved to it; nothing is committed there yet.",
             ));
@@ -781,7 +852,7 @@ async fn cleanup_branches(
             results.push(skip("It has new commits."));
             continue;
         };
-        if let Some(path) = &candidate.worktree
+        if let Some(path) = tree
             && let Err(error) = remove_merged(&state, id, &repo, path, &name).await
         {
             results.push(skip(&error.message));

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { branchWork, rescope } from "./branch-work.ts";
+import { branchWork, confirmedOf, rescope } from "./branch-work.ts";
 
 const one = (name, worktree, reason = "merged") => ({ name, reason, ...(worktree ? { worktree } : {}) });
 const asked = { base: "main", entries: [one("a"), one("b", "/trees/b")] };
@@ -21,6 +21,10 @@ test("another base, branch or worktree is asked about again, what is new first",
     assert.deepEqual([...next.changed], ["b"]);
   }
   assert.deepEqual(names(rescope(asked, { base: "main", branches: [] })), []);
+});
+
+test("what is sent names the base and the worktree of every branch, or that it has none", () => {
+  assert.deepEqual(confirmedOf(asked), { base: "main", worktrees: { a: null, b: "/trees/b" } });
 });
 
 test("what is under way belongs to one workspace", () => {

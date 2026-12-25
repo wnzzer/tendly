@@ -10,7 +10,7 @@ import type {
 } from "@tendly/protocol";
 import { ApiError, errorMessage, json, refusal, request, workspacePath } from "./api";
 import { claimPrune } from "./branch-prune";
-import { branchWork, mergedOf, rescope, type SweepScope } from "./branch-work";
+import { branchWork, confirmedOf, mergedOf, rescope, type SweepScope } from "./branch-work";
 import { relativeTime } from "./git-model";
 import { copyText } from "./clipboard";
 import { vConfirmBar } from "./confirm-bar";
@@ -349,10 +349,10 @@ async function readCleanup(): Promise<GitCleanup | undefined> {
 async function loadCleanup() {
   try {
     const next = await readCleanup();
-    // One being sent was compared just before; see `sweep`.
+    // One being sent is compared by the server; see `sweep`.
     if (next && sweeping.value && !busy.value) askAgain(sweeping.value, next);
   } catch {
-    // What was known stays: it is read once more before anything is deleted.
+    // What was known stays: the server compares it before anything is deleted.
     unchecked.value = true;
   }
 }
@@ -388,18 +388,23 @@ function askSweep() {
   resetRow();
   sweeping.value = { base: cleanup.value?.base ?? "", entries: merged.value };
 }
-/** Whether what `asked` named is no longer what would go. Then it is void, and the new list is asked about. */
-function askAgain(asked: SweepScope, next: GitCleanup): boolean {
-  const scope = rescope(asked, next);
-  if (!scope) return false;
-  if (sweeping.value !== asked) return true;
+/** Once what `asked` named is no longer what would go it is void, and the new list is asked about.
+ * `refused`: the server found it so, even if it is back to what it was by now. */
+function askAgain(asked: SweepScope, next: GitCleanup, refused = false) {
+  const scope = rescope(asked, next) ?? (refused ? { ...asked, changed: new Set<string>() } : undefined);
+  if (!scope || sweeping.value !== asked) return;
   sweepError.value = "";
   sweeping.value = scope.entries.length ? scope : undefined;
+  if (!sweeping.value) {
+    // The question goes, and the button that had the focus with it.
+    error.value = t("Nothing is left to clean up: the list has changed. Nothing was deleted.");
+    void land('.ws-row:not([data-leaving]) [data-ref]:not([aria-current="true"])', ".ws-filter");
+    return;
+  }
   askedTimes.value++;
   unread.value = true;
   clearTimeout(reading);
   reading = setTimeout(() => (unread.value = false), READ_FOR);
-  return true;
 }
 let reading: ReturnType<typeof setTimeout> | undefined;
 const READ_FOR = 800;
@@ -409,9 +414,9 @@ function tell(text: string) {
   else work.notice = text;
 }
 /** Deletes every branch that was confirmed, and a clean worktree holding one.
- * The list is read once more first: what is sent is what was confirmed, and
- * what was confirmed is what would go now. The server then checks each again
- * and says why it left any. */
+ * What was confirmed is sent with them: the server refuses all of it once that
+ * is not what would go, and only then is the list read again and asked about.
+ * It checks each branch too, and says why it left any. */
 async function sweep() {
   const asked = sweeping.value;
   if (busy.value || unread.value || !asked?.entries.length) return;
@@ -424,42 +429,39 @@ async function sweep() {
   work.running = sent;
   hold();
   try {
-    let next: GitCleanup | undefined;
-    // A refresh begun meanwhile knows more, so it is waited for.
-    while (!next && !disposed) next = await readCleanup();
-    if (!next || disposed) {
-      tell(t("You switched workspace before the clean-up began, so nothing was deleted."));
-      return;
-    }
-    if (askAgain(asked, next)) {
-      void loadList();
-      if (!sweeping.value)
-        tell(t("What would be deleted has changed, so nothing was deleted. Look again and confirm."));
-      return;
-    }
     const outcome = await request<GitCleanupOutcome>(
       `${workspacePath(workspace)}/git/branches/cleanup`,
-      json("POST", { branches: sent }),
+      json("POST", { branches: sent, confirmed: confirmedOf(asked) }),
     );
     const removed = new Set(outcome.results.filter(result => result.removed).map(result => result.name));
     const reasons = new Map(outcome.results.map(result => [result.name, result.reason]));
+    // One somebody else deleted meanwhile is not there to be kept.
+    const there = new Set(outcome.branches.branches);
     const kept = new Map(
       sent
-        .filter(name => !removed.has(name))
+        .filter(name => !removed.has(name) && there.has(name))
         .map(name => {
           const reason = reasons.get(name);
           return [name, reason ? t(refusal(reason)) : t("It was not deleted.")];
         }),
     );
     setRepo(outcome.branches);
-    dropCandidates(removed);
+    dropCandidates(new Set(sent.filter(name => !kept.has(name))));
     sweeping.value = undefined;
     work.result = { removed: removed.size, kept };
     if (open.value) showResult();
     else if (!kept.size) work.result = undefined;
     emit("changed");
   } catch (cause) {
-    const reason = errorMessage(cause);
+    const status = cause instanceof ApiError ? cause.status : 0;
+    if (status === 412 && sweeping.value === asked && (await reread(asked))) return;
+    // A server from before `confirmed` takes no such request, and is not sent the old one instead.
+    const reason =
+      status === 422
+        ? t(
+            "This page is newer than the Tendly service it is talking to, so nothing was deleted. Update or restart Tendly, then refresh this page.",
+          )
+        : errorMessage(cause);
     if (sweeping.value === asked) sweepError.value = reason;
     else tell(t("Not cleaned up: {reason}", { reason }));
   } finally {
@@ -467,6 +469,20 @@ async function sweep() {
     acting.value = false;
     if (sweeping.value) void land(".ws-clean-confirm [data-cancel]");
     else void land(kept0(), ".ws-clean-toggle");
+  }
+}
+/** After a refusal: what would go now, asked about anew. False if it could not be read. */
+async function reread(asked: SweepScope): Promise<boolean> {
+  void loadList();
+  try {
+    let next: GitCleanup | undefined;
+    // A refresh begun meanwhile knows more, so it is waited for.
+    while (!next && sweeping.value === asked) next = await readCleanup();
+    if (!next || sweeping.value !== asked) return false;
+    askAgain(asked, next, true);
+    return true;
+  } catch {
+    return false;
   }
 }
 /** What a clean-up came to, once; what was kept is shown where it is, with why. */

@@ -1,5 +1,5 @@
 import { shallowReactive } from "vue";
-import type { GitCleanup, GitCleanupCandidate } from "@tendly/protocol";
+import type { GitCleanup, GitCleanupCandidate, GitCleanupConfirmed } from "@tendly/protocol";
 
 /**
  * What the branch menu is deleting in a workspace, and what came of it while no
@@ -31,6 +31,12 @@ export interface SweepScope {
 }
 /** Only work found on the base, never a branch whose upstream is merely gone. */
 export const mergedOf = (cleanup?: GitCleanup) => (cleanup?.branches ?? []).filter(entry => entry.reason !== "gone");
+
+/** The same for the server, which deletes nothing once it is not so: a branch without a worktree is said to have none. */
+export const confirmedOf = ({ base, entries }: SweepScope): GitCleanupConfirmed => ({
+  base,
+  worktrees: Object.fromEntries(entries.map(({ name, worktree }) => [name, worktree ?? null])),
+});
 
 /** `undefined` while `cleanup` would delete just what `asked` says; else what to ask instead, the news first. */
 export function rescope(asked: SweepScope, cleanup: GitCleanup): SweepScope | undefined {
