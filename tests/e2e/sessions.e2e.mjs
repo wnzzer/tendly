@@ -257,6 +257,65 @@ test('a temporary window is marked as one, and closing it discards the session',
   assert.deepEqual(browser.errors, []);
 });
 
+/** A new temporary terminal, open and with its canvas saved, beside another session's row in the sidebar. */
+async function temporaryBeside(provider = 'codex') {
+  const { sessions: [other] } = await seed(browser.api, gateway, [provider]);
+  await blankCanvas();
+  const page = await openApp();
+  await newFromWorkspaceMenu(page, '新建终端');
+  const before = await listed();
+  await openNewMenu(page);
+  await page.locator('nav.menu-flyout button', { hasText: '新建临时窗口' }).click();
+  const temporary = await createdSince(before);
+  await page.locator(`[data-pane-tab-id="session-${temporary.id}"] .dock-tab-ephemeral`).waitFor();
+  await until(async () => (await savedCanvas()).includes(temporary.id), 5000, 'the canvas saved with the temporary window');
+  return { page, other, temporary, tab: page.locator(`[data-pane-tab-id="session-${temporary.id}"]`) };
+}
+const savedCanvas = async () => JSON.stringify((await browser.api('/canvas/layout')).layout);
+/** The other session's tab was opened around the close: it is saved, and the discarded window is not. */
+const settled = ({ other, temporary }) => until(async () => {
+  const saved = await savedCanvas();
+  return saved.includes(other.id) && !saved.includes(temporary.id);
+}, 5000, 'the other tab saved without the discarded window');
+
+test('a tab opened while a temporary window is being discarded is saved, without naming the discarded session', async () => {
+  const { page, other, temporary, tab } = await temporaryBeside();
+  // The server has deleted the session; the page has not heard yet.
+  let answer, deleted;
+  const held = new Promise(done => { answer = done; }), gone = new Promise(done => { deleted = done; });
+  await page.route(`**/api/sessions/${temporary.id}`, async route => {
+    const response = await route.fetch(); deleted(); await held; await route.fulfill({ response });
+  });
+  await tab.locator('.dock-tab-close').click();
+  await gone;
+  await sidebarRow(page, other.id).locator('.workspace-session').click();
+  await page.locator(`[data-pane-tab-id="session-${other.id}"]`).waitFor();
+  // Longer than a change waits before it is saved.
+  await page.waitForTimeout(1200);
+  answer();
+  await tab.waitFor({ state: 'detached' });
+  await settled({ other, temporary });
+  assert.deepEqual(browser.errors, []);
+});
+
+test('a canvas save on its way when a temporary window is closed reaches the server before the discard', async () => {
+  const { page, other, temporary, tab } = await temporaryBeside();
+  // Slow to arrive: the first save waits, and would let a DELETE overtake it.
+  let sent, waited = false;
+  const saving = new Promise(done => { sent = done; });
+  await page.route('**/api/canvas/layout', async route => {
+    if (route.request().method() === 'PUT' && !waited) { waited = true; sent(); await new Promise(done => setTimeout(done, 1500)); }
+    await route.continue();
+  });
+  await sidebarRow(page, other.id).locator('.workspace-session').click();
+  await saving;
+  await tab.locator('.dock-tab-close').click();
+  await tab.waitFor({ state: 'detached' });
+  await until(async () => !(await onServer(temporary.id)), 5000, 'discarded');
+  await settled({ other, temporary });
+  assert.deepEqual(browser.errors, []);
+});
+
 test('a kept temporary window stays when its tab is closed', async () => {
   await workspace(); await blankCanvas();
   const page = await openApp();

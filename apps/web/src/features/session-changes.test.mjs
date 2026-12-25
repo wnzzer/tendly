@@ -131,6 +131,7 @@ test("a discard prompt goes with its session or its pane, and without one no pol
     report: cause => assert.fail(String(cause)),
     t: key => key,
     touch: () => {},
+    deleteBetweenSaves: async run => void (await run()),
   });
   sessions.value = poll();
   await nextTick();
