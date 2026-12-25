@@ -9,6 +9,7 @@
  */
 import { computed, inject, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import Skeleton from "./Skeleton.vue";
 import { SESSION_ACTIONS } from "./session-actions-context";
 import { archivedBrainIds, knownBrains, refreshBrains, superAgentSessionIds } from "./orchestrator";
 import { useI18n } from "../i18n";
@@ -16,7 +17,13 @@ import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
 import { appSessionActions, sessionMenu } from "./session-menu";
 
+const props = defineProps<{
+  /** Rows to hold room for while the super agents are still being read. */
+  reserve?: number;
+}>();
 const emit = defineEmits<{
+  /** How many super agents have a row. */
+  rows: [count: number];
   /** `null`: set up a new one. */
   open: [brainId?: string | null, requirementId?: string];
   /** The sessions the workspace lists should leave out: the super agent's, unless shown. */
@@ -28,6 +35,12 @@ const actions = inject(SESSION_ACTIONS);
 const sessionOf = (brain: (typeof knownBrains.value)[number]) => actions?.session(brain.session.id) ?? brain.session;
 const brains = computed(() =>
   knownBrains.value.filter(brain => !sessionOf(brain).archived_at && (!actions || actions.session(brain.session.id))),
+);
+const reserved = computed(() => Math.max(0, (props.reserve ?? 0) - brains.value.length));
+watch(
+  () => brains.value.length,
+  count => emit("rows", count),
+  { immediate: true },
 );
 const archivedBrain = computed(() => archivedBrainIds.value[0]);
 async function refresh() {
@@ -141,6 +154,7 @@ const brainItems = (brain: (typeof brains.value)[number]) =>
         />
       </div>
     </div>
+    <div v-for="index in reserved" :key="`reserved-${index}`" class="sa-reserved"><Skeleton :count="1" /></div>
   </nav>
 </template>
 
@@ -257,6 +271,13 @@ const brainItems = (brain: (typeof brains.value)[number]) =>
 .sa .sa-more-button:hover {
   background: var(--fill-hover);
   color: var(--ink);
+}
+/* A row's room, held until it is known which super agents there are. */
+.sa-reserved {
+  display: flex;
+  align-items: center;
+  height: var(--sidebar-row);
+  padding: 0 8px 0 32px;
 }
 /* Each super agent has a row beneath the group. */
 .sa-brain {

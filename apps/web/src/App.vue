@@ -2071,6 +2071,7 @@ onUnmounted(() => {
           @branch-switched="branchSwitched"
           :workspaces="workspaces"
           :sessions="sessions"
+          :loading="loading || showAuth"
           :selected-workspace-id="selectedWorkspaceId"
           :selected-session-id="selectedSessionId"
           :history-supported="backendCapabilities.nativeHistory"

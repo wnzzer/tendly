@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
-import { brainsPending, isBrain } from "./orchestrator";
+import { brainsPending, brainsRead, isBrain } from "./orchestrator";
 import SuperAgentNav from "./SuperAgentNav.vue";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
 import { providerLabel } from "./api";
 import {
@@ -27,6 +27,8 @@ import SidebarSessionRow from "./SidebarSessionRow.vue";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
 import OtherMachines from "./OtherMachines.vue";
+import Skeleton from "./Skeleton.vue";
+import { readSidebarHead, saveSidebarHead } from "./sidebar-head";
 
 const props = withDefaults(
   defineProps<{
@@ -41,6 +43,8 @@ const props = withDefaults(
     keepBusyIds?: string[];
     deleteBusyIds?: string[];
     sessionsLoading?: boolean;
+    /** The workspaces and sessions have not arrived yet. */
+    loading?: boolean;
     storageKey?: string;
     /** Branch of each workspace directory, where known. */
     workspaceBranches?: Record<string, string>;
@@ -55,6 +59,7 @@ const props = withDefaults(
     keepBusyIds: () => [],
     deleteBusyIds: () => [],
     sessionsLoading: false,
+    loading: false,
   },
 );
 const emit = defineEmits<{
@@ -139,6 +144,35 @@ function storage(): Storage | undefined {
     return undefined;
   }
 }
+/**
+ * On a cold start the workspaces are drawn once, where they will stay. What
+ * comes above them (the search field, a row per super agent) arrives in two
+ * answers, so the room it took last time is held meanwhile. A browser with
+ * nothing to go by does not guess: it shows a placeholder until both are in.
+ */
+const listed = computed(() => props.workspaces.length > 0 || !props.loading);
+const settled = ref(false);
+const lastHead = readSidebarHead(storage());
+const agentRows = ref(0);
+/** A super agent list that never answers must not keep the workspaces away. */
+const HEAD_WAIT = 5000;
+let headTimer: ReturnType<typeof setTimeout> | undefined;
+watch(
+  () => [listed.value, brainsPending.value] as const,
+  ([here, pending]) => {
+    if (settled.value || !here) return;
+    if (!pending) settled.value = true;
+    else if (typeof window !== "undefined") headTimer ??= setTimeout(() => (settled.value = true), HEAD_WAIT);
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => clearTimeout(headTimer));
+const placed = computed(() => settled.value || !!lastHead);
+const searchShown = computed(() => (listed.value ? props.workspaces.length > 0 : !!lastHead?.search));
+watch(
+  () => settled.value && listed.value && brainsRead.value && { agents: agentRows.value, search: searchShown.value },
+  head => head && saveSidebarHead(head, storage()),
+);
 function persist() {
   saveWorkspaceGroupPreferences(persistenceKey.value, preferences.value, storage());
 }
@@ -291,14 +325,17 @@ defineExpose({ revealSession });
 <template>
   <div ref="sidebarElement" class="workspace-sidebar">
     <SuperAgentNav
+      :reserve="settled ? 0 : lastHead?.agents"
+      @rows="count => (agentRows = count)"
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
       @hidden="ids => (superAgentHidden = new Set(ids))"
       @archived="id => emit('showInSessions', id, true)"
     />
-    <div v-if="workspaces.length" class="workspace-group-search field-box">
+    <div v-if="placed && searchShown" class="workspace-group-search field-box">
       <Icon name="search" :size="14" /><input
         v-model="query"
         data-sidebar-search
+        :disabled="!listed"
         :aria-label="t('Search workspaces and sessions')"
         @keydown.down.prevent="sidebarElement?.querySelector<HTMLElement>('[data-sidebar-row-focus]')?.focus()"
         @keydown.esc="query && !isComposingKey($event) && ($event.stopPropagation(), (query = ''))"
@@ -307,7 +344,7 @@ defineExpose({ revealSession });
         <Icon name="close" :size="12" />
       </button>
     </div>
-    <header class="workspace-group-label">
+    <header v-if="placed" class="workspace-group-label">
       <span>{{ t("Workspaces") }}</span><small>{{ workspaces.length }}</small
       ><button
         :class="['icon-button', 'workspace-all-sessions-button', { selected: currentPage === 'sessions' }]"
@@ -335,7 +372,8 @@ defineExpose({ revealSession });
         <Icon name="plus" :size="15" />
       </button>
     </header>
-    <nav class="workspace-groups" :aria-label="t('Workspaces and sessions')">
+    <Skeleton v-if="!placed || !listed" kind="rows" :count="6" />
+    <nav v-if="placed" class="workspace-groups" :aria-label="t('Workspaces and sessions')">
       <section
         v-for="group in groups"
         :key="group.workspace.id"
@@ -503,7 +541,7 @@ defineExpose({ revealSession });
         <p>{{ t("No matching workspaces or sessions.") }}</p>
         <button class="text-button" @click="query = ''">{{ t("Clear navigation search") }}</button>
       </div>
-      <div v-else-if="!workspaces.length" class="workspace-nav-empty">
+      <div v-else-if="listed && !workspaces.length" class="workspace-nav-empty">
         <Icon name="folder" :size="24" />
         <p>{{ t("Add your first workspace") }}</p>
         <button class="secondary-button" @click="emit('addWorkspace')">

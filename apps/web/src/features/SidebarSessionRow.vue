@@ -538,6 +538,8 @@ function submitRename() {
   gap: 1px;
   padding: 0 3px 0 16px;
   opacity: 0;
+  /* Never in the row's way: only its buttons, once shown, take a click; the
+     time and the fade before them belong to the row beneath. */
   pointer-events: none;
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   background: linear-gradient(90deg, transparent, var(--row-fade) 14px);
@@ -546,6 +548,10 @@ function submitRename() {
 .sidebar-session-main:focus-within .sidebar-session-actions,
 .sidebar-session-row[data-menu-open] .sidebar-session-actions {
   opacity: 1;
+}
+.sidebar-session-row:hover .sidebar-session-actions > .icon-button,
+.sidebar-session-main:focus-within .sidebar-session-actions > .icon-button,
+.sidebar-session-row[data-menu-open] .sidebar-session-actions > .icon-button {
   pointer-events: auto;
 }
 .sidebar-session-row:hover .workspace-session-meta,
@@ -688,11 +694,11 @@ function submitRename() {
     position: static;
     transform: none;
     opacity: 1;
-    pointer-events: auto;
     padding: 0;
     background: none;
   }
   .sidebar-session-actions > .icon-button {
+    pointer-events: auto;
     color: var(--faint);
   }
   /* No hover to reveal it on a touch screen, and the row has no room to keep it. */
@@ -800,6 +806,17 @@ function submitRename() {
   .sidebar-session-actions {
     align-self: flex-start;
     margin-top: 2px;
+  }
+  /* The row is taller than its "more": the room beneath that opens the session too. */
+  .workspace-session::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  .sidebar-session-check,
+  .sidebar-session-actions {
+    position: relative;
+    z-index: 1;
   }
   /* A swipe archives here; a second button on every row would only crowd it. */
   .session-archive-quick {
