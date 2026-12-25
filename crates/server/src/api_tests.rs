@@ -96,10 +96,9 @@ impl Fixture {
             host_grants: crate::host_grants::HostGrants::default(),
             html_previews: crate::html_preview::HtmlPreviews::default(),
             native_sources: Vec::new(),
-            native_bridge: PathBuf::from("packages/native-bridge/history.mjs"),
             chat_fixture: Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../packages/native-bridge/fixtures/chat-supervisor.mjs"),
+                    .join("../../tests/fixtures/chat-supervisor.mjs"),
             ),
             // Route tests use a synthetic JSONL supervisor.
             chats: conversations::ChatManager::default(),
@@ -167,8 +166,8 @@ impl Fixture {
         profile.id
     }
 
-    /// The test bridge reads only this fixture's static JSON. It never imports
-    /// a provider SDK, launches a native client, or inspects the user's history.
+    /// A history source that lists only this fixture's static JSON, without
+    /// launching a native client or inspecting the user's history.
     fn native_source(&mut self, provider: ProviderKind, items: Vec<Value>) -> (String, PathBuf) {
         let source_id = format!("fixture-native-{}", self.state.native_sources.len());
         let config = self.path.join(&source_id);
@@ -179,21 +178,6 @@ impl Fixture {
             serde_json::to_vec(&json!({"items":items,"truncated":false})).unwrap(),
         )
         .unwrap();
-        let bridge = self.path.join("fixture-native-history.mjs");
-        fs::write(
-            &bridge,
-            r#"import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-let input = '';
-for await (const chunk of process.stdin) input += chunk;
-const job = JSON.parse(input);
-writeFileSync(join(job.config_dir, 'bridge-used'), 'fixture only');
-const items = readFileSync(join(job.config_dir, 'history-fixture.json'), 'utf8');
-process.stdout.write(items);
-"#,
-        )
-        .unwrap();
-        self.state.native_bridge = bridge;
         self.state
             .native_sources
             .push(native_history::NativeSource {

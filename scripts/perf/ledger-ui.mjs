@@ -19,7 +19,7 @@ import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = resolve(import.meta.dirname, '../..');
-const FIXTURES = join(ROOT, 'packages/native-bridge/fixtures');
+const FIXTURES = join(ROOT, 'tests/fixtures');
 const TOKEN = 'perf-local-token';
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 
@@ -42,7 +42,7 @@ async function start(home, server, web) {
     env: {
       ...process.env,
       HOME: join(home, 'home'), TENDLY_HOME: join(home, 'state'), TENDLY_ADDR: `127.0.0.1:${port}`, TENDLY_TOKEN: TOKEN,
-      ...(web ? { TENDLY_WEB_DIR: web } : {}), TENDLY_NATIVE_BRIDGE: join(ROOT, 'packages/native-bridge'),
+      ...(web ? { TENDLY_WEB_DIR: web } : {}),
       TENDLY_CLAUDE_BIN: await fixture('claude-cli.mjs'), TENDLY_PI_BIN: await fixture('pi-cli.mjs'), TENDLY_CODEX_BIN: await fixture('chat-cli.mjs'),
       TENDLY_CHAT_TEST_LOG: join(home, 'clients.log'), TENDLY_NO_FANS: '1',
     },

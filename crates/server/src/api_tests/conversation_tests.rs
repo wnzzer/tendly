@@ -3,8 +3,7 @@ use super::*;
 pub(super) fn chat_fixture() -> Fixture {
     let mut fixture = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     fixture.state.chat_fixture = Some(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/native-bridge/fixtures/chat-supervisor.mjs"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/chat-supervisor.mjs"),
     );
     fixture
 }

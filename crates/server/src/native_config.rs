@@ -170,20 +170,20 @@ pub fn claude_config_home(config_env: Option<&str>) -> Option<PathBuf> {
 /// native client would launch it, and an explicit usage check simply reports
 /// that nothing has been captured.
 pub fn claude_statusline(
-    state: &AppState,
     config_env: Option<&str>,
     usage_capture: bool,
 ) -> (Vec<String>, BTreeMap<String, String>) {
     if !usage_capture {
         return (Vec::new(), BTreeMap::new());
     }
-    let script = crate::installation::native_bridge(&state.state_dir)
-        .with_file_name("statusline-capture.mjs");
-    if !script.is_file() {
+    let Some(program) = crate::update::executable() else {
         return (Vec::new(), BTreeMap::new());
-    }
-    let runtime = crate::bridge::js_runtime().to_string_lossy().into_owned();
-    let command = format!("{} {}", quote(&runtime), quote(&script.to_string_lossy()));
+    };
+    let command = format!(
+        "{} {}",
+        quote(&program.to_string_lossy()),
+        crate::statusline::COMMAND
+    );
     let overlay = json!({"statusLine": {"type": "command", "command": command}});
     let mut environment = BTreeMap::new();
     if let Some(existing) = claude_config_home(config_env)
@@ -197,9 +197,11 @@ pub fn claude_statusline(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         })
-        .filter(|command| !command.trim().is_empty() && !command.contains("statusline-capture.mjs"))
+        .filter(|command| {
+            !command.trim().is_empty() && !command.contains(crate::statusline::COMMAND)
+        })
     {
-        environment.insert("TENDLY_STATUSLINE_DELEGATE".into(), existing);
+        environment.insert(crate::statusline::DELEGATE.into(), existing);
     }
     (vec!["--settings".into(), overlay.to_string()], environment)
 }

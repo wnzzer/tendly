@@ -106,12 +106,11 @@ On a narrow screen, splits fold into tabs, menus become bottom sheets and a long
 ```mermaid
 flowchart LR
   browser["Browser<br/>Vue 3"] <-- "HTTP + WebSocket" --> server["tendly-server<br/>Rust"]
-  server <--> bridge["Bridge<br/>Node"]
-  bridge <--> claude["claude<br/>stream-json"]
-  bridge <--> codex["codex<br/>app-server"]
+  server <--> claude["claude<br/>stream-json"]
+  server <--> codex["codex<br/>app-server"]
 ```
 
-The Rust server handles the protocol, auth, SQLite and process supervision; the Node bridge maps each client's official interface to session events. See [Architecture](docs/architecture.md).
+The Rust server handles the protocol, auth, SQLite and process supervision, and maps each client's official interface to session events. See [Architecture](docs/architecture.md).
 
 ## Development
 

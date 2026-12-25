@@ -15,7 +15,6 @@ pub(super) struct AppState {
     /// Links to workspace HTML pages shown in a sandbox (`html_preview.rs`).
     pub(super) html_previews: html_preview::HtmlPreviews,
     pub(super) native_sources: Vec<native_history::NativeSource>,
-    pub(super) native_bridge: PathBuf,
     #[cfg(test)]
     pub(super) chat_fixture: Option<PathBuf>,
     pub(super) chats: conversations::ChatManager,

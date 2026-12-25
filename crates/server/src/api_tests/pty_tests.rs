@@ -313,15 +313,15 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
 
     // Off by default: a session launches exactly as the native client would.
     assert_eq!(
-        native_config::claude_statusline(&f.state, Some(config), false),
+        native_config::claude_statusline(Some(config), false),
         (Vec::new(), std::collections::BTreeMap::new())
     );
 
-    let (args, environment) = native_config::claude_statusline(&f.state, Some(config), true);
+    let (args, environment) = native_config::claude_statusline(Some(config), true);
     assert_eq!(args[0], "--settings");
     let overlay: Value = serde_json::from_str(&args[1]).unwrap();
     let command = overlay["statusLine"]["command"].as_str().unwrap();
-    assert!(command.contains("statusline-capture.mjs"));
+    assert!(command.ends_with(" statusline-capture"));
     assert_eq!(overlay["statusLine"]["type"], "command");
     // The overlay is the only key, so nothing else about the session's settings
     // is asserted or overridden by Tendly.
@@ -336,7 +336,7 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
         r#"{"statusLine":{"type":"command","command":"my-own-status-line"},"model":"keep-me"}"#,
     )
     .unwrap();
-    let (_, environment) = native_config::claude_statusline(&f.state, Some(config), true);
+    let (_, environment) = native_config::claude_statusline(Some(config), true);
     assert_eq!(
         environment["TENDLY_STATUSLINE_DELEGATE"],
         "my-own-status-line"
@@ -353,7 +353,7 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
         ),
     )
     .unwrap();
-    let (_, environment) = native_config::claude_statusline(&f.state, Some(config), true);
+    let (_, environment) = native_config::claude_statusline(Some(config), true);
     assert!(!environment.contains_key("TENDLY_STATUSLINE_DELEGATE"));
 
     for broken in [
@@ -362,7 +362,7 @@ async fn claude_usage_capture_is_a_launch_overlay_that_preserves_an_existing_sta
         r#"{"statusLine":{"type":"command","command":"   "}}"#,
     ] {
         fs::write(home.join("settings.json"), broken).unwrap();
-        let (args, environment) = native_config::claude_statusline(&f.state, Some(config), true);
+        let (args, environment) = native_config::claude_statusline(Some(config), true);
         assert_eq!(args[0], "--settings", "{broken}");
         assert!(
             !environment.contains_key("TENDLY_STATUSLINE_DELEGATE"),

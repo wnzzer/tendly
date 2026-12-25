@@ -1,5 +1,6 @@
 //! Account metadata plus official native-client account operations. Credential
-//! contents are never parsed, copied into profiles, or returned by this module.
+//! contents are never copied into profiles or returned by this module; only an
+//! explicit Claude usage check reads one, in memory (claude.rs).
 use crate::{ApiError, AppState, Result};
 use axum::{
     Json, Router,
@@ -18,17 +19,17 @@ use std::{
 };
 use tendly_domain::{EndpointProfile, NativeConfigReference, ProviderKind, SessionStatus};
 use tendly_runtime::{SpawnSpec, process::OwnedGroup};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::oneshot,
-    task::JoinHandle,
-};
+use tokio::{sync::oneshot, task::JoinHandle};
 use uuid::Uuid;
 
-mod bridge;
+mod claude;
+mod codex;
+mod gemini;
 mod handlers;
 mod manager;
 mod native;
+mod operation;
+mod pi;
 mod refresh;
 mod storage;
 #[cfg(test)]
@@ -36,10 +37,10 @@ mod tests;
 mod types;
 mod views;
 
-use bridge::*;
 pub use handlers::*;
 pub use manager::*;
 pub use native::*;
+use operation::*;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use refresh::exhausted;
 use refresh::*;

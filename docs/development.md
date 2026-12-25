@@ -28,9 +28,9 @@ Choose an existing host directory in the workspace picker, then create/open a se
 | `crates/agent-runtime`   | Process and PTY supervision (built as `tendly-runtime`)      |
 | `crates/persistence`     | SQLite store and migrations (`migrations/`)                  |
 | `crates/domain`          | Shared domain model                                          |
-| `packages/native-bridge` | Node bridges: structured chat (the default layer), account sign-in, native history, file search |
 | `packages/protocol`      | DTOs and layout model shared with the client                 |
 | `apps/web`               | Vue 3 + TypeScript client and layout engine                  |
+| `tests/fixtures`         | Synthetic clients the Rust and browser tests run             |
 | `npm/`                   | Packaging for `@wnzzer/tendly` and platform packages      |
 
 ### Building in a ticket worktree
@@ -103,7 +103,6 @@ Start on an up-to-date `main`. Update `[workspace.package].version` in `Cargo.to
 pnpm install --frozen-lockfile
 pnpm format:check
 pnpm build:web
-pnpm typecheck:bridge
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked

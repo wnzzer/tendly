@@ -334,7 +334,9 @@ pub(super) async fn refresh(
     run_operation(
         &state,
         record,
-        json!({"action":"read","refresh_token":true}),
+        Job::Read {
+            refresh_token: true,
+        },
     )
     .await?;
     Ok(Json(view(&state, id)?))
@@ -545,9 +547,11 @@ pub(super) async fn usage(
 async fn run_check(state: &AppState, record: AccountRecord, usage: bool) -> Result<AccountView> {
     let (id, provider) = (record.id, record.provider);
     let job = if usage {
-        json!({"action":"usage"})
+        Job::Usage
     } else {
-        json!({"action":"read","refresh_token":false})
+        Job::Read {
+            refresh_token: false,
+        }
     };
     if !usage && provider != ProviderKind::Codex {
         run_operation(state, record, job).await?;
@@ -566,7 +570,7 @@ async fn run_check(state: &AppState, record: AccountRecord, usage: bool) -> Resu
         .get_mut(&id)
     {
         if outcome.is_err() {
-            // A bridge failure can leave the previous payload in place with a
+            // A failed operation can leave the previous payload in place with a
             // new checked_at. It is not a new observation.
             current.limits = None;
             current.usage = None;
@@ -685,7 +689,7 @@ pub(super) async fn logout(
     ensure_managed_login(&record)?;
     ensure_not_pending(&state, id)?;
     let _maintenance = begin_maintenance(&state, id).await?;
-    run_operation(&state, record, json!({"action":"logout","confirmed":true})).await?;
+    run_operation(&state, record, Job::Logout).await?;
     Ok(Json(view(&state, id)?))
 }
 pub(super) async fn reset_quota(
@@ -712,9 +716,16 @@ pub(super) async fn reset_quota(
     ensure_not_pending(&state, id)?;
     let _maintenance = begin_maintenance(&state, id).await?;
     let retry_authorized = reset_keys(&state, id)?.contains(&input.idempotency_key);
-    // The bridge re-reads official credits immediately before consumption; a
-    // cached UI number can never authorize a locally manufactured reset.
-    run_operation(&state, record, json!({"action":"reset_quota","confirmed":true,"idempotency_key":input.idempotency_key,"credit_id":input.credit_id,"retry_authorized":retry_authorized})).await?;
+    run_operation(
+        &state,
+        record,
+        Job::ResetQuota {
+            idempotency_key: input.idempotency_key,
+            credit_id: input.credit_id,
+            retry_authorized,
+        },
+    )
+    .await?;
     Ok(Json(view(&state, id)?))
 }
 /// Sign-in, token refresh and sign-out run through Tendly only for a
@@ -785,11 +796,13 @@ pub(super) async fn login(
         if started.await.is_err() {
             return;
         }
-        let _ = bridge(
+        let _ = operate(
             &task_state,
             record,
             generation,
-            json!({"action":"login","mode":input.mode}),
+            Job::Login {
+                device: input.mode == "device",
+            },
             Some(receiver),
             Some(ready),
         )

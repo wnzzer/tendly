@@ -195,9 +195,7 @@ TENDLY_ADDR                # default 127.0.0.1:28789
 TENDLY_TOKEN               # access token; required by a binding that reaches other machines
 TENDLY_ALLOWED_ORIGINS     # optional extra browser origins, comma-separated
 TENDLY_WEB_DIR             # state-dir/web if installed, else source apps/web/dist
-TENDLY_NATIVE_BRIDGE       # optional path to packages/native-bridge/history.mjs
-TENDLY_JS_RUNTIME          # account/history/search helper runtime; default node (absolute path supported)
-TENDLY_ACCOUNT_BRIDGE      # optional path to packages/native-bridge/account.mjs
+TENDLY_JS_RUNTIME          # runs a client that is itself a script, such as an npm shim on Windows; default node
 TENDLY_NODE_BIN            # legacy runtime override, used only if JS_RUNTIME is unset/empty
 TENDLY_CODEX_HISTORY_DIR   # optional history source; otherwise CODEX_HOME or ~/.codex
 TENDLY_CLAUDE_HISTORY_DIR  # optional history source; otherwise CLAUDE_CONFIG_DIR or ~/.claude

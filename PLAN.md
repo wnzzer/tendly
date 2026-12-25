@@ -60,8 +60,7 @@ Tendly/
 │   ├── persistence/         # SQLite Store
 │   └── domain/              # 共享领域模型
 ├── packages/
-│   ├── protocol/            # 前后端共享 DTO 与布局模型
-│   └── native-bridge/       # Node 桥：结构化对话（默认）、账户登录、原生历史、文件搜索
+│   └── protocol/            # 前后端共享 DTO 与布局模型
 ├── migrations/              # 数据库迁移
 ├── npm/                     # @wnzzer/tendly 及各平台包
 ├── docs/
