@@ -15,7 +15,8 @@ export interface UpdateStatus {
   available: boolean;
   /** Put on disk by an update, waiting for a restart. */
   installed: string | null;
-  method: "npm" | "manual";
+  /** "manual" is a source build, which Tendly does not update. */
+  method: "npm" | "file" | "manual";
   writable: boolean;
   command: string;
   restart: "daemon" | "supervisor" | "manual";
@@ -30,6 +31,12 @@ export interface UpdateStatus {
   mirror_behind?: string | null;
   /** Installs `mirror_behind` by hand from the official registry. */
   official_command?: string | null;
+  /** The package registry updates and clients come from. */
+  registry?: string;
+  /** The one chosen here, rather than taken from the server's npm settings. */
+  registry_choice?: string | null;
+  /** Named by the server's environment, so it cannot be chosen here. */
+  registry_fixed?: boolean;
   /** Release notes from `current` (exclusive) up to the target version, newest first. */
   release_notes?: ReleaseNote[];
 }
@@ -50,7 +57,7 @@ export type UpdateStage =
   "restart" | "manual" | "needs-permission" | "check-failed" | "available" | "mirror-behind" | "current";
 export function updateStage(status: UpdateStatus): UpdateStage {
   if (status.installed) return "restart";
-  if (status.method !== "npm") return "manual";
+  if (status.method === "manual") return "manual";
   if (status.check_error) return "check-failed";
   if (!status.available) return status.mirror_behind ? "mirror-behind" : "current";
   return status.writable ? "available" : "needs-permission";
@@ -96,6 +103,9 @@ export const readUpdate = (refresh = false) =>
 /** `official`: install the release the configured registry lacks, from registry.npmjs.org. */
 export const installUpdate = (official = false) =>
   request<UpdateStatus>(`/update${official ? "?official=true" : ""}`, json("POST")).then(shared);
+/** `null` goes back to the registry the server's npm settings name. */
+export const chooseRegistry = (url: string | null) =>
+  request<UpdateStatus>("/update/registry", json("PUT", { url })).then(shared);
 export const restartForUpdate = () => request<{ restart: UpdateStatus["restart"] }>("/update/restart", json("POST"));
 
 /**

@@ -26,6 +26,9 @@ impl ClientAdapter for Codex {
     fn npm_package(&self) -> &'static str {
         "@openai/codex"
     }
+    fn distribution(&self) -> Option<crate::clients::Distribution> {
+        Some(crate::clients::Distribution::PlatformVersions)
+    }
     fn command(&self) -> &'static str {
         "codex"
     }

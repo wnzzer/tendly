@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import InstallProgress from "./InstallProgress.vue";
+import { useInstallProgress } from "./installs";
 import Icon from "./Icon.vue";
 import CopyButton from "./CopyButton.vue";
 import UpdateReleaseNotes from "./UpdateReleaseNotes.vue";
@@ -42,6 +44,7 @@ const notes = computed(() => visibleReleaseNotes(status.value));
 const open = ref(Boolean(props.initialOpen)),
   confirming = ref(false),
   restartFailed = ref(false);
+const { step, follow } = useInstallProgress();
 const busy = ref<"" | "installing" | "restarting" | "counting">("");
 const error = ref("");
 const root = ref<HTMLElement>(),
@@ -122,7 +125,7 @@ async function install(official = false) {
   busy.value = "installing";
   error.value = "";
   try {
-    await installUpdate(official);
+    await follow("tendly", installUpdate(official));
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
@@ -234,15 +237,15 @@ function settings() {
 
         <UpdateReleaseNotes v-if="notes.length && !confirming" :notes="notes" compact />
 
+        <InstallProgress v-if="busy === 'installing'" :step="step" />
+
         <template v-if="hint === 'available'">
           <p class="update-pop-note">
             {{ t("Installing interrupts nothing. The new version runs after a restart, which you choose.") }}
           </p>
           <div class="update-pop-actions">
             <button type="button" class="primary-button" :disabled="!!busy" @click="install()">
-              <Icon name="download" :size="14" />{{
-                t(busy === "installing" ? "Installing… (this can take a minute)" : "Update now")
-              }}
+              <Icon name="download" :size="14" />{{ t(busy === "installing" ? "Installing…" : "Update now") }}
             </button>
             <a class="secondary-button" :href="releaseNotesUrl(target)" target="_blank" rel="noopener noreferrer">{{
               t("Release notes")
@@ -258,7 +261,7 @@ function settings() {
             <div class="update-pop-actions">
               <button type="button" class="primary-button" :disabled="!!busy" @click="install(true)">
                 <Icon name="download" :size="14" />{{
-                  t(busy === "installing" ? "Installing… (this can take a minute)" : "Install from npmjs.org")
+                  t(busy === "installing" ? "Installing…" : "Install from npmjs.org")
                 }}
               </button>
               <a class="secondary-button" :href="releaseNotesUrl(target)" target="_blank" rel="noopener noreferrer">{{

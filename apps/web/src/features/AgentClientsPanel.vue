@@ -4,8 +4,10 @@ import type { AgentProviderKind } from "@tendly/protocol";
 import { backendCapabilities } from "./backend-capabilities";
 import { ApiError, errorMessage, json, providerLabel, request } from "./api";
 import Icon from "./Icon.vue";
+import InstallProgress from "./InstallProgress.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { useI18n } from "../i18n";
+import { useInstallProgress } from "./installs";
 import { clientInfo, clientTone } from "./clients";
 
 /** Where the program a session launches was resolved from. */
@@ -20,10 +22,13 @@ interface ClientView {
   version?: string | null;
   managed_path?: string | null;
   install_available: boolean;
+  /** Absent from an older server. */
+  install_source?: string | null;
   shadowed: boolean;
 }
 
 const { t } = useI18n();
+const { step, follow } = useInstallProgress();
 const supported = computed(
   () => (backendCapabilities as typeof backendCapabilities & { clients?: boolean }).clients === true,
 );
@@ -64,9 +69,12 @@ async function install(client: ClientView) {
   error.value = "";
   notice.value = "";
   try {
-    const updated = await request<ClientView>(
-      "/clients/" + encodeURIComponent(client.provider) + "/install",
-      json("POST", { confirmed: true }),
+    const updated = await follow(
+      client.command,
+      request<ClientView>(
+        "/clients/" + encodeURIComponent(client.provider) + "/install",
+        json("POST", { confirmed: true }),
+      ),
     );
     if (disposed) return;
     clients.value = clients.value.map(item => (item.provider === updated.provider ? updated : item));
@@ -113,7 +121,7 @@ onBeforeUnmount(() => {
   <section class="clients-page">
     <div class="settings-lead">
       <p>
-        {{ t("Sessions run the official clients installed on this host. A missing one can be installed from npm.") }}
+        {{ t("Sessions run the official clients installed on this host. A missing one can be installed here.") }}
       </p>
       <button
         v-if="supported && !unavailable"
@@ -168,17 +176,18 @@ onBeforeUnmount(() => {
           v-if="confirming === client.provider"
           class="client-confirm"
           role="group"
-          :aria-label="t('Install {name} from npm?', { name: providerLabel(client.provider) })"
+          :aria-label="t('Install {name}?', { name: providerLabel(client.provider) })"
         >
-          <strong>{{ t("Install {name} from npm?", { name: providerLabel(client.provider) }) }}</strong>
+          <strong>{{ t("Install {name}?", { name: providerLabel(client.provider) }) }}</strong>
           <p>
             {{
               t(
-                "This downloads {package} from the npm registry and runs its install scripts on this host. It installs into Tendly's own directory, not globally, and never replaces a client already on PATH.",
-                { package: client.npm_package },
+                "This downloads {package} from {source} and checks it against its published checksum. It installs into Tendly's own directory, not globally, and never replaces a client already on PATH.",
+                { package: client.npm_package, source: client.install_source ?? "npm" },
               )
             }}
           </p>
+          <InstallProgress v-if="busy === client.provider" :step="step" />
           <div class="client-confirm-actions">
             <button type="button" class="small-button" :disabled="!!busy" @click="confirming = undefined">
               {{ t("Cancel") }}</button><button
@@ -204,7 +213,7 @@ onBeforeUnmount(() => {
               notice = '';
             "
           >
-            {{ t(client.installed ? "Install or update Tendly copy…" : "Install from npm…") }}
+            {{ t(client.installed ? "Install or update Tendly copy…" : "Install…") }}
           </button>
         </div>
       </article>

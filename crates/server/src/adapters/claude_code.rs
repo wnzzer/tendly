@@ -19,6 +19,9 @@ impl ClientAdapter for ClaudeCode {
     fn npm_package(&self) -> &'static str {
         "@anthropic-ai/claude-code"
     }
+    fn distribution(&self) -> Option<crate::clients::Distribution> {
+        Some(crate::clients::Distribution::PlatformPackages)
+    }
     fn command(&self) -> &'static str {
         "claude"
     }

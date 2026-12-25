@@ -103,6 +103,9 @@ impl ClientAdapter for Pi {
     fn npm_package(&self) -> &'static str {
         "@earendil-works/pi-coding-agent"
     }
+    fn distribution(&self) -> Option<crate::clients::Distribution> {
+        Some(crate::clients::Distribution::GitHub("earendil-works/pi"))
+    }
     fn command(&self) -> &'static str {
         "pi"
     }

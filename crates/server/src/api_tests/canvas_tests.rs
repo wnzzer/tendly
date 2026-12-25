@@ -369,6 +369,8 @@ async fn shared_canvas_uses_existing_authentication_and_health_capabilities() {
         ("GET", "/api/update"),
         ("POST", "/api/update"),
         ("POST", "/api/update/restart"),
+        ("PUT", "/api/update/registry"),
+        ("GET", "/api/installs"),
         ("GET", "/api/tailnet"),
         ("PUT", "/api/tailnet"),
         ("GET", "/api/tailnet/login-code"),

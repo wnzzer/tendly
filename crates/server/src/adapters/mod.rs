@@ -54,8 +54,12 @@ pub struct AccountOperations {
 pub trait ClientAdapter: Sync {
     fn kind(&self) -> ProviderKind;
 
-    /// The npm package that installs it, and the command it installs.
+    /// The package it is published as, and the command that runs it.
     fn npm_package(&self) -> &'static str;
+    /// Where its executable for a machine is published, if Tendly can install it.
+    fn distribution(&self) -> Option<crate::clients::Distribution> {
+        None
+    }
     fn command(&self) -> &'static str;
     /// The server variable that names a binary to use instead.
     fn bin_override(&self) -> &'static str;

@@ -519,11 +519,13 @@ GET  /api/clients
 POST /api/clients/:provider/install {confirmed:true}
 ```
 
-Requires `agent_clients`. `GET` is read-only discovery: for Claude Code and Codex it reports the `program` a session would launch, where it came from (`source`: `override` | `path` | `managed` | `missing`), the `version` the client reports, its `npm_package`, whether npm exists on the server (`install_available`), and whether a Tendly copy exists but is outranked (`shadowed`). Looking installs nothing.
+Requires `agent_clients`. `GET` is read-only discovery: for Claude Code and Codex it reports the `program` a session would launch, where it came from (`source`: `override` | `path` | `managed` | `missing`), the `version` the client reports, its `npm_package`, whether an executable of it is published for this machine (`install_available`) and where it would come from (`install_source`), and whether a Tendly copy exists but is outranked (`shadowed`). Looking installs nothing.
 
 Resolution order is `TENDLY_*_BIN` override, then the server's `PATH`, then Tendly's own copy. A client already on the host always wins, so installing here can never silently repoint existing sessions at a different binary.
 
-`install` runs `npm install --prefix <state_dir>/clients <package>`. It is not a global install and needs no elevated permissions. It downloads and runs package code, so `confirmed:true` is required and one install runs at a time. When the result is `shadowed`, the install succeeded but sessions keep using the host copy — the response says so rather than implying a change.
+`install` downloads the client's published executable into `<state_dir>/clients/native` — Claude Code and Codex from the package registry, Pi from its GitHub releases — checks it against the published checksum and starts it once with `--version`. It needs neither npm nor Node, runs no install scripts, and needs no elevated permissions. The program will run on this host, so `confirmed:true` is required and one install runs at a time. When the result is `shadowed`, the install succeeded but sessions keep using the host copy — the response says so rather than implying a change.
+
+`GET /api/installs` reports the installs under way by name (`tendly` or the client's command) as `{downloading, received, total}`; `total` is null when the size is unknown.
 
 ### Claude usage check
 
@@ -566,11 +568,14 @@ Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listin
 ```text
 GET  /api/update[?refresh=true]
 POST /api/update[?official=true]
+PUT  /api/update/registry {url:string|null}
 POST /api/update/restart
 ```
 
-Requires `self_update`. `GET` reports `current`, the `latest` release npm sees (cached for ten minutes; `refresh=true` asks again), whether it is `available`, a version already `installed` and waiting for a restart, the install `method` (`npm` or `manual`), whether the server's user can replace it (`writable`), the `command` to run by hand when it cannot, how a restart would happen (`restart`: `daemon` | `supervisor` | `manual`), how many sessions a restart would stop (`running_sessions`) and how many of those are ticket workers (`running_workers`), and `check_error` when the lookup failed. `mirror_behind` is a newer release that registry.npmjs.org has, with this machine's binary, and the configured npm registry does not show yet (a lagging mirror); it is not `available`, and `official_command` is the by-hand install of it from the official registry. Both are null unless the configured registry differs from the official one and the official one answered.
+Requires `self_update`. `GET` reports `current`, the `latest` release the registry in use has (cached for ten minutes; `refresh=true` asks again), whether it is `available`, a version already `installed` and waiting for a restart, the install `method` (`npm`, `file` for a single executable, or `manual` for a source build), whether the server's user can replace it (`writable`), the `command` to run by hand when it cannot, how a restart would happen (`restart`: `daemon` | `supervisor` | `manual`), how many sessions a restart would stop (`running_sessions`) and how many of those are ticket workers (`running_workers`), and `check_error` when the lookup failed. `mirror_behind` is a newer release that registry.npmjs.org has, with this machine's binary, and the configured npm registry does not show yet (a lagging mirror); it is not `available`, and `official_command` is the by-hand install of it from the official registry. Both are null unless the configured registry differs from the official one and the official one answered.
 
-`POST /api/update` installs the latest release over this npm install and verifies the binary now reports it; it answers with the new status. It is refused with 409 for a non-npm or unwritable install, when already current, or when that version is already installed; npm failures answer 502 with npm's last lines. `?official=true` installs `mirror_behind` instead, with `--registry https://registry.npmjs.org/` for the whole install; 409 when there is no `mirror_behind`. Nothing restarts.
+`POST /api/update` replaces this install with the latest release, after downloading and trying it, and answers with the new status. It is refused with 409 for a source build or an unwritable install, when already current, or when that version is already installed; a failed download or check answers 502 and leaves the install as it was. `?official=true` installs `mirror_behind` instead, from registry.npmjs.org; 409 when there is no `mirror_behind`. Nothing restarts.
+
+`registry` is where packages come from, `registry_choice` the one chosen through `PUT /api/update/registry` (`null` clears it), and `registry_fixed` says `TENDLY_NPM_REGISTRY` decides instead.
 
 `POST /api/update/restart` answers first and then restarts after a moment; 409 when `restart` is `manual`. The page then polls `/api/health` until it reports the new version. See [Configuration → Updating](configuration.md#updating).

@@ -3,10 +3,13 @@ import { computed, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import ActionButton from "./ActionButton.vue";
 import CopyButton from "./CopyButton.vue";
+import InstallProgress from "./InstallProgress.vue";
 import UpdateReleaseNotes from "./UpdateReleaseNotes.vue";
 import { errorMessage, request } from "./api";
 import type { BackendHealth } from "./backend-capabilities";
+import { useInstallProgress } from "./installs";
 import {
+  chooseRegistry,
   installUpdate,
   readUpdate,
   restartForUpdate,
@@ -26,10 +29,11 @@ import { useI18n } from "../i18n";
  */
 const { t } = useI18n();
 const status = ref<UpdateStatus>();
-const busy = ref<"" | "checking" | "installing" | "restarting">("");
+const busy = ref<"" | "checking" | "installing" | "restarting" | "registry">("");
 const error = ref(""),
   confirming = ref(false),
   restartFailed = ref(false);
+const { step, follow } = useInstallProgress();
 const stage = computed(() => status.value && updateStage(status.value));
 const notes = computed(() => visibleReleaseNotes(status.value));
 const showNotes = computed(
@@ -58,7 +62,28 @@ async function install(official = false) {
   busy.value = "installing";
   error.value = "";
   try {
-    status.value = await installUpdate(official);
+    status.value = await follow("tendly", installUpdate(official));
+  } catch (cause) {
+    error.value = errorMessage(cause);
+  } finally {
+    busy.value = "";
+  }
+}
+
+/** Offered by name; anything else is typed. */
+const REGISTRIES = ["https://registry.npmjs.org/", "https://registry.npmmirror.com/"];
+const editing = ref(false),
+  address = ref("");
+function editRegistry() {
+  address.value = status.value?.registry_choice ?? status.value?.registry ?? "";
+  editing.value = true;
+}
+async function saveRegistry(url: string | null) {
+  busy.value = "registry";
+  error.value = "";
+  try {
+    status.value = await chooseRegistry(url);
+    editing.value = false;
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
@@ -139,7 +164,7 @@ async function restart() {
         </p>
         <button type="button" class="primary-button" :disabled="!!busy" @click="install()">
           <Icon name="download" :size="14" />{{
-            t(busy === "installing" ? "Installing… (this can take a minute)" : "Install {version}", {
+            t(busy === "installing" ? "Installing…" : "Install {version}", {
               version: status!.latest!,
             })
           }}
@@ -156,7 +181,7 @@ async function restart() {
         </p>
         <button v-if="status!.writable" type="button" class="primary-button" :disabled="!!busy" @click="install(true)">
           <Icon name="download" :size="14" />{{
-            t(busy === "installing" ? "Installing… (this can take a minute)" : "Install {version} from npmjs.org", {
+            t(busy === "installing" ? "Installing…" : "Install {version} from npmjs.org", {
               version: status!.mirror_behind!,
             })
           }}
@@ -190,7 +215,7 @@ async function restart() {
       </div>
 
       <div v-else-if="stage === 'manual'" class="update-state">
-        <p>{{ t("This install was not made by npm, so it cannot update itself. Get the latest release from:") }}</p>
+        <p>{{ t("This Tendly was built from source, so it does not update itself. Releases are at:") }}</p>
         <div class="update-command">
           <code>{{ status!.command }}</code><CopyButton :text="status!.command" :label="t('Copy link')" />
         </div>
@@ -240,7 +265,60 @@ async function restart() {
         </template>
       </div>
 
+      <InstallProgress v-if="busy === 'installing'" :step="step" />
+
       <UpdateReleaseNotes v-if="showNotes" :notes="notes" class="update-panel-notes" />
+    </article>
+    <article v-if="status?.registry" class="preference-card update-card update-registry">
+      <div class="update-row">
+        <span
+          ><strong>{{ t("Download source") }}</strong
+          ><small>{{ status.registry }}</small></span
+        >
+        <button
+          v-if="!status.registry_fixed && !editing"
+          type="button"
+          class="small-button"
+          :disabled="!!busy"
+          @click="editRegistry"
+        >
+          {{ t("Change…") }}
+        </button>
+      </div>
+      <form v-if="editing" class="update-registry-form form-stack" @submit.prevent="saveRegistry(address)">
+        <input
+          v-model="address"
+          type="url"
+          list="update-registries"
+          required
+          :aria-label="t('Package registry address')"
+        />
+        <datalist id="update-registries">
+          <option v-for="registry in REGISTRIES" :key="registry" :value="registry" />
+        </datalist>
+        <div class="update-actions">
+          <button type="submit" class="primary-button" :disabled="!!busy">{{ t("Save") }}</button>
+          <button
+            v-if="status.registry_choice"
+            type="button"
+            class="secondary-button"
+            :disabled="!!busy"
+            @click="saveRegistry(null)"
+          >
+            {{ t("Use the server's npm setting") }}
+          </button>
+          <button type="button" class="secondary-button" @click="editing = false">{{ t("Cancel") }}</button>
+        </div>
+      </form>
+      <p class="update-hint">
+        {{
+          t(
+            status.registry_fixed
+              ? "Set by TENDLY_NPM_REGISTRY on the server."
+              : "Any npm registry works; npm itself is not needed. Programs from it run on this server, so use one you trust.",
+          )
+        }}
+      </p>
     </article>
     <p class="update-hint">
       {{ t("From a terminal: tendly update installs the same way, and tendly update --check only looks.") }}
@@ -324,6 +402,19 @@ async function restart() {
   background: var(--fill);
   font-size: var(--text-sm);
   color: var(--ink);
+}
+.update-registry {
+  margin-top: 12px;
+}
+.update-registry-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+.update-registry .update-row > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .update-actions {
   display: flex;

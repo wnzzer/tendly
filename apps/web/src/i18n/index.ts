@@ -784,8 +784,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{h}h": "{h} 小时",
   "{m}m": "{m} 分钟",
   "Directory and proxy": "目录与代理",
-  "Sessions run the official clients installed on this host. A missing one can be installed from npm.":
-    "会话使用本机安装的官方客户端；缺少的可以从 npm 安装。",
+  "Sessions run the official clients installed on this host. A missing one can be installed here.":
+    "会话使用本机安装的官方客户端；缺少的可以在这里安装。",
   "Reuse the sign-in and settings of a Claude Code or Codex already set up on this host.":
     "复用本机已配置好的 Claude Code 或 Codex 的登录与设置。",
   "Sessions will share this directory with the host: its sign-in, model and permissions. Tendly only references it and never copies or rewrites anything; the directory being there does not mean it is signed in.":
@@ -1097,13 +1097,13 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Tendly copy": "Tendly 副本",
   "Tendly has its own copy, but the host PATH copy wins. Installing again will not change which client sessions run.":
     "Tendly 有自己的副本，但本机 PATH 上的副本优先。再次安装不会改变会话实际运行的客户端。",
-  "Install {name} from npm?": "从 npm 安装 {name}？",
-  "This downloads {package} from the npm registry and runs its install scripts on this host. It installs into Tendly's own directory, not globally, and never replaces a client already on PATH.":
-    "这会从 npm 源下载 {package} 并在本机运行它的安装脚本。安装到 Tendly 自己的目录，不是全局安装，也不会替换 PATH 上已有的客户端。",
+  "Install {name}?": "安装 {name}？",
+  "This downloads {package} from {source} and checks it against its published checksum. It installs into Tendly's own directory, not globally, and never replaces a client already on PATH.":
+    "这会从 {source} 下载 {package}，并核对官方公布的校验值。安装到 Tendly 自己的目录，不是全局安装，也不会替换 PATH 上已有的客户端。",
   "Install now": "立即安装",
   "Installing…": "安装中…",
   "Re-check": "重新检测",
-  "Install from npm…": "从 npm 安装…",
+  "Install…": "安装…",
   "Install or update Tendly copy…": "安装或更新 Tendly 副本…",
   "npm was not found on this host, so installing here is unavailable.": "本机未找到 npm，因此无法在这里安装。",
   "Installed, but sessions keep using the copy already on the host PATH.":
@@ -3082,7 +3082,16 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Could not check for a newer version: {error}": "无法检查新版本：{error}",
   "Tendly {version} is available. Installing does not interrupt anything; it takes effect when you restart.":
     "Tendly {version} 已发布。安装不会中断任何会话，重启后生效。",
-  "Installing… (this can take a minute)": "安装中…（可能需要一分钟）",
+  "Looking for the package…": "正在查找安装包…",
+  "Checking and installing…": "正在校验并安装…",
+  "Downloading {received} of {total} MB": "已下载 {received} / {total} MB",
+  "Downloading, {received} MB so far": "已下载 {received} MB",
+  "Download source": "下载源",
+  "Package registry address": "软件源地址",
+  "Use the server's npm setting": "跟随服务器的 npm 配置",
+  "Set by TENDLY_NPM_REGISTRY on the server.": "由服务器上的 TENDLY_NPM_REGISTRY 指定。",
+  "Any npm registry works; npm itself is not needed. Programs from it run on this server, so use one you trust.":
+    "可以填任意 npm 源，不需要安装 npm。下载的程序会在这台服务器上运行，请只用信得过的源。",
   "Install {version}": "安装 {version}",
   "Tendly {version} is out, but your npm registry has not synced it yet.":
     "Tendly {version} 已发布，但你的 npm 源还没同步到。",
@@ -3101,8 +3110,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Copy link": "复制链接",
   "Installing it under your own npm prefix instead lets this button update it next time.":
     "改为安装到你自己的 npm prefix 下，以后就能直接用这个按钮更新。",
-  "This install was not made by npm, so it cannot update itself. Get the latest release from:":
-    "当前不是通过 npm 安装的，无法自动更新。请从这里获取最新版：",
+  "This Tendly was built from source, so it does not update itself. Releases are at:":
+    "当前是从源码构建的，不会自动更新。发布版在这里：",
   "Tendly {version} is installed. Restart to use it.": "Tendly {version} 已安装，重启后生效。",
   "Nothing would start this server again on its own. Restart it where it was started, for example with tendly restart.":
     "这台服务器停止后不会自动重新启动。请在启动它的地方重启，例如运行 tendly restart。",

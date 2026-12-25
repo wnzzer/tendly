@@ -264,7 +264,7 @@ pub(super) const HELP: &str = r#"Tendly — a host workspace for Claude Code and
                             --lan / --tailscale like `tendly`
   tendly service uninstall  Stop doing that
   tendly service status     Whether it is installed and answering
-  tendly update             Install the latest version (npm installs); the
+  tendly update             Install the latest version; the
                             gateway keeps running the old one until restarted
   tendly update --check     Only say whether a newer version exists
   tendly serve              Run in the foreground instead (no background process)

@@ -1,12 +1,15 @@
-//! Native client discovery and optional npm installation.
+//! Native client discovery and optional installation.
 //!
 //! Tendly drives the user's installed Claude Code and Codex clients, so the
 //! first question for a new host is simply whether they are there. When one is
-//! missing Tendly can install it from npm into its own state directory. That
-//! copy is a fallback, never an override: a client already on `PATH` keeps
+//! missing Tendly can download its published executable into its own state
+//! directory, which needs neither npm nor Node (packages.rs). That copy is a fallback, never an override: a client already on `PATH` keeps
 //! winning, so installing here cannot silently change which binary a session
 //! has been using.
-use crate::{ApiError, AppState, Result};
+use crate::{
+    ApiError, AppState, Result,
+    packages::{self, Progress, Registry, Staging},
+};
 use axum::{
     Json, Router,
     extract::{Path as RoutePath, State},
@@ -47,13 +50,30 @@ pub struct ClientView {
     pub installed: bool,
     pub version: Option<String>,
     pub managed_path: Option<String>,
-    /// npm has to exist on the server before an install can be offered at all.
+    /// Whether an executable of it is published for this machine.
     pub install_available: bool,
+    /// Where an install would download it from.
+    pub install_source: Option<String>,
     /// A managed copy exists but `PATH` wins, so installing changed nothing for
     /// sessions. Saying so avoids an install that looks like a no-op.
     pub shadowed: bool,
     /// What it can do in supervised work, and what it falls back to.
     pub capabilities: Option<crate::adapters::Capabilities>,
+}
+
+/// How a client's executables are published.
+#[derive(Debug, Clone, Copy)]
+pub enum Distribution {
+    /// A package for each platform: `<package>-<platform>`.
+    PlatformPackages,
+    /// A version of the package for each: `<package>@<version>-<platform>`.
+    PlatformVersions,
+    /// Assets of this repository's releases on GitHub.
+    GitHub(&'static str),
+}
+
+fn distribution(provider: &ProviderKind) -> Option<Distribution> {
+    crate::adapters::adapter(*provider)?.distribution()
 }
 
 pub fn npm_package(provider: &ProviderKind) -> Option<&'static str> {
@@ -69,15 +89,24 @@ fn override_key(provider: &ProviderKind) -> Option<&'static str> {
 pub fn managed_root(state_dir: &Path) -> PathBuf {
     state_dir.join("clients")
 }
+/// Each install's own directory, and `current`, the file that names the
+/// program of the one in use.
+fn installed_root(state_dir: &Path, command: &str) -> PathBuf {
+    managed_root(state_dir).join("native").join(command)
+}
 fn managed_program(state_dir: &Path, command: &str) -> Option<PathBuf> {
+    let root = installed_root(state_dir, command);
+    if let Ok(current) = fs::read_to_string(root.join("current")) {
+        let program = root.join(current.trim());
+        if program.is_file() {
+            return Some(program);
+        }
+    }
+    // Installed through npm, by an earlier version.
     executable_in(&managed_root(state_dir).join("node_modules/.bin"), command)
 }
 
-/// Resolve a command against the server's own `PATH`, the same way spawning it
-/// by bare name would.
-pub fn on_path(command: &str) -> Option<PathBuf> {
-    on_search_path(command, env::var_os("PATH")?)
-}
+/// Resolve a command the same way spawning it by bare name would.
 fn on_search_path(command: &str, paths: std::ffi::OsString) -> Option<PathBuf> {
     env::split_paths(&paths).find_map(|directory| executable_in(&directory, command))
 }
@@ -170,8 +199,12 @@ pub async fn view(state: &AppState, provider: ProviderKind) -> Option<ClientView
         version,
         shadowed: managed.is_some() && source != ProgramSource::Managed,
         managed_path: managed.map(|path| path.to_string_lossy().into_owned()),
-        // A client not published on npm (Gemini's agy) installs its own way.
-        install_available: !package.is_empty() && on_path("npm").is_some(),
+        // Gemini's agy installs its own way.
+        install_available: distribution(&provider).is_some() && packages::platform().is_some(),
+        install_source: distribution(&provider).and_then(|distribution| match distribution {
+            Distribution::GitHub(repository) => Some(format!("https://github.com/{repository}")),
+            _ => Registry::configured().ok().map(|registry| registry.url),
+        }),
         program,
         capabilities: crate::adapters::capabilities(provider),
     })
@@ -206,62 +239,192 @@ async fn install(
 ) -> Result<Json<ClientView>> {
     if !input.confirmed {
         return Err(ApiError::bad(
-            "Installing a native client downloads and runs package code; explicit confirmation is required",
+            "Installing a native client downloads a program to run on this host; explicit confirmation is required",
         ));
     }
     let provider = ProviderKind::parse_agent(&provider)
         .ok_or_else(|| ApiError::bad("Only an agent client can be installed"))?;
-    let package = npm_package(&provider)
-        .filter(|package| !package.is_empty())
-        .ok_or_else(|| ApiError::bad("This client is not installed from npm"))?;
-    let npm = on_path("npm").ok_or_else(|| {
-        ApiError::bad("Installing a native client needs npm on the server's PATH")
-    })?;
-    // One install at a time: concurrent npm runs share a cache and a prefix.
+    let distribution = distribution(&provider)
+        .ok_or_else(|| ApiError::bad("This client is not one Tendly can install"))?;
+    // One install at a time: each decides which copy is the current one.
     let _guard = state.operations.lock().await;
-    let root = managed_root(&state.state_dir);
-    fs::create_dir_all(&root).map_err(ApiError::internal)?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(600),
-        tokio::process::Command::new(npm)
-            .args([
-                "install",
-                "--no-fund",
-                "--no-audit",
-                "--prefix",
-                &root.to_string_lossy(),
-                package,
-            ])
-            .current_dir(&root)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .map_err(|_| ApiError::bad("The client install did not finish in time"))?
-    .map_err(|_| ApiError::bad("The client install could not be started"))?;
-    if !output.status.success() {
-        // npm's own diagnostic is the useful part; keep the tail, not a guess.
-        let text = String::from_utf8_lossy(&output.stderr);
-        let detail: String = text
-            .trim()
-            .chars()
-            .rev()
-            .take(600)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        return Err(ApiError::bad(if detail.is_empty() {
-            "The client install failed. Check npm on the server.".to_owned()
-        } else {
-            format!("The client install failed: {detail}")
-        }));
-    }
+    let command = command(&provider).unwrap_or_default();
+    let package = npm_package(&provider).unwrap_or_default();
+    download(&state.state_dir, command, package, distribution)
+        .await
+        .map_err(|error| ApiError::bad(format!("The client install failed: {error}")))?;
     view(&state, provider)
         .await
         .map(Json)
         .ok_or_else(|| ApiError::internal("Installed client could not be inspected"))
+}
+
+/// Whether this Linux has musl rather than glibc, which some clients need a
+/// build of their own for.
+fn musl() -> bool {
+    cfg!(target_os = "linux")
+        && fs::read_dir("/lib").is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("ld-musl-"))
+        })
+}
+
+async fn download(
+    state_dir: &Path,
+    command: &str,
+    package: &str,
+    distribution: Distribution,
+) -> std::result::Result<(), String> {
+    let (system, machine) =
+        packages::platform().ok_or("No executable of it is published for this machine")?;
+    let missing = || format!("No {system}-{machine} executable of it is published");
+    let progress = Progress::new(command, false);
+    let root = installed_root(state_dir, command);
+    let staging = Staging::beside(&root)?;
+    let (archive, tree) = (staging.0.join("package"), staging.0.join("tree"));
+    let mut version = String::new();
+    match distribution {
+        Distribution::PlatformPackages | Distribution::PlatformVersions => {
+            let registry = Registry::configured()?;
+            let found = if matches!(distribution, Distribution::PlatformPackages) {
+                let libc = if musl() { "-musl" } else { "" };
+                let package = format!("{package}-{system}-{machine}{libc}");
+                registry.find(&package, "latest").await?
+            } else {
+                let latest = registry.find(package, "latest").await?;
+                let latest = latest.ok_or_else(missing)?.version;
+                let build = format!("{latest}-{system}-{machine}");
+                registry.find(package, &build).await?
+            };
+            let found = found.ok_or_else(missing)?;
+            registry.fetch(&found.download, &archive, &progress).await?;
+            packages::unpack(&archive, &tree).await?;
+            version.push_str(&found.version);
+        }
+        Distribution::GitHub(repository) => {
+            let client = packages::client(None)?;
+            let release = client
+                .get(format!(
+                    "https://api.github.com/repos/{repository}/releases/latest"
+                ))
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|_| "GitHub did not answer with its latest release".to_owned())?;
+            let release = packages::read_document(release).await?;
+            let system = if system == "win32" { "windows" } else { system };
+            let suffix = if cfg!(windows) { "zip" } else { "tar.gz" };
+            let name = format!("{command}-{system}-{machine}.{suffix}");
+            let asset = release["assets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|asset| asset["name"] == name)
+                .ok_or_else(missing)?;
+            let download = packages::Download {
+                url: asset["browser_download_url"]
+                    .as_str()
+                    .ok_or_else(missing)?
+                    .to_owned(),
+                digest: asset["digest"]
+                    .as_str()
+                    .and_then(packages::Hash::sha256)
+                    .ok_or("Its release has no checksum to check it by")?,
+                token: None,
+            };
+            packages::fetch(&client, &download, &archive, &progress).await?;
+            if cfg!(windows) {
+                unzip(&archive, &tree).await?;
+            } else {
+                packages::unpack(&archive, &tree).await?;
+            }
+            version.push_str(release["tag_name"].as_str().unwrap_or("latest"));
+        }
+    }
+    progress.installing();
+    let program = find_program(&tree, command).ok_or("The package holds no executable")?;
+    if self::version(&program.to_string_lossy()).await.is_none() {
+        return Err("The downloaded executable does not run on this machine".into());
+    }
+    let program = program.strip_prefix(&tree).map_err(|e| e.to_string())?;
+    adopt(&root, &tree, &version, program).map_err(|error| error.to_string())
+}
+
+/// Windows has its own `tar`, which reads zip archives as well.
+async fn unzip(archive: &Path, to: &Path) -> std::result::Result<(), String> {
+    fs::create_dir_all(to).map_err(|error| error.to_string())?;
+    let system = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let done = tokio::process::Command::new(Path::new(&system).join(r"System32\tar.exe"))
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(to)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| error.to_string())?;
+    if done.status.success() {
+        Ok(())
+    } else {
+        Err("The package could not be unpacked".into())
+    }
+}
+
+/// The client's executable: at the top of its package, in the one directory a
+/// zip may wrap it in, or where Codex keeps it, `vendor/<target>/bin`.
+fn find_program(tree: &Path, command: &str) -> Option<PathBuf> {
+    let below = |directory: &Path| -> Vec<PathBuf> {
+        fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect()
+    };
+    let mut places = vec![tree.to_path_buf()];
+    places.extend(below(tree));
+    places.extend(below(&tree.join("vendor")).iter().map(|d| d.join("bin")));
+    places
+        .iter()
+        .find_map(|directory| executable_in(directory, command))
+}
+
+/// Make the unpacked `tree` the current install. The one before it stays, as
+/// sessions may be running from it; those before that go.
+fn adopt(root: &Path, tree: &Path, version: &str, program: &Path) -> std::io::Result<()> {
+    let version: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        .collect();
+    let name = format!(
+        "{version}-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    fs::rename(tree, root.join(&name))?;
+    let current = root.join("current");
+    let before = fs::read_to_string(&current).unwrap_or_default();
+    let staged = root.join("current.new");
+    fs::write(
+        &staged,
+        Path::new(&name).join(program).to_string_lossy().as_bytes(),
+    )?;
+    fs::rename(&staged, &current)?;
+    for entry in fs::read_dir(root)?.flatten() {
+        let other = entry.file_name();
+        let kept = Path::new(before.trim()).components().next();
+        if entry.path().is_dir()
+            && !other.to_string_lossy().starts_with('.')
+            && *other != *name
+            && kept.is_none_or(|kept| kept.as_os_str() != other)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -340,5 +503,31 @@ mod tests {
         );
         assert!(npm_package(&ProviderKind::Terminal).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_newest_install_is_used_and_the_one_before_it_kept() {
+        let root = env::temp_dir().join(format!("tendly-adopt-{}", uuid::Uuid::new_v4()));
+        let own = installed_root(&root, "codex");
+        let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            let tree = own.join(".staged");
+            let bin = tree.join("vendor/some-target/bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join(name), version).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let program = find_program(&tree, "codex").unwrap();
+            let program = program.strip_prefix(&tree).unwrap();
+            adopt(&own, &tree, version, program).unwrap();
+            let current = managed_program(&root, "codex").unwrap();
+            assert_eq!(fs::read_to_string(current).unwrap(), version);
+        }
+        // Two installs and `current`.
+        assert_eq!(fs::read_dir(&own).unwrap().count(), 3);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

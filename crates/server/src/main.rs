@@ -57,6 +57,7 @@ mod native_config;
 mod native_history;
 mod notes;
 mod orchestrator;
+mod packages;
 mod paths;
 mod peer_proxy;
 mod peers;
@@ -305,6 +306,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let state_dir =
         providers::private_dir(&installation::state_directory()?).map_err(|e| e.message)?;
+    packages::remember_state_dir(&state_dir);
     let database = env::var("TENDLY_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|_| state_dir.join("tendly.db"));
@@ -538,6 +540,7 @@ fn router(state: AppState) -> Router {
         .merge(conversations::routes())
         .merge(file_watch::routes())
         .merge(update::routes())
+        .merge(packages::routes())
         .merge(tailscale::routes())
         .merge(peers::routes())
         .merge(peer_proxy::routes())
