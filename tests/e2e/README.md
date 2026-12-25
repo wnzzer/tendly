@@ -66,3 +66,10 @@ is on show or writes to the server.
 `pnpm test:interaction` runs all of it, in about a minute;
 `node --test --test-name-pattern="dialog GitPrompt" tests/e2e/interaction.e2e.mjs`
 runs one check. `TENDLY_E2E_SHOTS=dir` keeps a picture of each page that failed. If one fails only on a busy machine, run it alone.
+
+## Toasts
+
+`toast-place.e2e.mjs` puts a ticket's toast and a plain one on the page and
+checks that they overlap neither each other nor the composer, an approval's
+buttons or a dialog's: one pane, a split, a phone, its keyboard and its dialogs,
+light and dark. The measuring is in `toast-trouble.mjs`.

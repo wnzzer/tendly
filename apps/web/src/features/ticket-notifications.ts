@@ -221,11 +221,18 @@ export function ticketBatchCopy(updates: readonly TicketUpdate[], t: Translate) 
   };
 }
 
+/** What the toast says of `updates`: an approval first and alone, as it is answered there. */
+export function ticketToastCopy(updates: readonly TicketUpdate[], t: Translate) {
+  const approval = updates.find(update => update.approval);
+  return ticketBatchCopy(approval ? [approval] : updates, t);
+}
+
 export const ticketToastTarget = Symbol() as InjectionKey<Ref<HTMLElement | undefined>>;
 
 export function createTicketNoticeQueue() {
   const pending = shallowRef<TicketUpdate[]>([]);
   const expires = new Map<string, ReturnType<typeof setTimeout>>();
+  let held = false;
   function remove(id: string) {
     clearTimeout(expires.get(id));
     expires.delete(id);
@@ -242,13 +249,23 @@ export function createTicketNoticeQueue() {
   }
   function add(updates: readonly TicketUpdate[]) {
     pending.value = [...pending.value, ...updates];
-    for (const update of updates) {
-      if (update.kind === "done")
-        expires.set(
-          update.id,
-          setTimeout(() => remove(update.id), 4000),
-        );
-    }
+    expire();
   }
-  return { pending, remove, clear, reconcile, add };
+  function expire() {
+    if (held) return;
+    for (const { id, kind } of pending.value)
+      if (kind === "done" && !expires.has(id))
+        expires.set(
+          id,
+          setTimeout(() => remove(id), 4000),
+        );
+  }
+  /** While the pointer or the focus is on the toasts nothing expires; after it, each has its whole time again. */
+  function hold(on: boolean) {
+    held = on;
+    if (!on) return expire();
+    for (const timer of expires.values()) clearTimeout(timer);
+    expires.clear();
+  }
+  return { pending, remove, clear, reconcile, add, hold };
 }

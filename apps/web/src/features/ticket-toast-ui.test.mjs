@@ -6,7 +6,7 @@ import vue from "@vitejs/plugin-vue";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
 
-let server, TicketToastHost;
+let server, TicketToast;
 before(async () => {
   server = await createServer({
     configFile: false,
@@ -16,7 +16,7 @@ before(async () => {
     appType: "custom",
     optimizeDeps: { noDiscovery: true },
   });
-  TicketToastHost = (await server.ssrLoadModule("/src/features/TicketToastHost.vue")).default;
+  TicketToast = (await server.ssrLoadModule("/src/features/TicketToast.vue")).default;
   (await server.ssrLoadModule("/src/i18n/index.ts")).useI18n().setLocale("en");
 });
 after(async () => {
@@ -42,9 +42,7 @@ async function toast(command) {
     kind: "approval",
     approval,
   };
-  const context = {};
-  await renderToString(createSSRApp(TicketToastHost, { updates: [update] }), context);
-  return Object.values(context.teleports).join("");
+  return renderToString(createSSRApp(TicketToast, { updates: [update] }));
 }
 
 test("a toast allows only a command it shows whole, and opens the card for a cut one", async () => {
