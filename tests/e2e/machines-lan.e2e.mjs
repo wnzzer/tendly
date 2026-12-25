@@ -199,3 +199,36 @@ test('pressed before it is known whether pairing goes one way, it waits, says so
     assert.equal(pairs, 1);
   } finally { await browser.close(); await alone.stop(); }
 });
+
+test('known to go one way while the Tailscale card stood in front, it is said once the card is gone, before pairing', { skip }, async () => {
+  const alone = await startGateway({ env: machine('mac-carded', '127.0.0.1', off) });
+  const browser = await openBrowser(alone);
+  try {
+    const page = await browser.newPage();
+    let connected = false, pairs = 0;
+    await page.route(/\/api\/peers\/discover$/, route => route.fulfill(connected ? { json: [] } : { status: 409, json: { error: 'The tailnet could not be read: stopped' } }));
+    await page.route(/\/api\/peers$/, route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      pairs++;
+      return route.fulfill({ json: { id: 'one', name: 'box', url: 'https://box.tail0.ts.net/', grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z' } });
+    });
+    await page.goto(alone.base + '/settings/machines');
+    const note = page.locator('.pair-one-way'), card = page.locator('.pair-link > .machine-guide'), go = page.locator('.pair-go');
+    const checked = page.waitForResponse(/\/api\/peers\/back$/);
+    await page.locator('.pair-address input').fill('https://box.tail0.ts.net/#tendly-pair=AB12CD34EF56');
+    await card.waitFor();
+    assert.equal((await (await checked).json()).back, false);
+    await page.waitForTimeout(200);
+    assert.equal(await note.count(), 0, 'the card is what is shown');
+
+    connected = true;
+    await card.locator('.primary-button').click();
+    await note.waitFor();
+    await page.waitForTimeout(400);
+    assert.equal(pairs, 0, 'the press on the card came before it was said');
+    assert.equal(await card.count(), 0);
+    assert.equal(await go.evaluate(button => button === document.activeElement), true);
+    await go.click();
+    await until(() => pairs === 1, 5000, 'the next press to pair');
+  } finally { await browser.close(); await alone.stop(); }
+});

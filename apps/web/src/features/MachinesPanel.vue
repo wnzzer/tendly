@@ -153,7 +153,7 @@ function submitField(event: KeyboardEvent) {
 function submit(event?: MouseEvent) {
   // Nor is the second half of a double click.
   if (!linkOk.value || held.value || checkingTailscale.value || (event && event.detail > 1)) return;
-  void (needsTailscale.value ? checkTailscaleAndPair() : checkBackAndPair());
+  void (needsTailscale.value ? checkTailscaleAndPair() : checkBackAndPair(oneWay.value));
 }
 function clearFields() {
   link.value = code.value = addError.value = "";
@@ -200,7 +200,9 @@ async function checkTailscaleAndPair() {
   }
   if (!findError.value) {
     tailnetUnknownHere.value = false;
-    await checkBackAndPair();
+    // Asked before this machine was on the tailnet, and the card had the note's place.
+    asked = undefined;
+    await checkBackAndPair(false);
     // The button pressed went with its card; the next press is on this one.
     if (oneWay.value && linkOk.value && !addError.value) void focusPair();
   }
@@ -232,9 +234,12 @@ function goesOneWay(): Promise<boolean> {
   }
   return asked!.answer;
 }
-/** Pairing one way is said first: it takes another press, once that has been on the page. */
-async function checkBackAndPair() {
-  if (!oneWay.value) {
+/**
+ * Pairing one way is said first: it takes another press, once that has been on
+ * the page. `told` is whether it was when Pair was pressed.
+ */
+async function checkBackAndPair(told: boolean) {
+  if (!told) {
     checkingBack.value = true;
     try {
       let about: string;
