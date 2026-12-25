@@ -73,7 +73,7 @@ const GLANCE: Duration = Duration::from_secs(4);
 const LONGEST_CALL: Duration = Duration::from_secs(150);
 /// The header `tailscale serve` puts the caller's Tailscale account in. It
 /// replaces any the caller sent, and only `serve` reaches the tailnet listener.
-const TAILSCALE_LOGIN: &str = "Tailscale-User-Login";
+pub(crate) const TAILSCALE_LOGIN: &str = "Tailscale-User-Login";
 /// The fragment an invite link carries its code in.
 pub const INVITE_FRAGMENT: &str = "tendly-pair";
 

@@ -914,16 +914,25 @@ async fn what_someone_in_between_passes_on_cannot_be_read_or_used_again() {
 
 #[tokio::test]
 async fn an_older_version_is_called_as_before_only_when_it_said_so_itself() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     // As one that has no channel: what it does not know is not found.
+    let with_key = Arc::new(AtomicUsize::new(0));
+    let count = with_key.clone();
     let (there, address, server) = proving().await;
     stop(server).await;
     let app = there.app().layer(axum::middleware::from_fn(
-        |mut request: Request<Body>, next: axum::middleware::Next| async move {
-            if request.uri().path() == "/api/peer/channel" {
-                return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+        move |mut request: Request<Body>, next: axum::middleware::Next| {
+            let count = count.clone();
+            async move {
+                if request.headers().contains_key(header::AUTHORIZATION) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                if request.uri().path() == "/api/peer/channel" {
+                    return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+                }
+                request.headers_mut().remove("x-tendly-channel");
+                next.run(request).await
             }
-            request.headers_mut().remove("x-tendly-channel");
-            next.run(request).await
         },
     ));
     let listener = listen(address).await;
@@ -956,12 +965,14 @@ async fn an_older_version_is_called_as_before_only_when_it_said_so_itself() {
     assert_eq!(only(&here).old, Some(true));
     assert_eq!(listed(&here).await["online"], true);
 
-    // Updated, it is held to that, whatever is said with its key later.
+    // Updated, it is held to that at once, whatever is said with its key later.
     assert_eq!(calls(true).await.unwrap().status(), StatusCode::OK);
     assert_eq!(calls(false).await.unwrap().status(), StatusCode::OK);
     assert_eq!(only(&here).old, Some(false));
-    here.state.peers.lines().age();
+    let before = with_key.load(Ordering::SeqCst);
+    assert!(before > 0, "it was called without a channel until now");
     assert_eq!(listed(&here).await["online"], false);
+    assert_eq!(with_key.load(Ordering::SeqCst), before, "no key was sent");
     stop(server).await;
 }
 
@@ -1178,4 +1189,39 @@ async fn a_long_body_goes_through_a_channel_whole_both_ways() {
     assert_eq!(answer.status(), 200);
     assert!(answer.bytes().await.unwrap() == long, "as it was sent");
     stop(server).await;
+}
+
+#[tokio::test]
+async fn a_paired_machine_cannot_pair_again_through_its_channel_as_another_account() {
+    // Paired by invite to see sessions only, from someone else's account.
+    let (there, address) = serve_on_tailnet("me@example.com", "you@example.com").await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    paired(&here, &there, address, peers::Grant::View).await;
+    let ask = async |method: reqwest::Method, path: &str, body: Value| {
+        let mut walk = crate::peer_route::Walk::new(&here.state, &only(&here));
+        let route = walk.next().await.unwrap();
+        let request = reqwest::Client::new()
+            .request(method, format!("{}{path}", route.base))
+            .bearer_auth(&route.secret)
+            .header("x-tendly-client", "peer")
+            // Its own word, which no Tailscale has looked at.
+            .header("tailscale-user-login", "me@example.com")
+            .json(&body)
+            .build()
+            .unwrap();
+        route.channel.unwrap().send(request).await.unwrap().status()
+    };
+    assert_eq!(
+        ask(reqwest::Method::GET, "api/peer/hello", json!({})).await,
+        200,
+        "the channel itself works"
+    );
+    let forged = json!({ "name": "forger", "url": null, "token": "tdp_".repeat(10), "grant": "view", "asked": "control", "peer_api": 1 });
+    for path in ["api/peer/pair", "api/peer/p%61ir"] {
+        let status = ask(reqwest::Method::POST, path, forged.clone()).await;
+        assert!(status.is_client_error(), "{path}: {status}");
+    }
+    let kept = there.state.peers.list();
+    assert_eq!(kept.len(), 1);
+    assert!(peers::allowed(&kept[0], peers::Grant::Spawn).is_err());
 }

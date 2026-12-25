@@ -158,3 +158,44 @@ test('the way in use is what the row says, a tailnet address by its name', { ski
   assert.match(await row.innerText(), /Tailscale mac-here\.tail0\.ts\.net · 0\.0\.0 · 可访问/);
   await shoot(page, 'paired-tailscale');
 });
+
+test('pressed before it is known whether pairing goes one way, it waits, says so, and takes another press', { skip }, async () => {
+  const alone = await startGateway({ env: machine('mac-early', '127.0.0.1', off) });
+  const browser = await openBrowser(alone);
+  try {
+    const page = await machinesPage(browser, alone);
+    const note = page.locator('.pair-one-way'), go = page.locator('.pair-go');
+    const address = page.locator('.pair-address input'), code = page.locator('.pair-code input');
+    let pairs = 0, answer;
+    page.on('request', r => { if (r.method() === 'POST' && /\/api\/peers$/.test(r.url())) pairs++; });
+    await page.route(/\/api\/peers\/back$/, async route => { await new Promise(resolve => { answer = resolve; }); await route.continue(); });
+    const early = async press => {
+      answer = undefined;
+      await press();
+      await until(() => answer, 5000, 'the question to be asked');
+      await page.waitForTimeout(400);
+      assert.equal(pairs, 0, 'nothing is sent while it is not known');
+      assert.equal(await note.count(), 0);
+      answer();
+      await note.waitFor();
+      await page.waitForTimeout(400);
+      assert.equal(pairs, 0, 'nor by the press that brought it up');
+    };
+    const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+    const [base, secret] = link.split('/#tendly-pair=');
+    // Typed, and Enter at once.
+    await address.fill(base);
+    await code.fill(secret);
+    await early(() => code.press('Enter'));
+    // Another address is another question; and the button.
+    await address.fill('http://192.168.0.250:1');
+    await note.waitFor({ state: 'detached' });
+    await early(() => go.click());
+    await address.fill(base);
+    await early(() => go.click());
+    // Said, it pairs on the next press.
+    await go.click();
+    await page.locator('.machine-row').waitFor();
+    assert.equal(pairs, 1);
+  } finally { await browser.close(); await alone.stop(); }
+});

@@ -445,12 +445,15 @@ async fn inside(
     state: &AppState,
     peer: Uuid,
     app: Router,
-    request: Request,
+    mut request: Request,
 ) -> std::result::Result<Response, std::convert::Infallible> {
     let path = request.uri().path();
-    if !path.starts_with("/api/peer/") || path == CHANNEL {
+    // Pairing is not for a machine that is paired: it takes who it is from an
+    // invite, or from Tailscale, which has not seen what is said in here.
+    if !path.starts_with("/api/peer/") || path == CHANNEL || path == "/api/peer/pair" {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
+    request.headers_mut().remove(crate::peers::TAILSCALE_LOGIN);
     match crate::peers::calling(state, request.headers()) {
         Ok(caller) if caller.id == peer => app.oneshot(request).await,
         Ok(_) => Ok(StatusCode::UNAUTHORIZED.into_response()),
@@ -699,6 +702,13 @@ async fn probe(
     outcome
 }
 
+/// Whether a machine is known just now to be an older version, and `base` is
+/// where it was paired with: the one case it is called without a channel.
+fn is_older(state: &AppState, id: Uuid, base: &str) -> bool {
+    let now = state.peers.get(id);
+    now.is_some_and(|now| now.old == Some(true) && now.url.as_deref() == Some(base))
+}
+
 async fn ask(
     state: &AppState,
     peer: &Peer,
@@ -720,9 +730,7 @@ async fn ask(
         // Only at the address it was paired with, and only as it said itself
         // that it is older. Not because of how this went.
         Err(Closed::Unproven) => {
-            // As it is now: it may have shown otherwise meanwhile.
-            let now = state.peers.get(peer.id);
-            if now.is_some_and(|now| now.old == Some(true) && now.url.as_deref() == Some(base)) {
+            if is_older(state, peer.id, base) {
                 return Ok(None);
             }
             Err("what answers at its address did not show that it is the paired machine, so no key was sent. Update Tendly there, or remove it here and pair again.".into())
@@ -782,7 +790,12 @@ impl<'a> Walk<'a> {
             let line = self.state.peers.lines().get(self.peer.id, &base);
             let recent = line.as_ref().is_some_and(|line| line.within(RETRY, from));
             match line.map(|line| line.seen) {
-                Some(Seen::Older) if recent && !last_resort => return Some(route(None)),
+                // Asked again: it may have said since that it is updated.
+                Some(Seen::Older)
+                    if recent && !last_resort && is_older(self.state, self.peer.id, &base) =>
+                {
+                    return Some(route(None));
+                }
                 // No one waits for an address that was not there a moment ago
                 // while there is another: it is looked at alongside.
                 Some(Seen::Bad)
