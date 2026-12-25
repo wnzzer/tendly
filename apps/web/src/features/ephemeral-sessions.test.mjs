@@ -1,16 +1,14 @@
 import { after, afterEach, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
-import vue from "@vitejs/plugin-vue";
 import { createSSRApp, reactive } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { openApp } from "../compiled-app.mjs";
 import { filterSessionList } from "./session-list.ts";
 import { groupWorkspaces } from "./workspace-groups.ts";
 import { markEphemeralPanes, sessionPane, withoutDiscardedPanes } from "./pane-context.ts";
 import { flattenPanes } from "../layout/layout-engine.ts";
 
-let server, App, Canvas, CreateSessionDialog, SidebarSessionRow, capabilities, connections, i18n;
+let app, App, Canvas, CreateSessionDialog, SidebarSessionRow, capabilities, connections, i18n, toasts;
 const originalGlobals = new Map();
 const workspace = id => ({
   id,
@@ -54,24 +52,18 @@ const stackOf = (...panes) => ({
 });
 
 before(async () => {
-  server = await createServer({
-    configFile: false,
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    plugins: [vue()],
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-    optimizeDeps: { noDiscovery: true },
-  });
-  App = (await server.ssrLoadModule("/src/App.vue")).default;
-  Canvas = (await server.ssrLoadModule("/src/components/Canvas.vue")).default;
-  CreateSessionDialog = (await server.ssrLoadModule("/src/features/CreateSessionDialog.vue")).default;
-  SidebarSessionRow = (await server.ssrLoadModule("/src/features/SidebarSessionRow.vue")).default;
-  capabilities = await server.ssrLoadModule("/src/features/backend-capabilities.ts");
-  connections = (await server.ssrLoadModule("/src/features/session-connection.ts")).sessionConnections;
-  i18n = (await server.ssrLoadModule("/src/i18n/index.ts")).useI18n();
+  app = await openApp();
+  App = (await app.load("App.vue")).default;
+  Canvas = (await app.load("components/Canvas.vue")).default;
+  CreateSessionDialog = (await app.load("features/CreateSessionDialog.vue")).default;
+  SidebarSessionRow = (await app.load("features/SidebarSessionRow.vue")).default;
+  capabilities = await app.load("features/backend-capabilities.ts");
+  connections = (await app.load("features/session-connection.ts")).sessionConnections;
+  i18n = (await app.load("i18n/index.ts")).useI18n();
+  toasts = await app.load("features/toasts.ts");
 });
 after(async () => {
-  await server?.close();
+  await app?.close();
 });
 
 let storageValues;
@@ -107,6 +99,8 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  // Each waits seconds to go by itself, and this file would not end before the last one had.
+  while (toasts.toasts.length) toasts.dismissToast(toasts.toasts[0].id);
   capabilities.setBackendCapabilities({ ok: false });
   for (const [name, descriptor] of originalGlobals) {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor);
