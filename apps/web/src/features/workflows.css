@@ -2327,6 +2327,15 @@ label.setting-row.stack {
 
 /* On a phone: a finger's 40px where the rows around leave no unseen room for it (styles.css). */
 @media (max-width: 760px) {
+  /* High by themselves: an unseen area would lie over the field below. */
+  .setting-links {
+    row-gap: 0;
+  }
+  .setting-link {
+    min-width: 40px;
+    min-height: 40px;
+    text-align: left;
+  }
   .git-group > header {
     min-height: 40px;
   }

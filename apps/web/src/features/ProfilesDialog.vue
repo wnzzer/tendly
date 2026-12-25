@@ -2538,8 +2538,8 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 760px) {
   .profile-form .setting-picker :deep(.model-picker-input > input) {
-    height: 40px;
-    min-height: 40px;
+    height: 44px;
+    min-height: 44px;
     padding-right: 44px;
   }
   .profile-form .setting-picker :deep(.model-picker-toggle) {

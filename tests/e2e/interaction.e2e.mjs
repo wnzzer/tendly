@@ -280,6 +280,9 @@ describe('interaction', { concurrency: true }, () => {
         const { x, y, width, height } = await row.boundingBox();
         await page.mouse.click(x + width - 3, y + height - 3, { button: 'right' });
         await page.locator('.context-menu').waitFor();
+        // A sheet comes up under the pointer, which would open the flyout it happens to be on.
+        await page.mouse.move(2, 2);
+        await page.locator('.menu-flyout').waitFor({ state: 'detached' });
       };
       await opened('会话 1');
       add('the menu', await cut(page));

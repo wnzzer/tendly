@@ -356,6 +356,13 @@ onMounted(loadTags);
 .git-repo-edit input:first-child {
   flex: 0 1 120px;
 }
+/* High by themselves: an unseen area would lie over the field above. */
+@media (max-width: 760px) {
+  .git-repo-edit button {
+    min-width: 40px;
+    min-height: 40px;
+  }
+}
 .git-repo-add {
   margin-top: 6px;
   padding-top: 10px;

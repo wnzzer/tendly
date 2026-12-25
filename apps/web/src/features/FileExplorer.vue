@@ -1165,6 +1165,17 @@ defineExpose({ reveal });
   }
 }
 @media (max-width: 760px) {
+  /* Five buttons of 40px leave the title its room on 320px. */
+  .section-header {
+    padding-inline: 10px 4px;
+  }
+  /* What they hold is 40px high by itself. */
+  .file-breadcrumb {
+    padding-block: 2px 0;
+  }
+  .file-search {
+    padding-block: 0;
+  }
   .file-breadcrumb > button {
     min-width: 40px;
     min-height: 40px;
