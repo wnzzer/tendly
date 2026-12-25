@@ -907,8 +907,11 @@ export function canClearContext(state: {
 export interface SentMessage {
   id: string;
   content: string;
-  /** `accepted`: the server has it, and its event is on its way here. `failed`: it was refused. */
-  state: "sending" | "accepted" | "unknown" | "failed";
+  /**
+   * `accepted`: the server has it, and its event is on its way here. `failed`: it was refused.
+   * `aside`: it may have been sent, and the person has nothing wait for it any more.
+   */
+  state: "sending" | "accepted" | "unknown" | "aside" | "failed";
   /** What became of it, when there is something to say (English, to translate). */
   note?: string;
   /** Why it failed, or could not be confirmed, as the server or the network put it. */
@@ -918,18 +921,28 @@ export interface SentMessage {
   /** It waits for a stopped session, which can be resumed. */
   parked?: boolean;
   mentions?: ObjectRef[];
-  /** A message written into a running turn: what it takes to make the same request again, or to queue it. */
-  steer?: SteeredMessage;
+  /** Some try of it ended without an answer. Only the server's own record of the id settles that. */
+  uncertain?: boolean;
+  said?: LastWord;
+  /** The conversation's last row when it was set aside, which it stays below; none at the very start. */
+  place?: string;
+  /** A message written into a running turn, or set aside: what it takes to send it again, or to have it back. */
+  request?: SentRequest;
 }
-export interface SteeredMessage extends SentUnder {
+export interface SentRequest {
   item: QueuedMessage;
-}
-/** The state of things a message was sent under. */
-interface SentUnder {
-  profileId?: string | null;
-  configurationRevision?: number;
   /** The last event of the conversation then: the message, if it arrived, comes after. */
   after?: number;
+}
+/** What the last thing tried with a message that may have been sent came to, beside that: `{reason}` in `key`. */
+export interface LastWord {
+  key: string;
+  reason?: string;
+}
+/** The endpoint a message was written for. */
+export interface SentUnder {
+  profileId?: string | null;
+  configurationRevision?: number;
 }
 export interface ChatDraft {
   text: string;
@@ -946,6 +959,9 @@ export interface ChatDraft {
      * comparing against it left the composer holding a message already sent. */
     text: string;
     state: "sending" | "unknown";
+    uncertain?: boolean;
+    said?: LastWord;
+    after?: number;
     targetRef?: ObjectRef;
     /** Tickets and requirements the message references; the recipient is still `targetRef`. */
     mentions?: ObjectRef[];
@@ -971,33 +987,31 @@ export interface ChatDraft {
 function draftToKeep(draft: ChatDraft): ChatDraft | undefined {
   const { text, references, attachments, pending, notice } = draft;
   // One the server took is in the conversation, and one it refused has its words back in the composer.
-  const sent = draft.sent?.filter(message => message.steer && ["sending", "unknown"].includes(message.state));
+  const sent = draft.sent?.filter(({ request, state }) => request && ["sending", "unknown", "aside"].includes(state));
   if (!text && !references?.length && !attachments?.length && !pending && !sent?.length) return undefined;
   return { text, references, attachments, pending, sent, ...(pending ? { notice } : {}) };
 }
 /**
  * The draft a reload left. A message on its way then has no answer to wait for
- * any more: it may have been sent, and its words are back in the composer.
+ * any more: it may have been sent.
  */
 function keptDraft(id: string): ChatDraft {
   const kept = readKept("draft", id) as ChatDraft | undefined;
   if (!kept || typeof kept !== "object" || typeof kept.text !== "string") return { text: "" };
   const { pending } = kept;
-  if (pending) {
-    restoreSent(kept);
-    if (pending.state === "sending") kept.notice = uncertainNote(!!pending.fromQueue || !!pending.again);
+  if (pending?.state === "sending") {
     pending.state = "unknown";
+    pending.uncertain = true;
+    kept.notice = UNCERTAIN_NOTE;
   }
   kept.sent = kept.sent?.map(message =>
-    message.state === "sending" ? { ...message, state: "unknown", note: uncertainNote(true) } : message,
+    message.state === "sending" ? { ...message, state: "unknown", uncertain: true, note: UNCERTAIN_NOTE } : message,
   );
   return kept;
 }
-/** Said of a message that may have been sent. One from the queue, a steer or one sent again is not in the composer. */
-export const uncertainNote = (elsewhere: boolean) =>
-  elsewhere
-    ? "This may have been sent: no confirmation came back. It is not sent again on its own. Refresh the conversation before deciding what to do."
-    : "This may have been sent: no confirmation came back. Your draft is kept, and it is not sent again on its own. Refresh the conversation before deciding what to do.";
+/** Said of a message that may have been sent. Its words stay with it, and are not in the composer. */
+export const UNCERTAIN_NOTE =
+  "This may have been sent: no confirmation came back. It is not sent again on its own. Refresh the conversation before deciding what to do.";
 /** Drafts by session. `kept` ones are still there after the page is reloaded (chat-storage.ts). */
 export function createChatDraftStore(kept = false) {
   const drafts = new Map<string, ChatDraft>();
@@ -1124,15 +1138,20 @@ export function pendingMessageRetry(
   sameEndpoint(pending, session);
   return { id: pending.id, content: pending.content };
 }
+type Running = Pick<Session, "endpoint_profile_id" | "configuration_revision">;
+/** What a message written now is written for. */
+export const sentUnder = (session: Running) => ({
+  profileId: session.endpoint_profile_id ?? null,
+  configurationRevision: session.configuration_revision ?? 0,
+});
+/** The session no longer runs as it did when the message was written. */
+export function movedSince(sent: SentUnder, session: Running): boolean {
+  const now = sentUnder(session);
+  return (sent.profileId ?? null) !== now.profileId || (sent.configurationRevision ?? 0) !== now.configurationRevision;
+}
 /** Throws when the session no longer runs as it did when the message went out. */
-export function sameEndpoint(
-  sent: SentUnder,
-  session: Pick<Session, "endpoint_profile_id" | "configuration_revision">,
-) {
-  if (
-    (sent.profileId ?? null) !== (session.endpoint_profile_id ?? null) ||
-    (sent.configurationRevision ?? 0) !== (session.configuration_revision ?? 0)
-  )
+export function sameEndpoint(sent: SentUnder, session: Running) {
+  if (movedSince(sent, session))
     throw Error(
       "The endpoint changed while delivery was uncertain. This request will not be retried with another account.",
     );

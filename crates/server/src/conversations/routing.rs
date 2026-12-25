@@ -21,6 +21,14 @@ pub(crate) enum StartRecipient {
     LegacySessionId,
 }
 
+/// The chat a person's message was written in, and the configuration its
+/// brain ran under then.
+#[derive(Clone, Copy)]
+struct Origin {
+    chat: SessionId,
+    brain_revision: Option<u64>,
+}
+
 fn terminal_ticket(stage: TicketStage) -> bool {
     matches!(stage, TicketStage::Delivered | TicketStage::Cancelled)
 }
@@ -251,17 +259,19 @@ pub(super) async fn person(
         revision: input.configuration_revision,
         mentions,
     };
-    let brain_revision = input
-        .configuration_revision
-        .filter(|_| role == Some(AgentRole::Brain))
-        .map(|revision| (id, revision));
+    let origin = Origin {
+        chat: id,
+        brain_revision: input
+            .configuration_revision
+            .filter(|_| role == Some(AgentRole::Brain)),
+    };
     route(
         state,
         message,
         None,
         Vec::new(),
         start_recipient,
-        brain_revision,
+        Some(origin),
     )
     .await
     .map(Some)
@@ -417,7 +427,7 @@ async fn route(
     cursor: Option<(SessionId, i64)>,
     causes: Vec<Ref>,
     start_recipient: StartRecipient,
-    brain_revision: Option<(SessionId, u64)>,
+    origin: Option<Origin>,
 ) -> Result<Value> {
     validate_message(&input(&message, false))?;
     if start_recipient != StartRecipient::Never
@@ -429,17 +439,30 @@ async fn route(
     // Check the originating chat, even when the person addressed a worker.
     // A retry of an accepted id still goes through normal deduplication,
     // including the content and target checks. The lock spans acceptance.
-    if let Some((brain, revision)) = brain_revision
-        && session_record(state, brain).await?.configuration_revision != revision
+    if let Some(Origin {
+        chat,
+        brain_revision,
+    }) = origin
     {
-        let reference = message.reference();
-        if db(state, move |s| s.message_status(&reference))
-            .await?
-            .is_none()
-        {
+        // An ID the page gave up (commands::release_message) is refused, by
+        // whichever chat the message would have reached.
+        if conflicts_with_submission(state, chat, &message).await? {
             return Err(ApiError::conflict(
-                "The session configuration changed. Refresh before sending.",
+                "This message ID was already used for a different message",
             ));
+        }
+        if let Some(revision) = brain_revision
+            && session_record(state, chat).await?.configuration_revision != revision
+        {
+            let reference = message.reference();
+            if db(state, move |s| s.message_status(&reference))
+                .await?
+                .is_none()
+            {
+                return Err(ApiError::conflict(
+                    "The session configuration changed. Refresh before sending.",
+                ));
+            }
         }
     }
     let to = recipient(state, &message).await?;

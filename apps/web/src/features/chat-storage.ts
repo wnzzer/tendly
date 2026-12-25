@@ -54,6 +54,8 @@ export function readKept(kind: KeptKind, id: string): unknown {
 /** Writes still owed, by key, and how to end each entry's upkeep. */
 const owed = new Map<string, () => void>();
 const keepers = new Map<string, () => void>();
+/** What was dropped is over: an answer that comes late brings none of it back. */
+const dropped = new Set<string>();
 
 /**
  * Keeps what `value` makes of the reactive `source`, from now on; `undefined`
@@ -62,6 +64,7 @@ const keepers = new Map<string, () => void>();
  */
 export function keep(kind: KeptKind, id: string, source: object, value: () => unknown, now: () => unknown) {
   const key = keyOf(kind, id);
+  if (dropped.has(key)) return;
   keepers.get(key)?.();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const write = () => {
@@ -91,11 +94,12 @@ export function keep(kind: KeptKind, id: string, source: object, value: () => un
   });
 }
 
-/** Ends the upkeep of an entry and removes it. */
+/** Ends the upkeep of an entry for good and removes it: its session is deleted. */
 export function dropKept(kind: KeptKind, id: string) {
   const key = keyOf(kind, id);
   keepers.get(key)?.();
   keepers.delete(key);
+  dropped.add(key);
   erase(key);
 }
 

@@ -4,6 +4,7 @@ import {
   attachmentError,
   canSendMessage,
   composeMessage,
+  parseMessage,
   formatBytes,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -24,6 +25,17 @@ test("attachment paths travel with the message so the agent knows what to open",
   );
   // No attachments means no header at all, not an empty one.
   assert.equal(composeMessage("hello", []).includes("Attached"), false);
+});
+
+test("a sent message is read back into its words and files", () => {
+  const files = [
+    { path: ".tendly-files/a.png", name: "a.png", bytes: 0 },
+    { path: "docs/b c.md", name: "b c.md", bytes: 0 },
+  ];
+  for (const some of [[], files.slice(0, 1), files])
+    for (const inSession of [false, true])
+      for (const text of ["look", some.length ? "" : "only words", "- a list\n- of things"])
+        assert.deepEqual(parseMessage(composeMessage(text, some, inSession)), { text, attachments: some });
 });
 
 test("a message needs text or an attachment, and never both empty", () => {

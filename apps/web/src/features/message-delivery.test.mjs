@@ -3,18 +3,25 @@ import assert from "node:assert/strict";
 import { ApiConnectionError, ApiError } from "./api.ts";
 import { acknowledgeDraft, restoreSent, takeSent } from "./chat-model.ts";
 import {
+  after,
   deliveryUncertain,
   forgetFailed,
-  keepSent,
-  letGo,
   outgoingMessages,
+  parseFound,
   pendingMessage,
+  putInComposer,
   refuseSent,
+  refusedAsMoved,
   settleAccepted,
   settleFailed,
+  settleFound,
+  stageOf,
+  step,
   turnStillGoing,
   uncertainMessages,
+  unsettledMessages,
   withOutgoing,
+  wordsOf,
 } from "./message-delivery.ts";
 
 const session = { endpoint_profile_id: "work", configuration_revision: 3 };
@@ -162,12 +169,11 @@ test("a refused message of files alone comes back as files, not as the header th
   assert.deepEqual(draft.attachments, [file]);
   assert.equal(draft.pending, undefined);
 
-  // Uncertain first, then refused when it is tried again.
+  // Uncertain first, then found not to be there: the files are still files.
   const retried = taken("", { attachments: [file] });
   settleFailed(retried, "m1", header, new ApiConnectionError("POST"));
-  settleFailed(retried, "m1", header, refused);
-  assert.equal(retried.text, "");
-  assert.deepEqual(retried.attachments, [file]);
+  assert.deepEqual(wordsOf(retried, "m1").item.attachments, [file]);
+  assert.equal(wordsOf(retried, "m1").item.text, "");
 });
 
 test("a failed turn's message sent again never touches the composer", () => {
@@ -182,8 +188,12 @@ test("a failed turn's message sent again never touches the composer", () => {
   settleFailed(uncertain, "m1", wire, new ApiConnectionError("POST"));
   assert.equal(uncertain.text, "");
   assert.equal(uncertain.pending.state, "unknown");
-  settleFailed(uncertain, "m1", wire, refused);
-  assert.equal(uncertain.text, "");
+  // Its words are only known as they went on the wire: the files are taken out of them.
+  assert.equal(wordsOf(uncertain, "m1").item.text, "look");
+  assert.deepEqual(
+    wordsOf(uncertain, "m1").item.attachments.map(({ path }) => path),
+    [file.path],
+  );
 
   // What is being written stays, even when it is the same words or begins with them.
   for (const text of ["half a thought", wire, `${wire}\nand more`]) {
@@ -293,33 +303,169 @@ test("only a turn or a client switch under way is worth waiting out", () => {
   assert.equal(turnStillGoing(new ApiConnectionError("POST")), false);
 });
 
-test("letting go of a message that may have been sent clears its mark and nothing else", () => {
-  const draft = sending();
-  takeSent(draft);
-  settleFailed(draft, "m1", "hello", new ApiConnectionError("POST"));
-  keepSent(draft, { id: "s1", content: "steered", state: "unknown", steer: { item: {}, after: 7 } });
-  keepSent(draft, { id: "s2", content: "on its way", state: "sending" });
-  assert.deepEqual(
-    uncertainMessages(draft).map(({ id, after }) => [id, after]),
-    [
-      ["m1", undefined],
-      ["s1", 7],
-    ],
-  );
-  letGo(draft, "m1");
-  assert.equal(draft.pending, undefined);
-  assert.equal(draft.notice, undefined);
-  assert.equal(draft.text, "hello", "the words stay in the composer");
-  letGo(draft, "s1");
-  assert.deepEqual(uncertainMessages(draft), []);
-  assert.deepEqual(
-    draft.sent.map(message => message.id),
-    ["s2"],
-  );
+// The table in full. Each line is a stage, and where each thing that can happen takes it.
+const HAPPENINGS = "accepted refused closed lost found absent unchecked retry letGo remove reload".split(" ");
+const TABLE = {
+  //          accepted  refused    closed     lost      found     absent     unchecked  retry        letGo      remove     reload
+  sending:
+    "  arrived   returned   returned   unknown   arrived   sending    sending    sending      sending    sending    unknown",
+  resending:
+    "arrived   unknown    unknown    unknown   arrived   resending  resending  resending    resending  resending  unknown",
+  unknown:
+    "  unknown   unknown    unknown    unknown   arrived   returned   unknown    resending    aside      unknown    unknown",
+  aside:
+    "    aside     aside      aside      aside     arrived   returned   aside      aside        aside      removed    aside",
+  returned:
+    " returned  returned   returned   returned  returned  returned   returned   returned     returned   returned   returned",
+  arrived:
+    "  arrived   arrived    arrived    arrived   arrived   arrived    arrived    arrived      arrived    arrived    arrived",
+  removed:
+    "  removed   removed    removed    removed   removed   removed    removed    removed      removed    removed    removed",
+};
+test("every stage goes where the table says for everything that can happen", () => {
+  for (const [stage, line] of Object.entries(TABLE)) {
+    const expected = line.trim().split(/\s+/);
+    assert.equal(expected.length, HAPPENINGS.length);
+    HAPPENINGS.forEach((happened, index) =>
+      assert.equal(after(stage, happened), expected[index], `${stage} + ${happened}`),
+    );
+  }
 });
 
-test("a message still on its way cannot be let go of", () => {
-  const draft = sending();
-  letGo(draft, "m1");
+/** The ways a message is held while it is out, each with its words. */
+const queuedItem = { id: "m1", text: "hello", references: [{ offset: 5, ref: ticket }], attachments: [file] };
+const WAYS = {
+  direct: () => taken("hello", { references: [{ offset: 5, ref: ticket }], attachments: [file] }),
+  queued: () => ({
+    text: "",
+    pending: { ...pendingMessage("m1", "hello", "hello", session), fromQueue: true, queued: queuedItem },
+  }),
+  steered: () => ({
+    text: "",
+    sent: [{ id: "m1", content: "hello", state: "sending", request: { item: queuedItem, after: 7 } }],
+  }),
+};
+test("a message out in any way moves by the same table, and its words are there until an end", () => {
+  const ENDS = ["returned", "arrived", "removed"];
+  // How each stage a message can be found in is reached.
+  const reach = {
+    sending: [],
+    resending: ["lost", "retry"],
+    unknown: ["lost"],
+    aside: ["lost", "letGo"],
+  };
+  for (const [way, make] of Object.entries(WAYS))
+    for (const [stage, path] of Object.entries(reach))
+      for (const happened of HAPPENINGS) {
+        const draft = make(),
+          name = `${way}: ${stage} + ${happened}`;
+        for (const one of path) step(draft, "m1", one, { reason: "Failed" });
+        assert.equal(stageOf(draft, "m1"), stage, name);
+        const to = step(draft, "m1", happened, { reason: "Said" });
+        assert.equal(to, after(stage, happened), name);
+        assert.equal(stageOf(draft, "m1"), ENDS.includes(to) ? undefined : to, name);
+        if (ENDS.includes(to)) {
+          assert.equal(draft.pending, undefined, name);
+          assert.deepEqual(outgoingMessages(draft), [], name);
+          continue;
+        }
+        const { item } = wordsOf(draft, "m1");
+        assert.equal(item.text, "hello", name);
+        assert.deepEqual(item.references, queuedItem.references, name);
+        assert.deepEqual(item.attachments, [file], name);
+        assert.equal(uncertainMessages(draft).length, to === "unknown" ? 1 : 0, `${name}: what waits`);
+        assert.equal(unsettledMessages(draft).length, to === "unknown" || to === "aside" ? 1 : 0, name);
+        assert.equal(outgoingMessages(draft).length, 1, name);
+      }
+});
+
+test("a refusal of a later try is said beside the message, and takes back nothing", () => {
+  for (const [way, make] of Object.entries(WAYS)) {
+    const draft = make();
+    step(draft, "m1", "lost", { reason: "Gone" });
+    step(draft, "m1", "retry");
+    assert.equal(outgoingMessages(draft)[0].state, "sending", way);
+    step(draft, "m1", "refused", { reason: "Too many requests" });
+    const [row] = outgoingMessages(draft);
+    assert.equal(row.state, "unknown", way);
+    assert.match(row.note, /may have been sent/, way);
+    assert.match(row.said.key, /last try was refused/, way);
+    assert.equal(row.said.reason, "Too many requests", way);
+    assert.equal(draft.text, "", `${way}: its words are not in the composer, where they would go as another message`);
+    // Another try starts clean, and one that could not be checked says so in turn.
+    step(draft, "m1", "retry");
+    step(draft, "m1", "lost", { reason: "Gone" });
+    assert.equal(outgoingMessages(draft)[0].said, undefined, way);
+    step(draft, "m1", "unchecked", { reason: "Offline" });
+    assert.match(outgoingMessages(draft)[0].said.key, /Could not check/, way);
+  }
+});
+
+test("a send refused after one that got no answer keeps the message where it was", () => {
+  const draft = taken();
+  assert.equal(settleFailed(draft, "m1", "hello", new ApiConnectionError("POST")), "unknown");
+  step(draft, "m1", "retry");
+  assert.equal(settleFailed(draft, "m1", "hello", new ApiError("Too many requests", 429)), "unknown");
   assert.equal(draft.pending.id, "m1");
+  assert.equal(draft.text, "");
+  assert.equal(settleFailed(taken(), "m1", "hello", refused), "returned");
+});
+
+test("set aside, a message frees the next one, stays in its place and goes when its event comes", () => {
+  const draft = WAYS.direct();
+  step(draft, "m1", "lost", { reason: "Gone" });
+  step(draft, "m1", "letGo", { place: "a" });
+  assert.equal(draft.pending, undefined);
+  assert.equal(draft.notice, undefined);
+  const message = (id, role = "assistant") => ({ type: "message", role, id, text: id });
+  const ids = items => withOutgoing(items, outgoingMessages(draft), () => undefined).map(row => row.id);
+  draft.pending = pendingMessage("m2", "next", "next", session);
+  assert.deepEqual(ids([message("a"), message("b")]), ["a", "m1", "b", "m2"]);
+  assert.deepEqual(ids([message("b")]), ["m1", "b", "m2"], "its place is not read yet");
+  acknowledgeDraft(draft, [said("m1")]);
+  assert.deepEqual(states(draft), ["m2 sending"]);
+});
+
+test("words put back go below what the composer holds, or not at all", () => {
+  const draft = { text: "half", references: [{ offset: 4, ref: other }], attachments: [{ ...file, path: "b" }] };
+  assert.equal(putInComposer(draft, queuedItem), true);
+  assert.equal(draft.text, "half\nhello");
+  assert.deepEqual(draft.references, [
+    { offset: 4, ref: other },
+    { offset: 10, ref: ticket },
+  ]);
+  assert.deepEqual(
+    draft.attachments.map(({ path }) => path),
+    ["b", file.path],
+  );
+  const many = Array.from({ length: 40 }, (_, index) => ({ offset: 0, ref: { kind: "ticket", id: `x${index}` } }));
+  const full = { text: "half" };
+  assert.equal(putInComposer(full, { id: "m", text: "hello", references: many }), false);
+  assert.deepEqual(full, { text: "half" });
+});
+
+test("one the server has is settled: shown on only while the server still holds it", () => {
+  for (const [way, make] of Object.entries(WAYS)) {
+    const draft = make();
+    step(draft, "m1", "lost");
+    assert.equal(settleFound(draft, "m1", undefined).content, "hello", way);
+    assert.deepEqual(states(draft), [], way);
+    const waits = make();
+    step(waits, "m1", "lost");
+    step(waits, "m1", "letGo");
+    settleFound(waits, "m1", "parked");
+    assert.deepEqual(states(waits), ["m1 accepted"], way);
+    assert.equal(outgoingMessages(waits)[0].parked, true, way);
+    assert.equal(settleFound(waits, "gone"), undefined);
+  }
+});
+
+test("an answer that does not say what became of a message is none", () => {
+  assert.equal(parseFound({ state: "absent" }).state, "absent");
+  for (const answer of [undefined, null, "<html>", {}, { state: "maybe" }]) assert.throws(() => parseFound(answer));
+});
+
+test("a server that knows of another configuration is told from other refusals", () => {
+  assert.equal(refusedAsMoved("The session configuration changed. Refresh before sending."), true);
+  assert.equal(refusedAsMoved("Too many requests"), false);
 });

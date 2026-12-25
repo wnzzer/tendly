@@ -207,6 +207,8 @@ for await(const line of createInterface({input:process.stdin})){
   if(message.type==='user'){
     const {content}=message.message;
     const text=Array.isArray(content)?content.filter(block=>block.type==='text').map(block=>block.text).join('\n'):content;
+    // Which endpoint a message was delivered under, for the runs that switch.
+    if(process.env.FIXTURE_NAMED)log({event:'received',endpoint:process.env.FIXTURE_NAMED,text});
     const replay=()=>send({type:'user',isReplay:true,uuid:message.uuid,message:message.message});
     // Written while `hold` runs: `join` is read inside that turn, `late` only
     // after it ended, so it runs as a turn of its own.

@@ -675,6 +675,154 @@ async fn typed_command_receipts_are_readable_and_stale_configuration_cannot_disp
     fixture.state.chats.stop(id).await.unwrap();
 }
 
+/// Posts to one of a conversation's routes.
+async fn say(fixture: &Fixture, id: Uuid, route: &str, input: Value) -> (StatusCode, Value) {
+    let path = format!("/api/sessions/{id}/conversation/{route}");
+    call(fixture.app(), "POST", &path, input).await
+}
+fn stored(fixture: &Fixture, id: Uuid, text: &str) -> usize {
+    let events = fixture.state.store.conversation(id).unwrap().events;
+    events
+        .iter()
+        .filter(|event| event["role"] == "user" && event["text"] == text)
+        .count()
+}
+
+/// The configuration a steer was written under holds whether the turn is still
+/// running or over; a message the server has is a repeat whatever it is now.
+#[tokio::test]
+async fn conversations_refuse_a_steer_written_under_another_configuration_but_know_a_repeat() {
+    for busy in [true, false] {
+        let fixture = chat_fixture();
+        let id = new_chat(&fixture).await;
+        let before = json!({"id":Uuid::new_v4(),"content":"before","configuration_revision":0});
+        assert_eq!(
+            say(&fixture, id, "steer", before.clone()).await.0,
+            StatusCode::ACCEPTED
+        );
+        wait_event(&fixture, id, "turn", Some("completed")).await;
+        fixture.state.chats.stop(id).await.unwrap();
+        // As the configuration route does: the exit is written down a moment later.
+        let store = &fixture.state.store;
+        store
+            .set_session_status(id, SessionStatus::Stopped)
+            .unwrap();
+        assert!(store.switch_session_configuration(id, None, None).unwrap());
+        if busy {
+            let (status, _) = say(
+                &fixture,
+                id,
+                "message",
+                json!({"id":Uuid::new_v4(),"content":"WAIT","configuration_revision":1}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let late = Uuid::new_v4();
+        let (status, refusal) = say(
+            &fixture,
+            id,
+            "steer",
+            json!({"id":late,"content":"late","configuration_revision":0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "busy: {busy}");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("The session configuration changed"),
+            "{refusal}"
+        );
+        assert_eq!(stored(&fixture, id, "late"), 0);
+        for route in ["steer", "message"] {
+            let (status, repeat) = say(&fixture, id, route, before.clone()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "busy: {busy}, {route}");
+            assert_eq!(repeat["duplicate"], true);
+        }
+        assert_eq!(stored(&fixture, id, "before"), 1);
+        // An older page names no configuration, and is taken as it was.
+        let (status, _) = say(
+            &fixture,
+            id,
+            "steer",
+            json!({"id":late,"content":"unversioned"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(stored(&fixture, id, "unversioned"), 1);
+        fixture.state.chats.stop(id).await.unwrap();
+    }
+}
+
+/// Asking after a message only reads. Giving its ID up is final: the request
+/// that was still on its way is refused, by either route, busy or idle.
+#[tokio::test]
+async fn conversations_give_up_the_id_of_a_message_they_do_not_have() {
+    let fixture = chat_fixture();
+    let id = new_chat(&fixture).await;
+    let ask = async |message: Uuid| {
+        let path = format!("/api/sessions/{id}/conversation/message/{message}");
+        call(fixture.app(), "GET", &path, Value::Null).await.1["state"].clone()
+    };
+    let release = async |message: Uuid| {
+        let (status, found) = say(
+            &fixture,
+            id,
+            &format!("message/{message}/release"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        found["state"].clone()
+    };
+    let (known, lost, read) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    say(
+        &fixture,
+        id,
+        "message",
+        json!({"id":known,"content":"WAIT"}),
+    )
+    .await;
+    assert_eq!(ask(known).await, "arrived");
+    assert_eq!(release(known).await, "arrived");
+    assert_eq!(ask(read).await, "absent");
+    assert_eq!(
+        say(&fixture, id, "steer", json!({"id":read,"content":"read"}))
+            .await
+            .0,
+        StatusCode::ACCEPTED,
+        "asking gives nothing up"
+    );
+
+    assert_eq!(release(lost).await, "absent");
+    assert_eq!(release(lost).await, "absent", "asked twice, the same");
+    let input = json!({"id":lost,"content":"lost"});
+    assert_eq!(
+        say(&fixture, id, "steer", input.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    say(&fixture, id, "interrupt", json!({})).await;
+    wait_event(&fixture, id, "turn", Some("interrupted")).await;
+    for route in ["steer", "message"] {
+        assert_eq!(
+            say(&fixture, id, route, input.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(stored(&fixture, id, "lost"), 0);
+    let missing = Uuid::new_v4();
+    let (status, _) = say(
+        &fixture,
+        missing,
+        &format!("message/{lost}/release"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    fixture.state.chats.stop(id).await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bridge_exit_closes_its_owned_group_and_records_only_one_exit() {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { reactive } from "vue";
 import { KEEP_EVERY, dropKept, flushKept, keep, readKept } from "./chat-storage.ts";
 import { createChatDraftStore, pendingMessageRetry, takeSent } from "./chat-model.ts";
+import { stageOf, step, wordsOf } from "./message-delivery.ts";
 import { messageQueue } from "./message-queue.ts";
 
 /** A store that counts what is written to it. */
@@ -75,7 +76,7 @@ test("an empty composer keeps nothing", () => {
   assert.equal(kept.entries.size, 0);
 });
 
-test("a message on its way at the reload may have been sent, and has its words and files back", () => {
+test("a message on its way at the reload may have been sent, and keeps its words and files", () => {
   store();
   const before = createChatDraftStore(true).get("cut"),
     file = { path: "shot.png", name: "shot.png", bytes: 1 },
@@ -88,9 +89,13 @@ test("a message on its way at the reload may have been sent, and has its words a
   before.text = "typed since";
   flushKept();
   const after = createChatDraftStore(true).get("cut");
-  assert.equal(after.text, "hello\ntyped since");
-  assert.deepEqual(after.attachments, [file]);
-  assert.deepEqual(after.references, [reference]);
+  // Not in the composer: from there they would go as another message.
+  assert.equal(after.text, "typed since");
+  const { item } = wordsOf(after, "m1");
+  assert.equal(item.text, "hello");
+  assert.deepEqual(item.attachments, [file]);
+  assert.deepEqual(item.references, [reference]);
+  assert.equal(stageOf(after, "m1"), "unknown");
   assert.equal(after.pending.state, "unknown");
   assert.match(after.notice, /may have been sent/);
   assert.deepEqual(pendingMessageRetry(after, endpoint), { id: "m1", content: "hello" });
@@ -100,7 +105,7 @@ test("a steer on its way at the reload is kept with its id; one refused or accep
   store();
   const before = createChatDraftStore(true).get("steer");
   before.sent = [
-    { id: "s1", content: "join", state: "sending", steer: { item: { id: "s1", text: "join" }, after: 4 } },
+    { id: "s1", content: "join", state: "sending", request: { item: { id: "s1", text: "join" }, after: 4 } },
     { id: "s2", content: "no", state: "failed" },
     { id: "s3", content: "yes", state: "accepted" },
   ];
@@ -110,7 +115,53 @@ test("a steer on its way at the reload is kept with its id; one refused or accep
     sent.map(({ id, state }) => [id, state]),
     [["s1", "unknown"]],
   );
-  assert.equal(sent[0].steer.item.id, "s1");
+  assert.equal(sent[0].request.item.id, "s1");
+});
+
+test("set aside, a message still has its words after a reload, and only removing it clears them", () => {
+  const kept = store(),
+    before = createChatDraftStore(true).get("aside");
+  before.text = "hello";
+  before.pending = pending();
+  takeSent(before);
+  step(before, "m1", "lost", { reason: "Gone" });
+  step(before, "m1", "letGo", { place: "a" });
+  flushKept();
+  const after = createChatDraftStore(true).get("aside");
+  assert.equal(after.pending, undefined);
+  assert.equal(stageOf(after, "m1"), "aside");
+  assert.equal(wordsOf(after, "m1").item.text, "hello");
+  assert.equal(after.sent[0].place, "a");
+  step(after, "m1", "remove");
+  flushKept();
+  assert.equal(kept.entries.size, 0);
+});
+
+test("a try after a lost one is still uncertain after a reload", () => {
+  store();
+  const before = createChatDraftStore(true).get("twice");
+  before.pending = pending();
+  step(before, "m1", "lost");
+  step(before, "m1", "retry");
+  flushKept();
+  const after = createChatDraftStore(true).get("twice");
+  step(after, "m1", "retry");
+  assert.equal(step(after, "m1", "refused", { reason: "Too many requests" }), "unknown");
+});
+
+test("an answer that comes after the session was deleted brings nothing back", () => {
+  const kept = store();
+  messageQueue.push("late", { id: "q1", text: "secret" });
+  const item = messageQueue.shift("late");
+  const drafts = createChatDraftStore(true);
+  drafts.get("late").text = "words";
+  flushKept();
+  messageQueue.forget("late");
+  drafts.forget("late");
+  messageQueue.putBack("late", item, { why: "refused", reason: "No such session" });
+  drafts.get("late").text = "secret";
+  flushKept();
+  assert.equal(kept.entries.size, 0);
 });
 
 test("a queue comes back paused, a refused message with its reason", () => {

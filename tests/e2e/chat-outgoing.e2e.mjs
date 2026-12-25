@@ -168,7 +168,7 @@ for (const [name, refuse] of [
     await unknown.waitFor();
     assert.match(await unknown.innerText(), /可能已发出/);
     assert.equal(await banners(pane), 0);
-    assert.equal(await input.inputValue(), 'perhaps', 'the draft is kept');
+    assert.equal(await input.inputValue(), '', 'its words stay with it: from the box they would go as another message');
     await shot(page, name === 'a server error' ? 'ux5-500' : 'ux5-offline');
     // Neither Enter, time nor a refresh sends it once more.
     await input.press('Enter');

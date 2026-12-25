@@ -274,7 +274,27 @@ export const zhCN: Readonly<Record<string, string>> = {
   "A native control event exceeds the supported display limit.": "原生控制事件超过可展示的大小限制。",
   "Retry the same message request": "手动重试同一消息请求",
   "Never mind it": "不用管它了",
-  "Clears only this mark. The message is neither deleted nor sent again.": "只清除这条提示，不删除消息，也不会重发。",
+  "Lets what waits behind it go on. Its words stay here until you put them back or remove them.":
+    "只让后面等着的消息继续发送。原文留在这里，直到你放回输入框或移除。",
+  "Put back in the box": "放回输入框",
+  "Checks first that it was not sent. What is in the box stays there.":
+    "先核对确实没有发出，再放回去。输入框里已有的内容会保留。",
+  "Removes these words from this page for good. It does not take back a message that was sent.":
+    "从页面上彻底移除这段原文。如果消息已经发出，不会撤回。",
+  "Set aside. It is not known whether this was sent, and nothing waits for it.":
+    "已搁置：不确定这条是否发出，后面的消息不再等它。",
+  "The last try was refused: {reason}. An earlier one may still have arrived.":
+    "最近一次重试被拒：{reason}。更早的那次仍可能已经发出。",
+  "Could not check whether it was sent: {reason}. Nothing was changed, and its words stay here.":
+    "没能核对这条是否已发出：{reason}。什么都没有改动，原文仍在这里。",
+  "The server cannot be reached": "连不上服务端",
+  "The server did not say": "服务端没有给出结果",
+  "This message was sent already, so it is not put back.": "这条消息已经发出，没有放回输入框。",
+  "The endpoint or configuration of this conversation changed after this was written. Retry sends it to the one in use now.":
+    "写完这条之后，会话换了端点或配置。点“重试”会发给现在使用的端点",
+  "The session configuration changed. Refresh the selected endpoint before sending; this message was not dispatched.":
+    "会话换了端点或配置，这条消息没有投递。请确认现在的端点后再发送",
+  "The session configuration changed. Refresh before sending.": "会话换了端点或配置，这条消息没有投递。请确认后再发送",
   "There is no uncertain message to retry.": "没有待确认发送结果的消息可供重试。",
   "The endpoint changed while delivery was uncertain. This request will not be retried with another account.":
     "发送结果未确认期间端点已改变，不会把该请求重试发送给其他账号。",
@@ -931,8 +951,6 @@ export const zhCN: Readonly<Record<string, string>> = {
     "消息已接收；若尚未出现记录，请刷新对话。",
   "This may have been sent: no confirmation came back. It is not sent again on its own. Refresh the conversation before deciding what to do.":
     "可能已发出，但没有收到确认。不会自动重发；请先刷新对话，再决定怎么做。",
-  "This may have been sent: no confirmation came back. Your draft is kept, and it is not sent again on its own. Refresh the conversation before deciding what to do.":
-    "可能已发出，但没有收到确认。草稿已保留，不会自动重发；请先刷新对话，再决定怎么做。",
   "This session is running in the native client. End it there before enabling chat; it will not be taken over automatically.":
     "此会话仍在原生客户端中运行。请先在那里结束，再启用聊天；不会自动接管。",
   "Enable chat explicitly to continue this native session in a conversation view.":

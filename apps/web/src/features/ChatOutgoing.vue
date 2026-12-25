@@ -11,18 +11,32 @@ import type { SentMessage } from "./chat-model";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{
-  message: Pick<SentMessage, "state" | "note" | "reason" | "parked">;
+  message: Pick<SentMessage, "state" | "note" | "reason" | "said" | "parked">;
   /** The same request can be made again now, by hand. */
   canRetry: boolean;
   canResume: boolean;
+  /** The server is being asked whether it has this message, or another one. */
+  checking: boolean;
   preview: boolean;
 }>();
-const emit = defineEmits<{ refresh: []; retry: []; resume: []; dismiss: [] }>();
+const emit = defineEmits<{
+  refresh: [];
+  retry: [];
+  resume: [];
+  dismiss: [];
+  letGo: [];
+  putBack: [];
+  remove: [];
+}>();
 const { t } = useI18n();
 const text = computed(() => {
   const { state, note, reason } = props.message;
   if (state === "failed") return t("Not sent: {reason}", { reason: t(reason ?? "") });
   return note ? t(note) : "";
+});
+const said = computed(() => {
+  const last = props.message.said;
+  return last ? t(last.key, { reason: t(last.reason ?? "") }) : "";
 });
 </script>
 
@@ -31,19 +45,41 @@ const text = computed(() => {
     ><Spinner :size="10" />{{ t("Sending…") }}</span
   >
   <div v-else :class="['chat-outgoing', 'is-' + message.state]" :role="message.state === 'failed' ? 'alert' : 'status'">
-    <Icon v-if="message.state !== 'accepted'" name="info" :size="13" />
+    <Icon v-if="message.state !== 'accepted' && message.state !== 'aside'" name="info" :size="13" />
     <p :title="message.state === 'unknown' && message.reason ? t(message.reason) : undefined">{{ text }}</p>
-    <span v-if="message.state === 'unknown' && !preview" class="chat-outgoing-actions"
-      ><button type="button" class="small-button" @click="emit('refresh')">{{ t("Refresh conversation") }}</button
-      ><button type="button" class="small-button" :disabled="!canRetry" @click="emit('retry')">
-        {{ t("Retry the same message request") }}</button
+    <p v-if="said" class="chat-outgoing-said">{{ said }}</p>
+    <span v-if="(message.state === 'unknown' || message.state === 'aside') && !preview" class="chat-outgoing-actions"
+      ><template v-if="message.state === 'unknown'"
+        ><button type="button" class="small-button" @click="emit('refresh')">{{ t("Refresh conversation") }}</button
+        ><button type="button" class="small-button" :disabled="!canRetry || checking" @click="emit('retry')">
+          {{ t("Retry the same message request") }}
+        </button></template
       ><button
         type="button"
         class="small-button"
-        :title="t('Clears only this mark. The message is neither deleted nor sent again.')"
-        @click="emit('dismiss')"
+        :disabled="checking"
+        :title="t('Checks first that it was not sent. What is in the box stays there.')"
+        @click="emit('putBack')"
       >
-        {{ t("Never mind it") }}
+        {{ t("Put back in the box") }}</button
+      ><button
+        v-if="message.state === 'unknown'"
+        type="button"
+        class="small-button"
+        :disabled="checking"
+        :title="t('Lets what waits behind it go on. Its words stay here until you put them back or remove them.')"
+        @click="emit('letGo')"
+      >
+        {{ t("Never mind it") }}</button
+      ><button
+        v-else
+        type="button"
+        class="small-button"
+        :disabled="checking"
+        :title="t('Removes these words from this page for good. It does not take back a message that was sent.')"
+        @click="emit('remove')"
+      >
+        {{ t("Remove") }}
       </button></span
     ><span v-else-if="message.parked && canResume" class="chat-outgoing-actions"
       ><button type="button" class="small-button" @click="emit('resume')">{{ t("Resume worker") }}</button></span
@@ -113,6 +149,9 @@ div.chat-outgoing {
 }
 .chat-outgoing.is-failed {
   color: var(--danger-ink);
+}
+.chat-outgoing > .chat-outgoing-said {
+  flex: 1 0 100%;
 }
 .chat-outgoing-actions {
   display: flex;

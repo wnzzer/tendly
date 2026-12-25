@@ -17,6 +17,14 @@ pub(super) fn routes() -> Router<AppState> {
             post(open_conversation),
         )
         .route("/api/sessions/{id}/conversation/message", post(message))
+        .route(
+            "/api/sessions/{id}/conversation/message/{message}",
+            get(message_state),
+        )
+        .route(
+            "/api/sessions/{id}/conversation/message/{message}/release",
+            post(release_message),
+        )
         .route("/api/sessions/{id}/conversation/steer", post(steer))
         .route("/api/sessions/{id}/conversation/interrupt", post(interrupt))
         .route("/api/sessions/{id}/conversation/approval", post(approval))
@@ -384,6 +392,37 @@ pub(super) async fn send_locked(
     result
 }
 
+/// What is known of a message before it is delivered, by whichever way: one
+/// taken before is answered as a repeat, whatever has changed since, and only
+/// a new one is held to the configuration it was written under. The caller
+/// holds operations, as a change of configuration does, and delivers before
+/// letting go of it: nothing can move the session in between.
+async fn settled_before(
+    state: &AppState,
+    session: &Session,
+    input: &MessageInput,
+) -> Result<Option<CommandAck>> {
+    let (id, mid, content) = (session.id, input.id.clone(), input.content.clone());
+    match db(state, move |s| s.chat_submission(id, &mid, &content)).await? {
+        Some(true) => return Ok(Some(accepted(Some(&input.id), true))),
+        Some(false) => {
+            return Err(ApiError::conflict(
+                "This message ID was already used for different text",
+            ));
+        }
+        None => {}
+    }
+    if input
+        .configuration_revision
+        .is_some_and(|expected| expected != session.configuration_revision)
+    {
+        return Err(ApiError::conflict(
+            "The session configuration changed. Refresh the selected endpoint before sending; this message was not dispatched.",
+        ));
+    }
+    Ok(None)
+}
+
 /// `send_locked` without the restart check: for the restart's own notice,
 /// which is sent once the restart has been done.
 pub(super) async fn send_now_locked(
@@ -394,28 +433,8 @@ pub(super) async fn send_now_locked(
     preamble: Option<String>,
 ) -> Result<CommandAck> {
     let id = session.id;
-    let mid = input.id.clone();
-    let receipt_content = input.content.clone();
-    if let Some(matches) = db(state, move |s| {
-        s.chat_submission(id, &mid, &receipt_content)
-    })
-    .await?
-    {
-        return if matches {
-            Ok(accepted(Some(&input.id), true))
-        } else {
-            Err(ApiError::conflict(
-                "This message ID was already used for different text",
-            ))
-        };
-    }
-    if input
-        .configuration_revision
-        .is_some_and(|expected| expected != session.configuration_revision)
-    {
-        return Err(ApiError::conflict(
-            "The session configuration changed. Refresh the selected endpoint before sending; this message was not dispatched.",
-        ));
+    if let Some(ack) = settled_before(state, session, &input).await? {
+        return Ok(ack);
     }
     let runtime = if start_if_stopped {
         start_locked(state, session).await?
@@ -479,6 +498,62 @@ pub(super) async fn send_now_locked(
     }
     Ok(accepted(Some(&input.id), false))
 }
+/// What became of a message the page has no answer for, by its ID: `arrived`,
+/// `closed` (the ledger turned it down) or `absent`. Only ever reads, so one
+/// that is absent may still be on its way.
+async fn message_state(
+    State(state): State<AppState>,
+    Path((id, message)): Path<(SessionId, uuid::Uuid)>,
+) -> Result<Json<Value>> {
+    session_record(&state, id).await?;
+    find_message(&state, id, message).await.map(Json)
+}
+
+/// The same, before the page lets the words go again under another ID. One the
+/// server does not have is given up here: should its request still come, it is
+/// refused, so the two can never both be delivered.
+async fn release_message(
+    State(state): State<AppState>,
+    Path((id, message)): Path<(SessionId, uuid::Uuid)>,
+) -> Result<Json<Value>> {
+    let _guard = state.operations.lock().await;
+    session_record(&state, id).await?;
+    let found = find_message(&state, id, message).await?;
+    if found["state"] == "absent" {
+        db(&state, move |s| {
+            s.void_chat_submission(id, &message.to_string())
+        })
+        .await?;
+    }
+    Ok(Json(found))
+}
+
+async fn find_message(state: &AppState, id: SessionId, message: uuid::Uuid) -> Result<Value> {
+    let reference = tendly_domain::Ref::uuid(tendly_domain::RefKind::Message, message);
+    let (submitted, routed) = db(state, move |s| {
+        Ok((
+            s.chat_submitted(id, &message.to_string())?,
+            s.message_status(&reference)?,
+        ))
+    })
+    .await?;
+    let delivery = routed
+        .as_ref()
+        .and_then(|status| status["delivery"].as_str());
+    let known = match delivery {
+        _ if submitted => "arrived",
+        Some("closed") => "closed",
+        Some(_) => "arrived",
+        None => "absent",
+    };
+    Ok(json!({
+        "id": message,
+        "state": known,
+        "delivery": delivery,
+        "reason": routed.as_ref().map(|status| &status["reason"]),
+    }))
+}
+
 /// A message for the turn that is running: the client reads it at its next
 /// step instead of after the turn. With no turn running it is an ordinary
 /// message, so a turn that ended while it was being written loses nothing.
@@ -511,6 +586,10 @@ pub(super) async fn steer_locked(
     runtime: &ChatRuntime,
     input: MessageInput,
 ) -> Result<CommandAck> {
+    let session = session_record(state, id).await?;
+    if let Some(ack) = settled_before(state, &session, &input).await? {
+        return Ok(ack);
+    }
     let mid = input.id.clone();
     let content = input.content.clone();
     match submit(state, id, &input, mid, content, true).await? {

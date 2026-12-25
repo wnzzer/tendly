@@ -6307,6 +6307,45 @@ async fn the_person_withdraws_a_parked_ticket_message_before_the_worker_starts()
     f.state.chats.shutdown().await;
 }
 
+/// A message to a ticket is asked after in the chat it was written in: the
+/// ledger answers for it, and an ID given up there reaches no ticket.
+#[tokio::test]
+async fn conversations_settle_a_ticket_message_by_its_id() {
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let target = Ref::uuid(RefKind::Ticket, ids["A"].parse().unwrap());
+    let messages = format!("/api/sessions/{brain}/conversation/message");
+    let send = |id: Uuid| {
+        let body = json!({"id": id, "target_ref": target, "content": "For the ticket"});
+        call(f.app(), "POST", &messages, body)
+    };
+    let (parked, lost) = (Uuid::new_v4(), Uuid::new_v4());
+    assert_eq!(send(parked).await.0, StatusCode::ACCEPTED);
+    let release = async |id: Uuid| {
+        let path = format!("{messages}/{id}/release");
+        call(f.app(), "POST", &path, Value::Null).await.1
+    };
+    let found = release(parked).await;
+    assert_eq!(found["state"], "arrived", "{found}");
+    assert_eq!(found["delivery"], "parked");
+    assert_eq!(send(parked).await.1["duplicate"], true);
+
+    let withdraw = format!("/api/orchestrator/brains/{brain}/messages/{parked}/withdraw");
+    call(f.app(), "POST", &withdraw, Value::Null).await;
+    let found = release(parked).await;
+    assert_eq!(found["state"], "closed", "{found}");
+    assert_eq!(found["reason"], "Withdrawn by the person");
+
+    assert_eq!(release(lost).await["state"], "absent");
+    let (status, refused) = send(lost).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let reference = Ref::uuid(RefKind::Message, lost);
+    assert!(f.state.store.message_status(&reference).unwrap().is_none());
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn recent_refs_list_the_objects_the_person_last_addressed_from_the_brain() {
     use tendly_domain::{Ref, RefKind};

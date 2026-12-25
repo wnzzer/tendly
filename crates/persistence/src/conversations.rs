@@ -1250,6 +1250,25 @@ impl Store {
         Ok(hash.map(|hash| hash == content_hash(content)))
     }
 
+    /// Whether the session has a message under this ID, whatever its text.
+    pub fn chat_submitted(&self, id: SessionId, message_id: &str) -> Result<bool> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .prepare("SELECT 1 FROM conversation_submissions WHERE session_id=?1 AND message_id=?2 AND content_hash<>''")?
+            .exists(params![id.to_string(), message_id])
+    }
+
+    /// Give up an ID the session has no message under: no text has an empty
+    /// hash, so a request that comes with it later is refused as a conflict.
+    pub fn void_chat_submission(&self, id: SessionId, message_id: &str) -> Result<()> {
+        self.connection.lock().expect("sqlite lock").execute(
+            "INSERT OR IGNORE INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,'')",
+            params![id.to_string(), message_id],
+        )?;
+        Ok(())
+    }
+
     /// Persist the accepted message and idempotency receipt atomically, before
     /// dispatch. An unknown transport outcome is never automatically replayed.
     pub fn submit_chat_message(

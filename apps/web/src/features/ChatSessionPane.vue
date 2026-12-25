@@ -15,7 +15,7 @@ import {
 import { WORKSPACE_GIT } from "./workspace-git";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import {
-  ApiError,
+  ApiConnectionError,
   assetUrl,
   errorMessage,
   inCheckout,
@@ -45,10 +45,11 @@ import {
   pendingMessageRetry,
   pruneChatEvents,
   restoreSent,
+  movedSince,
   sameEndpoint,
+  sentUnder,
   sessionConfigurationPayload,
   takeSent,
-  uncertainNote,
   type ChatDraft,
   type ChatEvent,
   type ChatItem,
@@ -148,7 +149,7 @@ import {
   type BrainHandoffStatus,
 } from "./brain-handoff";
 import { messageQueue, queuedContent, type HeldMessage, type QueuedMessage } from "./message-queue";
-import { acknowledgeReceipt, lastChatSeq, parseConversationPage } from "./chat-model";
+import { lastChatSeq } from "./chat-model";
 import { attachedImagePaths } from "./markdown-model";
 import { conversationCache } from "./conversation-cache";
 import { createFrameBatch } from "./frame-batch";
@@ -203,20 +204,31 @@ import OrchestratorPlan from "./OrchestratorPlan.vue";
 import { CHORDS, formatChord, matches } from "./shortcuts";
 import { suggestionKey } from "./chat-keyboard";
 import {
+  MOVED_ON,
+  after,
   deliveryUncertain,
   forgetFailed,
   forgetSent,
   keepSent,
-  letGo,
   outgoingMessages,
+  parseFound,
   pendingMessage,
+  putInComposer,
   refuseSent,
+  refusedAsMoved,
   settleAccepted,
   settleFailed,
+  settleFound,
+  stageOf,
+  step,
   turnStillGoing,
   uncertainMessages,
+  unsettledMessages,
   withOutgoing,
+  wordsOf,
+  type Found,
 } from "./message-delivery";
+import { showToast } from "./toasts";
 import { useSessionMenuPosition } from "./session-menu-position";
 import { canReopenInTerminal, terminalReopen } from "./terminal-reopen";
 import { randomId } from "./random-id";
@@ -1953,65 +1965,39 @@ function forgetArrived(arrived: readonly ChatEvent[]) {
     new Set(arrived.flatMap(event => (event.type === "message" && event.role === "user" ? [event.id] : []))),
   );
 }
-/** The most pages of history read to look for a message that may have been sent. */
-const SETTLE_PAGES = 10;
 let settling = false;
 /**
- * Looks for messages that may have been sent where the page just read does not
- * show them: further back in the history, or, from the super agent's composer,
- * in the ledger, which has those that went to a ticket or still wait. What is
- * found is settled; what is not stays for the person. Only ever reads.
+ * Asks the server, by id, after the messages that may have been sent and that
+ * the page just read does not show. What it has is settled, and what it turned
+ * down goes back to the person; the rest stays as it is, for it may still be
+ * on its way. Only ever reads.
  */
 async function settleUncertain() {
   const target = draft.value,
     id = props.session.id,
     own = generation;
-  if (settling || isPreview.value || !uncertainMessages(target).length) return;
+  if (settling || isPreview.value) return;
+  const ids = unsettledMessages(target);
+  if (!ids.length) return;
   settling = true;
   const current = () => mounted.value && own === generation && props.session.id === id;
   try {
-    if (orchestrator) await settleFromLedger(id, target, current);
-    let cursor = older.value;
-    for (let page = 0; page < SETTLE_PAGES && cursor !== undefined; page++) {
-      const waiting = uncertainMessages(target),
-        since = Math.min(...waiting.map(message => message.after ?? 0));
-      if (!waiting.length || cursor <= since + 1) return;
-      const read = parseConversationPage(await request<unknown>(`${sessionPath(id)}/conversation?before=${cursor}`));
-      if (!current()) return;
-      acknowledge(read.events);
-      cursor = read.older;
+    for (const messageId of ids) {
+      const found = parseFound(await request<unknown>(`${sessionPath(id)}/conversation/message/${messageId}`));
+      if (!current()) break;
+      const stage = stageOf(target, messageId);
+      // Being sent again, or settled, since it was asked after.
+      if (stage !== "unknown" && stage !== "aside") continue;
+      if (found.state === "arrived") arrivedAfterAll(id, target, messageId, found);
+      else if (found.state === "closed" && stage === "unknown") await turnedDown(id, target, messageId, found.reason);
     }
   } catch {
     // Still uncertain, and says so; the next read of the conversation asks again.
   } finally {
     settling = false;
   }
-}
-async function settleFromLedger(id: string, target: ChatDraft, current: () => boolean) {
-  const pending = target.pending;
-  if (pending?.state !== "unknown") return;
-  const known = await loadMessageDelivery(id, pending.id).catch((cause: unknown) => {
-    // Not in the ledger: it never arrived, as far as anyone can tell.
-    if (cause instanceof ApiError && cause.status === 404) return undefined;
-    throw cause;
-  });
-  if (!known?.delivery || !current() || target.pending !== pending || pending.state !== "unknown") return;
-  const { id: messageId, content, targetRef } = pending;
-  if (known.delivery === "closed") {
-    target.pending = undefined;
-    target.notice = undefined;
-    if (pending.queued)
-      messageQueue.putBack(id, closedMessage(pending.queued), refusedFor(known.reason ?? "The target is closed"));
-  } else acknowledgeReceipt(target, { accepted: true, id: messageId });
-  recordReceipt(messageId, {
-    text: content,
-    target: targetRef && composerTargets.value.find(item => item.ref.id === targetRef.id)?.label,
-    targetRef,
-    after: view.value.items.at(-1)?.id,
-    mentions: mentionsOf(pending.mentions ?? []),
-    delivery: known.delivery,
-    reason: known.reason ?? undefined,
-  });
+  // Another read of the conversation meanwhile found this one busy.
+  if (mounted.value && own !== generation) void settleUncertain();
 }
 const speedRefresh = ref(0);
 function updateSnapshot(raw: unknown) {
@@ -2332,11 +2318,6 @@ watch(
   },
   { immediate: true },
 );
-/** A message that may have been sent has its words back in the composer: they would go as another one. */
-const uncertainInComposer = computed(() => {
-  const pending = draft.value.pending;
-  return pending?.state === "unknown" && !pending.fromQueue && !pending.again;
-});
 const canQueue = computed(
   () =>
     !isPreview.value &&
@@ -2344,7 +2325,6 @@ const canQueue = computed(
     mode.value === "structured" &&
     view.value.turn === "running" &&
     !uploading.value &&
-    !uncertainInComposer.value &&
     canSendMessage(draft.value.text, attachments.value),
 );
 /** The draft as a waiting message, taken out of the composer. */
@@ -2354,6 +2334,7 @@ function takeDraft(): QueuedMessage {
       id: randomId(),
       text: target.text,
       targetRef: composerTarget.value?.ref,
+      ...sentUnder(props.session),
       ...(target.attachments?.length ? { attachments: target.attachments } : {}),
       ...(target.references?.length ? { references: target.references } : {}),
     };
@@ -2371,7 +2352,8 @@ const steering = ref(false);
 /**
  * Sends `item` into the running turn. Refused, it goes back to the queue, at
  * the end of it for one just written. One that may have arrived does not: it
- * stays in the conversation under its own id, for the person to decide.
+ * stays in the conversation under its own id, for the person to decide, and
+ * comes by here again when they retry it.
  */
 async function steer(item: QueuedMessage, justWritten = false) {
   const id = props.session.id,
@@ -2381,14 +2363,16 @@ async function steer(item: QueuedMessage, justWritten = false) {
     mentions = composerMentions(item.references);
   const requeue = (message: QueuedMessage, held?: HeldMessage) =>
     justWritten ? messageQueue.push(id, { ...message, held }) : messageQueue.putBack(id, message, held);
-  if (steering.value) return requeue(item);
+  const again = stageOf(target, item.id) === "unknown";
+  if (!again) {
+    if (steering.value) return requeue(item);
+    if (movedSince(item, props.session)) return requeue(item, refusedFor(MOVED_ON));
+  }
   steering.value = true;
   error.value = "";
-  const { endpoint_profile_id: profileId, configuration_revision: configurationRevision } = props.session;
   const message: SentMessage = { id: item.id, content, state: "sending", ...(mentions.length ? { mentions } : {}) };
-  // Tried before, it may be in the conversation since then.
-  const after = target.sent?.find(sent => sent.id === item.id)?.steer?.after ?? lastChatSeq(events.value) ?? 0;
-  keepSent(target, { ...message, steer: { item, profileId, configurationRevision, after } });
+  if (again) step(target, item.id, "retry");
+  else keepSent(target, { ...message, request: { item, after: lastChatSeq(events.value) ?? 0 } });
   showSent();
   try {
     const receipt = await request<RoutingReceipt>(
@@ -2396,41 +2380,155 @@ async function steer(item: QueuedMessage, justWritten = false) {
       json("POST", {
         id: item.id,
         content,
+        configuration_revision: item.configurationRevision ?? 0,
         ...(mentions.length ? { mentions } : {}),
         target_ref: item.targetRef,
       }),
     );
+    if (receipt.delivery === "closed") return await closedBy(id, target, item.id, receipt.reason);
     // The conversation's own event takes over; it may have come first, and taken this off already.
     const shown = target.sent?.some(sent => sent.id === item.id);
-    if (receipt.delivery === "closed" || orchestrator || !shown) forgetSent(target, item.id);
+    if (orchestrator || !shown) forgetSent(target, item.id);
     else keepSent(target, { ...message, state: "accepted" });
-    if (receipt.delivery === "closed")
-      requeue(closedMessage(item), refusedFor(receipt.reason ?? "The target is closed"));
   } catch (cause) {
-    const sent = target.sent?.find(sent => sent.id === item.id);
-    // Its event came all the same.
-    if (!sent) return;
-    if (deliveryUncertain(cause)) {
-      keepSent(target, { ...sent, state: "unknown", note: uncertainNote(true), reason: errorMessage(cause) });
-      return;
-    }
-    forgetSent(target, item.id);
-    // It waits for the turn it could not join. With none running it would only be refused again.
-    const running = props.session.id !== id || view.value.turn === "running";
-    requeue(item, running ? undefined : heldFor(cause));
-    if (running && props.session.id === id) error.value = errorMessage(cause);
+    const reason = errorMessage(cause),
+      held = heldFor(cause),
+      stage = step(target, item.id, deliveryUncertain(cause) ? "lost" : "refused", { reason });
+    if (refusedAsMoved(reason)) sessionMoved(id);
+    // It may have arrived, or its event came all the same.
+    if (stage !== "returned") return;
+    // It waits for the turn it could not join. With none running it would only be refused again,
+    // and written for another endpoint it is never sent by itself.
+    const waits = !refusedAsMoved(reason) && (props.session.id !== id || view.value.turn === "running");
+    requeue(item, waits ? undefined : held);
+    if (waits && props.session.id === id) error.value = reason;
   } finally {
     steering.value = false;
   }
 }
+/** The server knows of a change of configuration that this page has not heard of. */
+function sessionMoved(id: string) {
+  if (props.session.id === id && mounted.value) emit("changed");
+}
 const refusedFor = (reason: string): HeldMessage => ({ why: "refused", reason });
-const heldFor = (cause: unknown): HeldMessage =>
-  turnStillGoing(cause) ? { why: "busy" } : refusedFor(errorMessage(cause));
+const heldFor = (cause: unknown): HeldMessage => {
+  if (turnStillGoing(cause)) return { why: "busy" };
+  const reason = errorMessage(cause);
+  return refusedFor(refusedAsMoved(reason) ? MOVED_ON : reason);
+};
 /**
  * A message the server closed is over there: asked again under the same id it
  * only repeats that. It was not delivered, so trying again is a new message.
  */
 const closedMessage = (item: QueuedMessage): QueuedMessage => ({ ...item, id: randomId() });
+/** The answer to a try is that the message was closed. After one that got no answer, only the record says so. */
+async function closedBy(id: string, target: ChatDraft, messageId: string, reason?: string | null) {
+  const stage = stageOf(target, messageId);
+  if (!stage) return;
+  if (after(stage, "closed") === "returned") return turnedDown(id, target, messageId, reason);
+  step(target, messageId, "closed", { reason: reason ?? "The target is closed" });
+  await checkThen(id, target, messageId, found => turnedDown(id, target, messageId, found.reason ?? reason));
+}
+/** Known not to be delivered: its words go back where the person had them, to go out as another message. */
+async function turnedDown(id: string, target: ChatDraft, messageId: string, why?: string | null) {
+  const reason = why ?? "The target is closed",
+    words = wordsOf(target, messageId);
+  if (words?.queued) {
+    step(target, messageId, "absent");
+    forgetSent(target, messageId);
+    if (target.pending?.id === messageId) target.pending = target.notice = undefined;
+    messageQueue.putBack(id, closedMessage(words.item), refusedFor(reason));
+    return;
+  }
+  await compositionOver(id);
+  const pending = target.pending;
+  if (pending?.id !== messageId) return;
+  restoreSent(target);
+  refuseSent(target, reason);
+  if (!orchestrator) return;
+  forgetSent(target, messageId);
+  if (props.session.id === id) recordReceipt(messageId, { ...receiptOf(pending), delivery: "closed", reason });
+}
+/** What the super agent's pane shows of a message once the ledger has it. */
+const receiptOf = (sent: Pick<SentMessage, "content" | "mentions"> & { targetRef?: ObjectRef }) => ({
+  text: sent.content,
+  target: sent.targetRef
+    ? (composerTargets.value.find(item => item.ref.id === sent.targetRef?.id)?.label ?? t("Target unavailable"))
+    : undefined,
+  targetRef: sent.targetRef,
+  after: view.value.items.at(-1)?.id,
+  mentions: mentionsOf(sent.mentions ?? []),
+});
+/** The server has a message whose answer never came. */
+function arrivedAfterAll(id: string, target: ChatDraft, messageId: string, { delivery, reason }: Found) {
+  const message = settleFound(target, messageId, orchestrator ? undefined : delivery);
+  if (message && orchestrator && props.session.id === id)
+    recordReceipt(messageId, {
+      ...receiptOf(message),
+      delivery: delivery ?? "delivered",
+      reason: reason ?? undefined,
+    });
+}
+/** The message the server is being asked about, before its words may go under another id. */
+const checking = ref("");
+/**
+ * Has the server settle a message that may have been sent: one it has is
+ * shown as sent, and `gone` is for one it does not have and, asked this way,
+ * will not take any more. With no answer nothing changes, and it says why.
+ */
+async function checkThen(
+  id: string,
+  target: ChatDraft,
+  messageId: string,
+  gone: (found: Found) => unknown,
+): Promise<void> {
+  if (checking.value) return;
+  checking.value = messageId;
+  try {
+    const found = parseFound(
+      await request<unknown>(`${sessionPath(id)}/conversation/message/${messageId}/release`, json("POST", {})),
+    );
+    const here = mounted.value && props.session.id === id;
+    // Nothing of it left here: its own event came meanwhile.
+    if (found.state !== "arrived" && stageOf(target, messageId)) return void (await gone(found));
+    arrivedAfterAll(id, target, messageId, found);
+    if (!here) return;
+    showToast(t("This message was sent already, so it is not put back."));
+    void load();
+  } catch (cause) {
+    const reason = cause instanceof ApiConnectionError ? "The server cannot be reached" : errorMessage(cause);
+    step(target, messageId, "unchecked", { reason });
+  } finally {
+    checking.value = "";
+  }
+}
+/** Back in the composer, below what is there, once it is certain that it was not sent. */
+async function putBack(messageId: string) {
+  const id = props.session.id,
+    target = draft.value,
+    words = wordsOf(target, messageId);
+  if (!words) return;
+  error.value = "";
+  // Tried on a copy: an id is not given up for words that would not fit.
+  if (!putInComposer({ ...target }, words.item)) return mentionsFull();
+  await checkThen(id, target, messageId, async () => {
+    await compositionOver(id);
+    if (!stageOf(target, messageId)) return;
+    const empty = !target.text.trim() && !target.references?.length && !target.attachments?.length,
+      here = mounted.value && props.session.id === id;
+    if (!putInComposer(target, words.item)) return here && mentionsFull();
+    step(target, messageId, "absent");
+    if (!here) return;
+    // Addressed as it was, unless what is being written goes somewhere already.
+    if (orchestrator && empty)
+      pickTarget(composerTargets.value.find(item => item.ref.id === words.item.targetRef?.id)?.value ?? "");
+    void nextTick(focusComposerEnd);
+  });
+}
+/** Nothing waits for it any more. It stays where it is, with its words. */
+function letGo(messageId: string) {
+  step(draft.value, messageId, "letGo", { place: view.value.items.at(-1)?.id });
+}
 async function steerDraft() {
   if (canQueue.value) await steer(takeDraft(), true);
 }
@@ -2443,42 +2541,44 @@ function interruptWithDraft() {
 async function steerQueued(id: string) {
   if (steering.value) return;
   const item = messageQueue.remove(props.session.id, id);
-  if (item) await steer({ ...item, held: undefined });
+  if (item) await steer(freed(item));
 }
 const steerMenu = ref<InstanceType<typeof ChipMenu>>();
 function editQueued(id: string) {
   const item = messageQueue.get(props.session.id).find(item => item.id === id);
   if (!item) return;
-  const prefix = draft.value.text.trim() || draft.value.references?.length ? draft.value.text + "\n" : "";
-  const references = [...(draft.value.references ?? [])];
-  let mentions = composerMentions(references);
-  for (const reference of item.references ?? []) {
-    const next = addMention(mentions, reference.ref);
-    if (next.full) return mentionsFull();
-    if (next.list.length > mentions.length) references.push({ ...reference, offset: prefix.length + reference.offset });
-    mentions = next.list;
-  }
+  if (!putInComposer(draft.value, item)) return mentionsFull();
   messageQueue.remove(props.session.id, id);
-  draft.value.text = prefix + item.text;
-  if (references.length) draft.value.references = references;
-  if (item.attachments?.length) draft.value.attachments = [...(draft.value.attachments ?? []), ...item.attachments];
   void nextTick(focusComposerEnd);
 }
+/**
+ * By hand, a held message goes on. Told that the endpoint is another one now,
+ * the person has it go there; otherwise it keeps the one it was written for.
+ */
+const freed = (item: QueuedMessage): QueuedMessage => ({
+  ...item,
+  ...(item.held?.reason === MOVED_ON ? sentUnder(props.session) : {}),
+  held: undefined,
+});
 function sendQueuedNow(id: string) {
   const list = messageQueue.get(props.session.id),
     index = list.findIndex(item => item.id === id);
   if (index < 0) return;
-  list[index].held = undefined;
+  list[index] = freed(list[index]);
   if (index > 0) list.unshift(...list.splice(index, 1));
   void interrupt();
 }
 /** By hand: a message that stopped, sent again as the same one as soon as the agent is free. */
 function retryQueued(id: string) {
-  const item = queued.value.find(item => item.id === id);
-  if (item) item.held = undefined;
+  const index = queued.value.findIndex(item => item.id === id);
+  if (index >= 0) queued.value[index] = freed(queued.value[index]);
 }
 /** A message may have been sent, and what is queued behind it waits for the person to settle that. */
 const queueWaits = computed(() => uncertainMessages(draft.value).length > 0);
+const SETTLE_FIRST = "Deal with the message that may have been sent first; these wait for it.";
+watch(queueWaits, waits => {
+  if (!waits && error.value === t(SETTLE_FIRST)) error.value = "";
+});
 const queuePaused = computed(() => queued.value.some(item => item.held?.why === "reloaded"));
 const heldNote = (held: HeldMessage) =>
   held.why === "refused"
@@ -2499,6 +2599,11 @@ watch(
     ] as const,
   ([ready, head, held]) => {
     if (!ready || !head || held || draft.value.pending) return;
+    // Never to an endpoint it was not written for: the person says so first.
+    if (movedSince(queued.value[0], props.session)) {
+      queued.value[0].held = refusedFor(MOVED_ON);
+      return;
+    }
     const next = messageQueue.shift(props.session.id);
     if (!next) return;
     const id = props.session.id,
@@ -2559,10 +2664,19 @@ watch(canSend, ready => {
     void send();
   }
 });
-// Editing the draft, or another session, withdraws it: only what Enter was pressed on goes.
-watch([() => props.session.id, () => draft.value.text, mentionedRefs, composerTargetValue], () => {
-  sendWhenReady.value = false;
-});
+// Editing the draft, another session or another endpoint withdraws it: only what Enter was pressed on goes.
+watch(
+  [
+    () => props.session.id,
+    () => props.session.configuration_revision,
+    () => draft.value.text,
+    mentionedRefs,
+    composerTargetValue,
+  ],
+  () => {
+    sendWhenReady.value = false;
+  },
+);
 async function send(queue = false) {
   if (composing.value || composerTargetClosed.value) return;
   if (canQueue.value && !serverRouted.value) {
@@ -2576,6 +2690,8 @@ async function send(queue = false) {
       canSendMessage(draft.value.text, attachments.value)
     )
       sendWhenReady.value = true;
+    else if (draft.value.pending?.state === "unknown" && canSendMessage(draft.value.text, attachments.value))
+      error.value = t(SETTLE_FIRST);
     return;
   }
   // This client exposes no commands, so a bare slash command would reach the
@@ -2713,25 +2829,22 @@ const canResumeWorker = computed(
 async function retryDelivery(id: string) {
   if (!canRetryDelivery.value) return;
   const target = draft.value;
-  const sent = target.sent?.find(message => message.id === id && message.state === "unknown");
-  if (sent?.steer) {
-    if (steering.value) return;
-    try {
-      sameEndpoint(sent.steer, props.session);
-      await steer(sent.steer.item);
-    } catch (cause) {
-      keepSent(target, { ...sent, note: errorMessage(cause) });
-    }
-    return;
-  }
+  const steered = target.pending?.id !== id && wordsOf(target, id);
+  if (checking.value || stageOf(target, id) !== "unknown" || (steered && steering.value)) return;
   try {
+    // Only ever to the endpoint it was sent to.
+    if (steered) {
+      sameEndpoint(steered.item, props.session);
+      return await steer(steered.item);
+    }
     pendingMessageRetry(target, props.session);
-    target.pending!.state = "sending";
-    target.notice = undefined;
+    step(target, id, "retry");
     await deliver(props.session.id, target);
   } catch (cause) {
     // Said where the button is: beside the message.
-    target.notice = errorMessage(cause);
+    const sent = target.sent?.find(message => message.id === id);
+    if (sent) sent.note = errorMessage(cause);
+    else target.notice = errorMessage(cause);
   }
 }
 /**
@@ -2760,18 +2873,7 @@ async function deliver(id: string, target: ChatDraft) {
   const { id: messageId, content, queued: item } = pending;
   error.value = "";
   // In the super agent's pane each message keeps its own receipt (brain-delivery.ts).
-  const routed = orchestrator
-    ? {
-        text: content,
-        target: pending.targetRef
-          ? (composerTargets.value.find(item => item.ref.id === pending.targetRef?.id)?.label ??
-            t("Target unavailable"))
-          : undefined,
-        targetRef: pending.targetRef,
-        after: view.value.items.at(-1)?.id,
-        mentions: mentionsOf(pending.mentions ?? []),
-      }
-    : undefined;
+  const routed = orchestrator ? receiptOf(pending) : undefined;
   try {
     // The turn runs at the depth the slider shows.
     await effortCommit.settled();
@@ -2785,20 +2887,7 @@ async function deliver(id: string, target: ChatDraft) {
         ...(pending.mentions?.length ? { mentions: pending.mentions } : {}),
       }),
     );
-    if (receipt.delivery === "closed") {
-      if (item) {
-        target.pending = undefined;
-        messageQueue.putBack(id, closedMessage(item), refusedFor(receipt.reason ?? "The target is closed"));
-        return;
-      }
-      await compositionOver(id);
-      restoreSent(target);
-      if (routed) target.pending = undefined;
-      else refuseSent(target, receipt.reason ?? "The target is closed");
-      if (routed && props.session.id === id)
-        recordReceipt(messageId, { ...routed, delivery: "closed", reason: receipt.reason });
-      return;
-    }
+    if (receipt.delivery === "closed") return await closedBy(id, target, messageId, receipt.reason);
     settleAccepted(target, messageId, content, receipt);
     if (routed) {
       // The receipt shows it from here on.
@@ -2816,25 +2905,24 @@ async function deliver(id: string, target: ChatDraft) {
       void load();
     }
   } catch (cause) {
-    // A refusal is final (the turn was still running, say); an uncertain
-    // delivery may have landed, so that one stays pending to be resolved by
-    // hand, never re-queued, lest it send twice.
-    if (item && !deliveryUncertain(cause)) {
-      // Its event came all the same: it is in the conversation, not refused.
-      if (target.pending?.id !== messageId) return;
-      target.pending = undefined;
-      target.notice = undefined;
-      messageQueue.putBack(id, item, heldFor(cause));
+    // A refusal of the only try is final (the turn was still running, say); one
+    // that may have landed stays pending to be resolved by hand, never
+    // re-queued, lest it send twice.
+    const reason = errorMessage(cause),
+      happened = deliveryUncertain(cause) ? "lost" : "refused",
+      stage = stageOf(target, messageId);
+    if (refusedAsMoved(reason)) sessionMoved(id);
+    // Its event came all the same: it is in the conversation, not refused.
+    if (!stage) return;
+    if (item) {
+      if (step(target, messageId, happened, { reason }) === "returned") messageQueue.putBack(id, item, heldFor(cause));
       return;
-    } else {
-      await compositionOver(id);
-      settleFailed(target, messageId, content, cause);
     }
-    if (routed && !deliveryUncertain(cause)) {
+    if (after(stage, happened) === "returned") await compositionOver(id);
+    if (settleFailed(target, messageId, content, cause) === "returned" && routed) {
       // Refused, it does not stay in the super agent's conversation (docs/super-agent.md): the toast says why.
       forgetSent(target, messageId);
-      if (props.session.id === id)
-        recordReceipt(messageId, { ...routed, delivery: "failed", reason: errorMessage(cause) });
+      if (props.session.id === id) recordReceipt(messageId, { ...routed, delivery: "failed", reason });
     }
   }
 }
@@ -3595,6 +3683,7 @@ function keydown(event: KeyboardEvent) {
           canOpenEndpoint,
           canRetryDelivery,
           canResumeWorker,
+          checking,
         ]"
         @resize="onRowsResize"
         @range="onRowsRange"
@@ -3608,6 +3697,7 @@ function keydown(event: KeyboardEvent) {
             {
               'has-sent': !!item.sent || (saysOutgoing(item) && item.outgoing?.state !== 'sending'),
               'is-outgoing': item.outgoing?.state === 'sending',
+              'is-aside': item.outgoing?.state === 'aside',
             },
           ]"
           :data-message-id="item.id"
@@ -3709,11 +3799,15 @@ function keydown(event: KeyboardEvent) {
               :message="item.outgoing"
               :can-retry="canRetryDelivery"
               :can-resume="canResumeWorker"
+              :checking="!!checking"
               :preview="isPreview"
               @refresh="load()"
               @retry="retryDelivery(item.id)"
               @resume="explicitOpen"
-              @dismiss="letGo(draft, item.id)"
+              @dismiss="forgetSent(draft, item.id)"
+              @let-go="letGo(item.id)"
+              @put-back="putBack(item.id)"
+              @remove="step(draft, item.id, 'remove')"
             />
             <span
               v-if="item.role === 'assistant' && item.usage"
@@ -4490,7 +4584,7 @@ function keydown(event: KeyboardEvent) {
         <ul v-if="attachments.length" class="chat-attachments" :aria-label="t('Attached files')">
           <li v-for="file in attachments" :key="file.path">
             <Icon name="file" :size="13" /><span class="chat-attachment-name" :title="file.path">{{ file.name }}</span
-            ><small>{{ formatBytes(file.bytes) }}</small
+            ><small v-if="file.bytes">{{ formatBytes(file.bytes) }}</small
             ><button
               type="button"
               :aria-label="t('Remove {name}', { name: file.name })"
@@ -5370,6 +5464,11 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-message.is-outgoing {
   position: relative;
+}
+/* Set aside, it is no part of the conversation that goes on around it. */
+.chat-message.is-aside > .chat-markdown,
+.chat-message.is-aside > .chat-attached-images {
+  opacity: 0.6;
 }
 .chat-message.is-outgoing .chat-message-foot {
   min-height: 0;

@@ -56,6 +56,20 @@ export function composeMessage(text: string, attachments: Attachment[], inSessio
   return body ? `${header}\n\n${body}` : header;
 }
 
+/** The words and files of a message as it was sent, as {@link composeMessage} put them together; sizes are not in it. */
+export function parseMessage(content: string): { text: string; attachments: Attachment[] } {
+  const match = content.match(/^Attached files? in this (?:workspace|working directory):\n((?:- .+(?:\n|$))+)/);
+  if (!match) return { text: content, attachments: [] };
+  const paths = match[1].trimEnd().split("\n");
+  return {
+    text: content.slice(match[0].length).trimStart(),
+    attachments: paths.map(line => {
+      const path = line.slice(2);
+      return { path, name: path.split("/").at(-1) || path, bytes: 0 };
+    }),
+  };
+}
+
 /** A message can be sent with attachments alone, with no typed text. */
 export function canSendMessage(text: string, attachments: Attachment[]): boolean {
   return text.trim().length > 0 || attachments.length > 0;

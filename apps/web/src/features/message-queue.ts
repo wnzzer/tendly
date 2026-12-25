@@ -1,6 +1,7 @@
 import { reactive } from "vue";
 import { composeMessage, type Attachment } from "./attachment-state";
 import { dropKept, keep, readKept } from "./chat-storage";
+import type { SentUnder } from "./chat-model";
 import type { ComposerReference } from "./composer-references";
 import type { ObjectRef } from "./orchestrator";
 
@@ -16,7 +17,7 @@ import type { ObjectRef } from "./orchestrator";
  */
 /** Attachments wait with the words; a screenshot pasted mid-turn used to be
  * refused here, and Enter then did nothing at all. */
-export interface QueuedMessage {
+export interface QueuedMessage extends SentUnder {
   /** Also the id it is sent under, every time it is tried, so the server can tell a repeat. */
   id: string;
   text: string;
