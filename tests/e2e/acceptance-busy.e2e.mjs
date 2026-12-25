@@ -163,7 +163,7 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
 
     // 3. Refused, the tick goes back, says why beside it, and can be tried again.
     answer.tick = route => route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"The requirement is being checked"}' });
-    await condition(1).locator('.ac-check').click();
+    await condition(1).locator('.ac-tick').click();
     const reason = condition(1).getByRole('alert');
     await reason.waitFor();
     assert.match(await reason.innerText(), /The requirement is being checked/);
@@ -180,7 +180,7 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     // On a ticket's page as well, and nothing behind the page says it again.
     answer.ticket = route => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"disk is full"}' });
     await openTicket(c);
-    await condition(0).locator('.ac-check').click();
+    await condition(0).locator('.ac-tick').click();
     const failed = condition(0).getByRole('alert');
     await failed.waitFor();
     assert.match(await failed.innerText(), /没有保存，已恢复原状：disk is full\s*重试/);
