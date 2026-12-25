@@ -2405,7 +2405,8 @@ async function steer(item: QueuedMessage, justWritten = false) {
     const shown = target.sent?.some(sent => sent.id === item.id);
     if (receipt.delivery === "closed" || orchestrator || !shown) forgetSent(target, item.id);
     else keepSent(target, { ...message, state: "accepted" });
-    if (receipt.delivery === "closed") requeue(closedMessage(item), refusedFor(receipt.reason ?? "The target is closed"));
+    if (receipt.delivery === "closed")
+      requeue(closedMessage(item), refusedFor(receipt.reason ?? "The target is closed"));
   } catch (cause) {
     const sent = target.sent?.find(sent => sent.id === item.id);
     // Its event came all the same.
@@ -4344,8 +4345,11 @@ function keydown(event: KeyboardEvent) {
             </p>
           </div>
           <div v-if="queuePaused" class="chat-queue-paused" role="status">
-            <span>{{ t("Paused after the page was reloaded. Nothing is sent until you go on.") }}</span
-            ><button type="button" class="small-button" @click="messageQueue.resume(session.id)">
+            <span>{{ t("Paused after the page was reloaded. Nothing is sent until you go on.") }}</span><button
+              type="button"
+              class="small-button"
+              @click="messageQueue.resume(session.id)"
+            >
               {{ t("Continue") }}
             </button>
           </div>
@@ -4362,13 +4366,8 @@ function keydown(event: KeyboardEvent) {
                 · {{ t("{count} attached", { count: item.attachments.length }) }}</small
               >
             </p>
-            <button
-              v-if="item.held && item.held.why !== 'reloaded'"
-              type="button"
-              @click="retryQueued(item.id)"
-            >
-              {{ t("Retry") }}</button
-            ><button
+            <button v-if="item.held && item.held.why !== 'reloaded'" type="button" @click="retryQueued(item.id)">
+              {{ t("Retry") }}</button><button
               v-if="view.turn === 'running' && !item.held"
               type="button"
               :title="t('Hand this to the running turn; the agent reads it at its next step')"
@@ -4401,7 +4400,7 @@ function keydown(event: KeyboardEvent) {
           <small v-if="queued.length && queueWaits" class="chat-queue-waits">{{
             t("Deal with the message that may have been sent first; these wait for it.")
           }}</small>
-          <small v-else-if="!queuePaused">{{ t("Sent in order when the agent finishes.") }}</small>
+          <small v-else-if="!queuePaused && !queued[0]?.held">{{ t("Sent in order when the agent finishes.") }}</small>
         </div>
         <div
           v-if="orchestrator && !isPreview && composerTarget?.ref.kind === 'ticket'"

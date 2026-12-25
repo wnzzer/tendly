@@ -445,3 +445,52 @@ test('the super agent\'s box keeps words and references, and a lost answer is se
   assert.equal(await mine(pane, 'heard you').count(), 1);
   assert.equal((await said(brain, 'heard you')).length, 1);
 });
+
+test('a message to a ticket whose answer was lost is settled by the ledger after a reload', async () => {
+  const brain = await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
+  await browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), target_ref: { kind: 'session', id: brain.id }, content: `tendly-call ${JSON.stringify({ name: 'tendly_ticket', arguments: { action: 'plan', title: 'Ledger', tickets: [{ key: 'LED', title: 'Ask the ledger', task: 'Do it', provider: 'claude_code', endpoint_id: profile.id, deliverable: 'conclusion', workspace: 'E2E' }] } })}` });
+  await until(async () => (await browser.api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.length === 1, 20000, 'the plan');
+  await setLayout(browser.api, { type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
+  const page = await browser.newPage();
+  await page.goto(gateway.base);
+  const pane = page.locator('.orch-chat'), input = pane.locator('[data-pane-input]');
+  const sends = await watchSends(page);
+  await answered(pane);
+  await pane.locator('.brain-target summary').click();
+  await pane.locator('.brain-target button').filter({ hasText: 'Ask the ledger' }).first().click();
+  await input.click();
+  await page.keyboard.type('for the ticket');
+  sends.answer = loseAnswer;
+  await page.keyboard.press('Enter');
+  await unknown(pane, 'for the ticket').waitFor();
+  assert.match(await input.innerText(), /for the ticket/);
+  await page.reload();
+  await input.waitFor();
+  await unknown(pane, 'for the ticket').waitFor({ state: 'detached' });
+  await until(async () => !/for the ticket/.test(await input.innerText()), 8000, 'the words to leave the box');
+  await wait(800);
+  assert.equal(sends.of('for the ticket').length, 1);
+  assert.doesNotMatch(await kept(page), /for the ticket/);
+});
+
+test('one that arrived long ago is found in the older history', async () => {
+  const { session, page, pane, sends, input } = await open();
+  sends.answer = async route => { await route.fetch(); await wait(8000); await route.abort().catch(() => {}); };
+  await enter(input, 'long ago');
+  await until(async () => (await said(session, 'long ago')).length === 1, 8000, 'the server to have it');
+  await page.goto('about:blank');
+  // Enough turns that the latest page (1000 events) no longer holds it.
+  const status = id => events(session).then(list => list.some(event => event.type === 'turn' && event.id === id && event.status === 'completed'));
+  await wait(500);
+  for (let turn = 0; turn < 80; turn++) {
+    const id = randomUUID();
+    await browser.api(`/sessions/${session.id}/conversation/message`, { id, content: 'seed', configuration_revision: 0 });
+    await until(() => status(id), 10000, `turn ${turn}`);
+  }
+  assert.equal((await said(session, 'long ago')).length, 0, 'it is on an older page');
+  await page.goto(gateway.base);
+  await input.waitFor();
+  await until(async () => await input.inputValue() === '' && !/long ago/.test(await kept(page)), 10000, 'it to be found');
+  assert.equal(await pane.locator('.chat-outgoing').count(), 0);
+  assert.equal(sends.of('long ago').length, 1);
+});

@@ -5,11 +5,15 @@ import { acknowledgeDraft, restoreSent, takeSent } from "./chat-model.ts";
 import {
   deliveryUncertain,
   forgetFailed,
+  keepSent,
+  letGo,
   outgoingMessages,
   pendingMessage,
   refuseSent,
   settleAccepted,
   settleFailed,
+  turnStillGoing,
+  uncertainMessages,
   withOutgoing,
 } from "./message-delivery.ts";
 
@@ -278,4 +282,44 @@ test("messages the server holds are each shown until delivered, through a fresh 
   // A conversation read whole has whatever was delivered: one it lacks (older than its page) is not at its end.
   acknowledgeDraft(draft, [said("m1")], true);
   assert.deepEqual(states(draft), ["m2 accepted"]);
+});
+
+test("only a turn or a client switch under way is worth waiting out", () => {
+  const busy = "Wait for the active turn and its approvals before sending another message";
+  assert.equal(turnStillGoing(new ApiError(busy, 409)), true);
+  assert.equal(turnStillGoing(new ApiError("Wait for the client switch to finish", 409)), true);
+  assert.equal(turnStillGoing(new ApiError(busy, 400)), false);
+  assert.equal(turnStillGoing(new ApiError("The session configuration changed", 409)), false);
+  assert.equal(turnStillGoing(new ApiConnectionError("POST")), false);
+});
+
+test("letting go of a message that may have been sent clears its mark and nothing else", () => {
+  const draft = sending();
+  takeSent(draft);
+  settleFailed(draft, "m1", "hello", new ApiConnectionError("POST"));
+  keepSent(draft, { id: "s1", content: "steered", state: "unknown", steer: { item: {}, after: 7 } });
+  keepSent(draft, { id: "s2", content: "on its way", state: "sending" });
+  assert.deepEqual(
+    uncertainMessages(draft).map(({ id, after }) => [id, after]),
+    [
+      ["m1", undefined],
+      ["s1", 7],
+    ],
+  );
+  letGo(draft, "m1");
+  assert.equal(draft.pending, undefined);
+  assert.equal(draft.notice, undefined);
+  assert.equal(draft.text, "hello", "the words stay in the composer");
+  letGo(draft, "s1");
+  assert.deepEqual(uncertainMessages(draft), []);
+  assert.deepEqual(
+    draft.sent.map(message => message.id),
+    ["s2"],
+  );
+});
+
+test("a message still on its way cannot be let go of", () => {
+  const draft = sending();
+  letGo(draft, "m1");
+  assert.equal(draft.pending.id, "m1");
 });
