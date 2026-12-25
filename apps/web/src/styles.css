@@ -2342,7 +2342,6 @@ svg {
 }
 .app-shell.is-mobile .top-actions {
   gap: 0;
-  margin-left: 0;
 }
 .app-shell.is-mobile .top-actions > .icon-button {
   display: none;
