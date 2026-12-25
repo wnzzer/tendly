@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { effectScope, nextTick, ref } from "vue";
+import { effectScope, nextTick, ref, watch } from "vue";
 import {
   occurrences,
   occurrencesAcross,
@@ -121,13 +121,15 @@ test("the search box says which match of how many, and when there are none", () 
 });
 
 /** A search box over messages m1 (newest) to m3, whose history is read when the test says so. */
-async function openBox(t, { hits, cleared } = {}) {
+async function openBox(t, { hits, cleared, answer } = {}) {
   const frames = globalThis.requestAnimationFrame,
     fetched = globalThis.fetch;
   globalThis.requestAnimationFrame = done => setTimeout(done, 0);
   const asked = [];
   globalThis.fetch = async url => {
     asked.push(String(url));
+    const own = await answer?.(String(url));
+    if (own) return own;
     return new Response(JSON.stringify({ hits, more: false }), { headers: { "content-type": "application/json" } });
   };
   const reads = [],
@@ -217,4 +219,88 @@ test("calls are asked for only when wanted, and what was cleared away is not cou
   search.searchTools.value = true;
   await settle();
   assert.match(asked[1], /&tools=true$/);
+});
+
+const TOOL = { seq: 130, kind: "tool", id: "t", snippet: "" };
+const answered = (body, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+test("a machine on an earlier version, which refuses `tools`, is asked again without it", async t => {
+  const { search, asked, settle } = await openBox(t, {
+    hits: [TOOL, ...HITS],
+    answer: url => (url.includes("tools") ? answered({ error: "unknown field `tools`" }, 400) : undefined),
+  });
+  assert.equal(search.searchHits.value.length, 3, "without the calls until they are asked for");
+  // What is found is kept as it came: the jump passes over a call this page has no row for.
+  const found = [];
+  const stop = watch(search.searchHits, hits => found.push(hits.map(hit => hit.kind)), { flush: "sync" });
+  search.searchTools.value = true;
+  await settle();
+  stop();
+  assert.equal(asked.length, 3);
+  assert.match(asked[1], /&tools=true$/);
+  assert.equal(asked[2], asked[0]);
+  assert.ok(
+    found.some(kinds => kinds.includes("tool")),
+    "the calls it found are kept",
+  );
+  assert.equal(search.searchNotice.value, "");
+  assert.equal(search.searchCount.value, "1 / 3");
+});
+
+test("any other failure of a search for calls is said, not tried again", async t => {
+  let fail;
+  const { search, asked, settle } = await openBox(t, {
+    hits: HITS,
+    answer: url => (url.includes("tools") ? fail() : undefined),
+  });
+  const offline = () => {
+    throw new TypeError("fetch failed");
+  };
+  for (const how of [401, 404, 500, 503, offline]) {
+    fail = typeof how === "number" ? () => answered({ error: "no" }, how) : how;
+    const before = asked.length;
+    search.searchTools.value = true;
+    await settle();
+    assert.equal(asked.length, before + 1, String(how));
+    assert.equal(search.searchNotice.value, "Search failed.", String(how));
+    search.searchTools.value = false;
+    await settle();
+  }
+  // Refused without `tools` as well: once more, and no further.
+  const before = asked.length;
+  globalThis.fetch = async url => (asked.push(String(url)), answered({ error: "bad" }, 400));
+  search.searchTools.value = true;
+  await settle();
+  assert.equal(asked.length, before + 2);
+  assert.equal(search.searchNotice.value, "Search failed.");
+});
+
+test("a second try that comes late does not replace what newer words found", async t => {
+  let late;
+  const { search, asked, settle } = await openBox(t, {
+    hits: HITS,
+    answer: url => {
+      if (url.includes("tools")) return answered({ error: "unknown field" }, 400);
+      if (url.includes("q=slow")) return new Promise(done => (late = done));
+    },
+  });
+  search.searchTools.value = true;
+  search.searchQuery.value = "slow";
+  await nextTick();
+  search.searchKeydown({ key: "Enter", preventDefault() {} });
+  await settle();
+  assert.ok(late, "the second try is under way");
+  search.searchQuery.value = "newer";
+  await nextTick();
+  search.searchKeydown({ key: "Enter", preventDefault() {} });
+  await settle();
+  assert.match(asked.at(-1), /q=newer$/);
+  const found = search.searchHits.value;
+  assert.equal(found.length, 3);
+  late(answered({ hits: [{ ...HITS[0], id: "old" }], more: true }));
+  await settle();
+  assert.equal(search.searchHits.value, found);
+  assert.equal(search.searchCount.value, "1 / 3", "nor its count, which would end in a plus");
+  assert.equal(search.searchNotice.value, "");
 });

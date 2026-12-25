@@ -2,7 +2,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from "vue";
 import type { Virtualizer } from "@tanstack/vue-virtual";
 import type { DisplayItem } from "./tool-runs";
 import type { ToolItem } from "./chat-model";
-import { request, sessionPath } from "./api";
+import { ApiError, request, sessionPath } from "./api";
 import { isComposingKey } from "./ime";
 
 type Translate = (text: string, values?: Record<string, string | number>) => string;
@@ -298,13 +298,16 @@ export function useConversationSearch(options: ConversationSearchOptions) {
       tools = searchTools.value;
     paintHighlights();
     if (!query) return;
+    const live = () => own === searchGeneration && options.sessionId() === id,
+      path = `${sessionPath(id)}/conversation/search?q=${encodeURIComponent(query)}`;
     try {
-      const result = parseSearchResult(
-        await request<unknown>(
-          `${sessionPath(id)}/conversation/search?q=${encodeURIComponent(query)}${tools ? "&tools=true" : ""}`,
-        ),
-      );
-      if (own !== searchGeneration || options.sessionId() !== id) return;
+      const answer = await request<unknown>(tools ? `${path}&tools=true` : path).catch((cause: unknown) => {
+        // A machine on an earlier version refuses `tools`, and finds the calls without it.
+        if (tools && live() && cause instanceof ApiError && cause.status === 400) return request<unknown>(path);
+        throw cause;
+      });
+      if (!live()) return;
+      const result = parseSearchResult(answer);
       // A machine on an earlier version answers with the calls all the same.
       searchHits.value = tools ? result.hits : result.hits.filter(hit => hit.kind === "message");
       searchMore.value = result.more;
