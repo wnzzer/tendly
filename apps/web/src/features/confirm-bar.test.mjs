@@ -113,7 +113,7 @@ test("every confirmation bar is an alertdialog with Cancel ahead of the action",
     assert.equal(found.length, bars, file);
     for (const part of found) {
       assert.match(part.slice(0, part.indexOf(">")), /role="alertdialog"/, file);
-      const [first, second] = part.match(/<button\b[\s\S]*?<\/button/g);
+      const [first, second] = part.match(/<(button|ActionButton)\b[\s\S]*?<\/\1/g);
       assert.match(first, /data-cancel/, file);
       assert.doesNotMatch(second, /data-cancel/, file);
     }

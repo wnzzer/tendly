@@ -8,6 +8,7 @@ import { providerLabel } from "./api";
 import { isEphemeralSession, isSessionArchived } from "./session-list";
 import { workspaceSessionPane } from "./workspace-groups";
 import Icon from "./Icon.vue";
+import Spinner from "./Spinner.vue";
 import RowMore from "./RowMore.vue";
 import { sessionMenu } from "./session-menu";
 import SessionRunInfo from "./SessionRunInfo.vue";
@@ -292,6 +293,7 @@ function submitRename() {
       reviewer: ticketMark?.role === 'reviewer',
       leaving: archiveBusy || deleteBusy,
     }"
+    :aria-busy="archiveBusy || deleteBusy || undefined"
     :data-sidebar-session-id="session.id"
     data-menu-row
   >
@@ -354,10 +356,12 @@ function submitRename() {
              carries the state as a corner badge. When it was last active
              shows with the row's actions, on hover. -->
         <small class="workspace-session-meta"
-          ><Icon v-if="isSessionArchived(session)" name="archive" :size="11" :aria-label="t('Archived session')" /><span
-            v-if="ticketMark"
-            :class="['session-ticket-mark', ticketMark.role]"
-            >{{ ticketMark.text }}</span
+          ><Spinner v-if="archiveBusy || deleteBusy" :size="11" /><Icon
+            v-if="isSessionArchived(session)"
+            name="archive"
+            :size="11"
+            :aria-label="t('Archived session')"
+          /><span v-if="ticketMark" :class="['session-ticket-mark', ticketMark.role]">{{ ticketMark.text }}</span
           ><span
             v-if="reviewerStatus"
             :class="['session-reviewer-status', reviewerStatus.tone]"

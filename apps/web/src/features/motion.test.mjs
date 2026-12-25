@@ -155,11 +155,59 @@ test("there is one spinner: no other component turns something of its own", asyn
   }
 });
 
+test("only what was being deleted leaves a list, together, and holds nothing back", async () => {
+  const { useLeavingRows, LEAVE_FOR, LEAVE_MOST } = await load("leaving-rows.ts");
+  await inPage(async () => {
+    globalThis.matchMedia = () => ({ matches: false });
+    const list = ref(["a", "b", "c", "d", "e"]);
+    const busy = ref([]);
+    const rows = useLeavingRows(
+      () => list.value,
+      row => row,
+      () => busy.value,
+    );
+    const drawn = () => rows.value.map(entry => (entry.leaving ? `(${entry.key})` : entry.key)).join("");
+    list.value = ["a", "b", "c", "d"];
+    await nextTick();
+    assert.equal(drawn(), "abcd", "a poll or a filter took it: it just goes");
+    busy.value = ["a", "b", "c"];
+    await nextTick();
+    // `c` was refused, and the list and what was busy change in one go.
+    list.value = ["c", "d"];
+    busy.value = [];
+    await nextTick();
+    assert.equal(drawn(), "(a)(b)cd", "each where it was, both at once");
+    list.value = ["b", "c", "d"];
+    await nextTick();
+    assert.equal(drawn(), "(a)bcd", "one that came back is a row again");
+    await sleep(LEAVE_FOR + 40);
+    assert.equal(drawn(), "bcd");
+    list.value = Array.from({ length: 200 }, (_, index) => `n${index}`);
+    busy.value = [...list.value];
+    await nextTick();
+    list.value = [];
+    await nextTick();
+    assert.equal(rows.value.length, LEAVE_MOST, "of very many only the first are drawn leaving");
+    globalThis.matchMedia = () => ({ matches: true });
+    list.value = ["x", "y"];
+    busy.value = ["x"];
+    await nextTick();
+    list.value = ["y"];
+    await nextTick();
+    assert.ok(!rows.value.some(entry => entry.key === "x"), "reduced motion: gone at once");
+    delete globalThis.matchMedia;
+  });
+});
+
 test("shared motion moves nothing that lays out or repaints, and reduced motion stops it", async () => {
   const css = await read("motion.css");
-  for (const [, frames] of css.matchAll(/@keyframes [\w-]+ \{([\s\S]*?)\n\}/g))
-    for (const [, property] of frames.matchAll(/^\s+([\w-]+):/gm))
+  for (const [, name, frames] of css.matchAll(/@keyframes ([\w-]+) \{([\s\S]*?)\n\}/g))
+    for (const [, property] of frames.matchAll(/^\s+([\w-]+):/gm)) {
+      // The one exception: a deleted row gives up its room (docs/ui-design.md, "列表删除").
+      if (name === "row-leave" && /^((min-)?height|(margin|padding)-block|border-block-width)$/.test(property))
+        continue;
       assert.ok(["transform", "translate", "opacity"].includes(property), property);
+    }
   assert.doesNotMatch(css, /infinite/, "loops belong to what is under way");
   assert.match(css, /prefers-reduced-motion: reduce\)[\s\S]*transform: none/);
   const page = await readFile(new URL("../styles.css", dir), "utf8");

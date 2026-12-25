@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
-import { createSSRApp } from "vue";
+import { createSSRApp, nextTick } from "vue";
 import { renderToString } from "vue/server-renderer";
 import { menuEntries } from "./row-menu.ts";
 
@@ -307,6 +307,9 @@ test("select mode archives, restores and deletes only the ticked rows that allow
   state.checkAll();
   state.bulkArchive(true);
   assert.deepEqual(events.shift(), ["archive", [current], true]);
+  await nextTick();
+  await nextTick();
+  assert.deepEqual(state.checkedIds.value, [], "nothing under way: the choice is let go");
   state.checkAll();
   state.bulkDelete();
   assert.deepEqual(events.shift(), ["delete", [archived]]);

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { CHORDS, isRemove, isRename, matches } from "./shortcuts";
 import { moveInList } from "./list-keys";
 import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
@@ -16,6 +16,9 @@ import { sessionMenu } from "./session-menu";
 import Icon from "./Icon.vue";
 import ActionButton from "./ActionButton.vue";
 import Skeleton from "./Skeleton.vue";
+import Spinner from "./Spinner.vue";
+import LeavingRows from "./LeavingRows.vue";
+import { vLeaving } from "./leaving-rows";
 import ProviderIcon from "./ProviderIcon.vue";
 import { useI18n } from "../i18n";
 
@@ -103,6 +106,8 @@ function clearFilters() {
   ephemeral.value = "all";
 }
 
+const busy = (id: string) =>
+  props.archiveBusyIds.includes(id) || props.deleteBusyIds.includes(id) || props.keepBusyIds.includes(id);
 /** Only rows the filters show can be ticked, so a bulk action never reaches a session you cannot see. */
 const checkedIds = ref<string[]>([]),
   confirmBulkDelete = ref(false);
@@ -125,7 +130,7 @@ watch(visibleIds, ids => {
   checkedIds.value = checkedIds.value.filter(id => visible.has(id));
 });
 watch(checkedIds, () => {
-  confirmBulkDelete.value = false;
+  if (!bulk.value) confirmBulkDelete.value = false;
 });
 function check(session: Session, event: { shiftKey: boolean }) {
   checkedIds.value = selectRange(
@@ -142,20 +147,36 @@ function checkAll() {
 function invert() {
   checkedIds.value = invertSelection(visibleIds.value, checkedIds.value);
 }
+/** What the bar is doing to several at once. It stays, and so does the choice, until that is over. */
+const bulk = ref<{ kind: "archive" | "restore" | "delete"; ids: string[] }>();
+const bulkBusy = computed(() => !!bulk.value?.ids.some(id => busy(id)));
+const BULK_LABELS = {
+  archive: "Archiving {count} sessions…",
+  restore: "Restoring {count} sessions…",
+  delete: "Deleting {count} sessions…",
+};
+async function startBulk(kind: "archive" | "restore" | "delete", list: Session[]) {
+  if (bulk.value || !list.length) return;
+  bulk.value = { kind, ids: list.map(session => session.id) };
+  if (kind === "delete") emit("deleteSessions", list);
+  else emit("archiveSessions", list, kind === "archive");
+  await nextTick();
+  // One that asks something of its own first (a super agent) is not under way.
+  if (!bulkBusy.value) endBulk();
+}
+function endBulk() {
+  bulk.value = undefined;
+  checkedIds.value = [];
+  confirmBulkDelete.value = false;
+}
+watch(bulkBusy, now => {
+  if (!now && bulk.value) endBulk();
+});
 function bulkArchive(archived: boolean) {
-  const list = archived ? toArchive.value : toRestore.value;
-  if (props.archiveSupported && list.length) {
-    emit("archiveSessions", list, archived);
-    checkedIds.value = [];
-  }
+  if (props.archiveSupported)
+    void startBulk(archived ? "archive" : "restore", archived ? toArchive.value : toRestore.value);
 }
-function bulkDelete() {
-  if (toDelete.value.length) {
-    emit("deleteSessions", toDelete.value);
-    checkedIds.value = [];
-    confirmBulkDelete.value = false;
-  }
-}
+const bulkDelete = () => void startBulk("delete", toDelete.value);
 
 const mores = new Map<string, InstanceType<typeof RowMore>>();
 function recordMore(id: string, more: unknown) {
@@ -231,8 +252,16 @@ function pageKeydown(event: KeyboardEvent) {
 }
 onMounted(() => document.addEventListener("keydown", pageKeydown));
 onBeforeUnmount(() => document.removeEventListener("keydown", pageKeydown));
-const busy = (id: string) =>
-  props.archiveBusyIds.includes(id) || props.deleteBusyIds.includes(id) || props.keepBusyIds.includes(id);
+const busySessions = computed(() => [...props.archiveBusyIds, ...props.deleteBusyIds]);
+type Entry = (typeof filtered.value)[number];
+const entryId = (entry: Entry) => entry.session.id;
+/** What is being done to a session, in place of its status. */
+const doing = (session: Session) =>
+  props.deleteBusyIds.includes(session.id)
+    ? t("Deleting…")
+    : props.archiveBusyIds.includes(session.id)
+      ? t(isSessionArchived(session) ? "Restoring…" : "Archiving…")
+      : "";
 
 function relative(at?: string | null) {
   const time = Date.parse(at ?? "");
@@ -314,9 +343,12 @@ function relative(at?: string | null) {
         <button v-if="hasFilters" class="text-button" @click="clearFilters">{{ t("Clear session filters") }}</button>
       </div>
 
-      <div v-if="checked.length" class="sessions-bulk" role="toolbar" :aria-label="t('Selected sessions')">
-        <strong>{{ t("{count} selected", { count: checked.length }) }}</strong>
-        <button class="text-button" @click="invert">{{ t("Invert selection") }}</button>
+      <div v-if="checked.length || bulk" class="sessions-bulk" role="toolbar" :aria-label="t('Selected sessions')">
+        <strong v-if="bulk" class="sessions-bulk-running" role="status"
+          ><Spinner :size="13" />{{ t(BULK_LABELS[bulk.kind], { count: bulk.ids.length }) }}</strong
+        >
+        <strong v-else>{{ t("{count} selected", { count: checked.length }) }}</strong>
+        <button class="text-button" :disabled="!!bulk" @click="invert">{{ t("Invert selection") }}</button>
         <span class="flex-spacer" />
         <template v-if="confirmBulkDelete">
           <span class="sessions-bulk-warning">{{
@@ -324,19 +356,29 @@ function relative(at?: string | null) {
               count: toDelete.length,
             })
           }}</span>
-          <button class="small-button danger" @click="bulkDelete">{{ t("Delete permanently") }}</button>
-          <button class="small-button" @click="confirmBulkDelete = false">{{ t("Cancel") }}</button>
+          <ActionButton class="small-button danger" :busy="!!bulk" :busy-label="t('Deleting…')" @click="bulkDelete">{{
+            t("Delete permanently")
+          }}</ActionButton>
+          <button class="small-button" :disabled="!!bulk" @click="confirmBulkDelete = false">{{ t("Cancel") }}</button>
         </template>
         <template v-else>
-          <button class="small-button" :disabled="!archiveSupported || !toArchive.length" @click="bulkArchive(true)">
+          <button
+            class="small-button"
+            :disabled="!archiveSupported || !!bulk || !toArchive.length"
+            @click="bulkArchive(true)"
+          >
             <Icon name="archive" :size="13" />{{ t("Archive") }}
           </button>
-          <button class="small-button" :disabled="!archiveSupported || !toRestore.length" @click="bulkArchive(false)">
+          <button
+            class="small-button"
+            :disabled="!archiveSupported || !!bulk || !toRestore.length"
+            @click="bulkArchive(false)"
+          >
             <Icon name="restore" :size="13" />{{ t("Restore") }}
           </button>
           <button
             class="small-button danger"
-            :disabled="!toDelete.length"
+            :disabled="!!bulk || !toDelete.length"
             :title="t('Only archived or temporary sessions can be deleted.')"
             @click="confirmBulkDelete = true"
           >
@@ -360,73 +402,79 @@ function relative(at?: string | null) {
           ><span role="columnheader">{{ t("Updated") }}</span
           ><span role="columnheader" />
         </div>
-        <div
-          v-for="entry in filtered"
-          :key="entry.session.id"
-          role="row"
-          :class="[
-            'sessions-row',
-            {
-              checked: checkedSet.has(entry.session.id),
-              current: entry.session.id === selectedSessionId,
-              highlight: entry.session.id === highlightId,
-              busy: busy(entry.session.id),
-            },
-          ]"
-          data-menu-row
-        >
-          <span role="cell"
-            ><input
-              type="checkbox"
-              :checked="checkedSet.has(entry.session.id)"
-              :aria-label="t('Select {session}', { session: entry.session.title })"
-              @click="check(entry.session, $event)"
-          /></span>
-          <button
-            role="cell"
-            type="button"
-            class="sessions-title"
-            data-menu-focus
-            @click="emit('openSession', entry.session)"
-            @keydown="rowKeydown($event, entry.session)"
+        <LeavingRows :rows="filtered" :row-key="entryId" :busy="busySessions" v-slot="{ row: entry, leaving }"
+          ><div
+            v-leaving="leaving"
+            role="row"
+            :class="[
+              'sessions-row',
+              {
+                checked: checkedSet.has(entry.session.id),
+                current: entry.session.id === selectedSessionId,
+                highlight: entry.session.id === highlightId,
+                busy: leaving || busy(entry.session.id),
+              },
+            ]"
+            data-menu-row
           >
-            <ProviderIcon :provider="entry.session.provider" :size="15" />
-            <span
-              ><strong>{{ entry.session.title }}</strong
-              ><small
-                >{{ entry.session.provider === "terminal" ? t("Terminal") : providerLabel(entry.session.provider)
-                }}<template v-if="ticketMarks.get(entry.session.id)">
-                  ·
-                  <span :class="['session-ticket-mark', ticketMarks.get(entry.session.id)!.role]"
-                    >{{ ticketMarks.get(entry.session.id)!.ticket_key
-                    }}{{
-                      ticketMarks.get(entry.session.id)!.role === "reviewer"
-                        ? ` · ${t("Review session")}`
-                        : ticketMarks.get(entry.session.id)!.role === "verifier"
-                          ? ` · ${t("Acceptance session")}`
-                          : ""
-                    }}</span
-                  ></template
-                ><template v-if="isEphemeralSession(entry.session)"> · {{ t("Temporary") }}</template
-                ><template v-if="isSessionArchived(entry.session)"> · {{ t("Archived") }}</template></small
-              ><small v-if="entry.session.preview" class="session-row-preview">{{ entry.session.preview }}</small></span
+            <span role="cell"
+              ><input
+                type="checkbox"
+                :checked="checkedSet.has(entry.session.id)"
+                :aria-label="t('Select {session}', { session: entry.session.title })"
+                @click="check(entry.session, $event)"
+            /></span>
+            <button
+              role="cell"
+              type="button"
+              class="sessions-title"
+              data-menu-focus
+              @click="emit('openSession', entry.session)"
+              @keydown="rowKeydown($event, entry.session)"
             >
-          </button>
-          <span role="cell" class="sessions-muted">{{ entry.workspace?.name ?? "—" }}</span>
-          <span role="cell"
-            ><span :class="['status-pill', entry.session.status]"><i />{{ t(entry.session.status) }}</span></span
-          >
-          <span role="cell" class="sessions-muted">{{ relative(entry.session.updated_at) }}</span>
-          <span role="cell"
-            ><RowMore
-              :ref="more => recordMore(entry.session.id, more)"
-              class="icon-button"
-              :items="() => menuItems(entry.session)"
-              :label="entry.session.title"
-              :button-label="t('Session actions for {session}', { session: entry.session.title })"
-              :size="16"
-          /></span>
-        </div>
+              <ProviderIcon :provider="entry.session.provider" :size="15" />
+              <span
+                ><strong>{{ entry.session.title }}</strong
+                ><small
+                  >{{ entry.session.provider === "terminal" ? t("Terminal") : providerLabel(entry.session.provider)
+                  }}<template v-if="ticketMarks.get(entry.session.id)">
+                    ·
+                    <span :class="['session-ticket-mark', ticketMarks.get(entry.session.id)!.role]"
+                      >{{ ticketMarks.get(entry.session.id)!.ticket_key
+                      }}{{
+                        ticketMarks.get(entry.session.id)!.role === "reviewer"
+                          ? ` · ${t("Review session")}`
+                          : ticketMarks.get(entry.session.id)!.role === "verifier"
+                            ? ` · ${t("Acceptance session")}`
+                            : ""
+                      }}</span
+                    ></template
+                  ><template v-if="isEphemeralSession(entry.session)"> · {{ t("Temporary") }}</template
+                  ><template v-if="isSessionArchived(entry.session)"> · {{ t("Archived") }}</template></small
+                ><small v-if="entry.session.preview" class="session-row-preview">{{
+                  entry.session.preview
+                }}</small></span
+              >
+            </button>
+            <span role="cell" class="sessions-muted">{{ entry.workspace?.name ?? "—" }}</span>
+            <span role="cell"
+              ><span v-if="doing(entry.session)" class="status-pill"
+                ><Spinner :size="11" />{{ doing(entry.session) }}</span
+              ><span v-else :class="['status-pill', entry.session.status]"
+                ><i />{{ t(entry.session.status) }}</span
+              ></span
+            >
+            <span role="cell" class="sessions-muted">{{ relative(entry.session.updated_at) }}</span>
+            <span role="cell"
+              ><RowMore
+                :ref="more => recordMore(entry.session.id, more)"
+                class="icon-button"
+                :items="() => menuItems(entry.session)"
+                :label="entry.session.title"
+                :button-label="t('Session actions for {session}', { session: entry.session.title })"
+                :size="16"
+            /></span></div
+        ></LeavingRows>
         <Skeleton v-if="!sessions.length && sessionsLoading" kind="rows" :count="6" :label="t('Loading sessions…')" />
         <p v-else-if="!filtered.length" class="sessions-empty" role="status">
           {{ t(hasFilters ? "No session matches these filters." : "No sessions yet.") }}
@@ -522,6 +570,11 @@ function relative(at?: string | null) {
   background: var(--accent-soft);
   font-size: var(--text-sm);
   color: var(--accent-ink);
+}
+.sessions-bulk-running {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 .sessions-bulk-warning {
   color: var(--danger-ink);

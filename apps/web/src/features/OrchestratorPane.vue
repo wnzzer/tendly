@@ -23,6 +23,7 @@ import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
+import { showToast } from "./toasts";
 import ActionButton from "./ActionButton.vue";
 import Skeleton from "./Skeleton.vue";
 import StageBar from "./StageBar.vue";
@@ -1004,9 +1005,13 @@ async function confirmed() {
   busy.value = "confirm";
   confirmError.value = "";
   try {
-    if (choice.kind === "ticket") await cancelTicket(choice.ticket.id);
-    else if (choice.kind === "requirement") await cancelRequirement(choice.view.requirement.id);
-    else if (choice.kind === "interrupt") await runInterrupt(choice.ticket);
+    if (choice.kind === "ticket") {
+      await cancelTicket(choice.ticket.id);
+      showToast(t("Cancelled {name}", { name: choice.ticket.key }));
+    } else if (choice.kind === "requirement") {
+      await cancelRequirement(choice.view.requirement.id);
+      showToast(t("Cancelled {name}", { name: choice.view.requirement.title }));
+    } else if (choice.kind === "interrupt") await runInterrupt(choice.ticket);
     else {
       await restartTicket(choice.ticket.id, choice.configuration);
       if (shown()) inline.value = undefined;
@@ -2570,10 +2575,10 @@ async function setUp() {
       <button type="button" class="secondary-button" data-cancel :disabled="!!busy" @click="confirming = undefined">
         {{ t("Back") }}
       </button>
-      <button
-        type="button"
+      <ActionButton
         :class="['secondary-button', { danger: confirming.kind === 'ticket' || confirming.kind === 'requirement' }]"
         data-confirm
+        :busy="busy === 'confirm'"
         :disabled="confirmLocked"
         @click="confirmed"
       >
@@ -2588,7 +2593,7 @@ async function setUp() {
                   : "Continue on another endpoint",
           )
         }}
-      </button>
+      </ActionButton>
     </div>
   </ModalDialog>
 </template>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, ref } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import type {
   GitBranches,
   GitCleanup,
@@ -18,9 +18,13 @@ import { isComposingKey } from "./ime";
 import { isMenuKey, menuEntries, openAt } from "./git-menu";
 import { showToast } from "./toasts";
 import { WORKSPACE_GIT } from "./workspace-git";
+import { vLeaving } from "./leaving-rows";
+import ActionButton from "./ActionButton.vue";
 import GitMenu from "./GitMenu.vue";
 import Icon from "./Icon.vue";
+import LeavingRows from "./LeavingRows.vue";
 import Skeleton from "./Skeleton.vue";
+import Spinner from "./Spinner.vue";
 import { useI18n } from "../i18n";
 
 /** When each workspace was last pruned, shared across every menu instance so
@@ -33,8 +37,10 @@ const prunedAt = new Map<string, number>();
  * Shown wherever a workspace is named -- the status bar, the sidebar, the Git
  * pane -- as one control, so the three never disagree. Branches are grouped
  * by what can be done with them: the current one; recent ones a click
- * switches to; and those whose work is already on the base branch (merged,
- * squashed or rebased) or whose upstream is gone, which can be cleaned up.
+ * switches to; and, folded into one line, those whose work is already on the
+ * base branch (merged, squashed or rebased) or whose upstream is gone.
+ * That line has its place from the start and what it says arrives later, so
+ * nothing moves from under the pointer.
  * Everything else about a branch (merge, rebase, rename, delete) is in its
  * row's menu, by right-click or "⋯". A remote branch checks out as a local
  * branch that tracks it. Worktrees have a view of their own in the Git pane;
@@ -57,17 +63,34 @@ const anchor = ref<HTMLElement>(),
   search = ref<HTMLInputElement>();
 const place = ref<Record<string, string>>({});
 /** The row whose menu is open, and what is being done to it. */
-const menu = ref<{ kind: "branch" | "remote" | "detached"; key: string; x: number; y: number }>();
+const menu = ref<{ kind: "branch" | "remote" | "detached"; key: string; group: string; x: number; y: number }>();
+/** `group:name` of the row being renamed. */
 const renaming = ref(""),
   renameTo = ref("");
-const confirming = ref<{ kind: "delete" | "remote"; key: string; force: boolean }>();
+/** `group` is the list it was asked in: a branch may be a row in two of them. */
+const confirming = ref<{ kind: "delete" | "remote"; key: string; force: boolean; group: string }>();
 
 const workspaceGit = inject(WORKSPACE_GIT, null);
 const cleanup = ref<GitCleanup>();
 const creating = ref(false),
-  showAll = ref(false),
-  sweeping = ref(false);
-const sweepSkipped = ref<Array<{ name: string; reason?: string }>>([]);
+  showAll = ref(false);
+/** The clean-up line: whether it is being read, could not be, is folded out, and how much of each part shows. */
+const checking = ref(false),
+  unchecked = ref(false),
+  unfolded = ref(false),
+  allMerged = ref(false),
+  allGone = ref(false);
+/** What is asked about and then sent: what the list held when the question opened. */
+const sweeping = ref<GitCleanupCandidate[]>();
+const sweepError = ref("");
+/** What the last clean-up came to; `folded` once nothing is left to clean up and its line has gone. */
+const swept = ref<{ removed: number; kept: number }>(),
+  folded = ref(false);
+/** Branches being deleted now, and why one was not, each said on its row. */
+const working = ref<ReadonlySet<string>>(new Set()),
+  problems = ref<ReadonlyMap<string, string>>(new Map());
+/** For assistive tech: the row that says it to the eye is gone. */
+const said = ref("");
 const worktrees = computed(() => (repo.value?.worktrees ?? []).filter(tree => !tree.main));
 const matches = (name: string) =>
   !filter.value.trim() || name.toLowerCase().includes(filter.value.trim().toLowerCase());
@@ -79,12 +102,32 @@ const ordered = computed(() => {
   const known = (repo.value?.local ?? []).map(entry => entry.name);
   return [...known, ...(repo.value?.branches ?? []).filter(name => !known.includes(name))];
 });
+/** Rows already among the recent ones when they were found to be merged: they are marked where they are, not moved. */
+const pinned = ref<ReadonlySet<string>>(new Set());
 const recent = computed(() =>
   ordered.value.filter(
-    name => name !== repo.value?.current && !treeOf(name) && !candidates.value.has(name) && matches(name),
+    name =>
+      name !== repo.value?.current &&
+      !treeOf(name) &&
+      (!candidates.value.has(name) || pinned.value.has(name)) &&
+      matches(name),
   ),
 );
 const RECENT_LIMIT = 8;
+/** "Show all" keeps its place too when what it stood for turns out to be merged: it then opens that list. */
+const restBelow = ref(false);
+const restCount = computed(() => ordered.value.filter(name => name !== repo.value?.current && !treeOf(name)).length);
+const recentMore = computed(() =>
+  restBelow.value && !searching.value && recent.value.length <= recentShown.value.length
+    ? restCount.value
+    : recent.value.length,
+);
+function showEvery() {
+  showAll.value = true;
+  if (!restBelow.value) return;
+  restBelow.value = false;
+  unfolded.value = allMerged.value = allGone.value = true;
+}
 const recentShown = computed(() =>
   showAll.value || filter.value.trim() ? recent.value : recent.value.slice(0, RECENT_LIMIT),
 );
@@ -98,18 +141,116 @@ const held = computed(() =>
 );
 /** Those only lead to their worktree: there is no row here to rename them in. */
 const heldKeys = computed(() => new Set(held.value.map(tree => tree.branch)));
-const cleanable = computed(() => (cleanup.value?.branches ?? []).filter(entry => matches(entry.name)));
+const searching = computed(() => !!filter.value.trim());
+// Another list is another place for each row, so nothing is held to its own.
+watch(filter, () => (pinned.value = new Set()));
 /** What one press cleans up: only work found on the base, never a branch whose upstream is merely gone. */
 const merged = computed(() => (cleanup.value?.branches ?? []).filter(entry => entry.reason !== "gone"));
-/** The menu top to bottom; a group with nothing in it is left out. */
-const groups = computed(() => {
+/** What only looks finished: its upstream is gone, but its work was not found. Never cleaned up with the rest. */
+const gone = computed(() => (cleanup.value?.branches ?? []).filter(entry => entry.reason === "gone"));
+const CLEAN_LIMIT = 5;
+/** The first few and the count of all; one that could not be deleted always shows, with its reason. */
+const some = (entries: GitCleanupCandidate[], all: boolean) =>
+  all ? entries : entries.filter((entry, index) => index < CLEAN_LIMIT || problems.value.has(entry.name));
+interface Group {
+  key: string;
+  title?: string;
+  note?: string;
+  names: string[];
+  /** How many there are, when not all show. */
+  more?: number;
+  showAll?: () => void;
+}
+const names = (entries: GitCleanupCandidate[]) => entries.map(entry => entry.name);
+/** What the menu lists above the clean-up line. */
+const groups = computed<Group[]>(() => {
   const current = repo.value?.current;
   return [
     { key: "current", names: current && matches(current) ? [current] : [] },
-    { key: "recent", names: recentShown.value },
-    { key: "clean", names: cleanable.value.map(entry => entry.name) },
-  ].filter(group => group.names.length);
+    {
+      key: "recent",
+      title: t("Recent"),
+      names: recentShown.value,
+      more: recentMore.value,
+      showAll: showEvery,
+    },
+  ];
 });
+/** Folded out under that line; while searching, whatever matches, with no line to open first. */
+const cleanGroups = computed<Group[]>(() => {
+  if (searching.value) {
+    const listed = new Set(recentShown.value);
+    const found = (cleanup.value?.branches ?? []).filter(entry => matches(entry.name) && !listed.has(entry.name));
+    const shown = allMerged.value ? found : found.slice(0, RECENT_LIMIT);
+    return [
+      {
+        key: "found",
+        title: t("Can be cleaned up"),
+        names: names(shown),
+        more: found.length,
+        showAll: () => (allMerged.value = true),
+      },
+    ];
+  }
+  const open = unfolded.value;
+  return [
+    {
+      key: "merged",
+      // Under a line that says as much, only where there is something else to tell it from.
+      title: gone.value.length ? t("Merged") : undefined,
+      names: open ? names(some(merged.value, allMerged.value)) : [],
+      more: merged.value.length,
+      showAll: () => (allMerged.value = true),
+    },
+    {
+      key: "gone",
+      title: t("Remote deleted · not merged"),
+      note: t("Not cleaned up with the rest"),
+      names: open ? names(some(gone.value, allGone.value)) : [],
+      more: gone.value.length,
+      showAll: () => (allGone.value = true),
+    },
+  ];
+});
+const sweepRunning = computed(() => busy.value && !!sweeping.value);
+/** The clean-up line in words. */
+const cleanLine = computed(() => {
+  const count = merged.value.length;
+  if (swept.value)
+    return swept.value.kept
+      ? t("Cleaned up {count}, kept {kept}", { count: swept.value.removed, kept: swept.value.kept })
+      : t(swept.value.removed === 1 ? "Cleaned up {count} branch" : "Cleaned up {count} branches", {
+          count: swept.value.removed,
+        });
+  if (count)
+    return t(count === 1 ? "{count} merged branch can be cleaned up" : "{count} merged branches can be cleaned up", {
+      count,
+    });
+  if (gone.value.length) return t("Remote deleted, not merged: {count}", { count: gone.value.length });
+  if (cleanup.value) return t("Nothing to clean up");
+  return unchecked.value ? t("Could not check for merged branches") : t("Checking for merged branches…");
+});
+const cleanable = computed(() => merged.value.length + gone.value.length);
+/** A row as it is drawn: whole, so that one on its way out keeps its looks. */
+interface BranchRow {
+  name: string;
+  candidate?: GitCleanupCandidate;
+  track: string;
+  upstream?: string;
+  age: string;
+}
+const rowsOf = (group: Group): BranchRow[] =>
+  group.names.map(name => {
+    const ref = details.value.get(name);
+    return {
+      name,
+      candidate: candidates.value.get(name),
+      track: track(ref),
+      upstream: ref?.upstream ?? undefined,
+      age: age(name),
+    };
+  });
+const rowName = (row: { name: string }) => row.name;
 const remotes = computed(() => (repo.value?.remote ?? []).filter(entry => matches(entry.name)));
 const showRemotes = ref(false);
 const age = (name: string) => {
@@ -140,49 +281,135 @@ const track = (entry?: GitRef) =>
   entry ? [entry.ahead ? `↑${entry.ahead}` : "", entry.behind ? `↓${entry.behind}` : ""].filter(Boolean).join(" ") : "";
 /** Git checks a branch out in one place at a time; one a worktree holds cannot come here. */
 const heldElsewhere = (name: string) => worktrees.value.some(tree => tree.branch === name);
+/** An answer asked for before something was deleted would bring it back: only the latest counts. */
+let listRun = 0,
+  cleanRun = 0;
+function setRepo(next: Repo) {
+  listRun++;
+  repo.value = next;
+}
 async function load() {
   void loadCleanup();
+  const id = ++listRun;
   try {
-    repo.value = await request<Repo>(`${workspacePath(props.workspaceId)}/git/branches`);
+    const next = await request<Repo>(`${workspacePath(props.workspaceId)}/git/branches`);
+    if (id !== listRun) return;
+    repo.value = next;
     await nextTick();
     position();
   } catch (cause) {
-    error.value = errorMessage(cause);
+    if (id === listRun) error.value = errorMessage(cause);
   }
 }
 /** Read apart from the list, since it runs a few Git commands per branch; the list shows without it. */
 async function loadCleanup() {
+  const id = ++cleanRun;
+  checking.value = true;
   try {
-    cleanup.value = await request<GitCleanup>(`${workspacePath(props.workspaceId)}/git/branches/cleanup`);
+    const next = await request<GitCleanup>(`${workspacePath(props.workspaceId)}/git/branches/cleanup`);
+    if (id !== cleanRun) return;
+    // The rows on show stay where they are, whatever was found out about them.
+    if (!searching.value && recentShown.value.length < recent.value.length) restBelow.value = true;
+    pinned.value = new Set([...pinned.value, ...recentShown.value]);
+    cleanup.value = next;
+    unchecked.value = false;
   } catch {
-    cleanup.value = undefined;
+    // What was known stays: the server checks each branch again before it deletes one.
+    if (id === cleanRun) unchecked.value = true;
+  } finally {
+    if (id === cleanRun) checking.value = false;
   }
+}
+/** Deleted: off the clean-up list at once, without waiting for it to be worked out again. */
+function dropCandidates(deleted: ReadonlySet<string>) {
+  const late = checking.value;
+  cleanRun++;
+  checking.value = false;
+  restBelow.value = false;
+  if (cleanup.value)
+    cleanup.value = { ...cleanup.value, branches: cleanup.value.branches.filter(entry => !deleted.has(entry.name)) };
+  if (late) void loadCleanup();
+}
+/** Keeps the focus in the menu while the button that had it cannot, and Esc with it. */
+const hold = () => panel.value?.focus({ preventScroll: true });
+/** Puts the focus somewhere sensible, unless it has gone to a place of its own. */
+async function land(...selectors: string[]) {
+  await nextTick();
+  await nextTick(); // the confirmation bar hands its own back first, and the rows
+  if (!open.value) return;
+  const now = document.activeElement;
+  if (now && now !== document.body && now !== panel.value) return;
+  for (const selector of [...selectors, ".ws-clean-toggle", ".ws-row:not([data-leaving]) [data-ref]", ".ws-new"]) {
+    const target = panel.value?.querySelector<HTMLElement>(selector);
+    if (target) return target.focus();
+  }
+}
+const refSelector = (key: string, group?: string) =>
+  `${group ? `[data-group="${group}"]` : ""}[data-ref="${CSS.escape(key)}"]`;
+function askSweep() {
+  resetRow();
+  sweeping.value = merged.value;
 }
 /** Deletes every branch found on the base, and a clean worktree holding one;
  * the server checks each again and says why it left any. */
 async function sweep() {
-  if (busy.value) return;
+  const asked = sweeping.value;
+  if (busy.value || !asked?.length) return;
   busy.value = true;
   error.value = "";
-  note.value = "";
-  sweepSkipped.value = [];
+  sweepError.value = "";
+  working.value = new Set(names(asked));
+  hold();
   try {
     const outcome = await request<GitCleanupOutcome>(
       `${workspacePath(props.workspaceId)}/git/branches/cleanup`,
-      json("POST", { branches: merged.value.map(entry => entry.name) }),
+      json("POST", { branches: names(asked) }),
     );
-    repo.value = outcome.branches;
-    sweeping.value = false;
-    const removed = outcome.results.filter(result => result.removed).length;
-    sweepSkipped.value = outcome.results.filter(result => !result.removed);
-    note.value = t(removed === 1 ? "Cleaned up {count} branch" : "Cleaned up {count} branches", { count: removed });
+    const removed = new Set(outcome.results.filter(result => result.removed).map(result => result.name));
+    const kept = outcome.results.filter(result => !result.removed);
+    setRepo(outcome.branches);
+    dropCandidates(removed);
+    sweeping.value = undefined;
+    if (open.value) {
+      swept.value = { removed: removed.size, kept: kept.length };
+      problems.value = new Map(
+        kept.map(({ name, reason }) => [name, reason ? t(refusal(reason)) : t("It was not deleted.")]),
+      );
+      // What was kept is shown where it is, with why.
+      if (kept.length) unfolded.value = true;
+      else foldLater();
+    }
     emit("changed");
-    await loadCleanup();
   } catch (cause) {
-    error.value = errorMessage(cause);
+    sweepError.value = errorMessage(cause);
   } finally {
     busy.value = false;
+    working.value = new Set();
+    if (sweeping.value) void land(".ws-clean-confirm [data-cancel]");
+    else void land(kept0(), ".ws-clean-toggle");
   }
+}
+/** The first branch a clean-up left. */
+const kept0 = () => {
+  const name = problems.value.keys().next().value;
+  return name === undefined ? ".ws-clean-toggle" : refSelector(name, "merged");
+};
+/** Once all is cleaned up its line goes, after it has been read, and not from under a pointer in the menu. */
+let folding: ReturnType<typeof setTimeout> | undefined;
+const RESULT_FOR = 4000;
+function foldLater() {
+  clearTimeout(folding);
+  folding = setTimeout(() => {
+    if (!swept.value || swept.value.kept) return;
+    // Unmerged ones are still listed: the line goes back to saying so.
+    if (cleanable.value) swept.value = undefined;
+    // A touch leaves :hover behind where it was, with no pointer there.
+    else if (window.matchMedia("(hover: hover)").matches && panel.value?.matches(":hover")) foldLater();
+    else {
+      folded.value = true;
+      void land();
+    }
+  }, RESULT_FOR);
 }
 /** A background `fetch --prune` on open so branches deleted on the remote stop
  * lingering, then a reload to show it -- throttled per workspace, and silent:
@@ -207,6 +434,15 @@ async function toggle() {
   filter.value = "";
   creating.value = false;
   showAll.value = false;
+  pinned.value = new Set();
+  restBelow.value = false;
+  unfolded.value = false;
+  allMerged.value = false;
+  allGone.value = false;
+  folded.value = false;
+  swept.value = undefined;
+  problems.value = new Map();
+  said.value = "";
   await nextTick();
   position();
   // Typing narrows the list at once; on a phone it would only raise the keyboard.
@@ -226,14 +462,17 @@ function close() {
   open.value = false;
   menu.value = undefined;
   resetRow();
+  clearTimeout(folding);
   document.removeEventListener("pointerdown", outside, true);
 }
 function resetRow() {
   renaming.value = "";
   confirming.value = undefined;
   blocking.value = undefined;
-  sweeping.value = false;
-  sweepSkipped.value = [];
+  sweeping.value = undefined;
+  sweepError.value = "";
+  // "All cleaned up" stays until its line folds away; "kept 2" is old news once something else is done.
+  if (swept.value?.kept || cleanable.value) swept.value = undefined;
   note.value = "";
 }
 /** Esc steps back one level: an open question or form first, then the search, then the menu. */
@@ -251,15 +490,19 @@ function escape() {
     if (!panel.value?.contains(document.activeElement)) search.value?.focus();
   });
 }
+const rowId = (group: string, key: string) => `${group}:${key}`;
 /** Closes the open question or form and hands the focus back to its row. */
 function dismiss() {
-  const key = renaming.value || confirming.value?.key;
+  const asked = confirming.value;
+  const key = renaming.value || (asked && rowId(asked.group, asked.key));
+  const line = !!sweeping.value;
   resetRow();
   void nextTick(() => {
     const row = Array.from(panel.value?.querySelectorAll<HTMLElement>("[data-ref]") ?? []).find(
-      element => element.dataset.ref === key,
+      element => rowId(element.dataset.group ?? "", element.dataset.ref ?? "") === key,
     );
-    (row ?? search.value)?.focus();
+    const sweepButton = line ? panel.value?.querySelector<HTMLElement>(".ws-sweep") : undefined;
+    (sweepButton ?? row ?? search.value)?.focus();
   });
 }
 async function beginCreate() {
@@ -297,7 +540,7 @@ async function run(work: () => Promise<Repo | unknown>, after?: () => void) {
   error.value = "";
   try {
     const result = await work();
-    if (result && typeof result === "object" && "branches" in result) repo.value = result as Repo;
+    if (result && typeof result === "object" && "branches" in result) setRepo(result as Repo);
     else await load();
     resetRow();
     after?.();
@@ -372,18 +615,23 @@ async function integrate(kind: "merge" | "rebase", rev: string) {
     busy.value = false;
   }
 }
-function openMenu(event: MouseEvent | KeyboardEvent, kind: "branch" | "remote" | "detached", key: string) {
+function openMenu(
+  event: MouseEvent | KeyboardEvent,
+  kind: "branch" | "remote" | "detached",
+  key: string,
+  group: string,
+) {
   const row = (event.currentTarget as HTMLElement).closest(".ws-row")?.querySelector<HTMLElement>("[data-ref]");
   const at = openAt(event, row);
   if (!at) return;
   resetRow();
-  menu.value = { ...at, kind, key };
+  menu.value = { ...at, kind, key, group };
 }
 const menuItems = computed(() => {
   const target = menu.value,
     current = repo.value?.current;
   if (!target) return [];
-  const { kind, key } = target,
+  const { kind, key, group } = target,
     tree = kind === "detached" ? key : treeOf(key)?.path;
   const isCurrent = kind === "branch" && key === current;
   return menuEntries([
@@ -412,7 +660,12 @@ const menuItems = computed(() => {
         ]
       : []),
     kind === "branch" &&
-      !heldKeys.value.has(key) && { label: t("Rename…"), icon: "edit", writes: true, run: () => beginRename(key) },
+      !heldKeys.value.has(key) && {
+        label: t("Rename…"),
+        icon: "edit",
+        writes: true,
+        run: () => beginRename(key, group),
+      },
     "-",
     kind === "branch" && {
       label: t("Delete branch…"),
@@ -420,14 +673,14 @@ const menuItems = computed(() => {
       danger: true,
       writes: true,
       off: (isCurrent || !!tree) && t("A branch that is checked out cannot be deleted"),
-      run: () => (confirming.value = { kind: "delete", key, force: false }),
+      run: () => askDelete("delete", key, group),
     },
     kind === "remote" && {
       label: t("Delete from remote…"),
       icon: "trash",
       danger: true,
       writes: true,
-      run: () => (confirming.value = { kind: "remote", key, force: false }),
+      run: () => askDelete("remote", key, group),
     },
   ]);
 });
@@ -439,12 +692,22 @@ async function copy(text: string) {
     showToast(t("Could not copy to the clipboard in this browser."), { tone: "error" });
   }
 }
-function beginRename(name: string) {
-  renaming.value = name;
+function setProblem(name: string, reason?: string) {
+  const next = new Map(problems.value);
+  if (reason) next.set(name, reason);
+  else next.delete(name);
+  problems.value = next;
+}
+function askDelete(kind: "delete" | "remote", key: string, group: string) {
+  setProblem(key);
+  confirming.value = { kind, key, group, force: false };
+}
+function beginRename(name: string, group: string) {
+  renaming.value = rowId(group, name);
   renameTo.value = name;
 }
 async function rename() {
-  const from = renaming.value,
+  const from = renaming.value.slice(renaming.value.indexOf(":") + 1),
     to = renameTo.value.trim();
   if (!to || to === from) {
     dismiss();
@@ -458,41 +721,57 @@ async function rename() {
   );
 }
 /** Deleting asks first; if Git refuses because the commits are merged nowhere
- * else, that is said and the second press is the forced one. */
+ * else, that is said and the second press is the forced one. Any other refusal
+ * is written on the branch's own row. */
 async function confirm() {
   const target = confirming.value;
-  if (!target) return;
+  if (!target || busy.value) return;
+  const { key, group } = target;
   busy.value = true;
   error.value = "";
-  if (target.kind === "remote") {
-    try {
+  working.value = new Set([key]);
+  // The row the focus goes to when this one is gone.
+  const row = panel.value?.querySelector(refSelector(key, group))?.closest(".ws-row");
+  const next = [row?.nextElementSibling, row?.previousElementSibling]
+    .find(other => other?.matches(".ws-row"))
+    ?.querySelector<HTMLElement>("[data-ref]");
+  const nextRow = next ? refSelector(next.dataset.ref!, next.dataset.group) : ".ws-clean-toggle";
+  hold();
+  let after = nextRow;
+  try {
+    if (target.kind === "remote") {
       await request(
         `${workspacePath(props.workspaceId)}/git/push`,
-        json("POST", { remote: remoteOf(target.key), branch: localFor(target.key), delete: true }),
+        json("POST", { remote: remoteOf(key), branch: localFor(key), delete: true }),
       );
-      resetRow();
-      await load();
-      emit("changed");
-    } catch (cause) {
-      error.value = errorMessage(cause);
-    } finally {
-      busy.value = false;
+      if (repo.value) setRepo({ ...repo.value, remote: (repo.value.remote ?? []).filter(entry => entry.name !== key) });
+      void load();
+    } else {
+      setRepo(
+        await request<Repo>(
+          `${workspacePath(props.workspaceId)}/git/branches/delete`,
+          json("POST", { branch: key, force: target.force }),
+        ),
+      );
+      dropCandidates(new Set([key]));
     }
-    return;
-  }
-  try {
-    repo.value = await request<Repo>(
-      `${workspacePath(props.workspaceId)}/git/branches/delete`,
-      json("POST", { branch: target.key, force: target.force }),
-    );
     resetRow();
+    said.value = t("Deleted {name}", { name: key });
     emit("changed");
   } catch (cause) {
     const reason = errorMessage(cause);
-    if (!target.force && /not fully merged/i.test(reason)) confirming.value = { ...target, force: true };
-    else error.value = reason;
+    after = refSelector(key, group);
+    if (target.kind === "delete" && !target.force && /not fully merged/i.test(reason)) {
+      confirming.value = { ...target, force: true };
+      after = ".ws-row .ws-confirm [data-cancel]";
+    } else {
+      confirming.value = undefined;
+      setProblem(key, t("Not deleted: {reason}", { reason }));
+    }
   } finally {
     busy.value = false;
+    working.value = new Set();
+    void land(after);
   }
 }
 onBeforeUnmount(close);
@@ -519,6 +798,7 @@ onBeforeUnmount(close);
       class="ws-branch-panel"
       :style="place"
       role="dialog"
+      tabindex="-1"
       :aria-label="t('Switch the workspace branch')"
       @keydown.esc.stop="isComposingKey($event) || escape()"
     >
@@ -539,14 +819,8 @@ onBeforeUnmount(close);
           autocomplete="off"
       /></label>
       <p v-if="error" class="ws-branch-error" role="alert">{{ error }}</p>
-      <div v-else-if="note" class="ws-branch-ok" role="status">
-        {{ note }}
-        <ul v-if="sweepSkipped.length">
-          <li v-for="skip in sweepSkipped" :key="skip.name">
-            <b>{{ skip.name }}</b> · {{ t(refusal(skip.reason ?? "")) }}
-          </li>
-        </ul>
-      </div>
+      <div v-else-if="note" class="ws-branch-ok" role="status">{{ note }}</div>
+      <p class="ws-said" role="status">{{ said }}</p>
       <div v-if="blocking" v-confirm-bar class="ws-confirm ws-blocking" role="alertdialog">
         <p>
           {{ t("Switching to {branch} changes the files under these running sessions:", { branch: blocking.branch }) }}
@@ -571,37 +845,61 @@ onBeforeUnmount(close);
       </div>
       <Skeleton v-if="!repo && !error" kind="rows" :count="4" />
       <template v-else-if="repo">
-        <template v-for="group in groups" :key="group.key">
-          <div v-if="group.key === 'clean'" class="ws-group-head">
-            <span :title="cleanup?.base ? t('Their work is already on {branch}', { branch: cleanup.base }) : undefined"
-              >{{ t("Can be cleaned up") }} · {{ cleanable.length }}</span
-            >
-            <button
-              v-if="merged.length"
-              type="button"
-              class="ws-btn quiet ws-sweep"
-              :disabled="busy"
-              @click="
-                resetRow();
-                sweeping = true;
-              "
-            >
-              {{ t("Clean up merged") }}
-            </button>
-          </div>
-          <div v-else-if="group.key === 'recent'" class="ws-group-head">
-            <span>{{ t("Recent") }}</span>
-          </div>
-          <div v-if="group.key === 'clean' && sweeping" v-confirm-bar class="ws-confirm" role="alertdialog">
+        <template v-for="group in [...groups, ...cleanGroups]" :key="group.key">
+          <!-- Its place is kept from the first moment, whatever it turns out to say. -->
+          <LeavingRows
+            v-if="group.key === 'merged'"
+            :rows="folded ? [] : ['line']"
+            :row-key="line => line"
+            :busy="['line']"
+            v-slot="{ leaving }"
+          >
+            <div v-leaving="leaving" class="ws-clean">
+              <button
+                type="button"
+                class="ws-section-toggle ws-clean-toggle"
+                :aria-expanded="cleanable ? unfolded : undefined"
+                :aria-disabled="!cleanable || undefined"
+                :title="cleanup?.base ? t('Their work is already on {branch}', { branch: cleanup.base }) : undefined"
+                @click="cleanable && (unfolded = !unfolded)"
+              >
+                <Spinner v-if="checking && !cleanup" :size="14" />
+                <Icon v-else-if="cleanable" name="chevron" :size="14" :class="{ open: unfolded }" />
+                <Icon v-else name="check" :size="14" />
+                <span role="status" :class="{ 'ws-clean-kept': swept?.kept, 'ws-clean-done': swept && !swept.kept }">{{
+                  cleanLine
+                }}</span>
+                <small v-if="merged.length && gone.length && !swept">{{
+                  t("{count} not merged", { count: gone.length })
+                }}</small>
+              </button>
+              <button
+                v-if="merged.length"
+                type="button"
+                class="ws-btn quiet ws-sweep"
+                :aria-label="t('Clean up merged')"
+                :disabled="busy || !!sweeping"
+                @click="askSweep"
+              >
+                {{ t("Clean up") }}
+              </button>
+            </div>
+          </LeavingRows>
+          <div
+            v-if="group.key === 'merged' && sweeping"
+            v-confirm-bar
+            class="ws-confirm ws-clean-confirm reveal"
+            role="alertdialog"
+          >
             <p>
               {{
                 t(
-                  merged.length === 1
+                  sweeping.length === 1
                     ? "Delete {count} branch whose work is already on {base}?"
                     : "Delete {count} branches whose work is already on {base}?",
-                  { count: merged.length, base: cleanup?.base ?? "" },
+                  { count: sweeping.length, base: cleanup?.base ?? "" },
                 )
-              }}<template v-if="merged.some(entry => entry.worktree)">
+              }}<template v-if="sweeping.some(entry => entry.worktree)">
                 {{
                   t(
                     "A worktree holding one goes too, unless a session runs there or it holds uncommitted changes or files Git ignores, such as .env.",
@@ -609,118 +907,145 @@ onBeforeUnmount(close);
                 }}</template
               >
             </p>
+            <ul class="ws-clean-names" tabindex="0" :aria-label="t('Branches to delete')">
+              <li v-for="entry in sweeping" :key="entry.name" :title="entry.worktree ?? entry.name">
+                <span>{{ entry.name }}</span><small v-if="entry.worktree">{{ t("with its worktree") }}</small>
+              </li>
+            </ul>
+            <p v-if="sweepError" role="alert">{{ sweepError }}</p>
             <div>
-              <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="sweeping = false">
-                {{ t("Cancel") }}</button><button
-                type="button"
+              <span v-if="sweepRunning" class="ws-clean-running" role="status">{{
+                t("Cleaning up {count}…", { count: sweeping.length })
+              }}</span>
+              <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
+                {{ t("Cancel") }}</button><ActionButton
                 class="ws-btn danger solid"
-                :disabled="busy"
+                :busy="busy"
+                :busy-label="t('Cleaning up…')"
                 @click="sweep"
               >
                 {{ t("Clean up") }}
-              </button>
+              </ActionButton>
             </div>
           </div>
-          <div
-            v-for="name in group.names"
-            :key="name"
-            :class="['ws-row', { current: name === repo.current, 'has-menu': menu?.key === name }]"
-            @contextmenu="openMenu($event, 'branch', name)"
-          >
-            <form v-if="renaming === name" class="ws-rename" @submit.prevent="rename">
-              <input
-                v-model="renameTo"
-                :aria-label="t('New name for {branch}', { branch: name })"
-                maxlength="200"
-                spellcheck="false"
-                autocomplete="off"
-                @vue:mounted="
-                  ({ el }: { el: HTMLInputElement }) => {
-                    el.focus();
-                    el.select();
-                  }
-                "
-              /><button type="submit" class="ws-btn primary" :disabled="busy">{{ t("Rename") }}</button
-              ><button type="button" class="ws-btn quiet" @click="dismiss">{{ t("Cancel") }}</button>
-            </form>
-            <template v-else>
-              <button
-                type="button"
-                class="ws-row-main"
-                :data-ref="name"
-                :aria-current="name === repo.current || undefined"
-                :title="
-                  treeOf(name)
-                    ? `${name} · ${t('Checked out in another worktree')}`
-                    : name === repo.current
-                      ? `${name} · ${t('Current')}`
-                      : t('Switch this checkout to {branch}', { branch: name })
-                "
-                @click="treeOf(name) ? openWorktrees(name) : switchTo(name)"
-                @keydown="isMenuKey($event) && openMenu($event, 'branch', name)"
-              >
-                <Icon :name="name === repo.current ? 'check' : 'branch'" :size="14" /><span>{{ name }}</span>
-                <small
-                  v-if="candidates.get(name)"
-                  :class="['ws-reason', candidates.get(name)!.reason]"
-                  :title="t(REASONS[candidates.get(name)!.reason][1], { base: cleanup?.base ?? '' })"
-                  >{{ t(REASONS[candidates.get(name)!.reason][0]) }}</small
-                >
-                <small v-else class="ws-meta"
-                  ><b v-if="track(details.get(name))" class="ws-track" :title="details.get(name)?.upstream">{{
-                    track(details.get(name))
-                  }}</b
-                  >{{ age(name) }}</small
-                >
-              </button>
-              <button
-                type="button"
-                class="ws-more"
-                :aria-label="t('More actions for {name}', { name })"
-                :title="t('More actions')"
-                aria-haspopup="menu"
-                :aria-expanded="menu?.key === name"
-                @click="openMenu($event, 'branch', name)"
-              >
-                <Icon name="more" :size="16" />
-              </button>
-            </template>
-            <div
-              v-if="confirming?.kind === 'delete' && confirming.key === name"
-              :key="String(confirming.force)"
-              v-confirm-bar
-              class="ws-confirm"
-              role="alertdialog"
+          <div v-if="group.title && group.names.length" class="ws-group-head">
+            <span
+              >{{ group.title }}<template v-if="group.key !== 'recent'"> · {{ group.more }}</template></span
             >
-              <p>
-                {{
-                  confirming.force
-                    ? t("{branch} has commits not merged anywhere else. Deleting it anyway loses them.", {
-                        branch: name,
-                      })
-                    : t("Delete branch {branch}?", { branch: name })
-                }}
-              </p>
-              <div>
-                <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
-                  {{ t("Cancel") }}</button><button
-                  type="button"
-                  class="ws-btn danger solid"
-                  :disabled="busy"
-                  @click="confirm"
-                >
-                  {{ t(confirming.force ? "Delete anyway" : "Delete") }}
-                </button>
-              </div>
-            </div>
+            <span v-if="group.note">{{ group.note }}</span>
           </div>
+          <LeavingRows :rows="rowsOf(group)" :row-key="rowName" :busy="working" v-slot="{ row, leaving }">
+            <div
+              v-leaving="leaving"
+              :class="[
+                'ws-row',
+                {
+                  current: row.name === repo.current,
+                  'has-menu': menu?.key === row.name && menu.group === group.key,
+                  working: leaving || working.has(row.name),
+                },
+              ]"
+              :aria-busy="working.has(row.name) || undefined"
+              @contextmenu="openMenu($event, 'branch', row.name, group.key)"
+            >
+              <form v-if="renaming === rowId(group.key, row.name)" class="ws-rename" @submit.prevent="rename">
+                <input
+                  v-model="renameTo"
+                  :aria-label="t('New name for {branch}', { branch: row.name })"
+                  maxlength="200"
+                  spellcheck="false"
+                  autocomplete="off"
+                  @vue:mounted="
+                    ({ el }: { el: HTMLInputElement }) => {
+                      el.focus();
+                      el.select();
+                    }
+                  "
+                /><button type="submit" class="ws-btn primary" :disabled="busy">{{ t("Rename") }}</button
+                ><button type="button" class="ws-btn quiet" @click="dismiss">{{ t("Cancel") }}</button>
+              </form>
+              <template v-else>
+                <button
+                  type="button"
+                  class="ws-row-main"
+                  :data-ref="row.name"
+                  :data-group="group.key"
+                  :aria-current="row.name === repo.current || undefined"
+                  :title="
+                    treeOf(row.name)
+                      ? `${row.name} · ${t('Checked out in another worktree')}`
+                      : row.name === repo.current
+                        ? `${row.name} · ${t('Current')}`
+                        : t('Switch this checkout to {branch}', { branch: row.name })
+                  "
+                  @click="treeOf(row.name) ? openWorktrees(row.name) : switchTo(row.name)"
+                  @keydown="isMenuKey($event) && openMenu($event, 'branch', row.name, group.key)"
+                >
+                  <Icon :name="row.name === repo.current ? 'check' : 'branch'" :size="14" /><span>{{ row.name }}</span>
+                  <small v-if="leaving || working.has(row.name)" class="ws-working"
+                    ><Spinner :size="11" />{{ t("Deleting…") }}</small
+                  >
+                  <small
+                    v-else-if="row.candidate"
+                    :class="['ws-reason', row.candidate.reason]"
+                    :title="t(REASONS[row.candidate.reason][1], { base: cleanup?.base ?? '' })"
+                    >{{ t(REASONS[row.candidate.reason][0]) }}</small
+                  >
+                  <small v-else class="ws-meta"
+                    ><b v-if="row.track" class="ws-track" :title="row.upstream">{{ row.track }}</b
+                    >{{ row.age }}</small
+                  >
+                </button>
+                <button
+                  type="button"
+                  class="ws-more"
+                  :aria-label="t('More actions for {name}', { name: row.name })"
+                  :title="t('More actions')"
+                  aria-haspopup="menu"
+                  :aria-expanded="menu?.key === row.name && menu.group === group.key"
+                  @click="openMenu($event, 'branch', row.name, group.key)"
+                >
+                  <Icon name="more" :size="16" />
+                </button>
+              </template>
+              <div
+                v-if="confirming?.kind === 'delete' && confirming.key === row.name && confirming.group === group.key"
+                :key="String(confirming.force)"
+                v-confirm-bar
+                class="ws-confirm"
+                role="alertdialog"
+              >
+                <p>
+                  {{
+                    confirming.force
+                      ? t("{branch} has commits not merged anywhere else. Deleting it anyway loses them.", {
+                          branch: row.name,
+                        })
+                      : t("Delete branch {branch}?", { branch: row.name })
+                  }}
+                </p>
+                <div>
+                  <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
+                    {{ t("Cancel") }}</button><ActionButton
+                    class="ws-btn danger solid"
+                    :busy="busy"
+                    :busy-label="t('Deleting…')"
+                    @click="confirm"
+                  >
+                    {{ t(confirming.force ? "Delete anyway" : "Delete") }}
+                  </ActionButton>
+                </div>
+              </div>
+              <p v-if="problems.get(row.name) && !leaving" class="ws-problem">{{ problems.get(row.name) }}</p>
+            </div>
+          </LeavingRows>
           <button
-            v-if="group.key === 'recent' && recentShown.length < recent.length"
+            v-if="group.names.length && group.more && group.names.length < group.more"
             type="button"
             class="ws-section-toggle ws-show-all"
-            @click="showAll = true"
+            @click="group.showAll?.()"
           >
-            {{ t("Show all {count}", { count: recent.length }) }}
+            {{ t("Show all {count}", { count: group.more }) }}
           </button>
         </template>
         <template v-if="held.length">
@@ -731,14 +1056,16 @@ onBeforeUnmount(close);
             v-for="tree in held"
             :key="tree.path"
             :class="['ws-row', { 'has-menu': menu?.key === (tree.branch || tree.path) }]"
-            @contextmenu="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)"
+            @contextmenu="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path, 'held')"
           >
             <button
               type="button"
               class="ws-row-main"
               :data-ref="tree.branch || tree.path"
+              data-group="held"
               @keydown="
-                isMenuKey($event) && openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)
+                isMenuKey($event) &&
+                openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path, 'held')
               "
               :title="`${tree.branch || t('Detached HEAD')} · ${tree.path}`"
               @click="openWorktrees(tree.branch || tree.path)"
@@ -752,7 +1079,7 @@ onBeforeUnmount(close);
               :aria-label="t('More actions for {name}', { name: tree.branch || tree.path })"
               :title="t('More actions')"
               aria-haspopup="menu"
-              @click="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path)"
+              @click="openMenu($event, tree.branch ? 'branch' : 'detached', tree.branch || tree.path, 'held')"
             >
               <Icon name="more" :size="16" />
             </button>
@@ -771,62 +1098,71 @@ onBeforeUnmount(close);
             <small>{{ repo.remote.length }}</small>
           </button>
           <template v-if="showRemotes || filter.trim()">
-            <div
-              v-for="entry in remotes"
-              :key="entry.name"
-              :class="['ws-row', { 'has-menu': menu?.key === entry.name }]"
-              @contextmenu="openMenu($event, 'remote', entry.name)"
-            >
-              <button
-                type="button"
-                class="ws-row-main"
-                :data-ref="entry.name"
-                :disabled="busy"
-                :title="t('Check out {branch} as a local branch that tracks it', { branch: entry.name })"
-                @click="checkoutRemote(entry.name)"
-                @keydown="isMenuKey($event) && openMenu($event, 'remote', entry.name)"
+            <LeavingRows :rows="remotes" :row-key="rowName" :busy="working" v-slot="{ row: entry, leaving }"
+              ><div
+                v-leaving="leaving"
+                :class="[
+                  'ws-row',
+                  { 'has-menu': menu?.key === entry.name, working: leaving || working.has(entry.name) },
+                ]"
+                :aria-busy="working.has(entry.name) || undefined"
+                @contextmenu="openMenu($event, 'remote', entry.name, 'remote')"
               >
-                <Icon name="globe" :size="14" /><span>{{ entry.name }}</span
-                ><small v-if="repo.branches.includes(localFor(entry.name))">{{ t("Local") }}</small>
-              </button>
-              <button
-                type="button"
-                class="ws-more"
-                :aria-label="t('More actions for {name}', { name: entry.name })"
-                :title="t('More actions')"
-                aria-haspopup="menu"
-                :aria-expanded="menu?.key === entry.name"
-                @click="openMenu($event, 'remote', entry.name)"
-              >
-                <Icon name="more" :size="16" />
-              </button>
-              <div
-                v-if="confirming?.kind === 'remote' && confirming.key === entry.name"
-                v-confirm-bar
-                class="ws-confirm"
-                role="alertdialog"
-              >
-                <p>
-                  {{
-                    t("Delete {branch} on {remote}? Everyone sharing the remote loses it.", {
-                      branch: localFor(entry.name),
-                      remote: remoteOf(entry.name),
-                    })
-                  }}
-                </p>
-                <div>
-                  <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
-                    {{ t("Cancel") }}</button><button
-                    type="button"
-                    class="ws-btn danger solid"
-                    :disabled="busy"
-                    @click="confirm"
-                  >
-                    {{ t("Delete") }}
-                  </button>
+                <button
+                  type="button"
+                  class="ws-row-main"
+                  :data-ref="entry.name"
+                  data-group="remote"
+                  :disabled="busy"
+                  :title="t('Check out {branch} as a local branch that tracks it', { branch: entry.name })"
+                  @click="checkoutRemote(entry.name)"
+                  @keydown="isMenuKey($event) && openMenu($event, 'remote', entry.name, 'remote')"
+                >
+                  <Icon name="globe" :size="14" /><span>{{ entry.name }}</span
+                  ><small v-if="leaving || working.has(entry.name)" class="ws-working"
+                    ><Spinner :size="11" />{{ t("Deleting…") }}</small
+                  ><small v-else-if="repo.branches.includes(localFor(entry.name))">{{ t("Local") }}</small>
+                </button>
+                <button
+                  type="button"
+                  class="ws-more"
+                  :aria-label="t('More actions for {name}', { name: entry.name })"
+                  :title="t('More actions')"
+                  aria-haspopup="menu"
+                  :aria-expanded="menu?.key === entry.name"
+                  @click="openMenu($event, 'remote', entry.name, 'remote')"
+                >
+                  <Icon name="more" :size="16" />
+                </button>
+                <div
+                  v-if="confirming?.kind === 'remote' && confirming.key === entry.name"
+                  v-confirm-bar
+                  class="ws-confirm"
+                  role="alertdialog"
+                >
+                  <p>
+                    {{
+                      t("Delete {branch} on {remote}? Everyone sharing the remote loses it.", {
+                        branch: localFor(entry.name),
+                        remote: remoteOf(entry.name),
+                      })
+                    }}
+                  </p>
+                  <div>
+                    <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
+                      {{ t("Cancel") }}</button><ActionButton
+                      class="ws-btn danger solid"
+                      :busy="busy"
+                      :busy-label="t('Deleting…')"
+                      @click="confirm"
+                    >
+                      {{ t("Delete") }}
+                    </ActionButton>
+                  </div>
                 </div>
-              </div>
-            </div>
+                <p v-if="problems.get(entry.name) && !leaving" class="ws-problem">{{ problems.get(entry.name) }}</p>
+              </div></LeavingRows
+            >
           </template>
         </section>
         <footer class="ws-foot">
@@ -911,6 +1247,9 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
   position: fixed;
   z-index: 1200;
   overflow-y: auto;
+  /* Clear of the search box and the foot, which stay put over the list. */
+  scroll-padding-block: 40px 96px;
+  outline: none;
   padding: 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -990,10 +1329,86 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
   font-size: var(--text-xs);
   color: var(--muted);
 }
-.ws-sweep {
-  color: var(--accent-ink);
+/* The clean-up line: always one row high, so that what it says can come late. */
+.ws-clean {
+  --row-height: 34px;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-top: 8px;
+}
+.ws-clean-toggle {
+  flex: 1;
+  min-width: 0;
+}
+.ws-clean-toggle > span:not(.spinner) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-clean-toggle > small {
+  flex: none;
+}
+.ws-clean-toggle[aria-disabled] {
+  color: var(--muted);
+  cursor: default;
+}
+.ws-clean-toggle[aria-disabled]:hover {
+  background: none;
+}
+.ws-clean-toggle .ws-clean-done {
+  color: var(--ok-ink);
+}
+.ws-clean-toggle .ws-clean-kept {
+  color: var(--warn-ink);
+}
+.ws-clean-names {
+  max-height: 132px;
+  margin: 0 0 8px;
+  padding: 4px 8px;
+  overflow-y: auto;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  list-style: none;
+  font-size: var(--text-xs);
+  line-height: 20px;
+  color: var(--ink);
+}
+.ws-clean-names:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.ws-clean-names li {
+  display: flex;
+  gap: 8px;
+}
+.ws-clean-names span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-clean-names small {
+  flex: none;
+  font-size: inherit;
+  color: var(--muted);
+}
+.ws-confirm .ws-clean-running {
+  flex: 1;
+  align-self: center;
+  font-size: var(--text-xs);
+  color: var(--danger-ink);
+}
+.ws-said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 .ws-row {
+  --row-height: 34px;
   -webkit-user-select: none;
   user-select: none;
   display: flex;
@@ -1047,6 +1462,24 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
 .ws-section-toggle:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
+}
+.ws-row.working .ws-row-main > span:not(.spinner) {
+  opacity: 0.55;
+}
+.ws-row-main .ws-working {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+/* Why this one is still here. */
+.ws-problem {
+  flex-basis: 100%;
+  min-width: 0;
+  margin: 0 8px 6px 30px;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--danger-ink);
+  overflow-wrap: anywhere;
 }
 .ws-row-main small {
   flex: none;
@@ -1277,6 +1710,10 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
   .ws-rename input,
   .ws-btn {
     height: 40px;
+  }
+  .ws-row,
+  .ws-clean {
+    --row-height: 44px;
   }
 }
 </style>

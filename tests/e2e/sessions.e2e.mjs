@@ -169,6 +169,12 @@ test('F2 on a pane renames its session through the dialog', async () => {
   assert.deepEqual(browser.errors, []);
 });
 
+/** The All sessions page, as Ctrl+B Shift+S opens it. */
+async function allSessions(page) {
+  await prefix(page, 'Shift+S');
+  await page.waitForURL(/\/sessions/);
+}
+
 test('archive from the row, undo, archive from the menu, then restore and delete from All sessions', async () => {
   const { sessions: [session] } = await seed(browser.api, gateway, ['codex']);
   await browser.api(`/sessions/${session.id}`, { title: '归档测试' }, 'PATCH');
@@ -186,8 +192,7 @@ test('archive from the row, undo, archive from the menu, then restore and delete
   await until(async () => !!(await onServer(session.id)).archived_at, 5000, 'archived from the menu');
   await row.waitFor({ state: 'detached' });
 
-  await page.locator('.workspace-global-nav .nav-item').nth(1).click();
-  await page.waitForURL(/\/sessions/);
+  await allSessions(page);
   const entry = page.locator('.sessions-row:not(.head)', { hasText: '归档测试' });
   assert.equal(await entry.count(), 0, 'current sessions leave out an archived one');
   await page.locator('.sessions-segments button', { hasText: '已归档会话' }).click();
@@ -219,13 +224,13 @@ test('deleting an archived session closes the pane that showed it', async () => 
   await rowButton(page, session.id, '.session-archive-quick');
   await row.waitFor({ state: 'detached' });
   assert.equal(await page.locator('[data-pane-id="doomed"]').count(), 1, 'archiving leaves the pane open');
-  await page.locator('.workspace-global-nav .nav-item').nth(1).click();
+  await allSessions(page);
   await page.locator('.sessions-segments button', { hasText: '已归档会话' }).click();
   await page.locator('.sessions-row:not(.head)', { hasText: '要删除的终端' }).locator('input[type=checkbox]').click();
   await page.locator('.sessions-bulk .small-button.danger').click();
   await page.locator('.sessions-bulk .small-button.danger', { hasText: '永久删除' }).click();
   await until(async () => !(await onServer(session.id)), 5000, 'deleted');
-  await page.locator('.workspace-global-nav .nav-item').first().click();
+  await page.goBack();
   await page.locator('[data-pane-tab-id="doomed"]').waitFor({ state: 'detached' });
   assert.deepEqual(browser.errors, []);
 });
@@ -328,7 +333,7 @@ test('many sessions: the list shows them all and the page archives a filtered se
   for (const session of many) await sidebarRow(page, session.id).waitFor({ state: 'attached' });
   const overflow = await page.locator('.workspace-groups').evaluate(element => element.scrollWidth - element.clientWidth);
   assert.equal(overflow, 0, 'a long title does not widen the sidebar');
-  await page.locator('.workspace-global-nav .nav-item').nth(1).click();
+  await allSessions(page);
   await page.locator('input[type=search]').fill('批量');
   await until(async () => (await page.locator('.sessions-row:not(.head)').count()) === 40, 5000, '40 rows');
   await page.locator('.sessions-row.head input[type=checkbox]').check();
@@ -336,8 +341,9 @@ test('many sessions: the list shows them all and the page archives a filtered se
   await page.locator('.sessions-bulk .small-button', { hasText: '归档' }).click();
   await until(async () => (await listed()).filter(session => many.some(item => item.id === session.id)).every(session => session.archived_at), 15000, 'all archived');
   await page.locator('.sessions-empty').waitFor();
-  await page.locator('.workspace-global-nav .nav-item').first().click();
-  assert.equal(await sidebarRow(page, many[0].id).count(), 0);
+  await page.goBack();
+  // It may still be fading out of the sidebar.
+  await sidebarRow(page, many[0].id).waitFor({ state: 'detached', timeout: 2000 });
   assert.deepEqual(browser.errors, []);
 });
 

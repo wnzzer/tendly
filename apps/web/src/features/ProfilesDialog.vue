@@ -38,7 +38,9 @@ import { endpointPaused, unusableReason } from "./profile-preferences";
 import ModalDialog from "./ModalDialog.vue";
 import { vConfirmBar } from "./confirm-bar";
 import { isComposingKey } from "./ime";
+import { vLeaving } from "./leaving-rows";
 import ActionButton from "./ActionButton.vue";
+import LeavingRows from "./LeavingRows.vue";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import ModelPicker from "./ModelPicker.vue";
@@ -910,6 +912,11 @@ const saveStatus = computed(() => {
   if (saveState.value === "saved") return { tone: "ok", text: t("Saved") };
   return { tone: "idle", text: t("Changes save automatically") };
 });
+/** The one being deleted, and those deleted that the list from the server may still hold. */
+const deleting = ref<string>(),
+  deleted = ref<ReadonlySet<string>>(new Set());
+const listed = computed(() => props.profiles.filter(profile => !deleted.value.has(profile.id)));
+const profileId = (profile: EndpointProfile) => profile.id;
 async function remove() {
   if (!deleteId.value || busy.value) return;
   const id = deleteId.value,
@@ -917,12 +924,14 @@ async function remove() {
   busy.value = true;
   error.value = "";
   const reference = deletingProfile.value?.secret_ref;
+  deleting.value = id;
   try {
     await request("/endpoint-profiles/" + encodeURIComponent(id), json("DELETE"));
     await releaseSecret(
       reference,
       props.profiles.filter(p => p.id !== id).map(p => p.secret_ref),
     );
+    deleted.value = new Set([...deleted.value, id]);
     deleteId.value = undefined;
     if (editing.value === id) {
       formVisible.value = false;
@@ -940,6 +949,7 @@ async function remove() {
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
+    deleting.value = undefined;
     busy.value = false;
   }
 }
@@ -997,14 +1007,14 @@ const menuItems = (p: EndpointProfile): MaybeEntry[] => [
 ];
 const renamingId = ref<string>(),
   renameText = ref("");
-const renameInput = ref<HTMLInputElement[]>();
+const renameInput = ref<HTMLInputElement>();
 const removable = (p: EndpointProfile) => !p.native_config?.source_id.startsWith("account:");
 function startRename(p: EndpointProfile) {
   renamingId.value = p.id;
   renameText.value = p.name;
   void nextTick(() => {
-    renameInput.value?.[0]?.focus();
-    renameInput.value?.[0]?.select();
+    renameInput.value?.focus();
+    renameInput.value?.select();
   });
 }
 async function commitRename() {
@@ -1087,7 +1097,12 @@ onBeforeUnmount(() => {
           <button class="secondary-button" :disabled="busy" @click="startNew">
             <Icon name="plus" :size="14" />{{ t("New profile") }}
           </button>
-          <template v-for="p in profiles" :key="p.id">
+          <LeavingRows
+            :rows="listed"
+            :row-key="profileId"
+            :busy="deleting ? [deleting] : []"
+            v-slot="{ row: p, leaving }"
+          >
             <div v-if="renamingId === p.id" class="profile-card selected profile-renaming">
               <span :class="['provider-mark', p.provider]"><ProviderIcon :provider="p.provider" /></span>
               <input
@@ -1100,7 +1115,12 @@ onBeforeUnmount(() => {
                 @blur="commitRename"
               />
             </div>
-            <div v-else :class="['profile-card-row', { paused: isPaused(p) }]" data-menu-row>
+            <div
+              v-else
+              v-leaving="leaving"
+              :class="['profile-card-row', { paused: isPaused(p), working: leaving || deleting === p.id }]"
+              data-menu-row
+            >
               <button
                 :class="['profile-card', { selected: editing === p.id && formVisible }]"
                 :disabled="busy"
@@ -1134,7 +1154,7 @@ onBeforeUnmount(() => {
                 :busy="busy"
               />
             </div>
-          </template>
+          </LeavingRows>
           <p v-if="!profiles.length" class="small-empty">
             {{ t("No profiles yet. A session needs one: link a host sign-in or add an endpoint.") }}
           </p>
@@ -1165,14 +1185,14 @@ onBeforeUnmount(() => {
                   :disabled="busy"
                   @click="deleteId = undefined"
                 >
-                  {{ t("Keep profile") }}</button><button
-                  type="button"
+                  {{ t("Keep profile") }}</button><ActionButton
                   class="primary-button danger"
-                  :disabled="busy"
+                  :busy="busy"
+                  :busy-label="t('Deleting…')"
                   @click="remove"
                 >
                   {{ t("Confirm delete") }}
-                </button>
+                </ActionButton>
               </div>
             </div>
           </div>
@@ -1257,14 +1277,14 @@ onBeforeUnmount(() => {
                     :disabled="busy"
                     @click="deleteId = undefined"
                   >
-                    {{ t("Keep profile") }}</button><button
-                    type="button"
+                    {{ t("Keep profile") }}</button><ActionButton
                     class="primary-button danger"
-                    :disabled="busy"
+                    :busy="busy"
+                    :busy-label="t('Deleting…')"
                     @click="remove"
                   >
                     {{ t("Confirm delete") }}
-                  </button>
+                  </ActionButton>
                 </div>
               </div>
             </template>
@@ -1883,6 +1903,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.profile-card-row.working {
+  opacity: 0.55;
 }
 .profile-card-row .profile-card {
   flex: 1;

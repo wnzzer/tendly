@@ -34,9 +34,11 @@ import {
   type CleanupResult,
   type TreeRow,
 } from "./worktree-cleanup";
+import { vLeaving } from "./leaving-rows";
 import ActionButton from "./ActionButton.vue";
 import GitMenu from "./GitMenu.vue";
 import Icon from "./Icon.vue";
+import LeavingRows from "./LeavingRows.vue";
 import ModalDialog from "./ModalDialog.vue";
 import ProgressBar from "./ProgressBar.vue";
 import Skeleton from "./Skeleton.vue";
@@ -167,6 +169,10 @@ const automatic = (tree: TreeRow) =>
       : t("Cleaned up by itself after {date}", { date: new Date(tree.autoAt).toLocaleDateString() });
 /** What is being done to a worktree right now, by its path: its row says so in place of its size. */
 const working = ref(new Map<string, string>());
+/** What a clean-up under way has come to so far, by path: said in its dialog, and which rows then leave the list. */
+const settled = ref(new Map<string, string>());
+const treePath = (tree: TreeRow) => tree.path;
+const worked = computed(() => [...working.value.keys(), ...settled.value.keys()]);
 /** Why this one cannot be deleted from here, if it cannot. */
 function blocked(tree: TreeRow): string {
   if (working.value.has(tree.path)) return t("Another Git action is still running.");
@@ -186,7 +192,8 @@ const active = ref<string>();
 const current = computed(() =>
   shown.value.some(tree => tree.path === active.value) ? active.value : shown.value[0]?.path,
 );
-const rowElements = () => Array.from(list.value?.querySelectorAll<HTMLElement>(".git-tree-row") ?? []);
+const rowElements = () =>
+  Array.from(list.value?.querySelectorAll<HTMLElement>(".git-tree-row:not([data-leaving])") ?? []);
 /** After a row went away under the focus: the one now in its place, else the search. */
 async function refocus(index: number) {
   await nextTick();
@@ -403,6 +410,7 @@ const cleaning = ref(false),
   picked = ref(new Set<string>()),
   /** What the last clean-up left alone although it was asked to. */
   left = ref<{ path: string; name: string; reason: string }[]>([]);
+const leftOf = computed(() => new Map(left.value.map(entry => [entry.path, entry.reason])));
 /** How far a clean-up of several has come; `stop` ends it after the one it is on. */
 const progress = ref<{ done: number; total: number; stop: boolean }>();
 const pickedGain = computed(() => freeable(chosen.value));
@@ -440,6 +448,7 @@ async function clearOutput(tree: TreeRow) {
 async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
   if (git.busy.value || !jobs.length) return;
   left.value = [];
+  settled.value.clear();
   const names = new Map(rows.value.map(tree => [tree.path, name(tree)])),
     ignored = new Map(rows.value.map(tree => [tree.path, tree.ignored]));
   const url = `${base.value}/worktrees/cleanup`;
@@ -456,6 +465,11 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
         const answer = await request<{ results: CleanupResult[] }>(url, json("POST", { paths: [path], mode }));
         results.push(...answer.results.map(result => ({ ...result, mode })));
         answered++;
+        for (const result of answer.results)
+          settled.value.set(
+            result.path,
+            result.outcome === "skipped" ? t("Left alone") : result.outcome === "removed" ? t("Deleted") : t("Cleared"),
+          );
       } catch (cause) {
         // The rest is not tried: the server may be gone, and this one's outcome is not known.
         failed++;
@@ -470,6 +484,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
     dropped(new Set(results.filter(result => result.outcome === "removed").map(result => result.path)));
     if (failed) throw failure;
   });
+  settled.value.clear();
   progress.value = undefined;
   cleaning.value = false;
   // Some may be done although a later one failed: what happened is said either way.
@@ -559,97 +574,100 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
       </button>
     </div>
     <div ref="list" class="git-tree-list" role="list" :aria-label="t('Worktrees')">
-      <div
-        v-for="tree in shown"
-        :key="tree.path"
-        role="listitem"
-        :class="['git-tree-row', 'git-row', { 'has-menu': menu?.tree.path === tree.path }]"
-        :tabindex="current === tree.path ? 0 : -1"
-        :aria-label="name(tree)"
-        :aria-busy="working.has(tree.path) || undefined"
-        @focusin="active = tree.path"
-        @keydown="rowKey($event, tree)"
-        @contextmenu="openMenu($event, tree)"
-      >
-        <Icon name="branch" :size="16" class="git-tree-icon" />
-        <div class="git-tree-main">
-          <div class="git-tree-title">
-            <strong :title="name(tree)">{{ name(tree) }}</strong>
-            <span v-if="tree.status" :class="['git-tree-status', tree.status]">{{
-              t(STATUS_LABELS[tree.status])
-            }}</span>
-          </div>
-          <div v-if="tree.ticket" class="git-tree-owner" :title="`${tree.ticket.key} · ${tree.ticket.title}`">
-            <b>{{ tree.ticket.key }}</b> {{ tree.ticket.title }}
-          </div>
-          <div v-else-if="!tree.sessions.length" class="git-tree-owner path" :title="tree.path">
-            {{ tail(tree.path) }}
-          </div>
-          <button
-            v-for="session in tree.sessions.slice(0, 2)"
-            :key="session.id"
-            type="button"
-            class="git-tree-session"
-            :tabindex="current === tree.path ? 0 : -1"
-            :disabled="!sessionOf(session.id)"
-            :title="t('Open {session}', { session: session.title })"
-            @click="openSession(session.id)"
-          >
-            <i :class="['state-dot', { running: session.running }]" /><span>{{ session.title }}</span
-            ><small v-if="session.running">{{ t("Running now") }}</small>
-          </button>
-          <small v-if="tree.sessions.length > 2" class="git-tree-why">{{
-            t("and {count} more sessions", { count: tree.sessions.length - 2 })
-          }}</small>
-          <small
-            v-if="tree.status"
-            class="git-tree-why"
-            :title="[why(tree), automatic(tree)].filter(Boolean).join(' · ')"
-            >{{ why(tree) }}<template v-if="automatic(tree)"> · {{ automatic(tree) }}</template></small
-          >
-        </div>
-        <span v-if="working.has(tree.path)" class="git-tree-size busy" role="status"
-          ><Spinner :size="11" />{{ working.get(tree.path) }}</span
-        >
-        <span v-else-if="cleanup" :class="['git-tree-size', { busy: isMeasuring(tree) }]"
-          ><template v-if="isMeasuring(tree)"><Spinner :size="11" />{{ t("Measuring…") }}</template
-          ><template v-else>{{ size(tree) }}</template></span
-        >
-        <button
-          type="button"
-          class="icon-button git-tree-more"
+      <LeavingRows :rows="shown" :row-key="treePath" :busy="worked" v-slot="{ row: tree, leaving }"
+        ><div
+          v-leaving="leaving"
+          role="listitem"
+          :class="['git-tree-row', 'git-row', { 'has-menu': menu?.tree.path === tree.path }]"
           :tabindex="current === tree.path ? 0 : -1"
-          :aria-label="t('More actions for {name}', { name: name(tree) })"
-          :title="t('More actions')"
-          aria-haspopup="menu"
-          @click="openMenu($event, tree)"
+          :aria-label="name(tree)"
+          :aria-busy="working.has(tree.path) || undefined"
+          @focusin="active = tree.path"
+          @keydown="rowKey($event, tree)"
+          @contextmenu="openMenu($event, tree)"
         >
-          <Icon name="more" :size="16" />
-        </button>
-        <span class="git-row-quick">
+          <Icon name="branch" :size="16" class="git-tree-icon" />
+          <div class="git-tree-main">
+            <div class="git-tree-title">
+              <strong :title="name(tree)">{{ name(tree) }}</strong>
+              <span v-if="tree.status" :class="['git-tree-status', tree.status]">{{
+                t(STATUS_LABELS[tree.status])
+              }}</span>
+            </div>
+            <div v-if="tree.ticket" class="git-tree-owner" :title="`${tree.ticket.key} · ${tree.ticket.title}`">
+              <b>{{ tree.ticket.key }}</b> {{ tree.ticket.title }}
+            </div>
+            <div v-else-if="!tree.sessions.length" class="git-tree-owner path" :title="tree.path">
+              {{ tail(tree.path) }}
+            </div>
+            <button
+              v-for="session in tree.sessions.slice(0, 2)"
+              :key="session.id"
+              type="button"
+              class="git-tree-session"
+              :tabindex="current === tree.path ? 0 : -1"
+              :disabled="!sessionOf(session.id)"
+              :title="t('Open {session}', { session: session.title })"
+              @click="openSession(session.id)"
+            >
+              <i :class="['state-dot', { running: session.running }]" /><span>{{ session.title }}</span
+              ><small v-if="session.running">{{ t("Running now") }}</small>
+            </button>
+            <small v-if="tree.sessions.length > 2" class="git-tree-why">{{
+              t("and {count} more sessions", { count: tree.sessions.length - 2 })
+            }}</small>
+            <small
+              v-if="tree.status"
+              class="git-tree-why"
+              :title="[why(tree), automatic(tree)].filter(Boolean).join(' · ')"
+              >{{ why(tree) }}<template v-if="automatic(tree)"> · {{ automatic(tree) }}</template></small
+            >
+            <small v-if="leftOf.get(tree.path)" class="git-tree-kept">{{
+              t("Not cleaned up: {reason}", { reason: leftOf.get(tree.path)! })
+            }}</small>
+          </div>
+          <span v-if="working.has(tree.path)" class="git-tree-size busy" role="status"
+            ><Spinner :size="11" />{{ working.get(tree.path) }}</span
+          >
+          <span v-else-if="cleanup" :class="['git-tree-size', { busy: isMeasuring(tree) }]"
+            ><template v-if="isMeasuring(tree)"><Spinner :size="11" />{{ t("Measuring…") }}</template
+            ><template v-else>{{ size(tree) }}</template></span
+          >
           <button
             type="button"
-            class="icon-button hover-only"
+            class="icon-button git-tree-more"
             :tabindex="current === tree.path ? 0 : -1"
-            :title="t('Open the changes in this worktree')"
-            :aria-label="t('Open {name}', { name: name(tree) })"
-            @click="openTree(tree)"
+            :aria-label="t('More actions for {name}', { name: name(tree) })"
+            :title="t('More actions')"
+            aria-haspopup="menu"
+            @click="openMenu($event, tree)"
           >
-            <Icon name="git" :size="14" />
+            <Icon name="more" :size="16" />
           </button>
-          <button
-            type="button"
-            class="icon-button danger hover-only"
-            :tabindex="current === tree.path ? 0 : -1"
-            :disabled="git.busy.value || !!blocked(tree)"
-            :title="blocked(tree) || t('Delete this worktree')"
-            :aria-label="t('Delete {name}', { name: name(tree) })"
-            @click="remove(tree)"
-          >
-            <Icon name="trash" :size="14" />
-          </button>
-        </span>
-      </div>
+          <span class="git-row-quick">
+            <button
+              type="button"
+              class="icon-button hover-only"
+              :tabindex="current === tree.path ? 0 : -1"
+              :title="t('Open the changes in this worktree')"
+              :aria-label="t('Open {name}', { name: name(tree) })"
+              @click="openTree(tree)"
+            >
+              <Icon name="git" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="icon-button danger hover-only"
+              :tabindex="current === tree.path ? 0 : -1"
+              :disabled="git.busy.value || !!blocked(tree)"
+              :title="blocked(tree) || t('Delete this worktree')"
+              :aria-label="t('Delete {name}', { name: name(tree) })"
+              @click="remove(tree)"
+            >
+              <Icon name="trash" :size="14" />
+            </button>
+          </span></div
+      ></LeavingRows>
       <Skeleton v-if="loading && !rows.length" kind="rows" :count="5" />
       <div v-else-if="!rows.length && !error" class="pane-empty">
         <span class="empty-icon"><Icon name="branch" :size="24" /></span>
@@ -719,6 +737,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
               >
             </span>
             <small v-if="working.has(tree.path)" class="busy"><Spinner :size="11" />{{ working.get(tree.path) }}</small>
+            <small v-else-if="settled.has(tree.path)" class="settled">{{ settled.get(tree.path) }}</small>
             <small v-else
               ><template v-if="group.key === 'legacy'"
                 >{{ cleanupMode(tree) === "worktree" ? t("Whole directory") : t("Build output only") }} · </template
@@ -955,6 +974,12 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
   background: var(--warn-soft);
   color: var(--warn-ink);
 }
+.git-tree-kept {
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--warn-ink);
+  overflow-wrap: anywhere;
+}
 .git-tree-owner,
 .git-tree-why {
   max-width: 100%;
@@ -1126,6 +1151,9 @@ label.git-clean-row {
 .git-clean-row small {
   font-size: var(--text-xs);
   color: var(--muted);
+}
+.git-clean-row small.settled {
+  color: var(--ink-soft);
 }
 .git-clean summary {
   font-size: var(--text-sm);

@@ -21,6 +21,8 @@ import Icon from "./Icon.vue";
 import { lastQuickProvider } from "./quick-session";
 import { AGENT_CLIENTS } from "./clients";
 import { useFreshKeys } from "./fresh-keys";
+import { vLeaving } from "./leaving-rows";
+import LeavingRows from "./LeavingRows.vue";
 import SidebarSessionRow from "./SidebarSessionRow.vue";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
@@ -97,6 +99,9 @@ const keepBusySet = computed(() => new Set(props.keepBusyIds));
 /** Sessions just created come in; the list around them stands still. */
 const freshSessions = useFreshKeys(() => props.sessions.map(session => session.id));
 const deleteBusySet = computed(() => new Set(props.deleteBusyIds));
+/** Archived or deleted, a row leaves its list; one that a poll or a filter took away just goes. */
+const busySessions = computed(() => [...props.archiveBusyIds, ...props.deleteBusyIds]);
+const sessionId = (session: Session) => session.id;
 const sessionCount = computed(() => new Set(props.sessions.map(session => session.id)).size);
 const persistenceKey = computed(() =>
   workspaceGroupStorageKey(props.storageKey ?? (typeof window === "undefined" ? "default" : window.location.origin)),
@@ -432,23 +437,27 @@ defineExpose({ revealSession });
           class="workspace-session-list"
           :aria-label="t('Sessions in {workspace}', { workspace: group.workspace.name })"
         >
-          <SidebarSessionRow
-            v-for="session in group.recentSessions"
-            :key="session.id"
-            :class="{ reveal: freshSessions.has(session.id) }"
-            :session="session"
-            :selected="selectedSessionId === session.id"
-            :archive-supported="archiveSupported"
-            :archive-busy="archiveBusySet.has(session.id)"
-            :keep-busy="keepBusySet.has(session.id)"
-            :delete-busy="deleteBusySet.has(session.id)"
-            @open="emit('openSession', $event)"
-            @delete="deleteSession"
-            @rename="renameSession"
-            @environment="emit('sessionEnvironment', $event)"
-            @archive="archiveSession"
-            @keep="keepSession"
-          />
+          <LeavingRows
+            :rows="group.recentSessions"
+            :row-key="sessionId"
+            :busy="busySessions"
+            v-slot="{ row: session, leaving }"
+            ><SidebarSessionRow
+              v-leaving="leaving"
+              :class="{ reveal: freshSessions.has(session.id) }"
+              :session="session"
+              :selected="selectedSessionId === session.id"
+              :archive-supported="archiveSupported"
+              :archive-busy="archiveBusySet.has(session.id) || leaving"
+              :keep-busy="keepBusySet.has(session.id)"
+              :delete-busy="deleteBusySet.has(session.id)"
+              @open="emit('openSession', $event)"
+              @delete="deleteSession"
+              @rename="renameSession"
+              @environment="emit('sessionEnvironment', $event)"
+              @archive="archiveSession"
+              @keep="keepSession"
+          /></LeavingRows>
           <li v-if="group.olderSessions.length" class="workspace-older-toggle">
             <button
               :aria-expanded="Boolean(preferences.olderExpanded[group.workspace.id])"
@@ -459,23 +468,27 @@ defineExpose({ revealSession });
             </button>
           </li>
           <template v-if="preferences.olderExpanded[group.workspace.id]">
-            <SidebarSessionRow
-              v-for="session in group.olderSessions"
-              :key="session.id"
-              class="older"
-              :session="session"
-              :selected="selectedSessionId === session.id"
-              :archive-supported="archiveSupported"
-              :archive-busy="archiveBusySet.has(session.id)"
-              :keep-busy="keepBusySet.has(session.id)"
-              :delete-busy="deleteBusySet.has(session.id)"
-              @open="emit('openSession', $event)"
-              @delete="deleteSession"
-              @rename="renameSession"
-              @environment="emit('sessionEnvironment', $event)"
-              @archive="archiveSession"
-              @keep="keepSession"
-            />
+            <LeavingRows
+              :rows="group.olderSessions"
+              :row-key="sessionId"
+              :busy="busySessions"
+              v-slot="{ row: session, leaving }"
+              ><SidebarSessionRow
+                v-leaving="leaving"
+                class="older"
+                :session="session"
+                :selected="selectedSessionId === session.id"
+                :archive-supported="archiveSupported"
+                :archive-busy="archiveBusySet.has(session.id) || leaving"
+                :keep-busy="keepBusySet.has(session.id)"
+                :delete-busy="deleteBusySet.has(session.id)"
+                @open="emit('openSession', $event)"
+                @delete="deleteSession"
+                @rename="renameSession"
+                @environment="emit('sessionEnvironment', $event)"
+                @archive="archiveSession"
+                @keep="keepSession"
+            /></LeavingRows>
           </template>
           <li v-if="!group.sessions.length && !brainsPending" class="workspace-group-empty">
             <p>{{ t("No sessions in this workspace.") }}</p>

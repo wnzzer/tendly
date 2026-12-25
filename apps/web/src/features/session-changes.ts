@@ -152,7 +152,16 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
     const done = (await Promise.all(list.map(session => archiveSession(session, archived, false)))).filter(
       Boolean,
     ).length;
-    if (done)
+    const kept = list.length - done;
+    if (done && kept)
+      showToast(
+        t(archived ? "Archived {count}, {kept} not archived" : "Restored {count}, {kept} not restored", {
+          count: done,
+          kept,
+        }),
+        { tone: "warn" },
+      );
+    else if (done)
       notice(
         archived
           ? "{count} sessions archived. History and running agents are unchanged."
@@ -196,7 +205,12 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
       gone.has(paneString(pane, "session_id") ?? paneString(pane, "brain_session_id") ?? ""),
     ))
       await canvas.value?.closePane(pane.id);
-    notice(deleted.length === 1 ? "Session deleted." : "{count} sessions deleted.", { count: deleted.length });
+    // The reason of a failure is in the page's error; this says how many are still there.
+    if (deleted.length < targets.length)
+      showToast(t("Deleted {count}, kept {kept}", { count: deleted.length, kept: targets.length - deleted.length }), {
+        tone: "warn",
+      });
+    else notice(deleted.length === 1 ? "Session deleted." : "{count} sessions deleted.", { count: deleted.length });
     return true;
   }
   /** The one place where closing a view ends a process — allowed only because the

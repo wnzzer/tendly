@@ -2,7 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
+import { vLeaving } from "./leaving-rows";
+import { showToast } from "./toasts";
 import ActionButton from "./ActionButton.vue";
+import LeavingRows from "./LeavingRows.vue";
 import CopyButton from "./CopyButton.vue";
 import { errorMessage, providerLabel } from "./api";
 import {
@@ -292,21 +295,28 @@ async function regrant(peer: Peer, grant: Grant) {
     busy.value = undefined;
   }
 }
+/** The machine being removed, and why one was not: said on its own row. */
+const removing = ref<string>(),
+  removeProblem = ref<{ id: string; reason: string }>();
+const peerId = (peer: Peer) => peer.id;
 async function remove(peer: Peer) {
   if (confirmRemove.value !== peer.id) {
     confirmRemove.value = peer.id;
     return;
   }
-  confirmRemove.value = undefined;
-  busy.value = peer.id;
+  busy.value = removing.value = peer.id;
+  removeProblem.value = undefined;
   try {
     await removePeer(peer.id);
     delete open.value[peer.id];
-    await load(true);
+    peers.value = peers.value?.filter(other => other.id !== peer.id);
+    showToast(t("Removed {name}", { name: peer.name }));
+    void load(true);
   } catch (cause) {
-    error.value = errorMessage(cause);
+    removeProblem.value = { id: peer.id, reason: errorMessage(cause) };
   } finally {
-    busy.value = undefined;
+    confirmRemove.value = undefined;
+    busy.value = removing.value = undefined;
   }
 }
 async function toggleSessions(peer: Peer) {
@@ -429,104 +439,112 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
       <Skeleton v-if="!peers" kind="rows" :count="2" />
       <p v-else-if="!peers.length" class="machine-hint">{{ t("None yet. Add one below.") }}</p>
       <ul v-else class="machine-list">
-        <li v-for="peer in peers" :key="peer.id" class="machine-row">
-          <div class="machine-line">
-            <span :class="['machine-dot', state(peer)]" aria-hidden="true" />
-            <div class="machine-name">
-              <strong>{{ peer.name }}</strong>
-              <small
-                >{{ host(peer.url) || t("No address this machine can reach")
-                }}<template v-if="peer.version"> · {{ peer.version }}</template> ·
-                {{ t(STATE_LABELS[state(peer)]) }}</small
-              >
-            </div>
-            <div class="machine-buttons">
-              <button
-                v-if="peer.url"
-                type="button"
-                class="small-button"
-                :aria-expanded="!!open[peer.id]"
-                @click="toggleSessions(peer)"
-              >
-                <Icon name="chevron" :size="12" :class="{ turned: open[peer.id] }" />{{ t("Sessions") }}
-              </button>
-              <button v-if="peer.granted === 'control'" type="button" class="small-button" @click="openWindow(peer)">
-                <Icon name="arrow" :size="12" />{{ t("Open its window") }}
-              </button>
-            </div>
-          </div>
-          <p v-if="peer.problem" class="machine-problem">{{ peer.problem }}</p>
-          <div class="machine-grants">
-            <label>
-              <span>{{ t("It may, here") }}</span>
-              <select
-                :value="peer.grant"
-                :disabled="busy === peer.id"
-                @change="regrant(peer, ($event.target as HTMLSelectElement).value as Grant)"
-              >
-                <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
-              </select>
-            </label>
-            <span class="machine-granted"
-              >{{ t("You may, there") }}: <b>{{ peer.granted ? t(GRANT_LABELS[peer.granted]) : t("Unknown") }}</b></span
-            >
-            <span class="machine-remove">
-              <button
-                type="button"
-                :class="['small-button', { danger: confirmRemove === peer.id }]"
-                :disabled="busy === peer.id"
-                @click="remove(peer)"
-              >
-                {{ confirmRemove === peer.id ? t("Remove, on both sides") : t("Remove") }}
-              </button>
-              <button
-                v-if="confirmRemove === peer.id"
-                type="button"
-                class="small-button"
-                @click="confirmRemove = undefined"
-              >
-                {{ t("Cancel") }}
-              </button>
-            </span>
-          </div>
-          <div v-if="open[peer.id]" class="machine-sessions">
-            <Skeleton v-if="open[peer.id] === 'loading'" kind="rows" :count="2" />
-            <p v-else-if="'error' in (open[peer.id] as object)" class="inline-error">
-              {{ (open[peer.id] as { error: string }).error }}
-            </p>
-            <template v-else>
-              <p v-if="!(open[peer.id] as RemoteSessions).sessions.length" class="machine-hint">
-                {{ t("No sessions there.") }}
-              </p>
-              <div
-                v-for="workspace in (open[peer.id] as RemoteSessions).workspaces"
-                :key="workspace.id"
-                v-show="sessionsOf(open[peer.id] as RemoteSessions, workspace.id).length"
-                class="machine-workspace"
-              >
-                <span class="machine-workspace-name"><Icon name="folder" :size="13" />{{ workspace.name }}</span>
-                <ul>
-                  <li v-for="session in sessionsOf(open[peer.id] as RemoteSessions, workspace.id)" :key="session.id">
-                    <span :class="['machine-activity', session.activity]" :title="session.activity" />
-                    <span class="machine-session-title">{{ session.title }}</span>
-                    <small
-                      >{{ providerLabel(session.provider)
-                      }}<template v-if="session.branch"> · {{ session.branch }}</template></small
-                    >
-                    <button
-                      v-if="peer.granted === 'control'"
-                      type="button"
-                      class="small-button"
-                      @click="openWindow(peer, session.id)"
-                    >
-                      {{ t("Open") }}
-                    </button>
-                  </li>
-                </ul>
+        <LeavingRows :rows="peers" :row-key="peerId" :busy="removing ? [removing] : []" v-slot="{ row: peer, leaving }"
+          ><li v-leaving="leaving" class="machine-row">
+            <div class="machine-line">
+              <span :class="['machine-dot', state(peer)]" aria-hidden="true" />
+              <div class="machine-name">
+                <strong>{{ peer.name }}</strong>
+                <small
+                  >{{ host(peer.url) || t("No address this machine can reach")
+                  }}<template v-if="peer.version"> · {{ peer.version }}</template> ·
+                  {{ t(STATE_LABELS[state(peer)]) }}</small
+                >
               </div>
-            </template>
-          </div>
-        </li>
+              <div class="machine-buttons">
+                <button
+                  v-if="peer.url"
+                  type="button"
+                  class="small-button"
+                  :aria-expanded="!!open[peer.id]"
+                  @click="toggleSessions(peer)"
+                >
+                  <Icon name="chevron" :size="12" :class="{ turned: open[peer.id] }" />{{ t("Sessions") }}
+                </button>
+                <button v-if="peer.granted === 'control'" type="button" class="small-button" @click="openWindow(peer)">
+                  <Icon name="arrow" :size="12" />{{ t("Open its window") }}
+                </button>
+              </div>
+            </div>
+            <p v-if="peer.problem" class="machine-problem">{{ peer.problem }}</p>
+            <p v-if="removeProblem?.id === peer.id" class="machine-problem" role="alert">
+              {{ t("Not removed: {reason}", { reason: removeProblem.reason }) }}
+            </p>
+            <div class="machine-grants">
+              <label>
+                <span>{{ t("It may, here") }}</span>
+                <select
+                  :value="peer.grant"
+                  :disabled="busy === peer.id"
+                  @change="regrant(peer, ($event.target as HTMLSelectElement).value as Grant)"
+                >
+                  <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
+                </select>
+              </label>
+              <span class="machine-granted"
+                >{{ t("You may, there") }}:
+                <b>{{ peer.granted ? t(GRANT_LABELS[peer.granted]) : t("Unknown") }}</b></span
+              >
+              <span class="machine-remove">
+                <ActionButton
+                  :class="['small-button', { danger: confirmRemove === peer.id }]"
+                  :busy="removing === peer.id"
+                  :busy-label="t('Removing…')"
+                  :disabled="busy === peer.id"
+                  @click="remove(peer)"
+                >
+                  {{ confirmRemove === peer.id ? t("Remove, on both sides") : t("Remove") }}
+                </ActionButton>
+                <button
+                  v-if="confirmRemove === peer.id"
+                  type="button"
+                  class="small-button"
+                  :disabled="removing === peer.id"
+                  @click="confirmRemove = undefined"
+                >
+                  {{ t("Cancel") }}
+                </button>
+              </span>
+            </div>
+            <div v-if="open[peer.id]" class="machine-sessions">
+              <Skeleton v-if="open[peer.id] === 'loading'" kind="rows" :count="2" />
+              <p v-else-if="'error' in (open[peer.id] as object)" class="inline-error">
+                {{ (open[peer.id] as { error: string }).error }}
+              </p>
+              <template v-else>
+                <p v-if="!(open[peer.id] as RemoteSessions).sessions.length" class="machine-hint">
+                  {{ t("No sessions there.") }}
+                </p>
+                <div
+                  v-for="workspace in (open[peer.id] as RemoteSessions).workspaces"
+                  :key="workspace.id"
+                  v-show="sessionsOf(open[peer.id] as RemoteSessions, workspace.id).length"
+                  class="machine-workspace"
+                >
+                  <span class="machine-workspace-name"><Icon name="folder" :size="13" />{{ workspace.name }}</span>
+                  <ul>
+                    <li v-for="session in sessionsOf(open[peer.id] as RemoteSessions, workspace.id)" :key="session.id">
+                      <span :class="['machine-activity', session.activity]" :title="session.activity" />
+                      <span class="machine-session-title">{{ session.title }}</span>
+                      <small
+                        >{{ providerLabel(session.provider)
+                        }}<template v-if="session.branch"> · {{ session.branch }}</template></small
+                      >
+                      <button
+                        v-if="peer.granted === 'control'"
+                        type="button"
+                        class="small-button"
+                        @click="openWindow(peer, session.id)"
+                      >
+                        {{ t("Open") }}
+                      </button>
+                    </li>
+                  </ul>
+                </div>
+              </template>
+            </div>
+          </li></LeavingRows
+        >
       </ul>
     </article>
 

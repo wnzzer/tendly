@@ -30,6 +30,18 @@
     opacity: 0;
   }
 }
+/* A row deleted from its list, and the room it took. The one place a height
+   moves: see "列表删除" in docs/ui-design.md. */
+@keyframes row-leave {
+  to {
+    opacity: 0;
+    height: 0;
+    min-height: 0;
+    margin-block: 0;
+    padding-block: 0;
+    border-block-width: 0;
+  }
+}
 
 /* Pressed: whatever can be pressed gives a little. Buttons with a ground of
    their own also shrink a hair (styles.css). */
@@ -58,6 +70,17 @@
 .session-more[open] > :not(summary),
 .balance-api-help[open] > :not(summary) {
   animation: reveal var(--duration-normal) var(--ease-out);
+}
+
+/* Set by `v-leaving` (leaving-rows.ts). A list whose rows are all one height
+   names it in --row-height; else it is `auto`, which closes up smoothly where
+   the browser can animate to and from it, and at once where it cannot. */
+[data-leaving] {
+  interpolate-size: allow-keywords;
+  height: var(--row-height, auto);
+  overflow: hidden;
+  pointer-events: none;
+  animation: row-leave var(--duration-normal) var(--ease-out) forwards;
 }
 
 /* Menus and dialogs. The context menu and the branch menu are not listed: they
