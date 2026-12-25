@@ -466,7 +466,7 @@ pub(super) async fn discard_session(
         crate::orchestrator::delete_brain(&state, id).await?;
         return Ok(Json(serde_json::json!({ "id": id })));
     }
-    let _guard = state.operations.lock().await;
+    let guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;
     if !session.ephemeral && session.archived_at.is_none() {
         return Err(ApiError::conflict(
@@ -500,7 +500,14 @@ pub(super) async fn discard_session(
     }
     forget_session(&state, id);
     // An isolated task's worktree with nothing in it goes with the session.
-    crate::tasks::forget(&state, &session).await;
+    let claim = crate::tasks::leave(&state, &session).await;
+    drop(guard);
+    if let Some(claim) = claim {
+        // On its own task: a page that closes must not stop Git halfway.
+        tokio::spawn(async move { crate::tasks::forget(&state, &session, claim).await })
+            .await
+            .map_err(ApiError::internal)?;
+    }
     Ok(Json(serde_json::json!({ "id": id })))
 }
 

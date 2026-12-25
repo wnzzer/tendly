@@ -127,6 +127,8 @@ export interface TaskState {
   ahead: number; behind: number;
   /** Files changed in the worktree and not committed yet. */
   uncommitted: number;
+  /** Sent back with a merge or close, which is refused once the worktree holds something else. */
+  confirm?: string;
   files: TaskFile[]; files_truncated: boolean;
   /** The directory the base is checked out in, if anywhere. */
   base_checkout: string | null; base_is_workspace: boolean;

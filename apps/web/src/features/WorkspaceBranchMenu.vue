@@ -8,7 +8,7 @@ import type {
   GitOutcome,
   GitRef,
 } from "@tendly/protocol";
-import { ApiError, errorMessage, json, request, workspacePath } from "./api";
+import { ApiError, errorMessage, json, refusal, request, workspacePath } from "./api";
 import { claimPrune } from "./branch-prune";
 import { relativeTime } from "./git-model";
 import { copyText } from "./clipboard";
@@ -543,7 +543,7 @@ onBeforeUnmount(close);
         {{ note }}
         <ul v-if="sweepSkipped.length">
           <li v-for="skip in sweepSkipped" :key="skip.name">
-            <b>{{ skip.name }}</b> · {{ t(skip.reason ?? "") }}
+            <b>{{ skip.name }}</b> · {{ t(refusal(skip.reason ?? "")) }}
           </li>
         </ul>
       </div>
@@ -603,7 +603,9 @@ onBeforeUnmount(close);
                 )
               }}<template v-if="merged.some(entry => entry.worktree)">
                 {{
-                  t("A worktree holding one goes too, unless a session runs there or it has uncommitted changes.")
+                  t(
+                    "A worktree holding one goes too, unless a session runs there or it holds uncommitted changes or files Git ignores, such as .env.",
+                  )
                 }}</template
               >
             </p>

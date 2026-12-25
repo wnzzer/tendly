@@ -37,6 +37,14 @@ async fn task_fixture(f: &Fixture, title: &str) -> (String, String) {
     (workspace, session["id"].as_str().unwrap().to_owned())
 }
 
+/// Merge or close a task on what its page shows now.
+async fn finish(f: &Fixture, session: &str, action: &str, mut body: Value) -> (StatusCode, Value) {
+    let url = format!("/api/sessions/{session}/task");
+    let (_, shown) = call(f.app(), "GET", &url, Value::Null).await;
+    body["confirm"] = shown["confirm"].clone();
+    call(f.app(), "POST", &format!("{url}/{action}"), body).await
+}
+
 async fn isolate(f: &Fixture, session: &str, body: Value) -> (StatusCode, Value) {
     call(
         f.app(),
@@ -178,13 +186,7 @@ async fn isolated_worker_build_outputs_are_separate_and_removed_with_the_worktre
     }
 
     assert_ne!(targets[0], targets[1]);
-    let (status, closed) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{first}/task/close"),
-        json!({}),
-    )
-    .await;
+    let (status, closed) = finish(&f, &first, "close", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{closed}");
     assert!(!targets[0].exists());
     assert_eq!(
@@ -372,13 +374,7 @@ async fn a_symlinked_default_target_is_refused_at_launch_and_reclamation() {
         assert_eq!(error.status, StatusCode::CONFLICT);
         assert!(error.message.contains("symbolic link"), "{}", error.message);
 
-        let (status, refused) = call(
-            f.app(),
-            "POST",
-            &format!("/api/sessions/{sid}/task/close"),
-            json!({"discard":true}),
-        )
-        .await;
+        let (status, refused) = finish(&f, &sid, "close", json!({"discard":true})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert!(
             refused["error"].as_str().unwrap().contains("symbolic link"),
@@ -534,21 +530,9 @@ async fn a_finished_task_merges_into_its_base_and_is_put_away() {
     assert!(diff["diff"].as_str().unwrap().contains("+two"), "{diff}");
 
     // Uncommitted work refuses a merge, and closing without discarding.
-    let (status, refused) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/merge"),
-        json!({}),
-    )
-    .await;
+    let (status, refused) = finish(&f, &sid, "merge", json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    let (status, _) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/close"),
-        json!({}),
-    )
-    .await;
+    let (status, _) = finish(&f, &sid, "close", json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     git(&tree, &["add", "."]);
@@ -563,13 +547,7 @@ async fn a_finished_task_merges_into_its_base_and_is_put_away() {
     assert_eq!(state["ahead"], 1);
     assert_eq!(state["uncommitted"], 0);
 
-    let (status, done) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/merge"),
-        json!({}),
-    )
-    .await;
+    let (status, done) = finish(&f, &sid, "merge", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert!(done["archived_at"].is_string());
     assert!(done["checkout_path"].is_null());
@@ -595,13 +573,7 @@ async fn a_conflicting_task_is_refused_before_the_base_changes() {
     git(&repo, &["commit", "-qam", "home side"]);
     let head = git(&repo, &["rev-parse", "HEAD"]);
 
-    let (status, refused) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/merge"),
-        json!({}),
-    )
-    .await;
+    let (status, refused) = finish(&f, &sid, "merge", json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert!(
         refused["error"].as_str().unwrap().contains("app.txt"),
@@ -612,13 +584,7 @@ async fn a_conflicting_task_is_refused_before_the_base_changes() {
     assert!(tree.exists());
 
     // Discarding throws the work away and puts the task away all the same.
-    let (status, done) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/close"),
-        json!({"discard":true}),
-    )
-    .await;
+    let (status, done) = finish(&f, &sid, "close", json!({"discard":true})).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert!(!tree.exists());
     assert_eq!(git(&repo, &["branch", "--list", "tendly/*"]), "");
@@ -650,10 +616,10 @@ async fn a_task_merges_into_a_base_checked_out_nowhere() {
     git(&repo, &["commit", "-qm", "release side"]);
     git(&repo, &["checkout", "-q", "main"]);
 
-    let (status, done) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/merge"),
+    let (status, done) = finish(
+        &f,
+        &sid,
+        "merge",
         json!({"squash":true,"message":"One fix"}),
     )
     .await;
@@ -711,13 +677,7 @@ async fn a_merge_into_a_branch_other_than_head_still_puts_the_task_away() {
     fs::write(tree.join("a.txt"), "a\n").unwrap();
     git(&tree, &["add", "."]);
     git(&tree, &["commit", "-qm", "a"]);
-    let (status, done) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/merge"),
-        json!({}),
-    )
-    .await;
+    let (status, done) = finish(&f, &sid, "merge", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(git(&repo, &["show", "release:a.txt"]), "a");
     // A true merge: release moved on after the task began.
@@ -739,13 +699,7 @@ async fn a_merge_into_a_branch_other_than_head_still_puts_the_task_away() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "c"]);
     git(&repo, &["checkout", "-q", "main"]);
-    let (status, done) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{other}/task/merge"),
-        json!({}),
-    )
-    .await;
+    let (status, done) = finish(&f, other, "merge", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(git(&repo, &["show", "release:b.txt"]), "b");
     assert_eq!(git(&repo, &["show", "release:c.txt"]), "c");
@@ -774,13 +728,7 @@ async fn a_merge_a_hook_refuses_leaves_the_base_as_it_was() {
     fs::write(&hook, "#!/bin/sh\necho no commits today >&2\nexit 1\n").unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let head = git(&repo, &["rev-parse", "HEAD"]);
-    let (status, refused) = call(
-        f.app(),
-        "POST",
-        &format!("/api/sessions/{sid}/task/merge"),
-        json!({"squash":true}),
-    )
-    .await;
+    let (status, refused) = finish(&f, &sid, "merge", json!({"squash":true})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert!(
         refused["error"]

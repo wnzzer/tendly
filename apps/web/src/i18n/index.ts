@@ -483,6 +483,16 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Cleaning up {done} of {total}": "正在清理第 {done} 个，共 {total} 个",
   "Stop after this one": "清完这个就停",
   "This worktree is being cleaned up. Try again in a moment.": "这个工作树正在清理，请稍后再试。",
+  "This worktree changed since it was shown. Check it again before deleting it.":
+    "内容变了，请重新确认。列表已刷新，没有删除任何东西。",
+  "Not deleted: {path} is another Git checkout inside this worktree, or cannot be read. Move or remove it first.":
+    "没有删除：这个工作树里的 {path} 是另一个 Git 检出（子模块也算），或者无法读取。请先把它移走或单独删除。",
+  "Not deleted: {path} in this worktree is the directory of a workspace in Tendly.":
+    "没有删除：这个工作树里的 {path} 是 Tendly 里一个工作区的目录。",
+  "Still being checked": "还在检查，请稍候",
+  "Done: {count}": "已完成 {count} 个",
+  "Failed: {count}": "失败 {count} 个",
+  "Not run: {count}": "未执行 {count} 个",
   "Branches always stay. Each one is checked again first, and anything not safe by then is left alone.":
     "分支都会保留。清理前会逐个重新检查，届时不安全的会跳过。",
   "The whole directory is deleted": "删除整个目录",
@@ -2510,8 +2520,12 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Remote deleted · not merged": "远程已删 · 未合并",
   "Delete {count} branch whose work is already on {base}?": "删除 {count} 个改动已在 {base} 上的分支？",
   "Delete {count} branches whose work is already on {base}?": "删除 {count} 个改动已在 {base} 上的分支？",
-  "A worktree holding one goes too, unless a session runs there or it has uncommitted changes.":
-    "占用它的独立目录也一并移除；有会话在跑或有未提交改动的会跳过。",
+  "A worktree holding one goes too, unless a session runs there or it holds uncommitted changes or files Git ignores, such as .env.":
+    "检出了这些分支的独立目录会一起删除；有会话在跑、有未提交改动或有 .env 等被 Git 忽略的文件时保留。",
+  "Its worktree has changes Git was told to hide.": "它的独立目录里有让 Git 不检查改动的文件。",
+  "Its worktree has files Git ignores: {path}": "它的独立目录里有被 Git 忽略的文件：{path}",
+  "Its worktree is on another branch now.": "它的独立目录已切换到别的分支。",
+  "It has new commits.": "它有新的提交。",
   "Cleaned up {count} branch": "已清理 {count} 个分支",
   "Cleaned up {count} branches": "已清理 {count} 个分支",
   "It is not merged into the base branch.": "没有合并进主分支。",

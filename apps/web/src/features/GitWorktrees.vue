@@ -16,6 +16,7 @@ import { WORKSPACE_GIT } from "./workspace-git";
 import {
   cleanupMode,
   cleanupPlan,
+  cleanupTally,
   freeable,
   isDirtyRefusal,
   isInspected,
@@ -170,6 +171,8 @@ const working = ref(new Map<string, string>());
 function blocked(tree: TreeRow): string {
   if (working.value.has(tree.path)) return t("Another Git action is still running.");
   if (isRunning(tree)) return t("A session is running in it. End the session or move it to another branch first.");
+  // Until the server says what is in it, there is nothing to confirm.
+  if (loading.value && !cleanup.value) return t("Still being checked");
   if (tree.path === place.value.checkout)
     return t("This pane is showing this worktree. Delete it from the workspace's own Git pane.");
   return "";
@@ -277,6 +280,7 @@ const menuItems = computed(() => {
 
 // ------------------------------------------------------------- one of them
 async function remove(tree: TreeRow) {
+  // All of it is asked about `tree` as it is listed now, and sent with its `confirm`.
   const index = shown.value.findIndex(entry => entry.path === tree.path);
   const url = `${base.value}/git/worktrees/remove`;
   const asked = await git.ask({
@@ -302,7 +306,7 @@ async function remove(tree: TreeRow) {
     const outcome = await git.run(
       async () => {
         try {
-          await request(url, json("POST", { path: tree.path, force }));
+          await request(url, json("POST", { path: tree.path, force, confirm: tree.confirm }));
           return "removed";
         } catch (cause) {
           const message = errorMessage(cause);
@@ -440,6 +444,9 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
     ignored = new Map(rows.value.map(tree => [tree.path, tree.ignored]));
   const url = `${base.value}/worktrees/cleanup`;
   const results: (CleanupResult & { mode: CleanupMode })[] = [];
+  let answered = 0,
+    failed = 0,
+    failure: unknown;
   progress.value = { done: 0, total: jobs.length, stop: false };
   await git.run(async () => {
     for (const { path, mode } of jobs) {
@@ -448,6 +455,12 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
       try {
         const answer = await request<{ results: CleanupResult[] }>(url, json("POST", { paths: [path], mode }));
         results.push(...answer.results.map(result => ({ ...result, mode })));
+        answered++;
+      } catch (cause) {
+        // The rest is not tried: the server may be gone, and this one's outcome is not known.
+        failed++;
+        failure = cause;
+        break;
       } finally {
         working.value.delete(path);
       }
@@ -455,6 +468,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
     }
     // Before the list is read again, so none of these comes back for a moment.
     dropped(new Set(results.filter(result => result.outcome === "removed").map(result => result.path)));
+    if (failed) throw failure;
   });
   progress.value = undefined;
   cleaning.value = false;
@@ -467,14 +481,16 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
     const reason = leftText(result, result.mode, ignored.get(result.path), t);
     return reason ? [{ path: result.path, name: names.get(result.path) ?? result.path, reason }] : [];
   });
+  const tally = cleanupTally(jobs.length, answered, failed, t);
   const parts = [
+    ...tally,
     ...(removed ? [t("Worktrees deleted: {count}", { count: removed })] : []),
     ...(cleared ? [t("Build output cleared: {count}", { count: cleared })] : []),
     ...(skipped ? [t("Left alone: {count}", { count: skipped })] : []),
   ];
   const freed = results.reduce((sum, result) => sum + (result.freed_bytes ?? 0), 0);
   if (freed) parts.push(t("Freed {size}", { size: formatBytes(freed) }));
-  if (parts.length) showToast(parts.join(" · "), { tone: left.value.length ? "warn" : "success" });
+  if (parts.length) showToast(parts.join(" · "), { tone: left.value.length || tally.length ? "warn" : "success" });
 }
 </script>
 

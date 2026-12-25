@@ -10,7 +10,7 @@ import { openBrowser, setLayout, until } from './harness.mjs';
 
 let preview, browser;
 before(async () => { preview = await startGitPreview(); browser = await openBrowser(preview, { width: 1440, height: 900 }); });
-afterEach(async () => { preview.state.cleanup = true; preview.state.refuse = undefined; preview.state.calls.length = 0; await browser.reset(); });
+afterEach(async () => { preview.state.cleanup = true; preview.state.refuse = undefined; preview.state.drop = undefined; preview.state.calls.length = 0; await browser.reset(); });
 after(async () => { await browser?.close(); await preview?.stop(); });
 
 const pathOf = branch => preview.trees.find(tree => tree.branch === branch).path;
@@ -227,6 +227,22 @@ test("a text field keeps the system's menu", async () => {
   assert.equal(await page.locator('.context-menu').count(), 0);
 });
 
+test('a clean-up cut off half-way says how many were done, failed and were not run', async () => {
+  const page = await openTrees();
+  preview.state.drop = 1;
+  await page.locator('.git-trees-free button').click();
+  const clean = dialog(page, '清理工作树');
+  await clean.waitFor();
+  // Those the next test is about stay.
+  for (const key of ['02', '03', '04']) await clean.locator('label', { hasText: `tendly/done-${key}` }).locator('input').uncheck();
+  const total = await clean.locator('label input:checked').count();
+  assert.ok(total > 2);
+  await clean.locator('.primary-button').click();
+  await clean.waitFor({ state: 'detached' });
+  await page.locator('.toast', { hasText: `已完成 1 个 · 失败 1 个 · 未执行 ${total - 2} 个` }).waitFor();
+  assert.equal(preview.state.calls.length, 1);
+});
+
 test('cleaning up lists what goes and what stays, never forces, and says what was left', async () => {
   const page = await openTrees();
   await page.locator('.git-trees-free button').click();
@@ -268,7 +284,7 @@ test('sizes still being measured do not hold the list back', async () => {
   await until(async () => /[MG]B/.test(await rowOf(page, 'tendly/rel170').locator('.git-tree-size').textContent()), 10000, 'the size to arrive');
 });
 
-test('a server without the clean-up listing still lists and deletes worktrees', async () => {
+test('a server without the clean-up listing still lists worktrees, and one that asks for a confirmation keeps them', async () => {
   preview.state.cleanup = false;
   const page = await openTrees();
   assert.equal(await page.locator('.git-trees-free').count(), 0);
@@ -277,9 +293,9 @@ test('a server without the clean-up listing still lists and deletes worktrees', 
   const row = rowOf(page, 'tendly/done-02');
   await row.getByRole('button', { name: /^删除/ }).click();
   await dialog(page, '删除这个工作树？').locator('.primary-button').click();
-  await row.waitFor({ state: 'detached' });
-  assert.ok(!existsSync(pathOf('tendly/done-02')));
-  assert.deepEqual(browser.errors.filter(error => !error.endsWith('/worktrees/cleanup')), []);
+  await page.locator('.git-pane .inline-error', { hasText: '内容变了，请重新确认' }).waitFor();
+  assert.ok(existsSync(pathOf('tendly/done-02')));
+  assert.deepEqual(browser.errors.filter(error => !/\/worktrees\/(cleanup|remove)$/.test(error)), []);
 });
 
 test('the branch popover leads to the worktrees, and Esc closes only what is on top', async () => {

@@ -56,8 +56,25 @@ export function onMachineOf(sessionId: string, path: string): string {
  * Refusals any page can meet, said in the page's own language. Everything else
  * keeps the server's words, which some callers read.
  */
-const REFUSALS = ["This worktree is being cleaned up. Try again in a moment."];
-export const refusal = (message: string) => (REFUSALS.includes(message) ? useI18n().t(message) : message);
+const REFUSALS = [
+  "This worktree is being cleaned up. Try again in a moment.",
+  "This worktree changed since it was shown. Check it again before deleting it.",
+  "Not deleted: {path} is another Git checkout inside this worktree, or cannot be read. Move or remove it first.",
+  "Its worktree has changes Git was told to hide.",
+  "Its worktree has files Git ignores: {path}",
+  "Not deleted: {path} in this worktree is the directory of a workspace in Tendly.",
+];
+export function refusal(message: string): string {
+  for (const known of REFUSALS) {
+    const [start = "", end] = known.split("{path}");
+    if (end === undefined ? message === known : message.startsWith(start) && message.endsWith(end))
+      return useI18n().t(
+        known,
+        end === undefined ? undefined : { path: message.slice(start.length, message.length - end.length) },
+      );
+  }
+  return message;
+}
 
 /** Same-origin transport; Vite proxies /api during local development. */
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {

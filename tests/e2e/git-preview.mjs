@@ -80,12 +80,15 @@ export async function startGitPreview({ cleanup = true, measureMs = 0 } = {}) {
 
   const started = Date.now(), cleaned = new Set(), state = { cleanup, calls: [], started };
   const measured = () => Date.now() - state.started >= measureMs;
-  function listing() {
+  async function listing() {
+    // What a deletion is confirmed with is the gateway's own.
+    const { worktrees } = await api(`/workspaces/${workspace.id}/worktrees/cleanup`);
+    const confirm = Object.fromEntries(worktrees.map(tree => [tree.path, tree.confirm]));
     const trees = TREES.filter(tree => existsSync(tree.path));
     const free = tree => (cleaned.has(tree.path) ? 0 : tree.free);
     return {
       worktrees: trees.map(tree => ({
-        path: tree.path, branch: tree.branch,
+        path: tree.path, branch: tree.branch, confirm: confirm[tree.path],
         ticket: tree.ticket ? { id: tree.ticket[0], key: tree.ticket[0], title: tree.ticket[1], stage: tree.status === 'in_use' ? 'running' : 'done' } : null,
         sessions: tree.session ? [{ id: sessions[tree.branch].id, title: tree.session, running: !!tree.running }] : [],
         size_bytes: measured() ? tree.size - (cleaned.has(tree.path) ? tree.free : 0) : null,
@@ -115,8 +118,9 @@ export async function startGitPreview({ cleanup = true, measureMs = 0 } = {}) {
       // A server from before the clean-up has no such address.
       if (!state.cleanup) { req.resume(); return void res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"Not found"}'); }
       const chunks = [];
-      req.on('data', chunk => chunks.push(chunk)).on('end', () => {
-        const answer = req.method === 'POST' ? clean(JSON.parse(Buffer.concat(chunks))) : listing();
+      req.on('data', chunk => chunks.push(chunk)).on('end', async () => {
+        if (state.drop && req.method === 'POST' && state.calls.length >= state.drop) return void res.destroy();
+        const answer = req.method === 'POST' ? clean(JSON.parse(Buffer.concat(chunks))) : await listing();
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
       });
       return;
