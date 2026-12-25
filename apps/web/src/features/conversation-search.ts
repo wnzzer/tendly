@@ -158,6 +158,8 @@ export interface ConversationSearchOptions {
   clearedAt: () => number | undefined;
   /** A match brought into view stops the view following new output. */
   stopFollowing: () => void;
+  /** The person closed the search, and the focus has to go somewhere. */
+  left?: () => void;
   t: Translate;
 }
 
@@ -271,11 +273,16 @@ export function useConversationSearch(options: ConversationSearchOptions) {
     searchBusy.value = false;
     searchNotice.value = "";
   }
-  function closeSearch() {
+  function endSearch() {
     reset();
     searchOpen.value = false;
     searchTools.value = false;
     paintHighlights();
+  }
+  /** Closed by the person: the box they were typing in goes with it. */
+  function closeSearch() {
+    endSearch();
+    options.left?.();
   }
   function schedule(delay = 250) {
     reset();
@@ -287,7 +294,7 @@ export function useConversationSearch(options: ConversationSearchOptions) {
     if (searchOpen.value) schedule(0);
   });
   watch(options.sessionId, () => {
-    if (searchOpen.value) closeSearch();
+    if (searchOpen.value) endSearch();
   });
   async function runSearch() {
     clearTimeout(searchTimer);
@@ -481,7 +488,7 @@ export function useConversationSearch(options: ConversationSearchOptions) {
     if (searchOpen.value && searchQuery.value.trim()) void nextTick(paintHighlights);
   }
   onBeforeUnmount(() => {
-    if (searchOpen.value) closeSearch();
+    if (searchOpen.value) endSearch();
     else reset();
   });
   function searchKeydown(event: KeyboardEvent) {

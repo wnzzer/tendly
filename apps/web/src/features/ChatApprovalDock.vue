@@ -7,7 +7,7 @@
  * It draws a request and collects the answers (useApprovalAnswers, held by the
  * session); deciding is the session's.
  */
-import { computed, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import type { Session } from "@tendly/protocol";
 import ApprovalCommand from "./ApprovalCommand.vue";
 import ActionButton from "./ActionButton.vue";
@@ -46,6 +46,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   "update:index": [index: number];
   approve: [item: ApprovalItem, decision: ApprovalDecision];
+  /** The last request went, and the focus was on it. */
+  left: [];
 }>();
 const { t } = useI18n();
 const mobile = useMobile();
@@ -62,6 +64,28 @@ function approve(item: ApprovalItem, decision: ApprovalDecision) {
   pressed.value = `${item.id}:${decision}`;
   emit("approve", item, decision);
 }
+/**
+ * The dock keeps the focus while there are requests: answering one goes on to
+ * the next. The card takes it, not a button on it, so that a key pressed once
+ * more answers nothing.
+ */
+const dock = ref<HTMLElement>();
+const holdsFocus = () => !!dock.value?.contains(document.activeElement);
+const focus = () => dock.value?.focus({ preventScroll: true });
+defineExpose({ focus });
+watch(
+  () => docked.value?.id,
+  async () => {
+    if (!holdsFocus()) return;
+    await nextTick();
+    const active = document.activeElement;
+    if (!active || active === document.body || active === dock.value)
+      dock.value?.querySelector<HTMLElement>(".chat-approval")?.focus({ preventScroll: true });
+  },
+);
+onBeforeUnmount(() => {
+  if (holdsFocus()) emit("left");
+});
 /** Requests folded to their title line, to read the conversation above them. A new request arrives open. */
 const foldedApprovals = reactive(new Set<string>());
 function toggleApprovalFold(id: string) {
@@ -72,7 +96,7 @@ const acceptKey = formatChord(CHORDS.confirm),
 </script>
 
 <template>
-  <section class="chat-approval-dock" :aria-label="t('Waiting for you')">
+  <section ref="dock" class="chat-approval-dock" tabindex="-1" :aria-label="t('Waiting for you')">
     <div v-if="pending.length > 1" class="chat-approval-pager">
       <span>{{ t("{index} of {count} waiting for you", { index: index + 1, count: pending.length }) }}</span><button
         type="button"
@@ -95,6 +119,8 @@ const acceptKey = formatChord(CHORDS.confirm),
     <article
       v-for="item in [docked]"
       :key="item.id"
+      tabindex="-1"
+      :aria-label="t(approvalTitle(item.title))"
       :class="[
         'chat-approval',
         item.questions.length ? 'is-question' : 'is-permission',
@@ -296,6 +322,16 @@ const acceptKey = formatChord(CHORDS.confirm),
   bottom: 0;
   background: var(--surface);
   padding-bottom: var(--space-2);
+}
+/* The dock itself only holds the focus while an answer is on its way; the
+   next card shows it, within the padding the dock clips at. */
+.chat-approval-dock:focus,
+.chat-approval:focus {
+  outline: none;
+}
+.chat-approval-dock .chat-approval:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 0;
 }
 .chat-approval-pager {
   display: flex;

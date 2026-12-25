@@ -308,6 +308,38 @@ function focusComposer(options?: FocusOptions) {
   if (referenceEditor.value) referenceEditor.value.focus();
   else composerInput.value?.focus(options);
 }
+/**
+ * Where the keyboard goes when an action takes away the control it was done
+ * with: the composer, to type on. On a touch screen that would bring up the
+ * keyboard, so there it is the conversation. Always done as the person acts,
+ * never when the answer comes back: by then they may be somewhere else.
+ */
+function returnToComposer() {
+  if (isPreview.value) return;
+  if (touchFirst || composerDisabled.value) {
+    viewport.value?.focus({ preventScroll: true });
+    return;
+  }
+  returningFocus = true;
+  focusComposer({ preventScroll: true });
+  returningFocus = false;
+}
+let returningFocus = false;
+/** Focus given back by an action is not yet an intent to use a stopped session; the first words typed are. */
+const wakeOnInput = ref(false);
+function composerFocused() {
+  if (returningFocus) wakeOnInput.value = true;
+  else void wake();
+}
+watch([() => props.session.id, () => draft.value.text], ([id], [before]) => {
+  if (!wakeOnInput.value) return;
+  wakeOnInput.value = false;
+  if (id === before) void wake();
+});
+const inComposer = () => {
+  const active = document.activeElement;
+  return !!active && (active === composerInput.value || !!referenceEditor.value?.contains(active));
+};
 function focusComposerEnd() {
   if (referenceEditor.value) {
     referenceEditor.value.focusEnd();
@@ -672,6 +704,7 @@ const {
   stopFollowing: () => {
     followBottom.value = false;
   },
+  left: () => returnToComposer(),
   t,
 });
 // Opened from a search across conversations: find the same words here, once
@@ -2589,6 +2622,7 @@ async function openInTerminal() {
 }
 async function interrupt() {
   if (isPreview.value || actionBusy.value || view.value.turn !== "running") return;
+  if (!inComposer()) returnToComposer();
   await runAction(async id => {
     await request(`${sessionPath(id)}/conversation/interrupt`, json("POST", {}));
     if (props.session.id === id && mounted.value) {
@@ -2809,6 +2843,13 @@ const waitingOnYou = computed(() =>
       ? "Waiting for your answer"
       : "Waiting for your approval",
 );
+const approvalDock = ref<InstanceType<typeof ChatApprovalDock>>();
+/** A request answered elsewhere took the focus with it. */
+function approvalsLeft() {
+  void nextTick(() => {
+    if (!document.activeElement || document.activeElement === document.body) returnToComposer();
+  });
+}
 const findKey = formatChord(CHORDS.find);
 async function approve(item: Extract<ChatItem, { type: "approval" }>, decision: ApprovalDecision) {
   if (
@@ -2820,6 +2861,11 @@ async function approve(item: Extract<ChatItem, { type: "approval" }>, decision: 
   )
     return;
   const id = props.session.id;
+  // The card goes with its answer: on to the next request, or back to the composer.
+  if (!inComposer()) {
+    if (pendingApprovals.value.length > 1) approvalDock.value?.focus();
+    else returnToComposer();
+  }
   approvalBusy.value = item.id;
   error.value = "";
   const answers = decision === "accept" ? approvalAnswers.payload(item) : {};
@@ -3767,6 +3813,7 @@ function keydown(event: KeyboardEvent) {
     </button>
     <ChatApprovalDock
       v-if="dockedApproval"
+      ref="approvalDock"
       :session="session"
       :pending="pendingApprovals"
       :index="dockedIndex"
@@ -3777,6 +3824,7 @@ function keydown(event: KeyboardEvent) {
       :open-file="openReference"
       @update:index="approvalIndex = $event"
       @approve="approve"
+      @left="approvalsLeft"
     />
     <div :class="['chat-composer-wrap', { 'has-dock': !!$slots['before-composer'], 'is-phone': mobile }]">
       <slot name="before-composer" />
@@ -4130,7 +4178,7 @@ function keydown(event: KeyboardEvent) {
           :composing="composing"
           @edit="editReferenceDraft"
           @caret="updateCaret"
-          @focus="wake"
+          @focus="composerFocused"
           @paste="pasteFiles"
           @drop="dropFiles"
           @composition="composing = $event"
@@ -4147,7 +4195,7 @@ function keydown(event: KeyboardEvent) {
           :placeholder="composerPlaceholder"
           rows="2"
           :disabled="composerDisabled"
-          @focus="wake"
+          @focus="composerFocused"
           @paste="pasteFiles"
           @dragover.prevent
           @drop="dropFiles"
