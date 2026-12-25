@@ -44,5 +44,7 @@ the keyboard, light and dark, on a desktop and a phone, and checks that only its
 outermost border changes (the rule is in `docs/ui-design.md`, 输入框聚焦; the
 measuring is in `field-focus.mjs`). Run it for any change to a field's style. A
 new dialog or page with a field needs a test here that opens it.
-`TENDLY_E2E_SHOTS=dir` saves a picture of each field, `TENDLY_E2E_FIELDS=1`
-lists them.
+`TENDLY_E2E_SHOTS=dir` saves a picture of each field at rest and focused,
+`TENDLY_E2E_FAILURES=dir` only of what is wrong, `TENDLY_E2E_FIELDS=1` lists
+them. It is the one file here that CI runs (the `input-focus` job of
+`check.yml`), so it has to pass on Linux as well: `pnpm test:input-focus`.

@@ -62,3 +62,42 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: pnpm test
+
+  # How a focused text field looks, in a real browser (docs/ui-design.md,
+  # 输入框聚焦). Only this one of tests/e2e: the others are not kept green.
+  # Linux only, since the page is the same everywhere. release.yml reuses a
+  # Check only if every job in it passed, this one included.
+  input-focus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        run: |
+          rustup set profile minimal
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:web
+      - run: cargo build -p tendly-server
+      # playwright-core brings no browser; the runner's own Chrome is used.
+      - name: Check focused fields in Chrome
+        timeout-minutes: 15
+        env:
+          TENDLY_E2E_CHROME: /usr/bin/google-chrome
+          TENDLY_E2E_FAILURES: ${{ runner.temp }}/input-focus
+        run: pnpm test:input-focus
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: input-focus-screenshots
+          path: ${{ runner.temp }}/input-focus
+          if-no-files-found: ignore
+          retention-days: 7

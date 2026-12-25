@@ -607,8 +607,11 @@ const acceptKey = formatChord(CHORDS.confirm),
   outline-offset: 2px;
 }
 .chat-answer.selected {
-  border-color: var(--accent);
   background: var(--accent-soft);
+}
+/* A typed answer keeps a neutral border: the accent there means the focus. */
+.chat-answer.selected:not(.chat-answer-other) {
+  border-color: var(--accent);
 }
 .chat-question:disabled .chat-answer {
   cursor: default;

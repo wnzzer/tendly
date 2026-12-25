@@ -104,11 +104,12 @@ Tendly 不做“霓虹赛博风”的炫技界面，而是以明亮、克制的�
 
 ### 输入框聚焦
 
-任何可输入的框（`input`、`textarea`、`select`、`contenteditable`、CodeMirror）聚焦时，只有用户看得见的最外层边框整圈换成 `--field-focus`，别的都不变：不加 outline、光晕或阴影，不改边框宽度和尺寸。线就画在原来的边框上，所以跟着圆角走，也不会被滚动容器裁掉。
+任何可输入的框（`input`、`textarea`、`select`、`contenteditable`、CodeMirror）聚焦时，只有用户看得见的最外层边框整圈换成 `--field-focus`，别的都不变：不加 outline、光晕或阴影，不改边框宽度、圆角和尺寸，也不改底色、文字和图标的颜色。线就画在原来的边框上，所以跟着圆角走，也不会被滚动容器裁掉。
 
 - 规则只有一处：`apps/web/src/styles.css` 里的 `--field-focus` 和它下面两条。组件里不写输入框自己的 `:focus` 样式。
 - 独立的输入框亮自己的边框，边框四边都要有。
 - 放在带外框的容器里（搜索框、聊天输入框、配对框…）时，容器加 `field-box`，里面的输入框 `border: 0`。容器平时看不见边框也要留 1px 透明边框，聚焦才不会挤动内容。一个框里只有一层边框。
+- 强调色边框只表示聚焦。框里已有内容或已选中时，用标记和底色表示，边框保持中性色，否则聚焦前后看不出差别（如审批里的「其他回答」）。
 - 聊天输入框的宽度、圆角、内边距只在 `ChatSessionPane.vue` 的 `.chat-composer-wrap` 变量里改；上方连着的工单把手用同一组变量，左右边缘和圆角才对得上。
 - 按钮、链接、菜单项和勾选框仍用键盘焦点环（`--focus`）。所在容器会裁切时，用 `outline-offset` 往里收，不能去掉。
 - 例外只有终端和整块铺满的文件编辑区：它们没有外框，由面板的选中态和光标表示焦点。例外写在 `tests/e2e/field-focus.mjs` 的 `EXCEPTIONS` 里，要带理由。
@@ -117,10 +118,10 @@ Tendly 不做“霓虹赛博风”的炫技界面，而是以明亮、克制的�
 
 ```sh
 pnpm build:web && cargo build -p tendly-server
-TENDLY_E2E_SHOTS=/tmp/focus node --test tests/e2e/input-focus.e2e.mjs
+TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 ```
 
-它用鼠标和键盘聚焦页面上每一个可见输入框，覆盖桌面和手机宽度、浅色和深色。新加的页面或弹窗有输入框时，在这个文件里加一个打开它的场景。CI 目前不跑浏览器检查，要在本地跑。
+它用鼠标点击和真实的 Tab 键聚焦页面上每一个可见输入框，覆盖桌面和手机宽度、浅色和深色。新加的页面或弹窗有输入框时，在这个文件里加一个打开它的场景，并用 `atLeast` 写明最少有几个输入框；确实没有的用 `none` 写原因。CI 的 Check 里有一个 Linux 任务 `input-focus` 只跑这一项，失败时把出错的输入框和页面截图传到该次运行的 artifact。其余 `tests/e2e` 不在 CI 里跑，仍要在本地跑。
 
 ## 5.0 动效
 

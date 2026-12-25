@@ -531,17 +531,12 @@ defineExpose({ revealSession });
   background: var(--fill);
   color: var(--faint);
   flex-shrink: 0;
-  transition:
-    background var(--duration-fast),
-    border-color var(--duration-fast);
+  transition: border-color var(--duration-fast);
 }
 .workspace-group-search > svg {
   flex: none;
   width: 16px;
   color: var(--faint);
-}
-.workspace-group-search:focus-within {
-  background: var(--surface);
 }
 .workspace-group-search > input {
   width: 100%;

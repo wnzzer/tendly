@@ -4,7 +4,9 @@
 // The rule itself is in field-focus.mjs. Each test opens a part of the app and
 // checks whatever fields are there, so a new one is checked by being shown.
 //
-// TENDLY_E2E_SHOTS=/some/dir also saves a picture of each focused field.
+// TENDLY_E2E_SHOTS=/some/dir saves a picture of each field, at rest and focused.
+// TENDLY_E2E_FAILURES=/some/dir saves only the wrong fields and the page a test
+// failed on; CI keeps those.
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -16,12 +18,12 @@ import { createSession, openBrowser, paneFor, row, sendMessage, setLayout, start
 
 const DESKTOP = { viewport: { width: 1440, height: 900 } };
 const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
-const SHOTS = process.env.TENDLY_E2E_SHOTS;
+const { TENDLY_E2E_SHOTS: SHOTS, TENDLY_E2E_FAILURES: FAILURES } = process.env;
 
 let gateway, browser, api, workspace, brain;
 const contexts = [];
 before(async () => {
-  if (SHOTS) await mkdir(SHOTS, { recursive: true });
+  for (const dir of [SHOTS, FAILURES]) if (dir) await mkdir(dir, { recursive: true });
   gateway = await startGateway();
   browser = await openBrowser(gateway, DESKTOP.viewport);
   api = browser.api;
@@ -33,8 +35,11 @@ before(async () => {
   const endpoint = await api('/endpoint-profiles', { name: 'Brain fixture', provider: 'claude_code', model: 'claude-sonnet-5-fixture', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } });
   brain = await api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: endpoint.id });
   brain.endpoint = endpoint.id;
+  // Its composer starts it when first focused, which brings its effort slider to life: not the focus's doing.
+  await api(`/sessions/${brain.id}/start`, {});
 });
-afterEach(async () => {
+afterEach(async t => {
+  if (FAILURES && !t.passed) for (const [index, page] of contexts.flatMap(context => context.pages()).entries()) await page.screenshot({ path: join(FAILURES, `${slug(t.name)}--page-${index}.png`) }).catch(() => {});
   for (const context of contexts.splice(0)) await context.close();
   await browser.reset();
   for (const session of await api('/sessions')) if (session.id !== brain.id && !['stopped', 'failed'].includes(session.status)) await api(`/sessions/${session.id}/stop`, {}).catch(() => {});
@@ -64,18 +69,24 @@ async function prefix(page, key) {
 }
 
 const slug = text => text.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 70);
-/** Checks the fields on show, that there are at least `atLeast`, and reports the wrong ones together. */
-async function check(page, what, { atLeast = 1, ...options } = {}) {
+/**
+ * Checks the fields on show, that there are at least `atLeast`, and reports the
+ * wrong ones together. A part of the app known to have none says why in `none`:
+ * once it has one, that has to go, so an empty page never passes unnoticed.
+ */
+async function check(page, what, { atLeast = 1, none, ...options } = {}) {
   const { width, height } = page.viewportSize();
-  const shot = SHOTS && (async ({ name, theme, rect }) => {
+  const shot = (SHOTS || FAILURES) && (async ({ name, theme, state, rect, wrong }) => {
     const x = Math.max(0, rect.left - 28), y = Math.max(0, rect.top - 28);
     const clip = { x, y, width: Math.min(width, rect.right + 28) - x, height: Math.min(height, rect.bottom + 28) - y };
-    if (clip.width > 0 && clip.height > 0) await page.screenshot({ path: join(SHOTS, `${slug(what)}--${slug(name)}-${width}-${theme}.png`), clip });
+    if (clip.width <= 0 || clip.height <= 0) return;
+    for (const dir of [SHOTS, wrong && FAILURES]) if (dir) await page.screenshot({ path: join(dir, `${slug(what)}--${slug(name)}-${width}-${theme}-${state}.png`), clip });
   });
   const { wrong, checked } = await checkFields(page, { ...options, shot });
-  if (process.env.TENDLY_E2E_FIELDS) console.log(`${what} (${width}): ${checked.join(' · ')}`);
-  assert.ok(checked.length >= atLeast, `${what}: ${checked.length} fields on show, expected ${atLeast}: ${checked.join(', ')}`);
+  if (process.env.TENDLY_E2E_FIELDS) console.log(`${what} (${width}) ${checked.length}: ${checked.join(' · ')}`);
   assert.deepEqual(wrong, [], `${what} at ${width}px`);
+  if (none) assert.deepEqual(checked, [], `${what} has fields now; it was left out because ${none}`);
+  else assert.ok(checked.length >= atLeast, `${what}: ${checked.length} fields on show, expected ${atLeast}: ${checked.join(', ')}`);
 }
 const box = locator => locator.evaluate(element => { const { left, right, top, bottom, width, height } = element.getBoundingClientRect(); return { left, right, top, bottom, width, height }; });
 function flush(a, b, what) {
@@ -102,6 +113,14 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     const page = await open(options);
     const pane = page.locator('.chat-pane');
     await say(page, 'hello');
+    await pane.locator('article.chat-message.assistant').first().waitFor();
+    // The page focuses its composer by itself; held back here, so the check is
+    // the first to, and sees it before.
+    await page.addInitScript(() => {
+      const { focus } = HTMLElement.prototype;
+      HTMLElement.prototype.focus = function (...options) { if (window.fieldFocus) focus.apply(this, options); };
+    });
+    await page.reload();
     await pane.locator('article.chat-message.assistant').first().waitFor();
     await check(page, 'conversation', { within: '.chat-composer' });
     await composerAligned(pane);
@@ -135,7 +154,12 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     const page = await open(options);
     await say(page, 'ask');
     await page.locator('.chat-approval-dock .chat-question').nth(1).waitFor();
-    await check(page, 'question', { within: '.chat-approval-dock', atLeast: 1 });
+    await check(page, 'question', { within: '.chat-approval-dock', atLeast: 2 });
+    // Once typed in, it is also the chosen answer: marked and tinted, with the border left for the focus.
+    const others = page.locator('.chat-answer-other input');
+    for (let index = 0; index < 2; index++) await others.nth(index).fill('review');
+    assert.equal(await page.locator('.chat-answer-other.selected').count(), 2);
+    await check(page, 'question answered', { within: '.chat-approval-dock', atLeast: 2 });
   });
 
   test(`${device}: a super agent's composer, empty and joined to the ticket sheet`, async () => {
@@ -170,7 +194,18 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     await check(page, 'sidebar', { within: '.workspace-sidebar' });
   });
 
-  for (const section of ['preferences', 'agents', 'endpoints', 'accounts', 'usage', 'system', 'remote', 'machines', 'updates']) {
+  const SECTIONS = {
+    preferences: { atLeast: 20 },
+    agents: { none: 'its settings are buttons' },
+    endpoints: { atLeast: 20 },
+    accounts: { none: 'the form for a new account opens on its own, below' },
+    usage: { atLeast: 3 },
+    system: { none: 'it only shows readings' },
+    remote: { none: 'its one control is a switch' },
+    machines: { atLeast: 2 },
+    updates: { none: 'its one control is a switch' },
+  };
+  for (const [section, fields] of Object.entries(SECTIONS)) {
     test(`${device}: settings, ${section}`, async () => {
       const page = await open(options, `/settings/${section}`);
       await page.locator('.settings-nav').waitFor();
@@ -178,7 +213,7 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) {
       if (section === 'endpoints') await page.locator('.profiles-list > .secondary-button, .profiles-list .secondary-button').first().click();
       await page.evaluate(() => { for (const fold of document.querySelectorAll('.page-shell details')) fold.open = true; });
       await page.waitForTimeout(200);
-      await check(page, `settings ${section}`, { within: '.page-shell', atLeast: { preferences: 9, endpoints: 6, machines: 1 }[section] ?? 0 });
+      await check(page, `settings ${section}`, { within: '.page-shell', ...fields });
     });
   }
 
@@ -194,7 +229,7 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     await chat();
     const page = await open(options, '/sessions');
     await page.locator('.sessions-search').waitFor();
-    await check(page, 'sessions', { within: '.page-shell', atLeast: 3 });
+    await check(page, 'sessions', { within: '.page-shell', atLeast: 5 });
   });
 
   test(`${device}: Git changes, history and worktrees`, async () => {
@@ -206,16 +241,18 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) {
     for (const [name, what] of [[/历史/, 'git history'], [/工作树/, 'git worktrees']]) {
       await pane.getByRole('tab', { name }).click();
       await page.waitForTimeout(500);
-      await check(page, what, { within: '.git-pane', atLeast: 0 });
+      await check(page, what, { within: '.git-pane' });
     }
   });
 
   test(`${device}: a file`, async () => {
     await setLayout(api, editorPane());
     const page = await open(options);
-    await page.locator('.file-pane, .code-surface').first().waitFor();
+    // A phone opens Markdown rendered.
+    if (phone) await page.getByRole('button', { name: '编辑', exact: true }).click();
+    await page.locator('.code-surface > textarea.code-editor').waitFor();
     await page.waitForTimeout(400);
-    await check(page, 'file', { within: '.dock-pane', atLeast: 0 });
+    await check(page, 'file', { within: '.dock-pane', none: 'the file itself is one of EXCEPTIONS' });
   });
 
   test(`${device}: signing in`, async () => {
@@ -232,16 +269,19 @@ for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) test(`
   await say(page, 'hello');
   await page.locator('article.chat-message.assistant').first().waitFor();
   await page.waitForTimeout(800);
-  const { wrong, checked } = await checkRings(page, '.chat-composer');
-  assert.ok(checked >= 4, `${checked} buttons in the composer`);
+  const { wrong, checked } = await checkRings(page, '.chat-composer', { reach: ['.chat-composer textarea', ...(device === 'desktop' ? ['.workspace-group-search input'] : [])] });
   assert.deepEqual(wrong, []);
+  assert.ok(checked >= 4, `${checked} buttons in the composer`);
   await page.goto(gateway.base + '/sessions');
   await page.locator('.sessions-search').waitFor();
-  assert.deepEqual((await checkRings(page, '.sessions-page')).wrong, []);
+  const sessions = await checkRings(page, '.sessions-page', { reach: ['.sessions-search input'] });
+  assert.deepEqual(sessions.wrong, []);
+  assert.ok(sessions.checked >= 1, `${sessions.checked} buttons on the sessions page`);
 });
 
 test('desktop: a super agent beside two other panes, and the messages it is given', async () => {
   const [one, two] = [await chat(), await chat('codex')];
+  for (const { id } of [one, two]) await api(`/sessions/${id}/start`, {}); // or the first focus does
   await setLayout(api, row(brainPane, paneFor('one', one), paneFor('two', two)));
   const page = await open(DESKTOP);
   await page.locator('.orch-chat .cm-content').waitFor();
@@ -258,7 +298,7 @@ test('desktop: the sidebar, the file panel and search in a conversation', async 
   await page.locator('article.chat-message.assistant').first().waitFor();
   await page.keyboard.press('ControlOrMeta+f');
   await page.locator('.chat-search').waitFor();
-  await check(page, 'canvas', { atLeast: 4 });
+  await check(page, 'canvas', { atLeast: 5 });
   const line = page.locator(`.workspace-groups [data-sidebar-session-id="${session.id}"]`);
   await line.locator('.workspace-session').focus();
   await page.keyboard.press('F2');
@@ -288,7 +328,8 @@ test('desktop: search in a terminal', async () => {
   await setLayout(api, paneFor('shell', session));
   const page = await open(DESKTOP);
   await page.locator('[data-pane-id="shell"] .terminal-host').click();
-  await page.keyboard.press('ControlOrMeta+f');
+  // Off a Mac, Ctrl+F is the shell's.
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+Shift+f');
   await page.locator('.terminal-search').waitFor();
   await check(page, 'terminal search', { within: '.terminal-search' });
 });
@@ -315,6 +356,7 @@ const DIALOGS = {
   'renaming a session': async page => { await page.locator('[data-pane-id="chat"]').click({ position: { x: 300, y: 200 } }); await page.keyboard.press('F2'); },
   'the memory': page => workspaceMenu(page, '记忆'),
 };
+const DIALOG_FIELDS = { 'adding a workspace': 4, 'the memory': 2 };
 for (const [name, show] of Object.entries(DIALOGS)) test(`desktop: the dialog for ${name}`, async () => {
   await setLayout(api, paneFor('chat', await chat()));
   const page = await open(DESKTOP);
@@ -322,11 +364,11 @@ for (const [name, show] of Object.entries(DIALOGS)) test(`desktop: the dialog fo
   await show(page);
   const dialog = page.getByRole('dialog').last();
   await dialog.waitFor();
-  await check(page, name);
+  await check(page, name, { atLeast: DIALOG_FIELDS[name] });
   if (name === 'a new session') {
     // In a worktree of its own it asks for a branch as well.
     await dialog.locator('.session-place label').nth(1).click();
-    await check(page, `${name} in a worktree`);
+    await check(page, `${name} in a worktree`, { atLeast: 3 });
     await dialog.locator('.session-place-setup button').click();
     await page.locator('.setup-field').first().waitFor();
     await check(page, 'preparing a worktree', { atLeast: 2 });
@@ -343,7 +385,59 @@ test('desktop: a new super agent, before there is one', async () => {
 test('desktop: a new account', async () => {
   const page = await open(DESKTOP, '/settings/accounts');
   await page.getByRole('button', { name: '添加账号' }).first().click();
-  await check(page, 'new account', { within: '.accounts-layout, dialog, [role=dialog]' });
+  await check(page, 'new account', { within: '.accounts-layout, dialog, [role=dialog]', atLeast: 2 });
+});
+
+/** Picks an entry of the menu that is open. */
+const choose = (page, item) => page.getByRole('menuitem', { name: item }).first().click();
+for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) test(`${device}: the Git dialogs`, async () => {
+  await setLayout(api, gitPane());
+  const page = await open(options);
+  const pane = page.locator('.git-pane'), dialog = page.getByRole('dialog').last();
+  await pane.locator('.commit-form textarea').waitFor();
+  for (const [item, what, atLeast] of [['远程与标签…', 'remotes', 4], ['储藏所有变更…', 'stash', 1], ['将分支合并到当前分支…', 'merge', 1]]) {
+    await pane.getByRole('button', { name: '更多 Git 操作' }).click();
+    await choose(page, item);
+    await dialog.waitFor();
+    if (what === 'remotes') await dialog.getByRole('button', { name: '编辑 origin' }).click();
+    await check(page, `git ${what}`, { within: '[role=dialog], dialog', atLeast });
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+  }
+  await pane.getByRole('tab', { name: /历史/ }).click();
+  if (device === 'phone') await pane.getByRole('button', { name: 'Initial 的更多操作' }).click();
+  else await pane.locator('.git-log-meta').first().click({ button: 'right' });
+  await choose(page, '在此创建标签…');
+  await dialog.waitFor();
+  await check(page, 'git tag', { within: '[role=dialog], dialog', atLeast: 2 });
+});
+
+test('desktop: loading existing sessions', async () => {
+  const page = await open(DESKTOP);
+  await workspaceMenu(page, '载入已有会话');
+  const dialog = page.getByRole('dialog').last();
+  await dialog.locator('.file-search input').waitFor();
+  await dialog.locator('.history-controls select:enabled').waitFor();
+  await check(page, 'load history', { atLeast: 2 });
+});
+
+test("desktop: an endpoint's balance, and a copy of it", async () => {
+  const page = await open(DESKTOP, '/settings/endpoints');
+  const menu = async item => { await page.locator('.profiles-list').getByRole('button', { name: 'Brain fixture 的操作' }).click(); await choose(page, item); };
+  await menu('复制为新配置');
+  await page.getByRole('dialog').waitFor();
+  await check(page, 'copying an endpoint', { within: '[role=dialog], dialog', atLeast: 3 });
+  await page.getByRole('dialog').getByRole('button', { name: '取消' }).click();
+  await page.getByRole('dialog').waitFor({ state: 'detached' });
+  await menu('编辑');
+  const editor = page.locator('.balance-fields');
+  await page.getByRole('radio', { name: '法币余额' }).click();
+  await editor.locator('.cm-content').waitFor();
+  const auth = editor.locator('select').first();
+  for (const [value, atLeast] of [['header', 8], ['query', 7]]) {
+    await auth.selectOption(value);
+    await check(page, `balance with a ${value}`, { within: '.balance-fields', atLeast });
+  }
 });
 
 test('phone: pasting into a dark terminal in the light interface', async () => {
@@ -363,16 +457,38 @@ test('phone: pasting into a dark terminal in the light interface', async () => {
   }
 });
 
-test("desktop: a ticket's properties, and a message to its worker", async () => {
-  const say = (session, content, target = { kind: 'session', id: session }) => api(`/sessions/${session}/conversation/message`, { id: randomUUID(), content, target_ref: target });
-  const call = (name, args) => `tendly-call ${JSON.stringify({ name, arguments: args })}`;
-  await say(brain.id, call('tendly_ticket', { action: 'plan', title: '修正合计', tickets: [{
+const tell = (session, content, target = { kind: 'session', id: session }) => api(`/sessions/${session}/conversation/message`, { id: randomUUID(), content, target_ref: target });
+const call = (name, args) => `tendly-call ${JSON.stringify({ name, arguments: args })}`;
+/** The super agent's one requirement, planned the first time it is asked for. */
+let planned;
+const plan = () => planned ??= (async () => {
+  await tell(brain.id, call('tendly_ticket', { action: 'plan', title: '修正合计', tickets: [{
     key: 'A', title: '修正合计', task: 'Correct the total', provider: 'claude_code', endpoint_id: brain.endpoint,
     deliverable: 'code', review: false, workspace: 'E2E', acceptance: [{ label: 'total.txt exists', kind: 'file', path: 'total.txt' }],
   }] }));
   let requirement;
   await until(async () => (requirement = (await api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.[0]), 20000, 'the plan');
-  const id = requirement.requirement?.id ?? requirement.id;
+  return requirement.requirement?.id ?? requirement.id;
+})();
+
+for (const [device, options] of [['desktop', DESKTOP], ['phone', PHONE]]) test(`${device}: a super agent's composer with a reference in it`, async () => {
+  await plan();
+  await setLayout(api, brainPane);
+  const page = await open(options);
+  const pane = page.locator('.orch-chat'), text = pane.locator('.chat-reference-editor .cm-content');
+  await text.click();
+  await page.keyboard.type('#修正');
+  await pane.getByRole('option', { name: /修正合计/ }).first().click();
+  await pane.locator('.chat-inline-reference').waitFor();
+  await page.keyboard.type(' look at this');
+  await page.waitForTimeout(1500); // its chips come in one by one
+  await check(page, 'super agent with a reference', { within: '.chat-composer' });
+  assert.equal(await pane.locator('.chat-inline-reference').count(), 1);
+  await composerAligned(pane);
+});
+
+test("desktop: a ticket's properties, and a message to its worker", async () => {
+  const id = await plan();
   const ticket = async () => (await api(`/orchestrator/requirements/${id}`)).tickets[0];
   await setLayout(api, brainPane);
   const draft = await open(DESKTOP, `/session/${brain.id}?orchestrator=1&requirement=${id}&ticket=${(await ticket()).id}`);
@@ -385,11 +501,16 @@ test("desktop: a ticket's properties, and a message to its worker", async () => 
   await api(`/orchestrator/requirements/${id}/approve`, null);
   await until(async () => { const now = await ticket(); return now.session_id && now.activity === 'idle'; }, 30000, 'the worker');
   const { id: ticketId, session_id: worker } = await ticket();
-  await say(worker, call('tendly_report', { state: 'ready', summary: '合计已修正' }), { kind: 'ticket', id: ticketId });
+  await tell(worker, call('tendly_report', { state: 'ready', summary: '合计已修正' }), { kind: 'ticket', id: ticketId });
   await until(async () => { const now = await ticket(); return now.stage === 'review' && now.acceptance[0].status === 'failed' && now.activity === 'idle'; }, 20000, 'the failed check');
   const page = await open(DESKTOP, `/session/${brain.id}?orchestrator=1&requirement=${id}&ticket=${ticketId}`);
   await page.locator('dialog').getByRole('button', { name: '看失败', exact: true }).click();
   await page.getByRole('button', { name: '让它修', exact: true }).click();
   await page.locator('form.orch-fix').getByRole('textbox').waitFor();
   await check(page, 'message to a worker', { within: 'form.orch-fix' });
+  // The same worker among the ones picked for a message to all.
+  const list = await open(DESKTOP);
+  await list.locator('.tr-pick').first().check({ force: true });
+  await list.locator('.orch-bar input').waitFor();
+  await check(list, 'message to the picked workers', { within: '.orch-bar' });
 });
