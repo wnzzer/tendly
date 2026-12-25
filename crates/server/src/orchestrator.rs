@@ -235,7 +235,7 @@ struct TicketInput {
     risk_reason: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Changes {
     workspace: Option<String>,
@@ -799,6 +799,38 @@ async fn validate_routing(state: &AppState, ticket: &Ticket) -> Result<(), ApiEr
     Ok(())
 }
 
+/// How often [`lock_unmoved`] reads again when the ticket moved meanwhile.
+const UNMOVED_TRIES: usize = 5;
+
+/// Take [`CHANGES`] with what `read` found out about a ticket. `read` may ask
+/// git or an endpoint, which can take minutes, so it runs before the lock:
+/// everyone's changes wait for that. What it found holds only for the ticket
+/// it was given, so it runs again if the ticket is another by then.
+async fn lock_unmoved<T, F, Fut>(
+    state: &AppState,
+    id: TicketId,
+    read: F,
+) -> Result<(tokio::sync::MutexGuard<'static, ()>, Ticket, T), ApiError>
+where
+    F: Fn(Ticket) -> Fut,
+    Fut: Future<Output = Result<T, ApiError>>,
+{
+    let mut seen = ticket_record(state, id).await?;
+    for _ in 0..UNMOVED_TRIES {
+        let found = read(seen.clone()).await?;
+        let change = CHANGES.lock().await;
+        let now = ticket_record(state, id).await?;
+        if now == seen {
+            return Ok((change, now, found));
+        }
+        seen = now;
+    }
+    Err(ApiError::conflict(format!(
+        "Ticket {} kept changing meanwhile; nothing was saved. Try again",
+        seen.key
+    )))
+}
+
 /// A plan with an explicit backup policy can be saved through an outage.
 async fn planned_endpoint(
     state: &AppState,
@@ -818,13 +850,13 @@ async fn planned_endpoint(
     check_endpoint(state, id, provider, key, model).await
 }
 
+/// A ticket as asked for, checked against its endpoint and repository, which
+/// may take a while: call it without [`CHANGES`]. [`place_ticket`] then puts it
+/// in a requirement.
 async fn new_ticket(
     state: &AppState,
-    requirement: &Requirement,
     input: TicketInput,
-    depends_on: Vec<TicketId>,
     created_by: &str,
-    defer_to_integration: bool,
 ) -> Result<Ticket, ApiError> {
     bounded("key", &input.key, 40)?;
     bounded("title", &input.title, TITLE_LIMIT)?;
@@ -858,7 +890,7 @@ async fn new_ticket(
     let base = ticket_base(input.base)?;
     let push_to = input.push_to.unwrap_or_default();
     validate_branches(state, workspace, isolated, base.as_deref(), &push_to).await?;
-    let mut acceptance = conditions(input.acceptance, Acceptance::defaults(deliverable))?;
+    let acceptance = conditions(input.acceptance, Acceptance::defaults(deliverable))?;
     let now = Utc::now();
     let risk = Risk::assign(
         input.risk,
@@ -867,31 +899,16 @@ async fn new_ticket(
         &push_to,
         now,
     );
-    configure_review(
-        state,
-        &mut acceptance,
-        deliverable,
-        input.review,
-        risk.tier,
-        integration,
-        defer_to_integration,
-        deliverable == Deliverable::Code || integration,
-    )
-    .await?;
     let ticket = Ticket {
         kind: None,
         follow_up_to: None,
         id: Uuid::new_v4(),
-        requirement_id: requirement.id,
+        requirement_id: Uuid::nil(),
         key: input.key.trim().to_owned(),
         title: input.title,
         task: input.task,
         deliverable,
-        stage: if requirement.status == RequirementStatus::Active {
-            TicketStage::Queued
-        } else {
-            TicketStage::Draft
-        },
+        stage: TicketStage::Draft,
         provider,
         endpoint_id: input.endpoint_id,
         routing: tendly_domain::TicketRouting {
@@ -917,7 +934,7 @@ async fn new_ticket(
         review: input.review,
         integration,
         scope: input.scope,
-        depends_on,
+        depends_on: Vec::new(),
         acceptance,
         session_id: None,
         created_by: created_by.to_owned(),
@@ -931,6 +948,34 @@ async fn new_ticket(
     };
     validate_routing(state, &ticket).await?;
     Ok(ticket)
+}
+
+/// Put a new ticket in its requirement, with what depends on the ledger. The
+/// caller holds [`CHANGES`].
+async fn place_ticket(
+    state: &AppState,
+    requirement: &Requirement,
+    ticket: &mut Ticket,
+    depends_on: Vec<TicketId>,
+    defer_to_integration: bool,
+) -> Result<(), ApiError> {
+    ticket.requirement_id = requirement.id;
+    ticket.depends_on = depends_on;
+    if requirement.status == RequirementStatus::Active {
+        ticket.stage = TicketStage::Queued;
+    }
+    let tier = ticket.tier();
+    configure_review(
+        state,
+        &mut ticket.acceptance,
+        ticket.deliverable,
+        ticket.review,
+        tier,
+        ticket.integration,
+        defer_to_integration,
+        ticket.deliverable == Deliverable::Code || ticket.integration,
+    )
+    .await
 }
 
 /// Ticket ids for the keys a ticket depends on.
@@ -2175,74 +2220,38 @@ async fn brain_call(
                 .collect();
             return settling::brain_end_review(state, brain, ids).await;
         }
-        _ => {}
-    }
-    let _change = CHANGES.lock().await;
-    match call {
+        // These ask the endpoint for its models and git about branches, and
+        // take the lock once they know.
         Call::Plan {
             title,
             goal,
             priority,
             acceptance,
             tickets,
-        } => plan(state, brain, title, goal, priority, acceptance, tickets).await,
+        } => return plan(state, brain, title, goal, priority, acceptance, tickets).await,
         Call::Add {
             requirement_id,
             ticket,
-        } => {
-            let (requirement, existing) = owned(state, brain, requirement_id).await?;
-            if matches!(
-                requirement.status,
-                RequirementStatus::Done | RequirementStatus::Cancelled
-            ) {
-                return Err(ApiError::conflict("That requirement is closed"));
-            }
-            if existing.len() >= TICKETS_LIMIT {
-                return Err(ApiError::bad(format!(
-                    "A requirement holds at most {TICKETS_LIMIT} tickets"
-                )));
-            }
-            if existing.iter().any(|t| t.key == ticket.key.trim()) {
-                return Err(ApiError::bad(format!(
-                    "The requirement already has a ticket {}",
-                    ticket.key
-                )));
-            }
-            let known: HashMap<String, TicketId> =
-                existing.iter().map(|t| (t.key.clone(), t.id)).collect();
-            let others = other_tickets(state, brain, requirement_id).await?;
-            if ticket.depends_on.iter().any(|key| key == ticket.key.trim()) {
-                return Err(ApiError::bad("A ticket cannot depend on itself"));
-            }
-            let depends_on = resolve(
-                &ticket.depends_on,
-                &known,
-                ticket.key.trim(),
-                Uuid::nil(),
-                &others,
-            )?;
-            let created =
-                new_ticket(state, &requirement, ticket, depends_on, "brain", false).await?;
-            let stored = created.clone();
-            db(state, move |store| store.add_ticket(&stored)).await?;
-            sync_deferred_constituents(state, &created).await?;
-            let (requirement, tickets) = load(state, requirement_id).await?;
-            Ok(
-                json!({ "added": created.id, "key": created.key, "stage": created.stage, "warning": crate::quota_reserve::ticket_warning(state, &created).await, "progress": progress(&requirement, &tickets) }),
-            )
+        } => return add(state, brain, requirement_id, ticket).await,
+        Call::Update { ticket_id, changes } => {
+            let ticket = ticket_record(state, ticket_id).await?;
+            owned(state, brain, ticket.requirement_id).await?;
+            let updated = update(state, brain, ticket_id, changes).await?;
+            return Ok(
+                json!({ "updated": updated.id, "stage": updated.stage, "warning": crate::quota_reserve::ticket_warning(state, &updated).await }),
+            );
+        }
+        _ => {}
+    }
+    let _change = CHANGES.lock().await;
+    match call {
+        Call::Plan { .. } | Call::Add { .. } | Call::Update { .. } => {
+            Err(ApiError::internal("planning is handled before the lock"))
         }
         Call::Restart { .. } => Err(ApiError::internal("restart is handled before the lock")),
         Call::AdoptReport { .. } => Err(ApiError::internal(
             "adopt_report is handled before the lock",
         )),
-        Call::Update { ticket_id, changes } => {
-            let ticket = ticket_record(state, ticket_id).await?;
-            let (_, tickets) = owned(state, brain, ticket.requirement_id).await?;
-            let updated = update(state, brain, ticket, &tickets, changes).await?;
-            Ok(
-                json!({ "updated": updated.id, "stage": updated.stage, "warning": crate::quota_reserve::ticket_warning(state, &updated).await }),
-            )
-        }
         Call::Cancel { .. } => Err(ApiError::internal("cancel is handled before the lock")),
         Call::Accept { .. } => Err(ApiError::internal("accept is handled before the lock")),
         Call::Settle { .. } | Call::EndReview { .. } => {
@@ -2264,6 +2273,56 @@ async fn brain_call(
             offset,
         } => brain_get(state, brain, requirement_id, ticket_id, fields, offset).await,
     }
+}
+
+/// Whether a ticket called `key` may join this requirement.
+fn may_add(requirement: &Requirement, existing: &[Ticket], key: &str) -> Result<(), ApiError> {
+    if matches!(
+        requirement.status,
+        RequirementStatus::Done | RequirementStatus::Cancelled
+    ) {
+        return Err(ApiError::conflict("That requirement is closed"));
+    }
+    if existing.len() >= TICKETS_LIMIT {
+        return Err(ApiError::bad(format!(
+            "A requirement holds at most {TICKETS_LIMIT} tickets"
+        )));
+    }
+    if existing.iter().any(|t| t.key == key.trim()) {
+        return Err(ApiError::bad(format!(
+            "The requirement already has a ticket {key}"
+        )));
+    }
+    Ok(())
+}
+
+async fn add(
+    state: &AppState,
+    brain: SessionId,
+    requirement_id: RequirementId,
+    input: TicketInput,
+) -> Result<Value, ApiError> {
+    let (requirement, existing) = owned(state, brain, requirement_id).await?;
+    may_add(&requirement, &existing, &input.key)?;
+    if input.depends_on.iter().any(|key| key == input.key.trim()) {
+        return Err(ApiError::bad("A ticket cannot depend on itself"));
+    }
+    let keys = input.depends_on.clone();
+    let mut created = new_ticket(state, input, "brain").await?;
+    let _change = CHANGES.lock().await;
+    let (requirement, existing) = owned(state, brain, requirement_id).await?;
+    may_add(&requirement, &existing, &created.key)?;
+    let known: HashMap<String, TicketId> = existing.iter().map(|t| (t.key.clone(), t.id)).collect();
+    let others = other_tickets(state, brain, requirement_id).await?;
+    let depends_on = resolve(&keys, &known, &created.key, Uuid::nil(), &others)?;
+    place_ticket(state, &requirement, &mut created, depends_on, false).await?;
+    let stored = created.clone();
+    db(state, move |store| store.add_ticket(&stored)).await?;
+    sync_deferred_constituents(state, &created).await?;
+    let (requirement, tickets) = load(state, requirement_id).await?;
+    Ok(
+        json!({ "added": created.id, "key": created.key, "stage": created.stage, "warning": crate::quota_reserve::ticket_warning(state, &created).await, "progress": progress(&requirement, &tickets) }),
+    )
 }
 
 async fn plan(
@@ -2322,24 +2381,29 @@ async fn plan(
             return Err(ApiError::bad(format!("Two tickets are called {key}")));
         }
     }
+    let mut drafted = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let keys = input.depends_on.clone();
+        drafted.push((keys, new_ticket(state, input, "brain").await?));
+    }
+    let _change = CHANGES.lock().await;
     let others = other_tickets(state, brain, requirement.id).await?;
     let existing_targets = db(state, move |store| store.integration_review_targets(brain)).await?;
-    let mut resolved = Vec::with_capacity(inputs.len());
+    let mut resolved = Vec::with_capacity(drafted.len());
     let mut covered_in_plan = HashSet::new();
-    for input in inputs {
-        let key = input.key.trim().to_owned();
-        let id = known[&key];
-        let depends_on = resolve(&input.depends_on, &known, &key, id, &others)?;
-        if input.integration == Some(true) {
+    for (keys, mut ticket) in drafted {
+        ticket.id = known[&ticket.key];
+        let depends_on = resolve(&keys, &known, &ticket.key, ticket.id, &others)?;
+        if ticket.integration {
             covered_in_plan.extend(depends_on.iter().copied());
         }
-        resolved.push((id, depends_on, input));
+        resolved.push((depends_on, ticket));
     }
     let mut tickets = Vec::new();
-    for (id, depends_on, input) in resolved {
-        let defer = covered_in_plan.contains(&id) || existing_targets.contains_key(&id);
-        let mut ticket = new_ticket(state, &requirement, input, depends_on, "brain", defer).await?;
-        ticket.id = id;
+    for (depends_on, mut ticket) in resolved {
+        let defer =
+            covered_in_plan.contains(&ticket.id) || existing_targets.contains_key(&ticket.id);
+        place_ticket(state, &requirement, &mut ticket, depends_on, defer).await?;
         tickets.push(ticket);
     }
     acyclic(&tickets)?;
@@ -2374,13 +2438,22 @@ async fn plan(
     }))
 }
 
-async fn update(
+/// A ticket with a brain's changes to what it is, checked against its endpoint
+/// and repository; the rest of [`update`] is about the ledger around it.
+struct Revised {
+    ticket: Ticket,
+    deliverable_changed: bool,
+    push_targets_changed: bool,
+    acceptance_changed: bool,
+    has_code_changes: bool,
+}
+
+/// May take a while: call it without [`CHANGES`].
+async fn revise(
     state: &AppState,
-    brain: SessionId,
     mut ticket: Ticket,
-    tickets: &[Ticket],
     changes: Changes,
-) -> Result<Ticket, ApiError> {
+) -> Result<Revised, ApiError> {
     if !matches!(ticket.stage, TicketStage::Draft | TicketStage::Queued) {
         return Err(ApiError::conflict(format!(
             "Ticket {} has started; send its worker a message, restart it elsewhere, or cancel it",
@@ -2510,11 +2583,6 @@ async fn update(
     if changes.review.is_some() {
         ticket.review = changes.review;
     }
-    let integration_changed = changes
-        .integration
-        .is_some_and(|value| value != ticket.integration);
-    let was_integration = ticket.integration;
-    let previous_depends = ticket.depends_on.clone();
     if let Some(integration) = changes.integration {
         ticket.integration = integration;
     }
@@ -2523,6 +2591,35 @@ async fn update(
             "Only a code ticket can be an integration ticket",
         ));
     }
+    let has_code_changes = ticket_has_code_changes(state, &ticket).await;
+    Ok(Revised {
+        ticket,
+        deliverable_changed,
+        push_targets_changed,
+        acceptance_changed,
+        has_code_changes,
+    })
+}
+
+async fn update(
+    state: &AppState,
+    brain: SessionId,
+    id: TicketId,
+    changes: Changes,
+) -> Result<Ticket, ApiError> {
+    let (_change, before, revised) =
+        lock_unmoved(state, id, |ticket| revise(state, ticket, changes.clone())).await?;
+    let Revised {
+        mut ticket,
+        deliverable_changed,
+        push_targets_changed,
+        acceptance_changed,
+        has_code_changes,
+    } = revised;
+    let (_, tickets) = owned(state, brain, ticket.requirement_id).await?;
+    let was_integration = before.integration;
+    let integration_changed = ticket.integration != was_integration;
+    let previous_depends = before.depends_on;
     // The brain may raise the tier, never lower it; the rules raise it on a
     // new deliverable or push target.
     let mut risk = ticket.risk();
@@ -2559,7 +2656,6 @@ async fn update(
         || integration_changed
     {
         let tier = ticket.tier();
-        let has_code_changes = ticket_has_code_changes(state, &ticket).await;
         if code_review_required(
             ticket.deliverable,
             tier,
@@ -3230,7 +3326,7 @@ async fn retry_route(
     Ok(Json(person_view(&state, &requirement, &tickets).await?))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecutorInput {
     provider: String,
@@ -3248,8 +3344,24 @@ async fn set_executor(
     Path(id): Path<TicketId>,
     Json(input): Json<ExecutorInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let _change = CHANGES.lock().await;
-    let mut ticket = ticket_record(&state, id).await?;
+    let (_change, _, ticket) = lock_unmoved(&state, id, |ticket| {
+        with_executor(&state, ticket, input.clone())
+    })
+    .await?;
+    let requirement = ticket.requirement_id;
+    db(&state, move |store| store.update_ticket(&ticket)).await?;
+    crate::scheduler::wake();
+    let (requirement, tickets) = load(&state, requirement).await?;
+    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+}
+
+/// The ticket with this executor, checked against the endpoint. May wait for
+/// its model list: call it without [`CHANGES`].
+async fn with_executor(
+    state: &AppState,
+    mut ticket: Ticket,
+    input: ExecutorInput,
+) -> Result<Ticket, ApiError> {
     if !matches!(ticket.stage, TicketStage::Draft | TicketStage::Queued) {
         return Err(ApiError::conflict(format!(
             "Ticket {} has started; restart it to run it elsewhere",
@@ -3265,7 +3377,7 @@ async fn set_executor(
         ticket.effort = crate::app::optional(input.effort);
     }
     let profile = check_endpoint(
-        &state,
+        state,
         input.endpoint_id,
         provider,
         &ticket.key,
@@ -3273,14 +3385,14 @@ async fn set_executor(
     )
     .await?;
     crate::ticket_models::validate(
-        &state,
+        state,
         &profile,
         ticket.model.as_deref(),
         ticket.effort.as_deref(),
     )
     .await?;
     ticket.codex_fast = crate::ticket_models::speed(
-        &state,
+        state,
         &profile,
         ticket.model.as_deref(),
         input.codex_fast,
@@ -3290,11 +3402,7 @@ async fn set_executor(
     ticket.provider = provider;
     ticket.endpoint_id = input.endpoint_id;
     ticket.updated_at = chrono::Utc::now();
-    let requirement = ticket.requirement_id;
-    db(&state, move |store| store.update_ticket(&ticket)).await?;
-    crate::scheduler::wake();
-    let (requirement, tickets) = load(&state, requirement).await?;
-    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+    Ok(ticket)
 }
 
 /// Where a restarted ticket goes on: a client, an endpoint and a model, each
@@ -4154,8 +4262,15 @@ async fn accept_ticket(
         None => None,
     };
     let (requirement, needs_eval, delivered, needs_legacy_review) = {
-        let _change = CHANGES.lock().await;
-        let mut ticket = ticket_record(state, id).await?;
+        let (_change, mut ticket, head) = if input.force && settled_by.is_none() {
+            lock_unmoved(state, id, |ticket| async move {
+                Ok(crate::verifier::head_to_deliver(state, &ticket).await)
+            })
+            .await?
+        } else {
+            let change = CHANGES.lock().await;
+            (change, ticket_record(state, id).await?, None)
+        };
         ensure_review(&ticket)?;
         let tier = ticket.tier();
         let needs_legacy_review = tier.requires_review()
@@ -4207,7 +4322,7 @@ async fn accept_ticket(
                     at: now,
                 });
             }
-            crate::verifier::preserve_after_delivery(state, &mut ticket).await;
+            crate::verifier::preserve_after_delivery(&mut ticket, head.as_deref());
         }
         for condition in &mut ticket.acceptance {
             if (!condition.met || condition.status == AcceptanceStatus::Skipped)
@@ -4367,8 +4482,11 @@ async fn set_risk(
     Json(input): Json<RiskInput>,
 ) -> Result<Json<Value>, ApiError> {
     let (requirement, stage) = {
-        let _change = CHANGES.lock().await;
-        let mut ticket = ticket_record(&state, id).await?;
+        let (_change, mut ticket, has_code_changes) = lock_unmoved(&state, id, |ticket| {
+            let state = &state;
+            async move { Ok(ticket_has_code_changes(state, &ticket).await) }
+        })
+        .await?;
         if matches!(
             ticket.stage,
             TicketStage::Delivered | TicketStage::Cancelled
@@ -4383,7 +4501,6 @@ async fn set_risk(
             .set_by_person(input.risk, input.reason, Utc::now())
             .map_err(ApiError::bad)?;
         if changed || ticket.risk_record.is_none() {
-            let has_code_changes = ticket_has_code_changes(&state, &ticket).await;
             let req_now = code_review_required(
                 ticket.deliverable,
                 input.risk,
@@ -4545,35 +4662,45 @@ fn ticket_conditions_met(ticket: &Ticket) -> bool {
             .all(|condition| condition.met && condition.status != AcceptanceStatus::Skipped)
 }
 
+/// Whether a ready report has to know which files this ticket changed.
+pub(crate) fn needs_changed_paths(ticket: &Ticket) -> bool {
+    let non_code_non_release =
+        ticket.deliverable != Deliverable::Code && ticket.deliverable != Deliverable::Release;
+    (ticket.tier() < RiskTier::R2 || non_code_non_release) && ticket.session_id.is_some()
+}
+
+/// The files a ticket changed, for [`prepare_ready_ticket`]. It asks git, so
+/// call it without [`CHANGES`].
+pub(crate) async fn ready_paths(state: &AppState, ticket: &Ticket) -> Option<Vec<String>> {
+    if !needs_changed_paths(ticket) {
+        return None;
+    }
+    match crate::verifier::changed_paths(state, ticket).await {
+        Ok(paths) => Some(paths),
+        Err(error) => {
+            if ticket.tier() < RiskTier::R2 {
+                tracing::warn!(
+                    "could not list ticket {}'s changes for its sensitive paths: {}",
+                    ticket.key,
+                    error.message
+                );
+            }
+            None
+        }
+    }
+}
+
 /// When a worker reports ready, a change under one of its workspace's
 /// sensitive paths raises the ticket to R2. Rules never lower a
 /// tier. A change Tendly cannot list is left to the tier the ticket had.
+/// `changed` is what [`ready_paths`] found for this ticket.
 pub(crate) async fn prepare_ready_ticket(
     state: &AppState,
     ticket: &mut Ticket,
+    changed: Option<&[String]>,
 ) -> Result<(), ApiError> {
-    let non_code_non_release =
-        ticket.deliverable != Deliverable::Code && ticket.deliverable != Deliverable::Release;
-    let changed =
-        if (ticket.tier() < RiskTier::R2 || non_code_non_release) && ticket.session_id.is_some() {
-            match crate::verifier::changed_paths(state, ticket).await {
-                Ok(paths) => Some(paths),
-                Err(error) => {
-                    if ticket.tier() < RiskTier::R2 {
-                        tracing::warn!(
-                            "could not list ticket {}'s changes for its sensitive paths: {}",
-                            ticket.key,
-                            error.message
-                        );
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
     if ticket.tier() < RiskTier::R2
-        && let Some(changed) = &changed
+        && let Some(changed) = changed
     {
         let patterns = crate::workspace_memory::sensitive_paths(state, ticket.workspace_id).await?;
         if !patterns.is_empty() {
@@ -4610,7 +4737,7 @@ pub(crate) async fn prepare_ready_ticket(
     } else if ticket.deliverable == Deliverable::Release {
         false
     } else {
-        changed.as_ref().is_some_and(|paths| !paths.is_empty())
+        changed.is_some_and(|paths| !paths.is_empty())
     };
     let req_id = ticket.requirement_id;
     let targets = db(state, move |store| {

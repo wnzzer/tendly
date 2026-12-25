@@ -60,5 +60,7 @@ const checking = computed(() => props.wait.state === "checking");
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1);
+  /* The buttons have no edge of their own: their words line up with the text above. */
+  margin-inline-start: -9px;
 }
 </style>

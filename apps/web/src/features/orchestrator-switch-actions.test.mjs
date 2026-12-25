@@ -326,3 +326,33 @@ test("the picked reviews can be ended while one of them already is, and are held
   assert.equal(held.length, 2);
   assert.equal(state.endReviewLocked, true);
 });
+
+test("a requirement's condition on its way holds no ticket, and an acceptance no other condition", async () => {
+  const { state, held, shown } = await openPane();
+  void state.toggleCondition({ requirementId: "r-a", index: 0 }, true);
+  assert.deepEqual([...state.pending.keys()], ["r-a#0"]);
+  assert.equal(state.locked("a1"), false);
+  void state.handleAccept(shown("a1"));
+  void state.handleAccept(shown("a2"));
+  void state.toggleCondition({ requirementId: "r-a", index: 1 }, true);
+  assert.deepEqual(
+    held.map(item => item.path.replace("/api/orchestrator/", "")),
+    ["requirements/r-a/acceptance/0", "tickets/a1/accept", "tickets/a2/accept", "requirements/r-a/acceptance/1"],
+  );
+  held[1].answer(view("r-a", [ticket("a1", { stage: "delivered" }), ticket("a2")]));
+  await settled();
+  assert.deepEqual([...state.pending.keys()].sort(), ["a2", "r-a#0", "r-a#1"]);
+});
+
+test("holds go when another super agent is shown, and none is left on the way back", async () => {
+  const { state, held, show, shown } = await openPane();
+  void state.toggleCondition({ requirementId: "r-a", index: 0 }, true);
+  void state.handleAccept(shown("a1"));
+  await show("B");
+  assert.equal(state.pending.size, 0);
+  assert.equal(state.locked("b1"), false);
+  await show("A");
+  assert.deepEqual([state.pending.size, state.locked("a1")], [0, false]);
+  void state.handleAccept(shown("a1"));
+  assert.equal(held.length, 3, "it can be asked again");
+});

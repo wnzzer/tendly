@@ -36,7 +36,7 @@ const ISSUE_LIMIT: usize = 2_000;
 /// What the checkout looked like when a job was handed out, by ticket and
 /// condition: a verdict on code that changed meanwhile is refused.
 mod repair;
-pub(crate) use repair::{preserve_after_delivery, worker_reported};
+pub(crate) use repair::{head_to_deliver, preserve_after_delivery, worker_reported};
 pub(crate) use repair::{repair_due, repair_message};
 
 static SNAPSHOTS: Mutex<Option<HashMap<(TicketId, usize), u64>>> = Mutex::new(None);

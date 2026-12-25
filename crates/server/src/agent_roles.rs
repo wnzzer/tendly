@@ -359,8 +359,8 @@ pub async fn report(
     };
     let cause = operation_ref.clone();
     let (stored, ready_ticket) = {
-        let _change = if report_state == ReportState::Ready {
-            Some(crate::orchestrator::CHANGES.lock().await)
+        let ready = if report_state == ReportState::Ready {
+            Some(crate::scheduler::lock_ready(state, session).await?)
         } else {
             None
         };
@@ -377,10 +377,11 @@ pub async fn report(
             )
         })
         .await?;
-        let ready_ticket = if report_state == ReportState::Ready {
-            crate::scheduler::ready_transition(state, session).await?
-        } else {
-            None
+        let ready_ticket = match &ready {
+            Some((_change, paths)) => {
+                crate::scheduler::ready_transition(state, session, paths).await?
+            }
+            None => None,
         };
         (stored, ready_ticket)
     };

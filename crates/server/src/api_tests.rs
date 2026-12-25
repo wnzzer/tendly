@@ -13,6 +13,8 @@ mod history_tests;
 mod host_tests;
 mod idle_stop_tests;
 mod launch_tests;
+#[cfg(unix)]
+mod ledger_lock_tests;
 mod memory_tests;
 mod orchestrator_tests;
 mod peer_tests;

@@ -360,14 +360,18 @@ pub(crate) async fn worker_reported(
     Ok(())
 }
 
-pub(crate) async fn preserve_after_delivery(state: &AppState, ticket: &mut Ticket) {
+/// The commit a ticket is delivered at, if a review goes on past its delivery.
+/// It asks git, so call it without `CHANGES`.
+pub(crate) async fn head_to_deliver(state: &AppState, ticket: &Ticket) -> Option<String> {
     if !ticket.acceptance.iter().any(continues_after_delivery) {
-        return;
+        return None;
     }
-    let head = match worker_of(state, ticket).await {
-        Ok(worker) => checkout_head(state, &worker).await,
-        Err(_) => None,
-    };
+    let worker = worker_of(state, ticket).await.ok()?;
+    checkout_head(state, &worker).await
+}
+
+/// Let its open reviews go on after delivery at `head` ([`head_to_deliver`]).
+pub(crate) fn preserve_after_delivery(ticket: &mut Ticket, head: Option<&str>) {
     for condition in ticket
         .acceptance
         .iter_mut()
@@ -376,7 +380,7 @@ pub(crate) async fn preserve_after_delivery(state: &AppState, ticket: &mut Ticke
         let running = is_running_review(condition);
         let retry = condition.review_retry.get_or_insert_default();
         retry.post_delivery = true;
-        retry.delivery_head.clone_from(&head);
+        retry.delivery_head = head.map(str::to_owned);
         if !running && !retry.paused {
             retry.requested = true;
         }

@@ -1347,12 +1347,54 @@ pub fn notify_brain(state: &AppState, brain: SessionId, target: Ref, text: Strin
     wake();
 }
 
+/// The files a ready worker's ticket changed, as read for that ticket.
+pub(crate) struct ReadyPaths(Option<Vec<String>>);
+
+/// Take CHANGES for a ready report, with the files its ticket changed. Git
+/// lists them before the lock, for everyone else's changes wait for that; it
+/// lists them again if what they were read for is different by then.
+pub(crate) async fn lock_ready(
+    state: &AppState,
+    session: SessionId,
+) -> Result<(tokio::sync::MutexGuard<'static, ()>, ReadyPaths), ApiError> {
+    // What the list depends on: whose work it is, from where, and whether the
+    // ticket needs one at all.
+    let read_for = |ticket: &Option<tendly_domain::Ticket>| {
+        ticket.as_ref().map(|ticket| {
+            (
+                ticket.id,
+                ticket.session_id,
+                ticket.review_base.clone(),
+                matches!(ticket.stage, TicketStage::Running | TicketStage::Review)
+                    && crate::orchestrator::needs_changed_paths(ticket),
+            )
+        })
+    };
+    let find = || db(state, move |store| store.ticket_of_session(session));
+    let mut seen = find().await?;
+    loop {
+        let paths = match &seen {
+            Some(ticket) if matches!(ticket.stage, TicketStage::Running | TicketStage::Review) => {
+                crate::orchestrator::ready_paths(state, ticket).await
+            }
+            _ => None,
+        };
+        let change = CHANGES.lock().await;
+        let now = find().await?;
+        if read_for(&now) == read_for(&seen) {
+            return Ok((change, ReadyPaths(paths)));
+        }
+        seen = now;
+    }
+}
+
 /// Move a ready worker's ticket to review. Call under CHANGES, in the
 /// same critical section as writing the report, so acceptance cannot race
 /// ahead of the sensitive-path check for a newer report.
 pub(crate) async fn ready_transition(
     state: &AppState,
     session: SessionId,
+    paths: &ReadyPaths,
 ) -> Result<Option<TicketId>, ApiError> {
     let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
         return Ok(None);
@@ -1360,7 +1402,7 @@ pub(crate) async fn ready_transition(
     if !matches!(ticket.stage, TicketStage::Running | TicketStage::Review) {
         return Ok(None);
     }
-    crate::orchestrator::prepare_ready_ticket(state, &mut ticket).await?;
+    crate::orchestrator::prepare_ready_ticket(state, &mut ticket, paths.0.as_deref()).await?;
     ticket.stage = TicketStage::Review;
     ticket.updated_at = Utc::now();
     let id = ticket.id;

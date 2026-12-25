@@ -1921,8 +1921,10 @@ async fn stale_ready_reports_are_rejected_by_acceptance_and_the_brain_tool() {
 
 async fn process_ready(f: &Fixture, worker: Uuid) {
     let ticket = {
-        let _change = crate::orchestrator::CHANGES.lock().await;
-        crate::scheduler::ready_transition(&f.state, worker)
+        let (_change, paths) = crate::scheduler::lock_ready(&f.state, worker)
+            .await
+            .unwrap();
+        crate::scheduler::ready_transition(&f.state, worker, &paths)
             .await
             .unwrap()
     };
@@ -7381,7 +7383,8 @@ async fn ready_commit_touching_sensitive_paths_raises_the_tier_before_delivery()
     )
     .unwrap();
     lowered.risk_record = Some(risk);
-    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered)
+    let paths = crate::orchestrator::ready_paths(&f.state, &lowered).await;
+    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered, paths.as_deref())
         .await
         .unwrap();
     assert_eq!(lowered.tier(), tendly_domain::RiskTier::R1);
@@ -7393,14 +7396,16 @@ async fn ready_commit_touching_sensitive_paths_raises_the_tier_before_delivery()
     )
     .unwrap();
     lowered.risk_record = Some(risk);
-    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered)
+    let paths = crate::orchestrator::ready_paths(&f.state, &lowered).await;
+    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered, paths.as_deref())
         .await
         .unwrap();
     assert_eq!(lowered.tier(), tendly_domain::RiskTier::R0);
     std::fs::write(repo.join("migrations/another.sql"), "SELECT 2;").unwrap();
     git(&repo, &["add", "migrations/another.sql"]);
     git(&repo, &["commit", "-qm", "Another sensitive change"]);
-    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered)
+    let paths = crate::orchestrator::ready_paths(&f.state, &lowered).await;
+    crate::orchestrator::prepare_ready_ticket(&f.state, &mut lowered, paths.as_deref())
         .await
         .unwrap();
     assert_eq!(lowered.tier(), tendly_domain::RiskTier::R2);

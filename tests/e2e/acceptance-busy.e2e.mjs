@@ -1,0 +1,194 @@
+// What waits for acceptance stays usable while the server is slow: a
+// requirement's condition whose answer never comes holds only itself, and is
+// said to be unanswered with a way on; an answer that got lost is found by
+// asking how things stand; a refused tick goes back with its reason beside it.
+// On a desktop window and on one 390 pixels wide, at the same time.
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { test } from 'node:test';
+import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
+
+const TICK = '**/api/orchestrator/requirements/*/acceptance/*';
+const ACCEPT = '**/api/orchestrator/tickets/*/accept';
+const LIST = '**/api/orchestrator/requirements?*';
+/** The page asks after 10 seconds without an answer. */
+const ASKED = 20_000;
+const SHOTS = process.env.TENDLY_E2E_SHOTS;
+
+test('a slow answer holds only what it is about, and is not waited for in silence', async t => {
+  const gateway = await startGateway();
+  t.after(() => gateway.stop());
+  const browser = await openBrowser(gateway);
+  t.after(() => browser.close());
+  if (SHOTS) await mkdir(SHOTS, { recursive: true });
+  const { api } = browser;
+  const claude = await api('/endpoint-profiles', { name: 'Claude fixture', provider: 'claude_code', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } });
+  await api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
+  const brain = await api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: claude.id });
+  const say = (session, content, target = { kind: 'session', id: session }) =>
+    api(`/sessions/${session}/conversation/message`, { id: randomUUID(), content, target_ref: target });
+  const call = (name, args) => `tendly-call ${JSON.stringify({ name, arguments: args })}`;
+  const spec = key => ({
+    key, title: `Conclusion ${key}`, task: 'Look into it', provider: 'claude_code', endpoint_id: claude.id,
+    deliverable: 'conclusion', workspace: 'E2E', acceptance: [{ label: 'Read by the person', kind: 'person' }],
+  });
+  const all = async () => (await api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements ?? [];
+
+  /** One requirement in review for each window: neither changes what the other shows. */
+  const plan = async name => {
+    const acceptance = ['Read as a whole', 'The team was told'].map(label => ({ label, kind: 'person' }));
+    await say(brain.id, call('tendly_ticket', { action: 'plan', title: name, acceptance, tickets: ['A', 'B', 'C'].map(key => spec(`${name}-${key}`)) }));
+    let id;
+    await until(async () => (id = (await all()).find(view => view.requirement.title === name)?.requirement.id), 20000, `the plan ${name}`);
+    await api(`/orchestrator/requirements/${id}/approve`, null);
+    return id;
+  };
+  const wide = await plan('Wide'), narrow = await plan('Narrow');
+  const read = id => api(`/orchestrator/requirements/${id}`);
+  const ready = new Set();
+  await until(async () => {
+    const tickets = (await Promise.all([wide, narrow].map(read))).flatMap(view => view.tickets);
+    for (const ticket of tickets)
+      if (!ready.has(ticket.id) && ticket.stage === 'running' && ticket.session_id && ticket.activity === 'idle') {
+        ready.add(ticket.id);
+        await say(ticket.session_id, call('tendly_report', { state: 'ready', summary: `${ticket.key} is done` }), { kind: 'ticket', id: ticket.id });
+      }
+    return tickets.every(ticket => ticket.stage === 'review');
+  }, 90000, 'every ticket to wait for acceptance');
+  await setLayout(api, { type: 'pane', id: 'orchestrator', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
+
+  const run = async (name, id, options) => {
+    const [a, b, c] = (await read(id)).tickets.sort((x, y) => x.key.localeCompare(y.key));
+    const stage = async ticket => (await read(id)).tickets.find(item => item.id === ticket.id).stage;
+    const met = async index => (await read(id)).requirement.acceptance[index].met;
+    const context = await browser.browser.newContext({ locale: 'zh-CN', ...options });
+    t.after(() => context.close());
+    await context.request.post(gateway.base + '/api/auth', { headers: { 'X-Tendly-Client': 'web' }, data: { token: gateway.token } });
+    const page = await context.newPage();
+    const shot = async what => SHOTS && page.screenshot({ path: `${SHOTS}/${name}-${what}.png` });
+    await page.goto(gateway.base);
+    // On a phone the tickets are behind a button.
+    if (options.isMobile) await page.locator('button', { hasText: /^工单/ }).first().click();
+    const row = ticket => page.locator(`.tr-line[data-ticket="${ticket.id}"]`);
+    await row(a).waitFor();
+    assert.equal(await page.evaluate(() => innerWidth), options.viewport.width);
+    const dialog = page.locator('dialog[open]');
+    const button = label => dialog.getByRole('button', { name: label, exact: true });
+    const close = async () => { await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' }); };
+    const openTicket = async ticket => { await row(ticket).locator('.tr').click(); await dialog.waitFor(); };
+    const openRequirement = async () => {
+      const group = page.locator('.gh-info');
+      const own = await group.count() === 1 ? group : group.nth(await page.evaluate(ticket => {
+        const line = document.querySelector(`.tr-line[data-ticket="${ticket}"]`);
+        const heads = [...document.querySelectorAll('.gh-info')];
+        // The last heading before the ticket's row is its requirement's.
+        return heads.findLastIndex(head => head.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING);
+      }, a.id));
+      await own.click();
+      await dialog.locator('.ac-check').first().waitFor();
+    };
+    const condition = index => dialog.locator('.ac-item').filter({ has: page.locator('.ac-check') }).nth(index);
+    const spinning = () => page.evaluate(() =>
+      [...document.querySelectorAll('.tr-line')].filter(line => line.querySelector('.spinner')).map(line => line.dataset.ticket));
+
+    // Held for good, refused, answered nowhere, or let through. The routes stay
+    // to the end: taking one away lets go of the requests it held.
+    const hold = () => {}, pass = route => route.continue();
+    const answer = { tick: hold, accept: pass, list: pass }, sent = { tick: 0, accept: 0, list: 0 };
+    for (const [what, pattern] of Object.entries({ tick: TICK, accept: ACCEPT, list: LIST }))
+      await page.route(pattern, route => (sent[what]++, answer[what](route)));
+
+    // 1. The first condition is ticked and nobody answers. It says so in the first frames.
+    await openRequirement();
+    const named = await page.evaluate(() => new Promise(done => {
+      const box = document.querySelector('dialog[open] .ac-check');
+      const item = box.closest('.ac-item');
+      const start = performance.now();
+      let frames = 0;
+      box.click();
+      const frame = () => (frames++, item.querySelector('.spinner') ? done({ frames, ms: performance.now() - start }) : requestAnimationFrame(frame));
+      requestAnimationFrame(frame);
+    }));
+    t.diagnostic(`${name}: the tick said so after ${named.frames} frame(s), ${Math.round(named.ms)} ms`);
+    assert.ok(named.frames <= 2, `${name}: it said so after ${named.frames} frames`);
+    const askedAt = Date.now();
+    await shot('1-tick-held');
+    assert.equal(await condition(1).locator('.ac-check').isEnabled(), true, 'the other condition can be ticked');
+    await close();
+    // No ticket turns or is held for it, and one is accepted meanwhile.
+    assert.deepEqual(await spinning(), []);
+    assert.equal(await page.locator('.tr-line :is(button, .tr-pill):disabled').count(), 0);
+    await openTicket(a);
+    await button('验收').click();
+    await until(async () => await stage(a) === 'delivered', 5000, `${name}: A delivered while the tick waits`);
+    await button('正在验收…').waitFor({ state: 'hidden' });
+    await shot('2-other-accepted');
+    await close();
+    assert.ok(Date.now() - askedAt < 10_000, 'all that happened while the tick was still being waited for');
+
+    // 2. It does not turn for ever: it says what it waits for, and can be sent again.
+    await openRequirement();
+    const wait = dialog.locator('[data-wait="not_done"]');
+    await wait.waitFor({ timeout: ASKED });
+    assert.equal(await condition(0).locator('.ac-check').isChecked(), false, 'nothing is claimed');
+    assert.equal(await dialog.locator('.ac-item .spinner').count(), 0);
+    await shot('3-tick-unanswered');
+    assert.equal(sent.tick, 1, 'nothing was sent twice by itself');
+    answer.tick = pass;
+    await wait.getByRole('button', { name: '重试', exact: true }).click();
+    await until(() => met(0), 5000, `${name}: the condition met`);
+    await wait.waitFor({ state: 'hidden' });
+    await until(() => condition(0).locator('.ac-check').isChecked(), 5000, `${name}: the box ticked`);
+
+    // 3. Refused, the tick goes back, says why beside it, and can be tried again.
+    answer.tick = route => route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"The requirement is being checked"}' });
+    await condition(1).locator('.ac-check').click();
+    const reason = condition(1).getByRole('alert');
+    await reason.waitFor();
+    assert.match(await reason.innerText(), /The requirement is being checked/);
+    assert.equal(await condition(1).locator('.ac-check').isChecked(), false);
+    assert.equal(await condition(1).locator('.ac-check').isEnabled(), true);
+    assert.equal(await condition(0).getByRole('alert').count(), 0);
+    await shot('4-tick-refused');
+    answer.tick = pass;
+    await reason.getByRole('button').click();
+    await until(() => met(1), 5000, `${name}: the second condition met`);
+    await reason.waitFor({ state: 'hidden' });
+    await close();
+
+    // 4. Accepted, but the answer is lost: how things stand is asked, not the acceptance again.
+    const before = sent.accept;
+    answer.accept = route => route.fetch();
+    await openTicket(b);
+    await button('验收').click();
+    await until(() => stage(b).then(now => now === 'delivered'), 5000, `${name}: B delivered`);
+    await close();
+    await until(async () => !(await spinning()).includes(b.id), ASKED, `${name}: B stops turning`);
+    await row(b).locator('[data-action="accept"]').waitFor({ state: 'hidden' });
+    assert.equal(sent.accept, before + 1);
+
+    // 5. Never answered and given up: nothing is left held. And an answer ends it
+    // by itself, with the list that is read behind it still on its way.
+    answer.accept = hold;
+    await openTicket(c);
+    await button('验收').click();
+    await dialog.locator('[data-wait="not_done"]').waitFor({ timeout: ASKED });
+    await shot('5-accept-unanswered');
+    await close();
+    assert.deepEqual(await spinning(), [], 'nothing turns once nothing is known to go on');
+    await openTicket(c);
+    await dialog.getByRole('button', { name: '不再等待', exact: true }).click();
+    await button('验收').waitFor();
+    assert.equal(await button('验收').isEnabled(), true);
+    answer.accept = pass;
+    answer.list = hold;
+    await button('验收').click();
+    await until(async () => await stage(c) === 'delivered', 5000, `${name}: C delivered`);
+    await button('正在验收…').waitFor({ state: 'hidden', timeout: 5000 });
+  };
+  await Promise.all([
+    run('desktop', wide, { viewport: { width: 1440, height: 900 } }),
+    run('390', narrow, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }),
+  ]);
+});
