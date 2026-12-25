@@ -1,8 +1,11 @@
+import { reactive } from "vue";
 import type { ObjectRef } from "./orchestrator";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { Attachment } from "./attachment-state";
 import { validMentions, type MessageMention } from "./brain-mentions";
+import { dropKept, keep, readKept } from "./chat-storage";
 import type { ComposerReference } from "./composer-references";
+import type { QueuedMessage } from "./message-queue";
 
 /** A model exactly as the native client described it. `efforts` lists the
  * thinking depths that model supports; a model that states none supports none,
@@ -915,6 +918,18 @@ export interface SentMessage {
   /** It waits for a stopped session, which can be resumed. */
   parked?: boolean;
   mentions?: ObjectRef[];
+  /** A message written into a running turn: what it takes to make the same request again, or to queue it. */
+  steer?: SteeredMessage;
+}
+export interface SteeredMessage extends SentUnder {
+  item: QueuedMessage;
+}
+/** The state of things a message was sent under. */
+interface SentUnder {
+  profileId?: string | null;
+  configurationRevision?: number;
+  /** The last event of the conversation then: the message, if it arrived, comes after. */
+  after?: number;
 }
 export interface ChatDraft {
   text: string;
@@ -922,7 +937,7 @@ export interface ChatDraft {
   references?: ComposerReference[];
   /** Files attached and not yet sent; kept here, with the text, past a tab switch. */
   attachments?: Attachment[];
-  pending?: {
+  pending?: SentUnder & {
     id: string;
     /** What went on the wire: trimmed, and with any attachment header. */
     content: string;
@@ -931,13 +946,13 @@ export interface ChatDraft {
      * comparing against it left the composer holding a message already sent. */
     text: string;
     state: "sending" | "unknown";
-    profileId?: string | null;
-    configurationRevision?: number;
     targetRef?: ObjectRef;
     /** Tickets and requirements the message references; the recipient is still `targetRef`. */
     mentions?: ObjectRef[];
     /** A message released from the local queue does not consume the draft being edited. */
     fromQueue?: boolean;
+    /** That message as it was queued: refused, it goes back there. */
+    queued?: QueuedMessage;
     /** A failed turn's message sent again from the conversation, where it still stands: never in the composer. */
     again?: boolean;
     steer?: boolean;
@@ -952,20 +967,66 @@ export interface ChatDraft {
   /** Messages `pending` is through with that the conversation still lacks, oldest first; only ever shown. */
   sent?: SentMessage[];
 }
-export function createChatDraftStore() {
+/** What a reload must not lose of a draft; nothing when there is nothing. */
+function draftToKeep(draft: ChatDraft): ChatDraft | undefined {
+  const { text, references, attachments, pending, notice } = draft;
+  // One the server took is in the conversation, and one it refused has its words back in the composer.
+  const sent = draft.sent?.filter(message => message.steer && ["sending", "unknown"].includes(message.state));
+  if (!text && !references?.length && !attachments?.length && !pending && !sent?.length) return undefined;
+  return { text, references, attachments, pending, sent, ...(pending ? { notice } : {}) };
+}
+/**
+ * The draft a reload left. A message on its way then has no answer to wait for
+ * any more: it may have been sent, and its words are back in the composer.
+ */
+function keptDraft(id: string): ChatDraft {
+  const kept = readKept("draft", id) as ChatDraft | undefined;
+  if (!kept || typeof kept !== "object" || typeof kept.text !== "string") return { text: "" };
+  const { pending } = kept;
+  if (pending) {
+    restoreSent(kept);
+    if (pending.state === "sending") kept.notice = uncertainNote(!!pending.fromQueue || !!pending.again);
+    pending.state = "unknown";
+  }
+  kept.sent = kept.sent?.map(message =>
+    message.state === "sending" ? { ...message, state: "unknown", note: uncertainNote(true) } : message,
+  );
+  return kept;
+}
+/** Said of a message that may have been sent. One from the queue, a steer or one sent again is not in the composer. */
+export const uncertainNote = (elsewhere: boolean) =>
+  elsewhere
+    ? "This may have been sent: no confirmation came back. It is not sent again on its own. Refresh the conversation before deciding what to do."
+    : "This may have been sent: no confirmation came back. Your draft is kept, and it is not sent again on its own. Refresh the conversation before deciding what to do.";
+/** Drafts by session. `kept` ones are still there after the page is reloaded (chat-storage.ts). */
+export function createChatDraftStore(kept = false) {
   const drafts = new Map<string, ChatDraft>();
   return {
     get(id: string): ChatDraft {
       let draft = drafts.get(id);
       if (!draft) {
-        draft = { text: "" };
-        drafts.set(id, draft);
+        const made: ChatDraft = kept ? reactive(keptDraft(id)) : { text: "" };
+        draft = made;
+        drafts.set(id, made);
+        if (kept)
+          keep(
+            "draft",
+            id,
+            made,
+            () => draftToKeep(made),
+            () => [made.pending, ...(made.sent ?? [])].map(message => message && message.id + message.state).join(),
+          );
       }
       return draft;
     },
+    /** The session is gone, and what was being written to it. */
+    forget(id: string) {
+      dropKept("draft", id);
+      drafts.delete(id);
+    },
   };
 }
-export const chatDrafts = createChatDraftStore();
+export const chatDrafts = createChatDraftStore(true);
 export function clearSentDraft(draft: ChatDraft, text: string) {
   const pending = draft.pending;
   if (pending?.fromQueue || pending?.again || pending?.taken) return;
@@ -1060,14 +1121,21 @@ export function pendingMessageRetry(
 ) {
   const pending = draft.pending;
   if (!pending || pending.state !== "unknown") throw Error("There is no uncertain message to retry.");
+  sameEndpoint(pending, session);
+  return { id: pending.id, content: pending.content };
+}
+/** Throws when the session no longer runs as it did when the message went out. */
+export function sameEndpoint(
+  sent: SentUnder,
+  session: Pick<Session, "endpoint_profile_id" | "configuration_revision">,
+) {
   if (
-    (pending.profileId ?? null) !== (session.endpoint_profile_id ?? null) ||
-    (pending.configurationRevision ?? 0) !== (session.configuration_revision ?? 0)
+    (sent.profileId ?? null) !== (session.endpoint_profile_id ?? null) ||
+    (sent.configurationRevision ?? 0) !== (session.configuration_revision ?? 0)
   )
     throw Error(
       "The endpoint changed while delivery was uncertain. This request will not be retried with another account.",
     );
-  return { id: pending.id, content: pending.content };
 }
 export function sessionConfigurationPayload(
   session: Session,

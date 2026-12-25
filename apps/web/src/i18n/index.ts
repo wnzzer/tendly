@@ -273,6 +273,9 @@ export const zhCN: Readonly<Record<string, string>> = {
     "未处理的原生权限确认过多，请重新连接视图后继续。",
   "A native control event exceeds the supported display limit.": "原生控制事件超过可展示的大小限制。",
   "Retry the same message request": "手动重试同一消息请求",
+  "Never mind it": "不用管它了",
+  "Clears only this mark. The message is neither deleted nor sent again.":
+    "只清除这条提示，不删除消息，也不会重发。",
   "There is no uncertain message to retry.": "没有待确认发送结果的消息可供重试。",
   "The endpoint changed while delivery was uncertain. This request will not be retried with another account.":
     "发送结果未确认期间端点已改变，不会把该请求重试发送给其他账号。",
@@ -614,6 +617,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   Edit: "编辑",
   "Remove from queue": "移出队列",
   "Sent in order when the agent finishes.": "Agent 完成当前任务后按顺序发送。",
+  "This turn is not over yet. It is sent once more when it ends.": "这一轮还没结束，结束后会再发一次。",
+  "Paused after the page was reloaded. Nothing is sent until you go on.": "刷新后已暂停，点继续才会发送。",
+  "Deal with the message that may have been sent first; these wait for it.":
+    "先处理上面“可能已发出”的那条消息，之后才会继续发送。",
   "Queue message": "加入队列",
   "Branches and worktrees": "分支与 worktree",
   Branches: "分支",

@@ -3,8 +3,9 @@ import type { LayoutDocument, PaneNode, Session } from "@tendly/protocol";
 import { flattenPanes } from "../layout/layout-engine";
 import { ApiConnectionError, ApiError, json, request } from "./api";
 import { backendCapabilities } from "./backend-capabilities";
-import { conversationView, type ChatEvent } from "./chat-model";
+import { chatDrafts, conversationView, type ChatEvent } from "./chat-model";
 import { conversationCache } from "./conversation-cache";
+import { messageQueue } from "./message-queue";
 import { paneSession, paneString, renameSessionPanes } from "./pane-context";
 import { sessionConnections } from "./session-connection";
 import { isEphemeralSession } from "./session-list";
@@ -108,7 +109,11 @@ export function useSessionChanges({ sessions, layout, canvas, report, t, touch, 
   function forget(ids: readonly string[]) {
     const gone = new Set(ids);
     sessions.value = sessions.value.filter(item => !gone.has(item.id));
-    for (const id of ids) sessionConnections.ended(id);
+    for (const id of ids) {
+      sessionConnections.ended(id);
+      chatDrafts.forget(id);
+      messageQueue.forget(id);
+    }
   }
   async function archiveSession(
     session: Session,

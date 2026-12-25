@@ -9,6 +9,7 @@ import {
   acknowledgeReceipt,
   clearSentDraft,
   restoreSent,
+  uncertainNote,
   type ChatDraft,
   type ChatItem,
   type SentMessage,
@@ -23,6 +24,7 @@ export function pendingMessage(
   content: string,
   text: string,
   session: Pick<Session, "endpoint_profile_id" | "configuration_revision">,
+  after?: number,
 ): Pending {
   return {
     id,
@@ -31,6 +33,7 @@ export function pendingMessage(
     state: "sending",
     profileId: session.endpoint_profile_id,
     configurationRevision: session.configuration_revision ?? 0,
+    ...(after === undefined ? {} : { after }),
   };
 }
 
@@ -44,6 +47,18 @@ export function deliveryUncertain(cause: unknown): boolean {
   const status = Number(cause.status);
   return status >= 500 || status < 400;
 }
+
+/**
+ * Refusals that end with the turn that is running: the same message can go once
+ * it has. Every other 4xx (an endpoint changed meanwhile, a session gone or out
+ * of slots, text too long) would only be repeated by sending it again.
+ */
+const UNTIL_TURN_ENDS = new Set([
+  "Wait for the active turn and its approvals before sending another message",
+  "Wait for the client switch to finish",
+]);
+export const turnStillGoing = (cause: unknown): boolean =>
+  cause instanceof Error && "status" in cause && cause.status === 409 && UNTIL_TURN_ENDS.has(cause.message);
 
 /** What a message sent to a supervised session says beside it, by how it was delivered. */
 const DELIVERY_NOTE: Partial<Record<NonNullable<RoutingReceipt["delivery"]>, string>> = {
@@ -63,6 +78,21 @@ export function keepSent(draft: ChatDraft, message: SentMessage) {
 }
 export function forgetSent(draft: ChatDraft, id: string) {
   if (draft.sent?.length) draft.sent = draft.sent.filter(message => message.id !== id);
+}
+/** The person has seen that a message may have been sent, and leaves it at that: only the mark goes. */
+export function letGo(draft: ChatDraft, id: string) {
+  if (draft.pending?.id === id && draft.pending.state === "unknown") {
+    draft.pending = undefined;
+    draft.notice = undefined;
+  }
+  forgetSent(draft, id);
+}
+/** The messages that may have been sent, which nothing goes out by itself after. */
+export function uncertainMessages(draft: ChatDraft): { id: string; after?: number }[] {
+  const steered = (draft.sent ?? []).flatMap(({ id, state, steer }) =>
+    state === "unknown" ? [{ id, after: steer?.after }] : [],
+  );
+  return draft.pending?.state === "unknown" ? [draft.pending, ...steered] : steered;
 }
 /** A message that was refused is shown until the next one leaves the composer: its words went back there. */
 export function forgetFailed(draft: ChatDraft) {
@@ -158,10 +188,7 @@ export function settleFailed(draft: ChatDraft, messageId: string, content: strin
     draft.pending.state = "unknown";
     draft.pending.reason = errorMessage(cause);
     // One from the queue, or sent again, was never in the composer.
-    draft.notice =
-      draft.pending.fromQueue || again
-        ? "This may have been sent: no confirmation came back. It is not sent again on its own. Refresh the conversation before deciding what to do."
-        : "This may have been sent: no confirmation came back. Your draft is kept, and it is not sent again on its own. Refresh the conversation before deciding what to do.";
+    draft.notice = uncertainNote(!!draft.pending.fromQueue || !!again);
   } else {
     refuseSent(draft, errorMessage(cause));
     // One taken from the composer has its files back as chips: never their wire header as text.

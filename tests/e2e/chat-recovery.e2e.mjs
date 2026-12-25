@@ -1,0 +1,447 @@
+// What becomes of a message when the answer to it is lost, when it is refused,
+// and when the page is reloaded meanwhile. Three things hold throughout: the
+// conversation never gets it twice, its words are never lost, and what may
+// have arrived is never sent again by the page itself.
+import { after, afterEach, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createSession, openBrowser, paneFor, sendMessage, setLayout, startGateway, until } from './harness.mjs';
+
+const SHOTS = process.env.TENDLY_E2E_SHOTS;
+const PHONE = { width: 390, height: 844 };
+let gateway, browser, workspace, profile;
+before(async () => {
+  gateway = await startGateway();
+  browser = await openBrowser(gateway, { width: 1200, height: 820 });
+  workspace = await browser.api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
+  profile = await browser.api('/endpoint-profiles', { name: 'brain', provider: 'claude_code', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } });
+  if (SHOTS) await mkdir(SHOTS, { recursive: true });
+});
+afterEach(() => browser.reset());
+after(async () => { await browser?.close(); await gateway?.stop(); });
+
+const SEND = /\/conversation\/(message|steer)$/;
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const mine = (pane, text) => pane.locator('.chat-message.user').filter({ hasText: text });
+const events = async session => (await browser.api(`/sessions/${session.id}/conversation`)).events;
+const said = async (session, text) => (await events(session)).filter(event => event.type === 'message' && event.role === 'user' && event.text.includes(text));
+const answered = (pane, nth = 0) => pane.locator('.chat-message.assistant').nth(nth).waitFor();
+const refuse = (route, status = 400) => route.fulfill({ status, json: { error: 'Refused by the test' } });
+const kept = page => page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('tendly.chat')).map(key => sessionStorage[key]).join('\n'));
+const unknown = (pane, text) => mine(pane, text).locator('.chat-outgoing.is-unknown');
+const retry = (pane, text) => unknown(pane, text).getByRole('button', { name: '手动重试同一消息请求' });
+const dismiss = (pane, text) => unknown(pane, text).getByRole('button', { name: '不用管它了' });
+const queued = (pane, text) => pane.locator('.chat-queued').filter({ hasText: text });
+
+/** The page as it is, and as a phone shows it. */
+async function shot(page, name) {
+  if (!SHOTS) return;
+  await page.screenshot({ path: join(SHOTS, `${name}.png`) });
+  const size = page.viewportSize();
+  await page.setViewportSize(PHONE);
+  await wait(400);
+  await page.screenshot({ path: join(SHOTS, `${name}-390.png`) });
+  await page.setViewportSize(size);
+  await wait(200);
+}
+
+/** Every send the page makes, answered by `answer`; the rest of the conversation is real. */
+async function watchSends(page) {
+  const sends = { list: [], answer: route => route.continue() };
+  sends.of = text => sends.list.filter(sent => sent.content.includes(text));
+  await page.route(SEND, async route => {
+    const body = route.request().postDataJSON();
+    sends.list.push({ id: body.id, content: body.content, to: route.request().url().split('/').pop() });
+    await sends.answer(route, body);
+  });
+  return sends;
+}
+/** The server has it, and the page never hears so. */
+const loseAnswer = async route => { await route.fetch(); await wait(300); await route.abort('connectionreset').catch(() => {}); };
+/** It never gets there. */
+const loseMessage = route => route.abort('connectionfailed');
+
+async function open(more = {}) {
+  const session = await createSession(browser.api, workspace.id, { provider: 'claude_code', title: 'recovery', interaction_mode: 'structured', ...more });
+  await setLayout(browser.api, paneFor('chat', session));
+  const page = await browser.newPage();
+  await page.goto(gateway.base);
+  const pane = page.locator('[data-pane-id="chat"]'), input = pane.locator('textarea[data-pane-input]');
+  await input.waitFor();
+  return { session, page, pane, input, sends: await watchSends(page) };
+}
+const hold = async (page, pane) => { await sendMessage(page, 'chat', 'hold'); await pane.locator('.chat-stop').waitFor(); };
+const enter = async (input, text, key = 'Enter') => { await input.fill(text); await input.press(key); };
+const reload = async (page, pane) => { await page.reload(); await pane.locator('[data-pane-input]').waitFor(); await pane.locator('.chat-message.assistant, .chat-message.user, .chat-welcome').first().waitFor(); await wait(700); };
+
+test('a steer that arrived while its answer was lost is there once, and nothing sends it again', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  sends.answer = loseAnswer;
+  await enter(input, 'join');
+  await until(async () => (await said(session, 'join')).length === 1, 5000, 'the server to have it');
+  sends.answer = route => route.continue();
+  await pane.locator('.chat-working').waitFor({ state: 'detached' });
+  await wait(1500);
+  assert.equal(sends.of('join').length, 1);
+  assert.equal((await said(session, 'join')).length, 1);
+  assert.equal(await mine(pane, 'join').count(), 1);
+  assert.equal(await pane.locator('.chat-outgoing, .chat-queued').count(), 0);
+  assert.equal(await input.inputValue(), '');
+});
+
+test('a steer retried by hand after its turn has ended is the same message', async () => {
+  const { session, page, pane, sends, input } = await open();
+  // What the server says of `join` is kept from the page, so it cannot know better.
+  let hide = true;
+  await page.routeWebSocket(/\/chat\/ws/, socket => {
+    const server = socket.connectToServer();
+    server.onMessage(message => { if (!(hide && String(message).includes('"text":"join"'))) socket.send(message); });
+  });
+  await page.reload();
+  await input.waitFor();
+  await hold(page, pane);
+  sends.answer = loseAnswer;
+  await enter(input, 'join');
+  await unknown(pane, 'join').waitFor();
+  assert.match(await unknown(pane, 'join').innerText(), /可能已发出/);
+  await shot(page, 'steer-unknown');
+  await pane.locator('.chat-stop').waitFor({ state: 'detached' });
+  await wait(1200);
+  assert.equal(sends.of('join').length, 1, 'the end of the turn does not send it');
+  sends.answer = route => route.continue();
+  hide = false;
+  await retry(pane, 'join').click();
+  await unknown(pane, 'join').waitFor({ state: 'detached' });
+  await wait(800);
+  const tries = sends.of('join');
+  assert.equal(tries.length, 2);
+  assert.equal(tries[0].id, tries[1].id);
+  assert.deepEqual((await said(session, 'join')).map(event => event.id), [tries[0].id]);
+  assert.equal(await mine(pane, 'join').count(), 1);
+  assert.equal((await events(session)).filter(event => event.type === 'turn' && event.status === 'completed').length, 1, 'and starts no turn');
+});
+
+test('a steer that never arrived waits beside itself for the person, through the end of the turn', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  sends.answer = loseMessage;
+  await enter(input, 'and this too');
+  await unknown(pane, 'and this too').waitFor();
+  assert.equal(await pane.locator('.chat-queued').count(), 0, 'it is not in the queue as well');
+  sends.answer = route => route.continue();
+  await pane.locator('.chat-stop').click();
+  await pane.locator('.chat-stop').waitFor({ state: 'detached' });
+  await wait(1200);
+  assert.equal(sends.of('and this too').length, 1);
+  await retry(pane, 'and this too').click();
+  await until(async () => (await said(session, 'and this too')).length === 1, 8000, 'the retried message');
+  await unknown(pane, 'and this too').waitFor({ state: 'detached' });
+  const tries = sends.of('and this too');
+  assert.deepEqual([tries.length, new Set(tries.map(one => one.id)).size], [2, 1]);
+  assert.equal(await mine(pane, 'and this too').count(), 1);
+});
+
+test('a queued message that is refused stops at the head, says why, and holds the rest', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  sends.answer = (route, body) => body.content.startsWith('no ') ? refuse(route) : route.continue();
+  await enter(input, 'no thanks', 'Alt+Enter');
+  await enter(input, 'the next one', 'Alt+Enter');
+  await queued(pane, 'the next one').waitFor();
+  await enter(input, 'join');
+  const held = pane.locator('.chat-queued.is-held');
+  await held.waitFor();
+  await wait(2500);
+  assert.equal(sends.of('no thanks').length, 1, 'sent once, not over and over');
+  assert.equal(sends.of('the next one').length, 0, 'nothing goes past it');
+  assert.match(await held.innerText(), /没有发出：Refused by the test/);
+  assert.equal(await page.getByText('Refused by the test').count(), 1);
+  await shot(page, 'queue-refused');
+
+  // Retried by hand, still refused: once more, under the same id, and it stops again.
+  await held.getByRole('button', { name: '重试' }).click();
+  await until(() => sends.of('no thanks').length === 2, 5000, 'the retry');
+  await held.waitFor();
+  await wait(1200);
+  assert.equal(sends.of('no thanks').length, 2);
+  assert.equal(new Set(sends.of('no thanks').map(one => one.id)).size, 1);
+
+  // Accepted at last: the next one follows.
+  sends.answer = route => route.continue();
+  await held.getByRole('button', { name: '重试' }).click();
+  await until(async () => (await said(session, 'the next one')).length === 1, 10000, 'the rest of the queue');
+  assert.equal((await said(session, 'no thanks')).length, 1);
+  assert.equal(await pane.locator('.chat-queued').count(), 0);
+});
+
+test('a refused message at the head of the queue can be edited or removed instead', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  sends.answer = (route, body) => body.content.startsWith('no ') ? refuse(route) : route.continue();
+  for (const text of ['no edit', 'no remove', 'goes on']) await enter(input, text, 'Alt+Enter');
+  await enter(input, 'join');
+  await queued(pane, 'no edit').and(pane.locator('.is-held')).waitFor();
+  await queued(pane, 'no edit').getByRole('button', { name: '编辑' }).click();
+  assert.equal(await input.inputValue(), 'no edit');
+  await queued(pane, 'no remove').and(pane.locator('.is-held')).waitFor();
+  await queued(pane, 'no remove').getByRole('button', { name: '移出队列' }).click();
+  await until(async () => (await said(session, 'goes on')).length === 1, 10000, 'the one behind them');
+  assert.equal(await input.inputValue(), 'no edit');
+  assert.deepEqual([sends.of('no edit').length, sends.of('no remove').length], [1, 1]);
+});
+
+test('told the turn is still going, a queued message waits for it to end and goes once more', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  // Someone else's turn begins as the queued message goes out: the server's own refusal.
+  let first = true;
+  sends.answer = async (route, body) => {
+    if (body.content === 'in good time' && first) {
+      first = false;
+      await browser.api(`/sessions/${session.id}/conversation/message`, { id: randomUUID(), content: 'hold' });
+    }
+    await route.continue();
+  };
+  await enter(input, 'in good time', 'Alt+Enter');
+  await enter(input, 'join');
+  await until(async () => (await said(session, 'hold')).length === 2, 8000, 'the other turn');
+  await queued(pane, 'in good time').and(pane.locator('.is-held')).waitFor();
+  assert.match(await queued(pane, 'in good time').innerText(), /这一轮/);
+  await wait(2500);
+  assert.equal(sends.of('in good time').length, 1, 'not tried again while that turn runs');
+  await shot(page, 'queue-busy');
+  await browser.api(`/sessions/${session.id}/conversation/steer`, { id: randomUUID(), content: 'join' });
+  await until(async () => (await said(session, 'in good time')).length === 1, 10000, 'the queued message');
+  await wait(500);
+  assert.deepEqual([sends.of('in good time').length, new Set(sends.of('in good time').map(one => one.id)).size], [2, 1]);
+  assert.equal(await pane.locator('.chat-queued').count(), 0);
+});
+
+test('a queued message whose answer is lost holds the queue until the person decides', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  sends.answer = (route, body) => body.content === 'who knows' ? loseMessage(route) : route.continue();
+  await enter(input, 'who knows', 'Alt+Enter');
+  await enter(input, 'behind it', 'Alt+Enter');
+  await enter(input, 'join');
+  await unknown(pane, 'who knows').waitFor();
+  await wait(1500);
+  assert.deepEqual([sends.of('who knows').length, sends.of('behind it').length], [1, 0]);
+  assert.match(await pane.locator('.chat-queue').innerText(), /先处理/);
+  // Neither deletes nor sends: only the mark goes, and what waited goes on.
+  await dismiss(pane, 'who knows').click();
+  await until(async () => (await said(session, 'behind it')).length === 1, 8000, 'the queue to go on');
+  assert.equal(sends.of('who knows').length, 1);
+  assert.equal((await said(session, 'who knows')).length, 0);
+  assert.equal(await pane.locator('.chat-outgoing').count(), 0);
+});
+
+test('cut off before the server and reloaded: the words are there, nothing is sent, and giving up lets the next one go', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await sendMessage(page, 'chat', 'hi');
+  await answered(pane);
+  sends.answer = loseMessage;
+  await enter(input, 'offline-check');
+  await unknown(pane, 'offline-check').waitFor();
+  sends.answer = route => route.continue();
+  await reload(page, pane);
+  assert.equal(await input.inputValue(), 'offline-check');
+  await unknown(pane, 'offline-check').waitFor();
+  assert.match(await unknown(pane, 'offline-check').innerText(), /可能已发出/);
+  await wait(1200);
+  await input.press('Enter');
+  await wait(500);
+  assert.equal(sends.of('offline-check').length, 1, 'neither the reload nor Enter sends it');
+  assert.equal((await said(session, 'offline-check')).length, 0);
+  await shot(page, 'reload-unknown');
+
+  await dismiss(pane, 'offline-check').click();
+  assert.equal(await pane.locator('.chat-outgoing').count(), 0);
+  assert.equal(await mine(pane, 'offline-check').count(), 0);
+  assert.equal(await input.inputValue(), 'offline-check', 'only the mark went');
+  assert.equal(sends.of('offline-check').length, 1);
+  await input.press('Enter');
+  await until(async () => (await said(session, 'offline-check')).length === 1, 8000, 'it, sent by hand');
+  await answered(pane, 1);
+  await wait(600);
+  assert.equal(await mine(pane, 'offline-check').count(), 1);
+  assert.doesNotMatch(await kept(page), /offline-check/, 'nothing of it is kept once sent');
+});
+
+test('cut off before the server, reloaded and retried: the same request, once', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await sendMessage(page, 'chat', 'hi');
+  await answered(pane);
+  sends.answer = loseMessage;
+  await enter(input, 'again please');
+  await unknown(pane, 'again please').waitFor();
+  sends.answer = route => route.continue();
+  await reload(page, pane);
+  await until(() => retry(pane, 'again please').isEnabled(), 5000, 'the page to be connected');
+  await retry(pane, 'again please').click();
+  await until(async () => (await said(session, 'again please')).length === 1, 8000, 'the retried message');
+  await answered(pane, 1);
+  const tries = sends.of('again please');
+  assert.deepEqual([tries.length, new Set(tries.map(one => one.id)).size], [2, 1]);
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await mine(pane, 'again please').count(), 1);
+  assert.equal(await pane.locator('.chat-outgoing').count(), 0);
+});
+
+test('arrived, its answer lost, and reloaded: it is simply there', async () => {
+  const { session, page, pane, sends, input } = await open();
+  sends.answer = async route => { await route.fetch(); await wait(4000); await route.abort().catch(() => {}); };
+  await enter(input, 'made it');
+  await until(async () => (await said(session, 'made it')).length === 1, 5000, 'the server to have it');
+  await reload(page, pane);
+  await answered(pane);
+  await pane.locator('.chat-outgoing').waitFor({ state: 'detached' });
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await mine(pane, 'made it').count(), 1);
+  assert.equal((await said(session, 'made it')).length, 1);
+  assert.equal(sends.of('made it').length, 1);
+  assert.doesNotMatch(await kept(page), /made it/);
+});
+
+test('a steer in flight when the page is reloaded is not sent again, whether it arrived or not', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  sends.answer = async (route, body) => { if (body.content === 'late') await route.fetch(); await wait(4000); await route.abort().catch(() => {}); };
+  await enter(input, 'lost on the way');
+  await mine(pane, 'lost on the way').locator('.is-sending').waitFor();
+  await reload(page, pane);
+  await unknown(pane, 'lost on the way').waitFor();
+  assert.equal((await said(session, 'lost on the way')).length, 0);
+  await dismiss(pane, 'lost on the way').click();
+  await enter(input, 'late');
+  await until(async () => (await said(session, 'late')).length === 1, 5000, 'the server to have it');
+  await reload(page, pane);
+  await wait(500);
+  assert.equal(await pane.locator('.chat-outgoing').count(), 0);
+  assert.equal(await mine(pane, 'late').count(), 1);
+  assert.deepEqual([sends.of('lost on the way').length, sends.of('late').length, (await said(session, 'late')).length], [1, 1, 1]);
+});
+
+test('the queue is paused by a reload until the person has it go on', async () => {
+  const { session, page, pane, sends, input } = await open();
+  await hold(page, pane);
+  await enter(input, 'first in line', 'Alt+Enter');
+  await enter(input, 'second in line', 'Alt+Enter');
+  await input.fill('half a thought');
+  await reload(page, pane);
+  assert.equal(await input.inputValue(), 'half a thought');
+  assert.equal(await pane.locator('.chat-queued').count(), 2);
+  assert.match(await pane.locator('.chat-queue').innerText(), /刷新后已暂停/);
+  await browser.api(`/sessions/${session.id}/conversation/steer`, { id: randomUUID(), content: 'join' });
+  await pane.locator('.chat-stop').waitFor({ state: 'detached' });
+  await wait(1500);
+  assert.equal(sends.of('in line').length, 0, 'the turn ending does not let them go');
+  await shot(page, 'queue-paused');
+  await pane.locator('.chat-queue-paused').getByRole('button', { name: '继续' }).click();
+  await until(async () => (await said(session, 'in line')).length === 2, 10000, 'both of them');
+  assert.deepEqual((await said(session, 'in line')).map(event => event.text), ['first in line', 'second in line']);
+  assert.equal(sends.of('in line').length, 2);
+  assert.equal(await input.inputValue(), 'half a thought');
+  await wait(600);
+  assert.doesNotMatch(await kept(page), /in line/);
+});
+
+test('attached files come back with the words after a reload, and go once', async () => {
+  const { session, page, pane, sends, input } = await open();
+  const file = join(gateway.home, 'dot.png');
+  await writeFile(file, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'));
+  await pane.locator('input[type=file]').setInputFiles(file);
+  await pane.locator('.chat-attachments li').waitFor();
+  sends.answer = loseMessage;
+  await enter(input, 'with a picture');
+  await unknown(pane, 'with a picture').waitFor();
+  sends.answer = route => route.continue();
+  await reload(page, pane);
+  assert.equal(await pane.locator('.chat-attachments li').count(), 1);
+  assert.equal(await input.inputValue(), 'with a picture');
+  assert.equal(await mine(pane, 'with a picture').locator('.chat-attached-images img').count(), 1);
+  await shot(page, 'reload-attachment');
+  await until(() => retry(pane, 'with a picture').isEnabled(), 5000, 'the page to be connected');
+  await retry(pane, 'with a picture').click();
+  await until(async () => (await said(session, 'with a picture')).length === 1, 8000, 'the message');
+  await answered(pane);
+  assert.equal(await pane.locator('.chat-attachments li').count(), 0);
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await mine(pane, 'with a picture').count(), 1);
+});
+
+test('a deleted session leaves nothing kept, and a browser that keeps nothing still sends', async () => {
+  const { session, page, pane, input } = await open({ ephemeral: true });
+  await enter(input, 'hello');
+  await answered(pane);
+  await input.fill('never sent');
+  await until(async () => /never sent/.test(await kept(page)), 3000, 'the words to be kept');
+  await page.locator(`[data-pane-tab-id="chat"] .dock-tab-close`).click();
+  const asks = page.locator('.confirmation-bar button.danger, .confirmation-bar .danger-button');
+  await until(async () => await asks.count() || !(await browser.api('/sessions')).some(item => item.id === session.id), 5000, 'the close');
+  if (await asks.count()) await asks.first().click();
+  await until(async () => !(await browser.api('/sessions')).some(item => item.id === session.id), 5000, 'the session to be gone');
+  await wait(600);
+  assert.equal(await kept(page), '');
+
+  // A private window, or a full store: each write throws.
+  const other = await open();
+  await other.page.addInitScript(() => { Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); }; });
+  await other.page.reload();
+  await other.input.waitFor();
+  await enter(other.input, 'without a store');
+  await until(async () => (await said(other.session, 'without a store')).length === 1, 8000, 'the message');
+  assert.deepEqual(browser.errors.filter(error => /Quota|full/.test(error)), []);
+});
+
+test('the super agent\'s box keeps words and references, and a lost answer is settled by the ledger', async () => {
+  const brain = await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
+  const tell = (content, target = { kind: 'session', id: brain.id }) => browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), content, target_ref: target });
+  await tell(`tendly-call ${JSON.stringify({ name: 'tendly_ticket', arguments: { action: 'plan', title: 'Recovery', tickets: [{ key: 'REC', title: 'Keep the words', task: 'Do it', provider: 'claude_code', endpoint_id: profile.id, deliverable: 'conclusion', workspace: 'E2E' }] } })}`);
+  await until(async () => (await browser.api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.length === 1, 20000, 'the plan');
+  await setLayout(browser.api, { type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
+  const page = await browser.newPage();
+  await page.goto(gateway.base);
+  const pane = page.locator('.orch-chat'), input = pane.locator('[data-pane-input]');
+  const sends = await watchSends(page);
+  await answered(pane);
+  await input.click();
+  await page.keyboard.type('about #REC');
+  await pane.locator('.chat-ref-picker').getByText('Keep the words').first().click();
+  await pane.locator('.chat-inline-reference').waitFor();
+  await page.keyboard.type(' please');
+  sends.answer = loseMessage;
+  await page.keyboard.press('Enter');
+  await unknown(pane, 'please').waitFor();
+  sends.answer = route => route.continue();
+  await reload(page, pane);
+  await unknown(pane, 'please').waitFor();
+  assert.match(await input.innerText(), /about/);
+  assert.equal(await input.locator('.chat-inline-reference').count(), 1);
+  assert.equal(sends.of('please').length, 1);
+  await shot(page, 'super-agent-reload');
+  await until(() => retry(pane, 'please').isEnabled(), 5000, 'the page to be connected');
+  await retry(pane, 'please').click();
+  await until(async () => (await said(brain, 'please')).length === 1, 8000, 'the message');
+  await unknown(pane, 'please').waitFor({ state: 'detached' });
+  await wait(600);
+  assert.equal(await input.locator('.chat-inline-reference').count(), 0);
+  assert.equal(await mine(pane, 'please').count(), 1);
+  assert.equal((await said(brain, 'please'))[0].mentions?.length, 1);
+
+  // Arrived, the answer lost, reloaded.
+  await answered(pane, 1);
+  sends.answer = async route => { await route.fetch(); await wait(4000); await route.abort().catch(() => {}); };
+  await input.click();
+  await page.keyboard.type('heard you');
+  await page.keyboard.press('Enter');
+  await until(async () => (await said(brain, 'heard you')).length === 1, 8000, 'the server to have it');
+  await reload(page, pane);
+  await pane.locator('.chat-outgoing').waitFor({ state: 'detached' });
+  assert.doesNotMatch(await input.innerText(), /heard you/);
+  assert.equal(await mine(pane, 'heard you').count(), 1);
+  assert.equal((await said(brain, 'heard you')).length, 1);
+});

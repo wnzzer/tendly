@@ -36,7 +36,14 @@ const text = computed(() => {
     <span v-if="message.state === 'unknown' && !preview" class="chat-outgoing-actions"
       ><button type="button" class="small-button" @click="emit('refresh')">{{ t("Refresh conversation") }}</button
       ><button type="button" class="small-button" :disabled="!canRetry" @click="emit('retry')">
-        {{ t("Retry the same message request") }}
+        {{ t("Retry the same message request") }}</button
+      ><button
+        type="button"
+        class="small-button"
+        :title="t('Clears only this mark. The message is neither deleted nor sent again.')"
+        @click="emit('dismiss')"
+      >
+        {{ t("Never mind it") }}
       </button></span
     ><span v-else-if="message.parked && canResume" class="chat-outgoing-actions"
       ><button type="button" class="small-button" @click="emit('resume')">{{ t("Resume worker") }}</button></span
