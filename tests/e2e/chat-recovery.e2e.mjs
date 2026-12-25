@@ -236,7 +236,10 @@ test('a queued message whose answer is lost holds the queue until the person dec
   await until(async () => (await said(session, 'behind it')).length === 1, 8000, 'the queue to go on');
   assert.equal(sends.of('who knows').length, 1);
   assert.equal((await said(session, 'who knows')).length, 0);
-  assert.equal(await pane.locator('.chat-outgoing').count(), 0);
+  assert.equal(await mine(pane, 'who knows').count(), 0);
+  // The next one is on its way until the page has its event.
+  await pane.locator('.chat-outgoing').waitFor({ state: 'detached' });
+  assert.equal(await mine(pane, 'behind it').count(), 1);
 });
 
 test('cut off before the server and reloaded: the words are there, nothing is sent, and giving up lets the next one go', async () => {
