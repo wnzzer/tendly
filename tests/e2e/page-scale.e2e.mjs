@@ -36,6 +36,9 @@ const look = page => page.evaluate(() => ({
 const timelineOf = page => page.locator('.chat-timeline');
 const middle = async locator => { const box = await locator.boundingBox(); return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) }; };
 const top = locator => locator.evaluate(element => element.scrollTop);
+// Where the last message is on the screen. Not the scroll offset: rows above the
+// view are measured while the page idles, and it changes with nothing moving.
+const seen = locator => locator.locator('.chat-row').last().evaluate(element => Math.round(element.getBoundingClientRect().bottom));
 const longChat = page => until(() => timelineOf(page).evaluate(element => element.scrollHeight > element.clientHeight * 1.5 && element.scrollTop > 0), 15000, 'a conversation longer than its pane');
 
 test('a trackpad pinch and Ctrl with the wheel leave the page as it is, and the wheel scrolls', async () => {
@@ -50,7 +53,7 @@ test('a trackpad pinch and Ctrl with the wheel leave the page as it is, and the 
 
   for (const [what, target] of Object.entries({ chat: timeline, terminal: shell, sidebar: page.locator('aside').first() })) {
     const { x, y } = await middle(target);
-    const held = what === 'chat' ? await top(timeline) : undefined;
+    const held = what === 'chat' ? await seen(timeline) : undefined;
     // Looked at after each: one out and one in would end where they began.
     for (const gestureSourceType of ['mouse', 'touch']) for (const scaleFactor of [2, 0.5]) {
       await cdp.send('Input.synthesizePinchGesture', { x, y, scaleFactor, gestureSourceType });
@@ -63,7 +66,7 @@ test('a trackpad pinch and Ctrl with the wheel leave the page as it is, and the 
     await page.waitForTimeout(200);
     assert.deepEqual(await look(page), before, `over the ${what}`);
     if (held !== undefined) {
-      assert.equal(await top(timeline), held, 'a pinch does not scroll');
+      assert.equal(await seen(timeline), held, 'a pinch does not scroll');
       assert.equal(await page.locator('[data-pane-id="chat"] .chat-latest').count(), 0, 'nor does it stop the view following');
     }
   }

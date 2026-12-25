@@ -58,6 +58,7 @@ async function show({ session, layout, pane: selector }, level) {
 }
 async function openChip(page, selector) {
   const menu = page.locator(`${selector} .chat-effort[data-locked="false"]`);
+  await still(menu.locator('summary'));
   await menu.locator('summary').click();
   const input = menu.locator('input[type=range]');
   await input.waitFor();
@@ -65,11 +66,22 @@ async function openChip(page, selector) {
   await page.waitForTimeout(400);
   return { menu, input, slider: await geometry(input) };
 }
+/** The branch and the model are drawn as they arrive and push the depth along: until it has kept its place. */
+async function still(chip) {
+  let place, since = 0;
+  await until(async () => {
+    const now = JSON.stringify(await chip.boundingBox());
+    if (now !== place) { place = now; since = Date.now(); }
+    return Date.now() - since > 700;
+  }, 15000, 'the depth to stand still');
+}
 async function geometry(input) {
   const box = await input.boundingBox(), max = Number(await input.getAttribute('max'));
-  return { y: box.y + box.height / 2, x: stop => box.x + 11 + (box.width - 22) * stop / max };
+  return { y: box.y + box.height / 2, x: stop => box.x + 11 + (box.width - 22) * stop / max, now: () => geometry(input) };
 }
-async function drag(page, slider, stops) {
+async function drag(page, opened, stops) {
+  // Where it is as it is pressed: what a pane shows can still move the panel, and a press beside it closes it.
+  const slider = await opened.now();
   await page.mouse.move(slider.x(stops[0]), slider.y); await page.mouse.down();
   for (const stop of stops.slice(1)) await page.mouse.move(slider.x(stop), slider.y, { steps: 5 });
   await page.mouse.up();
@@ -211,6 +223,7 @@ test('a finger drags it too', async () => {
   const page = await context.newPage();
   await page.goto(gateway.base);
   const menu = page.locator('.chat-effort[data-locked="false"]').first();
+  await still(menu.locator('summary'));
   await menu.locator('summary').tap();
   const input = menu.locator('input[type=range]');
   await input.waitFor(); await page.waitForTimeout(400);

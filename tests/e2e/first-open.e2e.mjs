@@ -145,7 +145,8 @@ for (const size of Object.keys(SIZES)) for (const colorScheme of ['light', 'dark
       await endpointFor(on.browser.api, 'claude_code');
       await page.goto(on.gateway.base + '/sessions');
       await next.click();
-      await dialog.locator('.endpoint-picker input[type=radio]').first().check();
+      await dialog.locator('.endpoint-picker label').first().click();
+      assert.equal(await dialog.locator('.endpoint-picker input[type=radio]').first().isChecked(), true);
       await shot('6-new-session');
       await dialog.locator('.dialog-actions .primary-button').click();
       await input.waitFor();
