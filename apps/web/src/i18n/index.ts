@@ -918,12 +918,15 @@ export const zhCN: Readonly<Record<string, string>> = {
     "此原生确认需要在原客户端处理，系统没有自动授予任何权限。",
   "New native context": "新的原生上下文",
   "Earlier display history is not forwarded to the new endpoint.": "之前的展示历史不会发送给新端点。",
-  "Sending your message…": "正在发送消息…",
+  "Sending…": "发送中",
+  "Not sent: {reason}": "没有发出：{reason}",
   "Waiting for delivery confirmation.": "正在确认消息是否送达。",
   "Message accepted. Refresh the conversation if its event has not appeared.":
     "消息已接收；若尚未出现记录，请刷新对话。",
-  "Delivery is uncertain. Your draft is kept; refresh the conversation before deciding what to do. It will not be sent again automatically.":
-    "发送结果尚不确定，草稿已保留。请刷新对话确认状态；不会自动重发。",
+  "This may have been sent: no confirmation came back. It is not sent again on its own. Refresh the conversation before deciding what to do.":
+    "可能已发出，但没有收到确认。不会自动重发；请先刷新对话，再决定怎么做。",
+  "This may have been sent: no confirmation came back. Your draft is kept, and it is not sent again on its own. Refresh the conversation before deciding what to do.":
+    "可能已发出，但没有收到确认。草稿已保留，不会自动重发；请先刷新对话，再决定怎么做。",
   "This session is running in the native client. End it there before enabling chat; it will not be taken over automatically.":
     "此会话仍在原生客户端中运行。请先在那里结束，再启用聊天；不会自动接管。",
   "Enable chat explicitly to continue this native session in a conversation view.":

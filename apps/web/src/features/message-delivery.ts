@@ -4,8 +4,16 @@
  * server has answered or the request has failed.
  */
 import type { Session } from "@tendly/protocol";
-import { ApiConnectionError } from "./api";
-import { acknowledgeReceipt, clearSentDraft, restoreSent, type ChatDraft } from "./chat-model";
+import { ApiConnectionError, errorMessage } from "./api";
+import {
+  acknowledgeReceipt,
+  clearSentDraft,
+  restoreSent,
+  type ChatDraft,
+  type ChatItem,
+  type SentMessage,
+} from "./chat-model";
+import type { RoutingReceipt } from "./orchestrator";
 
 type Pending = NonNullable<ChatDraft["pending"]>;
 
@@ -37,12 +45,96 @@ export function deliveryUncertain(cause: unknown): boolean {
   return status >= 500 || status < 400;
 }
 
+/** What a message sent to a supervised session says beside it, by how it was delivered. */
+const DELIVERY_NOTE: Partial<Record<NonNullable<RoutingReceipt["delivery"]>, string>> = {
+  delivered: "Message delivered.",
+  steered: "Sent into the running turn.",
+  queued: "Queued for the next turn.",
+  parked: "Queued until the target session resumes.",
+  uncertain: "Delivery is uncertain. Inspect the target conversation before sending again.",
+};
+
+/** Shows `message` until the conversation has it, in place of what was shown of it before. */
+export function keepSent(draft: ChatDraft, message: SentMessage) {
+  const sent = draft.sent ?? [];
+  draft.sent = sent.some(one => one.id === message.id)
+    ? sent.map(one => (one.id === message.id ? message : one))
+    : [...sent, message];
+}
+export function forgetSent(draft: ChatDraft, id: string) {
+  if (draft.sent?.length) draft.sent = draft.sent.filter(message => message.id !== id);
+}
+/** A message that was refused is shown until the next one leaves the composer: its words went back there. */
+export function forgetFailed(draft: ChatDraft) {
+  if (draft.sent?.length) draft.sent = draft.sent.filter(message => message.state !== "failed");
+}
+
+/** The messages on their way, as the conversation shows them after its own rows. */
+export function outgoingMessages(draft: ChatDraft): SentMessage[] {
+  const { pending, notice, sent = [] } = draft;
+  if (!pending) return sent;
+  const { id, content, mentions, reason } = pending;
+  const unknown = pending.state === "unknown";
+  return [
+    ...sent.filter(message => message.id !== id),
+    {
+      id,
+      content,
+      state: pending.state,
+      ...(unknown ? { note: notice ?? "Waiting for delivery confirmation." } : {}),
+      ...(unknown && reason ? { reason } : {}),
+      ...(mentions?.length ? { mentions } : {}),
+    },
+  ];
+}
+
+/**
+ * The conversation with the messages it does not have yet at its end. Each
+ * has the id its own event will bring, so that takes its place in the page.
+ */
+export function withOutgoing(
+  items: ChatItem[],
+  outgoing: readonly SentMessage[],
+  mentionsOf: (refs: NonNullable<SentMessage["mentions"]>) => Extract<ChatItem, { type: "message" }>["mentions"],
+): ChatItem[] {
+  if (!outgoing.length) return items;
+  const shown = new Set(items.flatMap(item => (item.type === "message" ? [item.id] : [])));
+  const rows = outgoing
+    .filter(message => !shown.has(message.id))
+    .map(({ id, content, mentions, ...outgoing }): ChatItem => {
+      const named = mentions?.length ? mentionsOf(mentions) : undefined;
+      return {
+        type: "message",
+        role: "user",
+        id,
+        text: content,
+        outgoing,
+        ...(named?.length ? { mentions: named } : {}),
+      };
+    });
+  return rows.length ? [...items, ...rows] : items;
+}
+
 /**
  * The server took the message. The composer lets go of what was sent; a
  * receipt for some other message leaves this one waiting for its event.
  */
 export function settleAccepted(draft: ChatDraft, messageId: string, content: string, receipt: unknown) {
-  acknowledgeReceipt(draft, receipt);
+  const mentions = draft.pending?.id === messageId ? draft.pending.mentions : undefined;
+  if (acknowledgeReceipt(draft, receipt)) {
+    // Shown until its event arrives, which for one the server holds may be a while.
+    const delivery = (receipt as RoutingReceipt).delivery;
+    const note = delivery && DELIVERY_NOTE[delivery];
+    keepSent(draft, {
+      id: messageId,
+      content,
+      state: "accepted",
+      ...(note ? { note } : {}),
+      ...(delivery === "queued" || delivery === "parked" || delivery === "uncertain" ? { waiting: true } : {}),
+      ...(delivery === "parked" ? { parked: true } : {}),
+      ...(mentions?.length ? { mentions } : {}),
+    });
+  }
   // A durable receipt can acknowledge an older, already-trimmed message.
   // Missing receipts still need the canonical event; never replay automatically.
   if (draft.pending?.id === messageId) {
@@ -54,8 +146,9 @@ export function settleAccepted(draft: ChatDraft, messageId: string, content: str
 
 /**
  * The send failed. One that may have arrived stays pending, marked uncertain;
- * one that was refused is over. Either way its words are back in the composer,
- * unless they were sent again from the conversation, which still has them.
+ * one that was refused is over, and says why beside itself. Either way its
+ * words are back in the composer, unless they were sent again from the
+ * conversation, which still has them.
  */
 export function settleFailed(draft: ChatDraft, messageId: string, content: string, cause: unknown) {
   if (draft.pending?.id !== messageId) return;
@@ -63,11 +156,25 @@ export function settleFailed(draft: ChatDraft, messageId: string, content: strin
   restoreSent(draft);
   if (deliveryUncertain(cause)) {
     draft.pending.state = "unknown";
+    draft.pending.reason = errorMessage(cause);
+    // One from the queue, or sent again, was never in the composer.
     draft.notice =
-      "Delivery is uncertain. Your draft is kept; refresh the conversation before deciding what to do. It will not be sent again automatically.";
+      draft.pending.fromQueue || again
+        ? "This may have been sent: no confirmation came back. It is not sent again on its own. Refresh the conversation before deciding what to do."
+        : "This may have been sent: no confirmation came back. Your draft is kept, and it is not sent again on its own. Refresh the conversation before deciding what to do.";
   } else {
-    draft.pending = undefined;
+    refuseSent(draft, errorMessage(cause));
     // One taken from the composer has its files back as chips: never their wire header as text.
     if (!draft.text && !again) draft.text = taken === undefined ? content : text;
   }
+}
+
+/** The message in flight was turned down: it is over, and stays in the conversation as not sent. */
+export function refuseSent(draft: ChatDraft, reason: string) {
+  const pending = draft.pending;
+  if (!pending) return;
+  draft.pending = undefined;
+  draft.notice = undefined;
+  const { id, content, mentions } = pending;
+  keepSent(draft, { id, content, state: "failed", reason, ...(mentions?.length ? { mentions } : {}) });
 }

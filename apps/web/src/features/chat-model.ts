@@ -139,6 +139,8 @@ export type ChatItem =
         /** Sent to a ticket: it can be withdrawn while waiting, or sent to the super agent instead. */
         ticket?: boolean;
       };
+      /** One just sent, shown before the conversation has it (message-delivery.ts). */
+      outgoing?: Omit<SentMessage, "id" | "content" | "mentions">;
     }
   | ToolItem
   | {
@@ -898,6 +900,22 @@ export function canClearContext(state: {
   );
 }
 
+/** A message the person sent, for as long as the conversation does not have it. */
+export interface SentMessage {
+  id: string;
+  content: string;
+  /** `accepted`: the server has it, and its event is on its way here. `failed`: it was refused. */
+  state: "sending" | "accepted" | "unknown" | "failed";
+  /** What became of it, when there is something to say (English, to translate). */
+  note?: string;
+  /** Why it failed, or could not be confirmed, as the server or the network put it. */
+  reason?: string;
+  /** The server holds it for later, so no event is due yet. */
+  waiting?: boolean;
+  /** It waits for a stopped session, which can be resumed. */
+  parked?: boolean;
+  mentions?: ObjectRef[];
+}
 export interface ChatDraft {
   text: string;
   /** Inline references travel with this session's draft. Offsets are in the plain text. */
@@ -927,8 +945,12 @@ export interface ChatDraft {
     taken?: boolean;
     references?: ComposerReference[];
     attachments?: Attachment[];
+    /** Why the last try could not be confirmed. */
+    reason?: string;
   };
   notice?: string;
+  /** Messages `pending` is through with that the conversation still lacks, oldest first; only ever shown. */
+  sent?: SentMessage[];
 }
 export function createChatDraftStore() {
   const drafts = new Map<string, ChatDraft>();
@@ -993,7 +1015,21 @@ export function restoreSent(draft: ChatDraft) {
   draft.references = references.length ? references : undefined;
   if (attachments.length) draft.attachments = [...attachments, ...(draft.attachments ?? [])];
 }
-export function acknowledgeDraft(draft: ChatDraft, events: readonly ChatEvent[]): boolean {
+/**
+ * The conversation has caught up: what it now holds is no longer shown as on
+ * its way. `whole` says the events are a conversation read afresh, which has
+ * every accepted message but those the server still holds.
+ */
+export function acknowledgeDraft(draft: ChatDraft, events: readonly ChatEvent[], whole = false): boolean {
+  if (draft.sent?.length) {
+    const arrived = new Set(
+      events.flatMap(event => (event.type === "message" && event.role === "user" ? [event.id] : [])),
+    );
+    const left = draft.sent.filter(
+      message => !arrived.has(message.id) && !(whole && message.state === "accepted" && !message.waiting),
+    );
+    if (left.length !== draft.sent.length) draft.sent = left;
+  }
   const pending = draft.pending;
   if (!pending || !events.some(event => event.type === "message" && event.role === "user" && event.id === pending.id))
     return false;

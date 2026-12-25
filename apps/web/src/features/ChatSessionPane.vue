@@ -95,6 +95,7 @@ import { loadPreferences } from "./preferences";
 import ChatModelChip from "./ChatModelChip.vue";
 import ChatBranchChip from "./ChatBranchChip.vue";
 import ChatFailure from "./ChatFailure.vue";
+import ChatOutgoing from "./ChatOutgoing.vue";
 import ChatApprovalDock from "./ChatApprovalDock.vue";
 import { useApprovalAnswers } from "./approval-answers";
 import TaskReviewDialog from "./TaskReviewDialog.vue";
@@ -197,7 +198,18 @@ import OrchestratorReports from "./OrchestratorReports.vue";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
 import { CHORDS, formatChord, matches } from "./shortcuts";
 import { suggestionKey } from "./chat-keyboard";
-import { deliveryUncertain, pendingMessage, settleAccepted, settleFailed } from "./message-delivery";
+import {
+  deliveryUncertain,
+  forgetFailed,
+  forgetSent,
+  keepSent,
+  outgoingMessages,
+  pendingMessage,
+  refuseSent,
+  settleAccepted,
+  settleFailed,
+  withOutgoing,
+} from "./message-delivery";
 import { useSessionMenuPosition } from "./session-menu-position";
 import { canReopenInTerminal, terminalReopen } from "./terminal-reopen";
 import { randomId } from "./random-id";
@@ -602,8 +614,24 @@ const displayItems = computed(() => {
     : view.value.items;
   if (orchestrator?.conversationOnly.value) items = items.filter(isConversation);
   if (orchestrator) items = withBrainReceipts(items, sentReceipts.value);
-  return toolRuns(items);
+  return toolRuns(withOutgoing(items, outgoing.value, mentionsOf));
 });
+/** What was sent and the conversation does not have yet: shown at its end from the moment it leaves the composer. */
+const outgoing = computed(() => outgoingMessages(draft.value));
+const mentionsOf = (refs: readonly ObjectRef[]) =>
+  refs
+    .map(reference => mentionOf(composerTargets.value, reference))
+    .filter((mention): mention is MessageMention => !!mention);
+const conversationEmpty = computed(() => !view.value.items.length && !outgoing.value.length);
+// The person sees what they just sent, wherever they were reading; what goes
+// out by itself (the queue) only moves a view that follows the newest output.
+function showSent() {
+  void scrollToLatest(true);
+}
+watch(
+  () => outgoing.value.map(message => message.id + message.state).join(),
+  () => void scrollToLatest(),
+);
 const requirements = computed(() => orchestrator?.views.value.map(view => view.requirement) ?? []);
 /** Changes when a requirement is added or renamed: a plan's card may only then be found (Codex; see plannedRequirement). */
 const requirementNames = computed(() => requirements.value.map(({ id, title }) => `${id} ${title}`).join("\n"));
@@ -1902,7 +1930,7 @@ function updateSnapshot(raw: unknown) {
   // A latest page says where older history begins; a resumed greeting keeps the cursor the view had.
   if (snapshot.after === undefined) older.value = snapshot.older;
   if (bounded.dropped !== undefined) older.value = Math.max(older.value ?? 0, bounded.dropped + 1);
-  acknowledgeDraft(draft.value, snapshot.events);
+  acknowledgeDraft(draft.value, snapshot.events, snapshot.after === undefined);
   if (!snapshot.running) approvalAnswers.clear();
   for (const event of snapshot.events) if (event.type === "approval_resolved") approvalAnswers.clear(event.id);
   void scrollToLatest();
@@ -2226,6 +2254,7 @@ function takeDraft(): QueuedMessage {
   target.text = "";
   target.references = undefined;
   target.attachments = [];
+  forgetFailed(target);
   return item;
 }
 function queueDraft() {
@@ -2235,25 +2264,37 @@ function queueDraft() {
 const steering = ref(false);
 async function steerText(text: string, targetRef?: ObjectRef, mentions?: ObjectRef[]): Promise<boolean> {
   const id = props.session.id,
+    target = draft.value,
+    messageId = randomId(),
     content = text.trim();
   // Already composed: any attachments are named in it.
   if (!content || steering.value) return false;
   steering.value = true;
   error.value = "";
+  const message = { id: messageId, content, ...(mentions?.length ? { mentions } : {}) };
+  keepSent(target, { ...message, state: "sending" });
+  showSent();
+  // Either way the conversation's own event, or the queue it goes back to, takes over.
+  let accepted = false;
   try {
     const receipt = await request<RoutingReceipt>(
       `${sessionPath(id)}/conversation/steer`,
-      json("POST", { id: randomId(), content, target_ref: targetRef, ...(mentions?.length ? { mentions } : {}) }),
+      json("POST", { ...message, target_ref: targetRef }),
     );
     if (receipt.delivery === "closed") {
       if (props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
       return false;
     }
+    accepted = !orchestrator;
     return true;
   } catch (cause) {
     if (props.session.id === id) error.value = errorMessage(cause);
     return false;
   } finally {
+    // Its event may have come first, and taken it off already.
+    if (accepted && target.sent?.some(sent => sent.id === messageId))
+      keepSent(target, { ...message, state: "accepted" });
+    else forgetSent(target, messageId);
     steering.value = false;
   }
 }
@@ -2320,6 +2361,7 @@ watch(
     target.pending.mentions = composerMentions(next.references);
     target.pending.fromQueue = true;
     target.notice = undefined;
+    forgetFailed(target);
     error.value = "";
     void deliver(id, target, () => messageQueue.get(id).unshift(next));
   },
@@ -2379,7 +2421,9 @@ async function send(queue = false) {
   }
   takeSent(target);
   target.notice = undefined;
+  forgetFailed(target);
   error.value = "";
+  showSent();
   await deliver(id, target);
 }
 const failureId = computed(() => lastFailure(view.value.items, view.value.turn));
@@ -2396,7 +2440,9 @@ async function retryTurn() {
   target.pending = pendingMessage(randomId(), content, content, props.session);
   target.pending.again = true;
   target.notice = undefined;
+  forgetFailed(target);
   error.value = "";
+  showSent();
   await deliver(props.session.id, target);
 }
 async function pickAttachments(event: Event) {
@@ -2467,8 +2513,19 @@ function removeAttachment(path: string) {
   attachments.value = attachments.value.filter(item => item.path !== path);
 }
 
+/** The state beside a message on its way; one just accepted has nothing to add. */
+const saysOutgoing = (item: { outgoing?: { state: string; note?: string } }) =>
+  !!item.outgoing && (item.outgoing.state !== "accepted" || !!item.outgoing.note);
+const canRetryDelivery = computed(
+  () => !isPreview.value && !loading.value && !actionBusy.value && streamState.value === "connected",
+);
+/** A message waits for this stopped session, which the person can start. */
+const canResumeWorker = computed(
+  () =>
+    serverRouted.value && !orchestrator && !running.value && !isPreview.value && !loading.value && !actionBusy.value,
+);
 async function retryDelivery() {
-  if (isPreview.value || loading.value || actionBusy.value || streamState.value !== "connected") return;
+  if (!canRetryDelivery.value) return;
   const target = draft.value;
   try {
     pendingMessageRetry(target, props.session);
@@ -2476,7 +2533,8 @@ async function retryDelivery() {
     target.notice = undefined;
     await deliver(props.session.id, target);
   } catch (cause) {
-    error.value = t(errorMessage(cause));
+    // Said where the button is: beside the message.
+    target.notice = errorMessage(cause);
   }
 }
 /**
@@ -2513,9 +2571,7 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
           : undefined,
         targetRef: pending.targetRef,
         after: view.value.items.at(-1)?.id,
-        mentions: (pending.mentions ?? [])
-          .map(reference => mentionOf(composerTargets.value, reference))
-          .filter((mention): mention is MessageMention => !!mention),
+        mentions: mentionsOf(pending.mentions ?? []),
       }
     : undefined;
   try {
@@ -2536,16 +2592,19 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
         await compositionOver(id);
         restoreSent(target);
       }
-      target.pending = undefined;
+      if (requeue || routed) target.pending = undefined;
+      else refuseSent(target, receipt.reason ?? "The target is closed");
       if (requeue) requeue();
       if (routed) {
         if (props.session.id === id)
           recordReceipt(messageId, { ...routed, delivery: "closed", reason: receipt.reason });
-      } else if (props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
+      } else if (requeue && props.session.id === id) error.value = t(receipt.reason ?? "The target is closed");
       return;
     }
     settleAccepted(target, messageId, content, receipt);
     if (routed) {
+      // The receipt shows it from here on.
+      forgetSent(target, messageId);
       recordReceipt(messageId, { ...routed, delivery: receipt.delivery ?? "delivered" });
       if (routed.targetRef) void loadRecentTargets();
       if (props.session.id === id && mounted.value) {
@@ -2553,16 +2612,6 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
         void load();
       }
       return;
-    }
-    const deliveryNotice = {
-      delivered: "Message delivered.",
-      steered: "Sent into the running turn.",
-      queued: "Queued for the next turn.",
-      parked: "Queued until the target session resumes.",
-      uncertain: "Delivery is uncertain. Inspect the target conversation before sending again.",
-    } as const;
-    if (receipt.delivery && receipt.delivery in deliveryNotice) {
-      target.notice = deliveryNotice[receipt.delivery as keyof typeof deliveryNotice];
     }
     if (props.session.id === id && mounted.value) {
       emit("changed");
@@ -2578,14 +2627,18 @@ async function deliver(id: string, target: ChatDraft, requeue?: () => void) {
         target.notice = undefined;
       }
       requeue();
+      // It is back in the queue, so the reason has no message to stand beside.
+      if (!routed && props.session.id === id && mounted.value) error.value = errorMessage(cause);
     } else {
       await compositionOver(id);
       settleFailed(target, messageId, content, cause);
     }
     if (routed && !deliveryUncertain(cause)) {
+      // Refused, it does not stay in the super agent's conversation (docs/super-agent.md): the toast says why.
+      forgetSent(target, messageId);
       if (props.session.id === id)
         recordReceipt(messageId, { ...routed, delivery: "failed", reason: errorMessage(cause) });
-    } else if (props.session.id === id && mounted.value) error.value = errorMessage(cause);
+    }
   }
 }
 async function explicitOpen() {
@@ -3251,7 +3304,7 @@ function keydown(event: KeyboardEvent) {
     <div
       ref="viewport"
       tabindex="-1"
-      :class="['chat-timeline', { 'is-empty': !view.items.length }]"
+      :class="['chat-timeline', { 'is-empty': conversationEmpty }]"
       @wheel.passive="timelineWheel"
       @touchstart.passive="timelineTouchStart"
       @touchmove.passive="timelineTouchMove"
@@ -3267,7 +3320,7 @@ function keydown(event: KeyboardEvent) {
       <p v-if="truncated" class="chat-history-notice">
         {{ t("Earlier display history was trimmed. Native history remains managed by the official client.") }}
       </p>
-      <div v-if="!view.items.length && orchestrator" class="chat-welcome orch-welcome">
+      <div v-if="conversationEmpty && orchestrator" class="chat-welcome orch-welcome">
         <h3>{{ t("Tell the super agent what you want done") }}</h3>
         <p>
           {{
@@ -3277,7 +3330,7 @@ function keydown(event: KeyboardEvent) {
           }}
         </p>
       </div>
-      <div v-else-if="!view.items.length" class="chat-welcome">
+      <div v-else-if="conversationEmpty" class="chat-welcome">
         <span class="chat-welcome-mark"><ProviderIcon :provider="session.provider" :size="32" /></span>
         <h3>{{ t("What shall we build?") }}</h3>
         <p>{{ t("A real conversation with your native agent, with room for tools, changes and your next idea.") }}</p>
@@ -3334,14 +3387,32 @@ function keydown(event: KeyboardEvent) {
         :scroll-margin="rowsMargin"
         :estimate="rowHeight"
         :measured="rememberRowHeight"
-        :memo="[running, slowNow, locale, requirementNames, failureId, view.turnError, canRetry, canOpenEndpoint]"
+        :memo="[
+          running,
+          slowNow,
+          locale,
+          requirementNames,
+          failureId,
+          view.turnError,
+          canRetry,
+          canOpenEndpoint,
+          canRetryDelivery,
+          canResumeWorker,
+        ]"
         @resize="onRowsResize"
         @range="onRowsRange"
       >
         <OrchestratorReports v-if="item.type === 'message' && reportBatch(item)" :text="item.text" />
         <article
           v-else-if="item.type === 'message'"
-          :class="['chat-message', item.role, { 'has-sent': !!item.sent }]"
+          :class="[
+            'chat-message',
+            item.role,
+            {
+              'has-sent': !!item.sent || (saysOutgoing(item) && item.outgoing?.state !== 'sending'),
+              'is-outgoing': item.outgoing?.state === 'sending',
+            },
+          ]"
           :data-message-id="item.id"
         >
           <div class="chat-message-label">
@@ -3400,7 +3471,9 @@ function keydown(event: KeyboardEvent) {
             :open-file="openReference"
           />
           <div class="chat-message-foot">
-            <div class="chat-message-actions"><CopyButton :text="item.text" label="Copy message" compact /></div>
+            <div v-if="item.outgoing?.state !== 'sending'" class="chat-message-actions">
+              <CopyButton :text="item.text" label="Copy message" compact />
+            </div>
             <span v-if="item.sent" :class="['chat-sent-state', 'is-' + item.sent.delivery]"
               ><span v-if="item.sent.target" class="chat-sent-target" :title="item.sent.target"
                 ><Icon name="arrow" :size="10" />{{ item.sent.target }}</span
@@ -3434,6 +3507,17 @@ function keydown(event: KeyboardEvent) {
                 }}
               </button></span
             >
+            <ChatOutgoing
+              v-if="item.outgoing && saysOutgoing(item)"
+              :message="item.outgoing"
+              :can-retry="canRetryDelivery"
+              :can-resume="canResumeWorker"
+              :preview="isPreview"
+              @refresh="load()"
+              @retry="retryDelivery"
+              @resume="explicitOpen"
+              @dismiss="forgetSent(draft, item.id)"
+            />
             <span
               v-if="item.role === 'assistant' && item.usage"
               class="chat-turn-usage"
@@ -3640,40 +3724,6 @@ function keydown(event: KeyboardEvent) {
           ></span
         >
       </div>
-      <p
-        v-if="draft.pending || (draft.notice && !orchestrator)"
-        :class="['chat-delivery', { 'is-quiet': !!orchestrator }]"
-        role="status"
-      >
-        {{
-          t(
-            draft.notice ??
-              (draft.pending?.state === "sending" ? "Sending your message…" : "Waiting for delivery confirmation."),
-          )
-        }}<button v-if="draft.pending?.state === 'unknown'" class="chat-link" @click="load()">
-          {{ t("Refresh conversation") }}</button
-        ><button
-          v-if="draft.pending?.state === 'unknown' && !isPreview"
-          class="chat-link"
-          :disabled="loading || actionBusy || streamState !== 'connected'"
-          @click="retryDelivery"
-        >
-          {{ t("Retry the same message request") }}</button
-        ><button
-          v-if="
-            serverRouted &&
-            !orchestrator &&
-            !running &&
-            !isPreview &&
-            draft.notice === 'Queued until the target session resumes.'
-          "
-          class="chat-link"
-          :disabled="loading || actionBusy"
-          @click="explicitOpen"
-        >
-          {{ t("Resume worker") }}
-        </button>
-      </p>
       <div v-if="supported && !loading && mode !== 'structured'" class="chat-native-note">
         <p>
           {{
@@ -4817,7 +4867,6 @@ function keydown(event: KeyboardEvent) {
 .chat-notice,
 .chat-alert,
 .chat-history-notice,
-.chat-delivery,
 .chat-native-note {
   padding: 10px 16px;
   font-size: var(--text-sm);
@@ -4845,8 +4894,7 @@ function keydown(event: KeyboardEvent) {
   min-height: 44px;
   padding: 8px;
 }
-.chat-history-notice,
-.chat-delivery {
+.chat-history-notice {
   text-align: center;
   color: var(--ink-soft);
   background: var(--bg);
@@ -5096,8 +5144,15 @@ function keydown(event: KeyboardEvent) {
     opacity: 0.35;
   }
 }
-.chat-pane.is-phone .chat-message.user.has-sent .chat-message-foot {
+.chat-pane.is-phone .chat-message.user:is(.has-sent, .is-outgoing) .chat-message-foot {
   display: block;
+}
+.chat-message.is-outgoing {
+  position: relative;
+}
+.chat-message.is-outgoing .chat-message-foot {
+  min-height: 0;
+  margin-top: 0;
 }
 .chat-pane.is-phone .chat-message.user.has-sent .chat-message-actions {
   display: none;
@@ -5164,13 +5219,6 @@ function keydown(event: KeyboardEvent) {
 .chat-delivery-toast-leave-to {
   opacity: 0;
   transform: translate(-50%, 6px);
-}
-.chat-delivery.is-quiet {
-  padding: 4px 16px;
-  background: none;
-  color: var(--muted);
-  font-size: var(--text-xs);
-  text-align: right;
 }
 /* Rule-based candidates at the tail of the box: offered, never bound on their own. */
 /* Where a message to a ticket goes, said above the box before it is sent. */
