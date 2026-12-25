@@ -512,6 +512,29 @@ impl RuntimeManager {
     }
 }
 
+/// The locale of a terminal that was given none: UTF-8 with English messages,
+/// under a name every macOS, or a current Linux, has.
+#[cfg(unix)]
+const DEFAULT_LOCALE: &str = if cfg!(target_os = "macos") {
+    "en_US.UTF-8"
+} else {
+    "C.UTF-8"
+};
+
+/// Terminal apps name a UTF-8 locale for their shells. A server started by
+/// launchd or systemd has none to pass on, and in the C locale a shell takes
+/// the bytes of typed Chinese one by one, for commands of its line editor.
+/// A locale already chosen, whichever variable says it, is left alone.
+#[cfg(unix)]
+fn default_locale(command: &mut CommandBuilder) {
+    let chosen = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|key| command.get_env(key).is_some_and(|value| !value.is_empty()));
+    if !chosen {
+        command.env("LANG", DEFAULT_LOCALE);
+    }
+}
+
 fn spawn_runtime(id: String, spec: SpawnSpec) -> RuntimeResult<Arc<RuntimeSession>> {
     spawn_local(id, spec, false)
 }
@@ -537,6 +560,8 @@ fn spawn_local(id: String, spec: SpawnSpec, hosted: bool) -> RuntimeResult<Arc<R
     for key in &spec.env_remove {
         command.env_remove(key);
     }
+    #[cfg(unix)]
+    default_locale(&mut command);
     let child = pair.slave.spawn_command(command)?;
     let process_id = child.process_id();
     drop(pair.slave);
@@ -924,6 +949,58 @@ mod tests {
                 .is_ok()
         );
         manager.shutdown().await;
+    }
+
+    /// Started by launchd or systemd, the server has no locale of its own; a
+    /// shell in the C locale takes the bytes of typed Chinese for commands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_without_a_locale_is_given_a_utf8_one() {
+        async fn printed(spec: SpawnSpec) -> String {
+            let manager = RuntimeManager::new();
+            let session = manager
+                .start("runtime-test-locale".to_owned(), spec)
+                .await
+                .expect("shell should start");
+            let _ = session.wait().await;
+            let output: Vec<u8> = session
+                .snapshot()
+                .into_iter()
+                .filter_map(|event| match event {
+                    RuntimeEvent::Output { data, .. } => Some(data.to_vec()),
+                    RuntimeEvent::Exited { .. } => None,
+                })
+                .flatten()
+                .collect();
+            String::from_utf8_lossy(&output).into_owned()
+        }
+        let ask = || {
+            let mut spec = shell_spec(&[
+                "--noprofile",
+                "--norc",
+                "-c",
+                "printf '[%s][%s][%s]' \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"; text='你好'; printf '(%s)' \"${#text}\"",
+            ]);
+            spec.env_remove
+                .extend(["LANG", "LC_CTYPE", "LC_ALL"].map(str::to_owned));
+            spec
+        };
+        let output = printed(ask()).await;
+        assert!(
+            output.contains(&format!("[{DEFAULT_LOCALE}][][]")),
+            "{output}"
+        );
+        assert!(
+            output.contains("(2)"),
+            "two characters, not six bytes: {output}"
+        );
+
+        // One that was chosen, even a plain one, is left as it is.
+        let mut chosen = ask();
+        chosen.env_remove.retain(|key| key != "LC_ALL");
+        chosen.env.insert("LC_ALL".to_owned(), "C".to_owned());
+        let output = printed(chosen).await;
+        assert!(output.contains("[][][C]"), "{output}");
     }
 
     #[tokio::test]
