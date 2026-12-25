@@ -58,10 +58,14 @@ fn without_attachment_header(text: &str) -> impl Iterator<Item = &str> {
 /// Attachment paths and a slash command are stripped: a session called
 /// `/model` describes every session. Returns `None` when nothing legible is
 /// left, which keeps the created-at name rather than inventing one.
+///
+/// A worker's first line ends in its ticket's reference, which is for the
+/// agent: it is left out before the line is cut.
 fn derived_title(text: &str) -> Option<String> {
     let body = without_attachment_header(text)
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with("@") && !line.starts_with('/'))?;
+    let body = without_ticket_ref(body);
     // Count characters, not bytes: the limit is about how wide the sidebar row
     // reads, and CJK is where a byte limit would cut a name to a third.
     let mut title: String = body.chars().take(60).collect();
@@ -69,6 +73,62 @@ fn derived_title(text: &str) -> Option<String> {
         title.push('…');
     }
     Some(title).filter(|value| !value.is_empty())
+}
+
+/// How a ticket's reference starts where a message writes it (`scheduler.rs`).
+const TICKET_REF: &str = "[ticket:";
+/// The length of the ID in it, written with hyphens.
+const TICKET_ID: usize = 36;
+
+/// `line` without the ticket reference that ends it. Only a whole one with a
+/// real ID counts: any other brackets are the person's own words.
+fn without_ticket_ref(line: &str) -> &str {
+    let Some((name, reference)) = line.rsplit_once(TICKET_REF) else {
+        return line;
+    };
+    let whole = reference
+        .strip_suffix(']')
+        .is_some_and(|id| id.len() == TICKET_ID && Uuid::parse_str(id).is_ok());
+    let name = name.trim_end();
+    if whole && !name.is_empty() {
+        name
+    } else {
+        line
+    }
+}
+
+/// A session's stored title as it is shown. Titles were once derived with the
+/// ticket's reference still in them, whole or cut off by the length limit; the
+/// database keeps those, and every read leaves the reference out. A name typed
+/// by hand (`source`) is shown as typed.
+pub(super) fn shown_title(title: String, source: &str) -> String {
+    if source == "manual" {
+        return title;
+    }
+    let name = without_ticket_ref(&title);
+    if name.len() < title.len() {
+        return name.to_owned();
+    }
+    // The cut can fall anywhere in the reference, even right after its
+    // bracket. So little of it could be anyone's words, unless the line
+    // starts as a worker's does and was cut.
+    let cut = title
+        .strip_suffix('…')
+        .filter(|line| line.starts_with("Ticket ") && line.contains(": "))
+        .and_then(|line| line.rsplit_once(" ["))
+        .filter(|(_, rest)| {
+            let reference = format!("[{rest}");
+            match reference.strip_prefix(TICKET_REF) {
+                Some(id) => {
+                    id.len() <= TICKET_ID && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+                }
+                None => TICKET_REF.starts_with(&reference),
+            }
+        });
+    match cut {
+        Some((name, _)) => name.trim_end().to_owned(),
+        None => title,
+    }
 }
 
 /// One line of what the user said, for a session list: the attachment header
@@ -1124,9 +1184,12 @@ impl Store {
         // boundary names its configuration; a view reads it as one of them.
         let (origin, provider): (String, Option<String>) = tx
             .query_row(
-                "SELECT title,provider FROM sessions WHERE id=?1",
+                "SELECT title,provider,title_source FROM sessions WHERE id=?1",
                 [source.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    let title = shown_title(r.get(0)?, &r.get::<_, String>(2)?);
+                    Ok((title, r.get(1)?))
+                },
             )
             .optional()?
             .unwrap_or_else(|| ("Another client".to_owned(), None));
@@ -1540,6 +1603,108 @@ mod tests {
             derived_title("Attached files in this workspace:\n- a.png\n- b.png"),
             None
         );
+    }
+
+    const REFERENCE: &str = "[ticket:f629fa8a-33aa-4956-9ad2-311b10d80217]";
+
+    #[test]
+    fn a_title_leaves_out_the_ticket_reference_that_ends_it() {
+        let message = format!("Ticket ORD1: 订单列表分页 {REFERENCE}\nPart of: 订单");
+        assert_eq!(
+            derived_title(&message).as_deref(),
+            Some("Ticket ORD1: 订单列表分页")
+        );
+        let stored = format!("Ticket ORD1: 订单列表分页 {REFERENCE}");
+        assert_eq!(shown_title(stored, "derived"), "Ticket ORD1: 订单列表分页");
+        // The reference no longer takes room from a name that nearly fills it.
+        let name = format!("Ticket ORD1: {}", "字".repeat(47));
+        assert_eq!(name.chars().count(), 60);
+        assert_eq!(derived_title(&format!("{name} {REFERENCE}")), Some(name));
+    }
+
+    #[test]
+    fn a_stored_title_cut_anywhere_in_the_ticket_reference_loses_what_is_left_of_it() {
+        // Every place the 60-character cut could fall, from the bracket on.
+        for kept in 1..REFERENCE.len() {
+            let stored = format!("Ticket ORD1: 订单 {}…", &REFERENCE[..kept]);
+            assert_eq!(
+                shown_title(stored, "derived"),
+                "Ticket ORD1: 订单",
+                "{kept}"
+            );
+        }
+        // Cut before the reference began: the name itself was cut, and says so.
+        assert_eq!(
+            shown_title("Ticket ORD1: 订单…".into(), "derived"),
+            "Ticket ORD1: 订单…"
+        );
+    }
+
+    #[test]
+    fn a_title_keeps_the_brackets_a_person_wrote() {
+        for own in [
+            "修复 [WIP] 列表",
+            "修复列表 [WIP]",
+            "支持 [ticket:编号] 写法",
+            "支持写法 [ticket:编号]",
+            "Ticket ORD1: 支持写法 [ticket:编号…",
+            "Ticket ORD1: 列表 [后台…",
+            "看看这个 [t…",
+            REFERENCE,
+        ] {
+            assert_eq!(shown_title(own.into(), "derived"), own);
+            assert_eq!(derived_title(own).as_deref(), Some(own));
+        }
+        // Mid-line, a reference is part of the sentence.
+        let own = format!("{REFERENCE} 为什么失败");
+        assert_eq!(shown_title(own.clone(), "derived"), own);
+        // A name typed by hand is shown as typed, whatever it ends in.
+        let typed = format!("对照 {REFERENCE}");
+        assert_eq!(shown_title(typed.clone(), "manual"), typed);
+    }
+
+    #[test]
+    fn a_stored_ticket_title_reads_clean_and_neither_it_nor_the_message_is_rewritten() {
+        let path = std::env::temp_dir().join(format!("tendly-title-ref-{}.db", Uuid::new_v4()));
+        let store = Store::open(&path).unwrap();
+        let workspace = store.create_workspace("Fixture", "/fixture").unwrap();
+        let make = || {
+            store
+                .create_session(workspace.id, ProviderKind::Codex, "Codex session")
+                .unwrap()
+                .id
+        };
+        let text = format!("Ticket ORD1: 订单列表分页 {REFERENCE}\nPart of: 订单");
+        let (new, old) = (make(), make());
+        let event = store
+            .append_conversation_event(new, json!({"type":"message","role":"user","text":text}))
+            .unwrap();
+        assert_eq!(event["text"], text.as_str(), "the agent's message is whole");
+
+        let raw = "Ticket ORD1: 订单列表分页 [ticket:f629fa8a-33aa-4956-9ad2-311b…";
+        let sql = Connection::open(&path).unwrap();
+        sql.execute(
+            "UPDATE sessions SET title=?1,title_source='derived' WHERE id=?2",
+            params![raw, old.to_string()],
+        )
+        .unwrap();
+        for id in [new, old] {
+            let one = store.get_session(id).unwrap().unwrap();
+            assert_eq!(one.title, "Ticket ORD1: 订单列表分页");
+        }
+        for listed in store.list_sessions(None).unwrap() {
+            assert_eq!(listed.title, "Ticket ORD1: 订单列表分页");
+        }
+        let kept: String = sql
+            .query_row(
+                "SELECT title FROM sessions WHERE id=?1",
+                [old.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, raw);
+        drop((sql, store));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
