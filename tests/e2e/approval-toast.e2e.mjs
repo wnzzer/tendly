@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
+import { countToastMoves, toastTrouble } from './toast-trouble.mjs';
 
 test('an approval toast allows only a command it shows whole', async t => {
   const gateway = await startGateway();
@@ -44,10 +45,10 @@ test('an approval toast allows only a command it shows whole', async t => {
     await route.fulfill({ response, json: body });
   });
   const shot = async (page, name) => { if (process.env.TENDLY_E2E_SHOTS) await page.screenshot({ path: join(process.env.TENDLY_E2E_SHOTS, `${name}.png`) }); };
-  const open = async viewport => {
+  const open = async (viewport, path = '') => {
     const page = await browser.newPage();
     if (viewport) await page.setViewportSize(viewport);
-    await page.goto(gateway.base);
+    await page.goto(gateway.base + path);
     const toast = page.locator('.ticket-toast');
     await toast.waitFor();
     return { page, toast };
@@ -71,13 +72,23 @@ test('an approval toast allows only a command it shows whole', async t => {
 
   // Its end is what matters, and the toast does not show it.
   command = `echo ${'safe '.repeat(40)}&& rm -rf build`;
-  const cut = await open();
+  // Beside it, a toast that stays: it goes along onto the card, off its buttons.
+  const cut = await open(undefined, `/session/${randomUUID()}`);
+  await cut.page.locator('.toast').waitFor();
   await cut.toast.getByRole('button', { name: '查看', exact: true }).waitFor();
   assert.equal(await cut.toast.getByRole('button', { name: '允许', exact: true }).count(), 0);
   await shot(cut.page, 'toast-cut');
+  const moves = await countToastMoves(cut.page);
   await cut.toast.getByRole('button', { name: '查看', exact: true }).click();
   const card = cut.page.locator('dialog .permission-request');
   await card.getByText('rm -rf build').first().waitFor();
   await card.getByRole('button', { name: '允许', exact: true }).waitFor();
+  await cut.page.locator('dialog .toast').waitFor();
+  let trouble;
+  await until(async () => !(trouble = await toastTrouble(cut.page)).length, 4000, 'the toast to be clear').catch(() => {});
+  assert.deepEqual(trouble, []);
+  const moved = await moves();
+  assert.ok(moved < 60, `it came to rest, after ${moved} moves`);
   await shot(cut.page, 'toast-card');
+  await cut.page.close();
 });

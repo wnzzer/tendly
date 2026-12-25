@@ -50,13 +50,11 @@ import AgentActivity, { type ShowTarget } from "./features/AgentActivity.vue";
 import ToastHost from "./features/ToastHost.vue";
 import UpdateHint from "./features/UpdateHint.vue";
 import { notifyDesktopApproval } from "./features/approval-notifications";
-import TicketToastHost from "./features/TicketToastHost.vue";
 import {
   createTicketNoticeQueue,
   createTicketUpdateTracker,
   ticketBatchCopy,
   ticketNotificationContext,
-  ticketToastTarget,
   ticketUpdatesOutsideBrain,
   type TicketUpdate,
 } from "./features/ticket-notifications";
@@ -76,7 +74,7 @@ import type { PaletteItem } from "./features/CommandPalette.vue";
 import { setThemePreference } from "./features/theme";
 import { isSessionArchived } from "./features/session-list";
 import { attentionTitle, desktopNotifications, notifyDesktop, trackSessions, waitingIds } from "./features/attention";
-import { showToast } from "./features/toasts";
+import { showToast, toastsHeld } from "./features/toasts";
 import { useMobile } from "./features/mobile";
 import { useI18n } from "./i18n";
 import {
@@ -1626,9 +1624,8 @@ onUnmounted(() => {
 });
 onMounted(() => window.addEventListener("keydown", onGlobalKey));
 // Whether a session is a brain decides where it opens; the sidebar keeps this fresh.
-const ticketLayer = shallowRef<HTMLElement>();
-provide(ticketToastTarget, ticketLayer);
 const ticketQueue = createTicketNoticeQueue();
+watch(toastsHeld, ticketQueue.hold);
 const activeBrain = computed(() =>
   route.name === "canvas" && focusedPane.value?.kind === "orchestrator"
     ? paneString(focusedPane.value, "brain_session_id")
@@ -2562,10 +2559,8 @@ onUnmounted(() => {
     "
   />
   <ImageLightbox />
-  <ToastHost />
-  <TicketToastHost
+  <ToastHost
     :updates="pendingTicketUpdates"
-    :target="!mobile && route.name === 'canvas' ? ticketLayer : undefined"
     :mobile="mobile"
     @open="openTicketUpdate"
     @dismiss="ticketQueue.clear"
