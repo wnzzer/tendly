@@ -33,7 +33,7 @@ const id = useId();
 const trigger = ref<HTMLButtonElement>(),
   tip = ref<HTMLElement>();
 const open = ref(false);
-const position = ref({ left: 0, top: 0 });
+const position = ref<{ left: number; top: number; maxHeight?: number }>({ left: 0, top: 0 });
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** What the last press was made with; a click made from the keyboard has none. */
 let pressed = "";
@@ -56,7 +56,8 @@ function place() {
   if (!anchor.getClientRects().length) return hide();
   position.value = tipPosition(
     anchor.getBoundingClientRect(),
-    { width: box.offsetWidth, height: box.offsetHeight },
+    // Its whole height, also while it is being held to less.
+    { width: box.offsetWidth, height: box.scrollHeight + box.offsetHeight - box.clientHeight },
     { width: document.documentElement.clientWidth, height: window.visualViewport?.height ?? window.innerHeight },
     // Clear of the row it stands in, whose send button is taller than the mark.
     { gap: 12 },
@@ -105,7 +106,8 @@ watch(open, listen);
 watch(label, () => open.value && place(), { flush: "post" });
 onBeforeUnmount(() => {
   clearTimeout(timer);
-  if (open.value) listen(false);
+  // Closed in the same update as the unmount, the watcher has not run yet.
+  listen(false);
 });
 </script>
 
@@ -133,7 +135,11 @@ onBeforeUnmount(() => {
       ref="tip"
       class="context-tip"
       role="tooltip"
-      :style="{ left: position.left + 'px', top: position.top + 'px' }"
+      :style="{
+        left: position.left + 'px',
+        top: position.top + 'px',
+        maxHeight: position.maxHeight === undefined ? undefined : position.maxHeight + 'px',
+      }"
       @pointerenter="enter"
       @pointerleave="leave"
     >
@@ -183,6 +189,8 @@ onBeforeUnmount(() => {
   z-index: 60;
   width: max-content;
   max-width: min(320px, calc(100vw - 16px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);

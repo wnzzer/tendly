@@ -104,6 +104,7 @@ import {
   ticketBranches,
   ticketNote,
   waitingText,
+  stageAtWork,
   ticketStatus,
   ticketStatusBrief,
   ticketSwitches,
@@ -2032,6 +2033,7 @@ async function setUp() {
               v-if="view.requirement.status !== 'draft'"
               class="gh-line"
               :segments="segments(view.progress)"
+              :working="stageAtWork(view.tickets)"
               :enter="`list:${view.requirement.id}`"
               aria-hidden="true"
             />

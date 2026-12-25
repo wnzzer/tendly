@@ -37,3 +37,13 @@ test("a tip sits over its mark and stays inside the window", () => {
   // No room above: below it.
   assert.equal(tipPosition(mark(493, 40), tip, view).top, 62);
 });
+
+test("a tip taller than either side of its mark is held to the roomier one", () => {
+  const tip = { width: 200, height: 120 },
+    view = { width: 1000, height: 150 };
+  const mark = top => ({ left: 493, top, width: 14, bottom: top + 14 });
+  // More room above: from the inset down to the mark.
+  assert.deepEqual(tipPosition(mark(100), tip, view), { left: 400, top: 8, maxHeight: 84 });
+  // More below: from under the mark to the inset.
+  assert.deepEqual(tipPosition(mark(30), tip, view), { left: 400, top: 52, maxHeight: 90 });
+});

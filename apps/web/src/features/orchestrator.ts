@@ -1527,6 +1527,11 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   }
 }
 
+/** Whether a running-stage ticket is at work now, by the panel's own count: one only waiting is not. */
+export function stageAtWork(tickets: readonly Ticket[]) {
+  return tickets.some(ticket => ticket.stage === "running" && ticketStatus(ticket).running);
+}
+
 /** Where a ticket's review stands, when that is its state: the round, and for one under way how long and whether the report is already accepted. */
 function reviewRound(ticket: Ticket, label: string, now: number) {
   const review = reviewInProgress(ticket);

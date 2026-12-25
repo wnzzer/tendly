@@ -38,6 +38,7 @@ import {
   requirementRowActions,
   ticketNote,
   waitingText,
+  stageAtWork,
   ticketStatus,
   ticketStatusBrief,
   ticketStatusText,
@@ -709,6 +710,16 @@ test("automatic failover waiting keeps its reason visible without asking the per
   assert.equal(ticketAttention(waiting), undefined);
   assert.equal(ticketNote(waiting), "Primary was rate limited Backup is at its concurrency limit");
   assert.equal(ticketRowActions(waiting, { session: true }).primary, undefined);
+});
+
+test("the stage bar is lit only while a running ticket is at work", () => {
+  const held = key =>
+    ticket(key, "running", { stall: { kind: "rate_limit", reason: "Primary was rate limited", pending_failover: true } });
+  assert.equal(stageAtWork([held("A"), held("B")]), false);
+  // One goes on again.
+  assert.equal(stageAtWork([held("A"), ticket("B", "running")]), true);
+  // The last one stops, and other stages do not light the running one.
+  assert.equal(stageAtWork([held("A"), ticket("B", "delivered"), ticket("C", "queued")]), false);
 });
 
 test("each condition says who decided it, and a wrapped command shows what ran", () => {

@@ -15,10 +15,14 @@ import { stageLayers } from "./stage-layers";
  * on slides an edge instead of laying the line out again.
  *
  * `enter` names the bar: the first time it is seen it grows from nothing, and
- * never again. While a ticket runs, a faint light passes along the running
- * stage alone; without one nothing moves.
+ * never again. While `working`, a faint light passes along the running stage
+ * alone; a stage whose tickets are all only waiting keeps its width and is still.
  */
-const props = defineProps<{ segments: readonly { stage: SegmentStage; share: number }[]; enter?: string }>();
+const props = defineProps<{
+  segments: readonly { stage: SegmentStage; share: number }[];
+  working?: boolean;
+  enter?: string;
+}>();
 const bar = computed(() => stageLayers(props.segments));
 const entering = ref(!!props.enter && !entered.has(props.enter));
 </script>
@@ -35,7 +39,7 @@ const entering = ref(!!props.enter && !entered.has(props.enter));
       @animationcancel="entering = false" /><span
       class="flow"
       :style="{ transform: `translateX(${bar.flow.start * 100}%) scaleX(${bar.flow.share})` }"
-      ><b v-if="bar.flow.share > 0" /></span
+      ><b v-if="working && bar.flow.share > 0" /></span
   ></span>
 </template>
 

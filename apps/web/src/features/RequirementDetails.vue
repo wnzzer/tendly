@@ -27,6 +27,7 @@ import {
   ticketFallbacks,
   ticketNote,
   ticketOrder,
+  stageAtWork,
   ticketStatus,
   ticketStatusBrief,
   type RequirementView,
@@ -190,6 +191,7 @@ onMounted(() => {
             v-else-if="progress.tickets"
             class="rq-seg"
             :segments="bar"
+            :working="stageAtWork(view.tickets)"
             :enter="`details:${requirement.id}`"
             :title="t('estimated by stage')"
           />
