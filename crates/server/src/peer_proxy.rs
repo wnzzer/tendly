@@ -10,7 +10,11 @@
 //! route, marked [`Proxied`], which only [`serve`] can set: a request cannot
 //! carry it. `/api/peer/` and `/api/machines/` are not on that list, so a
 //! forwarded call cannot be forwarded again.
-use crate::{ApiError, AppState, Result, peers};
+use crate::{
+    ApiError, AppState, Result,
+    peer_route::{self, Route, Walk},
+    peers,
+};
 use axum::{
     Router,
     body::Body,
@@ -22,8 +26,9 @@ use axum::{
     response::Response,
     routing::any,
 };
-use futures_util::{SinkExt, StreamExt};
-use std::{net::SocketAddr, sync::LazyLock, time::Duration};
+use futures_util::{Sink, SinkExt, StreamExt, stream::BoxStream};
+use std::{net::SocketAddr, pin::Pin, sync::LazyLock, time::Duration};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -107,40 +112,67 @@ async fn forward(
         .peers
         .get(id)
         .ok_or_else(|| ApiError::missing("Machine"))?;
-    let (Some(url), Some(token)) = (peer.url.as_deref(), peer.token.as_deref()) else {
+    if peer.addresses().is_empty() || peer.token.is_none() {
         return Err(ApiError::conflict(format!(
             "{} has no address this machine can reach.",
             peer.name
         )));
-    };
+    }
     let rest = split(request.uri().path()).ok_or_else(|| ApiError::missing("API route"))?;
     let query = request
         .uri()
         .query()
         .map(|query| format!("?{query}"))
         .unwrap_or_default();
-    let target = format!("{}/api/peer/proxy/{rest}{query}", url.trim_end_matches('/'));
+    let rest = format!("api/peer/proxy/{rest}{query}");
     if let Ok(socket) = socket {
-        return tunnel(socket, &target, token, &peer.name).await;
+        return tunnel(socket, &state, &peer, &rest).await;
     }
-    let mut outgoing = CLIENT
-        .request(request.method().clone(), target)
-        .bearer_auth(token)
-        .header("X-Tendly-Client", "peer");
-    for name in ASKED {
-        if let Some(value) = request.headers().get(&name) {
-            outgoing = outgoing.header(name, value);
+    let (asked, body) = request.into_parts();
+    // What changes something is sent once: its body is a stream, and it may
+    // have arrived.
+    let mut walk = Walk::new(&state, &peer);
+    let mut body = if matches!(asked.method, Method::GET | Method::HEAD) {
+        None
+    } else {
+        Some(body)
+    };
+    let once = body.is_some();
+    let answer = loop {
+        let unreachable = || ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("{} cannot be reached", peer.name),
+        };
+        let mut route = walk.next().await.ok_or_else(unreachable)?;
+        let mut outgoing = CLIENT
+            .request(asked.method.clone(), format!("{}{rest}", route.base))
+            .bearer_auth(&route.secret)
+            .header("X-Tendly-Client", "peer");
+        for name in ASKED {
+            if let Some(value) = asked.headers.get(&name) {
+                outgoing = outgoing.header(name, value);
+            }
         }
-    }
-    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        outgoing = outgoing.body(reqwest::Body::wrap_stream(
-            request.into_body().into_data_stream(),
-        ));
-    }
-    let answer = outgoing.send().await.map_err(|_| ApiError {
-        status: StatusCode::BAD_GATEWAY,
-        message: format!("{} cannot be reached", peer.name),
-    })?;
+        if let Some(body) = body.take() {
+            outgoing = outgoing.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        }
+        let sent = match route.channel.take() {
+            None => outgoing.send().await.map_err(|error| error.to_string()),
+            Some(channel) => match outgoing.build() {
+                Ok(outgoing) => channel.send(outgoing).await,
+                Err(error) => Err(error.to_string()),
+            },
+        };
+        match sent {
+            Ok(answer) => break answer,
+            Err(why) => {
+                walk.failed(&route.base, why);
+                if once {
+                    return Err(unreachable());
+                }
+            }
+        }
+    };
     // Its 401 is about this machine's key; here it would read as this page
     // having to sign in.
     if answer.status() == StatusCode::UNAUTHORIZED {
@@ -166,27 +198,72 @@ async fn forward(
 /// has: a refusal reaches the pane as a socket that failed to open.
 async fn tunnel(
     socket: WebSocketUpgrade,
-    target: &str,
-    token: &str,
-    name: &str,
+    state: &AppState,
+    peer: &peers::Peer,
+    rest: &str,
 ) -> Result<Response> {
     let refused = || ApiError {
         status: StatusCode::BAD_GATEWAY,
-        message: format!("{name} did not take the connection"),
+        message: format!("{} did not take the connection", peer.name),
     };
-    let address = target
+    let mut walk = Walk::new(state, peer);
+    while let Some(mut route) = walk.next().await {
+        let from = peer_route::network_toward(&route.base);
+        match connect(&mut route, rest).await.ok_or_else(refused)? {
+            Ok(there) => {
+                let lan = route.proved.then_some((route.base, from));
+                return Ok(socket.on_upgrade(move |here| relay(here, there, lan)));
+            }
+            Err(why) => walk.failed(&route.base, why),
+        }
+    }
+    Err(refused())
+}
+
+/// The socket there, whichever kind of connection it is on.
+type There = (
+    Pin<Box<dyn Sink<tungstenite::Message, Error = tungstenite::Error> + Send>>,
+    BoxStream<'static, tungstenite::Result<tungstenite::Message>>,
+);
+
+fn halves<S>(socket: tokio_tungstenite::WebSocketStream<S>) -> There
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (to, from) = socket.split();
+    (Box::pin(to), from.boxed())
+}
+
+/// The socket there: `Err` when nothing took the connection, and `None` when
+/// the machine did and said no.
+async fn connect(route: &mut Route, rest: &str) -> Option<std::result::Result<There, String>> {
+    let address = format!("{}{rest}", route.base)
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
-    let mut outgoing = address.into_client_request().map_err(|_| refused())?;
-    let bearer = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| refused())?;
+    let mut outgoing = address.into_client_request().ok()?;
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", route.secret)).ok()?;
     outgoing.headers_mut().insert(header::AUTHORIZATION, bearer);
     outgoing
         .headers_mut()
         .insert("x-tendly-client", HeaderValue::from_static("peer"));
-    let (there, _) = tokio_tungstenite::connect_async(outgoing)
-        .await
-        .map_err(|_| refused())?;
-    Ok(socket.on_upgrade(move |here| relay(here, there)))
+    let limit = Duration::from_secs(if route.proved { 3 } else { 15 });
+    let channel = route.channel.take();
+    let connecting = async {
+        Ok(match channel {
+            Some(channel) => {
+                let there = tokio_tungstenite::client_async(outgoing, channel.stream()).await?;
+                halves(there.0)
+            }
+            None => halves(tokio_tungstenite::connect_async(outgoing).await?.0),
+        })
+    };
+    match tokio::time::timeout(limit, connecting).await {
+        Ok(Ok(there)) => Some(Ok(there)),
+        Ok(Err(tungstenite::Error::Io(error))) => Some(Err(error.to_string())),
+        Ok(Err(tungstenite::Error::Tls(error))) => Some(Err(error.to_string())),
+        Ok(Err(_)) => None,
+        Err(_) => Some(Err("it did not answer in time".into())),
+    }
 }
 
 fn outbound(message: Message) -> tungstenite::Message {
@@ -210,22 +287,41 @@ fn inbound(message: tungstenite::Message) -> Option<Message> {
     })
 }
 
-async fn relay<S>(here: WebSocket, there: tokio_tungstenite::WebSocketStream<S>)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
+/// `lan` is the LAN address the other end is at, and this machine's own on
+/// that network. Leaving it ends no connection by itself, as a tailnet address
+/// outlives a change of network and this one does not; so it is watched, and
+/// the pane that reconnects gets there another way.
+async fn relay(here: WebSocket, there: There, lan: Option<(String, Option<std::net::IpAddr>)>) {
+    let heard = std::sync::Mutex::new(tokio::time::Instant::now());
     let (mut to_page, mut from_page) = here.split();
-    let (mut to_machine, mut from_machine) = there.split();
+    let (mut to_machine, mut from_machine) = there;
     // Either side ending ends both: the pane reconnects as it does anyway.
     let up = async {
-        while let Some(Ok(message)) = from_page.next().await {
-            if to_machine.send(outbound(message)).await.is_err() {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            let message = tokio::select! {
+                message = from_page.next() => match message {
+                    Some(Ok(message)) => outbound(message),
+                    _ => break,
+                },
+                _ = tick.tick(), if lan.is_some() => {
+                    let left = lan
+                        .as_ref()
+                        .is_some_and(|(base, from)| !peer_route::same_network(base, *from));
+                    if left || heard.lock().expect("heard").elapsed() > Duration::from_secs(20) {
+                        break;
+                    }
+                    tungstenite::Message::Ping(Default::default())
+                }
+            };
+            if to_machine.send(message).await.is_err() {
                 break;
             }
         }
     };
     let down = async {
         while let Some(Ok(message)) = from_machine.next().await {
+            *heard.lock().expect("heard") = tokio::time::Instant::now();
             let Some(message) = inbound(message) else {
                 continue;
             };

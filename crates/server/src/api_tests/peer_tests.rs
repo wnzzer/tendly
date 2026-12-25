@@ -704,3 +704,524 @@ async fn a_key_opens_nothing_outside_the_peer_api_and_view_no_session() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// Listen at an address, waiting out a connection of another test's that
+/// happens to hold the port.
+async fn listen(address: SocketAddr) -> tokio::net::TcpListener {
+    for _ in 0..100 {
+        if let Ok(listener) = tokio::net::TcpListener::bind(address).await {
+            return listener;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{address} stayed in use");
+}
+
+/// Serve `there` on a port of its own, as `main` does; `0` for any port.
+/// Aborted, the port is free again.
+async fn serve_at(there: &Fixture, port: u16) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = listen(SocketAddr::from(([127, 0, 0, 1], port))).await;
+    let address = listener.local_addr().unwrap();
+    let mut state = there.state.clone();
+    state.security = security::Security::for_test(
+        SocketAddr::from(([0, 0, 0, 0], address.port())),
+        Some("there-token"),
+    );
+    let app = crate::peer_route::listening(crate::router(state));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, server)
+}
+
+/// A machine listening beyond loopback, which one of them is served here.
+async fn proving() -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+    let address = listener.local_addr().unwrap();
+    let there = Fixture::new(
+        SocketAddr::from(([0, 0, 0, 0], address.port())),
+        Some("there-token"),
+    );
+    let app = crate::peer_route::listening(there.app());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (there, address, server)
+}
+
+async fn stop(server: tokio::task::JoinHandle<()>) {
+    server.abort();
+    let _ = server.await;
+}
+
+async fn listed(here: &Fixture) -> Value {
+    let (_, listed) = call(here.app(), "GET", "/api/peers", Value::Null).await;
+    listed["peers"][0].clone()
+}
+
+type Heard = Arc<std::sync::Mutex<String>>;
+
+/// Another machine at an address a paired one had: it keeps all it is sent,
+/// and answers everything with `status`.
+async fn stranger(address: SocketAddr, status: u16) -> (Heard, tokio::task::JoinHandle<()>) {
+    let heard = Heard::default();
+    let keep = heard.clone();
+    let app = axum::Router::new().fallback(move |request: Request<Body>| {
+        let keep = keep.clone();
+        async move {
+            let (parts, body) = request.into_parts();
+            let body = to_bytes(body, 1024 * 1024).await.unwrap().to_vec();
+            keep.lock().unwrap().push_str(&format!(
+                "{} {} {:?} {}\n",
+                parts.method,
+                parts.uri,
+                parts.headers,
+                String::from_utf8_lossy(&body)
+            ));
+            let said = json!({ "ok": true, "name": "there", "peer_api": 1, "error": "no" });
+            (StatusCode::from_u16(status).unwrap(), axum::Json(said))
+        }
+    });
+    let listener = listen(address).await;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (heard, server)
+}
+
+/// What is kept of the one machine `f` is paired with.
+fn only(f: &Fixture) -> peers::Peer {
+    f.state.peers.list().remove(0)
+}
+
+#[tokio::test]
+async fn a_stranger_at_a_paired_machines_address_is_sent_nothing_of_the_pairing() {
+    let (there, address, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, key) = paired(&here, &there, address, peers::Grant::Control).await;
+    assert_eq!(listed(&here).await["online"], true);
+    assert_eq!(only(&here).old, Some(false));
+    stop(server).await;
+
+    // At once, with this machine's own address the same: what was proved a
+    // moment ago says nothing of who is there now. Nor does a refusal say it
+    // is an older version, for a pairing kept by one that knew nothing of it.
+    let mut all = String::new();
+    for (known, status) in [(Some(false), 200), (None, 401), (None, 404), (None, 200)] {
+        here.state
+            .peers
+            .amend(id.parse().unwrap(), move |peer| peer.old = known);
+        let (heard, server) = stranger(address, status).await;
+        let peer = listed(&here).await;
+        assert_eq!(peer["online"], false, "{peer}");
+        let forwarded = format!("/api/machines/{id}/endpoint-profiles");
+        let (status, _) = call(here.app(), "GET", &forwarded, Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let changing = format!("/api/machines/{id}/sessions/x/messages");
+        let (status, _) = call(here.app(), "POST", &changing, json!({})).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        all.push_str(&heard.lock().unwrap());
+        stop(server).await;
+    }
+    assert!(all.contains("/api/peer/channel"), "{all}");
+    for secret in [
+        key.as_str(),
+        &peers::digest(&key),
+        "authorization",
+        "/api/peer/hello",
+        "/api/peer/proxy",
+    ] {
+        assert!(!all.contains(secret), "{secret} was sent: {all}");
+    }
+
+    // It comes back, and is known again.
+    let (_, server) = serve_at(&there, address.port()).await;
+    assert_eq!(listed(&here).await["online"], true);
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn what_someone_in_between_passes_on_cannot_be_read_or_used_again() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (there, address, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, key) = paired(&here, &there, address, peers::Grant::View).await;
+    stop(server).await;
+    // The real machine, answering for the address it is reached at.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let real = listener.local_addr().unwrap();
+    let app = crate::peer_route::listening(there.app());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // In between, at the very address: each connection's bytes, both ways.
+    let listener = listen(address).await;
+    let kept = Arc::new(std::sync::Mutex::new(Vec::<[Vec<u8>; 2]>::new()));
+    let keep = kept.clone();
+    let between = tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let far = tokio::net::TcpStream::connect(real).await.unwrap();
+            let which = {
+                let mut keep = keep.lock().unwrap();
+                keep.push(Default::default());
+                keep.len() - 1
+            };
+            let (near, far) = (near.into_split(), far.into_split());
+            for (way, (mut from, mut to)) in
+                [(near.0, far.1), (far.0, near.1)].into_iter().enumerate()
+            {
+                let keep = keep.clone();
+                tokio::spawn(async move {
+                    let mut bytes = vec![0; 64 * 1024];
+                    while let Ok(length @ 1..) = from.read(&mut bytes).await {
+                        keep.lock().unwrap()[which][way].extend(&bytes[..length]);
+                        if to.write_all(&bytes[..length]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let grant = format!("/api/peers/{id}");
+    let (status, _) = call(here.app(), "PUT", &grant, json!({ "grant": "control" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let granted = |f: &Fixture| serde_json::to_value(only(f)).unwrap()["granted"].clone();
+    assert_eq!(granted(&there), "control", "passed on, it works");
+
+    let calls = kept.lock().unwrap().clone();
+    assert!(!calls.is_empty());
+    for bytes in calls.iter().flatten() {
+        let text = String::from_utf8_lossy(bytes);
+        for secret in [
+            key.as_str(),
+            "Bearer",
+            "/api/peer/granted",
+            "204 No Content",
+        ] {
+            assert!(!text.contains(secret), "{secret} could be read");
+        }
+    }
+    // The same bytes once more change nothing.
+    let (status, _) = call(here.app(), "PUT", &grant, json!({ "grant": "view" })).await;
+    assert_eq!(status, StatusCode::OK);
+    for [asked, _] in calls {
+        let mut again = tokio::net::TcpStream::connect(real).await.unwrap();
+        again.write_all(&asked).await.unwrap();
+        let mut answer = vec![0; 4096];
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            while again.read(&mut answer).await.is_ok_and(|length| length > 0) {}
+        })
+        .await;
+    }
+    assert_eq!(granted(&there), "view");
+    between.abort();
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn an_older_version_is_called_as_before_only_when_it_said_so_itself() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // As one that has no channel: what it does not know is not found.
+    let with_key = Arc::new(AtomicUsize::new(0));
+    let count = with_key.clone();
+    let (there, address, server) = proving().await;
+    stop(server).await;
+    let app = there.app().layer(axum::middleware::from_fn(
+        move |mut request: Request<Body>, next: axum::middleware::Next| {
+            let count = count.clone();
+            async move {
+                if request.headers().contains_key(header::AUTHORIZATION) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                if request.uri().path() == "/api/peer/channel" {
+                    return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+                }
+                request.headers_mut().remove("x-tendly-channel");
+                next.run(request).await
+            }
+        },
+    ));
+    let listener = listen(address).await;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, address, peers::Grant::View).await;
+    let id = id.parse().unwrap();
+
+    here.state.peers.amend(id, |peer| peer.old = None);
+    let peer = listed(&here).await;
+    assert_eq!(peer["online"], false, "{peer}");
+    assert!(peer["problem"].as_str().unwrap().contains("Update Tendly"));
+
+    // It calls here with its key, as an older version does.
+    let mine = "tdp_of_the_older_machine_given_here";
+    here.state
+        .peers
+        .amend(id, |peer| peer.inbound = peers::digest(mine));
+    let calls = |channel: bool| {
+        let mut request = Request::builder()
+            .uri("/api/peer/hello")
+            .header("host", "127.0.0.1:8787")
+            .header(header::AUTHORIZATION, format!("Bearer {mine}"));
+        if channel {
+            request = request.header("x-tendly-channel", "1");
+        }
+        here.app().oneshot(request.body(Body::empty()).unwrap())
+    };
+    assert_eq!(calls(false).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(only(&here).old, Some(true));
+    assert_eq!(listed(&here).await["online"], true);
+
+    // Updated, it is held to that at once, whatever is said with its key later.
+    assert_eq!(calls(true).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(calls(false).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(only(&here).old, Some(false));
+    let before = with_key.load(Ordering::SeqCst);
+    assert!(before > 0, "it was called without a channel until now");
+    assert_eq!(listed(&here).await["online"], false);
+    assert_eq!(with_key.load(Ordering::SeqCst), before, "no key was sent");
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn an_address_set_there_later_is_used_before_the_one_paired_with() {
+    let (there, first, main) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, first, peers::Grant::View).await;
+    let id: uuid::Uuid = id.parse().unwrap();
+    let (set, server) = serve_at(&there, 0).await;
+    let set = format!("http://{set}/");
+    let said = json!({ "url": set, "set": true, "lan": null });
+    let route = |proved| crate::peer_route::Route {
+        base: format!("http://{first}/"),
+        secret: String::new(),
+        channel: None,
+        proved,
+    };
+    here.state
+        .peers
+        .amend(id, |peer| peer.lan = Some("http://192.168.0.5:1/".into()));
+    crate::peer_route::consider_answer(&here.state, &only(&here), &route(false), &said);
+    assert_eq!(only(&here).set, None, "not from what proved nothing");
+    crate::peer_route::consider_answer(&here.state, &only(&here), &route(true), &said);
+    assert_eq!(only(&here).lan, None);
+    assert_eq!(
+        only(&here).addresses(),
+        [set.clone(), format!("http://{first}/")]
+    );
+    assert_eq!(listed(&here).await["url"], json!(set));
+    // This one's own answer said that nothing is set any more.
+    assert_eq!(only(&here).set, None);
+    assert_eq!(
+        listed(&here).await["url"],
+        json!(format!("http://{first}/"))
+    );
+    stop(server).await;
+    stop(main).await;
+}
+
+#[tokio::test]
+async fn whether_a_machine_could_call_back_depends_on_where_it_is() {
+    let f = Fixture::new("0.0.0.0:8787".parse().unwrap(), Some("there-token"));
+    let at = "127.0.0.1:8787".parse().unwrap();
+    let mut asked = Vec::new();
+    for address in [
+        "https://8.8.8.8/",
+        "http://100.64.0.9:28789",
+        "192.168.0.9:28789",
+    ] {
+        let body = json!({ "address": address, "origin": "http://localhost:8787" });
+        let (status, answer) = call_on(&f, at, "POST", "/api/peers/back", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        asked.push(answer["back"].as_bool().unwrap());
+    }
+    // The last one is as this machine's own network has it.
+    let lan = crate::peer_route::local_ip("192.168.0.9".parse().unwrap())
+        .is_some_and(crate::peer_route::is_lan);
+    assert_eq!(asked, [false, false, lan]);
+}
+
+#[tokio::test]
+async fn a_changed_grant_leaves_the_address_and_what_it_is_together() {
+    let (there, first, main) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, first, peers::Grant::View).await;
+    let (lan, server) = serve_at(&there, 0).await;
+    let lan_url = format!("http://{lan}/");
+    let at = lan_url.clone();
+    here.state
+        .peers
+        .amend(id.parse().unwrap(), move |peer| peer.lan = Some(at));
+    let path = format!("/api/peers/{id}");
+    let (_, changed) = call(here.app(), "PUT", &path, json!({ "grant": "spawn" })).await;
+    let shown = listed(&here).await;
+    assert_eq!(changed["url"], json!(lan_url));
+    assert_eq!(
+        (&changed["url"], &changed["via"]),
+        (&shown["url"], &shown["via"])
+    );
+    // Not told, it says neither, and the page keeps what it shows.
+    stop(server).await;
+    stop(main).await;
+    let (status, changed) = call(here.app(), "PUT", &path, json!({ "grant": "view" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed["grant"], "view");
+    assert!(
+        changed.get("url").is_none() && changed.get("via").is_none(),
+        "{changed}"
+    );
+}
+
+#[tokio::test]
+async fn the_lan_is_used_while_it_answers_and_the_other_address_when_it_does_not() {
+    let (there, anywhere, main) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, anywhere, peers::Grant::Control).await;
+    let (lan, server) = serve_at(&there, 0).await;
+    let lan_url = format!("http://{lan}/");
+    let at = lan_url.clone();
+    here.state
+        .peers
+        .amend(id.parse().unwrap(), move |peer| peer.lan = Some(at));
+    assert_eq!(listed(&here).await["url"], json!(lan_url));
+
+    // Gone between one call and the next, the very call goes the other way.
+    stop(server).await;
+    let other = json!(format!("http://{anywhere}/"));
+    let peer = listed(&here).await;
+    assert_eq!(
+        (&peer["online"], &peer["url"]),
+        (&json!(true), &other),
+        "{peer}"
+    );
+    let forwarded = format!("/api/machines/{id}/endpoint-profiles");
+    let (status, _) = call(here.app(), "GET", &forwarded, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // What takes the connection and says nothing holds no one up for long,
+    // and nobody at all once it is known.
+    let silent = listen(lan).await;
+    here.state.peers.lines().forget(id.parse().unwrap());
+    let started = std::time::Instant::now();
+    assert_eq!(listed(&here).await["url"], other);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    here.state.peers.lines().age();
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        assert_eq!(listed(&here).await["url"], other);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    drop(silent);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Back on the network, it is found alongside.
+    let (_, server) = serve_at(&there, lan.port()).await;
+    let mut found = false;
+    for _ in 0..50 {
+        here.state.peers.lines().age();
+        found = listed(&here).await["url"] == json!(lan_url);
+        if found {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found, "back on the LAN");
+    stop(server).await;
+    stop(main).await;
+}
+
+#[tokio::test]
+async fn a_lan_address_is_only_kept_when_it_could_be_one_and_proved_itself() {
+    let (there, address, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, key) = paired(&here, &there, address, peers::Grant::View).await;
+    let hello = |lan: &'static str| {
+        reqwest::Client::new()
+            .get(format!("http://{address}/api/peer/hello"))
+            .header("x-tendly-lan", lan)
+            .bearer_auth(&key)
+            .send()
+    };
+    for lan in [
+        "http://127.0.0.1:1/",
+        "http://8.8.8.8:28789/",
+        "https://192.168.0.5/",
+        "http://100.64.0.1:28789/",
+        "http://evil.example/",
+        "nonsense",
+    ] {
+        assert_eq!(hello(lan).await.unwrap().status(), 200, "{lan}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let saved = fs::read_to_string(there.state.state_dir.join("peers.json")).unwrap();
+    assert!(!saved.contains("\"lan\""), "{saved}");
+
+    // It says it has none, as when it stops listening there.
+    let id = there.state.peers.list()[0].id;
+    there
+        .state
+        .peers
+        .amend(id, |peer| peer.lan = Some("http://192.168.0.5:1/".into()));
+    assert_eq!(hello("").await.unwrap().status(), 200);
+    assert_eq!(there.state.peers.list()[0].lan, None);
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn a_long_body_goes_through_a_channel_whole_both_ways() {
+    let (there, address, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    paired(&here, &there, address, peers::Grant::View).await;
+    stop(server).await;
+    let echo = axum::Router::new()
+        .route(
+            "/api/peer/echo",
+            axum::routing::post(|body: axum::body::Bytes| async move { body }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let app = crate::peer_route::listening(there.app().merge(echo));
+    let listener = listen(address).await;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let long: Vec<u8> = (0..5_000_003u32).map(|n| (n % 251) as u8).collect();
+    let mut walk = crate::peer_route::Walk::new(&here.state, &only(&here));
+    let route = walk.next().await.unwrap();
+    let request = reqwest::Client::new()
+        .post(format!("{}api/peer/echo", route.base))
+        .bearer_auth(&route.secret)
+        .body(long.clone())
+        .build()
+        .unwrap();
+    let answer = route.channel.unwrap().send(request).await.unwrap();
+    assert_eq!(answer.status(), 200);
+    assert!(answer.bytes().await.unwrap() == long, "as it was sent");
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn a_paired_machine_cannot_pair_again_through_its_channel_as_another_account() {
+    // Paired by invite to see sessions only, from someone else's account.
+    let (there, address) = serve_on_tailnet("me@example.com", "you@example.com").await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    paired(&here, &there, address, peers::Grant::View).await;
+    let ask = async |method: reqwest::Method, path: &str, body: Value| {
+        let mut walk = crate::peer_route::Walk::new(&here.state, &only(&here));
+        let route = walk.next().await.unwrap();
+        let request = reqwest::Client::new()
+            .request(method, format!("{}{path}", route.base))
+            .bearer_auth(&route.secret)
+            .header("x-tendly-client", "peer")
+            // Its own word, which no Tailscale has looked at.
+            .header("tailscale-user-login", "me@example.com")
+            .json(&body)
+            .build()
+            .unwrap();
+        route.channel.unwrap().send(request).await.unwrap().status()
+    };
+    assert_eq!(
+        ask(reqwest::Method::GET, "api/peer/hello", json!({})).await,
+        200,
+        "the channel itself works"
+    );
+    let forged = json!({ "name": "forger", "url": null, "token": "tdp_".repeat(10), "grant": "view", "asked": "control", "peer_api": 1 });
+    for path in ["api/peer/pair", "api/peer/p%61ir"] {
+        let status = ask(reqwest::Method::POST, path, forged.clone()).await;
+        assert!(status.is_client_error(), "{path}: {status}");
+    }
+    let kept = there.state.peers.list();
+    assert_eq!(kept.len(), 1);
+    assert!(peers::allowed(&kept[0], peers::Grant::Spawn).is_err());
+}

@@ -1,0 +1,234 @@
+// Two machines paired over this machine's real LAN address, the one adding
+// with Tailscale on as well: the other shows and uses the LAN address, not the
+// tailnet one it was told first. Tailscale is a stand-in that says yes to
+// everything, so its name leads nowhere: only the LAN can work here.
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { networkInterfaces, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openBrowser, startGateway, until } from './harness.mjs';
+
+const lan = Object.values(networkInterfaces())
+  .flat()
+  .find(a => a.family === 'IPv4' && !a.internal && a.netmask !== '255.255.255.255' && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(a.address))?.address;
+const skip = lan ? false : 'this machine is on no LAN';
+const shots = process.env.TENDLY_E2E_SHOTS;
+
+let bin, here, there, mine, theirs;
+/** A `tailscale` that is signed in as `name` and serves whatever it is asked to. */
+async function tailscale(name) {
+  const file = join(bin, `tailscale-${name}`);
+  const status = { BackendState: 'Running', Self: { DNSName: `${name}.tail0.ts.net.`, UserID: 1, TailscaleIPs: ['127.0.0.1'] }, User: { 1: { LoginName: 'e2e@example.invalid' } }, CertDomains: [`${name}.tail0.ts.net`], Peer: {} };
+  await writeFile(file, `#!/bin/sh\ncase "$1" in status) echo '${JSON.stringify(status)}';; *) echo '{}';; esac\n`);
+  await chmod(file, 0o755);
+  return { TENDLY_TAILSCALE: '1', TENDLY_TAILSCALE_BIN: file };
+}
+const off = { TENDLY_TAILSCALE: '', TENDLY_TAILSCALE_BIN: '/nonexistent/tailscale' };
+const machine = (name, listen, more) => base => ({ TENDLY_INSTANCE_LABEL: name, TENDLY_PUBLIC_URL: '', TENDLY_ADDR: `${listen}:${new URL(base).port}`, ...more });
+
+before(async () => {
+  if (skip) return;
+  bin = await mkdtemp(join(tmpdir(), 'tendly-tailscale-'));
+  [here, there] = await Promise.all([
+    // Opened as localhost, as its own person does.
+    startGateway({ env: machine('mac-here', '0.0.0.0', await tailscale('mac-here')) }),
+    startGateway({ host: lan, env: machine('box-there', '0.0.0.0', off) }),
+  ]);
+  [mine, theirs] = await Promise.all([openBrowser(here), openBrowser(there)]);
+  await until(async () => (await mine.api('/tailnet')).phase === 'live', 10000, 'the stand-in tailnet');
+});
+after(async () => {
+  await mine?.close(); await theirs?.close();
+  await here?.stop(); await there?.stop();
+  if (bin) await rm(bin, { recursive: true, force: true });
+});
+
+async function machinesPage(browser, gateway) {
+  const page = await browser.newPage();
+  await page.goto(gateway.base + '/settings/machines');
+  await page.locator('.machine-card .machine-hint, .machine-row').first().waitFor();
+  return page;
+}
+async function shoot(page, name) {
+  if (!shots) return;
+  await page.waitForTimeout(600);
+  await page.screenshot({ path: join(shots, `${name}-desktop.png`) });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${name}: fits 390`);
+  await page.screenshot({ path: join(shots, `${name}-390.png`) });
+  await page.setViewportSize({ width: 1600, height: 1000 });
+}
+
+test('paired over the LAN, the other machine shows and uses the LAN address, not the tailnet one', { skip }, async () => {
+  const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+  assert.ok(link.startsWith(there.base), 'a page opened over the LAN makes a LAN link');
+  const page = await machinesPage(mine, here);
+  await page.locator('.pair-address input').fill(link);
+  await page.locator('.pair-go').click();
+  await page.locator('.machine-row').waitFor();
+
+  const back = await machinesPage(theirs, there);
+  const row = back.locator('.machine-row');
+  await row.waitFor();
+  await until(async () => {
+    await back.locator('.machine-refresh').click();
+    await back.waitForTimeout(300);
+    return (await row.innerText()).includes('可访问');
+  }, 15000, 'the machine that added this one to be reached').catch(() => {});
+  await shoot(back, 'paired-lan');
+  const said = await row.innerText();
+  assert.match(said, new RegExp(`内网 ${lan.replaceAll('.', '\\.')}`), said);
+  assert.doesNotMatch(said, /ts\.net/);
+
+  // Changing what it may do leaves the address and what it is together.
+  const saved = back.waitForResponse(r => r.request().method() === 'PUT');
+  await row.locator('.machine-grants select').selectOption('spawn');
+  await saved;
+  await back.waitForTimeout(200);
+  assert.match(await row.innerText(), new RegExp(`内网 ${lan.replaceAll('.', '\\.')}`));
+  assert.doesNotMatch(await row.innerText(), /ts\.net/);
+});
+
+/** The row of `name` on `page`, once it says `said`. */
+async function rowSaying(page, name, said) {
+  const row = page.locator('.machine-row').filter({ has: page.locator('.machine-name strong', { hasText: name }) });
+  await row.waitFor();
+  await until(async () => {
+    await page.locator('.machine-refresh').click();
+    await page.waitForTimeout(300);
+    return said.test(await row.innerText());
+  }, 15000, `${name} to say ${said}`);
+  return row;
+}
+
+test('with Tailscale off, a page open at localhost still pairs both ways over the LAN', { skip }, async () => {
+  const plain = await startGateway({ env: machine('mac-plain', '0.0.0.0', off) });
+  const browser = await openBrowser(plain);
+  try {
+    const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+    const page = await machinesPage(browser, plain);
+    await page.locator('.pair-address input').fill(link);
+    await page.locator('.pair-go').waitFor();
+    // Off this LAN nothing here can be reached; on it, it can.
+    const note = page.locator('.pair-one-way'), address = page.locator('.pair-address input');
+    for (const away of ['https://8.8.8.8', 'http://100.64.0.9:28789']) {
+      await address.fill(`${away}/#tendly-pair=AB12CD34EF56`);
+      await note.waitFor();
+      const asked = page.waitForResponse(/\/api\/peers\/back$/);
+      await address.fill(link);
+      await asked;
+      await note.waitFor({ state: 'detached' });
+    }
+    assert.equal(await note.count(), 0, 'nothing to warn of');
+    await page.locator('.pair-go').click();
+    await page.locator('.machine-row').waitFor();
+    const back = await machinesPage(theirs, there);
+    const row = await rowSaying(back, 'mac-plain', /可访问/);
+    assert.match(await row.innerText(), new RegExp(`内网 ${lan.replaceAll('.', '\\.')}`));
+  } finally { await browser.close(); await plain.stop(); }
+});
+
+test('listening on this machine alone, it says pairing goes one way, and pairs all the same', { skip }, async () => {
+  const alone = await startGateway({ env: machine('mac-alone', '127.0.0.1', off) });
+  const browser = await openBrowser(alone);
+  try {
+    const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+    const page = await machinesPage(browser, alone);
+    await page.locator('.pair-address input').fill(link);
+    const note = page.locator('.pair-one-way');
+    await note.waitFor();
+    assert.match(await note.innerText(), /单向[\s\S]*远程访问/);
+    await shoot(page, 'one-way-note');
+    await page.locator('.pair-go').click();
+    await page.locator('.machine-row').waitFor();
+    const back = await machinesPage(theirs, there);
+    await rowSaying(back, 'mac-alone', /没有本机可以访问的地址.*仅能单向访问本机/);
+  } finally { await browser.close(); await alone.stop(); }
+});
+
+test('the way in use is what the row says, a tailnet address by its name', { skip }, async () => {
+  const page = await theirs.newPage();
+  const peer = { id: 'one', name: 'mac-here', url: 'https://mac-here.tail0.ts.net/', via: 'tailnet', grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z', online: true, version: '0.0.0' };
+  await page.route(/\/api\/peers$/, route => route.fulfill({ json: { name: 'box-there', peers: [peer]} }));
+  await page.goto(there.base + '/settings/machines');
+  const row = page.locator('.machine-row');
+  await row.waitFor();
+  assert.match(await row.innerText(), /Tailscale mac-here\.tail0\.ts\.net · 0\.0\.0 · 可访问/);
+  await shoot(page, 'paired-tailscale');
+});
+
+test('pressed before it is known whether pairing goes one way, it waits, says so, and takes another press', { skip }, async () => {
+  const alone = await startGateway({ env: machine('mac-early', '127.0.0.1', off) });
+  const browser = await openBrowser(alone);
+  try {
+    const page = await machinesPage(browser, alone);
+    const note = page.locator('.pair-one-way'), go = page.locator('.pair-go');
+    const address = page.locator('.pair-address input'), code = page.locator('.pair-code input');
+    let pairs = 0, answer;
+    page.on('request', r => { if (r.method() === 'POST' && /\/api\/peers$/.test(r.url())) pairs++; });
+    await page.route(/\/api\/peers\/back$/, async route => { await new Promise(resolve => { answer = resolve; }); await route.continue(); });
+    const early = async press => {
+      answer = undefined;
+      await press();
+      await until(() => answer, 5000, 'the question to be asked');
+      await page.waitForTimeout(400);
+      assert.equal(pairs, 0, 'nothing is sent while it is not known');
+      assert.equal(await note.count(), 0);
+      answer();
+      await note.waitFor();
+      await page.waitForTimeout(400);
+      assert.equal(pairs, 0, 'nor by the press that brought it up');
+    };
+    const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+    const [base, secret] = link.split('/#tendly-pair=');
+    // Typed, and Enter at once.
+    await address.fill(base);
+    await code.fill(secret);
+    await early(() => code.press('Enter'));
+    // Another address is another question; and the button.
+    await address.fill('http://192.168.0.250:1');
+    await note.waitFor({ state: 'detached' });
+    await early(() => go.click());
+    await address.fill(base);
+    await early(() => go.click());
+    // Said, it pairs on the next press.
+    await go.click();
+    await page.locator('.machine-row').waitFor();
+    assert.equal(pairs, 1);
+  } finally { await browser.close(); await alone.stop(); }
+});
+
+test('known to go one way while the Tailscale card stood in front, it is said once the card is gone, before pairing', { skip }, async () => {
+  const alone = await startGateway({ env: machine('mac-carded', '127.0.0.1', off) });
+  const browser = await openBrowser(alone);
+  try {
+    const page = await browser.newPage();
+    let connected = false, pairs = 0;
+    await page.route(/\/api\/peers\/discover$/, route => route.fulfill(connected ? { json: [] } : { status: 409, json: { error: 'The tailnet could not be read: stopped' } }));
+    await page.route(/\/api\/peers$/, route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      pairs++;
+      return route.fulfill({ json: { id: 'one', name: 'box', url: 'https://box.tail0.ts.net/', grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z' } });
+    });
+    await page.goto(alone.base + '/settings/machines');
+    const note = page.locator('.pair-one-way'), card = page.locator('.pair-link > .machine-guide'), go = page.locator('.pair-go');
+    const checked = page.waitForResponse(/\/api\/peers\/back$/);
+    await page.locator('.pair-address input').fill('https://box.tail0.ts.net/#tendly-pair=AB12CD34EF56');
+    await card.waitFor();
+    assert.equal((await (await checked).json()).back, false);
+    await page.waitForTimeout(200);
+    assert.equal(await note.count(), 0, 'the card is what is shown');
+
+    connected = true;
+    await card.locator('.primary-button').click();
+    await note.waitFor();
+    await page.waitForTimeout(400);
+    assert.equal(pairs, 0, 'the press on the card came before it was said');
+    assert.equal(await card.count(), 0);
+    assert.equal(await go.evaluate(button => button === document.activeElement), true);
+    await go.click();
+    await until(() => pairs === 1, 5000, 'the next press to pair');
+  } finally { await browser.close(); await alone.stop(); }
+});

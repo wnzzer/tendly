@@ -569,10 +569,13 @@ GET    /api/peers/{id}/sessions        its workspaces and sessions
 GET    /api/peers/sessions             every paired machine's sessions at once, each with online and problem (the sidebar)
 ANY    /api/machines/:id/*             a call or socket for a session of a paired machine, passed on with this machine's key; needs full control there
 POST   /api/peers/{id}/open            { session_id? } a link to its window, signed in once
+POST   /api/peers/back                 { address } whether the machine there could reach this one back, before pairing
 GET    /api/peers/discover             machines on the tailnet, whether they run Tendly and whether they are this account's (mine)
 ```
 
-Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listing is what the other machine allows this one. Machines call each other under `/api/peer/` (`pair`, `hello`, `granted`, `unpair`, `sessions`, `ticket`, `call`) with `X-Tendly-Client: peer` and the key the called machine issued; nothing else accepts that key. `POST /api/auth` takes `{ ticket }` as well as `{ token }`. See [Security → Paired machines](security.md#paired-machines).
+Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listing is what the other machine allows this one. Machines call each other under `/api/peer/` (`pair`, `channel`, `hello`, `granted`, `unpair`, `sessions`, `ticket`, `call`) with `X-Tendly-Client: peer` and the key the called machine issued; nothing else accepts that key. `POST /api/auth` takes `{ ticket }` as well as `{ token }`. See [Security → Paired machines](security.md#paired-machines).
+
+In a listing, `url` is the address in use just now and `via` what it is (`lan`, `tailnet` or `other`); while the machine does not answer, `via` is absent and `url` is the one it is known by. `PUT` answers with both, or with neither when the machine was not reached. `hello` and `sessions` answer with the called machine's `url` and `lan`, and `set` when `url` is its `TENDLY_PUBLIC_URL`; a caller says with `X-Tendly-Channel` that it takes channels, as `channel` in the answer to `pair` does, and names its own LAN address in `X-Tendly-Lan` (empty for none); older versions ignore all of these, and `peer_api` stays 1.
 
 ## Updates
 

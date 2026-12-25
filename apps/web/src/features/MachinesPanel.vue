@@ -19,6 +19,8 @@ import {
   looksLikeInvite,
   pairProblem,
   pairReason,
+  reachedAt,
+  reachesBack,
   requestPairing,
   readyToPair,
   splitInvite,
@@ -74,7 +76,11 @@ const invite = ref<Invite & { grant: Grant }>(),
 const link = ref(""),
   code = ref(""),
   addError = ref(""),
-  adding = ref(false);
+  adding = ref(false),
+  /** Pair was pressed, and whether that would go one way is not known yet. */
+  checkingBack = ref(false);
+/** The fields stay as they are while what they say is checked and sent. */
+const held = computed(() => adding.value || checkingBack.value);
 const apart = ref(false),
   manual = ref(false),
   recognised = ref(false),
@@ -107,7 +113,7 @@ async function focusPair() {
 /** Pasted or dropped whole, it replaces what the fields held, wherever the caret was. */
 function takeTransfer(event: ClipboardEvent | DragEvent) {
   dragging.value = false;
-  if (adding.value) return event.preventDefault();
+  if (held.value) return event.preventDefault();
   const data = "clipboardData" in event ? event.clipboardData : (event as DragEvent).dataTransfer;
   if (!takeInvite(data?.getData("text") ?? "")) return;
   event.preventDefault();
@@ -133,26 +139,28 @@ function edited() {
  */
 function leaveField(event: FocusEvent) {
   const field = event.target as HTMLInputElement;
-  if (field === document.activeElement || adding.value || takeInvite(field.value)) return;
+  if (field === document.activeElement || held.value || takeInvite(field.value)) return;
   if (link.value.trim() || code.value.trim()) apart.value = true;
   else if (!manual.value && !(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null))
     apart.value = false;
 }
 function submitField(event: KeyboardEvent) {
-  if (isComposingKey(event)) return;
+  // A key held down is not a second press, which goes on past what the first brought up.
+  if (isComposingKey(event) || event.repeat) return;
   takeInvite((event.target as HTMLInputElement).value);
   submit();
 }
-function submit() {
-  if (!linkOk.value || adding.value || checkingTailscale.value) return;
-  void (needsTailscale.value ? checkTailscaleAndPair() : pair());
+function submit(event?: MouseEvent) {
+  // Nor is the second half of a double click.
+  if (!linkOk.value || held.value || checkingTailscale.value || (event && event.detail > 1)) return;
+  void (needsTailscale.value ? checkTailscaleAndPair() : checkBackAndPair(oneWay.value));
 }
 function clearFields() {
   link.value = code.value = addError.value = "";
   apart.value = manual.value = recognised.value = tailnetUnknownHere.value = false;
 }
 function startOver() {
-  if (adding.value) return;
+  if (held.value) return;
   clearFields();
   addressField.value?.focus();
 }
@@ -192,7 +200,11 @@ async function checkTailscaleAndPair() {
   }
   if (!findError.value) {
     tailnetUnknownHere.value = false;
-    await pair();
+    // Asked before this machine was on the tailnet, and the card had the note's place.
+    asked = undefined;
+    await checkBackAndPair(false);
+    // The button pressed went with its card; the next press is on this one.
+    if (oneWay.value && linkOk.value && !addError.value) void focusPair();
   }
 }
 
@@ -200,6 +212,62 @@ async function checkTailscaleAndPair() {
 const tailnet = ref<TailnetStatus>(),
   turningOn = ref(false);
 const live = computed(() => tailnet.value?.phase === "live");
+/** Whether pairing with this very address would go one way, as the server says. */
+const oneWay = ref(false);
+/** What it was asked last, so that pressing Pair waits for that answer and asks no second time. */
+let asked: { about: string; answer: Promise<boolean> } | undefined;
+/** The same whether a link is still whole or taken apart, as pressing Pair does to one typed. */
+const target = computed(() => splitInvite(link.value)?.address ?? link.value.trim());
+const askedAbout = () => `${tailnet.value?.phase} ${target.value}`;
+function goesOneWay(): Promise<boolean> {
+  const about = askedAbout();
+  if (asked?.about !== about) {
+    const answer = reachesBack(target.value).then(
+      ({ back }) => !back,
+      // Not known: pairing says what is wrong, and the next press asks again.
+      () => {
+        if (asked?.about === about) asked = undefined;
+        return false;
+      },
+    );
+    asked = { about, answer };
+  }
+  return asked!.answer;
+}
+/**
+ * Pairing one way is said first: it takes another press, once that has been on
+ * the page. `told` is whether it was when Pair was pressed.
+ */
+async function checkBackAndPair(told: boolean) {
+  if (!told) {
+    checkingBack.value = true;
+    try {
+      let about: string;
+      do {
+        about = askedAbout();
+        oneWay.value = await goesOneWay();
+      } while (about !== askedAbout());
+    } finally {
+      checkingBack.value = false;
+    }
+    if (oneWay.value || disposed) return;
+  }
+  await pair();
+}
+watch([linkOk, target, () => tailnet.value?.phase], ([ready], _, onCleanup) => {
+  oneWay.value = false;
+  if (!ready) return;
+  let stale = false;
+  const ask = async () => {
+    const answer = await goesOneWay();
+    if (!stale) oneWay.value = answer;
+  };
+  const waiting = setTimeout(() => void ask(), recognised.value ? 0 : 300);
+  onCleanup(() => {
+    stale = true;
+    clearTimeout(waiting);
+  });
+});
 /** Only a machine of the same account takes what this one asks for there. */
 const asksThere = computed(() => !!found.value?.some(machine => foundAction(machine) === "pair"));
 const found = ref<Discovered[]>(),
@@ -407,12 +475,9 @@ async function pairWith(machine: Discovered) {
 
 const sessionsOf = (listing: RemoteSessions, workspace: string) =>
   listing.sessions.filter(session => session.workspace_id === workspace);
-const host = (url: string | null) => {
-  try {
-    return url ? new URL(url).host : "";
-  } catch {
-    return url ?? "";
-  }
+const address = (peer: Peer) => {
+  const at = reachedAt(peer);
+  return at ? t(at.key, { host: at.host }) : t("No address this machine can reach");
 };
 const state = (peer: Peer) => (peer.online === true ? "online" : peer.online === false ? "offline" : "one-way");
 const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "Calls here only" } as const;
@@ -453,9 +518,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               <span :class="['machine-dot', state(peer)]" aria-hidden="true" />
               <div class="machine-name">
                 <strong>{{ peer.name }}</strong>
-                <small
-                  >{{ host(peer.url) || t("No address this machine can reach")
-                  }}<template v-if="peer.version"> · {{ peer.version }}</template> ·
+                <small :title="peer.url ?? undefined"
+                  >{{ address(peer) }}<template v-if="peer.version"> · {{ peer.version }}</template> ·
                   {{ t(STATE_LABELS[state(peer)]) }}</small
                 >
               </div>
@@ -587,7 +651,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               autocapitalize="off"
               :title="apart ? link : undefined"
               :placeholder="apart ? '192.168.0.5:28789' : t('Paste the other machine\'s invite link')"
-              :readonly="adding"
+              :readonly="held"
               :aria-invalid="problem?.field === 'address' || undefined"
               :aria-describedby="addError ? `${uid}-error` : undefined"
               @input="edited"
@@ -605,7 +669,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               autocomplete="off"
               autocapitalize="characters"
               placeholder="AB12CD34EF56"
-              :readonly="adding"
+              :readonly="held"
               :aria-invalid="problem?.field === 'code' || undefined"
               :aria-describedby="addError ? `${uid}-error` : undefined"
               @input="edited"
@@ -616,7 +680,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             type="button"
             class="icon-button pair-clear"
             :inert="!apart"
-            :aria-disabled="adding"
+            :aria-disabled="held"
             :aria-label="t('Clear and start over')"
             :title="t('Clear and start over')"
             @click="startOver"
@@ -629,8 +693,9 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
           class="primary-button pair-go"
           :inert="!apart || needsTailscale"
           :disabled="!linkOk"
-          :busy="adding"
-          :busy-label="t('Pairing…')"
+          :busy="held"
+          :busy-label="checkingBack ? t('Checking…') : t('Pairing…')"
+          @keydown.enter="$event.repeat && $event.preventDefault()"
           @click="submit"
         >
           {{ t("Pair") }}
@@ -663,6 +728,15 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
           >
         </div>
 
+        <p v-if="oneWay && !needsTailscale" class="machine-hint pair-one-way" role="status">
+          {{
+            t(
+              "The other machine has no address to reach this one at, so this pairing will go one way: only from here to there. For both ways, turn on Remote access here, or start Tendly with --lan on a shared network.",
+            )
+          }}
+          <button type="button" class="link-button" @click="emit('remote')">{{ t("Remote access") }}</button>
+        </p>
+
         <div v-if="needsTailscale" class="machine-guide" role="alert">
           <strong><Icon name="globe" :size="15" />{{ t("Connect Tailscale on this machine first") }}</strong>
           <p>
@@ -688,8 +762,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               ref="guideButton"
               class="primary-button"
               :disabled="!linkOk"
-              :busy="checkingTailscale || adding"
-              :busy-label="checkingTailscale ? t('Checking…') : t('Pairing…')"
+              :busy="checkingTailscale || held"
+              :busy-label="checkingTailscale || checkingBack ? t('Checking…') : t('Pairing…')"
               @click="submit"
             >
               {{ t("Check again and pair") }}
@@ -1072,6 +1146,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .pair-error,
 .pair-note,
+.pair-one-way,
 .pair-link > .machine-guide {
   grid-column: 1 / -1;
   margin-top: 8px;
