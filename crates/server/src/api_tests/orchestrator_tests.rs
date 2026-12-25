@@ -2208,6 +2208,55 @@ fn rejected_push(repo: &std::path::Path, args: &[&str], reason: &str) {
     );
 }
 
+/// A full commit ID names the same commit for ever, so one the repository has
+/// needs no remote. Anything that can move, or is not here, still does.
+#[tokio::test]
+async fn an_isolated_ticket_starts_offline_only_from_a_commit_it_has() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let repo = f.path.join("repo");
+    let origin = ticket_origin(&f);
+    let commit = revision(&repo, "test");
+    git(&repo, &["tag", "-a", "v1", "-m", "v1", &commit]);
+    let tag_object = revision(&repo, "v1");
+    git(&repo, &["fetch", "origin"]);
+    std::fs::rename(&origin, f.path.join("unreachable.git")).unwrap();
+
+    let refused = [
+        "test".to_owned(),
+        "origin/test".to_owned(),
+        "v1".to_owned(),
+        commit[..12].to_owned(),
+        tag_object,
+        "1".repeat(40),
+        "1".repeat(64),
+    ];
+    let mut tickets = vec![ticket(&f, "commit", &[], "code")];
+    tickets[0]["base"] = json!(commit.to_uppercase());
+    for (index, base) in refused.iter().enumerate() {
+        let mut entry = ticket(&f, &format!("refused-{index}"), &[], "code");
+        entry["base"] = json!(base);
+        tickets.push(entry);
+    }
+    let (requirement, _) = approved(&f, &token, json!(tickets)).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let started = &view["tickets"][0];
+    let worktree = started["checkout_path"].as_str();
+    let worktree = PathBuf::from(worktree.unwrap_or_else(|| panic!("{started}")));
+    assert_eq!(revision(&worktree, "HEAD"), commit);
+    for (index, base) in refused.iter().enumerate() {
+        let held = &view["tickets"][index + 1];
+        assert_eq!(held["stage"], "queued", "{base}");
+        assert!(
+            held["blocked"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Could not fetch ticket base")),
+            "{base}: {held}"
+        );
+    }
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_ticket_fetches_its_base_and_allows_only_authorized_fast_forward_pushes() {
     let (f, _, token, _, _) = stall_fixture().await;
@@ -6412,6 +6461,69 @@ async fn conversations_answer_only_for_their_own_messages() {
     f.state.store.hand_off_brain(brain, other.id).unwrap();
     for id in [to_ticket, to_brain, from_brain] {
         assert_eq!(ask(brain, id).await["state"], "arrived");
+    }
+    f.state.chats.shutdown().await;
+}
+
+/// After a handoff, what is written in the successor's chat is its own: the
+/// predecessor knows only what was sent before.
+#[tokio::test]
+async fn a_handed_off_brain_does_not_know_its_successors_messages() {
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, ids) =
+        approved(&f, &token, json!([ticket(&f, "OLD", &[], "conclusion")])).await;
+    let old_ticket = Ref::uuid(RefKind::Ticket, ids["OLD"].parse().unwrap());
+    let requirement = Ref::uuid(RefKind::Requirement, requirement.parse().unwrap());
+    let write = async |chat: Uuid, target: &Ref| {
+        let id = Uuid::new_v4();
+        let path = format!("/api/sessions/{chat}/conversation/message");
+        let body = json!({"id": id, "target_ref": target, "content": "Written here"});
+        let (status, receipt) = call(f.app(), "POST", &path, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        id
+    };
+    let ask = async |chat: Uuid, id: Uuid| {
+        let path = format!("/api/sessions/{chat}/conversation/message/{id}");
+        let (_, read) = call(f.app(), "GET", &path, Value::Null).await;
+        let (_, released) = call(f.app(), "POST", &format!("{path}/release"), Value::Null).await;
+        assert_eq!(read, released);
+        read["state"].as_str().unwrap().to_owned()
+    };
+    let before = [
+        write(brain, &old_ticket).await,
+        write(brain, &requirement).await,
+    ];
+
+    let (next, next_token) = brain_with_token(&f).await;
+    f.state.store.hand_off_brain(brain, next.id).unwrap();
+    let (_, ids) = approved(
+        &f,
+        &next_token,
+        json!([ticket(&f, "NEW", &[], "conclusion")]),
+    )
+    .await;
+    let new_ticket = Ref::uuid(RefKind::Ticket, ids["NEW"].parse().unwrap());
+    let after = [
+        write(next.id, &new_ticket).await,
+        write(next.id, &old_ticket).await,
+        write(next.id, &requirement).await,
+    ];
+
+    // Handed on once more, the last one knows them all.
+    let (last, _) = brain_with_token(&f).await;
+    f.state.store.hand_off_brain(next.id, last.id).unwrap();
+    for id in before {
+        for chat in [brain, next.id, last.id] {
+            assert_eq!(ask(chat, id).await, "arrived");
+        }
+    }
+    for id in after {
+        assert_eq!(ask(brain, id).await, "absent");
+        for chat in [next.id, last.id] {
+            assert_eq!(ask(chat, id).await, "arrived");
+        }
     }
     f.state.chats.shutdown().await;
 }

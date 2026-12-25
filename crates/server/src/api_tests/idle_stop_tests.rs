@@ -383,6 +383,7 @@ async fn a_cancelled_worker_waits_for_its_turn_approval_check_and_parked_message
             supersedes: None,
         },
         requested_session: None,
+        written_in: None,
         allow_delivered_worker: false,
         steer: false,
         text: "Follow up later".into(),

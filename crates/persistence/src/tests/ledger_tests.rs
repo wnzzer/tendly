@@ -624,6 +624,7 @@ fn ref_preview_upgrade_keeps_pending_messages_and_events() {
             supersedes: None,
         },
         requested_session: None,
+        written_in: None,
         allow_delivered_worker: false,
         steer: false,
         text: "Still waiting in the REF preview".into(),
@@ -1381,6 +1382,7 @@ fn a_message_keeps_the_snapshot_of_what_it_references() {
             supersedes: None,
         },
         requested_session: Some(brain.id),
+        written_in: None,
         allow_delivered_worker: false,
         steer: false,
         text: "Write the doc".into(),
@@ -1417,6 +1419,59 @@ fn a_message_keeps_the_snapshot_of_what_it_references() {
         sent["mentions"][1]["ref"],
         serde_json::json!(requirement_ref)
     );
+}
+
+#[test]
+fn a_message_to_a_ticket_belongs_to_the_chat_it_was_written_in() {
+    use tendly_domain::{Ref, RefEnvelope, RefKind};
+
+    let fixture = TempProfileDatabase::new();
+    let store = Store::open(&fixture.path).unwrap();
+    let (first, _, ticket, _) = brain_fixture(&store, "A");
+    let (next, _, _, stranger) = brain_fixture(&store, "B");
+    let target = Ref::uuid(RefKind::Ticket, ticket.id);
+    let write = |written_in| {
+        let message = MessageRoute {
+            id: Uuid::new_v4(),
+            refs: RefEnvelope {
+                target_ref: target.clone(),
+                source_ref: Ref::person(),
+                caused_by: None,
+                supersedes: None,
+            },
+            requested_session: None,
+            written_in,
+            allow_delivered_worker: false,
+            steer: false,
+            text: "For the ticket".into(),
+            revision: None,
+            mentions: Vec::new(),
+        };
+        let ack = serde_json::json!({"delivery": "parked"});
+        store.enqueue_message(&message, &ack, &[], None).unwrap();
+        message.reference()
+    };
+    let knows = |session: SessionId, message: &Ref| {
+        let status = store.message_status_in(session, message).unwrap();
+        status.is_some()
+    };
+
+    let before = write(Some(first.id));
+    store.hand_off_brain(first.id, next.id).unwrap();
+    let after = write(Some(next.id));
+    // As stored before the chat was recorded: nothing tells which one it was,
+    // so neither is told that there is no such message.
+    let unrecorded = write(None);
+
+    assert!(knows(first.id, &before) && knows(next.id, &before));
+    assert!(!knows(first.id, &after) && knows(next.id, &after));
+    assert!(knows(first.id, &unrecorded) && knows(next.id, &unrecorded));
+    for message in [&before, &after, &unrecorded] {
+        assert!(!knows(stranger.id, message));
+    }
+    let pending = store.pending_messages(None, 10).unwrap();
+    let written_in: Vec<_> = pending.iter().map(|message| message.written_in).collect();
+    assert_eq!(written_in, [Some(first.id), Some(next.id), None]);
 }
 
 #[test]
