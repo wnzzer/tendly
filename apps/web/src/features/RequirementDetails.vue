@@ -7,6 +7,7 @@
  */
 import { computed, nextTick, onMounted, ref } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
+import { NO_ANSWER } from "./ledger-actions";
 import { useI18n } from "../i18n";
 import { useModalDialog } from "./modal-layer";
 import Icon from "./Icon.vue";
@@ -213,7 +214,7 @@ onMounted(() => {
           <ActionButton
             v-if="requirement.status === 'draft'"
             class="small-button primary"
-            :busy="!!approving"
+            :busy="!!approving && approving !== NO_ANSWER"
             :busy-label="approving && t(approving)"
             :disabled="busy"
             @click="emit('approve')"
@@ -283,7 +284,7 @@ onMounted(() => {
                 :title="ticket.title"
                 :actions="rowActions(ticket)"
                 @details="emit('openTicket', ticket.id)"
-                :disabled="busy || !!pending?.(ticket.id)"
+                :disabled="!!pending?.(ticket.id)"
                 :pending="pending?.(ticket.id)"
                 @act="id => emit('act', ticket, id)"
               />

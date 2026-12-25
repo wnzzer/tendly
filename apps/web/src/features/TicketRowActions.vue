@@ -10,6 +10,7 @@ import Icon from "./Icon.vue";
 import Spinner from "./Spinner.vue";
 import { isPillAction, type RowAction, type RowActionId, type RowActions } from "./orchestrator";
 import { useI18n } from "../i18n";
+import { NO_ANSWER } from "./ledger-actions";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry, MenuItem } from "./row-menu";
 
@@ -22,6 +23,7 @@ const props = defineProps<{
   /** Of a requirement, whose `ticketKey` is its title. */
   requirement?: boolean;
   actions: RowActions;
+  /** Held back. That alone turns nothing and claims no other action: `pending` does. */
   disabled?: boolean;
   /**
    * A list row: only what the person must do (answer, accept, see a failure) stays out, as a
@@ -118,7 +120,9 @@ const hasMenu = computed(() => !!(props.title ?? props.copy) || !!props.actions.
 <template>
   <span :class="['tr-end', { quiet }]" @click.stop>
     <slot name="badge" />
-    <span v-if="pending" class="tr-pending" role="status"><Spinner :size="11" />{{ t(pending) }}</span>
+    <span v-if="pending" class="tr-pending" role="status"
+      ><Spinner v-if="pending !== NO_ANSWER" :size="11" />{{ t(pending) }}</span
+    >
     <button
       v-else-if="main"
       type="button"
@@ -147,6 +151,7 @@ const hasMenu = computed(() => !!(props.title ?? props.copy) || !!props.actions.
       :label="title && !requirement ? `${ticketKey} ${title}` : ticketKey"
       :button-label="t('More actions for {key}', { key: ticketKey })"
       :busy="disabled"
+      :busy-note="pending ? undefined : ''"
       :size="14"
     />
   </span>

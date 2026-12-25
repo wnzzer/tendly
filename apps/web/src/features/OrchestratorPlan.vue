@@ -21,6 +21,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
+import { NO_ANSWER } from "./ledger-actions";
 import { useI18n } from "../i18n";
 
 const props = defineProps<{ requirementId: string; compact?: boolean }>();
@@ -79,9 +80,9 @@ function open(event: Event, ticketId: string) {
       <ActionButton
         v-if="!compact && view.requirement.status === 'draft'"
         class="small-button primary"
-        :busy="!!approving"
+        :busy="!!approving && approving !== NO_ANSWER"
         :busy-label="approving && t(approving)"
-        :disabled="!!chat?.busy.value"
+        :disabled="!!approving"
         @click="chat?.approve(view.requirement.id)"
       >
         {{ t("Approve start") }}
@@ -122,6 +123,7 @@ function open(event: Event, ticketId: string) {
           :title="ticket.title"
           :actions="menuOf(ticket)"
           :disabled="!!chat.pendingLabel?.(ticket.id)"
+          :pending="chat.pendingLabel?.(ticket.id)"
           @details="chat.showTicket(ticket.id)"
           @act="id => chat?.perform?.(ticket, id)"
         />

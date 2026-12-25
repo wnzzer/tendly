@@ -40,7 +40,6 @@ const PlanScene = defineComponent(() => {
     workspaceLabel: () => "",
     matchesWorkspace: () => true,
     conversationOnly: ref(false),
-    busy: ref(""),
     profiles: computed(() => profiles),
     showTicket: () => {},
     approve: () => {},

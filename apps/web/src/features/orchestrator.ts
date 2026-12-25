@@ -620,13 +620,14 @@ export function refreshBrains(): Promise<BrainSummary[]> {
 export const isBrain = (sessionId: string) =>
   archivedBrainIds.value.includes(sessionId) || knownBrains.value.some(brain => brain.session.id === sessionId);
 /** A brain's ledger; `brief` is the panel's list (see `RequirementView.brief`). */
-export const listRequirements = (brainId: string, brief = false) =>
+export const listRequirements = (brainId: string, brief = false, signal?: AbortSignal) =>
   request<{ requirements: RequirementView[] }>(
     `${base}/requirements?brain_session_id=${encodeURIComponent(brainId)}${brief ? "&brief=true" : ""}`,
+    { signal },
   ).then(body => body.requirements);
 /** One requirement in full, as its page shows it. */
-export const getRequirement = (id: string) =>
-  request<RequirementView>(`${base}/requirements/${encodeURIComponent(id)}`);
+export const getRequirement = (id: string, signal?: AbortSignal) =>
+  request<RequirementView>(`${base}/requirements/${encodeURIComponent(id)}`, { signal });
 /** Tokens by ticket id, over every worker session each has had. */
 export const loadTicketTokens = (brainId: string, since: string) =>
   request<{ tickets: Record<string, TicketTokens> }>(
@@ -881,9 +882,15 @@ export async function updateSchedulerSettings(update: (current: SchedulerSetting
   }
 }
 
-export const getSettings = () => request<SchedulerSettings>(`${base}/settings`);
+/** Saving holds the one switch every window shares, so neither half of it may go unanswered for ever. */
+const SETTINGS_WAIT = 30_000;
+export const getSettings = () =>
+  request<SchedulerSettings>(`${base}/settings`, { signal: AbortSignal.timeout(SETTINGS_WAIT) });
 export const saveSettings = (settings: SchedulerSettings) =>
-  request<SchedulerSettings>(`${base}/settings`, json("PUT", settingsToSave(settings)));
+  request<SchedulerSettings>(`${base}/settings`, {
+    ...json("PUT", settingsToSave(settings)),
+    signal: AbortSignal.timeout(SETTINGS_WAIT),
+  });
 const post = (path: string, body?: unknown) => request<RequirementView>(`${base}${path}`, json("POST", body));
 export const approveRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/approve`);
 export const cancelRequirement = (id: string) => post(`/requirements/${encodeURIComponent(id)}/cancel`);

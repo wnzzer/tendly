@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useI18n } from "../i18n";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
 import Icon from "./Icon.vue";
@@ -24,7 +24,12 @@ const props = defineProps<{
   canRecheck?: boolean;
   /** A review that failed can go to another endpoint: only a ticket's own page offers it. */
   canSwitchEndpoint?: boolean;
+  /** Something is on its way that this would cross: it takes no tick, and turns nothing. */
   busy: boolean;
+  /** Its own tick is on its way. */
+  saving?: boolean;
+  /** Why its last tick was refused. */
+  error?: string;
   now: number;
   openFile: (reference: { path: string; line?: number }) => void;
 }>();
@@ -35,6 +40,22 @@ const emit = defineEmits<{
   switchEndpoint: [];
 }>();
 const { t } = useI18n();
+/**
+ * The box shows what the person asked for while that is on its way, and
+ * what the server holds otherwise: refused or unanswered, it goes back.
+ */
+const box = ref<HTMLInputElement>();
+const asked = ref<boolean>();
+async function toggle(checked: boolean) {
+  asked.value = checked;
+  emit("check", checked);
+  await nextTick();
+  restore();
+}
+function restore() {
+  if (box.value) box.value.checked = props.saving ? (asked.value ?? props.condition.met) : props.condition.met;
+}
+watch([() => props.saving, () => props.condition.met], restore, { flush: "post" });
 const state = computed(() => acceptanceStatus(props.condition));
 const failure = computed(() => reviewFailure(props.condition));
 const reviewSession = computed(() => reviewSessionId(props.condition));
@@ -111,12 +132,14 @@ const more = computed(
   <div :class="['ac-item', state]">
     <input
       v-if="editable"
+      ref="box"
       type="checkbox"
       class="ac-mark ac-check"
       :checked="condition.met"
-      :disabled="!!busy"
+      :disabled="busy"
       :aria-label="condition.label"
-      @change="emit('check', ($event.target as HTMLInputElement).checked)"
+      :aria-busy="saving || undefined"
+      @change="toggle(($event.target as HTMLInputElement).checked)"
     />
     <span v-else :class="['ac-mark', state]" aria-hidden="true">
       <Icon v-if="state === 'passed'" name="check" :size="14" />
@@ -134,7 +157,8 @@ const more = computed(
           ><template v-if="ticketKey"> ({{ ticketKey }})</template></span
         >
         <span class="ac-side">
-          <span v-if="badge" :class="['ac-word', badge.tone]">{{ badge.label }}</span>
+          <span v-if="saving" class="ac-saving" role="status"><Spinner :size="11" />{{ t("Saving…") }}</span>
+          <span v-else-if="badge" :class="['ac-word', badge.tone]">{{ badge.label }}</span>
           <span v-if="condition.met_at || condition.checked_at" class="ac-time" :title="judged">{{
             since(condition.met_at ?? condition.checked_at, now)
           }}</span>
@@ -142,7 +166,7 @@ const more = computed(
             v-if="canRecheck"
             type="button"
             class="ac-recheck"
-            :disabled="!!busy"
+            :disabled="busy"
             :title="t('Recheck')"
             :aria-label="t('Recheck')"
             @click="emit('recheck')"
@@ -151,6 +175,13 @@ const more = computed(
           </button>
         </span>
       </div>
+      <slot />
+      <p v-if="error" class="ac-refused" role="alert">
+        {{ error }}
+        <button v-if="asked !== undefined" type="button" class="ac-link" :disabled="busy" @click="emit('check', asked)">
+          {{ t("Retry") }}
+        </button>
+      </p>
       <p v-if="reviewLine" class="ac-why">
         {{ reviewLine }}
         <button v-if="reviewSession" type="button" class="ac-link" @click="emit('openVerifier', reviewSession)">
@@ -160,7 +191,7 @@ const more = computed(
           v-if="failure && canSwitchEndpoint"
           type="button"
           class="ac-link"
-          :disabled="!!busy"
+          :disabled="busy"
           @click="emit('switchEndpoint')"
         >
           {{ failure.endpoint ? t("Retry on another endpoint") : t("Retry review") }}
@@ -279,6 +310,18 @@ const more = computed(
 }
 .ac-word.run {
   color: var(--accent-ink);
+}
+.ac-saving {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.ac-refused {
+  margin: 0;
+  color: var(--danger-ink);
+  overflow-wrap: anywhere;
 }
 .ac-time {
   color: var(--faint);

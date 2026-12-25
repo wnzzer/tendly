@@ -10,7 +10,7 @@ defineProps<{
   y: number;
   label: string;
   items: MaybeEntry[];
-  /** Something is already being done to it: what would change it waits, and `busyNote` says so. */
+  /** Something is already being done to it: what would change it waits, and `busyNote` says so ("" says nothing). */
   busy?: boolean;
   busyNote?: string;
   width?: number;
@@ -23,6 +23,8 @@ const { t } = useI18n();
 <template>
   <ContextMenu :x="x" :y="y" :width="width ?? 220" :label="label" @close="emit('close')">
     <MenuItems :items="items" :busy="busy" :ask="ask" @close="emit('close')" />
-    <p v-if="busy" class="context-menu-note">{{ busyNote ?? t("Another action on it is still running.") }}</p>
+    <p v-if="busy && busyNote !== ''" class="context-menu-note">
+      {{ busyNote ?? t("Another action on it is still running.") }}
+    </p>
   </ContextMenu>
 </template>

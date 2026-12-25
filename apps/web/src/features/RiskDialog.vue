@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import ActionButton from "./ActionButton.vue";
 import { useI18n } from "../i18n";
 import { useModalDialog } from "./modal-layer";
 import { RISK_REASON_LIMIT, RISK_TIERS, RISK_TIER_LABEL, riskLowering, type RiskTier } from "./orchestrator";
@@ -27,8 +28,9 @@ const valid = computed(
   () => (!requiresReason.value || !!reason.value.trim()) && (!tier.value || tier.value !== props.current),
 );
 useModalDialog(dialog);
+/** Even while its request is on its way: that goes on, and shows with its ticket. */
 function close() {
-  if (!props.busy) emit("close");
+  emit("close");
 }
 function submit() {
   if (!valid.value || props.busy) return;
@@ -68,8 +70,8 @@ function submit() {
         </template>
         <p v-if="error" role="alert">{{ error }}</p>
         <footer>
-          <button type="button" class="small-button" :disabled="busy" @click="close">{{ t("Cancel") }}</button>
-          <button type="submit" class="small-button primary" :disabled="busy || !valid">
+          <button type="button" class="small-button" @click="close">{{ t("Cancel") }}</button>
+          <ActionButton type="submit" class="small-button primary" :busy="busy" :disabled="!valid">
             {{
               t(
                 current
@@ -83,7 +85,7 @@ function submit() {
                       : "Accept anyway",
               )
             }}
-          </button>
+          </ActionButton>
         </footer>
       </form>
     </dialog>

@@ -217,7 +217,6 @@ export interface OrchestratorChat {
     reference: { path: string; line?: number },
     reportCheckout?: string | null,
   ) => void;
-  busy: Ref<string>;
   /** What is on its way for a requirement or ticket, as words for its button. */
   pendingLabel?: (id: string) => string | undefined;
   /** What a ticket's row offers, and doing one of them: the drawer's own. */

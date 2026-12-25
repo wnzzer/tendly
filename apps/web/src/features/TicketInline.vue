@@ -114,7 +114,7 @@ function swap() {
         {{ t(kind === "answer" ? "Send answer" : steer ? "Steer" : "Send to worker") }}
       </button>
     </template>
-    <button type="button" class="small-button" :disabled="busy" @click="emit('close')">{{ t("Cancel") }}</button>
+    <button type="button" class="small-button" @click="emit('close')">{{ t("Cancel") }}</button>
     <p v-if="!error && workerStopped && kind !== 'swap' && !parked" class="inline-warn">
       {{ t("The worker session is no longer running; restarting will deliver your reply to the new worker.") }}
     </p>

@@ -144,7 +144,6 @@ for (const [name, send] of [
     assert.deepEqual(state.actionErrorLines, []);
     assert.equal(state.loadError, "");
     assert.equal(state.pending.size, 0, "the hold is let go");
-    assert.equal(state.busy, "");
     assert.equal(state.views[0].requirement.id, "r-b");
   });
 
@@ -196,7 +195,7 @@ test("a risk dialog opened for another super agent's ticket is not closed by the
   held[0].answer(view("r-a", [ticket("a1", { stage: "delivered" }), ticket("a2")]));
   await settled();
   assert.equal(state.riskAction?.ticket.id, "b1");
-  assert.equal(state.busy, "");
+  assert.equal(state.pending.size, 0);
 });
 
 test("a ticket being accepted is held in the batch bar and in the questions about it, and no other is", async () => {
@@ -246,7 +245,7 @@ for (const [name, send] of [
       await settled();
       assert.equal(state.ticketDetailId, "b1");
       assert.equal(state.ticketDetailError, "");
-      assert.equal(state.busy, "");
+      assert.equal(state.pending.size, 0);
     });
 
 for (const [name, send] of [
@@ -277,7 +276,7 @@ for (const [name, send] of [
     assert.equal(state.inline?.ticketId, "b1");
     assert.equal(state.inlineError, "");
     assert.deepEqual(state.batchOutcome, []);
-    assert.equal(state.busy, "");
+    assert.equal(state.pending.size, 0);
   });
 
 test("what was open or said for one super agent goes when another is shown", async () => {

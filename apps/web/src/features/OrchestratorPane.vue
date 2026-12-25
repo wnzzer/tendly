@@ -17,7 +17,7 @@ import type { TicketTokens } from "./ticket-run";
 import TicketStateIcon from "./TicketStateIcon.vue";
 import { reviewHidesRowWord, reviewSummaryCounts, ticketReviewState } from "./ticket-review";
 import RequirementDetails from "./RequirementDetails.vue";
-import type { TicketConfiguration } from "./orchestrator";
+import type { EndReviewResult, TicketConfiguration } from "./orchestrator";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
@@ -135,7 +135,36 @@ import {
 import { ORCHESTRATOR_CHAT } from "./orchestrator-chat";
 import { withMentionAction } from "./brain-mentions";
 import { clockDue, reuseUnchanged } from "./ledger-views";
-import { createLedgerActions, PENDING_LABEL, type PendingKind } from "./ledger-actions";
+import {
+  conditionKey,
+  createLedgerActions,
+  NO_ANSWER,
+  PENDING_LABEL,
+  type LedgerActionTarget,
+  type PendingKind,
+} from "./ledger-actions";
+import {
+  accepting,
+  adopting,
+  approving,
+  cancelling,
+  cancellingRequirement,
+  changingRisk,
+  configuring,
+  endingReviews,
+  interrupting,
+  rechecking,
+  recheckingRequirement,
+  releasing,
+  restarting,
+  retrying,
+  sending,
+  settling,
+  switchingReview,
+  ticking,
+  tickingRequirement,
+} from "./action-outcomes";
+import ActionWait from "./ActionWait.vue";
 import { InlineFileText } from "./MarkdownContent";
 import OrchestratorPlan from "./OrchestratorPlan.vue";
 import EndpointPicker from "./EndpointPicker.vue";
@@ -206,12 +235,19 @@ const fullOf = (view: RequirementView | undefined) =>
 const paused = computed(() => !!settings.value.paused);
 /** Stop starting new workers, or start again; running ones are left alone. */
 function togglePause() {
-  void act("pause", () => updateSchedulerSettings(current => ({ paused: !current.paused })));
+  // One switch for the whole scheduler, so it holds itself and nothing on the page.
+  pausing.value = true;
+  const shown = sameBrain();
+  void updateSchedulerSettings(current => ({ paused: !current.paused }))
+    .catch(error => {
+      if (shown()) loadError.value = errorMessage(error);
+    })
+    .finally(() => (pausing.value = false));
 }
+const pausing = ref(false);
 const loadError = ref("");
 /** The super agent whose requirements have been asked for and answered: before that, an empty list says nothing. */
 const listedFor = ref<string>();
-const busy = ref("");
 const now = ref(Date.now());
 /** The requirement whose details (what is left, its conditions) the drawer shows; none until asked. */
 const detailId = ref<string | undefined>();
@@ -286,6 +322,8 @@ const runningCount = computed(() =>
   open.value.reduce((sum, view) => sum + view.tickets.filter(ticket => ticketStatus(ticket).running).length, 0),
 );
 
+/** How long a read may go unanswered before it is given up and asked again. */
+const READ_WAIT = 30_000;
 let timer: ReturnType<typeof setInterval> | undefined;
 let refreshRevision = 0;
 const TOKENS_EVERY = 30_000;
@@ -300,7 +338,8 @@ async function refresh() {
   const revision = ++refreshRevision;
   let changed = false;
   try {
-    const next = await listRequirements(brain, true);
+    // One poll at a time: without a limit, a read that is never answered would end them all.
+    const next = await listRequirements(brain, true, AbortSignal.timeout(READ_WAIT));
     if (revision !== refreshRevision) return;
     changed = takeViews(next);
     listedRevision.value = revision;
@@ -326,7 +365,10 @@ async function refresh() {
     void refreshSchedulerSettings().catch(() => undefined);
   } catch (error) {
     if (revision !== refreshRevision) return;
-    loadError.value = errorMessage(error);
+    loadError.value =
+      (error as Error | undefined)?.name === "TimeoutError"
+        ? t("The list has not been answered for a while; reading it again.")
+        : errorMessage(error);
   }
   listedFor.value = brain;
   // The whole pane reads the clock, so a poll that brought nothing new leaves it until it is due.
@@ -363,6 +405,11 @@ watch(
     endedLine.value = "";
     batchOutcome.value = [];
     actionErrors.value = {};
+    ticks.value = {};
+    inline.value = undefined;
+    inlineError.value = "";
+    // Nothing of it stays held; an answer that still comes finds its way by itself.
+    releaseAction();
     void refresh();
   },
 );
@@ -377,24 +424,15 @@ function sameBrain() {
   const brain = props.brainSessionId;
   return () => props.brainSessionId === brain;
 }
-async function act(key: string, action: () => Promise<unknown>) {
-  const shown = sameBrain();
-  busy.value = key;
-  try {
-    await action();
-    await refresh();
-  } catch (error) {
-    if (shown()) loadError.value = errorMessage(error);
-  } finally {
-    busy.value = "";
-  }
-}
 /** What is on its way for one ticket or plan: it holds back that one, not the page. */
 const {
   pending,
-  mark: markPending,
+  waits,
   run: runAction,
   listed: actionsListed,
+  look: lookAction,
+  resend: resendAction,
+  release: releaseAction,
 } = createLedgerActions({
   views,
   fullViews,
@@ -403,19 +441,30 @@ const {
     fullRevision++;
   },
   refresh,
+  read: getRequirement,
 });
+/** Gone unanswered for long: it is still held, but nothing says that anything goes on. */
+const unanswered = (id: string) => {
+  const wait = waits.value.get(id);
+  return !!wait && wait.state !== "checking";
+};
 const pendingLabel = (id: string) => {
   const kind = pending.value.get(id);
-  return kind && PENDING_LABEL[kind];
+  return kind && (unanswered(id) ? NO_ANSWER : PENDING_LABEL[kind]);
+};
+/** Something turns for it. Being held back (`locked`) is another thing, and turns nothing. */
+const turning = (id: string, ...kinds: PendingKind[]) => {
+  const kind = pending.value.get(id);
+  return !!kind && !unanswered(id) && (!kinds.length || kinds.includes(kind));
 };
 /** The same, for a button that shows a spinner in place of its words. */
 const said = (id: string) => {
-  const label = pendingLabel(id);
+  const label = turning(id) ? pendingLabel(id) : undefined;
   return label && t(label);
 };
-const locked = (id: string) => !!busy.value || pending.value.has(id);
+const locked = (id: string) => pending.value.has(id);
 /** For an action on several tickets at once: one of them on its way holds it back. */
-const anyLocked = (tickets: readonly Ticket[]) => !!busy.value || tickets.some(ticket => pending.value.has(ticket.id));
+const anyLocked = (tickets: readonly Ticket[]) => tickets.some(ticket => pending.value.has(ticket.id));
 /** Why the last action on a ticket or plan was refused, kept until it is tried again or dismissed. */
 const actionErrors = ref<Record<string, string>>({});
 function setActionError(id: string, text = "") {
@@ -427,24 +476,52 @@ const actionErrorLines = computed(() =>
   Object.entries(actionErrors.value).map(([id, text]) => ({
     id,
     text,
-    name:
-      allTickets.value.find(ticket => ticket.id === id)?.key ??
-      views.value.find(view => view.requirement.id === id)?.requirement.title ??
-      "",
+    name: nameOf(id),
   })),
 );
-/** Run an action on one ticket or plan; its answer, unless it was refused or is already on its way. */
-async function actOn(id: string, requirementId: string, kind: PendingKind, action: () => Promise<RequirementView>) {
-  if (locked(id)) return;
+/** What an action is about, as the lines above the conversation call it. */
+function nameOf(id: string) {
+  const ticket = allTickets.value.find(item => item.id === id);
+  if (ticket) return ticket.key;
+  for (const { requirement } of views.value) {
+    if (requirement.id === id) return requirement.title;
+    const condition = requirement.acceptance.find((_, index) => conditionKey(requirement.id, index) === id);
+    if (condition) return `${requirement.title} · ${condition.label}`;
+  }
+  return "";
+}
+const waitLines = computed(() =>
+  [...waits.value].filter(([id]) => nameOf(id)).map(([id, wait]) => ({ id, wait, name: nameOf(id) })),
+);
+/** The condition last ticked on a ticket: its spinner and its refusal are shown there. */
+const ticks = shallowRef<Record<string, { index: number; checked: boolean }>>({});
+const tickOf = (ticket: Ticket, index: number) => {
+  const tick = ticks.value[ticket.id];
+  return tick?.index === index ? tick : undefined;
+};
+/**
+ * Run an action on one ticket, plan or condition; its answer, unless it was
+ * refused or is already on its way. A refusal is told by `tell` where the
+ * person asked for it, and otherwise (that has been closed) by its name.
+ */
+async function actOn<T extends RequirementView | void>(
+  target: LedgerActionTarget,
+  action: () => Promise<T>,
+  tell?: (reason: string) => boolean,
+) {
+  if (locked(target.id)) return;
   const shown = sameBrain();
-  setActionError(id);
+  setActionError(target.id);
+  const { [target.id]: _, ...rest } = ticks.value;
+  ticks.value = rest;
   try {
-    return await runAction({ id, requirementId, kind }, action);
+    return await runAction(target, action);
   } catch (error) {
-    if (shown()) setActionError(id, errorMessage(error));
+    const reason = errorMessage(error);
+    if (shown() && !tell?.(reason)) setActionError(target.id, reason);
   }
 }
-const approvePlan = (id: string) => void actOn(id, id, "approve", () => approveRequirement(id));
+const approvePlan = (id: string) => void actOn(approving(id), () => approveRequirement(id));
 const ticketDetailId = ref("");
 const restartingTicket = ref(false);
 const ticketDetailError = ref("");
@@ -490,36 +567,31 @@ function showTicket(id: string, restart = false) {
   restartingTicket.value = restart;
   ticketDetailError.value = "";
 }
+/** Refusals stay on the ticket's page while it is open. */
+const onTicketPage = (id: string) => {
+  const shown = sameBrain();
+  return (reason: string) => {
+    if (!shown() || ticketDetailId.value !== id) return false;
+    ticketDetailError.value = reason;
+    return true;
+  };
+};
 async function saveTicketConfiguration(configuration: TicketConfiguration) {
   const ticket = ticketDetail.value;
-  if (!ticket || busy.value) return;
+  if (!ticket) return;
   const shown = sameBrain();
-  const open = () => shown() && ticketDetailId.value === ticket.id;
-  busy.value = `executor:${ticket.id}`;
+  const restart = restartingTicket.value;
   ticketDetailError.value = "";
-  try {
-    await (restartingTicket.value ? restartTicket : setExecutor)(ticket.id, configuration);
-    if (open()) ticketDetailId.value = "";
-    await refresh();
-  } catch (error) {
-    if (open()) ticketDetailError.value = errorMessage(error);
-  } finally {
-    busy.value = "";
-  }
+  const saved = await actOn(
+    restart ? restarting(ticket) : configuring(ticket, configuration),
+    () => (restart ? restartTicket : setExecutor)(ticket.id, configuration),
+    onTicketPage(ticket.id),
+  );
+  if (saved && shown() && ticketDetailId.value === ticket.id) ticketDetailId.value = "";
 }
-async function restartTicketNow(ticket: Ticket) {
-  if (busy.value) return;
-  const shown = sameBrain();
-  busy.value = `restart:${ticket.id}`;
+function restartTicketNow(ticket: Ticket) {
   ticketDetailError.value = "";
-  try {
-    await restartTicket(ticket.id);
-    await refresh();
-  } catch (error) {
-    if (shown() && ticketDetailId.value === ticket.id) ticketDetailError.value = errorMessage(error);
-  } finally {
-    busy.value = "";
-  }
+  return actOn(restarting(ticket), () => restartTicket(ticket.id), onTicketPage(ticket.id));
 }
 /** Sessions by id: every row looks its worker up, and a brain can have thousands. */
 const sessionById = computed(() => new Map(props.sessions.map(session => [session.id, session])));
@@ -574,8 +646,11 @@ function moveAttention(event: KeyboardEvent) {
   void nextTick(() => attRows[current.value]?.focus());
 }
 const acceptBlocked = ref<string | null>(null);
-function recheck(id: string) {
-  void act(`recheck:${id}`, () => recheckTicket(id));
+function recheck(ticket: Ticket) {
+  void actOn(rechecking(ticket), () => recheckTicket(ticket.id));
+}
+function switchReview(ticket: Ticket) {
+  void actOn(switchingReview(ticket), () => switchReviewEndpoint(ticket.id));
 }
 type RiskAction =
   | { kind: "edit" | "force" | "settle"; ticket: Ticket }
@@ -586,36 +661,33 @@ function openRiskAction(action: RiskAction) {
   riskError.value = "";
   riskAction.value = action;
 }
+const riskTarget = computed(() => {
+  const action = riskAction.value;
+  return action?.kind === "emergency" ? action.view.requirement.id : action?.ticket.id;
+});
 async function submitRiskAction(reason: string, tier?: RiskTier) {
   const action = riskAction.value;
-  if (!action || busy.value) return;
-  const target = action.kind === "emergency" ? action.view.requirement.id : action.ticket.id;
-  if (pending.value.has(target)) return;
-  busy.value = "risk";
-  setActionError(target);
-  const requirementId = action.kind === "emergency" ? target : action.ticket.requirement_id;
-  const tickets = action.kind === "emergency" ? action.tickets.map(ticket => ticket.id) : undefined;
-  const send = (kind: PendingKind, request: () => Promise<RequirementView>) =>
-    runAction({ id: target, requirementId, kind, tickets }, request);
-  try {
-    let view: RequirementView | undefined;
-    if (action.kind === "emergency") {
-      view = await send("accept", () => emergencyRelease(action.view.requirement.id, reason, tickets));
-    } else if (action.kind === "force") {
-      view = await send("accept", () => acceptTicket(action.ticket, true, reason));
-    } else if (action.kind === "settle") {
-      view = await send("settle", () => settleTicket(action.ticket.id, reason));
-    } else {
-      if (!tier) return;
-      view = await send("check", () => setTicketRisk(action.ticket.id, tier, reason));
-    }
-    // Unless another was opened since, for the super agent shown now.
-    if (view && riskAction.value === action) riskAction.value = undefined;
-  } catch (error) {
-    if (riskAction.value === action) riskError.value = errorMessage(error);
-  } finally {
-    busy.value = "";
+  if (!action) return;
+  const tell = (text: string) => {
+    if (riskAction.value !== action) return false;
+    riskError.value = text;
+    return true;
+  };
+  riskError.value = "";
+  let view: RequirementView | undefined;
+  if (action.kind === "emergency") {
+    const tickets = action.tickets.map(ticket => ticket.id);
+    const id = action.view.requirement.id;
+    view = await actOn(releasing(id, tickets), () => emergencyRelease(id, reason, tickets), tell);
+  } else if (action.kind === "force") {
+    view = await actOn(accepting(action.ticket), () => acceptTicket(action.ticket, true, reason), tell);
+  } else if (action.kind === "settle") {
+    view = await actOn(settling(action.ticket), () => settleTicket(action.ticket.id, reason), tell);
+  } else if (tier) {
+    view = await actOn(changingRisk(action.ticket, tier), () => setTicketRisk(action.ticket.id, tier, reason), tell);
   }
+  // Unless another was opened since, for the super agent shown now.
+  if (view && riskAction.value === action) riskAction.value = undefined;
 }
 /**
  * Settle a finished ticket: R0/R1 at once; R2/R3 ask for a reason first, in
@@ -632,37 +704,45 @@ function handleSettle(ticket: Ticket) {
     openRiskAction({ kind: "settle", ticket });
     return;
   }
-  void actOn(ticket.id, ticket.requirement_id, "settle", () => settleTicket(ticket.id));
+  void actOn(settling(ticket), () => settleTicket(ticket.id));
 }
 /** End the reviews going on after delivery; what was left out shows in the drawer's line. */
 async function endTicketReviews(tickets: readonly Ticket[]) {
-  const ids = tickets.map(ticket => ticket.id).filter(id => !pending.value.has(id));
-  if (busy.value || !ids.length) return;
+  const asked = tickets.filter(ticket => !locked(ticket.id));
+  if (!asked.length) return;
+  const ids = asked.map(ticket => ticket.id);
   const shown = sameBrain();
-  markPending(ids, "end_review");
+  for (const id of ids) setActionError(id);
+  let result: EndReviewResult | undefined;
   try {
-    const result = await endReviews(ids);
-    if (!shown()) return;
-    endedLine.value = [
-      result.ended.length
-        ? t("Review ended for {keys}", { keys: result.ended.map(entry => entry.key).join(", ") })
-        : "",
-      ...result.skipped.map(entry => `${entry.key}: ${t(entry.reason)}`),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    clearTimeout(endedTimer);
-    endedTimer = setTimeout(() => (endedLine.value = ""), 8000);
-    const ended = new Set(result.ended.map(entry => entry.ticket_id));
-    picked.value = new Set([...picked.value].filter(id => !ended.has(id)));
-    // It answers with keys, not with the ledger: these stay held until the list says so.
-    refreshRevision++;
-    await refresh();
+    await runAction(endingReviews(asked), async () => {
+      result = await endReviews(ids);
+    });
   } catch (error) {
     if (shown()) for (const id of ids) setActionError(id, errorMessage(error));
-  } finally {
-    markPending(ids);
+    return;
   }
+  // Without an answer of its own, the list has shown them ended.
+  if (!result || !shown()) return;
+  endedLine.value = [
+    result.ended.length ? t("Review ended for {keys}", { keys: result.ended.map(entry => entry.key).join(", ") }) : "",
+    ...result.skipped.map(entry => `${entry.key}: ${t(entry.reason)}`),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  clearTimeout(endedTimer);
+  endedTimer = setTimeout(() => (endedLine.value = ""), 8000);
+  const ended = new Set(result.ended.map(entry => entry.ticket_id));
+  picked.value = new Set([...picked.value].filter(id => !ended.has(id)));
+  // It answers with keys, not with the ledger: what can no longer be ended is not offered until the list is read.
+  views.value = views.value.map(view =>
+    view.tickets.some(ticket => ended.has(ticket.id))
+      ? {
+          ...view,
+          tickets: view.tickets.map(ticket => (ended.has(ticket.id) ? { ...ticket, settle: undefined } : ticket)),
+        }
+      : view,
+  );
 }
 const endedLine = ref("");
 let endedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -680,7 +760,7 @@ async function handleAccept(ticket: Ticket, force = false) {
   }
   const shown = sameBrain();
   const switches = brainSwitches;
-  const view = await actOn(ticket.id, ticket.requirement_id, "accept", () => acceptTicket(ticket, force));
+  const view = await actOn(accepting(ticket), () => acceptTicket(ticket, force));
   if (!shown()) return;
   const updated = view?.tickets.find(item => item.id === ticket.id);
   if (!updated) return;
@@ -701,7 +781,6 @@ const unmetText = (ticket: Ticket) => {
   return [failed, rest].filter(Boolean).join(" · ");
 };
 function primary(item: AttentionItem) {
-  if (busy.value) return;
   if (item.kind === "plan") approvePlan(item.requirement.id);
   else if (item.ticket) {
     // A row with no main action of its own (waiting on an approval) opens its session.
@@ -777,6 +856,13 @@ const confirming = ref<
 >();
 const confirmError = ref("");
 /** The question asked is about a ticket (or a requirement with one) that has an action on its way. */
+/** The kind the question asked would send, to tell it on its way from another action that holds it back. */
+const CONFIRMS = { ticket: "cancel", requirement: "cancel", interrupt: "interrupt", swap: "restart" } as const;
+const confirmTurning = computed(() => {
+  const choice = confirming.value;
+  if (!choice) return false;
+  return turning(choice.kind === "requirement" ? choice.view.requirement.id : choice.ticket.id, CONFIRMS[choice.kind]);
+});
 const confirmLocked = computed(() => {
   const choice = confirming.value;
   if (choice?.kind !== "requirement") return anyLocked(choice ? [choice.ticket] : []);
@@ -798,10 +884,10 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
   if (locked(ticket.id)) return;
   switch (id) {
     case "retry":
-      void act(`retry:${ticket.id}`, () => retryTicket(ticket.id));
+      void actOn(retrying(ticket), () => retryTicket(ticket.id));
       break;
     case "restart":
-      void act(`restart:${ticket.id}`, () => restartTicket(ticket.id));
+      void actOn(restarting(ticket), () => restartTicket(ticket.id));
       break;
     case "swap":
     case "executor":
@@ -842,10 +928,10 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       void handleAccept(ticket, true);
       break;
     case "recheck":
-      recheck(ticket.id);
+      recheck(ticket);
       break;
     case "adopt":
-      void act(`adopt:${ticket.id}`, () => adoptReport(ticket.id));
+      void actOn(adopting(ticket), () => adoptReport(ticket.id));
       break;
     case "settle":
     case "end_review":
@@ -866,7 +952,7 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
 }
 /** The menu of a requirement, on its row and on its page: referencing it in the chat steps out of the page. */
 function performRequirement(view: RequirementView, id: RowActionId) {
-  if (id === "recheck") void act(`recheck-req:${view.requirement.id}`, () => recheckRequirement(view.requirement.id));
+  if (id === "recheck") void actOn(recheckingRequirement(view), () => recheckRequirement(view.requirement.id));
   if (id === "mention") {
     detailId.value = undefined;
     mention({ kind: "requirement", id: view.requirement.id });
@@ -886,95 +972,98 @@ function mention(reference: ObjectRef) {
 const requirementActions = (view: Pick<RequirementView, "requirement">): RowActions =>
   withMentionAction(requirementRowActions(view.requirement));
 const ticketMenu = (ticket: Ticket) => withMentionAction(rowActions(ticket));
-async function runInterrupt(ticket: Ticket) {
-  const shown = sameBrain();
-  const outcome = await runBatch(batchPlan("interrupt", [ticket]), "");
-  if (shown()) showBatchOutcome(outcome);
-}
 async function interrupt(ticket: Ticket) {
-  busy.value = `interrupt:${ticket.id}`;
-  try {
-    await runInterrupt(ticket);
-    await refresh();
-  } finally {
-    busy.value = "";
-  }
+  const shown = sameBrain();
+  const outcome: BatchOutcome[] = [];
+  await actOn(interrupting(ticket), async () => {
+    outcome.push(...(await runBatch(batchPlan("interrupt", [ticket]), "")));
+  });
+  if (shown() && outcome.length) showBatchOutcome(outcome);
 }
+/** What is said in a ticket's line stays with it: another may have been opened there meanwhile. */
+const inlineOn = (ticket: Ticket) => !inline.value || inline.value.ticketId === ticket.id;
+/** A refusal under the line it was written in, while that is still open. */
+const onInline = (ticket: Ticket) => {
+  const shown = sameBrain();
+  return (reason: string) => {
+    if (!shown() || inline.value?.ticketId !== ticket.id) return false;
+    inlineError.value = reason;
+    return true;
+  };
+};
 /** Said to one worker: sent when it is between turns, steered while it is in one. */
 async function sendInline(ticket: Ticket, text: string, place?: Place) {
   const shown = sameBrain();
-  busy.value = `send:${ticket.id}`;
+  const say = onInline(ticket);
+  const refuse = (reason: string) => say(reason) || setActionError(ticket.id, reason);
   inlineError.value = "";
   const targetPlace = place ?? inline.value?.place ?? "drawer";
   const targetKind = inline.value?.kind === "message" ? "message" : "answer";
-  try {
-    const [step] = await runBatch(batchPlan(inTurn(ticket) ? "steer" : "send", [ticket]), text);
-    if (!shown()) return;
-    if (step.error) inlineError.value = step.error;
-    else if (step.skip) inlineError.value = t("It has no running worker to tell");
-    else if (step.parked) {
-      inline.value = {
-        place: targetPlace,
-        ticketId: ticket.id,
-        kind: targetKind,
-        parked: true,
-        stopped: ticket.session_id ?? undefined,
-      };
-      inlineError.value = t(
-        "The worker session is no longer running; your reply was parked and has not been delivered yet.",
-      );
-    } else {
-      inline.value = undefined;
-      if (step.queued) showBatchOutcome([step]);
-    }
-    await refresh();
-  } finally {
-    busy.value = "";
+  let step: BatchOutcome | undefined;
+  await actOn(sending(ticket), async () => {
+    [step] = await runBatch(batchPlan(inTurn(ticket) ? "steer" : "send", [ticket]), text);
+  });
+  if (!step || !shown()) return;
+  if (step.error) refuse(step.error);
+  else if (step.skip) refuse(t("It has no running worker to tell"));
+  else if (step.parked) {
+    if (!inlineOn(ticket)) return;
+    inline.value = {
+      place: targetPlace,
+      ticketId: ticket.id,
+      kind: targetKind,
+      parked: true,
+      stopped: ticket.session_id ?? undefined,
+    };
+    inlineError.value = t(
+      "The worker session is no longer running; your reply was parked and has not been delivered yet.",
+    );
+  } else {
+    if (inlineOn(ticket)) inline.value = undefined;
+    if (step.queued) showBatchOutcome([step]);
   }
 }
 /** Park the reply if not sent yet, then restart the ticket so the new worker receives it. */
 async function restartAndDeliverInline(ticket: Ticket, text?: string, place?: Place) {
-  if (busy.value) return;
+  if (locked(ticket.id)) return;
   const shown = sameBrain();
-  busy.value = `restart:${ticket.id}`;
+  const say = onInline(ticket);
   inlineError.value = "";
   const targetPlace = place ?? inline.value?.place ?? "drawer";
   const targetKind = inline.value?.kind === "message" ? "message" : "answer";
   const stopped = inline.value?.stopped ?? ticket.session_id ?? undefined;
-  try {
-    if (text !== undefined) {
-      const [step] = await runBatch(batchPlan("send", [ticket]), text);
-      if (step.error) {
-        if (shown()) inlineError.value = step.error;
-        return;
+  let step: BatchOutcome | undefined;
+  /** Only a kept message gets as far as the restart, so it stays there to try again. */
+  let kept = text === undefined;
+  let answered = false;
+  await actOn(
+    restarting(ticket),
+    async () => {
+      if (text !== undefined) {
+        [step] = await runBatch(batchPlan("send", [ticket]), text);
+        if (step.error) throw Error(step.error);
+        if (step.skip) throw Error(t("It has no running worker to tell"));
+        // A worker is there after all and has it: nothing to restart.
+        if (!step.parked) {
+          answered = true;
+          return undefined;
+        }
+        kept = true;
       }
-      if (step.skip) {
-        if (shown()) inlineError.value = t("It has no running worker to tell");
-        return;
-      }
-      // A worker is there after all and has it: nothing to restart.
-      if (!step.parked) {
-        if (!shown()) return;
-        inline.value = undefined;
-        if (step.queued) showBatchOutcome([step]);
-        await refresh();
-        return;
-      }
-    }
-    await restartTicket(ticket.id, undefined, stopped);
-    if (!shown()) return;
-    inline.value = undefined;
-    await refresh();
-  } catch (error) {
-    if (!shown()) return;
-    // Only a kept message gets this far, so it stays there to try again.
-    inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true, stopped };
-    inlineError.value = t("The worker was not restarted; your message is kept. {reason}", {
-      reason: serverText(errorMessage(error), t),
-    });
-  } finally {
-    busy.value = "";
-  }
+      const view = await restartTicket(ticket.id, undefined, stopped);
+      answered = true;
+      return view;
+    },
+    reason => {
+      if (!kept) return say(reason);
+      if (!shown() || !inlineOn(ticket)) return false;
+      inline.value = { place: targetPlace, ticketId: ticket.id, kind: targetKind, parked: true, stopped };
+      return say(t("The worker was not restarted; your message is kept. {reason}", { reason: serverText(reason, t) }));
+    },
+  );
+  if (!answered || !shown()) return;
+  if (inlineOn(ticket)) inline.value = undefined;
+  if (step?.queued) showBatchOutcome([step]);
 }
 async function swapInline(ticket: Ticket, configuration: TicketConfiguration) {
   if (ticket.stage === "running" && isWorking(ticket)) {
@@ -985,46 +1074,55 @@ async function swapInline(ticket: Ticket, configuration: TicketConfiguration) {
 }
 async function moveTicket(ticket: Ticket, configuration: TicketConfiguration) {
   const shown = sameBrain();
-  busy.value = `executor:${ticket.id}`;
   inlineError.value = "";
-  try {
-    await (ticket.stage === "running" ? restartTicket : setExecutor)(ticket.id, configuration);
-    if (!shown()) return;
-    inline.value = undefined;
-    await refresh();
-  } catch (error) {
-    if (shown()) inlineError.value = errorMessage(error);
-  } finally {
-    busy.value = "";
-  }
+  const restart = ticket.stage === "running";
+  const moved = await actOn(
+    restart ? restarting(ticket) : configuring(ticket, configuration),
+    () => (restart ? restartTicket : setExecutor)(ticket.id, configuration),
+    onInline(ticket),
+  );
+  if (moved && shown() && inlineOn(ticket)) inline.value = undefined;
 }
 async function confirmed() {
   const choice = confirming.value;
   if (!choice || confirmLocked.value) return;
   const shown = sameBrain();
-  busy.value = "confirm";
   confirmError.value = "";
-  try {
-    if (choice.kind === "ticket") {
-      await cancelTicket(choice.ticket.id);
-      showToast(t("Cancelled {name}", { name: choice.ticket.key }));
-    } else if (choice.kind === "requirement") {
-      await cancelRequirement(choice.view.requirement.id);
-      showToast(t("Cancelled {name}", { name: choice.view.requirement.title }));
-    } else if (choice.kind === "interrupt") await runInterrupt(choice.ticket);
-    else {
-      await restartTicket(choice.ticket.id, choice.configuration);
-      if (shown()) inline.value = undefined;
+  const tell = (reason: string) => {
+    if (confirming.value !== choice) return false;
+    confirmError.value = reason;
+    return true;
+  };
+  if (choice.kind === "interrupt") await interrupt(choice.ticket);
+  else {
+    const view =
+      choice.kind === "ticket"
+        ? await actOn(cancelling(choice.ticket), () => cancelTicket(choice.ticket.id), tell)
+        : choice.kind === "requirement"
+          ? await actOn(
+              cancellingRequirement(choice.view.requirement.id),
+              () => cancelRequirement(choice.view.requirement.id),
+              tell,
+            )
+          : await actOn(restarting(choice.ticket), () => restartTicket(choice.ticket.id, choice.configuration), tell);
+    if (!view) return;
+    if (choice.kind === "swap") {
+      if (shown() && inlineOn(choice.ticket)) inline.value = undefined;
+    } else {
+      const name = choice.kind === "ticket" ? choice.ticket.key : choice.view.requirement.title;
+      showToast(t("Cancelled {name}", { name }));
     }
-    // Unless another was asked since, for the super agent shown now.
-    if (confirming.value === choice) confirming.value = undefined;
-    await refresh();
-  } catch (error) {
-    if (confirming.value === choice) confirmError.value = errorMessage(error);
-  } finally {
-    busy.value = "";
   }
+  // Unless another was asked since, for the super agent shown now.
+  if (confirming.value === choice) confirming.value = undefined;
 }
+/** A dialog does not stay up over an answer that does not come: the ticket itself says so, and offers what to do. */
+watch(waits, now => {
+  if (riskTarget.value && now.has(riskTarget.value)) riskAction.value = undefined;
+  const choice = confirming.value;
+  if (choice && now.has(choice.kind === "requirement" ? choice.view.requirement.id : choice.ticket.id))
+    confirming.value = undefined;
+});
 
 // The drawer's batch bar: pick tickets, then send, steer or interrupt their workers at once.
 const picked = ref(new Set<string>());
@@ -1036,9 +1134,7 @@ const pickedTickets = computed(() =>
 const pickedWorkers = computed(() => pickedTickets.value.filter(reachable));
 const pickedReviews = computed(() => pickedTickets.value.filter(reviewEndable));
 /** Those already ending are left out of the request, so only when all are is there nothing to ask for. */
-const endReviewLocked = computed(
-  () => !!busy.value || pickedReviews.value.every(ticket => pending.value.has(ticket.id)),
-);
+const endReviewLocked = computed(() => pickedReviews.value.every(ticket => pending.value.has(ticket.id)));
 function pick(ticket: Ticket, on: boolean) {
   const next = new Set(picked.value);
   if (on) next.add(ticket.id);
@@ -1054,22 +1150,33 @@ function showBatchOutcome(outcome: BatchOutcome[]) {
   clearTimeout(outcomeTimer);
   outcomeTimer = setTimeout(() => (batchOutcome.value = []), 8000);
 }
+/** Each ticket's message is its own: what happened to one shows without waiting for the others. */
 async function batch(action: BatchAction) {
   const content = batchText.value.trim();
   if ((action !== "interrupt" && !content) || anyLocked(pickedWorkers.value)) return;
   const shown = sameBrain();
-  busy.value = `batch:${action}`;
-  try {
-    const outcome = await runBatch(batchPlan(action, pickedWorkers.value), content);
-    if (!shown()) return;
-    showBatchOutcome(outcome);
-    if (action !== "interrupt" && outcome.some(step => step.call && !step.error)) batchText.value = "";
-    // Done with them: the bar goes, and what happened shows for a moment in the drawer's head.
-    if (outcome.every(step => !step.error)) picked.value = new Set();
-    await refresh();
-  } finally {
-    busy.value = "";
-  }
+  const steps: BatchOutcome[] = batchPlan(action, pickedWorkers.value);
+  const ended = steps.map(step => !step.call);
+  const show = () => {
+    showBatchOutcome(steps.filter((_, index) => ended[index]));
+    const left = new Set(picked.value);
+    // Done with those that worked; one that was refused stays picked, to try again.
+    steps.forEach((step, index) => ended[index] && !step.error && left.delete(step.ticket.id));
+    picked.value = left;
+  };
+  await Promise.all(
+    steps.map(async (step, index) => {
+      if (!step.call) return;
+      await actOn(step.call === "interrupt" ? interrupting(step.ticket) : sending(step.ticket), async () => {
+        [steps[index]] = await runBatch([step], content);
+        ended[index] = true;
+      });
+      if (!shown() || !ended[index]) return;
+      if (action !== "interrupt" && !steps[index].error && batchText.value.trim() === content) batchText.value = "";
+      show();
+    }),
+  );
+  if (shown() && steps.every(step => !step.call)) show();
 }
 /** One line for what the last batch did: who got it, who did not and why. */
 const batchLine = computed(() => {
@@ -1100,7 +1207,6 @@ provide(ORCHESTRATOR_CHAT, {
   workspaceLabel,
   matchesWorkspace,
   conversationOnly,
-  busy,
   profiles: computed(() => props.profiles),
   showTicket,
   showRequirement,
@@ -1532,10 +1638,14 @@ function toggleCondition(
 ) {
   if ("ticket" in item) {
     const { ticket, index } = item;
-    void actOn(ticket.id, ticket.requirement_id, "check", () => checkTicket(ticket, index, checked));
+    void actOn(ticking(ticket, index, checked), () => checkTicket(ticket, index, checked));
+    if (turning(ticket.id, "check")) ticks.value = { ...ticks.value, [ticket.id]: { index, checked } };
   } else {
+    // By the condition: the requirement's others, and its tickets, go on.
     const { requirementId, index } = item;
-    void act(`check:requirement:${requirementId}:${index}`, () => checkRequirement(requirementId, index, checked));
+    void actOn(tickingRequirement(requirementId, index, checked), () =>
+      checkRequirement(requirementId, index, checked),
+    );
   }
 }
 
@@ -1576,9 +1686,11 @@ void loadPreferences().then(() => {
 });
 const setupName = ref("");
 const setupError = ref("");
+/** Holds the whole form, which is all the page shows then: sent twice, it would make two super agents. */
+const settingUp = ref(false);
 async function setUp() {
-  if (!setupEndpointValid.value) return;
-  busy.value = "setup";
+  if (!setupEndpointValid.value || settingUp.value) return;
+  settingUp.value = true;
   setupError.value = "";
   try {
     const created = await createBrain(setupClient.value, setupEndpoint.value, setupName.value);
@@ -1588,7 +1700,7 @@ async function setUp() {
   } catch (error) {
     setupError.value = errorMessage(error);
   } finally {
-    busy.value = "";
+    settingUp.value = false;
   }
 }
 </script>
@@ -1637,7 +1749,7 @@ async function setUp() {
           :model-value="setupEndpoint"
           :profiles="setupProfiles"
           :client="providerLabel(setupClient)"
-          :disabled="busy === 'setup'"
+          :disabled="settingUp"
           @update:model-value="
             id => {
               setupEndpoint = id;
@@ -1649,7 +1761,7 @@ async function setUp() {
       </div>
       <ActionButton
         class="primary-button"
-        :busy="busy === 'setup'"
+        :busy="settingUp"
         :busy-label="t('Starting…')"
         :disabled="!setupEndpointValid"
         @click="setUp"
@@ -1769,7 +1881,7 @@ async function setUp() {
                     :ticket-key="item.requirement.title"
                     :title="item.requirement.title"
                     :actions="requirementActions(item)"
-                    :disabled="!!busy"
+                    :disabled="locked(item.requirement.id)"
                     @details="showDetail(item.requirement.id)"
                     @act="
                       id => {
@@ -1833,6 +1945,17 @@ async function setUp() {
             ×
           </button>
         </p>
+
+        <ActionWait
+          v-for="line in waitLines"
+          :key="`wait:${line.id}`"
+          class="orch-wait"
+          :wait="line.wait"
+          :name="line.name"
+          @look="lookAction(line.id)"
+          @resend="resendAction(line.id)"
+          @release="releaseAction(line.id)"
+        />
 
         <div class="orch-chat">
           <SessionPane
@@ -1934,7 +2057,7 @@ async function setUp() {
               <button
                 type="button"
                 role="menuitem"
-                :disabled="busy === 'pause' || schedulerSaving || !schedulerReady"
+                :disabled="pausing || schedulerSaving || !schedulerReady"
                 :aria-pressed="paused"
                 :title="
                   paused
@@ -2016,7 +2139,7 @@ async function setUp() {
               <ActionButton
                 v-else
                 class="small-button primary gh-approve"
-                :busy="pending.has(view.requirement.id)"
+                :busy="turning(view.requirement.id)"
                 :busy-label="said(view.requirement.id)"
                 :disabled="locked(view.requirement.id)"
                 @click="approvePlan(view.requirement.id)"
@@ -2030,7 +2153,8 @@ async function setUp() {
                 :title="view.requirement.title"
                 @details="showDetail(view.requirement.id)"
                 :actions="requirementActions(view)"
-                :disabled="!!busy"
+                :disabled="locked(view.requirement.id)"
+                :pending="view.requirement.status === 'draft' ? undefined : pendingLabel(view.requirement.id)"
                 @act="id => performRequirement(view, id)"
               />
             </div>
@@ -2133,7 +2257,10 @@ async function setUp() {
                     </template>
                   </TicketRowActions>
                 </div>
-                <p v-if="rowNote(ticket)" class="tr-note" :title="rowNote(ticket)">{{ rowNote(ticket) }}</p>
+                <p v-if="actionErrors[ticket.id]" class="tr-note refused" :title="actionErrors[ticket.id]">
+                  {{ actionErrors[ticket.id] }}
+                </p>
+                <p v-else-if="rowNote(ticket)" class="tr-note" :title="rowNote(ticket)">{{ rowNote(ticket) }}</p>
                 <TicketAsk
                   :ticket="ticket"
                   :busy="locked(ticket.id)"
@@ -2219,7 +2346,8 @@ async function setUp() {
                     :ticket-key="item.view.requirement.title"
                     :title="item.view.requirement.title"
                     :actions="requirementActions(item.view)"
-                    :disabled="!!busy"
+                    :disabled="locked(item.view.requirement.id)"
+                    :pending="pendingLabel(item.view.requirement.id)"
                     @details="showDetail(item.view.requirement.id)"
                     @act="id => performRequirement(item.view, id)"
                   />
@@ -2352,12 +2480,22 @@ async function setUp() {
           :key="index"
           :condition="condition"
           :editable="selected.requirement.status === 'active'"
-          :busy="!!busy"
+          :busy="locked(conditionKey(selected.requirement.id, index))"
+          :saving="turning(conditionKey(selected.requirement.id, index))"
+          :error="actionErrors[conditionKey(selected.requirement.id, index)]"
           :now="now"
           :open-file="refFor(undefined, condition.workspace)"
           @check="toggleCondition({ requirementId: selected.requirement.id, index }, $event)"
           @open-verifier="openVerifier"
-        />
+        >
+          <ActionWait
+            v-if="waits.get(conditionKey(selected.requirement.id, index))"
+            :wait="waits.get(conditionKey(selected.requirement.id, index))!"
+            @look="lookAction(conditionKey(selected.requirement.id, index))"
+            @resend="resendAction(conditionKey(selected.requirement.id, index))"
+            @release="releaseAction(conditionKey(selected.requirement.id, index))"
+          />
+        </AcceptanceCondition>
       </template>
     </RequirementDetails>
     <TicketDetails
@@ -2369,8 +2507,8 @@ async function setUp() {
       :destinations="destinations"
       :restarting="restartingTicket"
       :busy="locked(ticketDetail.id)"
-      :working="busy === `restart:${ticketDetail.id}` || busy === `executor:${ticketDetail.id}`"
-      :error="ticketDetailError || actionErrors[ticketDetail.id] || loadError"
+      :working="turning(ticketDetail.id, 'restart', 'executor')"
+      :error="ticketDetailError || (ticks[ticketDetail.id] ? '' : actionErrors[ticketDetail.id]) || loadError"
       :now="now"
       :checkout="checkoutOf(ticketDetail)"
       :branch="branchOf(ticketDetail)"
@@ -2384,6 +2522,13 @@ async function setUp() {
       "
     >
       <template #permissions>
+        <ActionWait
+          v-if="waits.get(ticketDetail.id)"
+          :wait="waits.get(ticketDetail.id)!"
+          @look="lookAction(ticketDetail.id)"
+          @resend="resendAction(ticketDetail.id)"
+          @release="releaseAction(ticketDetail.id)"
+        />
         <PermissionRequest
           v-for="request in ticketDetail.approvals"
           :key="permissionKey(request)"
@@ -2427,10 +2572,12 @@ async function setUp() {
           :condition="condition"
           :editable="condition.kind === 'person' && ticketAcceptanceActions(ticketDetail) !== undefined"
           :busy="locked(ticketDetail.id)"
+          :saving="!!tickOf(ticketDetail, index) && turning(ticketDetail.id, 'check')"
+          :error="tickOf(ticketDetail, index) && actionErrors[ticketDetail.id]"
           :now="now"
           :open-file="refFor(ticketDetail, condition.workspace)"
           :can-switch-endpoint="ticketDetail.stage === 'review' || ticketDetail.stage === 'delivered'"
-          @switch-endpoint="act(`switch-review:${ticketDetail.id}`, () => switchReviewEndpoint(ticketDetail!.id))"
+          @switch-endpoint="switchReview(ticketDetail)"
           @check="toggleCondition({ ticket: ticketDetail, index }, $event)"
           @open-verifier="
             openVerifier($event);
@@ -2455,13 +2602,13 @@ async function setUp() {
           v-else
           :ticket="ticketDetail"
           :disabled="locked(ticketDetail.id)"
-          :pending="pendingLabel(ticketDetail.id)"
+          :pending="turning(ticketDetail.id, 'accept') ? pendingLabel(ticketDetail.id) : undefined"
           @accept="handleAccept(ticketDetail)"
         />
         <ActionButton
           v-if="reviewEndable(ticketDetail)"
           class="small-button primary"
-          :busy="pending.has(ticketDetail.id)"
+          :busy="turning(ticketDetail.id)"
           :busy-label="said(ticketDetail.id)"
           :disabled="locked(ticketDetail.id)"
           :title="t('Stop the review still going on after delivery: no more retries or failure notices')"
@@ -2492,7 +2639,7 @@ async function setUp() {
           type="button"
           role="menuitem"
           :disabled="locked(ticketDetail.id)"
-          @click="recheck(ticketDetail.id)"
+          @click="recheck(ticketDetail)"
         >
           {{ t("Recheck") }}
         </button>
@@ -2529,7 +2676,7 @@ async function setUp() {
         : undefined
     "
     :error="riskError"
-    :busy="!!busy"
+    :busy="!!riskTarget && locked(riskTarget)"
     @close="riskAction = undefined"
     @submit="submitRiskAction"
   />
@@ -2544,7 +2691,6 @@ async function setUp() {
             : 'Its worker is working now',
       )
     "
-    :closable="!busy"
     @close="confirming = undefined"
   >
     <p class="form-description">
@@ -2572,13 +2718,13 @@ async function setUp() {
     <p v-else>{{ t("Moving it stops the turn it is in and continues in the same worktree on the new endpoint.") }}</p>
     <p v-if="confirmError" role="alert">{{ confirmError }}</p>
     <div class="orch-confirm-actions">
-      <button type="button" class="secondary-button" data-cancel :disabled="!!busy" @click="confirming = undefined">
+      <button type="button" class="secondary-button" data-cancel @click="confirming = undefined">
         {{ t("Back") }}
       </button>
       <ActionButton
         :class="['secondary-button', { danger: confirming.kind === 'ticket' || confirming.kind === 'requirement' }]"
         data-confirm
-        :busy="busy === 'confirm'"
+        :busy="confirmTurning"
         :disabled="confirmLocked"
         @click="confirmed"
       >
@@ -3714,6 +3860,12 @@ async function setUp() {
   font-size: var(--text-xs);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+.tr-note.refused {
+  color: var(--danger-ink);
+}
+.orch-wait {
+  margin: 4px 16px;
 }
 .orch-confirm-actions {
   display: flex;
