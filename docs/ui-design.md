@@ -112,7 +112,7 @@ Tendly 不做“霓虹赛博风”的炫技界面，而是以明亮、克制的�
 | 已有内容，后台刷新 | 保留旧内容；若由按钮触发，只在按钮里转圈，不换成骨架 |
 | 点击后要等结果 | `ActionButton`：立即转圈、宽度不变、忙时不接受第二次点击；点过且成功才短暂显示对勾 |
 | 行内小状态「正在进行」 | `Spinner` 加文字；不要再写新的转圈 |
-| 数值进度 | `ProgressBar`（多阶段用 `StageBar`）：`scaleX` 平滑过渡，数字直接变；未知时不传 `value` |
+| 数值进度 | `ProgressBar`（多阶段用 `StageBar`）：`scaleX` 平滑过渡，数字直接变；未知时不传 `value`。`StageBar` 传 `enter`（这条进度的名字）时，首次出现从 0 长出，之后重新挂载也不再播 |
 | 弹层、折叠、分区切换 | `reveal` / `menu-in`：短促淡入加 4px 位移 |
 | 列表新增一项 | `useFreshKeys` 加 `.reveal`，只动新增的那一项 |
 
@@ -122,7 +122,7 @@ Tendly 不做“霓虹赛博风”的炫技界面，而是以明亮、克制的�
 - 首次出现的整批内容、轮询刷新后没有变化的内容。
 - 为了把动画播完而推迟操作或结果。
 - 只动 `transform` / `translate` / `opacity`，不动 `width`、`height`、`box-shadow`、`filter`。唯一例外是额度环和上下文环的 `stroke-dasharray`，面积很小。
-- 只有真正进行中的小图标和未知进度条可以循环。
+- 只有真正进行中的小图标、未知进度条，以及 `StageBar` 里有工单在跑的那一段可以循环；没有工单在跑时它完全静止。
 - `prefers-reduced-motion: reduce` 下全部位移和循环关闭，状态要靠文字和形状仍能看懂。
 
 `node tests/e2e/motion-preview.mjs` 启动只用假数据的预览页，可手动触发慢速载入、进度变化、成功和失败。

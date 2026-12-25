@@ -990,6 +990,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Context {percent}% · {used} of {window} tokens{estimate}":
     "上下文已用 {percent}% · {used}/{window} tokens{estimate}",
   " (the client's own estimate)": "（客户端自己的估算值）",
+  "the client's own estimate": "客户端自己的估算值",
+  "Context {percent}% used": "上下文已用 {percent}%",
+  "Used / limit": "已用 / 上限",
+  "Limit from": "上限来源",
   "Client reports {tokens} tokens": "客户端上报 {tokens} tokens",
   "Configured window {tokens} tokens": "配置窗口为 {tokens} tokens",
   "Context not reported": "上下文未上报",

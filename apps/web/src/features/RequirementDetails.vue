@@ -186,7 +186,13 @@ onMounted(() => {
           }}</span>
           <span v-else-if="done" class="rq-word ok">{{ t("Done") }}</span>
           <span v-else-if="dropped" class="rq-word">{{ t("Cancelled") }}</span>
-          <StageBar v-else-if="progress.tickets" class="rq-seg" :segments="bar" :title="t('estimated by stage')" />
+          <StageBar
+            v-else-if="progress.tickets"
+            class="rq-seg"
+            :segments="bar"
+            :enter="`details:${requirement.id}`"
+            :title="t('estimated by stage')"
+          />
           <span class="rq-count">{{
             t("{done} of {total} tickets delivered", { done: progress.delivered, total: progress.tickets })
           }}</span>
@@ -407,6 +413,7 @@ h2 {
   --stage-delivered: var(--seg-delivered);
   --stage-review: var(--seg-review);
   --stage-running: var(--seg-running);
+  --stage-flow: var(--surface);
   flex: none;
   width: 96px;
   height: 4px;

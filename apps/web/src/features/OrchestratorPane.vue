@@ -2032,6 +2032,7 @@ async function setUp() {
               v-if="view.requirement.status !== 'draft'"
               class="gh-line"
               :segments="segments(view.progress)"
+              :enter="`list:${view.requirement.id}`"
               aria-hidden="true"
             />
             <!-- A plan to approve shows its tickets, and who will run each can be changed first. -->

@@ -113,9 +113,10 @@ import SessionRestartEntry from "./SessionRestartEntry.vue";
 import { useMobile } from "./mobile";
 import { describeModel, resolvedDefaultName } from "./model-description";
 import ContextRing from "./ContextRing.vue";
+import ContextTip from "./ContextTip.vue";
 import BalanceBadge from "./BalanceBadge.vue";
 import { accountFor, balanceFor, refreshBalanceIfStale } from "./balance-store";
-import { measuredUsage, unreportedContext, type KnownWindow } from "./context-meter";
+import { contextMeter, measuredUsage, unreportedContext, type KnownWindow } from "./context-meter";
 import { createEffortCommit } from "./effort-commit";
 import { modelEfforts } from "./reasoning-effort";
 import {
@@ -1095,12 +1096,15 @@ watch(
     () => view.value.restartedAt,
     running,
   ],
-  async ([model], _previous, onCleanup) => {
+  async ([model, sessionId, profileId], [previousModel, previousSession, previousProfile], onCleanup) => {
     let stale = false;
     onCleanup(() => {
       stale = true;
     });
-    modelContext.value = undefined;
+    // Asked again for the same model (a restart, a new configuration), the last
+    // answer stands until the next one: cleared, the ring went away under the pointer.
+    if (model !== previousModel || sessionId !== previousSession || profileId !== previousProfile)
+      modelContext.value = undefined;
     if (!model) return;
     try {
       // The session's own endpoint as it started, and its environment.
@@ -1112,7 +1116,8 @@ watch(
       );
       if (!stale) modelContext.value = info;
     } catch {
-      /* An older backend: the client's own figure stands. */
+      // An older backend: the client's own figure stands.
+      if (!stale) modelContext.value = undefined;
     }
   },
   { immediate: true },
@@ -1132,13 +1137,14 @@ const keyHint = computed(() =>
     ),
   ].join("\n"),
 );
-/** What the client says of its context when no window is known to measure it against. */
+/** What the client says of its context when it gives no window to measure it against, or no reading to measure. */
 const usageText = computed(() => {
   const usage = view.value.usage;
+  if (unreportedContext(usage)) return t("Context not reported");
   if (usage.context_window !== undefined) return "";
   if (usage.context_tokens !== undefined) return t("{count} context tokens", { count: usage.context_tokens });
   if (usage.input_tokens !== undefined) return t("{count} input tokens", { count: usage.input_tokens });
-  return unreportedContext(usage) ? t("Context not reported") : "";
+  return "";
 });
 const ringUsage = computed(() => measuredUsage(view.value.usage, modelContext.value, props.session.provider));
 const currentModelEntry = computed(() => models.value.find(entry => entry.id === currentModel.value));
@@ -4347,12 +4353,19 @@ function keydown(event: KeyboardEvent) {
             />
           </div>
           <span class="chat-usage"
-            ><ContextRing
+            ><ContextTip
+              v-if="usageText || contextMeter(ringUsage)"
               :usage="ringUsage"
               :reported="view.usage.context_window"
               :configured="modelContext?.configured?.tokens"
-            /><span v-if="usageText" class="chat-usage-text" :title="usageText"
-              ><Icon name="chart" :size="14" /><span>{{ usageText }}</span></span
+              :text="usageText"
+              ><ContextRing
+                :usage="ringUsage"
+                :reported="view.usage.context_window"
+                :configured="modelContext?.configured?.tokens"
+              /><span v-if="usageText" class="chat-usage-text"
+                ><Icon name="chart" :size="14" /><span>{{ usageText }}</span></span
+              ></ContextTip
             ></span
           ><template v-if="view.turn === 'running' && canQueue"
             ><button
@@ -6994,7 +7007,7 @@ function keydown(event: KeyboardEvent) {
 .chat-composer-controls[data-fit~="usage"] .chat-usage :deep(.context-ring-scale),
 .chat-composer-controls[data-fit~="usage"] .chat-usage-text > span,
 .chat-composer-controls:not([data-fit~="usage"]) .chat-usage-text > svg,
-.chat-composer-controls[data-fit~="usage"] .chat-usage > .context-ring ~ .chat-usage-text,
+.chat-composer-controls[data-fit~="usage"] .chat-usage :deep(.context-ring) ~ .chat-usage-text,
 .chat-composer-controls[data-fit~="ring"] .chat-usage :deep(.context-ring-text),
 .chat-composer-controls[data-fit~="ring"] .chat-endpoint :deep(.balance-badge),
 .chat-composer-controls[data-fit~="caret"] .chat-chip-strip :deep(.chip-menu-caret),

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { compactTokens, contextMeter, type ContextUsage } from "./context-meter";
+import { contextReading } from "./context-reading";
 import { windowSourceLabel } from "./model-limits";
 import { useI18n } from "../i18n";
 
-/** A ring showing how much of the model's context window is in use. */
+/** A ring showing how much of the model's context window is in use. ContextTip says the rest on hover. */
 const props = withDefaults(
   defineProps<{ usage?: ContextUsage; size?: number; reported?: number; configured?: number }>(),
   { size: 14 },
@@ -25,33 +26,11 @@ const geometry = computed(() => {
   const circumference = 2 * Math.PI * radius;
   return { stroke, radius, circumference, center: props.size / 2 };
 });
-const label = computed(() => {
-  if (!meter.value) return "";
-  const { percent, used, window } = meter.value;
-  const compare = (props.reported && props.reported !== window) || (props.configured && props.configured !== window);
-  const format = (tokens: number) => (compare ? tokens.toLocaleString() : compactTokens(tokens));
-  const summary = t("Context {percent}% · {used} of {window} tokens{estimate}", {
-    percent,
-    used: format(used),
-    window: (estimated.value ? "~" : "") + format(window),
-    estimate: estimated.value
-      ? t(" (the client's own estimate)")
-      : source.value
-        ? " " + t("({source})", { source: source.value })
-        : "",
-  });
-  if (props.reported && props.reported !== window) {
-    return summary + " · " + t("Client reports {tokens} tokens", { tokens: props.reported.toLocaleString() });
-  }
-  if (props.configured && props.configured !== window) {
-    return summary + " · " + t("Configured window {tokens} tokens", { tokens: props.configured.toLocaleString() });
-  }
-  return summary;
-});
+const label = computed(() => contextReading(t, props.usage, props.reported, props.configured)?.label ?? "");
 </script>
 
 <template>
-  <span v-if="meter" :class="['context-ring', meter.level]" :title="label">
+  <span v-if="meter" :class="['context-ring', meter.level]">
     <svg :width="size" :height="size" :viewBox="`0 0 ${size} ${size}`" role="img" :aria-label="label">
       <circle
         class="context-ring-track"
