@@ -185,8 +185,9 @@ const panels = readPanelVisibility(browserStorage(), {
 const explorerWorkspaceId = ref(""),
   explorerCheckout = ref<string | null>(null),
   explorerPinned = ref(false),
-  canvasExplorerOpen = ref(panels.explorer),
-  brainExplorerOpen = ref(panels.brainExplorer);
+  // At a drawer's width it would cover the page before anything was asked for.
+  canvasExplorerOpen = ref(panels.explorer && window.innerWidth > 1100),
+  brainExplorerOpen = ref(panels.brainExplorer && window.innerWidth > 1100);
 /** The panel stays up over the file it opened, whatever is saved for that pane; never saved itself. */
 const explorerHeld = ref(false);
 watch(

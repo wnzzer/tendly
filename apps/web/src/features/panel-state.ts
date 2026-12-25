@@ -23,7 +23,7 @@ export const PANEL_STORAGE_KEY = "tendly.panels.v1";
 /**
  * Below this width the sidebar is a drawer rather than a layout column, so a
  * remembered collapse must not apply — it would hide the drawer itself. The
- * explorer needs no such guard: it stays reachable as an overlay at every width.
+ * explorer is an overlay up to 1100px: there App.vue starts with it closed.
  */
 export const SIDEBAR_RAIL_MIN_WIDTH = 761;
 

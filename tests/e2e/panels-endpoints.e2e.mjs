@@ -115,5 +115,11 @@ test('the file panel stays closed beside a super agent until it is opened there,
   await toggle.click(); await shown(true, 'opened as an overlay');
   await panel.locator('.tree-row').filter({ hasText: 'README.md' }).click();
   await shown(false, 'closed by opening a file');
+  // Nor does a reload draw it over the page, though it was left open.
+  await toggle.click(); await shown(true, 'opened as an overlay again');
+  await page.reload();
+  await page.locator('[data-pane-tab-id]').first().waitFor();
+  await page.waitForTimeout(500);
+  await shown(false, 'closed after a reload');
   assert.equal(browser.errors.join('\n'), '');
 });
