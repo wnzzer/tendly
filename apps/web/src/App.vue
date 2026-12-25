@@ -305,6 +305,11 @@ function openCanvas() {
   sidebarOpen.value = false;
   if (route.name !== "canvas") void router.push({ name: "canvas" });
 }
+/** The canvas with nothing over it: a file closed from the list of views, or before a page was opened, is open again. */
+function showCanvas() {
+  switcherOpen.value = false;
+  openCanvas();
+}
 function openPage(name: "sessions" | "system" | "usage", query?: Record<string, string>) {
   if (name === "system" || name === "usage") {
     openSettings(name);
@@ -2287,6 +2292,7 @@ onUnmounted(() => {
             :ephemeral-session-ids="ephemeralIds"
             :ephemeral-supported="backendCapabilities.ephemeralSessions"
             @create-session="createSessionInPane"
+            @reopen="showCanvas"
             :workspace-labels="Object.fromEntries(workspaces.map(workspace => [workspace.id, workspace.name]))"
             :mixed-workspaces="
               new Set(

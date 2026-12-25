@@ -52,7 +52,10 @@ import {
 } from "../layout/layout-engine";
 import { useI18n } from "../i18n";
 import { DEFAULT_CLIENT } from "../features/clients";
-import { reusablePane } from "../features/pane-context";
+import { paneString, reusablePane } from "../features/pane-context";
+import { placeKey } from "../features/checkout-place";
+import { isDirtyDraft } from "../features/file-drafts";
+import { showToast } from "../features/toasts";
 import { vMenuFit } from "../features/menu-fit";
 import {
   SWIPE_EDGE_PX,
@@ -97,6 +100,8 @@ const emit = defineEmits<{
   "select-pane": [pane: PaneNode];
   "open-pane": [pane: PaneNode];
   "create-session": [targetId: string, provider: ProviderKind, ephemeral: boolean];
+  /** Closed files are being opened again, perhaps from a page over the canvas. */
+  reopen: [];
 }>();
 defineSlots<{ pane(props: { pane: PaneNode }): unknown }>();
 const working = shallowRef<LayoutDocument>(restoreCollapsed(props.modelValue));
@@ -195,8 +200,62 @@ function split(id: string, direction: SplitDirection) {
 function resize(id: string, ratio: number, _final: boolean) {
   commit(resizeSplit(working.value.root, id, ratio));
 }
+/** The file a pane shows, with the workspace and checkout it is in. */
+function shownFile(pane: PaneNode) {
+  const workspace = paneString(pane, "workspace_id"),
+    path = paneString(pane, "path");
+  return workspace && path ? { place: placeKey(workspace, paneString(pane, "checkout")), path } : undefined;
+}
+function paneShowing(file: { place: string; path: string }) {
+  return panes.value.find(pane => {
+    const shown = shownFile(pane);
+    return shown?.place === file.place && shown.path === file.path;
+  });
+}
+/**
+ * Files closed with changes not saved. Their drafts are kept, so nothing is
+ * asked; what was closed in one go is told in one notice, which opens it again.
+ */
+interface ClosedFile {
+  pane: PaneNode;
+  /** The tab group it was in. */
+  group: string;
+  selected: boolean;
+}
+let closedUnsaved: ClosedFile[] = [];
+function noteClosed(closed: ClosedFile) {
+  const file = shownFile(closed.pane);
+  if (!file || !isDirtyDraft(file.place, file.path) || paneShowing(file)) return;
+  closedUnsaved.push(closed);
+  // Closing several tabs is one call for each, all before this runs.
+  if (closedUnsaved.length === 1) setTimeout(tellClosed);
+}
+function tellClosed() {
+  const files = closedUnsaved;
+  closedUnsaved = [];
+  showToast(
+    files.length === 1
+      ? t("{name} has unsaved changes, and they are kept", { name: files[0].pane.title ?? "" })
+      : t("{count} files have unsaved changes, and they are kept", { count: files.length }),
+    { tone: "info", action: { label: t("Reopen"), run: () => void reopen(files) } },
+  );
+}
+async function reopen(files: ClosedFile[]) {
+  emit("reopen");
+  let last = "";
+  // The one that was in front goes last, and so is in front again.
+  for (const { pane, group } of [...files].sort((a, b) => Number(a.selected) - Number(b.selected))) {
+    const open = paneShowing(shownFile(pane)!) ?? pane;
+    openPaneAt(group, open);
+    last = open.id;
+  }
+  // On a phone the focus would bring up the keyboard.
+  if (props.compact) await focusPane(last);
+  else await focusAndEnter(last);
+}
 async function close(id: string) {
   const target = findNode(working.value.root, id);
+  const wasSelected = selected.value === id;
   // Ask before removing the view, so a refused release leaves the tab in place
   // rather than hiding a record that still exists on the server.
   if (props.confirmClosePane && target?.type === "pane" && !(await props.confirmClosePane(target))) return;
@@ -204,6 +263,7 @@ async function close(id: string) {
   const stackId = containerId(working.value.root, id);
   commit(removePane(working.value.root, id, recent));
   recent = recent.filter(item => item !== id);
+  if (target?.type === "pane") noteClosed({ pane: target, group: stackId, selected: wasSelected });
   if (selected.value === id) {
     const remaining = flattenPanes(working.value.root);
     // Stay in the same tab group when it survives, as its own previous tab is
@@ -217,11 +277,17 @@ async function close(id: string) {
     const next = sibling ?? previous ?? remaining[0];
     selected.value = next?.id ?? null;
     if (next) selectPane(next);
-    // The button that closed it is gone with its tab: the focus goes to the tab now shown.
-    await nextTick();
-    if (next && (!document.activeElement || document.activeElement === document.body))
-      document.getElementById(`dock-tab-${next.id}`)?.focus({ preventScroll: true });
   }
+  if (target?.type !== "pane") return;
+  // The button that closed it is gone with its tab: the focus goes to the tab now
+  // shown, or with none left to what the empty canvas offers.
+  await nextTick();
+  if (!stage.value || (document.activeElement && document.activeElement !== document.body)) return;
+  const shown = currentId();
+  const next = shown
+    ? document.getElementById(`dock-tab-${shown}`)
+    : stage.value.querySelector<HTMLElement>(".dock-empty button");
+  next?.focus({ preventScroll: true });
 }
 async function maximize(id: string) {
   maximized.value = maximized.value === id ? null : id;
