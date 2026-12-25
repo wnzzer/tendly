@@ -95,6 +95,15 @@ async function stand() {
       page.setDefaultTimeout(60000);
       // Only where it matters: a page with a route has no HTTP cache, and loads all of the app again.
       if (cold) await page.route(/\/api\/host\/(system|resources)$/, reading);
+      // To the page all this was half an hour ago. "Just now" is shorter than what a row says
+      // for most of its life, and would turn into something else in the middle of a run.
+      await page.addInitScript(() => {
+        const Real = Date, now = () => Real.now() + 30 * 60000;
+        window.Date = new Proxy(Real, {
+          construct: (target, args, self) => Reflect.construct(target, args.length ? args : [now()], self),
+          get: (target, key) => key === 'now' ? now : Reflect.get(target, key),
+        });
+      });
       await instrument(page);
       return page;
     },
@@ -142,14 +151,17 @@ describe('interaction', { concurrency: true }, () => {
     let app;
     before(async () => { app = await stand(); await app.show(); });
     after(() => app?.close());
-    for (const path of PAGES) test(`page ${path}`, async () => {
+    for (const path of PAGES) test(`page ${path}`, async t => {
       const page = await app.page({ cold: true });
-      await on(page, `page ${path}`, async () => {
-        const wrong = await shifted(page, () => page.goto(app.gateway.base + path.replace('$session', app.chat.id)));
-        const { wrong: unreachable, checked } = await missed(page);
-        if (!checked) wrong.push('no row was found to click');
-        right([...wrong, ...unreachable]);
-      }).finally(() => page.leave());
+      try {
+        await t.test(`page ${path} stays put while it loads`, () => on(page, `page ${path} moved`, async () => {
+          right(await shifted(page, () => page.goto(app.gateway.base + path.replace('$session', app.chat.id))));
+        }));
+        await t.test(`page ${path} can be clicked`, () => on(page, `page ${path} covered`, async () => {
+          const { wrong, checked } = await missed(page);
+          right(checked ? wrong : ['no row was found to click']);
+        }));
+      } finally { await page.leave(); }
     });
   });
 

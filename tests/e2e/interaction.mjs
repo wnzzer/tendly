@@ -4,7 +4,7 @@
 //
 //   missed()    a row that can be clicked is clickable at its left, middle and right
 //   follow()    what was clicked keeps its place, and does not go away and come back
-//   watch()     what is on show stays put while slower answers come in
+//   shifted()   what is on show stays put while slower answers come in
 //   focusLost() the keyboard focus is somewhere after every action and every Esc
 //   feedback()  what was pressed says it is busy, and no other button changes its words
 //
@@ -166,7 +166,8 @@ function install() {
   let marks = 0;
   const mark = element => (element.dataset.interaction ??= String(++marks));
   const find = id => document.querySelector(`[data-interaction="${id}"]`);
-  let following, watching;
+  let following;
+  const first = new Map();
 
   window.interaction = {
     /** The wide things on show that can be clicked: a row in a list, a menu item, a long button. */
@@ -181,6 +182,16 @@ function install() {
           return { id: mark(element), points };
         })
         .filter(({ points }) => points.length);
+    },
+    /** Waits for the pointer moved to (x, y) to be felt there, and for what it brings up to be drawn. */
+    async pointed(x, y) {
+      const frame = () => new Promise(requestAnimationFrame);
+      for (let turn = 0; !document.elementFromPoint(x, y)?.matches(':hover'); turn++) {
+        if (turn > 600) throw Error(`the pointer never came to ${x}, ${y}`);
+        await frame();
+      }
+      await frame();
+      await frame();
     },
     /** What a click at (x, y) meets, if that is neither the row nor a button of its own. */
     hit(id, x, y) {
@@ -209,35 +220,20 @@ function install() {
       look();
     },
     followed() { following.on = false; return following.seen; },
-    /** Watches where everything is from when it is first there; `document` may be all but empty yet. */
-    watch() {
-      const first = new Map();
-      watching = { first, on: true };
-      const mine = watching;
-      const look = () => {
-        if (!mine.on) return;
-        const hidden = under();
-        for (const element of document.querySelectorAll(LANDMARKS)) {
-          if (!shown(element) || hidden(element)) continue;
-          const { left, top } = element.getBoundingClientRect();
-          const was = first.get(element);
-          // It is there once it has kept its place for a few frames: two answers
-          // that come in one after the other are one change to whoever looks.
-          if (!was || (was.frames < 5 && (was.left !== left || was.top !== top))) first.set(element, { left, top, x: 0, y: 0, frames: 0 });
-          else if (was.frames < 5) was.frames++;
-          else {
-            if (Math.abs(left - was.left) > Math.abs(was.x)) was.x = left - was.left;
-            if (Math.abs(top - was.top) > Math.abs(was.y)) was.y = top - was.top;
-          }
-        }
-        requestAnimationFrame(look);
-      };
-      look();
+    /** Notes what is on show at rest, and how far each thing is from where it was at rest first. */
+    look() {
+      const hidden = under();
+      for (const element of document.querySelectorAll(LANDMARKS)) {
+        if (!shown(element) || hidden(element)) continue;
+        const { left, top } = element.getBoundingClientRect(), was = first.get(element);
+        if (!was) { first.set(element, { left, top, x: 0, y: 0 }); continue; }
+        if (Math.abs(left - was.left) > Math.abs(was.x)) was.x = left - was.left;
+        if (Math.abs(top - was.top) > Math.abs(was.y)) was.y = top - was.top;
+      }
     },
-    watched(limit) {
-      watching.on = false;
+    looked(limit) {
       const groups = new Map();
-      for (const [element, { x, y }] of watching.first) {
+      for (const [element, { x, y }] of first) {
         if (Math.abs(x) <= limit && Math.abs(y) <= limit) continue;
         const key = `${Math.round(x)},${Math.round(y)}`;
         if (!groups.has(key)) groups.set(key, { x: Math.round(x), y: Math.round(y), count: 0, name: name(element) });
@@ -282,11 +278,11 @@ export async function instrument(page) {
 }
 
 /** Waits until no request is out and nothing has moved for a while. Says so if that never comes. */
-export async function quiet(page, { held = 0 } = {}) {
+export async function quiet(page, { held = () => 0 } = {}) {
   let last, same = 0;
   for (let turn = 0; turn < 1200; turn++) {
     const now = await page.evaluate(() => window.interaction?.places());
-    same = now !== undefined && now === last && page.requestsOpen.size <= held ? same + 1 : 0;
+    same = now !== undefined && now === last && page.requestsOpen.size <= held() ? same + 1 : 0;
     if (same >= 6) return;
     last = now;
     await page.waitForTimeout(50);
@@ -304,6 +300,7 @@ export async function missed(page, { within } = {}) {
     // A row shows its buttons to a pointer over it, so there has to be one.
     const { x, y } = points[points.length >> 1];
     await page.mouse.move(x, y);
+    await page.evaluate(([x, y]) => window.interaction.pointed(x, y), [x, y]);
     for (const { side, ...hit } of await page.evaluate(([id, points]) => points.flatMap(({ side, x, y }) => { const hit = window.interaction.hit(id, x, y); return hit ? [{ side, ...hit }] : []; }), [id, points])) {
       const key = `${hit.kind} ${side} ${hit.by}`;
       if (!wrong.has(key)) wrong.set(key, { ...hit, side, ids: new Set() });
@@ -343,25 +340,39 @@ export function jumps(seen, limit = 8) {
   return wrong;
 }
 
-/** 不跳: what moved since `watch` once it was there. Loads `load` with every answer `ms` late. */
+/**
+ * 不跳: what moved once it was there, while `load` gets its answers late.
+ * Answers come in rounds: all that was asked for is held for `ms` and until the
+ * page is at rest, then let go together. So what is compared is one rest with
+ * the next, and a slow machine finds the same as a fast one.
+ */
 export async function shifted(page, load, { ms = 1000, limit = 8 } = {}) {
   // Only the first answer from an address is late, and waited for: the app asks some again every few seconds.
   page.polled = new Set();
+  const held = [];
   const late = async route => {
     const request = route.request();
     if (request.method() === 'GET' && !page.polled.has(request.url())) {
       page.polled.add(request.url());
-      await new Promise(done => setTimeout(done, ms));
+      await new Promise(go => held.push(go));
     }
     await route.fallback().catch(() => {});
   };
-  await page.addInitScript(() => window.interaction.watch());
   await page.route(/\/api\//, late);
-  await load();
-  await quiet(page);
-  const moved = await page.evaluate(limit => window.interaction.watched(limit), limit);
-  await page.unroute(/\/api\//, late);
-  page.polled = undefined;
+  try {
+    await load();
+    for (;;) {
+      await Promise.all([quiet(page, { held: () => held.length }), held.length && page.waitForTimeout(ms)]);
+      await page.evaluate(() => window.interaction.look());
+      if (!held.length) break;
+      for (const go of held.splice(0)) go();
+    }
+  } finally {
+    for (const go of held.splice(0)) go();
+    await page.unroute(/\/api\//, late);
+    page.polled = undefined;
+  }
+  const moved = await page.evaluate(limit => window.interaction.looked(limit), limit);
   return moved.map(({ x, y, count, name }) => `${name}${count > 1 ? ` and ${count - 1} more` : ''} moved by ${[x && `${Math.abs(x)}px ${x > 0 ? 'right' : 'left'}`, y && `${Math.abs(y)}px ${y > 0 ? 'down' : 'up'}`].filter(Boolean).join(' and ')} after it was there`);
 }
 
