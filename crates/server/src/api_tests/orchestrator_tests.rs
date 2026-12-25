@@ -2208,6 +2208,55 @@ fn rejected_push(repo: &std::path::Path, args: &[&str], reason: &str) {
     );
 }
 
+/// A full commit ID names the same commit for ever, so one the repository has
+/// needs no remote. Anything that can move, or is not here, still does.
+#[tokio::test]
+async fn an_isolated_ticket_starts_offline_only_from_a_commit_it_has() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let repo = f.path.join("repo");
+    let origin = ticket_origin(&f);
+    let commit = revision(&repo, "test");
+    git(&repo, &["tag", "-a", "v1", "-m", "v1", &commit]);
+    let tag_object = revision(&repo, "v1");
+    git(&repo, &["fetch", "origin"]);
+    std::fs::rename(&origin, f.path.join("unreachable.git")).unwrap();
+
+    let refused = [
+        "test".to_owned(),
+        "origin/test".to_owned(),
+        "v1".to_owned(),
+        commit[..12].to_owned(),
+        tag_object,
+        "1".repeat(40),
+        "1".repeat(64),
+    ];
+    let mut tickets = vec![ticket(&f, "commit", &[], "code")];
+    tickets[0]["base"] = json!(commit.to_uppercase());
+    for (index, base) in refused.iter().enumerate() {
+        let mut entry = ticket(&f, &format!("refused-{index}"), &[], "code");
+        entry["base"] = json!(base);
+        tickets.push(entry);
+    }
+    let (requirement, _) = approved(&f, &token, json!(tickets)).await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let started = &view["tickets"][0];
+    let worktree = started["checkout_path"].as_str();
+    let worktree = PathBuf::from(worktree.unwrap_or_else(|| panic!("{started}")));
+    assert_eq!(revision(&worktree, "HEAD"), commit);
+    for (index, base) in refused.iter().enumerate() {
+        let held = &view["tickets"][index + 1];
+        assert_eq!(held["stage"], "queued", "{base}");
+        assert!(
+            held["blocked"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Could not fetch ticket base")),
+            "{base}: {held}"
+        );
+    }
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_ticket_fetches_its_base_and_allows_only_authorized_fast_forward_pushes() {
     let (f, _, token, _, _) = stall_fixture().await;

@@ -80,6 +80,14 @@ fn allow_only(refs: &[String], deny_message: &str) -> String {
 }
 
 async fn fetch_base(repo: &Path, base: &str) -> Result<String> {
+    // A full commit ID cannot move, so one the repository has needs no remote.
+    // Only that resolves to itself: a branch, a tag (even by its object ID) or
+    // a short ID does not, and is fetched first.
+    if let Ok(commit) = valid_rev(repo, base).await
+        && commit.eq_ignore_ascii_case(base)
+    {
+        return Ok(commit);
+    }
     git(
         repo,
         &["fetch", "--all", "--prune", "--no-recurse-submodules"],
