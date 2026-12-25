@@ -1,5 +1,5 @@
 // A throwaway gateway for the browser suite: its own state directory, its own
-// port and synthetic clients (packages/native-bridge/fixtures) in place of
+// port and synthetic clients (tests/fixtures) in place of
 // Claude Code, Codex and Pi, so no account, model or network is touched.
 // It is stopped by its PID only: a real gateway may be running beside it.
 import { execFileSync, spawn } from 'node:child_process';
@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = resolve(import.meta.dirname, '../..');
-const FIXTURES = join(ROOT, 'packages/native-bridge/fixtures');
+const FIXTURES = join(ROOT, 'tests/fixtures');
 const TOKEN = 'e2e-local-token';
 
 function freePort() {
@@ -57,8 +57,8 @@ export async function startGateway({ host = '127.0.0.1', env = () => ({}) } = {}
       TENDLY_HOME: join(home, 'state'),
       TENDLY_ADDR: `127.0.0.1:${port}`,
       TENDLY_TOKEN: TOKEN,
-      // A given server is tested as shipped, with the page and bridge built into it.
-      ...(process.env.TENDLY_E2E_SERVER ? {} : { TENDLY_WEB_DIR: join(ROOT, 'apps/web/dist'), TENDLY_NATIVE_BRIDGE: join(ROOT, 'packages/native-bridge') }),
+      // A given server is tested as shipped, with the page built into it.
+      ...(process.env.TENDLY_E2E_SERVER ? {} : { TENDLY_WEB_DIR: join(ROOT, 'apps/web/dist') }),
       ...(process.env.TENDLY_E2E_WEB_DIR ? { TENDLY_WEB_DIR: process.env.TENDLY_E2E_WEB_DIR } : {}),
       TENDLY_CLAUDE_BIN: await fixture(bin, 'claude-cli.mjs'),
       TENDLY_PI_BIN: await fixture(bin, 'pi-cli.mjs'),

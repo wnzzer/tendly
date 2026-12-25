@@ -33,7 +33,7 @@ Unix 上目录为 0700，受管理 manifest、配置、凭证和 reset 元数据
 
 只在官方支持并提供可用 **earned rate-limit reset credits** 时，调用 `account/rateLimitResetCredit/consume`。这不是充值、绕过限流、刷新所有账号额度，或通过私有接口制造重置机会。
 
-要求 `confirmed:true` 和稳定 `idempotency_key`，可选 `credit_id`。调用前重新读取官方 credit 状态，不以过期 UI 数字授权。Rust 先把此次重试键私密、持久化落盘，确认后 Node 才可消费 credit；网络结果不确定时保留同一键以查询/重试原操作，不自动换键重复消费。
+要求 `confirmed:true` 和稳定 `idempotency_key`，可选 `credit_id`。调用前重新读取官方 credit 状态，不以过期 UI 数字授权。Rust 先把此次重试键私密、持久化落盘，确认落盘后才可消费 credit；网络结果不确定时保留同一键以查询/重试原操作，不自动换键重复消费。
 
 仅接受官方已知终态：
 

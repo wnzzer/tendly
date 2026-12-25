@@ -106,12 +106,11 @@ tendly
 ```mermaid
 flowchart LR
   browser["浏览器<br/>Vue 3"] <-- "HTTP + WebSocket" --> server["tendly-server<br/>Rust"]
-  server <--> bridge["桥接<br/>Node"]
-  bridge <--> claude["claude<br/>stream-json"]
-  bridge <--> codex["codex<br/>app-server"]
+  server <--> claude["claude<br/>stream-json"]
+  server <--> codex["codex<br/>app-server"]
 ```
 
-Rust 服务端负责协议、鉴权、SQLite 和进程监管；Node 桥接把各客户端的官方接口映射成会话事件。见[架构](docs/architecture.md)。
+Rust 服务端负责协议、鉴权、SQLite 和进程监管，并把各客户端的官方接口映射成会话事件。见[架构](docs/architecture.md)。
 
 ## 开发
 

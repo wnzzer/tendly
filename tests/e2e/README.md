@@ -4,7 +4,7 @@ The app driven as a person uses it: a real gateway, the built page, a headless
 Chrome. Each file starts its own gateway (`harness.mjs`) with a fresh state
 directory, a free port and a small Git repository as its workspace. Claude
 Code, Codex and Pi are the synthetic clients in
-`packages/native-bridge/fixtures`, so no account, model or network is used.
+`tests/fixtures`, so no account, model or network is used.
 
 ```sh
 pnpm test:e2e                                  # builds the page and server, then runs every *.e2e.mjs

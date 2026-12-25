@@ -58,8 +58,6 @@ jobs:
       # and what the Rust tests link is the real bundle.
       - run: pnpm build:web
       - if: runner.os == 'Linux'
-        run: pnpm typecheck:bridge
-      - if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

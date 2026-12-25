@@ -15,7 +15,7 @@ before(async () => {
   // a setting, and keeping `xhigh` out.
   dir = await mkdtemp(join(tmpdir(), 'tendly-e2e-effort-'));
   const client = join(dir, 'claude-cli.mjs');
-  const source = await readFile(resolve(import.meta.dirname, '../../packages/native-bridge/fixtures/claude-cli.mjs'), 'utf8');
+  const source = await readFile(resolve(import.meta.dirname, '../../tests/fixtures/claude-cli.mjs'), 'utf8');
   const slow = source
     .replace("displayName:'Default (Sonnet)'", `displayName:'Default (Sonnet)',supportsEffort:true,supportedEffortLevels:${JSON.stringify(LEVELS)}`)
     .replace("effort=level;\n      success(message);", "effort=level;\n      setTimeout(()=>success(message),400);");

@@ -176,8 +176,6 @@ respond();
 `, { mode: 0o700 });
   const gateway = await startGateway({ env: () => ({
     TENDLY_GEMINI_BIN: agy,
-    // The development gateway needs the account entry point, not a directory.
-    ...(!process.env.TENDLY_E2E_SERVER && { TENDLY_ACCOUNT_BRIDGE: join(import.meta.dirname, "../../packages/native-bridge/account.mjs") }),
   }) });
   t.after(() => gateway.stop());
   const browser = await openBrowser(gateway);
