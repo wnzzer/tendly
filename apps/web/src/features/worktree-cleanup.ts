@@ -64,10 +64,14 @@ function moment(value: string | number | null | undefined): number | null {
   return Number.isFinite(at) ? at : null;
 }
 
+/** One order for both listings, or the rows would change places when the second comes. */
+const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+
 /**
  * The worktrees to list. `git worktree list` answers at once, so it is shown
  * first; the cleanup listing, which has to look into each directory, takes
- * over when it arrives. A server without one leaves the plain list.
+ * over when it arrives, with the same rows in the same order. A server without
+ * one leaves the plain list.
  */
 export function treeRows(
   branches: GitBranches | undefined,
@@ -78,6 +82,7 @@ export function treeRows(
     const main = new Set((branches?.worktrees ?? []).filter(tree => tree.main).map(tree => tree.path));
     return cleanup.worktrees
       .filter(tree => !main.has(tree.path))
+      .sort(byPath)
       .map(tree => ({
         path: tree.path,
         branch: tree.branch ?? null,
@@ -94,12 +99,13 @@ export function treeRows(
   }
   return (branches?.worktrees ?? [])
     .filter(tree => !tree.main)
+    .sort(byPath)
     .map(tree => ({
       path: tree.path,
       branch: tree.branch ?? null,
       ticket: null,
       sessions: sessions
-        .filter(session => session.checkout_path === tree.path && !session.archived_at)
+        .filter(session => session.checkout_path === tree.path)
         .map(session => ({ id: session.id, title: session.title, running: RUNNING.includes(session.status) })),
       size: null,
       free: null,

@@ -248,16 +248,28 @@ describe('worktrees', () => {
       const unmeasured = await listing(Infinity), measured = await listing(0);
       let answer = unmeasured;
       await page.route(/\/worktrees\/cleanup$/, route => route.fulfill({ json: answer }));
-      await slow(page, path => (path.endsWith('/worktrees/cleanup') ? 1300 : path.endsWith('/git/branches') ? 300 : 0));
+      await slow(page, path => (path.endsWith('/worktrees/cleanup') ? 2500 : path.endsWith('/git/branches') ? 300 : 0));
       await page.goto(preview.base);
       const tab = page.getByRole('tab', { name: /工作树/ }), sizes = page.locator('.git-tree-size');
       await tab.waitFor();
       await page.evaluate(() => window.follow('.git-trees'));
       await tab.click();
-      await page.waitForTimeout(800);
+      // The names and paths do not wait for the server to look into every directory.
+      await page.locator('.git-tree-row').first().waitFor();
+      assert.equal(await page.locator('.git-tree-row').count(), preview.trees.length);
+      assert.equal(await page.locator('.git-tree-status').count(), 0, 'before what can become of them is known');
+      const order = () => page.locator('.git-tree-title strong').allTextContents(), first = await order();
+      const bar = await page.locator('.git-tree-statuses').boundingBox();
+      await page.waitForTimeout(400);
       await shot(page, `worktrees-${size}-loading`);
+      // Nothing can be deleted of which it is not known what is in it.
+      await page.locator('.git-tree-more').first().click();
+      assert.ok(await page.getByRole('menuitem', { name: /删除工作树/ }).isDisabled());
+      await page.keyboard.press('Escape');
       await page.locator('.git-tree-status').first().waitFor();
       await page.waitForTimeout(300);
+      assert.deepEqual(await order(), first, 'the same rows in the same order');
+      assert.equal((await page.locator('.git-tree-statuses').boundingBox()).height, bar.height);
       await shot(page, `worktrees-${size}-measuring`);
       const spinners = await page.locator('.git-trees .spinner').count();
       answer = measured;

@@ -4,7 +4,15 @@ import type { GitMenuEntry } from "./git-menu";
 import { useI18n } from "../i18n";
 
 /** A Git row's menu: the shared one, waiting while another Git action runs. */
-defineProps<{ x: number; y: number; label: string; items: GitMenuEntry[]; busy?: boolean; width?: number }>();
+defineProps<{
+  x: number;
+  y: number;
+  label: string;
+  about?: string;
+  items: GitMenuEntry[];
+  busy?: boolean;
+  width?: number;
+}>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
 </script>
@@ -14,6 +22,7 @@ const { t } = useI18n();
     :x="x"
     :y="y"
     :label="label"
+    :about="about"
     :items="items"
     :busy="busy"
     :busy-note="t('Another Git action is still running.')"

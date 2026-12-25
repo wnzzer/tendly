@@ -3,7 +3,6 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } fr
 import type { GitBranches } from "@tendly/protocol";
 import { ApiError, errorMessage, json, request, workspacePath } from "./api";
 import { placeOf } from "./checkout-place";
-import { useDelayed } from "./delayed";
 import { useGit } from "./git-context";
 import { gitViewState } from "./git-view-state";
 import { isComposingKey } from "./ime";
@@ -71,22 +70,19 @@ const query = computed({
 // ---------------------------------------------------------------- the list
 const branches = ref(state.value.trees?.branches),
   cleanup = ref(state.value.trees?.cleanup);
-/**
- * A row's height is known once the cleanup listing says whose it is and what
- * can become of it. So the first list waits for both answers, and is drawn
- * once, where it stays; but not for longer than a few seconds.
- */
-const listed = ref(!!cleanup.value);
-const waited = useDelayed(() => !listed.value, 5000);
-const held = computed(() => !listed.value && !waited.value);
 const loading = ref(false),
   error = ref(""),
   /** Why the cleanup listing is missing, when the server has one and it failed. */
   unchecked = ref("");
 /** The server is from before the cleanup listing. */
 const unlisted = ref(false);
-/** The cleanup listing is still to come, and its place is held. */
-const awaited = computed(() => !cleanup.value && !unlisted.value && !unchecked.value && (held.value || loading.value));
+/**
+ * The cleanup listing is still to come: it looks into every directory, which
+ * takes seconds in a large repository. The names and paths are drawn without
+ * it, and a row has the same lines before and after, so nothing moves when it
+ * says whose each is and what can become of it.
+ */
+const awaited = computed(() => !cleanup.value && !unlisted.value && !unchecked.value && loading.value);
 let revision = 0,
   poll: ReturnType<typeof setTimeout> | undefined,
   wait = 0;
@@ -128,14 +124,12 @@ async function load() {
   await Promise.all([plain, readCleanup(id)]);
   if (id !== revision) return;
   loading.value = false;
-  listed.value = true;
 }
 watch(
   () => git.place(),
   () => {
     branches.value = state.value.trees?.branches;
     cleanup.value = state.value.trees?.cleanup;
-    listed.value = !!cleanup.value;
     unlisted.value = false;
     unchecked.value = "";
     void load();
@@ -176,18 +170,19 @@ const status = computed({
   },
 });
 const shown = computed(() =>
-  (held.value ? [] : rows.value).filter(
-    tree => (!status.value || tree.status === status.value) && matchesTree(tree, query.value),
-  ),
+  rows.value.filter(tree => (!status.value || tree.status === status.value) && matchesTree(tree, query.value)),
 );
 const name = (tree: TreeRow) => tree.branch || t("Detached HEAD");
 /** Its size is still to come. Its place is held; that sizes are being measured is said once, above the list. */
-const isMeasuring = (tree: TreeRow) => tree.size === null && !!cleanup.value?.measuring;
+const isMeasuring = (tree: TreeRow) => tree.size === null && (awaited.value || !!cleanup.value?.measuring);
 const size = (tree: TreeRow) => (tree.size === null ? "—" : formatBytes(tree.size));
 /** The end of a path is what tells two apart; the whole of it is in the tooltip. */
 const tail = (path: string) => path.split(/[\\/]/).slice(-2).join("/");
 const total = computed(() => rows.value.reduce((sum, tree) => sum + (tree.size ?? 0), 0));
 const why = (tree: TreeRow) => reasonTexts(tree, t).join(" · ");
+/** What a phone's row has no room for, and no tooltip either: said in its menu. */
+const about = (tree: TreeRow) =>
+  [tree.ticket && `${tree.ticket.key} · ${tree.ticket.title}`, why(tree), automatic(tree)].filter(Boolean).join("\n");
 const automatic = (tree: TreeRow) =>
   !tree.autoAt || tree.status === "needs_decision"
     ? ""
@@ -441,8 +436,8 @@ const leftOf = computed(() => new Map(left.value.map(entry => [entry.path, entry
 /** What the summary says under its figure, and whether that is still to be finished. */
 const summing = computed(() => awaited.value || !!cleanup.value?.measuring);
 const summary = computed(() => [
-  ...(held.value ? [] : [t("Worktrees: {count}", { count: rows.value.length })]),
-  ...(!held.value && cleanup.value && (total.value || !cleanup.value.measuring)
+  ...(branches.value || cleanup.value ? [t("Worktrees: {count}", { count: rows.value.length })] : []),
+  ...(cleanup.value && (total.value || !cleanup.value.measuring)
     ? [t("{size} on disk", { size: formatBytes(total.value) })]
     : []),
   ...(summing.value ? [t("Measuring…")] : []),
@@ -569,7 +564,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
         <button
           type="button"
           class="small-button primary"
-          :disabled="git.busy.value || held || !candidates.length"
+          :disabled="git.busy.value || !candidates.length"
           @click="beginCleanup"
         >
           <Icon name="trash" :size="14" />{{ t("Clean up what is safe…") }}
@@ -586,12 +581,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
             autocomplete="off"
             @keydown.esc="isComposingKey($event) || searchEscape($event)"
         /></label>
-        <div
-          v-if="!held && counts.length > 1"
-          class="git-tree-statuses"
-          role="group"
-          :aria-label="t('Filter by status')"
-        >
+        <div v-if="awaited || counts.length" class="git-tree-statuses" role="group" :aria-label="t('Filter by status')">
           <button type="button" :aria-pressed="!status" @click="status = undefined">
             {{ t("All") }}<span>{{ rows.length }}</span>
           </button>
@@ -646,7 +636,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
             <div v-if="tree.ticket" class="git-tree-owner" :title="`${tree.ticket.key} · ${tree.ticket.title}`">
               <b>{{ tree.ticket.key }}</b> {{ tree.ticket.title }}
             </div>
-            <div v-else-if="!tree.sessions.length" class="git-tree-owner path" :title="tree.path">
+            <div v-else class="git-tree-owner path" :title="tree.path">
               {{ tail(tree.path) }}
             </div>
             <button
@@ -681,7 +671,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
           <span v-if="working.has(tree.path)" class="git-tree-size busy" role="status"
             ><Spinner :size="11" />{{ working.get(tree.path) }}</span
           >
-          <span v-else-if="cleanup" class="git-tree-size"
+          <span v-else-if="cleanup || awaited" class="git-tree-size"
             ><i v-if="isMeasuring(tree)" class="git-tree-unmeasured" aria-hidden="true" /><template v-else>{{
               size(tree)
             }}</template></span
@@ -721,7 +711,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
             </button>
           </span></div
       ></LeavingRows>
-      <Skeleton v-if="held || (loading && !rows.length)" kind="rows" :count="5" />
+      <Skeleton v-if="loading && !rows.length" kind="rows" :count="5" />
       <div v-else-if="!rows.length && !error" class="pane-empty">
         <span class="empty-icon"><Icon name="branch" :size="24" /></span>
         <h3>{{ t("No worktrees") }}</h3>
@@ -748,6 +738,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
       :x="menu.x"
       :y="menu.y"
       :label="name(menu.tree)"
+      :about="about(menu.tree)"
       :items="menuItems"
       :busy="git.busy.value"
       @close="menu = undefined"
@@ -911,6 +902,8 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
 }
 .git-tree-statuses {
   display: flex;
+  /* Beside the search or below it by the pane's width alone, not by what has been counted so far. */
+  flex: 1 1 430px;
   gap: 2px;
   min-width: 0;
   overflow-x: auto;
@@ -1157,10 +1150,6 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
 }
 .git-pane.is-phone .git-tree-title strong {
   font-size: var(--text-base);
-}
-.git-pane.is-phone .git-tree-owner:not(.path),
-.git-pane.is-phone .git-tree-why {
-  white-space: normal;
 }
 .git-pane.is-phone .git-tree-statuses button {
   min-height: 40px;

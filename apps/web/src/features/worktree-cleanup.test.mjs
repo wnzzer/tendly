@@ -52,8 +52,21 @@ test("without a cleanup listing the plain worktrees are listed, with the session
       ["/repo.worktrees/b", null, undefined, null],
     ],
   );
-  assert.deepEqual(rows[0].sessions, [{ id: "1", title: "Works", running: true }]);
+  // An archived one too, as in the server's listing: a row is as high before that comes as after.
+  assert.deepEqual(rows[0].sessions, [
+    { id: "1", title: "Works", running: true },
+    { id: "2", title: "Gone", running: false },
+  ]);
   assert.deepEqual(treeRows(undefined, undefined, []), []);
+});
+
+test("the plain worktrees are in the order the cleanup listing has: by path", () => {
+  const worktrees = ["/w/b", "/w/a-2", "/w/B", "/w/a"].map(path => ({ path, branch: path, main: false }));
+  assert.deepEqual(
+    treeRows({ worktrees }, undefined, []).map(tree => tree.path),
+    ["/w/B", "/w/a", "/w/a-2", "/w/b"],
+  );
+  assert.equal(worktrees[0].path, "/w/b", "what the server said is left as it is");
 });
 
 test("a cleanup listing takes over, never offers the main checkout, and tolerates what is not measured", () => {

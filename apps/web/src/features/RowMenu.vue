@@ -9,6 +9,8 @@ defineProps<{
   x: number;
   y: number;
   label: string;
+  /** What the row has no room for on a phone, line by line; elsewhere its tooltips say it. */
+  about?: string;
   items: MaybeEntry[];
   /** Something is already being done to it: what would change it waits, and `busyNote` says so ("" says nothing). */
   busy?: boolean;
@@ -22,9 +24,22 @@ const { t } = useI18n();
 
 <template>
   <ContextMenu :x="x" :y="y" :width="width ?? 220" :label="label" @close="emit('close')">
+    <p v-if="about" class="context-menu-note context-menu-about">{{ about }}</p>
     <MenuItems :items="items" :busy="busy" :ask="ask" @close="emit('close')" />
     <p v-if="busy && busyNote !== ''" class="context-menu-note">
       {{ busyNote ?? t("Another action on it is still running.") }}
     </p>
   </ContextMenu>
 </template>
+
+<style>
+.context-menu > .context-menu-about {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 761px) {
+  .context-menu > .context-menu-about {
+    display: none;
+  }
+}
+</style>
