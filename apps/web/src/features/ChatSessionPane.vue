@@ -235,6 +235,7 @@ import { useSessionMenuPosition } from "./session-menu-position";
 import { canReopenInTerminal, terminalReopen } from "./terminal-reopen";
 import { randomId } from "./random-id";
 import CopyButton from "./CopyButton.vue";
+import Skeleton from "./Skeleton.vue";
 import { copyText, preserveNativeContextMenu } from "./clipboard";
 import { revealItem } from "./menu-fit";
 
@@ -644,6 +645,13 @@ const mentionsOf = (refs: readonly ObjectRef[]) =>
     .map(reference => mentionOf(composerTargets.value, reference))
     .filter((mention): mention is MessageMention => !!mention);
 const conversationEmpty = computed(() => !view.value.items.length && !outgoing.value.length);
+/** The session whose conversation has been read. Until then an empty pane says nothing of what is in it. */
+const readOf = ref("");
+const conversationRead = computed(() => readOf.value === props.session.id);
+/** There is a conversation (the list has its last words), and it is not here yet: no welcome to a new one. */
+const conversationUnread = computed(
+  () => supported.value && conversationEmpty.value && !conversationRead.value && !!props.session.preview,
+);
 // The person sees what they just sent, wherever they were reading; what goes
 // out by itself (the queue) only moves a view that follows the newest output.
 function showSent() {
@@ -2009,6 +2017,7 @@ function updateSnapshot(raw: unknown) {
   const bounded = pruneChatEvents(
     snapshot.after === undefined ? snapshot.events : appendChatEvents(events.value, snapshot.events),
   );
+  readOf.value = props.session.id;
   mode.value = snapshot.mode;
   running.value = snapshot.running;
   truncated.value = !!snapshot.truncated || bounded.truncated;
@@ -2132,6 +2141,7 @@ async function load(consumeOpenIntent = false) {
   // session's state now, arrive in that greeting. No empty pane in between.
   const cached = conversationCache.get(id);
   if (cached) {
+    readOf.value = id;
     events.value = cached.events;
     mode.value = cached.mode;
     running.value = cached.running;
@@ -3622,7 +3632,7 @@ function keydown(event: KeyboardEvent) {
     <div
       ref="viewport"
       tabindex="-1"
-      :class="['chat-timeline', { 'is-empty': conversationEmpty }]"
+      :class="['chat-timeline', { 'is-empty': conversationEmpty && !conversationUnread }]"
       @wheel.passive="timelineWheel"
       @touchstart.passive="timelineTouchStart"
       @touchmove.passive="timelineTouchMove"
@@ -3638,7 +3648,8 @@ function keydown(event: KeyboardEvent) {
       <p v-if="truncated" class="chat-history-notice">
         {{ t("Earlier display history was trimmed. Native history remains managed by the official client.") }}
       </p>
-      <div v-if="conversationEmpty && orchestrator" class="chat-welcome orch-welcome">
+      <template v-if="conversationUnread"><Skeleton v-if="loading" :count="5" /></template>
+      <div v-else-if="conversationEmpty && orchestrator" class="chat-welcome orch-welcome">
         <h3>{{ t("Tell the super agent what you want done") }}</h3>
         <p>
           {{
@@ -4048,7 +4059,7 @@ function keydown(event: KeyboardEvent) {
           ></span
         >
       </div>
-      <div v-if="supported && !loading && mode !== 'structured'" class="chat-native-note">
+      <div v-if="supported && !loading && conversationRead && mode !== 'structured'" class="chat-native-note">
         <p>
           {{
             t(

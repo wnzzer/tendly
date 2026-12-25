@@ -167,3 +167,31 @@ test("a notification's link opens the super agent, not a plain conversation", as
   assert.equal(await page.locator(`[data-pane-id="session-${brain.id}"]`).count(), 0);
   assert.deepEqual(browser.errors, []);
 });
+
+test('a conversation still being read is not greeted as a new one, nor when it cannot be read', async () => {
+  const session = await createSession(api, workspace.id, { provider: 'claude_code', title: 'spoken', interaction_mode: 'structured' });
+  await api(`/sessions/${session.id}/conversation/message`, { id: randomUUID(), content: 'hello' });
+  await until(async () => (await api('/sessions')).find(one => one.id === session.id).preview, 10000, 'its last words in the list');
+  await setLayout(api, paneFor('spoken', session));
+  const page = await browser.newPage(), pane = page.locator('[data-pane-id="spoken"]');
+  let release = Promise.withResolvers(), refuse = false;
+  await page.route(`**/api/sessions/${session.id}/conversation`, async route => {
+    await release.promise;
+    await (refuse ? route.abort() : route.continue()).catch(() => {});
+  });
+  await page.goto(gateway.base);
+  await pane.locator('.chat-timeline .skeleton.shown').waitFor();
+  assert.equal(await pane.locator('.chat-welcome').count(), 0, 'no welcome while it is read');
+  await shot(page, 'conversation-unread');
+  release.resolve();
+  await pane.locator('.chat-message.user', { hasText: 'hello' }).waitFor();
+  assert.equal(await pane.locator('.skeleton').count(), 0);
+  refuse = true;
+  await page.reload();
+  await pane.getByRole('button', { name: '刷新对话' }).first().waitFor();
+  assert.equal(await pane.locator('.chat-welcome').count(), 0, 'no welcome when it could not be read');
+  assert.equal(await pane.getByText('启用对话界面').count(), 0, 'nor an offer to turn the conversation on');
+  refuse = false;
+  await pane.getByRole('button', { name: '刷新对话' }).first().click();
+  await pane.locator('.chat-message.user', { hasText: 'hello' }).waitFor();
+});

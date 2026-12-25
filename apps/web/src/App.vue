@@ -2182,7 +2182,7 @@ onUnmounted(() => {
             :class="hostStatus.level"
             :title="apiOnline ? t('Round-trip to host: {ms}', { ms: hostStatus.text }) : t('Offline')"
             :aria-label="apiOnline ? t('Round-trip to host: {ms}', { ms: hostStatus.text }) : t('Offline')"
-            ><i class="host-dot" /><span>{{ hostStatus.text }}</span></span
+            ><i class="host-dot" /><span>{{ t(hostStatus.text) }}</span></span
           >
         </button>
 
