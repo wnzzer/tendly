@@ -35,6 +35,8 @@ async function openTrees(from = browser, layout = changes()) {
   await page.goto(preview.base);
   await page.getByRole('tab', { name: /工作树/ }).click();
   await page.locator('.git-tree-row').first().waitFor();
+  // The names come first; whose each is and what can become of it a moment later, where the server says so.
+  await page.waitForFunction(() => document.querySelector('.git-tree-status') || !document.querySelector('.git-trees-sum'));
   return page;
 }
 /** What sticks out of the Git pane, its popover, its menu or its dialog, or out of the button it is in. */
@@ -147,6 +149,11 @@ test('the right-click menu, "⋯" and the keyboard open the same menu, which giv
   // By keyboard alone: the arrows walk the rows, and the menu's Delete asks like the button does.
   await row.focus();
   await page.keyboard.press('ArrowDown');
+  assert.notEqual(await focusedRow(page), 'spike/local-only');
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await focusedRow(page), 'spike/local-only');
+  // They are in the order of their paths, as the server lists them.
+  await page.keyboard.press('ArrowUp');
   assert.equal(await focusedRow(page), 'fix/env-kept');
   await page.keyboard.press('Shift+F10');
   await menu.locator('.danger').press('Enter');

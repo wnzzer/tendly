@@ -227,6 +227,8 @@ test('a finger drags it too', async () => {
   await menu.locator('summary').tap();
   const input = menu.locator('input[type=range]');
   await input.waitFor(); await page.waitForTimeout(400);
+  // The chip is dim while it is pressed, and a tap's press ends a moment after the finger is up.
+  await until(() => menu.locator('summary').evaluate(chip => getComputedStyle(chip).opacity === '1'), 5000, 'the press to be over');
   const slider = await geometry(input), cdp = await context.newCDPSession(page);
   const stop = await record(page);
   const touch = (type, at) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: at === undefined ? [] : [{ x: slider.x(at), y: slider.y }] });

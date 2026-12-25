@@ -53,6 +53,8 @@ test("a worker's session is listed by its ticket's name, without the ticket's ID
   const titles = {};
   const read = async (place, rows) => {
     await rows.first().waitFor({ timeout: 10000 });
+    // A long list's rows have no text to read until they have been drawn once.
+    await until(async () => (await rows.allInnerTexts()).every(text => text.trim()), 5000, `the names in ${place}`);
     titles[place] = (await rows.allInnerTexts()).map(text => text.trim()).sort();
     await shot(page, `title-${place}`);
   };

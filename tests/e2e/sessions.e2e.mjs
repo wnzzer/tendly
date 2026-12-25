@@ -404,6 +404,8 @@ test('many sessions: the list shows them all and the page archives a filtered se
   await until(async () => (await page.locator('.sessions-row:not(.head)').count()) === 40, 5000, '40 rows again');
   // The bar for several at once pushes no row aside, is there wherever the list is, and covers no row at its end.
   const place = selector => page.locator(selector).last().evaluate(element => { const { top, bottom } = element.getBoundingClientRect(); return { top, bottom }; });
+  // The page rises 6px into place as it opens: measured once it has.
+  await page.locator('.page-shell').evaluate(shell => Promise.all(shell.getAnimations().map(animation => animation.finished)));
   const first = await place('.sessions-row.head');
   await page.locator('.sessions-row.head input[type=checkbox]').check();
   await page.locator('.sessions-bulk').waitFor();
