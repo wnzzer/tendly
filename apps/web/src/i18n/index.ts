@@ -2349,6 +2349,9 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Discard draft & reload": "丢弃草稿并重新加载",
   "Keep draft": "保留草稿",
   "Reading file from host…": "正在读取宿主机文件…",
+  "Reloading…": "正在重新加载…",
+  "The file could not be reloaded within 10 seconds, so nothing was changed. Try again.":
+    "10 秒内没能重新加载，内容没有改动，请重试。",
   "Edit {path}": "编辑 {path}",
   "Unable to preview this image. It may be unavailable or unsupported.": "无法预览图片，文件可能不可用或格式不受支持。",
   "This browser cannot play this file. Use Download to open it locally.": "浏览器无法播放此文件，请下载后在本地打开。",

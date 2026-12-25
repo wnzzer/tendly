@@ -4,7 +4,7 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { openBrowser, row, setLayout, startGateway, until } from './harness.mjs';
 
@@ -251,110 +251,39 @@ test('on a phone, closing from the list of views says so and opens it again', as
   } finally { await phone.close(); }
 });
 
-/** Holds the next read of `path`, answered by the host but not yet heard by the page. */
-async function holdRead(page, path) {
+/**
+ * Holds the next `method` request for `path`: handled by the host, its answer
+ * not yet heard by the page. `meanwhile` runs on the host first, `after` once it answered.
+ */
+async function hold(page, method, { meanwhile, after } = {}) {
   let release, arrived, taken = false;
   const wait = new Promise(done => { release = done; }), ready = new Promise(done => { arrived = done; });
-  await page.route(url => url.pathname.endsWith('/file') && url.searchParams.get('path') === path, async route => {
-    if (taken || route.request().method() !== 'GET') return route.fallback();
+  const matching = url => url.pathname.endsWith('/file') && url.searchParams.get('path') === 'same.txt';
+  await page.route(matching, async route => {
+    if (taken || route.request().method() !== method) return route.fallback();
     taken = true;
+    await meanwhile?.();
     const response = await route.fetch();
+    await after?.();
     arrived();
-    await wait;
-    await route.fulfill({ response });
+    const how = await wait;
+    // Given up by the page meanwhile, there is nobody left to answer.
+    await (how === 'answer' ? route.fulfill({ response }) : how === 'offline' ? route.abort('internetdisconnected') : route.fulfill({ status: 500, json: { error: 'the disk is on fire' } })).catch(() => {});
   });
-  return { ready, async release() { const heard = page.waitForResponse(response => response.url().includes(`path=${path}`) && response.request().method() === 'GET'); release(); await (await heard).finished(); await page.waitForTimeout(200); } };
+  return { ready, async release(how = 'answer') { release(how); await page.waitForTimeout(300); } };
 }
-/** One file in two panes, with another tab beside it on the right to step away to. */
+/** One file in two panes, with another tab beside each to step away to. */
 async function twoPanes() {
   const { root, workspace } = await folder({ 'same.txt': 'before\n', 'other.txt': 'other\n' });
-  const page = await open(row(stack('left', file(workspace, 'same.txt')), stack('right', { ...file(workspace, 'same.txt'), id: 'second' }, file(workspace, 'other.txt'))));
+  const beside = side => ({ ...file(workspace, 'other.txt'), id: `other-${side}` });
+  const page = await open(row(stack('left', file(workspace, 'same.txt'), beside('left')), stack('right', { ...file(workspace, 'same.txt'), id: 'second' }, beside('right'))));
   const left = page.locator('.dock-pane').nth(0), right = page.locator('.dock-pane').nth(1);
   await editor(left, 'same.txt').waitFor(); await editor(right, 'same.txt').waitFor();
-  return { root, page, left, right, reload: left.getByRole('button', { name: '重新加载宿主机文件' }), discard: left.getByRole('button', { name: '丢弃草稿并重新加载' }) };
+  return { root, path: join(root, 'same.txt'), page, left, right, reload: left.getByRole('button', { name: '重新加载宿主机文件' }), discard: left.getByRole('button', { name: '丢弃草稿并重新加载' }) };
 }
 const value = pane => editor(pane, 'same.txt').inputValue();
-
-test('typing beside a pane that is reading the file again is kept, and asked about', async () => {
-  const { root, page, left, right, reload, discard } = await twoPanes();
-  let held = await holdRead(page, 'same.txt');
-  await reload.click(); await held.ready;
-  await editor(right, 'same.txt').fill('typed beside');
-  await held.release();
-  assert.equal(await value(right), 'typed beside');
-  await dot(page, 'same.txt').waitFor();
-  await discard.waitFor();
-  assert.equal(await value(left), 'typed beside');
-  await shot(page, 'desktop-reload-kept');
-
-  // Given up on purpose, and typed in again before the file came: asked again.
-  held = await holdRead(page, 'same.txt');
-  await discard.click(); await held.ready;
-  await editor(right, 'same.txt').press('ControlOrMeta+End');
-  await page.keyboard.type(' and more');
-  await held.release();
-  assert.equal(await value(right), 'typed beside and more');
-  await discard.waitFor();
-
-  // Changed on the host as well: the warning a conflict has, and no save over it.
-  // Both panes look at the file for themselves first, so that the read held is the one asked for.
-  const warned = pane => pane.locator('.inline-error', { hasText: '宿主机上的文件已被修改' });
-  await writeFile(join(root, 'same.txt'), 'theirs\n');
-  await warned(left).waitFor(); await warned(right).waitFor();
-  held = await holdRead(page, 'same.txt');
-  await discard.click(); await held.ready;
-  await editor(right, 'same.txt').press('ControlOrMeta+End');
-  await page.keyboard.type('!');
-  await held.release();
-  assert.equal(await value(right), 'typed beside and more!');
-  await warned(left).waitFor();
-  assert.equal(await dot(page, 'same.txt').count(), 1);
-
-  // Nothing typed meanwhile: given up it is, in both, and a plain reload follows the host.
-  await reload.click(); await discard.click();
-  await until(async () => await value(left) === 'theirs\n' && await value(right) === 'theirs\n', 5000, 'the host version in both');
-  await gone(dot(page, 'same.txt'), 'the mark to go');
-  assert.equal(await left.locator('.inline-error').count(), 0);
-  held = await holdRead(page, 'same.txt');
-  await reload.click(); await held.ready;
-  await held.release();
-  assert.equal(await value(left), 'theirs\n');
-  assert.equal(await discard.count(), 0);
-  assert.deepEqual(browser.errors, []);
-});
-
-test('an answer from before a save beside it does not bring the old text back', async () => {
-  const { root, page, left, right, reload } = await twoPanes();
-  // Every other read takes a while: the watch on the folder would put a wrong text right again at once.
-  await page.route(url => url.pathname.endsWith('/file'), async route => {
-    if (route.request().method() === 'GET') await page.waitForTimeout(1500);
-    await route.fallback();
-  });
-  const save = async text => {
-    await editor(right, 'same.txt').fill(text);
-    await editor(right, 'same.txt').press('ControlOrMeta+s');
-    await gone(dot(page, 'same.txt'), 'the save');
-    assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), text);
-  };
-  let held = await holdRead(page, 'same.txt');
-  await reload.click(); await held.ready;
-  await save('saved beside\n');
-  await held.release();
-  assert.equal(await value(right), 'saved beside\n');
-  await until(async () => await editor(left, 'same.txt').count() && await value(left) === 'saved beside\n', 8000, 'the saved text on the left');
-  assert.equal(await dot(page, 'same.txt').count(), 0);
-
-  // The check a file gets when its tab is shown again is a read like any other.
-  await tab(right, 'other.txt').click();
-  held = await holdRead(page, 'same.txt');
-  await tab(right, 'same.txt').click(); await held.ready;
-  await save('saved again\n');
-  await held.release();
-  assert.deepEqual([await value(left), await value(right)], ['saved again\n', 'saved again\n']);
-  assert.equal(await page.locator('.file-pane .inline-error').count(), 0);
-  assert.deepEqual(browser.errors, []);
-});
-
+const locked = pane => editor(pane, 'same.txt').evaluate(input => input.readOnly);
+const saying = pane => pane.locator('.content-footer', { hasText: '正在重新加载…' });
 /** Real keys, at the end of the text. */
 async function type(page, pane, text) {
   await editor(pane, 'same.txt').click();
@@ -362,94 +291,245 @@ async function type(page, pane, text) {
   await page.keyboard.type(text);
 }
 const marks = async (left, right) => [await left.locator('.dirty-indicator').count(), await right.locator('.dirty-indicator').count()];
-
-test('typed after a save beside a reload still on its way: kept, marked and asked about', async () => {
-  const { root, page, left, right, reload, discard } = await twoPanes();
-  const held = await holdRead(page, 'same.txt');
-  await reload.click(); await held.ready;
-  await type(page, right, 'one');
+const both = (left, right, text, what) => until(async () => await value(left) === text && await value(right) === text, 5000, what);
+/** Both panes take typing again, and a save goes through. */
+async function writable({ page, path, left, right }) {
+  await until(async () => !await locked(left) && !await locked(right), 5000, 'both panes to take typing again');
+  assert.equal(await saying(page).count(), 0);
+  await type(page, right, '!');
+  const text = await value(right);
+  assert.match(text, /!$/);
+  assert.equal(await value(left), text);
   await page.keyboard.press('ControlOrMeta+s');
   await gone(dot(page, 'same.txt'), 'the save');
-  assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), 'before\none');
-  await page.keyboard.type(' two');
-  await dot(page, 'same.txt').waitFor();
-  await held.release();
-  await editor(left, 'same.txt').waitFor();
-  await page.waitForTimeout(500);
-  assert.deepEqual([await value(left), await value(right)], ['before\none two', 'before\none two']);
-  assert.deepEqual(await marks(left, right), [1, 1]);
-  assert.equal(await dot(page, 'same.txt').count(), 1);
-  await discard.waitFor();
-  // The draft is as good as any: it saves over what was saved before it.
-  await editor(right, 'same.txt').press('ControlOrMeta+s');
-  await gone(dot(page, 'same.txt'), 'the second save');
-  assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), 'before\none two');
-  assert.deepEqual(await marks(left, right), [0, 0]);
-  await gone(discard, 'the question, with nothing left to give up');
-  assert.deepEqual(browser.errors, []);
-});
+  assert.equal(await readFile(path, 'utf8'), text);
+}
 
-test('typed after the file changed on the host beside a reload still on its way: kept, marked and asked about', async () => {
-  const { root, page, left, right, reload, discard } = await twoPanes();
-  const held = await holdRead(page, 'same.txt');
+// The two that were still lost before typing was held back (RVUX2, third
+// round). Whatever the page let in must be there in the end, or be asked about.
+for (const text of ['x', 'y']) test(`typed ${text} beside a reload that read a text the host had for a moment only: not lost`, async () => {
+  const { path, page, left, right, reload } = await twoPanes();
+  const held = await hold(page, 'GET', { meanwhile: () => writeFile(path, 'before\nx'), after: () => writeFile(path, 'other\n') });
+  // The looks that follow wait too, so that the held answer comes first.
+  let unblock, looks = 0; const checks = new Promise(done => { unblock = done; });
+  await page.route(url => url.pathname.endsWith('/file'), async route => { if (looks++ && route.request().method() === 'GET') await checks; await route.fallback(); });
   await reload.click(); await held.ready;
-  await writeFile(join(root, 'same.txt'), 'theirs\n');
-  await until(async () => await value(right) === 'theirs\n', 8000, 'the right to follow the host');
-  await type(page, right, 'mine');
+  await type(page, right, text);
+  const taken = await value(right);
   await held.release();
-  await editor(left, 'same.txt').waitFor();
-  await page.waitForTimeout(500);
-  assert.deepEqual([await value(left), await value(right)], ['theirs\nmine', 'theirs\nmine']);
-  assert.deepEqual(await marks(left, right), [1, 1]);
-  await discard.waitFor();
-  assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), 'theirs\n');
-  await discard.click();
-  await until(async () => await editor(left, 'same.txt').count() && await value(left) === 'theirs\n' && await value(right) === 'theirs\n', 5000, 'the host version in both');
+  unblock();
+  await page.waitForTimeout(1200);
+  if (taken !== 'before\n') assert.equal(await value(right), taken, 'what was typed is still there');
+  await both(left, right, 'other\n', 'the text the host has');
   assert.deepEqual(await marks(left, right), [0, 0]);
   assert.deepEqual(browser.errors, []);
 });
 
-test('a draft given up is gone at once, though a tab was shown again or left before the file came', async () => {
-  const { page, left, right, reload, discard } = await twoPanes();
-  await type(page, right, 'give up');
-  let held = await holdRead(page, 'same.txt');
-  await reload.click(); await discard.click(); await held.ready;
-  // The right steps away and back, and looks at the file for itself meanwhile.
-  await tab(right, 'other.txt').click(); await editor(right, 'other.txt').waitFor();
-  const looked = page.waitForResponse(response => response.url().includes('path=same.txt'));
-  await tab(right, 'same.txt').click();
-  await (await looked).finished();
-  await held.release();
-  await editor(left, 'same.txt').waitFor();
-  await until(async () => await value(left) === 'before\n' && await value(right) === 'before\n', 5000, 'the draft to be gone from both');
-  assert.deepEqual(await marks(left, right), [0, 0]);
-  assert.equal(await dot(page, 'same.txt').count(), 0);
-  assert.equal(await discard.count(), 0, 'not asked about again');
-
-  // Given up on the right, which is then left before the answer.
-  await type(page, right, 'this too');
-  held = await holdRead(page, 'same.txt');
-  await right.getByRole('button', { name: '重新加载宿主机文件' }).click();
-  await right.getByRole('button', { name: '丢弃草稿并重新加载' }).click(); await held.ready;
-  await tab(right, 'other.txt').click(); await editor(right, 'other.txt').waitFor();
-  await held.release();
-  await until(async () => await value(left) === 'before\n', 5000, 'the draft to be gone');
-  await gone(dot(page, 'same.txt'), 'the mark to go');
-  assert.deepEqual(browser.errors, []);
-});
-
-test('text an input method is still composing counts as typed', async () => {
-  const { page, right, reload, discard } = await twoPanes();
-  const held = await holdRead(page, 'same.txt');
-  await reload.click(); await held.ready;
+for (const text of ['e', 'x']) test(`typed ${text} where an e was deleted, that deletion saved and given up before either answer: not lost`, async () => {
+  const at = await twoPanes(), { path, page, left, right, reload, discard } = at;
+  const keys = async (...all) => { for (const key of all) await page.keyboard.press(key); };
+  await editor(right, 'same.txt').click(); await keys('ControlOrMeta+End', 'ArrowLeft', 'Backspace');
+  const save = await hold(page, 'PUT');
+  await keys('ControlOrMeta+s'); await save.ready;
+  assert.equal(await readFile(path, 'utf8'), 'befor\n');
+  const read = await hold(page, 'GET');
+  await reload.click(); await discard.click();
+  // The file is not read before the save is over.
+  const order = await Promise.race([read.ready.then(() => 'read'), page.waitForTimeout(700).then(() => 'waits')]);
+  await editor(right, 'same.txt').click(); await keys('ControlOrMeta+End', 'ArrowLeft', text);
+  const taken = await value(right);
+  if (order === 'read') await read.release();
+  await save.release(); await read.ready; await read.release();
+  await page.waitForTimeout(700);
+  if (taken !== 'befor\n') assert.equal(await value(right), taken, 'what was typed is still there');
+  assert.equal(order, 'waits');
+  await both(left, right, 'befor\n', 'the text the host has');
   await editor(right, 'same.txt').click();
-  await page.keyboard.press('ControlOrMeta+End');
-  const keys = await page.context().newCDPSession(page);
-  await keys.send('Input.imeSetComposition', { text: 'ni', selectionStart: 2, selectionEnd: 2 });
+  await keys('ControlOrMeta+End', 'ArrowLeft', text);
+  assert.equal(await value(left), `befor${text}\n`);
+  assert.deepEqual(await marks(left, right), [1, 1]);
+  await writable(at);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('a reload holds typing and saving back in both panes, says so if it takes a moment, and ends with the answer', async () => {
+  const at = await twoPanes(), { path, page, left, right, reload, discard } = at;
+  await type(page, right, 'mine');
+  await writeFile(path, 'theirs\n');
+  await left.locator('.inline-error', { hasText: '宿主机上的文件已被修改' }).waitFor();
+  const held = await hold(page, 'GET');
+  await reload.click();
+  assert.equal(await locked(right), false, 'not while it is only asked about');
+  await discard.click(); await held.ready;
+  await saying(left).waitFor(); await saying(right).waitFor();
+  assert.deepEqual([await locked(left), await locked(right)], [true, true]);
+  for (const pane of [left, right]) {
+    await type(page, pane, 'no'); await page.keyboard.press('Backspace'); await page.keyboard.press('ControlOrMeta+z');
+    assert.equal(await pane.locator('.small-button.primary').isDisabled(), true);
+    await page.keyboard.press('ControlOrMeta+s');
+  }
+  assert.deepEqual([await value(left), await value(right)], ['before\nmine', 'before\nmine']);
+  await shot(page, 'desktop-reloading');
   await held.release();
-  await discard.waitFor();
+  await both(left, right, 'theirs\n', 'the host version in both');
+  assert.deepEqual(await marks(left, right), [0, 0]);
+  assert.equal(await left.locator('.inline-error').count(), 0);
+  assert.equal(await discard.count(), 0, 'not asked about again');
+  await writable(at);
+  assert.deepEqual(browser.errors, []);
+});
+
+for (const [how, said, error] of [['offline', /无法连接/, /ERR_INTERNET/], ['refused', /disk is on fire/, /^500 GET/]]) test(`a reload that ends ${how} keeps the draft and takes typing again`, async () => {
+  const at = await twoPanes(), { page, left, right, reload, discard } = at;
+  await type(page, right, 'mine');
+  const held = await hold(page, 'GET');
+  await reload.click(); await discard.click(); await held.ready;
+  await held.release(how);
+  await left.locator('.inline-error', { hasText: said }).waitFor();
+  assert.deepEqual([await value(left), await value(right)], ['before\nmine', 'before\nmine']);
+  assert.deepEqual(await marks(left, right), [1, 1]);
+  await writable(at);
+  assert.deepEqual(browser.errors.filter(text => !error.test(text)), []);
+});
+
+test('a file deleted while it is reloaded: the draft stays, it is said, and typing goes on', async () => {
+  const { path, page, left, right, reload, discard } = await twoPanes();
+  await type(page, right, 'mine');
+  const held = await hold(page, 'GET', { meanwhile: () => rm(path) });
+  await reload.click(); await discard.click(); await held.ready; await held.release();
+  for (const pane of [left, right]) await pane.locator('.inline-error').waitFor();
+  await until(async () => !await locked(left) && !await locked(right), 5000, 'both panes to take typing again');
+  await type(page, right, '!');
+  assert.deepEqual([await value(left), await value(right)], ['before\nmine!', 'before\nmine!']);
+  assert.deepEqual(browser.errors.filter(text => !text.startsWith('404 GET')), []);
+});
+
+test('no answer for 10 seconds: the reload is given up, said, and nothing changed', async () => {
+  const at = await twoPanes(), { page, left, right, reload, discard } = at;
+  await type(page, right, 'mine');
+  const held = await hold(page, 'GET');
+  await reload.click(); await discard.click(); await held.ready;
+  await page.waitForTimeout(8000);
+  assert.equal(await locked(right), true, 'not given up early');
+  await left.locator('.inline-error', { hasText: '10 秒内没能重新加载' }).waitFor({ timeout: 5000 });
+  assert.deepEqual([await value(left), await value(right)], ['before\nmine', 'before\nmine']);
+  await writable(at);
+  await held.release();
+  assert.equal(await value(right), 'before\nmine!', 'an answer after that counts for nothing');
+  assert.deepEqual(browser.errors, []);
+});
+
+for (const [how, leave] of [['stepped away from', ({ left }) => tab(left, 'other.txt').click()], ['closed', ({ left }) => tab(left, 'same.txt').locator('.dock-tab-close').click()]])
+  test(`the pane that asked is ${how} before the answer: the draft is given up all the same, and the other takes typing`, async () => {
+    const at = await twoPanes(), { path, page, left, right, reload, discard } = at;
+    await type(page, right, 'mine');
+    const held = await hold(page, 'GET');
+    await reload.click(); await discard.click(); await held.ready;
+    await leave(at);
+    await editor(left, 'other.txt').waitFor();
+    assert.equal(await locked(right), true);
+    await held.release();
+    await until(async () => await value(right) === 'before\n' && !await locked(right), 5000, 'the draft to be gone');
+    await gone(dot(page, 'same.txt'), 'the mark to go');
+    await type(page, right, '!');
+    await page.keyboard.press('ControlOrMeta+s');
+    await gone(dot(page, 'same.txt'), 'the save');
+    assert.equal(await readFile(path, 'utf8'), 'before\n!');
+    assert.deepEqual(browser.errors, []);
+  });
+
+test('an input method composing beside a reload finishes first, and what it typed is asked about', async () => {
+  const at = await twoPanes(), { page, left, right, reload, discard } = at;
+  const keys = await page.context().newCDPSession(page);
+  const compose = async text => {
+    await editor(right, 'same.txt').click(); await page.keyboard.press('ControlOrMeta+End');
+    await keys.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+  };
+  // A click would end the composition: the button is pressed without taking the focus.
+  const press = button => button.evaluate(element => element.click());
+  let reads = 0;
+  await compose('ni');
+  page.on('request', request => { if (request.method() === 'GET' && request.url().includes('path=same.txt')) reads++; });
+  await press(reload);
+  await saying(left).waitFor();
+  assert.deepEqual([await locked(left), await locked(right)], [true, false], 'all but the one composing');
+  assert.equal(reads, 0, 'not read yet');
   await keys.send('Input.insertText', { text: '你' });
-  assert.equal(await value(right), 'before\n你');
-  await dot(page, 'same.txt').waitFor();
+  await discard.waitFor();
+  assert.deepEqual([await value(left), await value(right)], ['before\n你', 'before\n你']);
+  assert.deepEqual(await marks(left, right), [1, 1]);
+  // Given up on purpose while the next word is composed: that word was not part of it.
+  await compose('hao');
+  await press(discard);
+  await saying(left).waitFor();
+  await keys.send('Input.insertText', { text: '好' });
+  await discard.waitFor();
+  assert.deepEqual([await value(left), await value(right)], ['before\n你好', 'before\n你好']);
+  await discard.click();
+  await both(left, right, 'before\n', 'the draft to be gone');
+  await writable(at);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('at its usual speed a reload is not seen: no message, no blank, the caret where it was', async () => {
+  const { page, left, right, reload } = await twoPanes();
+  await editor(left, 'same.txt').evaluate(input => { input.focus(); input.setSelectionRange(3, 3); });
+  // Every change to either pane, however short.
+  await page.evaluate(() => {
+    window.seen = [];
+    const note = () => { for (const pane of document.querySelectorAll('.file-pane')) { window.seen.push(pane.querySelector('.content-footer').innerText, pane.querySelector('textarea') ? 'editor' : 'blank', `reload ${pane.querySelector('[aria-label="重新加载宿主机文件"]').disabled}`); } };
+    note(); new MutationObserver(note).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+  });
+  for (let i = 0; i < 5; i++) {
+    const answer = page.waitForResponse(response => response.url().includes('path=same.txt'));
+    await reload.click(); await (await answer).finished();
+    await until(async () => !await locked(left), 5000, 'the end of it');
+  }
+  const seen = [...new Set(await page.evaluate(() => window.seen))];
+  assert.equal(seen.length, 3, seen.join(' | '));
+  assert.ok(seen.includes('editor') && seen.includes('reload false') && !seen.some(text => text.includes('正在')), seen.join(' | '));
+  assert.equal(await editor(left, 'same.txt').evaluate(input => input.selectionStart), 3);
+  assert.equal(await value(right), 'before\n');
+  assert.deepEqual(browser.errors, []);
+});
+
+test('reloading a rendered web page draws it anew, though its own text is the same', async () => {
+  const { root, workspace } = await folder({ 'page.html': '<link rel="stylesheet" href="page.css"><p>text</p>\n', 'page.css': 'p { color: rgb(1, 2, 3) }\n' });
+  const page = await open(stack('s', file(workspace, 'page.html')));
+  const color = () => page.frameLocator('.html-page-frame').locator('p').evaluate(element => getComputedStyle(element).color);
+  await until(async () => await color() === 'rgb(1, 2, 3)', 5000, 'the page');
+  await writeFile(join(root, 'page.css'), 'p { color: rgb(4, 5, 6) }\n');
+  await page.getByRole('button', { name: '重新加载宿主机文件' }).click();
+  await until(async () => await color().catch(() => '') === 'rgb(4, 5, 6)', 5000, 'the page drawn anew');
+  assert.deepEqual(browser.errors, []);
+});
+
+test('a look at the file nobody asked for holds nothing back, and does not count once something was typed or saved', async () => {
+  const { path, page, left, right } = await twoPanes();
+  // The host has "x" for a moment, then something else; the same x is typed before the answer comes.
+  await tab(right, 'other.txt').click(); await editor(right, 'other.txt').waitFor();
+  let held = await hold(page, 'GET', { meanwhile: () => writeFile(path, 'before\nx'), after: () => writeFile(path, 'other\n') });
+  await tab(right, 'same.txt').click(); await held.ready;
+  assert.deepEqual([await locked(left), await locked(right)], [false, false]);
+  await type(page, left, 'x');
+  await held.release();
+  await left.locator('.inline-error', { hasText: '宿主机上的文件已被修改' }).waitFor();
+  assert.deepEqual([await value(left), await value(right)], ['before\nx', 'before\nx']);
+  assert.deepEqual(await marks(left, right), [1, 1]);
+  await left.getByRole('button', { name: '重新加载宿主机文件' }).click();
+  await left.getByRole('button', { name: '丢弃草稿并重新加载' }).click();
+  await both(left, right, 'other\n', 'the host version in both');
+
+  // An answer from before a save does not bring the old text back.
+  await tab(right, 'other.txt').click(); await editor(right, 'other.txt').waitFor();
+  held = await hold(page, 'GET');
+  await tab(right, 'same.txt').click(); await held.ready;
+  await editor(right, 'same.txt').fill('saved\n');
+  await editor(right, 'same.txt').press('ControlOrMeta+s');
+  await gone(dot(page, 'same.txt'), 'the save');
+  await held.release();
+  assert.deepEqual([await value(left), await value(right)], ['saved\n', 'saved\n']);
+  assert.equal(await page.locator('.file-pane .inline-error').count(), 0);
+  assert.equal(await readFile(path, 'utf8'), 'saved\n');
   assert.deepEqual(browser.errors, []);
 });

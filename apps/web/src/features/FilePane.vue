@@ -6,7 +6,16 @@ import { ApiError, assetUrl, errorMessage, json, request } from "./api";
 import InlineError from "./InlineError.vue";
 import { explainError, type Explained } from "./explain-error";
 import { placeKey, placeUrl } from "./checkout-place";
-import { fileDraft, openDraft, typedIn, type DraftPane, type FileDraft, type PaneState } from "./file-drafts";
+import {
+  fileDraft,
+  openDraft,
+  setComposing as setDraftComposing,
+  TookTooLong,
+  typedIn,
+  type DraftPane,
+  type FileDraft,
+  type PaneState,
+} from "./file-drafts";
 import {
   caretBand,
   EDITOR_TOP,
@@ -44,8 +53,8 @@ const emit = defineEmits<{ saved: []; browse: [] }>();
 const error = ref(""),
   success = ref(""),
   mediaFailed = ref(false);
-/** The file as this pane shows it: reading, saving, asking (file-drafts.ts). */
-const resting = (): PaneState => ({ loading: false, saving: false, confirming: false });
+/** The file as this pane shows it: reading, asking (file-drafts.ts). */
+const resting = (): PaneState => ({ loading: false, confirming: false });
 const state = shallowRef<PaneState>(reactive(resting()));
 /** The shared draft as this pane works on it; nothing while there is no text file. */
 let shown: DraftPane | undefined;
@@ -53,6 +62,18 @@ let shown: DraftPane | undefined;
 const binary = ref(false);
 const draft = computed(() => fileDraft(place.value, props.path ?? ""));
 const dirty = computed(() => draft.value.loaded && draft.value.content !== draft.value.original);
+/** A reload that takes a moment is said; most are over before it could be read. */
+const slowReload = ref(false);
+watch(
+  () => draft.value.reloading,
+  (reloading, _, stopped) => {
+    slowReload.value = false;
+    if (!reloading) return;
+    const timer = setTimeout(() => (slowReload.value = true), 200);
+    stopped(() => clearTimeout(timer));
+  },
+  { immediate: true },
+);
 const kind = computed<MediaKind>(() => (binary.value ? "binary" : mediaKind(props.path ?? "")));
 const mediaVersion = ref(0);
 const url = computed(() =>
@@ -105,13 +126,14 @@ const highlighted = computed(() => {
  * also the moment there is anything to highlight.
  */
 const composing = ref(false);
-/** The draft it is composing in: other panes on the file must not write over it. */
+/** The draft it is composing in: nothing is written over it until that is done. */
 let composingIn: FileDraft | undefined;
 function setComposing(on: boolean) {
   composing.value = on;
-  if (composingIn) composingIn.composing = false;
+  const before = composingIn;
   composingIn = on ? draft.value : undefined;
-  if (composingIn) composingIn.composing = true;
+  if (before && before !== composingIn) setDraftComposing(before, false);
+  if (composingIn) setDraftComposing(composingIn, true);
 }
 const highlightLayer = ref<HTMLElement>();
 const editor = ref<HTMLTextAreaElement>();
@@ -294,12 +316,21 @@ const isHtml = computed(() => rendersAsPage(props.path ?? "", kind.value, "rende
 const showPage = computed(() => rendersAsPage(props.path ?? "", kind.value, htmlMode.value));
 const pageUrl = ref(""),
   pageError = ref("");
+/** Counts the times the file was read anew: a page whose own text is the same may still look different. */
+const pageReads = ref(0);
 let pageRequest = 0;
 watch(() => [props.path, place.value] as const, resetHtmlMode);
 // The saved text is a key only once read, so opening a page asks for one link,
 // and saving it asks for a fresh one.
 watch(
-  () => [showPage.value, props.path, place.value, draft.value.loaded ? draft.value.original : undefined] as const,
+  () =>
+    [
+      showPage.value,
+      props.path,
+      place.value,
+      draft.value.loaded ? draft.value.original : undefined,
+      pageReads.value,
+    ] as const,
   async ([show, path, at, saved], before) => {
     const id = ++pageRequest;
     // Another page, place or view: what was framed is not this page's.
@@ -482,6 +513,7 @@ function applyEdit(input: HTMLTextAreaElement, edit: TextEdit) {
 }
 function editorKey(event: KeyboardEvent) {
   if (
+    draft.value.reloading ||
     !isMarkdown.value ||
     composing.value ||
     event.isComposing ||
@@ -567,7 +599,7 @@ function openText() {
   shown = openDraft(
     target,
     {
-      read: () => request<TextFile>(url),
+      read: signal => request<TextFile>(url, { signal }),
       save: (content, version) => request<TextFile>(url, json("PUT", { content, expected_version: version })),
       refusal,
     },
@@ -577,6 +609,7 @@ function openText() {
       taken() {
         error.value = "";
         saveProblem.value = undefined;
+        pageReads.value++;
         void keepPlace();
       },
       saved() {
@@ -586,6 +619,8 @@ function openText() {
       failed(cause, doing) {
         if (doing === "save") saveProblem.value = explainError(t("save {name}", { name: fileName.value }), cause);
         else if (cause instanceof ApiError && cause.status === 415) binary.value = true;
+        else if (cause instanceof TookTooLong)
+          error.value = t("The file could not be reloaded within 10 seconds, so nothing was changed. Try again.");
         else error.value = errorMessage(cause);
       },
     },
@@ -723,17 +758,17 @@ onBeforeUnmount(() => {
           ><button
             class="icon-button"
             :aria-label="t('Reload file from host')"
-            :disabled="state.loading || state.saving"
+            :disabled="state.loading || slowReload"
             @click="shown?.reload()"
           >
             <Icon name="refresh" :size="15" /></button
           ><button
             class="small-button primary"
             :title="formatChord(CHORDS.save)"
-            :disabled="!dirty || state.saving || state.loading"
+            :disabled="!dirty || draft.saving || draft.reloading"
             @click="save"
           >
-            <Icon name="save" :size="13" />{{ t(state.saving ? "Saving…" : dirty ? "Save" : "Saved") }}
+            <Icon name="save" :size="13" />{{ t(draft.saving ? "Saving…" : dirty ? "Save" : "Saved") }}
           </button></template
         >
       </div>
@@ -743,12 +778,12 @@ onBeforeUnmount(() => {
     </div>
     <InlineError v-else-if="saveProblem" :error="saveProblem" dismissible @dismiss="saveProblem = undefined" />
     <div v-if="success" class="inline-success" role="status">{{ t(success) }}</div>
-    <div v-if="state.confirming" class="confirmation-bar">
+    <div v-if="state.confirming && !draft.reloading" class="confirmation-bar">
       {{ t("Reloading discards this unsaved draft.")
       }}<button class="small-button danger" @click="shown?.discard()">{{ t("Discard draft & reload") }}</button
       ><button class="small-button" @click="state.confirming = false">{{ t("Keep draft") }}</button>
     </div>
-    <div v-if="state.loading" class="pane-empty">
+    <div v-if="state.loading && !draft.loaded" class="pane-empty">
       <p>{{ t("Reading file from host…") }}</p>
     </div>
     <div v-else-if="showPage" class="html-page">
@@ -790,6 +825,7 @@ onBeforeUnmount(() => {
           v-model="draft.content"
           :class="['code-editor', { 'is-overlaid': highlighted !== undefined, 'is-composing': composing }]"
           :aria-label="t('Edit {path}', { path })"
+          :readonly="draft.reloading && !composing"
           spellcheck="false"
           autocapitalize="off"
           autocomplete="off"
@@ -856,7 +892,10 @@ onBeforeUnmount(() => {
                       ? language
                       : t("Plain text editor")
       }}</span><span v-if="kind === 'text' && draft.loaded">{{
-        t("{count} lines · {status}", { count: lineCount, status: t(dirty ? "Unsaved draft" : "In sync at last read") })
+        t("{count} lines · {status}", {
+          count: lineCount,
+          status: t(slowReload ? "Reloading…" : dirty ? "Unsaved draft" : "In sync at last read"),
+        })
       }}</span>
     </div>
   </div>
