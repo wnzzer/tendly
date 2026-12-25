@@ -98,6 +98,10 @@ fn resolve_in(
     let Some(command) = command(provider) else {
         return (String::new(), ProgramSource::Missing);
     };
+    #[cfg(test)]
+    if let Some(program) = crate::test_clients::find(state_dir, command) {
+        return (program, ProgramSource::Override);
+    }
     if let Some(value) = override_key(provider)
         .and_then(&var)
         .filter(|value| !value.is_empty())

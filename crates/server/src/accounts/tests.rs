@@ -1,4 +1,5 @@
 mod allowance;
+mod clients;
 use super::*;
 use axum::{
     body::{Body, to_bytes},
@@ -6,6 +7,7 @@ use axum::{
 };
 use tendly_persistence::Store;
 use tendly_runtime::RuntimeManager;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tower::ServiceExt;
 
 struct Fixture {
@@ -25,7 +27,6 @@ impl Fixture {
             host_grants: crate::host_grants::HostGrants::default(),
             html_previews: crate::html_preview::HtmlPreviews::default(),
             native_sources: vec![],
-            native_bridge: root.join("unused-history.mjs"),
             chat_fixture: None,
             chats: crate::conversations::ChatManager::default(),
             watches: crate::file_watch::FileWatches::default(),
@@ -774,27 +775,13 @@ async fn reset_retry_authorization_is_private_bounded_and_survives_manager_resta
         .generations
         .insert(account.id, generation);
     let metadata = record(&f.state, account.id).unwrap();
-    apply_event(
-        &f.state,
-        &metadata,
-        generation,
-        json!({"type":"reset_authorized","idempotency_key":"original-retry-key"}),
-    )
-    .unwrap();
+    authorize_reset(&f.state, &metadata, generation, "original-retry-key").unwrap();
     f.state.accounts = AccountManager::default();
     assert_eq!(
         reset_keys(&f.state, account.id).unwrap(),
         vec!["original-retry-key"]
     );
-    assert!(
-        apply_event(
-            &f.state,
-            &metadata,
-            generation,
-            json!({"type":"reset_authorized","idempotency_key":"stale-attempt"})
-        )
-        .is_err()
-    );
+    assert!(authorize_reset(&f.state, &metadata, generation, "stale-attempt").is_err());
     for index in 0..66 {
         persist_reset_key(&f.state, account.id, &format!("attempt-{index}")).unwrap();
     }
@@ -1067,32 +1054,16 @@ async fn gemini_refresh_updates_the_quota_cache_and_endpoint_sign_in() {
         .store
         .set_preferences(&json!({"auto_refresh_accounts":[account.id]}))
         .unwrap();
-    let bridge = f.root.join("native-bridge");
-    fs::create_dir(&bridge).unwrap();
-    fs::write(bridge.join("history.mjs"), "").unwrap();
-    fs::write(
-        bridge.join("account.mjs"),
-        r#"import { existsSync } from 'node:fs';
-import { createInterface } from 'node:readline';
-const input = createInterface({ input: process.stdin });
-input.once('line', line => {
-  const job = JSON.parse(line);
-  if (job.provider !== 'gemini' || job.action !== 'usage' ||
-      process.env.HTTPS_PROXY !== 'http://127.0.0.1:7890' ||
-      process.env.NO_PROXY !== '') process.exit(1);
-  const signedIn = existsSync(`${job.config_dir}/fixture-signed-in`);
-  console.log(JSON.stringify({ type: 'view', view: {
-    status: signedIn ? 'signed_in' : 'signed_out',
-    checked_at: new Date().toISOString(),
-    limits: signedIn ? { primary: { used_percent: 25, window_kind: 'five_hour' } } : null,
-    capabilities: { login: false, refresh_token: false, quota: false, reset_quota: false, logout: false, usage: true },
-    usage: { availability: signedIn ? 'available' : 'not_reported', source: 'agy_quota' },
-  } }));
-  input.close();
-  process.stdin.destroy();
-});"#,
-    )
-    .unwrap();
+    crate::test_clients::install(
+        &f.root,
+        "agy",
+        r#"
+import { existsSync } from 'node:fs';
+if (process.env.HTTPS_PROXY !== 'http://127.0.0.1:7890' || process.env.NO_PROXY !== '') process.exit(5);
+if (existsSync(`${process.env.HOME}/.gemini/fixture-signed-in`)) console.log('Gemini Models\tFive Hour Limit Remaining\t75%');
+else { console.error('Please sign in to view account usage.'); process.exitCode = 1; }
+"#,
+    );
     write_usage_cache(
         &f.state,
         account.id,
@@ -1353,26 +1324,17 @@ async fn slow_background_checks_overlap_and_manual_reads_share_only_the_in_fligh
         .store
         .set_preferences(&json!({"auto_refresh_accounts":ids}))
         .unwrap();
-    let bridge = f.root.join("native-bridge");
-    fs::create_dir(&bridge).unwrap();
-    fs::write(bridge.join("history.mjs"), "").unwrap();
-    fs::write(bridge.join("account.mjs"), r#"
+    crate::test_clients::install(
+        &f.root,
+        "agy",
+        r#"
 import { appendFileSync, existsSync } from 'node:fs';
-import { createInterface } from 'node:readline';
-const input = createInterface({input:process.stdin});
-input.once('line', async () => {
-  appendFileSync('checks', 'x');
-  while (!existsSync('release')) await new Promise(done => setTimeout(done, 10));
-  console.log(JSON.stringify({type:'view', view:{
-    status:'signed_in', checked_at:new Date().toISOString(),
-    limits:{primary:{used_percent:12}},
-    capabilities:{login:false, refresh_token:false, quota:false, reset_quota:false, logout:false, usage:true},
-    usage:{availability:'available',source:'agy_quota'}
-  }}));
-  input.close();
-  process.stdin.destroy();
-});
-"#).unwrap();
+const home = `${process.env.HOME}/.gemini`;
+appendFileSync(`${home}/checks`, 'x');
+while (!existsSync(`${home}/release`)) await new Promise(done => setTimeout(done, 10));
+console.log('Gemini Models\tFive Hour Limit Remaining\t88%');
+"#,
+    );
     let overlap = async {
         let started =
             |account: &&AccountView| Path::new(&account.storage_path).join("checks").exists();
@@ -1420,30 +1382,18 @@ input.once('line', async () => {
 }
 
 #[tokio::test]
-async fn codex_quota_and_bridge_failures_keep_the_original_windows_but_never_reset_credits() {
+async fn codex_quota_and_client_failures_keep_the_original_windows_but_never_reset_credits() {
     let f = Fixture::new();
     let account = f.create(ProviderKind::Codex).await;
-    let bridge = f.root.join("native-bridge");
-    fs::create_dir(&bridge).unwrap();
-    fs::write(bridge.join("history.mjs"), "").unwrap();
-    fs::write(
-        bridge.join("account.mjs"),
-        r#"
-import { existsSync } from 'node:fs';
-process.stdin.once('data', () => {
-  if (existsSync('crash')) process.exit(1);
-  const failed = existsSync('failed');
-  console.log(JSON.stringify({type:'view',view:{
-    status:'signed_in', checked_at:new Date().toISOString(),
-    error:failed ? 'Official account request timed out.' : null,
-    limits:failed ? null : {primary:{used_percent:42},reset_credits:1},
-    capabilities:{login:true, refresh_token:true, quota:!failed, reset_quota:!failed, logout:true}
-  }}));
-  process.stdin.destroy();
-});
-"#,
-    )
-    .unwrap();
+    let answer = |limits: Value| {
+        crate::test_clients::codex(
+            &f.root,
+            &json!({"account/read": {"account": {"type": "chatgpt"}}, "account/rateLimits/read": limits}),
+        );
+    };
+    answer(
+        json!({"rateLimits": {"primary": {"usedPercent": 42}}, "rateLimitResetCredits": {"availableCount": 1}}),
+    );
     let read = || {
         refresh(
             State(f.state.clone()),
@@ -1456,10 +1406,12 @@ process.stdin.once('data', () => {
     let success = read().await.unwrap().0;
     let original = figures_at(&success).unwrap();
     assert!(quota_figures_fresh(&success));
-    for (attempt, flag) in ["failed", "crash"].into_iter().enumerate() {
-        fs::write(Path::new(&account.storage_path).join(flag), "").unwrap();
-        let result = read().await;
-        assert_eq!(result.is_err(), flag == "crash");
+    for (attempt, failure) in [json!({"$error": -32000}), json!({"$exit": true})]
+        .into_iter()
+        .enumerate()
+    {
+        answer(failure);
+        assert!(read().await.unwrap().0.error.is_some());
         let retained = view(&f.state, account.id).unwrap();
         assert_eq!(figures_at(&retained), Some(original));
         assert!(!quota_figures_fresh(&retained));

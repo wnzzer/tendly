@@ -81,8 +81,11 @@ mod session_routes;
 mod settings;
 mod slots;
 mod stall;
+mod statusline;
 mod tailscale;
 mod tasks;
+#[cfg(test)]
+mod test_clients;
 mod ticket_git;
 mod ticket_models;
 mod ticket_run;
@@ -142,6 +145,11 @@ use workspace_routes::*;
 /// carries a log tail arrived as one unreadable line. A supervisor also needs
 /// the non-zero status to tell a failed start from a successful one.
 fn main() {
+    // Runs on every status line refresh of a captured session, so before
+    // anything is read or started.
+    if env::args().nth(1).as_deref() == Some(statusline::COMMAND) {
+        return statusline::run();
+    }
     // The configuration file is read before the runtime is built, because
     // seeding the environment from it is only sound while this is the only
     // thread — and a runtime is what ends that.
@@ -382,9 +390,6 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => false,
     };
-    // Before anything resolves a bridge path: a single-file release carries the
-    // Node modules inside it and has to place them first.
-    installation::place_native_bridge(&state_dir)?;
     let paired = peers::Peers::new(&state_dir);
     // Terminals live in hosts of their own, so a restart or an update leaves
     // them running for this server's successor to attach to.
@@ -399,7 +404,6 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         store,
         runtime,
-        native_bridge: installation::native_bridge(&state_dir),
         #[cfg(test)]
         chat_fixture: None,
         chats: conversations::ChatManager::default(),

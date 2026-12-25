@@ -26,7 +26,7 @@ const FORCED_GAP: Duration = Duration::from_secs(60);
 /// How an account's quota is read, and how often.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Plan {
-    /// The bridge action: `usage` for a dedicated check, `read` for an
+    /// The operation: `usage` for a dedicated check, `read` for an
     /// account read that reports the quota with it (Codex).
     pub(super) action: &'static str,
     pub(super) interval: Duration,
@@ -477,7 +477,7 @@ fn session_account(state: &AppState, session: &tendly_domain::Session) -> Option
     })
 }
 
-/// Each check launches a bridge and an official client. Bound the number of
+/// Each check launches an official client. Bound the number of
 /// concurrent processes, but let a slow client run alongside other accounts.
 pub(super) async fn refresh_due(state: &AppState) {
     use futures_util::StreamExt;

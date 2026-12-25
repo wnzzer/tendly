@@ -16,8 +16,8 @@ enum Step {
 }
 use Step::*;
 
-fn fixture_package_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/native-bridge")
+fn fixture_parent_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests")
 }
 
 /// What the fixture app-server needs in its environment, and a secret the
@@ -260,7 +260,7 @@ fn init_for(client: &Client, dir: &std::path::Path, args: &[&str]) -> ChatInit {
         provider: client.provider.into(),
         // Execute the checked-in fixture. On Unix a concurrent fork can inherit
         // a writable descriptor from a fixture copy and make exec fail with ETXTBSY.
-        program: fixture_package_dir()
+        program: fixture_parent_dir()
             .join("fixtures")
             .join(client.fixture)
             .to_string_lossy()

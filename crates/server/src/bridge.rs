@@ -1,21 +1,14 @@
-//! Starting the Node bridges, and what no child of this server may inherit.
-//!
-//! Every bridge script (accounts, history, file search) runs the same
-//! way: under the configured JavaScript runtime, in a process group of its own,
-//! with piped stdio, and without Tendly's own secrets in its environment.
-//! Keeping that in one place keeps the helpers consistent, and
+//! Starting native clients, and what no child of this server may inherit:
 //! [`is_tendly_secret`] is the one definition every launch path filters by.
-use std::{
-    env,
-    ffi::{OsStr, OsString},
-    path::Path,
-    process::Stdio,
-};
+//!
+//! Tendly itself runs no JavaScript. A client may be a script all the same, as
+//! an npm shim on Windows is, and then it needs [`js_runtime`].
+use std::{env, ffi::OsString};
 use tendly_runtime::process;
 
 /// A variable that holds Tendly's own credentials: endpoint secrets
 /// referenced as `env:TENDLY_SECRET_*`, and the gateway's access token.
-/// These never reach a bridge, a native client or a terminal.
+/// These never reach a native client or a terminal.
 pub fn is_tendly_secret(key: &str) -> bool {
     key.starts_with("TENDLY_SECRET_") || key == "TENDLY_TOKEN"
 }
@@ -51,7 +44,7 @@ pub fn host_client_session() -> impl Iterator<Item = String> {
         .map(|key| (*key).to_owned())
 }
 
-/// The JavaScript runtime the bridges run under: `TENDLY_JS_RUNTIME`, then
+/// The JavaScript runtime a client that is a script runs under: `TENDLY_JS_RUNTIME`, then
 /// the legacy `TENDLY_NODE_BIN`, then `node`. An empty value is unset.
 pub fn js_runtime() -> OsString {
     choose_runtime(
@@ -128,28 +121,24 @@ pub mod launches {
 /// is killed if dropped, it leads a process group of its own (so the caller
 /// can stop it and everything it starts with an [`process::OwnedGroup`]), and
 /// Tendly's secrets are removed from its environment.
-pub fn node_command(node_options: &[&str], script: impl AsRef<OsStr>) -> tokio::process::Command {
+#[cfg(test)]
+pub fn node_command(
+    node_options: &[&str],
+    script: impl AsRef<std::ffi::OsStr>,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(js_runtime());
     command
         .args(node_options)
         .arg(script.as_ref())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     for key in tendly_secrets() {
         command.env_remove(key);
     }
     process::own_group(command.as_std_mut());
     command
-}
-
-/// The bridge script `name` beside the installed native bridge, unless the
-/// environment variable `override_key` names another.
-pub fn script(state_dir: &Path, override_key: &str, name: &str) -> std::path::PathBuf {
-    env::var_os(override_key)
-        .map(Into::into)
-        .unwrap_or_else(|| crate::installation::native_bridge(state_dir).with_file_name(name))
 }
 
 #[cfg(test)]

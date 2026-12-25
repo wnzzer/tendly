@@ -1597,7 +1597,7 @@ mod tests {
         // into a Node run where the platform cannot exec it (Windows), and then
         // must actually list models there too.
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/native-bridge/fixtures/agy-cli.mjs");
+            .join("../../tests/fixtures/agy-cli.mjs");
         crate::bridge::launches::reset();
         let (program, args) = models_command(&fixture.to_string_lossy()[..]).expect("launched");
         assert_eq!(

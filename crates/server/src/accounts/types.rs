@@ -34,8 +34,7 @@ pub(super) fn validated_proxy(value: Option<&str>) -> Result<Option<String>> {
     crate::providers::validate_proxy(raw)?;
     Ok(Some(raw.to_owned()))
 }
-/// Node's `--use-env-proxy` reads the lowercase names; the child CLIs read the
-/// uppercase ones. Both are set so one configuration covers fetch and clients.
+/// Clients differ in which case of these names they read, so both are set.
 pub(super) fn proxy_environment(proxy: &str) -> Vec<(&'static str, String)> {
     [
         "http_proxy",
@@ -183,17 +182,4 @@ pub struct AccountView {
     /// quota, or a window shows fully used and not yet reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exhausted: Option<Exhaustion>,
-}
-#[derive(Deserialize)]
-pub(super) struct BridgeView {
-    pub(super) status: String,
-    pub(super) email: Option<String>,
-    pub(super) plan: Option<String>,
-    pub(super) quota_tier: Option<String>,
-    pub(super) checked_at: Option<String>,
-    pub(super) error: Option<String>,
-    pub(super) limits: Option<Limits>,
-    pub(super) capabilities: Capabilities,
-    #[serde(default)]
-    pub(super) usage: Option<UsageView>,
 }

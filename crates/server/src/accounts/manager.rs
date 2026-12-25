@@ -83,7 +83,7 @@ impl AccountManager {
     }
 }
 
-/// Stop an account bridge and its native client. The group is always a fresh
+/// Stop an account's native client. The group is always a fresh
 /// child's own, and it is also stopped on abort, when the `OwnedGroup` drops.
 pub(super) async fn close_group(group: &mut OwnedGroup, child: &mut tokio::process::Child) {
     let had_group = group.terminate();

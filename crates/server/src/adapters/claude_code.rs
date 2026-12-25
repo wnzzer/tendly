@@ -86,11 +86,10 @@ impl ClientAdapter for ClaudeCode {
     // in, so the account page can answer an explicit usage check later.
     fn launch_extras(
         &self,
-        state: &AppState,
+        _state: &AppState,
         config_env: Option<&str>,
     ) -> (Vec<String>, BTreeMap<String, String>) {
         crate::native_config::claude_statusline(
-            state,
             config_env,
             crate::native_config::usage_capture_enabled(),
         )
