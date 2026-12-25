@@ -8126,4 +8126,14 @@ function keydown(event: KeyboardEvent) {
   user-select: text;
   -webkit-touch-callout: default;
 }
+@media (max-width: 760px) {
+  /* A message paints nothing outside itself: at its edge, the button keeps all of its 40px. */
+  .chat-message-actions {
+    margin-left: 0;
+  }
+  /* Out in the body, yet under the drawers (.app-body, 40) and over the title bar (30). */
+  .chat-tab-menu.is-phone:not([open]) {
+    z-index: 35;
+  }
+}
 </style>

@@ -1119,4 +1119,10 @@ select {
     padding: var(--space-2) var(--space-5) max(var(--space-7), env(safe-area-inset-bottom));
   }
 }
+@media (max-width: 760px) {
+  .td-icon {
+    width: 40px;
+    height: 40px;
+  }
+}
 </style>

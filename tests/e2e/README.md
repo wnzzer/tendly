@@ -54,12 +54,14 @@ so both have to pass on Linux as well: `pnpm test:input-focus`.
 
 ## Interaction
 
-`interaction.e2e.mjs` opens every page and every dialog and checks five things:
+`interaction.e2e.mjs` opens every page and every dialog and checks these things:
 rows can be clicked at their left, middle and right; nothing on show moves when
 slow answers come in or a row is opened; the focus is somewhere after each
 action and each Esc; what was pressed is what looks busy; a box or switch whose
 write was answered with a 500 shows what the server holds, and says once what
-did not happen. The rules are in
+did not happen; on a phone (390 and 320 wide) what can be pressed takes a finger
+on 40 by 40, and no two such areas overlap; a menu stays in the window at any
+width, and the focus goes to its row, or the one beside it. The rules are in
 `docs/ui-design.md`, 5.0.1, the measuring in `interaction.mjs`. It compares
 places and order, never milliseconds.
 
@@ -67,7 +69,8 @@ Pages come from `router.ts`. A dialog has to be in `DIALOGS`, with how to open
 it or why it cannot be; `interaction-coverage.test.mjs` in the unit tests fails
 for one that is not. Add an action to the `actions` group when it changes what
 is on show or writes to the server, and to `FAILS` there if it is a box or a switch
-that writes as it is pressed.
+that writes as it is pressed. What a phone shows besides pages and dialogs goes in
+`PHONE_VIEWS`, and what has to be smaller than 40 by 40 in `SMALL`, with why.
 
 `pnpm test:interaction` runs all of it, in about a minute;
 `node --test --test-name-pattern="dialog GitPrompt" tests/e2e/interaction.e2e.mjs`

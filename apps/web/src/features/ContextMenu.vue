@@ -13,19 +13,33 @@
  * bottom sheet they become (styles.css), titled by `label`.
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { followFocus, returnFocusToOpener, surroundings } from "./dialog-focus";
 import { modalDialogs } from "./modal-layer";
 
 const props = withDefaults(defineProps<{ x: number; y: number; label: string; width?: number }>(), { width: 200 });
 const emit = defineEmits<{ close: [] }>();
 const menu = ref<HTMLElement>();
-const height = ref(0),
-  /** Long items make the menu wider than asked; it still stays inside the window. */
-  actualWidth = ref(0);
+/**
+ * Its size and the window's. Long items make it wider than asked, a question
+ * takes the place of its list, and the window can change under it: it stays
+ * inside through all of them.
+ */
+const room = ref({ width: 0, height: 0, right: 0, bottom: 0 });
+const EDGE = 8;
+function measure() {
+  room.value = {
+    width: menu.value?.offsetWidth ?? 0,
+    height: menu.value?.offsetHeight ?? 0,
+    right: window.innerWidth,
+    bottom: window.innerHeight,
+  };
+}
 const style = computed(() => ({
-  left: Math.max(4, Math.min(props.x, window.innerWidth - Math.max(props.width, actualWidth.value) - 8)) + "px",
-  top: Math.max(4, Math.min(props.y, window.innerHeight - height.value - 8)) + "px",
-  minWidth: props.width + "px",
+  left: Math.max(EDGE, Math.min(props.x, room.value.right - room.value.width - EDGE)) + "px",
+  top: Math.max(EDGE, Math.min(props.y, room.value.bottom - room.value.height - EDGE)) + "px",
+  minWidth: `min(${props.width}px, 100vw - ${2 * EDGE}px)`,
 }));
+let sizes: ResizeObserver | undefined;
 /**
  * Beneath an open modal dialog everything is inert, so a menu asked for in one
  * opens inside it.
@@ -48,26 +62,49 @@ function move(event: KeyboardEvent) {
 }
 onMounted(async () => {
   await nextTick();
-  height.value = menu.value?.offsetHeight ?? 0;
-  actualWidth.value = menu.value?.offsetWidth ?? 0;
+  measure();
+  if (menu.value && typeof ResizeObserver !== "undefined") {
+    sizes = new ResizeObserver(measure);
+    sizes.observe(menu.value);
+  }
+  window.addEventListener("resize", measure);
   items()[0]?.focus({ preventScroll: true });
 });
-/** Closing hands the focus back to whatever had it, unless an item sent it elsewhere. */
-const returnTo = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
+/**
+ * Closing hands the focus back to whatever had it, unless an item sent it
+ * elsewhere: the row the menu is about, or the one beside it once that is gone.
+ */
+const returnTo = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null),
+  around = typeof document === "undefined" ? [] : surroundings(returnTo);
 onBeforeUnmount(() => {
+  sizes?.disconnect();
+  window.removeEventListener("resize", measure);
   const now = document.activeElement;
   if (!now || now === document.body || menu.value?.contains(now))
     void nextTick(() => {
       // What the item opened may have taken the focus in the meantime.
-      const holder = document.activeElement;
-      if ((!holder || holder === document.body) && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+      returnFocusToOpener(returnTo, around);
+      followFocus(returnTo, around);
     });
 });
+const TAKES_FOCUS = "a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]";
+/**
+ * A press beside the menu closes it, and the rest of that press goes to what
+ * was beneath: on nothing in particular, it would take the focus from the row.
+ */
+function closeBeside() {
+  const press = (event: MouseEvent) => {
+    if (!(event.target as Element).closest?.(TAKES_FOCUS)) event.preventDefault();
+  };
+  window.addEventListener("mousedown", press, { capture: true, once: true });
+  setTimeout(() => window.removeEventListener("mousedown", press, { capture: true }), 700);
+  emit("close");
+}
 </script>
 
 <template>
   <Teleport :to="layer">
-    <div class="context-menu-backdrop" @pointerdown="emit('close')" @contextmenu.prevent="emit('close')">
+    <div class="context-menu-backdrop" @pointerdown="closeBeside" @contextmenu.prevent="emit('close')">
       <nav
         ref="menu"
         class="context-menu"
@@ -94,9 +131,13 @@ onBeforeUnmount(() => {
 }
 .context-menu {
   position: fixed;
+  /* As wide as its longest item wherever it opens, not as what is left of the window there. */
+  width: max-content;
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
-  overflow: auto;
+  max-height: calc(100dvh - 16px);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
   padding: 5px;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -116,7 +157,7 @@ onBeforeUnmount(() => {
   text-align: left;
   font-size: var(--text-sm);
   color: var(--ink-soft);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .context-menu > button > svg {

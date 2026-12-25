@@ -564,4 +564,9 @@ const percent = (value: number) => (value < 0.5 ? "<1%" : `${Math.round(value)}%
   font-size: var(--text-xs);
   color: var(--muted);
 }
+@media (max-width: 760px) {
+  .host-history-ranges button {
+    min-width: 40px;
+  }
+}
 </style>

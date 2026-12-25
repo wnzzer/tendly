@@ -13,6 +13,7 @@ import UpdatePanel from "./UpdatePanel.vue";
 import RemoteAccessPanel from "./RemoteAccessPanel.vue";
 import MachinesPanel from "./MachinesPanel.vue";
 import { backendCapabilities } from "./backend-capabilities";
+import { navPeek, type NavPeek } from "./nav-peek";
 import { useI18n } from "../i18n";
 
 import { useRoute, useRouter } from "vue-router";
@@ -69,21 +70,41 @@ const section = computed(() =>
 const nav = ref<HTMLElement>();
 /**
  * On a narrow screen the sections are one row that scrolls sideways. The one
- * in use is brought into it, with part of the next still showing to say there
+ * in use is brought into it, with half of another still showing to say there
  * is more. Only the row scrolls: `scrollIntoView` would move the page as well.
  */
-function revealSection() {
+async function revealSection() {
   const row = nav.value;
-  const item = row?.querySelector<HTMLElement>('[aria-current="page"]');
-  if (!row || !item || row.scrollWidth <= row.clientWidth) return;
-  const box = row.getBoundingClientRect();
-  const at = item.getBoundingClientRect();
-  const peek = 40;
-  if (at.left < box.left + peek) row.scrollLeft -= box.left + peek - at.left;
-  else if (at.right > box.right - peek) row.scrollLeft += at.right - (box.right - peek);
+  if (!row) return;
+  const items = [...row.children] as HTMLElement[];
+  peek.value =
+    getComputedStyle(row).flexDirection === "row"
+      ? navPeek(
+          items.map(item => item.getBoundingClientRect().width),
+          row.clientWidth,
+          items.findIndex(item => item.getAttribute("aria-current") === "page"),
+        )
+      : undefined;
+  // The gaps and the room at the end are there before it scrolls by them.
+  await nextTick();
+  if (peek.value) row.scrollLeft = peek.value.scroll;
 }
-onMounted(revealSection);
+const peek = ref<NavPeek>();
+let sizes: ResizeObserver | undefined;
+onMounted(() => {
+  void revealSection();
+  if (!nav.value || typeof ResizeObserver === "undefined") return;
+  // The window turned, or the items got another width: another language, a font that came late.
+  sizes = new ResizeObserver(() => void revealSection());
+  watchSizes();
+});
+function watchSizes() {
+  sizes?.disconnect();
+  if (nav.value) for (const element of [nav.value, ...nav.value.children]) sizes?.observe(element);
+}
 watch(section, revealSection, { flush: "post" });
+watch(SECTIONS, watchSizes, { flush: "post" });
+onBeforeUnmount(() => sizes?.disconnect());
 const route = useRoute();
 watch(
   [section, () => route.hash],
@@ -121,7 +142,13 @@ function select(next: SettingsSection) {
 <template>
   <PageShell named-above :title="t('Settings')" @back="emit('back')">
     <div class="settings-layout">
-      <nav ref="nav" class="settings-nav" data-arrow-nav :aria-label="t('Settings sections')">
+      <nav
+        ref="nav"
+        class="settings-nav"
+        data-arrow-nav
+        :style="peek && { columnGap: `${peek.gap}px`, paddingInlineEnd: `${peek.end}px` }"
+        :aria-label="t('Settings sections')"
+      >
         <button
           v-for="entry in SECTIONS"
           :key="entry.id"

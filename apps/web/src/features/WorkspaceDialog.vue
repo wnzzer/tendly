@@ -695,4 +695,13 @@ onUnmounted(() => {
     height: 170px;
   }
 }
+@media (max-width: 760px) {
+  .folder-breadcrumbs > button {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .directory-row {
+    min-height: 40px;
+  }
+}
 </style>

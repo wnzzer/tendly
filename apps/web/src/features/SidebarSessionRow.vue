@@ -690,7 +690,7 @@ function submitRename() {
     min-height: 44px;
   }
   .sidebar-session-actions > .icon-button {
-    width: 34px;
+    width: 40px;
     height: 44px;
   }
   .sidebar-session-rename {
@@ -821,6 +821,9 @@ function submitRename() {
     margin-top: 2px;
   }
   /* The row is taller than its "more": the room beneath that opens the session too. */
+  .workspace-session {
+    position: static;
+  }
   .workspace-session::after {
     content: "";
     position: absolute;

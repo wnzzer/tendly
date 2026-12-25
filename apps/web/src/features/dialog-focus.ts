@@ -1,3 +1,5 @@
+import { nextTick } from "vue";
+
 /** Hands the focus back to the dialog on top after what held it is gone: a
  * dialog hears Esc and Tab only from inside. `before` is where it was, if known.
  * False when no dialog is open. */
@@ -38,8 +40,8 @@ export function returnFocusToOpener(opener: HTMLElement | null | undefined, arou
     }
 }
 
-/** A row of a list, as RowMore.vue knows it. */
-const ROW = "[data-menu-row]";
+/** A row of a list, as RowMore.vue knows it, or one of Git's. */
+const ROW = "[data-menu-row], .git-row";
 /** What `opener` is in or beside: its row, the rows next to that one, the
  * nearest first, then the boxes around it. Asked while it is still on the page. */
 export function surroundings(opener: HTMLElement | null | undefined): HTMLElement[] {
@@ -54,6 +56,37 @@ export function surroundings(opener: HTMLElement | null | undefined): HTMLElemen
   }
   for (let at = opener?.parentElement; at && at !== document.body; at = at.parentElement) around.push(at);
   return around;
+}
+
+/** What is asked over the page, and hands the focus back itself. */
+const OVER = ".modal-backdrop, dialog, .context-menu-backdrop";
+let letGo: (() => void) | undefined;
+/** After a menu has handed the focus back to `opener`: should that go too, as
+ * the row it deleted does once the server has answered, what is `around` it has
+ * the focus. Until the person goes on to something else. */
+export function followFocus(opener: HTMLElement | null | undefined, around: readonly HTMLElement[]) {
+  letGo?.();
+  const row = opener?.closest<HTMLElement>(ROW);
+  if (!opener || !row) return;
+  const elsewhere = (event: Event) => {
+    const to = event.target as Element;
+    if (!row.contains(to) && !to.closest?.(OVER)) letGo?.();
+  };
+  const gone = new MutationObserver(() => {
+    if (opener.isConnected) return;
+    letGo?.();
+    // What took the row away may know better where the focus goes.
+    void nextTick(() => returnFocusToOpener(opener, around));
+  });
+  gone.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener("focusin", elsewhere);
+  document.addEventListener("pointerdown", elsewhere);
+  letGo = () => {
+    letGo = undefined;
+    gone.disconnect();
+    document.removeEventListener("focusin", elsewhere);
+    document.removeEventListener("pointerdown", elsewhere);
+  };
 }
 
 const FIELDS = ["input", "textarea", "select"]

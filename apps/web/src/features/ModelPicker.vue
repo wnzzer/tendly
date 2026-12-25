@@ -224,4 +224,16 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onOutside));
   font-size: var(--text-xs);
   color: var(--muted);
 }
+@media (max-width: 760px) {
+  /* The button's 40px and the field's own line around them. */
+  .model-picker-input > input {
+    min-height: 44px;
+    padding-right: 44px;
+  }
+  .model-picker-toggle {
+    width: 40px;
+    height: 40px;
+    margin: 0 2px 0 -42px;
+  }
+}
 </style>

@@ -121,4 +121,9 @@ function submit() {
   flex-direction: column;
   gap: 2px;
 }
+@media (max-width: 760px) {
+  .form-stack label.git-prompt-check {
+    min-height: 40px;
+  }
+}
 </style>

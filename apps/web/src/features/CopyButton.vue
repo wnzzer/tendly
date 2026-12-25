@@ -178,4 +178,11 @@ async function copy() {
     height: 32px;
   }
 }
+@media (max-width: 760px) {
+  .copy-icon-button {
+    width: 40px;
+    height: 40px;
+    margin-block: -4px;
+  }
+}
 </style>

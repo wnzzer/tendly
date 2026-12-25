@@ -10,6 +10,8 @@
 //   feedback()  what was pressed says it is busy, and no other button changes its words
 //   restored()  a box or switch whose write failed shows what the server holds, and why, once
 //   refused()   what could not be done says so in words, and its control is as the server has it
+//   small()     on a phone, what can be pressed takes a finger: 40 by 40, and none lies over another
+//   cut()       a menu is within the window whatever its width, and scrolls to its last item
 //
 // Nothing here compares milliseconds: only what is where, and in which order.
 // `PAGES` comes from the router, so a new route is checked by existing; a new
@@ -46,7 +48,7 @@ const sidebarMenu = async (page, row, item) => {
   await page.getByRole('menuitem', { name: item }).first().click();
 };
 const sessionRow = (page, id) => page.locator(`.workspace-groups [data-sidebar-session-id="${id}"]`);
-const workspaceMenu = async (page, item) => {
+export const workspaceMenu = async (page, item) => {
   await page.locator('section.workspace-group .workspace-group-title').first().hover();
   await page.locator('section.workspace-group .workspace-more-button').first().click();
   await page.locator('.context-menu button', { hasText: item }).click();
@@ -124,6 +126,47 @@ export const DIALOGS = [
   { component: 'ProfilesDialog', why: 'only ever embedded in Settings, which /settings/endpoints checks' },
 ];
 
+// ----------------------------------------------------------------- phones
+
+/** A phone, as Playwright is told of it. The narrow one is the smallest still in use. */
+export const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
+export const NARROW = { ...PHONE, viewport: { width: 320, height: 640 } };
+/** What may be smaller than 40 by 40 on a phone, and why. */
+export const SMALL = [
+  { selector: '.xterm-helper-textarea, .terminal-host textarea', why: 'it takes the keys for the terminal, which is pressed as a whole' },
+  { selector: 'p a, li a, .chat-markdown a, .chat-markdown button.chat-file-ref', why: 'a link within a sentence is as high as its line; more would lie over the lines around it' },
+];
+
+const drawer = page => page.locator('.mobile-menu').first().click();
+const gitTab = name => page => page.locator('.git-pane').getByRole('tab', { name }).click();
+/**
+ * What a phone shows besides the pages and the dialogs: `on` as in DIALOGS,
+ * `open` how it is come to. `within` keeps the check to what was opened, where
+ * the rest is still behind it.
+ */
+export const PHONE_VIEWS = [
+  { name: 'a conversation' },
+  { name: "the conversation's menu", open: page => page.locator('summary[aria-label="会话操作"]:visible').click(), within: '.chat-tab-menu nav' },
+  { name: 'the models', open: page => page.locator('.chat-model > summary').first().click(), within: '.chip-menu-panel' },
+  { name: 'the views that are open', open: page => page.locator('.mobile-title').click() },
+  { name: 'the drawer', open: drawer, within: '.sidebar' },
+  { name: "a session's menu", open: async (page, { chat }) => { await drawer(page); await sessionRow(page, chat.id).locator('.row-more').click(); } },
+  { name: "a workspace's menu", open: async page => { await drawer(page); await page.locator('section.workspace-group .workspace-more-button').first().click(); } },
+  { name: 'the files', open: async page => { await drawer(page); await workspaceMenu(page, '文件'); }, within: '.explorer-panel' },
+  { name: 'an isolated task', on: 'task' },
+  { name: 'a file', on: 'tabs' },
+  { name: 'a terminal', on: 'terminal' },
+  { name: 'Git', on: 'git' },
+  { name: 'search and commands', on: 'git', open: page => page.locator('.topbar-search').click(), within: '.palette' },
+  { name: "a changed file's menu", on: 'git', open: page => page.locator('.git-file .git-row-quick button:visible').last().click() },
+  { name: 'the history', on: 'git', open: gitTab(/历史/) },
+  { name: 'the stashes', on: 'git', open: gitTab(/储藏/) },
+  { name: 'the worktrees', on: 'git', open: gitTab(/工作树/) },
+  { name: 'a super agent', on: 'brain' },
+  { name: 'its tickets', on: 'brain', open: page => page.locator('.orch-sheet-handle').click(), within: '.orch-drawer' },
+  { name: 'what waits for the person', on: 'brain', open: page => page.locator('.att-toggle').click() },
+];
+
 // ------------------------------------------------------------- in the page
 
 /** Runs in the page: puts `interaction` on the window. Every rule reads through it. */
@@ -154,10 +197,12 @@ function install() {
   /** Whether a point of `element` is on show: inside the window and every box that cuts it off. */
   const onShow = (element, x, y) => {
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
-    for (let node = element.parentElement; node && node !== document.documentElement; node = node.parentElement) {
-      const { overflowX, overflowY } = getComputedStyle(node), box = node.getBoundingClientRect();
-      if (overflowX !== 'visible' && (x < box.left || x > box.right)) return false;
-      if (overflowY !== 'visible' && (y < box.top || y > box.bottom)) return false;
+    for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+      const { overflowX, overflowY, position } = getComputedStyle(node), box = node.getBoundingClientRect();
+      // Nothing around what is fixed to the window cuts it off.
+      if (node !== element && overflowX !== 'visible' && (x < box.left || x > box.right)) return false;
+      if (node !== element && overflowY !== 'visible' && (y < box.top || y > box.bottom)) return false;
+      if (position === 'fixed') return true;
     }
     return true;
   };
@@ -278,6 +323,79 @@ function install() {
         cancel: !!document.activeElement?.closest('[data-cancel]') && element.contains(document.activeElement),
       }));
     },
+    /** What a finger can press that is smaller than `least` each way, or that lies over something else. `apart` are left out. */
+    targets({ least, within, apart }) {
+      const PRESSED = `${CLICKABLE}, select, textarea, input:not([type=hidden], .sr-only), [role=checkbox], [role=radio], [role=slider]`;
+      const menu = [...document.querySelectorAll('.context-menu')].filter(shown).at(-1), root = menu ?? front() ?? document, hidden = under(), wrong = [];
+      const DELETES = /删除|移除|丢弃|清除|清空|停止/, deletes = element => element.matches('[class*=danger]') || DELETES.test(words(element));
+      /** What a press on `node` works: the label, for a box in one. */
+      const works = node => { const found = node?.closest?.(PRESSED); return found?.closest('label:has(input)') ?? found; };
+      const at = (x, y) => works(document.elementFromPoint(x, y));
+      const all = new Set([...root.querySelectorAll(PRESSED)].filter(element => (!within || element.closest(within)) && shown(element) && !hidden(element) && !element.closest('[inert], [aria-hidden=true]')).map(works));
+      let checked = 0;
+      for (const element of all) {
+        if (apart.some(selector => element.matches(selector))) continue;
+        // Measured in the middle of the window, then all is put back: nothing is drawn in between.
+        const scrolled = [];
+        for (let node = element.parentElement; node; node = node.parentElement) scrolled.push([node, node.scrollLeft, node.scrollTop]);
+        element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const box = [...element.getClientRects()].sort((a, b) => b.width * b.height - a.width * a.height)[0];
+        const inside = (rect, x, y) => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+        const starts = [0.5, 0.25, 0.75, 0.1, 0.9].map(part => [box.left + box.width * part, box.top + box.height / 2]).filter(([x, y]) => onShow(element, x, y));
+        if (starts.length && box.width && box.height) {
+          checked++;
+          const reach = (x, y, dx, dy) => { let far = 0; while (far < least && at(x + dx * (far + 0.5), y + dy * (far + 0.5)) === element) far += 0.5; return far; };
+          let best = [0, 0];
+          for (const [x, y] of starts) {
+            if (at(x, y) !== element) continue;
+            const size = [reach(x, y, -1, 0) + reach(x, y, 1, 0), reach(x, y, 0, -1) + reach(x, y, 0, 1)];
+            if (Math.min(...size) > Math.min(...best)) best = size;
+            if (Math.min(...best) >= least - 1) break;
+          }
+          if (!best[0]) wrong.push({ kind: kind(element), says: `${name(element)} is under ${(hit => hit ? name(hit) : 'nothing')(document.elementFromPoint(...starts[0]))}` });
+          else if (Math.min(...best) < least - 1) wrong.push({ kind: kind(element), says: `${name(element)} takes a finger on ${best.map(side => side >= least ? `${least}+` : Math.round(side)).join('×')}, drawn ${Math.round(box.width)}×${Math.round(box.height)}` });
+          for (const [x, y] of [[box.left + 3, box.top + box.height / 2], [box.right - 3, box.top + box.height / 2], [box.left + box.width / 2, box.top + 3], [box.left + box.width / 2, box.bottom - 3]]) {
+            const over = onShow(element, x, y) && at(x, y);
+            if (!over || over === element || over.contains(element) || element.contains(over) || [...over.getClientRects()].some(rect => inside(rect, x, y))) continue;
+            wrong.push({ kind: `${kind(over)} ${kind(element)}`, says: `a press on ${name(element)} works ${name(over)}, which only reaches there unseen` });
+            break;
+          }
+          // A finger that just misses this must not delete something else.
+          for (const [x, y] of [[box.left - 3, box.top + box.height / 2], [box.right + 3, box.top + box.height / 2], [box.left + box.width / 2, box.top - 3], [box.left + box.width / 2, box.bottom + 3]]) {
+            const beside = at(x, y);
+            if (!beside || beside === element || beside.contains(element) || !deletes(beside) || [...beside.getClientRects()].some(rect => inside(rect, x, y))) continue;
+            wrong.push({ kind: `${kind(beside)} beside ${kind(element)}`, says: `a press just beside ${name(element)} works ${name(beside)}` });
+            break;
+          }
+        }
+        for (const [node, left, top] of scrolled) { if (node.scrollLeft !== left) node.scrollLeft = left; if (node.scrollTop !== top) node.scrollTop = top; }
+      }
+      return { checked, wrong };
+    },
+    /** Of the menus that are open, what the window or the menu itself cuts off. */
+    menus() {
+      const wrong = [], menus = [...document.querySelectorAll('.context-menu, .menu-flyout')].filter(shown);
+      for (const menu of menus) {
+        const box = menu.getBoundingClientRect(), says = text => wrong.push(`${name(menu).slice(0, 40)} ${text}`);
+        const spill = { left: -box.left, top: -box.top, right: box.right - innerWidth, bottom: box.bottom - innerHeight };
+        // On a phone a flyout is part of the sheet it opened in, and scrolls with it.
+        if (getComputedStyle(menu).position === 'fixed') for (const [side, by] of Object.entries(spill)) if (by > 0.5) says(`is ${Math.round(by)}px outside the window at the ${side}`);
+        if (menu.scrollWidth > menu.clientWidth + 1) says(`is ${menu.scrollWidth - menu.clientWidth}px wider than it shows`);
+        for (const item of menu.querySelectorAll(':scope > button')) {
+          item.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+          const { left, top, width, height } = item.getBoundingClientRect(), hit = document.elementFromPoint(left + width / 2, top + height / 2);
+          // The flyout of an item may lie over the ones below it.
+          if (!item.contains(hit) && !hit?.closest('.menu-flyout')) says(`does not come to show ${name(item)}`);
+        }
+        menu.scrollTop = 0;
+      }
+      return { open: menus.length, wrong };
+    },
+    /** The row the focus is in, by what it says first; the name of what has it, where that is in none. */
+    focusRow() {
+      const element = document.activeElement, row = element?.closest('[data-menu-row], .git-row');
+      return row ? words(row.querySelector('[data-menu-focus]') ?? row).split(' · ')[0] : this.focus();
+    },
     focus() {
       const element = document.activeElement;
       return !element || element === document.body || element === document.documentElement ? null : name(element);
@@ -326,6 +444,30 @@ export async function missed(page, { within } = {}) {
   }
   await page.mouse.move(0, 0);
   return { checked: rows.length, wrong: [...wrong.values()].map(({ row, side, by, ids }) => `a click on the ${side} of ${row} meets ${by}${ids.size > 1 ? ` (${ids.size} rows)` : ''}`) };
+}
+
+/** Makes a phone of a page that was opened on a desktop, and of a phone a narrower one. */
+export async function turn(page, { viewport: { width, height }, deviceScaleFactor }) {
+  const session = page.emulation ??= await page.context().newCDPSession(page);
+  await session.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile: true });
+  await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  await page.waitForFunction(width => innerWidth === width && matchMedia('(pointer: coarse)').matches, width);
+}
+
+/** 手机热区: what is too small for a finger, each kind once. The page has to be on a phone. `within` keeps to a part of it. */
+export async function small(page, { least = 40, within } = {}) {
+  const { checked, wrong } = await page.evaluate(options => window.interaction.targets(options), { least, within, apart: SMALL.map(({ selector }) => selector) });
+  const kinds = new Map();
+  for (const { kind, says } of wrong) kinds.set(kind, [...kinds.get(kind) ?? [], says]);
+  return { checked, wrong: [...kinds.values()].map(all => all[0] + (all.length > 1 ? ` (${all.length} of them)` : '')) };
+}
+
+/** What is cut off of the menus that are open; `open` is how many of them there should be. */
+export async function cut(page, open = 1) {
+  // It is placed by its size, which is known a moment after it is drawn.
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const found = await page.evaluate(() => window.interaction.menus());
+  return found.open === open ? found.wrong : [...found.wrong, `${found.open} menus are open, not ${open}`];
 }
 
 /** 不跳: does `act` while following `selector`; what is wrong with the way it went. */

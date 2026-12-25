@@ -2536,4 +2536,18 @@ onBeforeUnmount(() => {
     --under: var(--space-4);
   }
 }
+@media (max-width: 760px) {
+  .profile-form .setting-picker :deep(.model-picker-input > input) {
+    height: 44px;
+    min-height: 44px;
+    padding-right: 44px;
+  }
+  .profile-form .setting-picker :deep(.model-picker-toggle) {
+    width: 40px;
+    height: 40px;
+  }
+  .profile-advanced > summary {
+    min-height: 40px;
+  }
+}
 </style>

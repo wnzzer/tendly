@@ -16,7 +16,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { createSession, endpointFor, openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
-import { DIALOGS, PAGES, asked, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, refused, restored, shifted } from './interaction.mjs';
+import { DIALOGS, NARROW, PAGES, PHONE, PHONE_VIEWS, asked, cut, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, refused, restored, shifted, small, turn, workspaceMenu } from './interaction.mjs';
 
 const VIEWPORT = { width: 1440, height: 900 };
 const { TENDLY_E2E_SHOTS: SHOTS } = process.env;
@@ -76,9 +76,14 @@ async function stand() {
         session = await api(`/sessions/${session.id}/checkout`, { isolated: true, base: 'main' });
         session = (await api('/sessions')).find(item => item.id === session.id) ?? session;
       }
+      if (what === 'terminal') {
+        session = await createSession(api, workspace.id, { provider: 'terminal', title: 'shell' });
+        await api(`/sessions/${session.id}/start`, {});
+      }
       const root = {
         chat: () => paneFor('chat', session),
         task: () => paneFor('chat', session),
+        terminal: () => paneFor('shell', session),
         git: () => ({ type: 'pane', id: 'git', kind: 'git_diff', title: 'Changes', metadata: { workspace_id: workspace.id } }),
         brain: () => ({ type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } }),
         tabs: () => ({ type: 'stack', kind: 'stack', id: 'tabs', activePaneId: 'file', panes: [paneFor('chat', session), { type: 'pane', id: 'file', kind: 'editor', title: 'README.md', metadata: { workspace_id: workspace.id, path: 'README.md' } }] }),
@@ -87,8 +92,8 @@ async function stand() {
       await until(() => setLayout(api, root).then(() => true, cause => { if (!/: 409 /.test(cause.message)) throw cause; }), 10000, 'the canvas to be free');
     },
     /** A page, measured, not yet anywhere. A `cold` one remembers nothing of the others. */
-    async page({ cold, signedOut } = {}) {
-      const context = cold || signedOut ? await browser.browser.newContext({ viewport: VIEWPORT, locale: 'zh-CN', reducedMotion: 'reduce', ...(!signedOut && { storageState: await browser.context.storageState() }) }) : shared;
+    async page({ cold, signedOut, device } = {}) {
+      const context = cold || signedOut || device ? await browser.browser.newContext({ viewport: VIEWPORT, ...device, locale: 'zh-CN', reducedMotion: 'reduce', ...(!signedOut && { storageState: await browser.context.storageState() }) }) : shared;
       const page = await context.newPage();
       page.leave = () => (context === shared ? page : context).close();
       // How long something takes is not what is checked; the machine may be busy.
@@ -185,6 +190,173 @@ describe('interaction', { concurrency: true }, () => {
       // One opened from another is back at that one: the next starts afresh.
       return !(await dialogs.count());
     }));
+  });
+
+  // ------------------------------------------------ a finger is enough
+  // Three gateways side by side: what the canvas shows is one thing to a gateway.
+  describe('phones', { concurrency: 3 }, () => {
+    /** What is too small on `page` at both widths. */
+    const both = async (page, within) => {
+      const wrong = [];
+      for (const device of [PHONE, NARROW]) {
+        await turn(page, device);
+        await quiet(page);
+        const found = await small(page, { within });
+        if (!found.checked) wrong.push(`${device.viewport.width}px: nothing was found to press`);
+        wrong.push(...found.wrong.map(says => `${device.viewport.width}px: ${says}`));
+      }
+      return wrong;
+    };
+    /** `list` one after another, each on a page of its own: what `prepare` says to show, and `body` to do there. */
+    const group = (title, list, prepare, body) => describe(title, { concurrency: 1 }, () => {
+      let app;
+      before(async () => { app = await stand(); });
+      after(() => app?.close());
+      for (const item of list) {
+        const { name, what, at = '/', signedOut, device } = prepare(item);
+        test(`phone: ${name}`, async () => {
+          await app.show(what);
+          const page = await app.page({ cold: !signedOut, signedOut, device });
+          try {
+            await on(page, `phone ${name}`, async () => {
+              await page.goto(app.gateway.base + at.replace('$session', app.chat.id));
+              if (!signedOut) await quiet(page);
+              right(await body(page, item, app));
+            });
+          } finally { await page.leave(); }
+        });
+      }
+    });
+    group('phone pages', PAGES, path => ({ name: `page ${path}`, at: path, device: PHONE }), page => both(page));
+    group('phone views', PHONE_VIEWS, ({ name, on }) => ({ name, what: on, device: PHONE }), async (page, { open, within }, app) => {
+      await open?.(page, app);
+      return both(page, within);
+    });
+    // Opened as on a desktop, where the ways to them are; then the window becomes a phone's.
+    // That makes the panes anew, and what one of them opened goes with it: such a one is opened on the phone.
+    group('phone dialogs', DIALOGS.filter(dialog => dialog.open), ({ component, on, at, signedOut }) => ({ name: `dialog ${component}`, what: on, at, signedOut, device: on && PHONE }), async (page, { on, open }, app) => {
+      const dialogs = page.locator('.modal-backdrop > .dialog, dialog[open]');
+      if (on === 'brain') await page.locator('.orch-sheet-handle').click();
+      await open(page, app);
+      await dialogs.last().waitFor();
+      const wrong = await both(page);
+      return await dialogs.count() ? wrong : [...wrong, 'it is gone on a phone'];
+    });
+  });
+
+  // ------------------------------------------------ menus, and settings on a phone
+  describe('menus', { concurrency: 1 }, () => {
+    let app;
+    before(async () => {
+      app = await stand();
+      await app.show();
+      for (const { id } of app.others.slice(1)) await app.api(`/sessions/${id}/archive`, { archived: true }, 'PATCH');
+      await app.api(`/sessions/${app.others[4].id}`, { title: '一个名字非常非常长的会话，长到确认删除的那句话要折成好几行才放得下' }, 'PATCH');
+    });
+    after(() => app?.close());
+    /** A page of its own at `at`, `size` big. */
+    const menus = (name, { at = '/', size = [1440, 900], device }, body) => test(`menus: ${name}`, async () => {
+      const page = await app.page({ cold: true, device });
+      try {
+        await on(page, `menus ${name}`, async () => {
+          if (!device) await page.setViewportSize({ width: size[0], height: size[1] });
+          await page.goto(app.gateway.base + at);
+          await quiet(page);
+          await body(page);
+        });
+      } finally { await page.leave(); }
+    });
+    const rowOf = (page, title) => page.locator('.sessions-row:not(.head)', { hasText: title });
+    const focused = (page, row, after) => until(() => page.evaluate(() => window.interaction.focusRow()).then(name => !!name?.includes(row)), 5000, `the focus at ${row} ${after}`)
+      .catch(async cause => { throw Error(`${cause.message}; it is at ${await page.evaluate(() => window.interaction.focusRow())}`); });
+    const everything = async page => { await page.locator('.sessions-segments button').last().click(); await rowOf(page, app.others[3].title).waitFor(); };
+
+    for (const size of [[1440, 900], [900, 320], [761, 600], [390, 844], [320, 640], [320, 300]]) menus(`none leaves a window of ${size.join(' by ')}`, { at: '/sessions', size }, async page => {
+      await everything(page);
+      const wrong = [], add = (what, found) => wrong.push(...found.map(says => `${what}: ${says}`));
+      const opened = async title => {
+        const row = rowOf(page, title).first();
+        await row.scrollIntoViewIfNeeded();
+        const { x, y, width, height } = await row.boundingBox();
+        await page.mouse.click(x + width - 3, y + height - 3, { button: 'right' });
+        await page.locator('.context-menu').waitFor();
+        // A sheet comes up under the pointer, which would open the flyout it happens to be on.
+        await page.mouse.move(2, 2);
+        await page.locator('.menu-flyout').waitFor({ state: 'detached' });
+      };
+      await opened('会话 1');
+      add('the menu', await cut(page));
+      const more = page.locator('.context-menu > .menu-flyout-trigger').first();
+      await more.focus();
+      await page.keyboard.press('ArrowRight');
+      await page.locator('.menu-flyout').waitFor();
+      add('with a flyout', await cut(page, 2));
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Escape');
+      await page.locator('.context-menu').waitFor({ state: 'detached' });
+      // What it asks before it deletes takes the place of the list, and more room than that.
+      await opened('一个名字');
+      await page.locator('.context-menu [data-action="delete"]').click();
+      await page.locator('.context-menu [data-action="confirm"]').waitFor();
+      add('its question', await cut(page));
+      await page.getByRole('menuitem', { name: '取消' }).click();
+      add('the list again', await cut(page));
+      await page.setViewportSize({ width: Math.max(320, size[0] - 300), height: Math.max(280, size[1] - 200) });
+      add('in a window made smaller', await cut(page));
+      right(wrong);
+    });
+    menus('one that is closed leaves the focus at its row', { at: '/sessions' }, async page => {
+      await everything(page);
+      const row = rowOf(page, app.others[1].title);
+      await row.click({ button: 'right', position: { x: 300, y: 5 } });
+      await page.keyboard.press('Escape');
+      await focused(page, app.others[1].title, 'after Esc');
+      await row.click({ button: 'right', position: { x: 300, y: 5 } });
+      await page.locator('.context-menu-backdrop').click({ position: { x: 5, y: 5 } });
+      await focused(page, app.others[1].title, 'after a click beside it');
+      await row.locator('.row-more').click();
+      await page.keyboard.press('Escape');
+      await focused(page, app.others[1].title, 'after Esc in what the button opened');
+    });
+    menus('deleting a session leaves the focus at the row beside it', { at: '/sessions' }, async page => {
+      await everything(page);
+      const titles = await page.locator('.sessions-row:not(.head) strong').allInnerTexts(), title = app.others[2].title, at = titles.indexOf(title);
+      await rowOf(page, title).click({ button: 'right', position: { x: 300, y: 5 } });
+      await page.locator('.context-menu [data-action="delete"]').click();
+      await page.locator('.context-menu [data-action="confirm"]').click();
+      await rowOf(page, title).waitFor({ state: 'detached' });
+      await focused(page, titles[at + 1] ?? titles[at - 1], 'once the session is gone');
+    });
+    for (const device of [undefined, PHONE]) menus(`deleting a file leaves the focus at the row beside it${device ? ', on a phone' : ''}`, { device }, async page => {
+      if (device) await page.locator('.mobile-menu').first().click();
+      await workspaceMenu(page, '文件');
+      const rows = page.locator('.explorer-panel [data-menu-row]'), name = device ? 'one.txt' : 'two.txt';
+      const row = rows.filter({ hasText: name });
+      await row.waitFor();
+      const names = (await rows.locator('[data-menu-focus]').allInnerTexts()).map(text => text.trim().split('\n')[0]), at = names.findIndex(text => text.includes(name));
+      if (device) await row.locator('.tree-more').click(); else await row.click({ button: 'right' });
+      await page.locator('.context-menu [data-action="delete"]').click();
+      await page.locator('.context-menu [data-action="confirm"]').click();
+      await row.waitFor({ state: 'detached' });
+      await focused(page, names[at + 1] ?? names[at - 1], 'once the file is gone');
+    });
+    for (const device of [PHONE, NARROW]) menus(`settings says there is more at ${device.viewport.width}`, { at: '/settings/preferences', device }, async page => {
+      const wrong = [], items = page.locator('.settings-nav-item'), count = await items.count();
+      const look = async (index, how) => {
+        await page.evaluate(() => document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))));
+        const seen = await page.locator('.settings-nav').evaluate(nav => {
+          const box = nav.getBoundingClientRect();
+          return [...nav.children].map(item => { const { left, right, width } = item.getBoundingClientRect(); return Math.max(0, Math.min(right, box.right) - Math.max(left, box.left)) / width; });
+        });
+        const half = part => part >= 0.25 && part <= 0.75, first = seen.findIndex(part => part > 0), last = seen.findLastIndex(part => part > 0);
+        const says = `${how}, ${await items.nth(index).innerText()}`;
+        if (seen[index] < 0.99) wrong.push(`${says}: only ${Math.round(seen[index] * 100)}% of it is on show`);
+        if (last < count - 1 || seen[last] < 0.99 ? !half(seen[last]) : !half(seen[first])) wrong.push(`${says}: no half of another says there is more (${seen.map(part => Math.round(part * 100)).join(' ')})`);
+      };
+      for (let index = 0; index < count; index++) { await items.nth(index).click(); await page.locator('.settings-nav-item').nth(index).and(page.locator('.selected')).waitFor(); await look(index, 'pressed'); }
+      for (const index of [0, 4, count - 1]) { await items.nth(index).click(); await page.reload(); await items.first().waitFor(); await look(index, 'come to'); }
+      right(wrong);
+    });
   });
 
   describe('actions', { concurrency: 1 }, () => {
@@ -459,6 +631,22 @@ describe('interaction', { concurrency: true }, () => {
       assert.deepEqual(await check(), ['the original words are shown as well']);
       await show(html('a.checked = true', 'error'));
       assert.deepEqual(await check(), ['nothing says that it did not work']);
+    });
+    test('rule: what a finger cannot press, or presses by mistake, is found', async () => {
+      const css = '<style>button{position:absolute;top:100px;width:20px;height:20px;padding:0;border:0}.wide::after{content:"";position:absolute;inset:-10px}.big{width:40px;height:40px}</style>';
+      const says = async body => { await show(css + body); return (await small(page)).wrong.join('; '); };
+      assert.equal(await says('<button class="wide" style="left:100px">A</button><button class="wide" style="left:140px">B</button>'), '');
+      assert.match(await says('<button style="left:100px">A</button>'), /"A" takes a finger on 20×20/);
+      assert.match(await says('<button class="wide" style="left:100px">A</button><button class="wide" style="left:115px">B</button>'), /works .*"B", which only reaches there unseen/);
+      assert.match(await says('<button class="big" style="left:100px">A</button><button class="wide" style="left:150px;top:110px">删除</button>'), /just beside .*"A" works .*"删除"/);
+      assert.match(await says('<button class="big" style="left:100px">A</button><div style="position:absolute;left:90px;top:90px;width:60px;height:60px"></div>'), /"A" is under/);
+    });
+    test('rule: a menu that leaves the window, or hides an item, is found', async () => {
+      const says = async (style, item = '') => { await show(`<nav class="context-menu" style="position:fixed;left:10px;top:10px;width:200px;${style}"><button>One</button><button style="${item}">Two</button></nav>`); return (await cut(page)).join('; '); };
+      assert.equal(await says(''), '');
+      assert.match(await says('left:-20px'), /20px outside the window at the left/);
+      assert.match(await says('height:20px;overflow:hidden', 'position:absolute;left:300px'), /wider than it shows/);
+      assert.match(await says('', 'position:absolute;top:-60px'), /does not come to show button "Two"/);
     });
     test('rule: every route is a page, and an unknown parameter is refused', () => {
       const source = extra => `SETTINGS_SECTIONS = ["one", "two"] as const; routes: [{ path: "/" }, { path: "/old", redirect: "/" }, { path: "/settings/:section?" }, ${extra}]`;

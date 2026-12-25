@@ -477,4 +477,11 @@ onBeforeUnmount(() => {
     font-size: var(--text-xs);
   }
 }
+@media (max-width: 760px) {
+  .chip-menu > summary {
+    min-width: 40px;
+    min-height: 40px;
+    justify-content: center;
+  }
+}
 </style>
