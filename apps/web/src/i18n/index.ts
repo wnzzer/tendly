@@ -274,8 +274,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "A native control event exceeds the supported display limit.": "原生控制事件超过可展示的大小限制。",
   "Retry the same message request": "手动重试同一消息请求",
   "Never mind it": "不用管它了",
-  "Clears only this mark. The message is neither deleted nor sent again.":
-    "只清除这条提示，不删除消息，也不会重发。",
+  "Clears only this mark. The message is neither deleted nor sent again.": "只清除这条提示，不删除消息，也不会重发。",
   "There is no uncertain message to retry.": "没有待确认发送结果的消息可供重试。",
   "The endpoint changed while delivery was uncertain. This request will not be retried with another account.":
     "发送结果未确认期间端点已改变，不会把该请求重试发送给其他账号。",

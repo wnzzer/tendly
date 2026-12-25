@@ -397,12 +397,19 @@ test('a deleted session leaves nothing kept, and a browser that keeps nothing st
   assert.deepEqual(browser.errors.filter(error => /Quota|full/.test(error)), []);
 });
 
-test('the super agent\'s box keeps words and references, and a lost answer is settled by the ledger', async () => {
-  const brain = await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
-  const tell = (content, target = { kind: 'session', id: brain.id }) => browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), content, target_ref: target });
-  await tell(`tendly-call ${JSON.stringify({ name: 'tendly_ticket', arguments: { action: 'plan', title: 'Recovery', tickets: [{ key: 'REC', title: 'Keep the words', task: 'Do it', provider: 'claude_code', endpoint_id: profile.id, deliverable: 'conclusion', workspace: 'E2E' }] } })}`);
-  await until(async () => (await browser.api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.length === 1, 20000, 'the plan');
+/** The super agent on the canvas, with a requirement of one ticket. One brain does for the file. */
+let brain;
+async function planned(title, ticket) {
+  brain ??= await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
+  const plan = { action: 'plan', title, tickets: [{ ...ticket, task: 'Do it', provider: 'claude_code', endpoint_id: profile.id, deliverable: 'conclusion', workspace: 'E2E' }] };
+  await browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), target_ref: { kind: 'session', id: brain.id }, content: `tendly-call ${JSON.stringify({ name: 'tendly_ticket', arguments: plan })}` });
+  await until(async () => (await browser.api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.some(item => item.requirement.title === title), 20000, 'the plan');
   await setLayout(browser.api, { type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
+  return brain;
+}
+
+test('the super agent\'s box keeps words and references, and a lost answer is settled by the ledger', async () => {
+  const brain = await planned('Recovery', { key: 'REC', title: 'Keep the words' });
   const page = await browser.newPage();
   await page.goto(gateway.base);
   const pane = page.locator('.orch-chat'), input = pane.locator('[data-pane-input]');
@@ -447,10 +454,7 @@ test('the super agent\'s box keeps words and references, and a lost answer is se
 });
 
 test('a message to a ticket whose answer was lost is settled by the ledger after a reload', async () => {
-  const brain = await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
-  await browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), target_ref: { kind: 'session', id: brain.id }, content: `tendly-call ${JSON.stringify({ name: 'tendly_ticket', arguments: { action: 'plan', title: 'Ledger', tickets: [{ key: 'LED', title: 'Ask the ledger', task: 'Do it', provider: 'claude_code', endpoint_id: profile.id, deliverable: 'conclusion', workspace: 'E2E' }] } })}` });
-  await until(async () => (await browser.api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.length === 1, 20000, 'the plan');
-  await setLayout(browser.api, { type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
+  await planned('Ledger', { key: 'LED', title: 'Ask the ledger' });
   const page = await browser.newPage();
   await page.goto(gateway.base);
   const pane = page.locator('.orch-chat'), input = pane.locator('[data-pane-input]');

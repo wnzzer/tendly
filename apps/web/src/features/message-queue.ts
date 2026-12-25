@@ -55,12 +55,10 @@ const isQueued = (value: unknown): value is QueuedMessage =>
 function keptQueue(sessionId: string): QueuedMessage[] {
   const kept = readKept("queue", sessionId);
   if (!Array.isArray(kept)) return [];
-  return kept
-    .filter(isQueued)
-    .map(({ retried: _, held, ...item }): QueuedMessage => ({
-      ...item,
-      held: held?.why === "refused" ? held : { why: "reloaded" },
-    }));
+  return kept.filter(isQueued).map(({ retried: _, held, ...item }): QueuedMessage => ({
+    ...item,
+    held: held?.why === "refused" ? held : { why: "reloaded" },
+  }));
 }
 
 export const messageQueue = {
