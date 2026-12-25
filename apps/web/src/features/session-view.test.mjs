@@ -1,28 +1,19 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "vite";
-import vue from "@vitejs/plugin-vue";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
-import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
+import { openApp } from "../compiled-app.mjs";
 import { styleOf } from "../source-text.mjs";
 
-let server, SessionPane, model, i18n, capabilities;
+let app, SessionPane, model, i18n, capabilities;
 before(async () => {
-  server = await createServer({
-    configFile: false,
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    plugins: [vue()],
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-    optimizeDeps: { noDiscovery: true },
-  });
-  SessionPane = (await server.ssrLoadModule("/src/features/SessionPane.vue")).default;
-  model = await server.ssrLoadModule("/src/features/session-view.ts");
-  i18n = await server.ssrLoadModule("/src/i18n/index.ts");
+  app = await openApp();
+  SessionPane = (await app.load("features/SessionPane.vue")).default;
+  model = await app.load("features/session-view.ts");
+  i18n = await app.load("i18n/index.ts");
   i18n.useI18n().setLocale("en");
-  capabilities = await server.ssrLoadModule("/src/features/backend-capabilities.ts");
+  capabilities = await app.load("features/backend-capabilities.ts");
   capabilities.setBackendCapabilities({
     ok: true,
     api_version: 2,
@@ -31,7 +22,7 @@ before(async () => {
   model.resetSessionViewsForTests();
 });
 after(async () => {
-  await server?.close();
+  await app?.close();
 });
 
 const fixture = (changes = {}) => ({

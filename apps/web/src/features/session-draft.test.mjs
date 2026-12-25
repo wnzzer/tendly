@@ -3,25 +3,17 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
-import vue from "@vitejs/plugin-vue";
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { openApp } from "../compiled-app.mjs";
 
-let server, WorkspacePane;
+let app, WorkspacePane;
 before(async () => {
-  server = await createServer({
-    configFile: false,
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    plugins: [vue()],
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-    optimizeDeps: { noDiscovery: true },
-  });
-  WorkspacePane = (await server.ssrLoadModule("/src/features/WorkspacePane.vue")).default;
+  app = await openApp();
+  WorkspacePane = (await app.load("features/WorkspacePane.vue")).default;
 });
 after(async () => {
-  await server?.close();
+  await app?.close();
 });
 
 const workspace = { id: "w1", name: "tendly", root_path: "/srv/tendly" };

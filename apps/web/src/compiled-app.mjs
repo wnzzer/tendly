@@ -23,10 +23,15 @@ export const SHARED = "TENDLY_TEST_COMPILED_APP";
 const ENTRIES = [
   "App.vue",
   "components/Canvas.vue",
+  "features/ChatSessionPane.vue",
   "features/CreateSessionDialog.vue",
+  "features/OrchestratorPane.vue",
+  "features/SessionPane.vue",
   "features/SidebarSessionRow.vue",
+  "features/WorkspacePane.vue",
   "features/backend-capabilities.ts",
   "features/session-connection.ts",
+  "features/session-view.ts",
   "features/toasts.ts",
   "i18n/index.ts",
 ];
