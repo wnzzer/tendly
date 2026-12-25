@@ -7,6 +7,7 @@ use axum::{
 };
 use tendly_persistence::Store;
 use tendly_runtime::RuntimeManager;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tower::ServiceExt;
 
