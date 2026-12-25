@@ -1174,6 +1174,9 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 .machine-activity.waiting {
   background: var(--warn);
 }
+.machine-activity.failed {
+  background: var(--danger);
+}
 /* Laid out by its own width: beside the section list it can be as narrow as on a phone. */
 .machine-add {
   container: machine-add / inline-size;

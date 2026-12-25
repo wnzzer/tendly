@@ -355,6 +355,89 @@ test('an answer from before a save beside it does not bring the old text back', 
   assert.deepEqual(browser.errors, []);
 });
 
+/** Real keys, at the end of the text. */
+async function type(page, pane, text) {
+  await editor(pane, 'same.txt').click();
+  await page.keyboard.press('ControlOrMeta+End');
+  await page.keyboard.type(text);
+}
+const marks = async (left, right) => [await left.locator('.dirty-indicator').count(), await right.locator('.dirty-indicator').count()];
+
+test('typed after a save beside a reload still on its way: kept, marked and asked about', async () => {
+  const { root, page, left, right, reload, discard } = await twoPanes();
+  const held = await holdRead(page, 'same.txt');
+  await reload.click(); await held.ready;
+  await type(page, right, 'one');
+  await page.keyboard.press('ControlOrMeta+s');
+  await gone(dot(page, 'same.txt'), 'the save');
+  assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), 'before\none');
+  await page.keyboard.type(' two');
+  await dot(page, 'same.txt').waitFor();
+  await held.release();
+  await editor(left, 'same.txt').waitFor();
+  await page.waitForTimeout(500);
+  assert.deepEqual([await value(left), await value(right)], ['before\none two', 'before\none two']);
+  assert.deepEqual(await marks(left, right), [1, 1]);
+  assert.equal(await dot(page, 'same.txt').count(), 1);
+  await discard.waitFor();
+  // The draft is as good as any: it saves over what was saved before it.
+  await editor(right, 'same.txt').press('ControlOrMeta+s');
+  await gone(dot(page, 'same.txt'), 'the second save');
+  assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), 'before\none two');
+  assert.deepEqual(await marks(left, right), [0, 0]);
+  await gone(discard, 'the question, with nothing left to give up');
+  assert.deepEqual(browser.errors, []);
+});
+
+test('typed after the file changed on the host beside a reload still on its way: kept, marked and asked about', async () => {
+  const { root, page, left, right, reload, discard } = await twoPanes();
+  const held = await holdRead(page, 'same.txt');
+  await reload.click(); await held.ready;
+  await writeFile(join(root, 'same.txt'), 'theirs\n');
+  await until(async () => await value(right) === 'theirs\n', 8000, 'the right to follow the host');
+  await type(page, right, 'mine');
+  await held.release();
+  await editor(left, 'same.txt').waitFor();
+  await page.waitForTimeout(500);
+  assert.deepEqual([await value(left), await value(right)], ['theirs\nmine', 'theirs\nmine']);
+  assert.deepEqual(await marks(left, right), [1, 1]);
+  await discard.waitFor();
+  assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), 'theirs\n');
+  await discard.click();
+  await until(async () => await editor(left, 'same.txt').count() && await value(left) === 'theirs\n' && await value(right) === 'theirs\n', 5000, 'the host version in both');
+  assert.deepEqual(await marks(left, right), [0, 0]);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('a draft given up is gone at once, though a tab was shown again or left before the file came', async () => {
+  const { page, left, right, reload, discard } = await twoPanes();
+  await type(page, right, 'give up');
+  let held = await holdRead(page, 'same.txt');
+  await reload.click(); await discard.click(); await held.ready;
+  // The right steps away and back, and looks at the file for itself meanwhile.
+  await tab(right, 'other.txt').click(); await editor(right, 'other.txt').waitFor();
+  const looked = page.waitForResponse(response => response.url().includes('path=same.txt'));
+  await tab(right, 'same.txt').click();
+  await (await looked).finished();
+  await held.release();
+  await editor(left, 'same.txt').waitFor();
+  await until(async () => await value(left) === 'before\n' && await value(right) === 'before\n', 5000, 'the draft to be gone from both');
+  assert.deepEqual(await marks(left, right), [0, 0]);
+  assert.equal(await dot(page, 'same.txt').count(), 0);
+  assert.equal(await discard.count(), 0, 'not asked about again');
+
+  // Given up on the right, which is then left before the answer.
+  await type(page, right, 'this too');
+  held = await holdRead(page, 'same.txt');
+  await right.getByRole('button', { name: '重新加载宿主机文件' }).click();
+  await right.getByRole('button', { name: '丢弃草稿并重新加载' }).click(); await held.ready;
+  await tab(right, 'other.txt').click(); await editor(right, 'other.txt').waitFor();
+  await held.release();
+  await until(async () => await value(left) === 'before\n', 5000, 'the draft to be gone');
+  await gone(dot(page, 'same.txt'), 'the mark to go');
+  assert.deepEqual(browser.errors, []);
+});
+
 test('text an input method is still composing counts as typed', async () => {
   const { page, right, reload, discard } = await twoPanes();
   const held = await holdRead(page, 'same.txt');

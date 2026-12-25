@@ -12,6 +12,7 @@ import {
   reachedAt,
   readyToPair,
   remoteState,
+  REMOTE_STATE_LABELS,
   sidebarMachine,
   splitInvite,
   ticketFromHash,
@@ -186,6 +187,8 @@ test("a session there is waiting, working, idle or stopped, whether it is a chat
   assert.equal(remoteState(session("a", { provider: "terminal" })), "stopped");
   assert.equal(remoteState(session("a", { status: "waiting" })), "waiting");
   assert.equal(remoteState(session("a")), "stopped");
+  assert.equal(remoteState(session("a", { status: "failed" })), "failed", "as for the sessions here");
+  assert.equal(zhCN[REMOTE_STATE_LABELS.failed], "失败");
 });
 
 test("the sidebar shows what needs you first, a few at a time, and the search narrows it", () => {

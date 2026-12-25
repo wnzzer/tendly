@@ -5,7 +5,9 @@
 // stay apart as two machines' would; each says where the other reaches it.
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openBrowser, seed, startGateway, until } from './harness.mjs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createSession, openBrowser, seed, startGateway, until } from './harness.mjs';
 
 let here, there, mine, theirs, remote;
 before(async () => {
@@ -440,5 +442,25 @@ test('checking one machine again is not lost to a change of another, and a close
   sessions();
   await page.waitForTimeout(400);
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  await page.close();
+});
+
+test('a session that failed on the other machine says so, as one here does', async () => {
+  const failed = await createSession(theirs.api, remote.workspace.id, { provider: 'codex', title: 'broken there', interaction_mode: 'structured' });
+  await theirs.api(`/sessions/${failed.id}`, { title: 'broken there' }, 'PATCH');
+  const db = new DatabaseSync(join(there.home, 'state', 'tendly.db'));
+  db.exec('PRAGMA busy_timeout = 5000');
+  db.prepare("UPDATE sessions SET status = 'failed', error = 'Native chat failed to initialize' WHERE id = ?").run(failed.id);
+  db.close();
+  const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+  await mine.api('/peers', { address: link, grant: 'view' });
+  const page = await machinesPage(mine, here);
+  await row(page, 'box-there').getByRole('button', { name: '会话' }).click();
+  const line = page.locator('.machine-workspace li', { hasText: 'broken there' });
+  await line.waitFor();
+  assert.match(await line.locator('small').innerText(), /^失败 · /);
+  assert.equal(await line.locator('.machine-activity.failed').count(), 1);
+  const { peers: [{ id }] } = await mine.api('/peers');
+  await mine.api(`/peers/${id}`, undefined, 'DELETE');
   await page.close();
 });

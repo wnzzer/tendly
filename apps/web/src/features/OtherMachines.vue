@@ -340,6 +340,9 @@ function open(machine: MachineSessions, row: MachineRow) {
 .other-machine-state.waiting {
   background: var(--warn);
 }
+.other-machine-state.failed {
+  background: var(--danger);
+}
 .other-machine-note {
   padding: 5px 8px;
   font-size: var(--text-xs);

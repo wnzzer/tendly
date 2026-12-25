@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from "vue";
 import { CHORDS, formatChord, matches } from "./shortcuts";
 import type { TextFile } from "@tendly/protocol";
 import { ApiError, assetUrl, errorMessage, json, request } from "./api";
 import InlineError from "./InlineError.vue";
 import { explainError, type Explained } from "./explain-error";
 import { placeKey, placeUrl } from "./checkout-place";
-import { fileDraft, hasTyping, heardSave, sendRead, type FileDraft } from "./file-drafts";
+import { fileDraft, openDraft, typedIn, type DraftPane, type FileDraft, type PaneState } from "./file-drafts";
 import {
   caretBand,
   EDITOR_TOP,
@@ -41,13 +41,14 @@ const { t } = useI18n();
 const props = defineProps<{ workspaceId: string; checkout?: string | null; path?: string; workspaceName?: string }>();
 const place = computed(() => placeKey(props.workspaceId, props.checkout));
 const emit = defineEmits<{ saved: []; browse: [] }>();
-const loading = ref(false),
-  saving = ref(false),
-  error = ref(""),
-  success = ref("");
-const conflict = ref(false),
-  confirmReload = ref(false),
+const error = ref(""),
+  success = ref(""),
   mediaFailed = ref(false);
+/** The file as this pane shows it: reading, saving, asking (file-drafts.ts). */
+const resting = (): PaneState => ({ loading: false, saving: false, confirming: false });
+const state = shallowRef<PaneState>(reactive(resting()));
+/** The shared draft as this pane works on it; nothing while there is no text file. */
+let shown: DraftPane | undefined;
 /** The host said this "text" file is not text: shown as a download instead. */
 const binary = ref(false);
 const draft = computed(() => fileDraft(place.value, props.path ?? ""));
@@ -537,152 +538,83 @@ watch(
 
 /** Why the last save did not go through; the draft stays as it was. */
 const saveProblem = ref<Explained>();
-let revision = 0;
-const CHANGED =
-  "This file changed on the host. Your draft is kept. Copy your draft, or reload the host version before saving.";
-/**
- * Read the file into the draft. What was typed up to now may be given up for
- * it (`reload` has asked); what is typed while it is on its way, here or in
- * another pane, may not, and is asked about anew.
- */
-async function read(asked = draft.value.loaded, edits = draft.value.edits) {
-  if (!props.path || kind.value !== "text") return;
-  const requestId = ++revision,
-    target = draft.value,
-    current = sendRead(target);
-  loading.value = true;
-  error.value = "";
-  saveProblem.value = undefined;
-  success.value = "";
-  confirmReload.value = false;
-  try {
-    const file = await request<TextFile>(placeUrl(place.value, `/file?path=${encodeURIComponent(props.path)}`));
-    if (requestId !== revision) return;
-    // Older than what the draft has. When it says something else, the host is asked again.
-    if (!current()) {
-      if (file.version !== target.version) return void read(asked, edits);
-      return;
-    }
-    if (hasTyping(target) && (!asked || target.edits !== edits || target.composing)) {
-      conflict.value = file.version !== target.version;
-      if (conflict.value) error.value = CHANGED;
-      else confirmReload.value = asked;
-      return;
-    }
-    Object.assign(target, { content: file.content, original: file.content, version: file.version, loaded: true });
-    conflict.value = false;
-  } catch (cause) {
-    if (requestId !== revision) return;
-    if (cause instanceof ApiError && cause.status === 415) binary.value = true;
-    else error.value = errorMessage(cause);
-  } finally {
-    if (requestId === revision) loading.value = false;
-  }
+const WARNINGS = {
+  changed:
+    "This file changed on the host. Your draft is kept. Copy your draft, or reload the host version before saving.",
+  gone: "This file is no longer on the host: it was deleted or renamed. Your draft is kept; copy it if you need it.",
+};
+/** The server refuses to save over a file that is gone as a conflict; it is not one. Its 404 to a save is about the workspace. */
+function refusal(cause: unknown, doing: "read" | "save") {
+  if (!(cause instanceof ApiError)) return undefined;
+  if (cause.status === 404 && doing === "read") return "gone";
+  if (cause.status !== 409) return undefined;
+  return /no longer exists/.test(cause.message) ? "gone" : "changed";
 }
-const FILE_GONE =
-  "This file is no longer on the host: it was deleted or renamed. Your draft is kept; copy it if you need it.";
-/** The server refuses to save over a file that is gone as a conflict; it is not one. */
-const fileGone = (cause: unknown) =>
-  cause instanceof ApiError && cause.status === 409 && /no longer exists/.test(cause.message);
-async function save() {
-  if (!props.path || !dirty.value || saving.value) return;
+/** What was said about the last read or save. */
+function clearWords() {
+  error.value = "";
+  success.value = "";
+  saveProblem.value = undefined;
+}
+/**
+ * Shows the draft of this place and path. What was asked for before goes on
+ * reaching the draft it was asked for, but no longer this pane.
+ */
+function openText() {
   const target = draft.value,
-    sentContent = target.content;
-  const own = revision,
-    at = place.value,
-    path = props.path,
-    sentVersion = target.version;
-  let reloaded = false;
-  saving.value = true;
-  error.value = "";
-  saveProblem.value = undefined;
-  success.value = "";
-  try {
-    const file = await request<TextFile>(
-      placeUrl(at, `/file?path=${encodeURIComponent(path)}`),
-      json("PUT", { content: sentContent, expected_version: sentVersion }),
-    );
-    heardSave(target);
-    // Given up and read again in another pane meanwhile: it is no longer the text this saved.
-    reloaded = target.version !== sentVersion;
-    if (!reloaded) {
-      target.original = sentContent;
-      target.version = file.version;
-    }
-    if (own === revision) {
-      conflict.value = false;
-      success.value = "Saved to host";
-      emit("saved");
-    }
-  } catch (cause) {
-    if (own === revision) {
-      conflict.value = cause instanceof ApiError && cause.status === 409;
-      if (conflict.value) error.value = fileGone(cause) ? FILE_GONE : CHANGED;
-      else saveProblem.value = explainError(t("save {name}", { name: fileName.value }), cause);
-    }
-  } finally {
-    if (own === revision) saving.value = false;
-  }
-  if (reloaded && own === revision) void hostChanged();
+    url = placeUrl(place.value, `/file?path=${encodeURIComponent(props.path!)}`);
+  state.value = reactive(resting());
+  shown = openDraft(
+    target,
+    {
+      read: () => request<TextFile>(url),
+      save: (content, version) => request<TextFile>(url, json("PUT", { content, expected_version: version })),
+      refusal,
+    },
+    {
+      state: state.value,
+      started: clearWords,
+      taken() {
+        error.value = "";
+        saveProblem.value = undefined;
+        void keepPlace();
+      },
+      saved() {
+        success.value = "Saved to host";
+        emit("saved");
+      },
+      failed(cause, doing) {
+        if (doing === "save") saveProblem.value = explainError(t("save {name}", { name: fileName.value }), cause);
+        else if (cause instanceof ApiError && cause.status === 415) binary.value = true;
+        else error.value = errorMessage(cause);
+      },
+    },
+  );
 }
+/** The host's text is about to replace the one on screen: stay where you were reading. */
+async function keepPlace() {
+  const input = editor.value;
+  if (!input) return;
+  const { selectionStart, selectionEnd, scrollTop, scrollLeft } = input;
+  await nextTick();
+  input.setSelectionRange(selectionStart, selectionEnd);
+  input.scrollTop = scrollTop;
+  input.scrollLeft = scrollLeft;
+  syncScroll({ target: input } as unknown as Event);
+}
+const save = () => shown?.save();
 function typed() {
-  draft.value.edits = (draft.value.edits ?? 0) + 1;
+  typedIn(draft.value);
   success.value = "";
 }
-function reload() {
-  if (dirty.value) confirmReload.value = true;
-  else void read();
-}
-/**
- * The host changed this file. An untouched copy follows it where you were
- * reading; a draft is never overwritten, only warned about before it is saved
- * over the new version.
- */
-async function hostChanged() {
-  if (!props.path || !draft.value.loaded || saving.value || loading.value) return;
-  const own = revision,
-    target = draft.value,
-    current = sendRead(target);
-  try {
-    const file = await request<TextFile>(placeUrl(place.value, `/file?path=${encodeURIComponent(props.path)}`));
-    if (own !== revision || saving.value) return;
-    const newest = current();
-    if (file.version === target.version) return;
-    if (!newest) return void hostChanged();
-    if (hasTyping(target)) {
-      conflict.value = true;
-      error.value = CHANGED;
-      return;
-    }
-    const input = editor.value,
-      at = input && {
-        start: input.selectionStart,
-        end: input.selectionEnd,
-        top: input.scrollTop,
-        left: input.scrollLeft,
-      };
-    Object.assign(target, { content: file.content, original: file.content, version: file.version });
-    if (!input || !at) return;
-    await nextTick();
-    input.setSelectionRange(at.start, at.end);
-    input.scrollTop = at.top;
-    input.scrollLeft = at.left;
-    syncScroll({ target: input } as unknown as Event);
-  } catch (cause) {
-    // Deleted or renamed on the host: said now, not as a conflict at the next save.
-    if (own === revision && cause instanceof ApiError && cause.status === 404) {
-      conflict.value = true;
-      error.value = FILE_GONE;
-    }
-    /* Otherwise unreadable: an explicit reload says why. */
-  }
-}
+/** Counts the files this pane has shown, for what is asked about media. */
+let revision = 0;
 // A pane is unmounted while another tab or pane is in front of it, and the
 // cached draft outlives it, so a file shown again re-checks the host below:
 // changes made while it was away were announced to nobody.
 const stopWatching = onFilesChanged((changed, paths) => {
   if (changed !== place.value || !props.path || !touchesFile(paths, props.path)) return;
-  if (kind.value === "text") void hostChanged();
+  if (kind.value === "text") void shown?.check();
   else if (paths) reloadMedia();
   else void reloadMediaIfChanged();
 });
@@ -716,18 +648,14 @@ watch(
     revision++;
     setComposing(false);
     restored = false;
-    saving.value = false;
-    error.value = "";
-    saveProblem.value = undefined;
-    success.value = "";
+    shown?.close();
+    shown = undefined;
+    clearWords();
     mediaFailed.value = false;
     binary.value = false;
-    loading.value = false;
-    conflict.value = false;
-    confirmReload.value = false;
-    if (!draft.value.loaded) void read();
-    else if (kind.value === "text") void hostChanged();
-    else mediaVersion.value++;
+    state.value = reactive(resting());
+    if (props.path && kind.value === "text") openText();
+    else if (draft.value.loaded) mediaVersion.value++;
     if (kind.value !== "text") void stampMedia();
   },
   { immediate: true, flush: "sync" },
@@ -739,6 +667,7 @@ watch([numbersTrack, bandTrack], followScroll, { flush: "post" });
 onBeforeUnmount(() => {
   keepView();
   setComposing(false);
+  shown?.close();
   revision++;
   document.removeEventListener("selectionchange", trackCaret);
   cancelAnimationFrame(rowsFrame);
@@ -794,30 +723,32 @@ onBeforeUnmount(() => {
           ><button
             class="icon-button"
             :aria-label="t('Reload file from host')"
-            :disabled="loading || saving"
-            @click="reload"
+            :disabled="state.loading || state.saving"
+            @click="shown?.reload()"
           >
             <Icon name="refresh" :size="15" /></button
           ><button
             class="small-button primary"
             :title="formatChord(CHORDS.save)"
-            :disabled="!dirty || saving || loading"
+            :disabled="!dirty || state.saving || state.loading"
             @click="save"
           >
-            <Icon name="save" :size="13" />{{ t(saving ? "Saving…" : dirty ? "Save" : "Saved") }}
+            <Icon name="save" :size="13" />{{ t(state.saving ? "Saving…" : dirty ? "Save" : "Saved") }}
           </button></template
         >
       </div>
     </div>
-    <div v-if="error" class="inline-error" role="alert">{{ conflict ? t(error) : error }}</div>
+    <div v-if="error || state.warning" class="inline-error" role="alert">
+      {{ error || t(WARNINGS[state.warning!]) }}
+    </div>
     <InlineError v-else-if="saveProblem" :error="saveProblem" dismissible @dismiss="saveProblem = undefined" />
     <div v-if="success" class="inline-success" role="status">{{ t(success) }}</div>
-    <div v-if="confirmReload" class="confirmation-bar">
+    <div v-if="state.confirming" class="confirmation-bar">
       {{ t("Reloading discards this unsaved draft.")
-      }}<button class="small-button danger" @click="read()">{{ t("Discard draft & reload") }}</button
-      ><button class="small-button" @click="confirmReload = false">{{ t("Keep draft") }}</button>
+      }}<button class="small-button danger" @click="shown?.discard()">{{ t("Discard draft & reload") }}</button
+      ><button class="small-button" @click="state.confirming = false">{{ t("Keep draft") }}</button>
     </div>
-    <div v-if="loading" class="pane-empty">
+    <div v-if="state.loading" class="pane-empty">
       <p>{{ t("Reading file from host…") }}</p>
     </div>
     <div v-else-if="showPage" class="html-page">
