@@ -1799,7 +1799,7 @@ function stopFollowing() {
   if (list) list.scrollState = null;
 }
 function timelineWheel(event: WheelEvent) {
-  // A pinch zooms and a sideways wheel scrolls a wide block: neither moves the view.
+  // A pinch does nothing and a sideways wheel scrolls a wide block: neither moves the view.
   if (event.deltaY && !event.ctrlKey) byPerson(event.deltaY < 0 ? "up" : "down");
 }
 let touchY: number | undefined;
@@ -1808,7 +1808,9 @@ function timelineTouchStart(event: TouchEvent) {
   touchY = event.touches[0]?.clientY;
 }
 function timelineTouchMove(event: TouchEvent) {
-  const y = event.touches[0]?.clientY;
+  // Two fingers are a pinch, which does nothing; the one left down after it starts afresh.
+  const y = event.touches.length === 1 ? event.touches[0]!.clientY : undefined;
+  if (y === undefined || touchY === undefined) touchY = y;
   if (y === undefined || touchY === undefined || Math.abs(y - touchY) <= 4) return;
   byPerson(y > touchY ? "up" : "down");
   touchY = y;

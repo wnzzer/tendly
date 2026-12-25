@@ -111,76 +111,29 @@ export function setChatFont(value: ChatFont) {
 export function setTextScale(value: TextScale) {
   textScale.value = value;
 }
-/** One step larger or smaller, stopping at either end: what a pinch does on a phone. */
-export function stepTextScale(by: 1 | -1) {
-  const next = TEXT_SCALES[TEXT_SCALES.indexOf(textScale.value) + by];
-  if (next) textScale.value = next;
-}
 
 /**
- * How far two fingers must spread, or close, before a pinch counts: well past
- * what a hand resting on the screen or a two-finger scroll moves them.
- */
-const PINCH_STEP = 1.4;
-
-/** Whether a pinch has spread far enough for a step up, closed far enough for one down, or neither. */
-export function pinchStep(startSpread: number, spread: number, step = PINCH_STEP): 1 | -1 | 0 {
-  if (startSpread <= 0) return 0;
-  const ratio = spread / startSpread;
-  return ratio >= step ? 1 : ratio <= 1 / step ? -1 : 0;
-}
-
-/**
- * On a touch screen the page itself does not zoom; text size does instead.
+ * No gesture zooms the page: not a pinch on a trackpad or a touch screen, nor
+ * Ctrl with the wheel. A zoomed page fights a layout built to fit the window,
+ * and is easily left somewhere it does not come back from. The browser's own
+ * keys (Cmd/Ctrl with +, - and 0) are left alone, and Text size in Settings
+ * makes the type larger.
  *
- * A zoomed page fights a layout built to fit the screen: a focused input
- * zoomed it in uninvited, and a pinch left it somewhere it would not come
- * back from. The viewport's maximum-scale stops the first; Safari ignores it
- * for a pinch, so its gesture is refused here, and a double tap is declined
- * by touch-action in the stylesheet. A deliberate pinch still means larger or
- * smaller: it moves the text size one step, terminal included, and the layout
- * reflows to it. One step a pinch, so it never runs away; lift and pinch
- * again for the next. Text size in Settings sets it outright.
+ * Chrome and Firefox send a trackpad's pinch as a wheel with Ctrl held, which
+ * only a listener that is not passive can refuse. It looks at one flag, and
+ * leaves every other wheel to scroll as it would. Safari sends gesture events
+ * instead. On a touch screen `touch-action` in the stylesheet declines the
+ * pinch and the double tap, and the second finger is refused here for what
+ * does not go by it. Over an iframe the events go to its own page, not here.
  */
 export function holdPageScale() {
-  if (typeof document === "undefined" || !matchMedia("(pointer: coarse)").matches) return;
-  for (const name of ["gesturestart", "gesturechange"])
-    document.addEventListener(name, event => event.preventDefault(), { passive: false });
-  const spreadOf = (touches: TouchList) =>
-    Math.hypot(touches[0]!.clientX - touches[1]!.clientX, touches[0]!.clientY - touches[1]!.clientY);
-  // The spread the pinch began at; 0 once it has stepped, or with other than two fingers down.
-  let start = 0;
-  document.addEventListener(
-    "touchstart",
-    event => {
-      start = event.touches.length === 2 ? spreadOf(event.touches) : 0;
-    },
-    { passive: true },
-  );
-  document.addEventListener(
-    "touchmove",
-    event => {
-      if (event.touches.length !== 2) return;
-      if (event.cancelable) event.preventDefault();
-      const step = pinchStep(start, spreadOf(event.touches));
-      if (!step) return;
-      stepTextScale(step);
-      start = 0;
-    },
-    { passive: false },
-  );
-  document.addEventListener(
-    "touchend",
-    event => {
-      if (event.touches.length !== 2) start = 0;
-    },
-    { passive: true },
-  );
-  document.addEventListener(
-    "touchcancel",
-    () => {
-      start = 0;
-    },
-    { passive: true },
-  );
+  if (typeof document === "undefined") return;
+  const refuse = (event: Event) => {
+    if (event.cancelable) event.preventDefault();
+  };
+  // Seen first: whatever the pointer is over may keep the event to itself.
+  const early = { passive: false, capture: true } as const;
+  for (const name of ["gesturestart", "gesturechange", "gestureend"]) document.addEventListener(name, refuse, early);
+  document.addEventListener("wheel", event => event.ctrlKey && refuse(event), early);
+  document.addEventListener("touchmove", event => event.touches.length > 1 && refuse(event), early);
 }

@@ -2466,11 +2466,9 @@ svg {
 .drawer-host > .icon-button {
   flex: none;
 }
-/* A double tap selects a word or presses a button twice; it does not zoom. */
-@media (pointer: coarse) {
-  html {
-    touch-action: manipulation;
-  }
+/* Fingers scroll; neither a pinch nor a double tap zooms the page (holdPageScale). */
+html {
+  touch-action: pan-x pan-y;
 }
 .switcher-list {
   display: flex;

@@ -138,6 +138,12 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 | 列表新增一项 | `useFreshKeys` 加 `.reveal`，只动新增的那一项 |
 | 列表删除一项 | `LeavingRows` 加 `v-leaving`：正在删除的那一行原地淡出并收拢，约 180ms，下面的跟着合上 |
 
+### 页面缩放
+
+手势不缩放页面（`appearance.ts` 的 `holdPageScale`）：触控板捏合、Ctrl+滚轮、Safari 的 gesture 事件、触屏双指捏合和双击都不起作用，也不改文字大小。放大缩小只用浏览器自己的 Cmd/Ctrl 加号、减号、0，或设置里的「文字大小」。
+
+`wheel` 监听必须是非 passive 才拦得住，所以只看 `ctrlKey` 一个标志，普通滚动不处理。指针在 iframe 上时（HTML 预览、PDF 预览），事件属于里面的页面，这里拦不到。
+
 ### 处理中、被禁用、没答复
 
 超级 agent 页上每个动作只管它自己的对象（`features/ledger-actions.ts`）：
