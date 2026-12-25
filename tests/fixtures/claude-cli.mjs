@@ -38,6 +38,9 @@ function begin(text){
   // where it fills in its own 1M window.
   const resolved=text.startsWith('gateway-usage')?'gpt-6.2-sol':process.argv.includes('resumed-fable-session')?'claude-fable-5-2':'claude-sonnet-5-fixture';
   send({type:'system',subtype:'init',session_id:session,model:resolved,slash_commands:['review','compact']});
+  // `FIXTURE_WORKS_ON` is a pattern of messages this client sets to work on,
+  // staying in the turn as it does for `hold`, rather than answering at once.
+  if(process.env.FIXTURE_WORKS_ON&&new RegExp(process.env.FIXTURE_WORKS_ON).test(text))mode=text='hold';
   switch(text){
     case 'hold':holding=true;send({type:'tool_progress',tool_use_id:'hold-'+turn,tool_name:'Fixture wait'});return;
     case 'tools':

@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
+import { endpointFor, openBrowser, setLayout, startGateway, until } from './harness.mjs';
 
 let gateway, browser;
 before(async () => { gateway = await startGateway(); browser = await openBrowser(gateway); });
@@ -24,6 +24,7 @@ test('an isolated task is prepared, reviewed and merged back from the page', asy
   await writeFile(join(gateway.workspace, '.env'), 'TOKEN=local\n');
   const workspace = await browser.api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
   await browser.api(`/workspaces/${workspace.id}`, { worktree_setup: { copy: ['.env'], command: 'echo "$TENDLY_BRANCH" > prepared.txt' } }, 'PATCH');
+  const endpoint = await endpointFor(browser.api, 'codex');
   await setLayout(browser.api, { type: 'pane', id: 'blank', kind: 'agent_chat', title: 'Agent session' });
 
   const page = await browser.newPage();
@@ -35,6 +36,8 @@ test('an isolated task is prepared, reviewed and merged back from the page', asy
   await dialog.waitFor();
   await dialog.locator('.session-kinds label', { hasText: 'Codex' }).click();
   await dialog.locator('input[maxlength="120"]').fill('Fix the login page');
+  // There is no default endpoint: the first session of a client waits for a choice.
+  await dialog.locator('.endpoint-picker label', { hasText: endpoint.name }).click();
   await dialog.locator('.session-place-options label', { hasText: '隔离任务' }).click();
   // The form names the branch before it exists, from the base it will start at, and says how it is prepared.
   await dialog.getByText('tendly/fix-the-login-page').first().waitFor();

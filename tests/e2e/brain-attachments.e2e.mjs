@@ -34,7 +34,7 @@ test('super agent attaches clipboard and mobile images and sends both native pay
       await browser.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: gateway.base });
       await page.goto(gateway.base);
       const pane = page.locator('.orch-chat');
-      const input = pane.locator('textarea[data-pane-input]');
+      const input = pane.locator('[data-pane-input]');
       await input.click();
       const attach = pane.locator('.chat-attach');
       assert.equal(await attach.isVisible(), true);

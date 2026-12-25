@@ -12,6 +12,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openBrowser, paneFor, row, seed, setLayout, startGateway, until } from './harness.mjs';
 
+/** TENDLY_E2E_SHOTS=dir keeps a picture of Chinese and emoji in a terminal. */
+const SHOTS = process.env.TENDLY_E2E_SHOTS;
 let gateway, browser, shellDir;
 before(async () => {
   shellDir = await mkdtemp(join(tmpdir(), 'tendly-e2e-shell-'));
@@ -19,7 +21,8 @@ before(async () => {
   await writeFile(shell, '#!/bin/sh\nPS1="$ " BASH_SILENCE_DEPRECATION_WARNING=1 exec /bin/bash --norc --noprofile "$@"\n');
   await chmod(shell, 0o755);
   process.env.TENDLY_SHELL = shell;
-  gateway = await startGateway();
+  // No locale either, as a server started by launchd has none: a terminal still has to take Chinese.
+  gateway = await startGateway({ env: () => ({ LANG: undefined, LC_ALL: undefined, LC_CTYPE: undefined }) });
   browser = await openBrowser(gateway, { width: 2400, height: 1000 });
 });
 afterEach(() => browser.reset());
@@ -348,7 +351,9 @@ test('two pages on one canvas: the later save asks, and each answer keeps the ot
   assert.equal(await status(second), '布局：保存冲突');
   await second.getByRole('button', { name: '加载服务端布局' }).click();
   await until(async () => await second.locator('.dock-pane').count() === 3, 5000, 'the server layout loaded');
-  await second.getByRole('button', { name: '恢复本地布局' }).click();
+  // The layout it had is kept, and offered by the palette rather than a bar over the canvas.
+  await prefix(second, ':');
+  await second.locator('.palette [role="option"]').filter({ hasText: '恢复本地布局' }).click();
   await savedAs({ row: 0.5, first: 'two', second: 'one' }, 'the swapped layout restored and saved');
   await prefix(first, 'L');
   await first.locator('.confirmation-bar[role="alert"]').waitFor();
@@ -384,6 +389,20 @@ test('a terminal takes Chinese and emoji, and is told its size when the pane gro
   await run(page, 'one', 'echo 你好世界-$((6*7)) 🦊', '你好世界-42 🦊');
   await page.keyboard.insertText('echo 中文输入-ok'); await page.keyboard.press('Enter');
   await until(async () => (await screen(page, 'one')).includes('中文输入-ok'), 5000, 'text inserted as an IME does');
+  // Each takes two columns on the screen as well: rows of as many columns end at the same place.
+  await run(page, 'one', "printf '%s|\\n' 你好世界 中文🦊🦊 12345678", '12345678|');
+  const ends = await host(page, 'one').evaluate(element => ['你好世界|', '中文🦊🦊|', '12345678|'].map(text => {
+    const row = [...element.querySelectorAll('.term-row')].findLast(item => item.textContent.trimEnd() === text);
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    for (let node; (node = walker.nextNode());) {
+      const at = node.data.indexOf('|');
+      if (at < 0) continue;
+      const range = document.createRange(); range.setStart(node, at); range.setEnd(node, at + 1);
+      return range.getBoundingClientRect().left - row.getBoundingClientRect().left;
+    }
+  }));
+  assert.ok(Math.max(...ends) - Math.min(...ends) < 1, `the bars line up (${ends.join(', ')})`);
+  if (SHOTS) await pane(page, 'one').screenshot({ path: join(SHOTS, 'terminal-chinese-emoji.png') });
   const half = Number((await sttySize(page, 'one')).split(' ')[1]);
   await prefix(page, 'z');
   await ready(page, 'one'); await settle(page);

@@ -20,12 +20,17 @@ test('a reload of the endpoints page opens the first endpoint, but never over a 
   await endpoint('端点甲'); await endpoint('端点乙');
   const [first] = await browser.api('/endpoint-profiles');
   const page = await browser.newPage();
-  // Held back, so the page is always up before the endpoints are.
-  let release = Promise.withResolvers();
-  await page.route('**/api/endpoint-profiles', async route => { await release.promise; await route.continue().catch(() => {}); });
+  // Held back, so the page is always up before the endpoints are; `none` answers as if there were none yet.
+  let release = Promise.withResolvers(), none = false;
+  await page.route('**/api/endpoint-profiles', async route => {
+    if (none) return route.fulfill({ json: [] });
+    await release.promise; await route.continue().catch(() => {});
+  });
   const title = page.locator('.profile-hero h3'), name = page.locator('.profile-form input[maxlength="120"]').first();
   await page.goto(gateway.base + '/settings/endpoints');
-  await title.filter({ hasText: '创建配置' }).waitFor();
+  // Until they are here their place is held, rather than showing a blank form that is then replaced.
+  await page.locator('.profile-details .skeleton').first().waitFor();
+  assert.equal(await title.count(), 0, 'no form before the endpoints are known');
   release.resolve();
   await title.filter({ hasText: first.name }).waitFor();
   assert.equal(await page.locator('.profile-card.selected strong').innerText(), first.name);
@@ -33,11 +38,16 @@ test('a reload of the endpoints page opens the first endpoint, but never over a 
   await page.locator('.profiles-list > .secondary-button').click();
   await title.filter({ hasText: '创建配置' }).waitFor();
 
-  release = Promise.withResolvers();
+  // With no endpoint yet the blank form is what opens. One that turns up later, made in
+  // another window, is found by the poll (every half minute) and leaves the draft alone.
+  none = true;
+  await page.clock.install();
   await page.reload();
   await name.fill('写到一半');
   await page.locator('.profile-hero').click();
-  release.resolve();
+  assert.equal(await page.locator('.profile-card').count(), 0);
+  none = false;
+  await page.clock.fastForward(40_000);
   await page.locator('.profile-card').first().waitFor();
   assert.equal(await name.inputValue(), '写到一半');
   assert.equal(await title.innerText(), '创建配置');
