@@ -154,6 +154,8 @@ pub struct Security {
     /// The port that was bound, so a request naming this machine by its own
     /// address can be recognised without listing the interfaces it has.
     port: u16,
+    /// The address that was bound.
+    bound: std::net::IpAddr,
 }
 impl Security {
     /// Sessions that outlive this process: the cookie is derived from a stored
@@ -191,6 +193,23 @@ impl Security {
     /// This server as a process on the same machine reaches it.
     pub fn local_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+    /// Whether anything but this machine can connect here at all.
+    pub fn listens_beyond_loopback(&self) -> bool {
+        !self.bound.is_loopback()
+    }
+    /// This server at `own`, one of this machine's LAN addresses, if it
+    /// listens there.
+    pub fn lan_url(&self, own: std::net::IpAddr) -> Option<String> {
+        let own = own.to_canonical();
+        let heard = if self.bound.is_unspecified() {
+            // The IPv6 wildcard takes IPv4 as well, the other way round not.
+            own.is_ipv4() || self.bound.is_ipv6()
+        } else {
+            self.bound.to_canonical() == own
+        };
+        (heard && crate::peer_route::is_lan(own))
+            .then(|| format!("http://{}/", SocketAddr::new(own, self.port)))
     }
     pub fn new(
         address: SocketAddr,
@@ -242,6 +261,7 @@ impl Security {
             origins,
             hosts,
             port: address.port(),
+            bound: address.ip(),
         })
     }
 
@@ -385,9 +405,12 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
         return error(StatusCode::FORBIDDEN, "Cross-site requests are blocked");
     }
     if path.starts_with("/api/") {
-        // Pairing is authenticated by the invite code it carries (peers.rs).
-        let public =
-            path == "/api/health" || path == "/api/auth" || path == "/api/peer/pair" || preview;
+        // Pairing is authenticated by the invite code it carries (peers.rs),
+        // and a channel by the handshake that opens it (peer_route.rs).
+        let public = matches!(
+            path,
+            "/api/health" | "/api/auth" | "/api/peer/pair" | crate::peer_route::CHANNEL
+        ) || preview;
         // A session's agent token opens the agent tools and nothing else; the
         // rest of the API still takes the deployment's own credentials.
         let agent_path = path.starts_with("/api/agent/");
@@ -423,6 +446,7 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
             .is_some_and(|v| v == "websocket")
             && headers.get(header::ORIGIN).is_none()
             && !proxied
+            && path != crate::peer_route::CHANNEL
             && state.security.required(via_tailnet)
             && headers.get(header::AUTHORIZATION).is_none()
         {
@@ -541,6 +565,7 @@ impl Security {
             origins: [format!("http://{address}"), "http://127.0.0.1:5173".into()].into(),
             hosts: [address.to_string(), "127.0.0.1:5173".into()].into(),
             port: address.port(),
+            bound: address.ip(),
         }
     }
 }

@@ -17,7 +17,10 @@ export const GRANT_NOTES: Record<Grant, string> = {
 export interface Peer {
   id: string;
   name: string;
+  /** The address it is reached at just now, or the one it is known by while it is not. */
   url: string | null;
+  /** What that address is; only while it answers, and not from an older server. */
+  via?: "lan" | "tailnet" | "other" | null;
   /** What it may do here. */
   grant: Grant;
   /** What it lets this machine do there, as it last said. */
@@ -77,6 +80,9 @@ export const invitePeer = (grant: Grant) => request<Invite>("/peers/invite", jso
  */
 export const requestPairing = (pairing: { address: string; code?: string; grant: Grant; asked?: Grant }) =>
   request<Peer>("/peers", json("POST", { ...pairing, origin: origin() }));
+/** Whether the machine at `address` could reach this one back, were it paired with. */
+export const reachesBack = (address: string) =>
+  request<{ back: boolean }>("/peers/back", json("POST", { address, origin: origin() }));
 export const regrantPeer = (id: string, grant: Grant) =>
   request<Peer>(`/peers/${encodeURIComponent(id)}`, json("PUT", { grant }));
 export const removePeer = (id: string) => request<void>(`/peers/${encodeURIComponent(id)}`, json("DELETE"));
@@ -178,6 +184,19 @@ export const TICKET_FRAGMENT = "tendly-ticket";
 export function ticketFromHash(hash: string): string | null {
   const value = new URLSearchParams(hash.replace(/^#/, "")).get(TICKET_FRAGMENT);
   return value?.trim() || null;
+}
+/** How a machine is reached, as a key to translate and the host to put in it. */
+export function reachedAt(peer: Pick<Peer, "url" | "via">): { key: string; host: string } | null {
+  if (!peer.url) return null;
+  let url: URL;
+  try {
+    url = new URL(peer.url);
+  } catch {
+    return { key: "{host}", host: peer.url };
+  }
+  if (peer.via === "lan") return { key: "LAN {host}", host: url.hostname };
+  if (peer.via === "tailnet") return { key: "Tailscale {host}", host: url.hostname };
+  return { key: "{host}", host: url.host };
 }
 /** Whether a pasted text is an invite link, its code inside, before asking the server. */
 export function looksLikeInvite(text: string): boolean {

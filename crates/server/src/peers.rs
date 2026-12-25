@@ -16,6 +16,10 @@
 //! says which account the call comes from. Being that account is proof
 //! enough, so both grants are decided in one place, on the machine adding.
 //!
+//! Two machines on one network use their addresses there, and any other they
+//! have when that does not answer: `peer_route` finds which, and makes sure
+//! that it is the paired machine that answers before anything is sent.
+//!
 //! What a machine may do here, from least to most:
 //!
 //! - `view`: see the workspaces and sessions here (titles and status only);
@@ -34,6 +38,7 @@ use crate::{
     ApiError, AppState, Result,
     agent::{Caller, text},
     agent_sessions, db,
+    peer_route::{self, Route, Told, Walk},
 };
 use axum::{
     Extension, Json, Router,
@@ -44,6 +49,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -67,7 +73,7 @@ const GLANCE: Duration = Duration::from_secs(4);
 const LONGEST_CALL: Duration = Duration::from_secs(150);
 /// The header `tailscale serve` puts the caller's Tailscale account in. It
 /// replaces any the caller sent, and only `serve` reaches the tailnet listener.
-const TAILSCALE_LOGIN: &str = "Tailscale-User-Login";
+pub(crate) const TAILSCALE_LOGIN: &str = "Tailscale-User-Login";
 /// The fragment an invite link carries its code in.
 pub const INVITE_FRAGMENT: &str = "tendly-pair";
 
@@ -83,7 +89,7 @@ pub enum Grant {
 /// A machine this one is paired with.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Peer {
-    id: Uuid,
+    pub(crate) id: Uuid,
     pub(crate) name: String,
     /// Where it is reached; `None` when it has no address this machine can
     /// reach, and then only it can call here.
@@ -91,12 +97,43 @@ pub(crate) struct Peer {
     /// The key this machine presents there.
     pub(crate) token: Option<String>,
     /// The SHA-256 of the key it presents here.
-    inbound: String,
+    pub(crate) inbound: String,
     /// What it may do here.
     grant: Grant,
     /// What it lets this machine do there, as it last said.
     granted: Option<Grant>,
     paired_at: String,
+    /// Its address on a network both are on, kept once it proved itself there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lan: Option<String>,
+    /// Another address it says it has: its tailnet one, when `url` is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) away: Option<String>,
+    /// The address the person there set for it, which goes before the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) set: Option<String>,
+    /// Whether it is a version that takes no channel (`peer_route`), as it
+    /// said itself; `None` while it has said nothing. Only one known to be
+    /// older is sent the key over plain HTTP; one that took a channel once is
+    /// never taken for older again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) old: Option<bool>,
+}
+
+impl Peer {
+    /// Where it may be reached, best first.
+    pub(crate) fn addresses(&self) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        for url in [&self.set, &self.lan, &self.url, &self.away]
+            .into_iter()
+            .flatten()
+        {
+            if !all.contains(url) {
+                all.push(url.clone());
+            }
+        }
+        all
+    }
 }
 
 struct Invite {
@@ -136,6 +173,7 @@ struct Inner {
     invites: Mutex<Vec<Invite>>,
     failures: Mutex<u32>,
     tickets: Mutex<Vec<Ticket>>,
+    lines: peer_route::Lines,
     /// The app itself, which `peer_proxy` hands what it lets through to.
     app: std::sync::OnceLock<Router>,
 }
@@ -151,7 +189,7 @@ fn secret(prefix: &str) -> String {
     )
 }
 
-fn digest(token: &str) -> String {
+pub(crate) fn digest(token: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(token.as_bytes())
         .iter()
@@ -159,7 +197,7 @@ fn digest(token: &str) -> String {
         .collect()
 }
 
-fn equal(a: &str, b: &str) -> bool {
+pub(crate) fn equal(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |n, (x, y)| n | (x ^ y)) == 0
 }
 
@@ -203,7 +241,24 @@ impl Peers {
             .clone()
     }
 
-    fn list(&self) -> Vec<Peer> {
+    pub(crate) fn lines(&self) -> &peer_route::Lines {
+        &self.0.lines
+    }
+
+    /// Change what is known of one machine. A failure to write is logged: it
+    /// is learned again.
+    pub(crate) fn amend(&self, id: Uuid, amend: impl FnOnce(&mut Peer)) {
+        let saved = self.change(|peers| {
+            if let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) {
+                amend(peer);
+            }
+        });
+        if let Err(error) = saved {
+            tracing::warn!(%error, "could not keep how a paired machine is reached");
+        }
+    }
+
+    pub(crate) fn list(&self) -> Vec<Peer> {
         self.0.peers.lock().expect("peers").clone()
     }
 
@@ -232,7 +287,8 @@ impl Peers {
 
     /// The machine presenting this request's key, if any does.
     fn presenting(&self, headers: &HeaderMap) -> Option<Peer> {
-        let hash = digest(bearer(headers)?);
+        let presented = bearer(headers)?;
+        let hash = digest(presented);
         self.list()
             .into_iter()
             .find(|peer| equal(&peer.inbound, &hash))
@@ -381,6 +437,15 @@ impl Peers {
         });
     }
 
+    /// What to call the way it is reached.
+    fn via(&self, peer: &Peer, base: &str) -> &'static str {
+        // A name on the LAN is one all the same: it was met there.
+        match peer_route::kind(base) {
+            "other" if self.lines().met_at(peer.id, base) => "lan",
+            kind => kind,
+        }
+    }
+
     fn name_of(&self, id: Uuid) -> Option<String> {
         self.get(id).map(|peer| peer.name)
     }
@@ -416,28 +481,60 @@ fn reachable_elsewhere(url: &url::Url) -> bool {
     }
 }
 
-/// The address other machines reach this one at.
-fn own_url(state: &AppState, page: Option<&str>) -> Option<String> {
-    let configured = std::env::var("TENDLY_PUBLIC_URL").ok();
-    choose_url(configured.as_deref(), state.tailnet.published_url(), page)
+/// `TENDLY_PUBLIC_URL`, as it is set behind a reverse proxy or a LAN name:
+/// the person said so, and nothing here can check it.
+pub(crate) fn configured_url() -> Option<String> {
+    let url = std::env::var("TENDLY_PUBLIC_URL").ok()?;
+    configured(&url)
 }
 
-/// `TENDLY_PUBLIC_URL` when it is set, as it is behind a reverse proxy or a
-/// LAN name: the person said so, and nothing here can check it. Else the
-/// tailnet's, when it is published; else the page's own, when that is not this
-/// machine's loopback.
-fn choose_url(
-    configured: Option<&str>,
+fn configured(url: &str) -> Option<String> {
+    (!url.trim().is_empty())
+        .then(|| base_url(url).ok())
+        .flatten()
+        .map(|url| url.to_string())
+}
+
+/// The address this machine is reached at from anywhere it can be.
+pub(crate) fn own_url(state: &AppState) -> Option<String> {
+    configured_url().or_else(|| state.tailnet.published_url())
+}
+
+/// The address to give a machine being paired with, `near` being where it is
+/// when that is on a LAN. The tailnet's comes before the LAN's, which every
+/// version can use from anywhere; the LAN's is told apart (`peer_route`).
+fn url_for(state: &AppState, near: Option<IpAddr>, page: Option<&str>) -> Option<String> {
+    choose_url(
+        configured_url(),
+        state.tailnet.published_url(),
+        near.and_then(|to| peer_route::own_lan(state, to)),
+        page,
+    )
+}
+
+/// The address an invite link leads to: the LAN one the page is open at, when
+/// it is, as that is the network the person is on. Else as ever.
+fn invite_url(
+    configured: Option<String>,
     tailnet: Option<String>,
     page: Option<&str>,
 ) -> Option<String> {
-    if let Some(url) = configured
-        .filter(|url| !url.trim().is_empty())
-        .and_then(|url| base_url(url).ok())
-    {
-        return Some(url.to_string());
+    let lan = page.filter(|page| peer_route::lan_ip(page).is_some());
+    match lan {
+        Some(_) => choose_url(configured, None, None, page),
+        None => choose_url(configured, tailnet, None, page),
     }
-    if let Some(url) = tailnet {
+}
+
+/// What the person set, else the tailnet's when it is published, else the
+/// LAN's, else the page's own, when that is not this machine's loopback.
+fn choose_url(
+    configured: Option<String>,
+    tailnet: Option<String>,
+    lan: Option<String>,
+    page: Option<&str>,
+) -> Option<String> {
+    if let Some(url) = configured.or(tailnet).or(lan) {
         return Some(url);
     }
     let page = url::Url::parse(page?).ok()?;
@@ -446,7 +543,7 @@ fn choose_url(
 }
 
 /// An address as a base URL ending in `/`, or an error saying what is wrong.
-fn base_url(raw: &str) -> Result<url::Url> {
+pub(crate) fn base_url(raw: &str) -> Result<url::Url> {
     let mut url =
         url::Url::parse(raw.trim()).map_err(|_| ApiError::bad("That is not a link to Tendly"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
@@ -524,8 +621,9 @@ fn client() -> reqwest::Client {
 /// Why a call to another machine came to nothing.
 #[derive(Debug)]
 enum Failure {
-    /// It could not be reached, or did not answer in time.
-    Unreachable(String),
+    /// It could not be reached, or did not answer in time. `sent` when the
+    /// call may have arrived all the same.
+    Unreachable { why: String, sent: bool },
     /// It answered that it does not know this machine.
     Unknown,
     /// It answered with an error of its own.
@@ -535,9 +633,7 @@ enum Failure {
 impl Failure {
     fn into_api(self, name: &str) -> ApiError {
         match self {
-            Failure::Unreachable(why) => {
-                ApiError::conflict(format!("{name} cannot be reached: {why}"))
-            }
+            Failure::Unreachable { why, .. } => unreachable(name, &why),
             Failure::Unknown => ApiError::conflict(format!(
                 "{name} no longer recognises this machine. Remove it here and pair again."
             )),
@@ -553,40 +649,64 @@ impl Failure {
     }
 }
 
+fn unreachable(name: &str, why: &str) -> ApiError {
+    ApiError::conflict(format!("{name} cannot be reached: {why}"))
+}
+
 async fn send(
     base: &str,
-    token: Option<&str>,
     method: reqwest::Method,
     path: &str,
     body: Option<&Value>,
     limit: Duration,
 ) -> std::result::Result<Value, Failure> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let mut request = client()
-        .request(method, url)
-        .timeout(limit)
-        .header("X-Tendly-Client", "peer");
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
+    let request = client().request(method, url).timeout(limit);
+    answered(base, None, request, body).await
+}
+
+async fn answered(
+    base: &str,
+    channel: Option<peer_route::Channel>,
+    request: reqwest::RequestBuilder,
+    body: Option<&Value>,
+) -> std::result::Result<Value, Failure> {
+    let mut request = request
+        .header("X-Tendly-Client", "peer")
+        .header(peer_route::CHANNEL_HEADER, "1");
     if let Some(body) = body {
         request = request.json(body);
     }
-    let response = match request.send().await {
+    let sent = match channel {
+        None => request.send().await,
+        Some(channel) => {
+            let lost = |why: String| Failure::Unreachable { why, sent: true };
+            let request = request.build().map_err(|error| lost(error.to_string()))?;
+            Ok(channel.send(request).await.map_err(lost)?)
+        }
+    };
+    let response = match sent {
         Ok(response) => response,
-        Err(error) if error.is_timeout() => {
-            return Err(Failure::Unreachable("it did not answer in time".into()));
+        Err(error) => {
+            let sent = !error.is_connect();
+            let why = if error.is_timeout() {
+                "it did not answer in time".into()
+            } else if sent {
+                error.to_string()
+            } else {
+                not_connected(base).await
+            };
+            return Err(Failure::Unreachable { why, sent });
         }
-        Err(error) if error.is_connect() => {
-            return Err(Failure::Unreachable(not_connected(base).await));
-        }
-        Err(error) => return Err(Failure::Unreachable(error.to_string())),
     };
     let status = response.status();
     let text = response
         .text()
         .await
-        .map_err(|error| Failure::Unreachable(error.to_string()))?;
+        .map_err(|error| Failure::Unreachable {
+            why: error.to_string(),
+            sent: true,
+        })?;
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status == StatusCode::UNAUTHORIZED {
         return Err(Failure::Unknown);
@@ -607,7 +727,7 @@ async fn send(
 /// message, "nothing answered", which sent people to look at the other
 /// machine when the trouble was here: a tailnet name resolves only while
 /// Tailscale runs on the machine asking.
-async fn not_connected(base: &str) -> String {
+pub(crate) async fn not_connected(base: &str) -> String {
     let Some(host) = url::Url::parse(base)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
@@ -637,21 +757,78 @@ fn unreachable_reason(host: &str, resolves: bool) -> &'static str {
 
 /// Call a paired machine with the key it issued this one.
 async fn call(
+    state: &AppState,
     peer: &Peer,
     method: reqwest::Method,
     path: &str,
     body: Option<&Value>,
     limit: Duration,
 ) -> Result<Value> {
-    let (Some(url), Some(token)) = (&peer.url, &peer.token) else {
+    call_by(state, peer, method, path, body, limit)
+        .await
+        .map(|(answer, _)| answer)
+}
+
+/// [`call`], and the way it was reached. Where one address does not take the
+/// connection the next is tried; a call that may have arrived is sent again
+/// only if it asks and changes nothing.
+async fn call_by(
+    state: &AppState,
+    peer: &Peer,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+    limit: Duration,
+) -> Result<(Value, Route)> {
+    if peer.addresses().is_empty() || peer.token.is_none() {
         return Err(ApiError::conflict(format!(
             "{} has no address this machine can reach. It can reach this one; set up Remote access there to reach it from here.",
             peer.name
         )));
-    };
-    send(url, Some(token), method, path, body, limit)
-        .await
-        .map_err(|failure| failure.into_api(&peer.name))
+    }
+    let mut walk = Walk::new(state, peer);
+    while let Some(mut route) = walk.next().await {
+        let url = format!("{}{path}", route.base.trim_end_matches('/'));
+        let mut request = client()
+            .request(method.clone(), url)
+            .timeout(limit)
+            .bearer_auth(&route.secret);
+        // Read again: the handshake just made may have said where it is.
+        let told = state
+            .peers
+            .get(peer.id)
+            .map(|peer| peer_route::told(state, &peer));
+        match told {
+            Some(Told::At(lan)) => request = request.header(peer_route::LAN_HEADER, lan),
+            Some(Told::Never) => request = request.header(peer_route::LAN_HEADER, ""),
+            Some(Told::Unknown) | None => {}
+        }
+        let channel = route.channel.take();
+        let outcome =
+            tokio::time::timeout(limit, answered(&route.base, channel, request, body)).await;
+        let outcome = outcome.unwrap_or_else(|_| {
+            Err(Failure::Unreachable {
+                why: "it did not answer in time".into(),
+                sent: true,
+            })
+        });
+        match outcome {
+            Ok(answer) => {
+                if let Some(peer) = state.peers.get(peer.id) {
+                    peer_route::consider_answer(state, &peer, &route, &answer);
+                }
+                return Ok((answer, route));
+            }
+            Err(Failure::Unreachable { why, sent }) => {
+                walk.failed(&route.base, why);
+                if sent && method != reqwest::Method::GET {
+                    break;
+                }
+            }
+            Err(failure) => return Err(failure.into_api(&peer.name)),
+        }
+    }
+    Err(unreachable(&peer.name, &walk.why))
 }
 
 // ---- What the person sees and does, from this machine's own window.
@@ -660,7 +837,7 @@ fn view(peer: &Peer) -> Value {
     json!({
         "id": peer.id,
         "name": peer.name,
-        "url": peer.url,
+        "url": peer.url.as_ref().or(peer.lan.as_ref()),
         "grant": peer.grant,
         "granted": peer.granted,
         "paired_at": peer.paired_at,
@@ -670,13 +847,25 @@ fn view(peer: &Peer) -> Value {
 /// A paired machine, and how it answers just now.
 async fn glance(state: &AppState, peer: Peer) -> Value {
     let mut out = view(&peer);
-    if peer.url.is_none() || peer.token.is_none() {
+    if peer.addresses().is_empty() || peer.token.is_none() {
         out["online"] = json!(null);
         return out;
     }
-    match call(&peer, reqwest::Method::GET, "/api/peer/hello", None, GLANCE).await {
-        Ok(hello) => {
+    let hello = call_by(
+        state,
+        &peer,
+        reqwest::Method::GET,
+        "/api/peer/hello",
+        None,
+        GLANCE,
+    )
+    .await;
+    match hello {
+        Ok((hello, route)) => {
             out["online"] = json!(true);
+            // The way it is reached just now, which is what the page shows.
+            out["url"] = json!(route.base);
+            out["via"] = json!(state.peers.via(&peer, &route.base));
             out["version"] = hello["version"].clone();
             let granted = serde_json::from_value::<Grant>(hello["grant"].clone()).ok();
             let name = hello["name"].as_str().map(str::to_owned);
@@ -719,6 +908,29 @@ async fn list(State(state): State<AppState>) -> Json<Value> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BackInput {
+    address: String,
+    #[serde(default)]
+    origin: Option<String>,
+}
+
+/// Whether the machine at an address could reach this one back, were it
+/// paired with from here: for the page to say before that is done.
+async fn back(State(state): State<AppState>, Json(input): Json<BackInput>) -> Result<Json<Value>> {
+    let (url, _) = pairing_target(&input.address, None)?;
+    let near = peer_route::near(&url).await;
+    let own = url_for(&state, near, input.origin.as_deref());
+    Ok(Json(json!({ "back": leads_back(own.as_deref(), near) })))
+}
+
+/// Whether `own`, the address given to a machine, is one it can use: a LAN's
+/// is none to a machine that is not on one, as `near` says.
+fn leads_back(own: Option<&str>, near: Option<IpAddr>) -> bool {
+    own.is_some_and(|own| near.is_some() || peer_route::lan_ip(own).is_none())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InviteInput {
     grant: Grant,
     #[serde(default)]
@@ -729,7 +941,11 @@ async fn invite(
     State(state): State<AppState>,
     Json(input): Json<InviteInput>,
 ) -> Result<Json<Value>> {
-    let Some(url) = own_url(&state, input.origin.as_deref()) else {
+    let Some(url) = invite_url(
+        configured_url(),
+        state.tailnet.published_url(),
+        input.origin.as_deref(),
+    ) else {
         return Err(ApiError::conflict(
             "Other machines cannot reach this one yet. Turn on Remote access first, or open Tendly here at an address they can reach.",
         ));
@@ -766,26 +982,35 @@ struct AddInput {
 async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Result<Json<Value>> {
     let (url, code) = pairing_target(&input.address, input.code.as_deref())?;
     let base = url.to_string();
+    let near = peer_route::near(&url).await;
+    let own = url_for(&state, near, input.origin.as_deref());
+    let own_lan = near.and_then(|to| peer_route::own_lan(&state, to));
     // Pairing without an invite is the two-way kind: the other machine has to
     // be able to call back.
-    if code.is_none() && own_url(&state, input.origin.as_deref()).is_none() {
+    if code.is_none() && own.is_none() {
         return Err(ApiError::conflict(
             "The other machine could not reach this one back. Turn on Remote access here first.",
         ));
     }
-    if own_url(&state, input.origin.as_deref()).as_deref() == Some(base.as_str()) {
+    if [&own, &own_lan]
+        .into_iter()
+        .any(|own| own.as_deref() == Some(base.as_str()))
+    {
         return Err(ApiError::bad(if code.is_some() {
             "That invite is from this machine. Use it on the other one."
         } else {
             "That is this machine."
         }));
     }
-    if state
-        .peers
-        .list()
-        .iter()
-        .any(|peer| peer.url.as_deref() == Some(base.as_str()))
-    {
+    if state.peers.list().iter().any(|peer| {
+        // A LAN address it has since left may be another machine's by now.
+        [&peer.url, &peer.away, &peer.set]
+            .into_iter()
+            .flatten()
+            .any(|url| *url == base)
+            || peer.lan.as_deref() == Some(base.as_str())
+                && state.peers.lines().proved(peer.id, &base)
+    }) {
         return Err(ApiError::conflict(
             "That machine is paired already. Remove it first to pair again.",
         ));
@@ -793,7 +1018,7 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
     let key = secret("tdp_");
     let mut request = json!({
         "name": own_name(&state),
-        "url": own_url(&state, input.origin.as_deref()),
+        "url": own,
         "token": key,
         "grant": input.grant,
         "peer_api": PEER_API,
@@ -804,7 +1029,6 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
     }
     let answer = send(
         &base,
-        None,
         reqwest::Method::POST,
         "/api/peer/pair",
         Some(&request),
@@ -829,6 +1053,10 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
         grant: input.grant,
         granted: serde_json::from_value(answer["grant"].clone()).ok(),
         paired_at: chrono::Utc::now().to_rfc3339(),
+        lan: None,
+        away: None,
+        set: None,
+        old: Some(answer["channel"].as_u64().is_none()),
     };
     let saved = peer.clone();
     state
@@ -836,6 +1064,21 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
         .change(move |peers| peers.push(saved))
         .map_err(ApiError::internal)?;
     tracing::info!(peer = %peer.name, "paired with another machine");
+    // The first call has it prove itself at this address, from now on, and
+    // tells it this machine's own LAN address, which `pair` has no field for:
+    // an older version would refuse one it does not know.
+    if let Some(ip) = near {
+        state.peers.lines().met(peer.id, ip);
+    }
+    let _ = call(
+        &state,
+        &peer,
+        reqwest::Method::GET,
+        "/api/peer/hello",
+        None,
+        GLANCE,
+    )
+    .await;
     Ok(Json(view(&peer)))
 }
 
@@ -862,7 +1105,8 @@ async fn regrant(
         .ok_or_else(|| ApiError::missing("Machine"))?;
     // Only so the other side's window says it; what is allowed here is
     // decided here whether or not it hears of it.
-    let _ = call(
+    let told = call_by(
+        &state,
         &changed,
         reqwest::Method::POST,
         "/api/peer/granted",
@@ -870,7 +1114,18 @@ async fn regrant(
         GLANCE,
     )
     .await;
-    Ok(Json(view(&changed)))
+    // The address and what it is go together, or neither is said.
+    let mut out = view(&changed);
+    match told {
+        Ok((_, route)) => {
+            out["url"] = json!(route.base);
+            out["via"] = json!(state.peers.via(&changed, &route.base));
+        }
+        Err(_) => {
+            out.as_object_mut().map(|out| out.remove("url"));
+        }
+    }
+    Ok(Json(out))
 }
 
 async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<StatusCode> {
@@ -885,6 +1140,7 @@ async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<S
     // Its key here is gone already; telling it is a courtesy that lets its
     // window stop showing this machine.
     let _ = call(
+        &state,
         &removed,
         reqwest::Method::POST,
         "/api/peer/unpair",
@@ -892,6 +1148,7 @@ async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<S
         GLANCE,
     )
     .await;
+    state.peers.lines().forget(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -908,6 +1165,7 @@ async fn remote_sessions(
 ) -> Result<Json<Value>> {
     let peer = paired(&state, id)?;
     call(
+        &state,
         &peer,
         reqwest::Method::GET,
         "/api/peer/sessions",
@@ -922,6 +1180,7 @@ async fn remote_sessions(
 /// asked in parallel and given a few seconds; one that does not answer, or
 /// does not let this machine see, is listed with why.
 async fn all_sessions(State(state): State<AppState>) -> Json<Value> {
+    let state = &state;
     let looks = state.peers.list().into_iter().map(|peer| async move {
         let mut out = json!({
             "id": peer.id,
@@ -931,11 +1190,12 @@ async fn all_sessions(State(state): State<AppState>) -> Json<Value> {
             "workspaces": [],
             "sessions": [],
         });
-        if peer.url.is_none() {
+        if peer.addresses().is_empty() {
             out["problem"] = json!("No address this machine can reach");
             return out;
         }
         match call(
+            state,
             &peer,
             reqwest::Method::GET,
             "/api/peer/sessions",
@@ -974,10 +1234,12 @@ struct OpenInput {
 async fn open(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    via: Option<Extension<crate::security::ViaTailnet>>,
     Json(input): Json<OpenInput>,
 ) -> Result<Json<Value>> {
     let peer = paired(&state, id)?;
-    let answer = call(
+    let (answer, route) = call_by(
+        &state,
         &peer,
         reqwest::Method::POST,
         "/api/peer/ticket",
@@ -988,7 +1250,15 @@ async fn open(
     let ticket = answer["ticket"]
         .as_str()
         .ok_or_else(|| ApiError::conflict("That machine gave no sign-in ticket"))?;
-    let base = peer.url.as_deref().unwrap_or_default();
+    // The browser goes there itself. One that came here over the tailnet may
+    // be nowhere near the LAN this machine reaches it on.
+    let base = via
+        .filter(|_| peer.set.as_ref() != Some(&route.base))
+        .and_then(|_| {
+            let mut all = peer.addresses().into_iter();
+            all.find(|url| peer_route::kind(url) == "tailnet")
+        })
+        .unwrap_or(route.base);
     let page = input
         .session_id
         .map(|session| format!("session/{session}"))
@@ -1007,13 +1277,13 @@ async fn discover(State(state): State<AppState>) -> Result<Json<Value>> {
         .peers
         .list()
         .into_iter()
-        .filter_map(|peer| peer.url)
+        .flat_map(|peer| peer.addresses())
         .collect();
     let looks = machines.into_iter().filter(|machine| machine.online).map(|machine| {
         let paired = &paired;
         async move {
             let url = crate::tailscale::url(&machine.name);
-            let health = send(&url, None, reqwest::Method::GET, "/api/health", None, GLANCE).await;
+            let health = send(&url, reqwest::Method::GET, "/api/health", None, GLANCE).await;
             let tendly = health
                 .as_ref()
                 .ok()
@@ -1037,6 +1307,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/peers", get(list).post(add))
         .route("/api/peers/invite", post(invite))
+        .route("/api/peers/back", post(back))
         .route("/api/peers/discover", get(discover))
         .route("/api/peers/sessions", get(all_sessions))
         .route("/api/peers/{id}", put(regrant).delete(remove))
@@ -1044,6 +1315,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/peers/{id}/open", post(open))
         // What other machines call, with the key this machine issued them.
         .route("/api/peer/pair", post(pair))
+        .route(peer_route::CHANNEL, get(peer_route::channel))
         .route("/api/peer/hello", get(hello))
         .route("/api/peer/granted", post(granted))
         .route("/api/peer/unpair", post(unpair))
@@ -1156,6 +1428,10 @@ async fn pair(
         grant,
         granted: Some(input.grant),
         paired_at: chrono::Utc::now().to_rfc3339(),
+        lan: None,
+        away: None,
+        set: None,
+        old: Some(!headers.contains_key(peer_route::CHANNEL_HEADER)),
     };
     // A machine pairing again replaces the pairing it had: the other side
     // has forgotten it.
@@ -1178,17 +1454,22 @@ async fn pair(
         "grant": grant,
         "peer_api": PEER_API,
         "version": env!("CARGO_PKG_VERSION"),
+        // It takes channels: see `peer_route`.
+        "channel": 1,
     })))
 }
 
 async fn hello(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
     let peer = calling(&state, &headers)?;
-    Ok(Json(json!({
+    peer_route::consider_header(&state, &peer, &headers);
+    let mut answer = json!({
         "name": own_name(&state),
         "version": env!("CARGO_PKG_VERSION"),
         "peer_api": PEER_API,
         "grant": peer.grant,
-    })))
+    });
+    peer_route::introduce(&state, &peer, &mut answer);
+    Ok(Json(answer))
 }
 
 async fn granted(
@@ -1226,9 +1507,10 @@ async fn unpair(State(state): State<AppState>, headers: HeaderMap) -> Result<Sta
 async fn sessions(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
     let peer = calling(&state, &headers)?;
     allowed(&peer, Grant::View)?;
+    peer_route::consider_header(&state, &peer, &headers);
     let workspaces = db(&state, |store| store.list_workspaces()).await?;
     let sessions = db(&state, |store| store.list_sessions(None)).await?;
-    Ok(Json(json!({
+    let mut answer = json!({
         "name": own_name(&state),
         "grant": peer.grant,
         "workspaces": workspaces.iter().map(|w| json!({ "id": w.id, "name": w.name })).collect::<Vec<_>>(),
@@ -1242,7 +1524,9 @@ async fn sessions(State(state): State<AppState>, headers: HeaderMap) -> Result<J
                 view
             })
             .collect::<Vec<_>>(),
-    })))
+    });
+    peer_route::introduce(&state, &peer, &mut answer);
+    Ok(Json(answer))
 }
 
 async fn ticket(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
@@ -1434,18 +1718,17 @@ fn peer_named(state: &AppState, named: &str) -> Result<Peer> {
 /// The paired machine a name means: its id, its name, or its host name or
 /// the first label of it (`box` for `box.tail1.ts.net`), ignoring case.
 fn named_in<'a>(peers: &'a [Peer], named: &str) -> Option<&'a Peer> {
-    let host_of = |peer: &Peer| {
-        peer.url
-            .as_deref()
-            .and_then(|url| url::Url::parse(url).ok())
-            .and_then(|url| url.host_str().map(str::to_owned))
+    let hosts_of = |peer: &Peer| {
+        peer.addresses()
+            .into_iter()
+            .filter_map(|url| url::Url::parse(&url).ok()?.host_str().map(str::to_owned))
     };
     peers
         .iter()
         .find(|peer| peer.id.to_string() == named || peer.name.eq_ignore_ascii_case(named))
         .or_else(|| {
             peers.iter().find(|peer| {
-                host_of(peer).is_some_and(|host| {
+                hosts_of(peer).any(|host| {
                     host.eq_ignore_ascii_case(named)
                         || host
                             .split('.')
@@ -1507,6 +1790,7 @@ pub async fn forward(
         }
     }
     let answer = call(
+        state,
         &peer,
         reqwest::Method::POST,
         "/api/peer/call",
@@ -1688,6 +1972,10 @@ mod tests {
             grant: Grant::View,
             granted: None,
             paired_at: String::new(),
+            lan: None,
+            away: None,
+            set: None,
+            old: None,
         }
     }
 
@@ -1716,26 +2004,88 @@ mod tests {
     #[test]
     fn the_configured_address_wins_then_the_tailnet_then_a_reachable_page() {
         let tailnet = || Some("https://mac.tail1.ts.net/".to_owned());
+        let lan = || Some("http://192.168.0.5:28789/".to_owned());
         assert_eq!(
-            choose_url(Some("https://tendly.example.com/app?x#y"), tailnet(), None).as_deref(),
+            choose_url(
+                configured("https://tendly.example.com/app?x#y"),
+                tailnet(),
+                lan(),
+                None
+            )
+            .as_deref(),
             Some("https://tendly.example.com/"),
             "a base address, whatever was pasted"
         );
         assert_eq!(
-            choose_url(Some("  "), tailnet(), None).as_deref(),
+            choose_url(configured("  "), tailnet(), lan(), None).as_deref(),
             Some("https://mac.tail1.ts.net/")
         );
         assert_eq!(
             choose_url(
-                Some("not a url"),
+                configured("not a url"),
+                None,
                 None,
                 Some("http://192.168.0.5:28789/settings")
             )
             .as_deref(),
             Some("http://192.168.0.5:28789/")
         );
-        assert_eq!(choose_url(None, None, Some("http://127.0.0.1:28789")), None);
-        assert_eq!(choose_url(None, None, None), None);
+        assert_eq!(
+            choose_url(None, None, lan(), Some("http://localhost:28789")),
+            lan(),
+            "the page being localhost does not make the machine unreachable"
+        );
+        assert_eq!(
+            choose_url(None, None, None, Some("http://127.0.0.1:28789")),
+            None
+        );
+        assert_eq!(choose_url(None, None, None, None), None);
+    }
+
+    #[test]
+    fn a_lan_address_leads_back_only_from_a_lan() {
+        let near = Some("192.168.0.9".parse().unwrap());
+        let lan = Some("http://192.168.0.5:28789/");
+        assert!(leads_back(lan, near));
+        assert!(!leads_back(lan, None), "the target is not on this LAN");
+        assert!(leads_back(Some("https://mac.tail1.ts.net/"), None));
+        assert!(!leads_back(None, near) && !leads_back(None, None));
+    }
+
+    #[test]
+    fn an_address_set_there_goes_before_the_others() {
+        let mut peer = peer("box", Some("https://box.tail1.ts.net/"));
+        peer.lan = Some("http://192.168.0.9:1/".into());
+        peer.set = Some("https://box.example.com/".into());
+        assert_eq!(
+            peer.addresses(),
+            [
+                "https://box.example.com/",
+                "http://192.168.0.9:1/",
+                "https://box.tail1.ts.net/"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invite_leads_to_the_network_the_page_is_open_on() {
+        let tailnet = || Some("https://mac.tail1.ts.net/".to_owned());
+        let page = Some("http://192.168.0.5:28789");
+        assert_eq!(
+            invite_url(None, tailnet(), page).as_deref(),
+            Some("http://192.168.0.5:28789/")
+        );
+        assert_eq!(
+            invite_url(None, tailnet(), Some("https://mac.tail1.ts.net")),
+            tailnet()
+        );
+        assert_eq!(
+            invite_url(None, tailnet(), Some("http://localhost:28789")),
+            tailnet()
+        );
+        assert_eq!(invite_url(None, None, Some("http://localhost:28789")), None);
+        let set = || Some("https://tendly.example.com/".to_owned());
+        assert_eq!(invite_url(set(), tailnet(), page), set());
     }
 
     #[test]
@@ -1851,6 +2201,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_an_older_version_wrote_is_read() {
+        let old = json!([{
+            "id": Uuid::new_v4(), "name": "box", "url": "https://box.tail1.ts.net/",
+            "token": "theirs", "inbound": "00", "grant": "view", "granted": "spawn",
+            "paired_at": "2026-01-01T00:00:00Z",
+        }]);
+        let read: Vec<Peer> = serde_json::from_value(old).unwrap();
+        assert_eq!(read[0].addresses(), ["https://box.tail1.ts.net/"]);
+        assert_eq!(read[0].old, None, "not known, so not assumed");
+    }
+
+    #[test]
     fn keys_are_kept_owner_only_and_recognised_by_their_hash_alone() {
         let dir = std::env::temp_dir().join(format!("tendly-peers-{}", Uuid::new_v4()));
         let peers = Peers::new(&dir);
@@ -1864,6 +2226,10 @@ mod tests {
             grant: Grant::View,
             granted: None,
             paired_at: String::new(),
+            lan: None,
+            away: None,
+            set: None,
+            old: None,
         };
         peers.change(|all| all.push(peer)).unwrap();
         let saved = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();

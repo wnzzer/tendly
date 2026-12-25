@@ -3317,6 +3317,11 @@ export const zhCN: Readonly<Record<string, string>> = {
     "与其他运行 Tendly 的电脑配对，在这里查看、打开它们的会话，并让 Agent 在它们上面开展工作。中间没有任何服务：每台机器管理自己的会话，并自行决定其他机器在它上面能做什么。",
   "Paired machines": "已配对的机器",
   "No address this machine can reach": "没有本机可以访问的地址",
+  "{host}": "{host}",
+  "LAN {host}": "内网 {host}",
+  "Tailscale {host}": "Tailscale {host}",
+  "The other machine has no address to reach this one at, so this pairing will go one way: only from here to there. For both ways, turn on Remote access here, or start Tendly with --lan on a shared network.":
+    "对方没有可以访问本机的地址，这次配对会是单向的：只能从本机访问对方。想要双向，请在本机开启远程访问；两台机器在同一内网时，也可以用 --lan 启动 Tendly。",
   Reachable: "可访问",
   Unreachable: "无法访问",
   "Calls here only": "仅能单向访问本机",

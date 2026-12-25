@@ -60,6 +60,7 @@ mod orchestrator;
 mod packages;
 mod paths;
 mod peer_proxy;
+mod peer_route;
 mod peers;
 mod pi_chat;
 mod preferences;
@@ -465,7 +466,8 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // The peer address lets a few routes answer only this machine (`launch-plan`).
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        // And the app itself serves what comes through a channel (`peer_route`).
+        peer_route::listening(app),
     )
     .with_graceful_shutdown(async move {
         #[cfg(unix)]
