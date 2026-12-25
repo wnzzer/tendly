@@ -388,6 +388,21 @@ impl Store {
         }
     }
 
+    /// `message_status`, for a message `session` has to do with: it sent it, it
+    /// is (or was) who it is for, or it is the super agent's chat the person
+    /// wrote it in. To any other session there is no such message.
+    pub fn message_status_in(&self, session: SessionId, reference: &Ref) -> Result<Option<Value>> {
+        let concerned = {
+            let connection = self.connection.lock().expect("sqlite lock");
+            concerns(&connection, session, reference)?
+        };
+        if concerned {
+            self.message_status(reference)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn message_status(&self, reference: &Ref) -> Result<Option<Value>> {
         self.connection.lock().expect("sqlite lock").query_row(
             "SELECT m.delivery,m.session_id,m.status_reason,o.replaces
@@ -405,6 +420,71 @@ impl Store {
             },
         ).optional()
     }
+}
+
+fn concerns(connection: &Connection, session: SessionId, reference: &Ref) -> Result<bool> {
+    let me = Ref::uuid(RefKind::Session, session);
+    let row = connection
+        .query_row(
+            "SELECT requested_session_id,session_id FROM routed_messages WHERE ref=?1",
+            [reference.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (Some((requested, delivered)), Some(event)) = (row, event_for(connection, reference)?)
+    else {
+        return Ok(false);
+    };
+    let RefEnvelope {
+        target_ref: target,
+        source_ref: source,
+        ..
+    } = event.refs;
+    let id = session.to_string();
+    if source == me
+        || target == me
+        || requested.as_ref() == Some(&id)
+        || delivered.as_ref() == Some(&id)
+    {
+        return Ok(true);
+    }
+    // For a ticket, held until it has a worker or its worker can take it.
+    if target.kind == RefKind::Ticket
+        && connection
+            .prepare(
+                "SELECT 1 FROM orchestration_worker_sessions WHERE session_id=?1 AND ticket_id=?2",
+            )?
+            .exists(params![id, target.id])?
+    {
+        return Ok(true);
+    }
+    // A requirement stands for its super agent. What the person writes there to
+    // a ticket names no session: the chat is the one that has the ticket, or
+    // had it before it was handed on.
+    let written_there =
+        target.kind == RefKind::Ticket && source == Ref::person() && requested.is_none();
+    if target.kind != RefKind::Requirement && !written_there {
+        return Ok(false);
+    }
+    let Some(brain) = orchestration_refs::origin(connection, &target, RefKind::Session)? else {
+        return Ok(false);
+    };
+    connection
+        .prepare(
+            "WITH RECURSIVE later(ref, depth) AS (
+                 SELECT ?1, 0
+                 UNION ALL
+                 SELECT o.superseded_by, later.depth+1
+                 FROM later JOIN orchestration_objects o ON o.ref=later.ref
+                 WHERE o.superseded_by IS NOT NULL AND later.depth<64
+             ) SELECT 1 FROM later WHERE ref=?2",
+        )?
+        .exists(params![me.to_string(), brain.to_string()])
 }
 
 fn stage_name(value: &impl serde::Serialize) -> String {

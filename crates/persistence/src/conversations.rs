@@ -1246,26 +1246,28 @@ impl Store {
         message_id: &str,
         content: &str,
     ) -> Result<Option<bool>> {
-        let hash:Option<String>=self.connection.lock().expect("sqlite lock").query_row("SELECT content_hash FROM conversation_submissions WHERE session_id=?1 AND message_id=?2",params![id.to_string(),message_id],|r|r.get(0)).optional()?;
-        Ok(hash.map(|hash| hash == content_hash(content)))
+        let conn = self.connection.lock().expect("sqlite lock");
+        let receipts = receipts(&conn, id, message_id)?;
+        Ok(known_as(&receipts, content))
     }
 
     /// Whether the session has a message under this ID, whatever its text.
     pub fn chat_submitted(&self, id: SessionId, message_id: &str) -> Result<bool> {
-        self.connection
-            .lock()
-            .expect("sqlite lock")
-            .prepare("SELECT 1 FROM conversation_submissions WHERE session_id=?1 AND message_id=?2 AND content_hash<>''")?
-            .exists(params![id.to_string(), message_id])
+        let conn = self.connection.lock().expect("sqlite lock");
+        let receipts = receipts(&conn, id, message_id)?;
+        Ok(receipts.iter().any(|hash| !hash.is_empty()))
     }
 
     /// Give up an ID the session has no message under: no text has an empty
     /// hash, so a request that comes with it later is refused as a conflict.
     pub fn void_chat_submission(&self, id: SessionId, message_id: &str) -> Result<()> {
-        self.connection.lock().expect("sqlite lock").execute(
-            "INSERT OR IGNORE INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,'')",
-            params![id.to_string(), message_id],
-        )?;
+        let conn = self.connection.lock().expect("sqlite lock");
+        if receipts(&conn, id, message_id)?.is_empty() {
+            conn.execute(
+                "INSERT INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,'')",
+                params![id.to_string(), receipt_key(message_id)],
+            )?;
+        }
         Ok(())
     }
 
@@ -1323,16 +1325,14 @@ impl Store {
     ) -> Result<MessageSubmission> {
         let mut conn = self.connection.lock().expect("sqlite lock");
         let tx = conn.transaction()?;
-        let hash = content_hash(content);
-        let previous:Option<String>=tx.query_row("SELECT content_hash FROM conversation_submissions WHERE session_id=?1 AND message_id=?2",params![id.to_string(),message_id],|r|r.get(0)).optional()?;
-        if let Some(previous) = previous {
-            return Ok(if previous == hash {
+        if let Some(same) = known_as(&receipts(&tx, id, message_id)?, content) {
+            return Ok(if same {
                 MessageSubmission::Duplicate
             } else {
                 MessageSubmission::Conflict
             });
         }
-        tx.execute("INSERT INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,?3)",params![id.to_string(),message_id,hash])?;
+        tx.execute("INSERT INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,?3)",params![id.to_string(),receipt_key(message_id),content_hash(content)])?;
         let mut message = json!({
             "type":"message","id":message_id,"role":"user","text":content,"delta":false,
             "recorded_at": Utc::now(),
@@ -1396,6 +1396,35 @@ impl Store {
         tx.commit()?;
         Ok(MessageSubmission::New(event))
     }
+}
+
+/// What a message's receipt is kept under: a UUID is the same message however
+/// the request spelled it.
+fn receipt_key(message_id: &str) -> String {
+    Uuid::parse_str(message_id).map_or_else(|_| message_id.to_owned(), |id| id.to_string())
+}
+
+/// The content hashes a session has under a message ID. Usually one; a row
+/// from before `receipt_key` has its request's own spelling, and is found by
+/// what is left of it without the punctuation. That reads the session's keys
+/// from the primary key's index, and no other table.
+fn receipts(conn: &Connection, id: SessionId, message_id: &str) -> Result<Vec<String>> {
+    let bare = Uuid::parse_str(message_id).map(|id| id.simple().to_string());
+    conn.prepare_cached(
+        "SELECT content_hash FROM conversation_submissions WHERE session_id=?1 AND (message_id=?2 \
+         OR replace(replace(replace(replace(lower(message_id),'urn:uuid:',''),'{',''),'}',''),'-','')=?3)",
+    )?
+    .query_map(
+        params![id.to_string(), receipt_key(message_id), bare.ok()],
+        |row| row.get(0),
+    )?
+    .collect()
+}
+
+/// Whether the message those receipts are of has this text; nothing without any.
+fn known_as(receipts: &[String], content: &str) -> Option<bool> {
+    let hash = content_hash(content);
+    (!receipts.is_empty()).then(|| receipts.contains(&hash))
 }
 
 pub(super) fn append(
@@ -2365,6 +2394,106 @@ mod tests {
         assert_eq!(
             store.chat_submission(id, "receipt", prompt).unwrap(),
             Some(true)
+        );
+    }
+
+    /// A UUID is one message however it is written, whichever comes first: the
+    /// message or its being given up. Rows from before that rule keep the
+    /// spelling their request had, and are found all the same.
+    #[test]
+    fn a_message_id_is_the_same_in_every_spelling() {
+        let store = Store::open(":memory:").unwrap();
+        let spellings = |id: Uuid| {
+            [
+                id.to_string(),
+                id.to_string().to_uppercase(),
+                id.simple().to_string(),
+                id.simple().to_string().to_uppercase(),
+                id.braced().to_string(),
+                id.urn().to_string(),
+            ]
+        };
+        for written in 0..6 {
+            let id = chat(&store);
+            let [sent, given_up, old] = std::array::from_fn(|_| spellings(Uuid::new_v4()));
+            assert!(matches!(
+                store.submit_chat_message(id, &sent[written], "one").unwrap(),
+                MessageSubmission::New(event) if event["id"] == sent[written].as_str()
+            ));
+            store.void_chat_submission(id, &given_up[written]).unwrap();
+            // As an older version stored it.
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,?3)",
+                    params![id.to_string(), old[written], content_hash("one")],
+                )
+                .unwrap();
+            for asked in 0..6 {
+                let at = format!("{} asked as {}", sent[written], sent[asked]);
+                for known in [&sent[asked], &old[asked]] {
+                    assert!(store.chat_submitted(id, known).unwrap(), "{at}");
+                    assert_eq!(
+                        store.chat_submission(id, known, "one").unwrap(),
+                        Some(true),
+                        "{at}"
+                    );
+                    assert_eq!(
+                        store.chat_submission(id, known, "two").unwrap(),
+                        Some(false),
+                        "{at}"
+                    );
+                    // Given up after it arrived: it stays arrived.
+                    store.void_chat_submission(id, known).unwrap();
+                    assert!(matches!(
+                        store.submit_chat_message(id, known, "one").unwrap(),
+                        MessageSubmission::Duplicate
+                    ));
+                }
+                assert!(!store.chat_submitted(id, &given_up[asked]).unwrap(), "{at}");
+                assert!(matches!(
+                    store
+                        .submit_chat_message_as(id, &given_up[asked], "one", true)
+                        .unwrap(),
+                    MessageSubmission::Conflict
+                ));
+            }
+            let events = store.conversation(id).unwrap().events;
+            assert_eq!(events.len(), 1, "{events:?}");
+        }
+    }
+
+    /// An older version could give an ID up in one spelling and then take the
+    /// message in another: it did arrive.
+    #[test]
+    fn a_message_taken_after_its_id_was_given_up_in_another_spelling_has_arrived() {
+        let store = Store::open(":memory:").unwrap();
+        let (id, message) = (chat(&store), Uuid::new_v4());
+        for (spelling, hash) in [
+            (message.to_string(), String::new()),
+            (message.to_string().to_uppercase(), content_hash("one")),
+        ] {
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO conversation_submissions(session_id,message_id,content_hash) VALUES (?1,?2,?3)",
+                    params![id.to_string(), spelling, hash],
+                )
+                .unwrap();
+        }
+        let message = message.to_string();
+        assert!(store.chat_submitted(id, &message).unwrap());
+        assert_eq!(
+            store.chat_submission(id, &message, "one").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store.chat_submission(id, &message, "two").unwrap(),
+            Some(false)
         );
     }
 

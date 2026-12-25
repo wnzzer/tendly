@@ -45,6 +45,8 @@ export function routed(path: string): string {
   const machine = remote.get(path.match(OWNED)?.[1] ?? "");
   return machine ? `/machines/${encodeURIComponent(machine)}${path}` : path;
 }
+/** Whether a session is on a paired machine, whose Tendly may be of another version than this page. */
+export const onAnotherMachine = (sessionId: string) => remote.has(sessionId);
 /** The same, for an address a socket, image or upload uses directly. */
 export const routedUrl = (url: string) => (url.startsWith("/api/") ? `/api${routed(url.slice(4))}` : url);
 /** A path that names no session, sent to the machine a session is on. */

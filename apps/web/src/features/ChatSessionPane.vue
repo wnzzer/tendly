@@ -20,6 +20,7 @@ import {
   errorMessage,
   inCheckout,
   json,
+  onAnotherMachine,
   onMachineOf,
   providerLabel,
   request,
@@ -206,6 +207,7 @@ import { suggestionKey } from "./chat-keyboard";
 import {
   MOVED_ON,
   after,
+  cannotBeAsked,
   deliveryUncertain,
   forgetFailed,
   forgetSent,
@@ -2496,8 +2498,29 @@ async function checkThen(
     showToast(t("This message was sent already, so it is not put back."));
     void load();
   } catch (cause) {
-    const reason = cause instanceof ApiConnectionError ? "The server cannot be reached" : errorMessage(cause);
-    step(target, messageId, "unchecked", { reason });
+    uncheckedFor(target, messageId, cause);
+  } finally {
+    checking.value = "";
+  }
+}
+function uncheckedFor(target: ChatDraft, messageId: string, cause: unknown) {
+  const reason = cause instanceof ApiConnectionError ? "The server cannot be reached" : errorMessage(cause);
+  step(target, messageId, "unchecked", { reason });
+}
+/**
+ * Whether the other machine holds a steer to its configuration while a turn
+ * runs, as one that can be asked after a message does. An older one would put
+ * a retry into whatever endpoint runs by then. Not certain is no.
+ */
+async function machineTakesRetry(id: string, target: ChatDraft, messageId: string): Promise<boolean> {
+  checking.value = messageId;
+  try {
+    parseFound(await request<unknown>(`${sessionPath(id)}/conversation/message/${messageId}`));
+    return true;
+  } catch (cause) {
+    if (cannotBeAsked(cause)) step(target, messageId, "outdated");
+    else uncheckedFor(target, messageId, cause);
+    return false;
   } finally {
     checking.value = "";
   }
@@ -2827,10 +2850,20 @@ const canResumeWorker = computed(
 );
 /** The same request again, by hand and under its own id: the server knows it if it has it, and answers so. */
 async function retryDelivery(id: string) {
-  if (!canRetryDelivery.value) return;
-  const target = draft.value;
+  const target = draft.value,
+    session = props.session.id;
   const steered = target.pending?.id !== id && wordsOf(target, id);
-  if (checking.value || stageOf(target, id) !== "unknown" || (steered && steering.value)) return;
+  const ready = () =>
+    canRetryDelivery.value &&
+    !checking.value &&
+    stageOf(target, id) === "unknown" &&
+    !(steered && steering.value) &&
+    mounted.value &&
+    props.session.id === session;
+  if (!ready()) return;
+  if ((steered || target.pending?.steer) && onAnotherMachine(session)) {
+    if (!(await machineTakesRetry(session, target, id)) || !ready()) return;
+  }
   try {
     // Only ever to the endpoint it was sent to.
     if (steered) {

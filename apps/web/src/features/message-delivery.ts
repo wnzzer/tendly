@@ -34,7 +34,8 @@ export type Stage = "sending" | "resending" | "unknown" | "aside" | "returned" |
 /**
  * What can happen to it. A try is `accepted`, `refused` (a 4xx), `closed` (the
  * ledger turned it down) or `lost`. Asked by id, the server has it (`found`),
- * does not and never will (`absent`), or could not be asked (`unchecked`).
+ * does not and never will (`absent`), or could not be asked (`unchecked`); one
+ * too old to be asked is not sent a steer again (`outdated`).
  * The rest is the person's doing, but for a `reload` of the page.
  */
 export type Happening =
@@ -45,6 +46,7 @@ export type Happening =
   | "found"
   | "absent"
   | "unchecked"
+  | "outdated"
   | "retry"
   | "letGo"
   | "remove"
@@ -91,6 +93,8 @@ const LAST_WORD: Partial<Record<Happening, string>> = {
   refused: "The last try was refused: {reason}. An earlier one may still have arrived.",
   closed: "The last try was refused: {reason}. An earlier one may still have arrived.",
   unchecked: "Could not check whether it was sent: {reason}. Nothing was changed, and its words stay here.",
+  outdated:
+    "Not retried: Tendly on the other machine is an older version, which could send this to another endpoint. Its words stay here; update Tendly there, then retry.",
 };
 /**
  * Moves the message on by what happened, and says where it stands then. At an
@@ -236,6 +240,14 @@ const UNTIL_TURN_ENDS = new Set([
 ]);
 export const turnStillGoing = (cause: unknown): boolean =>
   cause instanceof Error && "status" in cause && cause.status === 409 && UNTIL_TURN_ENDS.has(cause.message);
+
+/**
+ * The server has no way to be asked after a message by its id: it is from
+ * before that, and from before a steer into a running turn was held to the
+ * configuration it was written under. Another 404 is about the session.
+ */
+export const cannotBeAsked = (cause: unknown): boolean =>
+  cause instanceof Error && "status" in cause && cause.status === 404 && cause.message === "API route not found";
 
 /** What a message sent to a supervised session says beside it, by how it was delivered. */
 const DELIVERY_NOTE: Partial<Record<NonNullable<RoutingReceipt["delivery"]>, string>> = {

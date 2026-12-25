@@ -30,9 +30,9 @@ async function fixture(dir, name) {
 /**
  * Starts a gateway; `stop()` ends it and removes what it wrote. `host` is the
  * name it is opened at (two gateways on one machine need two, or their cookies
- * would be one), and `env(base)` adds to its environment.
+ * would be one), `server` another build of it, and `env(base)` adds to its environment.
  */
-export async function startGateway({ host = '127.0.0.1', env = () => ({}) } = {}) {
+export async function startGateway({ host = '127.0.0.1', server = process.env.TENDLY_E2E_SERVER ?? join(ROOT, 'target/debug/tendly-server'), env = () => ({}) } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'tendly-e2e-'));
   const bin = join(home, 'bin'), workspace = join(home, 'workspace');
   await mkdir(bin); await mkdir(workspace); await mkdir(join(home, 'home'));
@@ -45,7 +45,6 @@ export async function startGateway({ host = '127.0.0.1', env = () => ({}) } = {}
   git('init', '-q', '-b', 'main'); await writeFile(join(workspace, 'README.md'), '# Fixture\n');
   git('add', '.'); git('-c', 'user.name=e2e', '-c', 'user.email=e2e@example.invalid', 'commit', '-qm', 'Initial');
   const port = await freePort(), base = `http://${host}:${port}`;
-  const server = process.env.TENDLY_E2E_SERVER ?? join(ROOT, 'target/debug/tendly-server');
   const output = [];
   const launch = async () => spawn(server, ['serve'], {
     cwd: home,

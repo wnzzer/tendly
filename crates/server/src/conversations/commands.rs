@@ -535,7 +535,7 @@ async fn find_message(state: &AppState, id: SessionId, message: uuid::Uuid) -> R
     let (submitted, routed) = db(state, move |s| {
         Ok((
             s.chat_submitted(id, &message.to_string())?,
-            s.message_status(&reference)?,
+            s.message_status_in(id, &reference)?,
         ))
     })
     .await?;

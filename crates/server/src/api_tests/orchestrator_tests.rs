@@ -6346,6 +6346,76 @@ async fn conversations_settle_a_ticket_message_by_its_id() {
     f.state.chats.shutdown().await;
 }
 
+/// The ledger answers for a message only in the chat it was written in or is
+/// for. Anywhere else its ID is one nobody knows.
+#[tokio::test]
+async fn conversations_answer_only_for_their_own_messages() {
+    use tendly_domain::{Ref, RefKind};
+
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (_, ids) = approved(&f, &token, json!([ticket(&f, "A", &[], "conclusion")])).await;
+    let target = Ref::uuid(RefKind::Ticket, ids["A"].parse().unwrap());
+    let ask = async |chat: Uuid, id: Uuid| {
+        let path = format!("/api/sessions/{chat}/conversation/message/{id}");
+        let (_, read) = call(f.app(), "GET", &path, Value::Null).await;
+        let (_, released) = call(f.app(), "POST", &format!("{path}/release"), Value::Null).await;
+        assert_eq!(read, released);
+        read
+    };
+    let messages = format!("/api/sessions/{brain}/conversation/message");
+    let (to_ticket, to_brain, from_brain) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    for body in [
+        json!({"id": to_ticket, "target_ref": target, "content": "For the ticket"}),
+        json!({"id": to_brain, "content": "For the brain"}),
+    ] {
+        let (status, receipt) = call(f.app(), "POST", &messages, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    }
+    let sent = agent_call(
+        &f,
+        &token,
+        "tendly_session",
+        json!({"action": "message", "target_ref": target, "text": "From the brain", "message_id": from_brain}),
+    )
+    .await;
+    assert_eq!(tool_text(&sent)["message_id"], json!(from_brain));
+
+    let plain = super::conversation_tests::new_chat(&f).await;
+    let (other, _) = brain_with_token(&f).await;
+    for id in [to_ticket, to_brain, from_brain] {
+        assert_eq!(ask(brain, id).await["state"], "arrived");
+        for stranger in [plain, other.id] {
+            let found = ask(stranger, id).await;
+            assert_eq!(found["state"], "absent", "{found}");
+            assert!(found["delivery"].is_null() && found["reason"].is_null());
+        }
+    }
+
+    // The ticket's worker has the two that are for it, still held or not.
+    let mut entry = f.state.store.ticket(target.uuid_id().unwrap()).unwrap();
+    let entry = entry.as_mut().unwrap();
+    let worker = match entry.session_id {
+        Some(worker) => worker,
+        None => {
+            let worker = super::conversation_tests::new_chat(&f).await;
+            entry.stage = TicketStage::Running;
+            entry.session_id = Some(worker);
+            f.state.store.update_ticket(entry).unwrap();
+            worker
+        }
+    };
+    assert_eq!(ask(worker, to_ticket).await["state"], "arrived");
+    assert_eq!(ask(worker, from_brain).await["state"], "arrived");
+    assert_eq!(ask(worker, to_brain).await["state"], "absent");
+
+    // Handed off, the chat it was written in still knows it.
+    f.state.store.hand_off_brain(brain, other.id).unwrap();
+    for id in [to_ticket, to_brain, from_brain] {
+        assert_eq!(ask(brain, id).await["state"], "arrived");
+    }
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn recent_refs_list_the_objects_the_person_last_addressed_from_the_brain() {
     use tendly_domain::{Ref, RefKind};

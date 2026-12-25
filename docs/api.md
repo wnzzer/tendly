@@ -174,7 +174,7 @@ A native client does not exit when its turn ends, so helpers whose work is over 
 
 `message` and `steer` hold a new message to its `configuration_revision` at the moment of delivery, under the lock a configuration change takes: another revision is refused with 409 and nothing is dispatched. Deduplication comes first, so an ID the session already has stays a duplicate whatever has changed since. Without the field nothing is checked.
 
-`GET message/:message_id` says what became of a message whose answer was lost, and only reads. `release` asks the same before its words go again under another ID: an ID that is `absent` is given up for good, so the original request is refused with 409 should it still arrive.
+`GET message/:message_id` says what became of a message whose answer was lost, and only reads. `release` asks the same before its words go again under another ID: an ID that is `absent` is given up for good, so the original request is refused with 409 should it still arrive. Both answer for the messages sent from this session or to it, a super agent's chat for what the person wrote there to a ticket included; any other message is `absent`. A UUID names the same message in every spelling (case, hyphens), here and when it is sent.
 
 Structured Codex chats start at Standard. The `speed` route changes the session's requested speed (`fast`) for the next new turn. A worker shares this setting with its current ticket. Pass `ticket_id` to reject a write if the ticket has moved. The ticket's `codex_fast` boolean can also be set during planning, editing and restart. A change of client or endpoint resets it unless explicitly selected for the destination. A same-endpoint restart keeps it. Reviewers, new chats and follow-up tickets start separately.
 
