@@ -162,6 +162,33 @@ TENDLY_E2E_SHOTS=/tmp/focus node --test tests/e2e/input-focus.e2e.mjs
 
 `node tests/e2e/motion-preview.mjs` 启动只用假数据的预览页，可手动触发慢速载入、进度变化、成功和失败。
 
+### 5.0.1 交互规则
+
+每个页面和弹窗都照这张表做。标「自动」的由浏览器检查，其余评审时看。
+
+| 场景 | 规则 | 用什么 |
+| --- | --- | --- |
+| 点击 | 可点的行，左、中、右都点得到；浮在行上的按钮只挡住它自己那一块（自动） | 浮层 `pointer-events: none`，里面的按钮 `auto` |
+| 载入 | 先占好位置，内容到了，已有的东西不移动（自动，8px 以内不算）；刷新时保留旧内容；同一件事只转一个圈 | `Skeleton` |
+| 点击反馈 | 被点的控件或它那一行立刻显示在忙；别处的按钮不变字（自动） | `ActionButton`、`Spinner` |
+| 列表增删 | 点开或选中不改变顺序，行不跳走再回来（自动）；新增淡入，删除收拢 | `useFreshKeys`、`LeavingRows` |
+| 键盘与焦点 | 操作结束或按 Esc 后，焦点不落在页面空白处（自动）：弹层回到打开它的地方，聊天操作回到输入框，关标签落到下一个标签 | `returnFocusToDialog`、`vConfirmBar` |
+| 确认与撤销 | 能撤销的直接做，并给「撤销」；不能撤销的才确认，确认紧挨被点的地方，不高于 200px，默认焦点在「取消」 | `vConfirmBar`、`showToast` 的 `action` |
+| 错误 | 在操作发生的地方说清什么没做成、现在怎样、能做什么；原文折叠；控件回到真实状态；同一错误只出现一次 | `.inline-error`、`showToast` |
+| 空状态 | 一句说明，加一个能点的下一步；筛选无结果时给「清除筛选」 | 参照 `SessionsPage` |
+| 右键与更多 | 两处内容一致，菜单不超出窗口，关闭后焦点回到那一行 | `RowMenu`、`RowMore`、`MenuItems` |
+| 大量数据 | 100 条不铺满整屏；计数写筛选后的数；批量操作栏始终看得见；还有更多时看得出来 | `VirtualRows` |
+| 手机 | 可点区域至少 40×40（图标可以小）；能横向滑动的露出半个 | `BottomSheet` |
+
+改了页面、弹窗、列表或按钮，就跑一次（先构建好页面和服务端）：
+
+```sh
+pnpm build:web && cargo build -p tendly-server
+TENDLY_E2E_SHOTS=/tmp/interaction node --test tests/e2e/interaction.e2e.mjs
+```
+
+页面清单取自 `router.ts`，新路由自动进入检查。新弹窗要登记到 `tests/e2e/interaction.mjs` 的 `DIALOGS`，写明怎么打开；打不开的写理由。漏登记时 `pnpm test` 会失败。CI 目前不跑这项浏览器检查。
+
 ## 5.1 Workspace canvas
 
 Workspace canvas 是 Tendly 的核心交互，不采用固定 IDE 三栏作为唯一布局：

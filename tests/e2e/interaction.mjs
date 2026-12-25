@@ -1,0 +1,402 @@
+// What using the app has to feel like, measured in the browser. The rules are
+// in docs/ui-design.md, 5.0.1 交互规则; the four that can be told apart by a machine
+// are here:
+//
+//   missed()    a row that can be clicked is clickable at its left, middle and right
+//   follow()    what was clicked keeps its place, and does not go away and come back
+//   watch()     what is on show stays put while slower answers come in
+//   focusLost() the keyboard focus is somewhere after every action and every Esc
+//   feedback()  what was pressed says it is busy, and no other button changes its words
+//
+// Nothing here compares milliseconds: only what is where, and in which order.
+// `PAGES` comes from the router, so a new route is checked by existing; a new
+// dialog has to be added to `DIALOGS` (interaction-coverage.test.mjs says so).
+import { readFileSync } from 'node:fs';
+
+// ------------------------------------------------------------------ pages
+
+/** What to put for a parameter in a route's path. */
+const PARAMS = { section: sections => sections, id: () => ['$session'] };
+
+/** The addresses that show a page: every route but the redirects, and Settings once per section. */
+export function pagesOf(source) {
+  const sections = [...(source.match(/SETTINGS_SECTIONS\s*=\s*\[([^\]]*)\]/)?.[1] ?? '').matchAll(/["']([^"']+)["']/g)].map(match => match[1]);
+  if (!sections.length) throw Error('router.ts: SETTINGS_SECTIONS was not found');
+  const routes = source.slice(source.indexOf('routes:')).split(/(?=\bpath:\s*["'`])/).slice(1);
+  if (!routes.length) throw Error('router.ts: no routes were found');
+  return routes.flatMap(route => {
+    const path = route.match(/^path:\s*["'`]([^"'`]*)["'`]/)[1];
+    if (/\bredirect\s*:/.test(route)) return [];
+    const parameter = path.match(/:(\w+)[^/]*/);
+    if (!parameter) return [path];
+    const values = PARAMS[parameter[1]];
+    if (!values) throw Error(`router.ts: say in PARAMS (tests/e2e/interaction.mjs) what "${parameter[1]}" can be in ${path}`);
+    return values(sections).map(value => path.replace(parameter[0], value));
+  });
+}
+export const PAGES = pagesOf(readFileSync(new URL('../../apps/web/src/router.ts', import.meta.url), 'utf8'));
+
+// ---------------------------------------------------------------- dialogs
+
+const sidebarMenu = async (page, row, item) => {
+  await row.locator('[data-menu-focus]').first().click({ button: 'right', position: { x: 30, y: 10 } });
+  await page.getByRole('menuitem', { name: item }).first().click();
+};
+const sessionRow = (page, id) => page.locator(`.workspace-groups [data-sidebar-session-id="${id}"]`);
+const workspaceMenu = async (page, item) => {
+  await page.locator('section.workspace-group .workspace-group-title').first().hover();
+  await page.locator('section.workspace-group .workspace-more-button').first().click();
+  await page.locator('.context-menu button', { hasText: item }).click();
+};
+const newSession = async page => {
+  await page.locator('.new-session-more > summary').click();
+  await page.locator('.new-session-menu button', { hasText: '自定义新建会话' }).click();
+};
+const gitMenu = async (page, item) => {
+  await page.getByRole('button', { name: '更多 Git 操作' }).click();
+  await page.getByRole('menuitem', { name: item }).first().click();
+};
+
+/**
+ * Every dialog, by the component that shows it, and how a person opens it.
+ * `on` is what the canvas shows (see `show` in interaction.e2e.mjs) and `at`
+ * the address; `open` ends with the dialog asked for. One that cannot be
+ * opened, or not here, has a `why` instead of an `open`.
+ */
+export const DIALOGS = [
+  { component: 'AuthDialog', signedOut: true, stays: 'there is nothing to go back to without signing in', open: async () => {} },
+  { component: 'WorkspaceDialog', open: page => page.locator('.workspace-group-label button[aria-label="添加工作区"]').click() },
+  { component: 'CreateSessionDialog', open: newSession },
+  { component: 'WorktreeSetupDialog', open: async page => {
+    await newSession(page);
+    const dialog = page.getByRole('dialog').last();
+    await dialog.locator('.session-place label').nth(1).click();
+    await dialog.locator('.session-place-setup button').click();
+    await page.locator('.setup-field').first().waitFor();
+  } },
+  { component: 'SessionRunInfo', open: (page, { chat }) => sidebarMenu(page, sessionRow(page, chat.id), '运行信息') },
+  { component: 'SessionEnvironmentDialog', open: (page, { chat }) => sidebarMenu(page, sessionRow(page, chat.id), '会话环境配置') },
+  { component: 'SessionRenameDialog', open: async page => {
+    await page.locator('[data-pane-id="chat"]').click({ position: { x: 300, y: 200 } });
+    await page.keyboard.press('F2');
+  } },
+  { component: 'WorkspaceMemoryDialog', open: page => workspaceMenu(page, '记忆') },
+  { component: 'LoadHistoryDialog', open: page => workspaceMenu(page, '载入已有会话') },
+  { component: 'ShortcutsDialog', open: async page => {
+    await page.locator('.chat-composer textarea').click();
+    await page.keyboard.press('ControlOrMeta+/');
+  } },
+  { component: 'HostFilePreview', open: async page => {
+    await page.locator('.chat-pane').getByRole('button', { name: /outside\.txt/ }).or(page.locator('.chat-pane a', { hasText: 'outside.txt' })).first().click();
+  } },
+  { component: 'BrainLifecycleDialog', open: page => sidebarMenu(page, page.locator('nav.sa .sa-row', { has: page.locator('.sa-brain') }).first(), '归档会话') },
+  { component: 'TaskReviewDialog', on: 'task', open: async page => {
+    await page.locator('.chat-branch > summary').first().click();
+    await page.locator('.chat-branch-review').click();
+  } },
+  { component: 'GitPrompt', on: 'git', open: page => gitMenu(page, '储藏所有变更…') },
+  { component: 'GitRepoDialog', on: 'git', open: page => gitMenu(page, '远程与标签…') },
+  { component: 'GitWorktrees', on: 'git', open: async page => {
+    // Only a ticket that ended leaves a worktree that is safe to remove; here the plain one is said to be.
+    await page.route(/\/worktrees\/cleanup/, async route => {
+      if (route.request().method() !== 'GET') return route.abort();
+      const response = await route.fetch(), found = await response.json();
+      await route.fulfill({ response, json: { ...found, worktrees: found.worktrees.map(tree => ({ ...tree, status: 'removable', reasons: [] })) } });
+    });
+    await page.locator('.git-pane').getByRole('tab', { name: /工作树/ }).click();
+    await page.getByRole('button', { name: '清理可回收的…' }).click();
+  } },
+  { component: 'ProfileCopyDialog', at: '/settings/endpoints', open: async page => {
+    await page.locator('.profiles-list').getByRole('button', { name: 'claude_code fixture 的操作' }).click();
+    await page.getByRole('menuitem', { name: '复制为新配置' }).click();
+  } },
+  { component: 'RequirementDetails', on: 'brain', open: page => page.locator('.orch-drawer .gh-info').first().click() },
+  { component: 'TicketDetails', on: 'brain', open: page => page.locator('.orch-drawer [data-ticket] .tr').first().click() },
+  { component: 'RiskDialog', on: 'brain', open: async page => {
+    await sidebarMenu(page, page.locator('.orch-drawer .gh-row', { has: page.locator('.gh-approve') }).first(), '打开需求');
+    await page.locator('.requirement-details').getByRole('button', { name: '修改档位', exact: true }).click();
+  } },
+  { component: 'OrchestratorPane', on: 'brain', open: page => sidebarMenu(page, page.locator('.orch-drawer [data-ticket]').first(), '取消工单') },
+  { component: 'AccountsDialog', why: 'only ever embedded in Settings, which /settings/accounts checks' },
+  { component: 'ProfilesDialog', why: 'only ever embedded in Settings, which /settings/endpoints checks' },
+];
+
+// ------------------------------------------------------------- in the page
+
+/** Runs in the page: puts `interaction` on the window. Every rule reads through it. */
+function install() {
+  if (window.interaction) return;
+  const CLICKABLE = 'button, a[href], summary, label:has(input), [role=button], [role=option], [role=menuitem], [role=menuitemradio], [role=menuitemcheckbox], [role=tab], [role=treeitem], [role=switch]';
+  const LANDMARKS = `${CLICKABLE}, h1, h2, h3, h4, input, textarea, select, li, [data-menu-row], [role=row], [role=dialog]`;
+  const shown = element => element.isConnected && element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true }) && element.getClientRects().length > 0;
+  const words = element => (element.getAttribute('aria-label') || element.innerText || element.getAttribute('placeholder') || '').trim().replace(/\s+/g, ' ');
+  const kind = element => element.tagName.toLowerCase() + [...element.classList].slice(0, 2).map(part => '.' + part).join('');
+  const name = element => `${kind(element)}${words(element) ? ` "${words(element).slice(0, 24)}"` : ''}`;
+  const front = () => [...document.querySelectorAll(':modal, [aria-modal=true]')].filter(shown).at(-1);
+  /** Settings and the sessions page lie over the canvas, which stays mounted: what is under them is not on show. */
+  const under = () => {
+    const sheet = [...document.querySelectorAll('.page-shell')].filter(shown).at(-1), area = sheet?.closest('main');
+    return element => !!area && area.contains(element) && !sheet.contains(element);
+  };
+  /** The row an element belongs to: the furthest box around it that is still about one line high, or says it is a row. */
+  const rowOf = element => {
+    const height = element.getBoundingClientRect().height;
+    let row = element;
+    for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
+      if (node.getBoundingClientRect().height > Math.max(height * 1.6, 56)) break;
+      row = node;
+    }
+    return element.closest('li, [role=row], [data-menu-row]') ?? row;
+  };
+  /** Whether a point of `element` is on show: inside the window and every box that cuts it off. */
+  const onShow = (element, x, y) => {
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+    for (let node = element.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+      const { overflowX, overflowY } = getComputedStyle(node), box = node.getBoundingClientRect();
+      if (overflowX !== 'visible' && (x < box.left || x > box.right)) return false;
+      if (overflowY !== 'visible' && (y < box.top || y > box.bottom)) return false;
+    }
+    return true;
+  };
+  /** A list's own sticky heading, over what is scrolled under it. */
+  const sticky = (hit, element) => {
+    for (let node = hit; node && !node.contains(element); node = node.parentElement) if (getComputedStyle(node).position === 'sticky') return true;
+    return false;
+  };
+  let marks = 0;
+  const mark = element => (element.dataset.interaction ??= String(++marks));
+  const find = id => document.querySelector(`[data-interaction="${id}"]`);
+  let following, watching;
+
+  window.interaction = {
+    /** The wide things on show that can be clicked: a row in a list, a menu item, a long button. */
+    rows(within) {
+      const root = front() ?? document, hidden = under();
+      return [...root.querySelectorAll(CLICKABLE)]
+        .filter(element => (!within || element.closest(within)) && shown(element) && !hidden(element) && !element.disabled && !element.closest('[inert], [aria-hidden=true], [aria-disabled=true]'))
+        .filter(element => { const { width, height } = element.getBoundingClientRect(); return width >= 100 && height >= 16 && height <= 96; })
+        .map(element => {
+          const { left, top, width, height } = element.getBoundingClientRect(), y = top + height / 2;
+          const points = [['left', 0.1], ['middle', 0.5], ['right', 0.9]].map(([side, at]) => ({ side, x: left + width * at, y })).filter(({ x }) => onShow(element, x, y));
+          return { id: mark(element), points };
+        })
+        .filter(({ points }) => points.length);
+    },
+    /** What a click at (x, y) meets, if that is neither the row nor a button of its own. */
+    hit(id, x, y) {
+      const element = find(id);
+      if (!element || !shown(element) || !onShow(element, x, y)) return null;
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || element.contains(hit) || sticky(hit, element)) return null;
+      const button = hit.closest(CLICKABLE + ', input, select');
+      if (button && (button.contains(element) || rowOf(element).contains(button))) return null;
+      return { row: name(element), kind: kind(element), by: kind(hit) };
+    },
+    /** Follows whatever matches `selector`, frame by frame: Vue may put another element in its place. */
+    follow(selector) {
+      const seen = [];
+      following = { selector, seen, on: true };
+      const mine = following;
+      const look = () => {
+        if (!mine.on) return;
+        const element = document.querySelector(selector);
+        if (element && shown(element)) {
+          const { left, top } = element.getBoundingClientRect(), last = seen.at(-1);
+          if (!last || last[0] !== left || last[1] !== top) seen.push([left, top]);
+        }
+        requestAnimationFrame(look);
+      };
+      look();
+    },
+    followed() { following.on = false; return following.seen; },
+    /** Watches where everything is from when it is first there; `document` may be all but empty yet. */
+    watch() {
+      const first = new Map();
+      watching = { first, on: true };
+      const mine = watching;
+      const look = () => {
+        if (!mine.on) return;
+        const hidden = under();
+        for (const element of document.querySelectorAll(LANDMARKS)) {
+          if (!shown(element) || hidden(element)) continue;
+          const { left, top } = element.getBoundingClientRect();
+          const was = first.get(element);
+          // It is there once it has kept its place for a few frames: two answers
+          // that come in one after the other are one change to whoever looks.
+          if (!was || (was.frames < 5 && (was.left !== left || was.top !== top))) first.set(element, { left, top, x: 0, y: 0, frames: 0 });
+          else if (was.frames < 5) was.frames++;
+          else {
+            if (Math.abs(left - was.left) > Math.abs(was.x)) was.x = left - was.left;
+            if (Math.abs(top - was.top) > Math.abs(was.y)) was.y = top - was.top;
+          }
+        }
+        requestAnimationFrame(look);
+      };
+      look();
+    },
+    watched(limit) {
+      watching.on = false;
+      const groups = new Map();
+      for (const [element, { x, y }] of watching.first) {
+        if (Math.abs(x) <= limit && Math.abs(y) <= limit) continue;
+        const key = `${Math.round(x)},${Math.round(y)}`;
+        if (!groups.has(key)) groups.set(key, { x: Math.round(x), y: Math.round(y), count: 0, name: name(element) });
+        groups.get(key).count++;
+      }
+      return [...groups.values()];
+    },
+    /** Where everything is, to tell when nothing moves any more. */
+    places() {
+      return [...document.querySelectorAll(LANDMARKS)].map(element => { const { x, y, width, height } = element.getBoundingClientRect(); return `${x | 0},${y | 0},${width | 0},${height | 0}`; }).join(' ');
+    },
+    /** Marks what is pressed and keeps the words of every other button. */
+    before(element) {
+      const row = rowOf(element), said = new Map();
+      for (const button of document.querySelectorAll('button, [role=button], summary')) if (shown(button)) said.set(button, button.innerText);
+      window.interaction.pressed = { element, row, said };
+    },
+    /** Whether what was pressed, or its row, says it is at work; and which other buttons changed. */
+    after() {
+      const { element, row, said } = window.interaction.pressed;
+      const BUSY = '[aria-busy=true], .spinner, .is-busy, progress, [role=progressbar]';
+      const busy = [element, row].some(node => node.isConnected && (node.matches(BUSY) || !!node.querySelector(BUSY))) || (element.isConnected && said.has(element) && element.innerText !== said.get(element));
+      // A count of minutes may tick over meanwhile: digits do not count as words.
+      const plain = text => text.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+      const others = [...said].filter(([button, text]) => button.isConnected && shown(button) && !row.contains(button) && !button.contains(element) && plain(button.innerText) !== plain(text)).map(([button, text]) => `${kind(button)} "${text.trim()}" → "${button.innerText.trim()}"`);
+      return { name: name(element), busy, others };
+    },
+    focus() {
+      const element = document.activeElement;
+      return !element || element === document.body || element === document.documentElement ? null : name(element);
+    },
+  };
+}
+
+/** Puts the measuring on every document `page` shows from now on, and counts its requests. */
+export async function instrument(page) {
+  const open = new Set();
+  page.on('request', request => { if (/\/api\//.test(request.url()) && !['eventsource', 'websocket'].includes(request.resourceType()) && !page.polled?.has(request.url())) open.add(request); });
+  for (const event of ['requestfinished', 'requestfailed']) page.on(event, request => open.delete(request));
+  page.requestsOpen = open;
+  await page.addInitScript(install);
+}
+
+/** Waits until no request is out and nothing has moved for a while. Says so if that never comes. */
+export async function quiet(page, { held = 0 } = {}) {
+  let last, same = 0;
+  for (let turn = 0; turn < 1200; turn++) {
+    const now = await page.evaluate(() => window.interaction?.places());
+    same = now !== undefined && now === last && page.requestsOpen.size <= held ? same + 1 : 0;
+    if (same >= 6) return;
+    last = now;
+    await page.waitForTimeout(50);
+  }
+  throw Error(`the page never came to rest; still open: ${[...page.requestsOpen].map(request => new URL(request.url()).pathname).join(', ') || 'nothing, but something keeps moving'}`);
+}
+
+// ------------------------------------------------------------------ rules
+
+/** 点得到: the rows that take no click at one of three points. `within` keeps to a part of the page. */
+export async function missed(page, { within } = {}) {
+  const rows = await page.evaluate(within => window.interaction.rows(within), within);
+  const wrong = new Map();
+  for (const { id, points } of rows) {
+    // A row shows its buttons to a pointer over it, so there has to be one.
+    const { x, y } = points[points.length >> 1];
+    await page.mouse.move(x, y);
+    for (const { side, ...hit } of await page.evaluate(([id, points]) => points.flatMap(({ side, x, y }) => { const hit = window.interaction.hit(id, x, y); return hit ? [{ side, ...hit }] : []; }), [id, points])) {
+      const key = `${hit.kind} ${side} ${hit.by}`;
+      if (!wrong.has(key)) wrong.set(key, { ...hit, side, ids: new Set() });
+      wrong.get(key).ids.add(id);
+    }
+  }
+  await page.mouse.move(0, 0);
+  return { checked: rows.length, wrong: [...wrong.values()].map(({ row, side, by, ids }) => `a click on the ${side} of ${row} meets ${by}${ids.size > 1 ? ` (${ids.size} rows)` : ''}`) };
+}
+
+/** 不跳: does `act` while following `selector`; what is wrong with the way it went. */
+export async function follow(page, selector, act, { limit = 8 } = {}) {
+  await page.evaluate(selector => window.interaction.follow(selector), selector);
+  await act();
+  await quiet(page);
+  const seen = await page.evaluate(() => window.interaction.followed());
+  return jumps(seen, limit);
+}
+/** `seen`: the places it was at, in order. */
+export function jumps(seen, limit = 8) {
+  if (!seen.length) return ['it was never on show'];
+  const wrong = [];
+  for (const [axis, way] of [[0, 'sideways'], [1, 'up or down']]) {
+    const at = seen.map(place => place[axis]), far = Math.max(...at.map(value => Math.abs(value - at[0])));
+    if (far <= limit) continue;
+    let back = false, high = at[0], low = at[0];
+    // There and back again: it leaves a place by more than the limit, then returns by as much.
+    let up = false, down = false;
+    for (const value of at) {
+      if (value > low + limit) up = true;
+      if (value < high - limit) down = true;
+      if (up && down) back = true;
+      high = Math.max(high, value); low = Math.min(low, value);
+    }
+    wrong.push(`it goes ${way} by ${Math.round(far)}px${back ? ' and comes back' : ''}: ${at.map(Math.round).filter((value, index, all) => value !== all[index - 1]).slice(0, 8).join(' → ')}`);
+  }
+  return wrong;
+}
+
+/** 不跳: what moved since `watch` once it was there. Loads `load` with every answer `ms` late. */
+export async function shifted(page, load, { ms = 1000, limit = 8 } = {}) {
+  // Only the first answer from an address is late, and waited for: the app asks some again every few seconds.
+  page.polled = new Set();
+  const late = async route => {
+    const request = route.request();
+    if (request.method() === 'GET' && !page.polled.has(request.url())) {
+      page.polled.add(request.url());
+      await new Promise(done => setTimeout(done, ms));
+    }
+    await route.fallback().catch(() => {});
+  };
+  await page.addInitScript(() => window.interaction.watch());
+  await page.route(/\/api\//, late);
+  await load();
+  await quiet(page);
+  const moved = await page.evaluate(limit => window.interaction.watched(limit), limit);
+  await page.unroute(/\/api\//, late);
+  page.polled = undefined;
+  return moved.map(({ x, y, count, name }) => `${name}${count > 1 ? ` and ${count - 1} more` : ''} moved by ${[x && `${Math.abs(x)}px ${x > 0 ? 'right' : 'left'}`, y && `${Math.abs(y)}px ${y > 0 ? 'down' : 'up'}`].filter(Boolean).join(' and ')} after it was there`);
+}
+
+/** 焦点不丢: true if the focus is nowhere, once it has had its chance to be put back. */
+export async function focusLost(page) {
+  for (let turn = 0; turn < 20; turn++) {
+    if (await page.evaluate(() => window.interaction.focus())) return false;
+    await page.waitForTimeout(50);
+  }
+  return true;
+}
+
+/**
+ * 反馈在被点处: presses `control` and holds the write it makes (`url`), which
+ * never reaches the server. What was pressed or its row has to look busy, and
+ * no other button may change its words.
+ */
+export async function feedback(page, control, url, { press = () => control.click() } = {}) {
+  let held, arrived;
+  const asked = new Promise(done => { arrived = done; });
+  await page.route(url, route => { if (route.request().method() === 'GET') return route.fallback(); held ??= route; arrived(); });
+  await control.scrollIntoViewIfNeeded();
+  await control.evaluate(element => window.interaction.before(element));
+  await press();
+  let timer;
+  const wrote = await Promise.race([asked.then(() => true), new Promise(done => { timer = setTimeout(done, 10000, false); })]);
+  clearTimeout(timer);
+  if (!wrote) return [`pressing it asked nothing of the server (${url})`];
+  let state;
+  for (let turn = 0; turn < 20; turn++) {
+    state = await page.evaluate(() => window.interaction.after());
+    if (state.busy) break;
+    await page.waitForTimeout(50);
+  }
+  await held.abort().catch(() => {});
+  await page.unroute(url);
+  return [...(state.busy ? [] : [`${state.name} does not say it is busy, nor does its row`]), ...state.others.map(other => `another button changes its words: ${other}`)];
+}
