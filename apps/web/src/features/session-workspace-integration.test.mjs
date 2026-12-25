@@ -1,10 +1,8 @@
 import { after, afterEach, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
-import vue from "@vitejs/plugin-vue";
 import { createSSRApp, reactive } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { openApp } from "../compiled-app.mjs";
 import { paneSession, paneWorkspace, sessionPane } from "./pane-context.ts";
 import { workspaceSessionPane, groupWorkspaces } from "./workspace-groups.ts";
 import {
@@ -19,7 +17,7 @@ import {
   validateLayout,
 } from "../layout/layout-engine.ts";
 
-let server;
+let app;
 let CreateSessionDialog;
 let ChatSessionPane;
 let WorkspacePane;
@@ -44,22 +42,15 @@ const session = (id, workspace_id, provider = "codex", interaction_mode = "pty")
 });
 
 before(async () => {
-  server = await createServer({
-    configFile: false,
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    plugins: [vue()],
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-    optimizeDeps: { noDiscovery: true },
-  });
-  ({ setBackendCapabilities } = await server.ssrLoadModule("/src/features/backend-capabilities.ts"));
-  CreateSessionDialog = (await server.ssrLoadModule("/src/features/CreateSessionDialog.vue")).default;
-  ChatSessionPane = (await server.ssrLoadModule("/src/features/ChatSessionPane.vue")).default;
-  WorkspacePane = (await server.ssrLoadModule("/src/features/WorkspacePane.vue")).default;
+  app = await openApp();
+  ({ setBackendCapabilities } = await app.load("features/backend-capabilities.ts"));
+  CreateSessionDialog = (await app.load("features/CreateSessionDialog.vue")).default;
+  ChatSessionPane = (await app.load("features/ChatSessionPane.vue")).default;
+  WorkspacePane = (await app.load("features/WorkspacePane.vue")).default;
 });
 
 after(async () => {
-  await server?.close();
+  await app?.close();
 });
 afterEach(() => {
   setBackendCapabilities({ ok: false });

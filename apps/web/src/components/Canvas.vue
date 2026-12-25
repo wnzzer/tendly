@@ -524,9 +524,11 @@ async function closeSelected() {
   const id = empty && stage.value?.contains(document.activeElement) ? empty : currentId();
   if (!id) return;
   await close(id);
-  // What the close left in front gets the keys, as moving to it would.
-  const next = currentId();
-  if (next && (!document.activeElement || document.activeElement === document.body)) focusContent(next);
+  // What the close left in front gets the keys, as moving to it would: its input, not
+  // the tab that close() falls back to for a button that went with its pane.
+  const next = currentId(),
+    active = document.activeElement;
+  if (next && (!active || active === document.body || active.id === `dock-tab-${next}`)) focusContent(next);
 }
 /** The tabs grouped with the selected pane, and where it is among them. */
 function selectedTabs() {

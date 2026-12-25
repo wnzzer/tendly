@@ -3,23 +3,14 @@
 // the pane's own setup, without its template: what it would show is its state.
 import assert from "node:assert/strict";
 import { after, afterEach, before, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import vue from "@vitejs/plugin-vue";
-import { createServer } from "vite";
 import { createRenderer, h, nextTick, shallowReactive, ssrContextKey } from "vue";
+import { openApp } from "../compiled-app.mjs";
 
 const realFetch = globalThis.fetch;
-let server, Pane, app;
+let compiled, Pane, app;
 before(async () => {
-  server = await createServer({
-    configFile: false,
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    plugins: [vue()],
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-    optimizeDeps: { noDiscovery: true },
-  });
-  Pane = { ...(await server.ssrLoadModule("/src/features/OrchestratorPane.vue")).default, render: () => null };
+  compiled = await openApp();
+  Pane = { ...(await compiled.load("features/OrchestratorPane.vue")).default, render: () => null };
   // Hidden, so the pane's own poll stays out of what each test does.
   globalThis.document = {
     visibilityState: "hidden",
@@ -32,7 +23,7 @@ afterEach(() => app?.unmount());
 after(async () => {
   globalThis.fetch = realFetch;
   delete globalThis.document;
-  await server?.close();
+  await compiled?.close();
 });
 
 const at = "2026-12-23T00:00:00Z";

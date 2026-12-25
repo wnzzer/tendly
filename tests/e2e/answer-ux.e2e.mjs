@@ -21,7 +21,10 @@ test('quick replies, a copied command and an automatic check answer a worker', a
   t.after(() => browser.close());
   const { api, context } = browser;
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: gateway.base });
-  const claude = await api('/endpoint-profiles', { name: 'Claude fixture', provider: 'claude_code', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } });
+  // An answered worker goes on working, as a real one does: one that ended its turn there
+  // without a report would be held up as unreported, and that report replaces the question.
+  const works = { kind: 'literal', value: '^B$|Tendly detected it automatically' };
+  const claude = await api('/endpoint-profiles', { name: 'Claude fixture', provider: 'claude_code', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' }, FIXTURE_WORKS_ON: works } });
   await api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
   const brain = await api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: claude.id });
   const say = (session, content, target = { kind: 'session', id: session }) =>
@@ -88,6 +91,7 @@ test('quick replies, a copied command and an automatic check answer a worker', a
 
   // The other looks, of the answered and the waiting state, when screenshots are asked for.
   if (!SHOTS) return;
+  await api(`/sessions/${b.session_id}/conversation/interrupt`, {});
   await say(b.session_id, call('tendly_report', {
     state: 'waiting', summary: '等你确认', question: '变更日志已写好，可以发布吗？', options: ['可以发布', '先别发'],
     command: 'gh release view v0.9.9 --repo example/tendly',

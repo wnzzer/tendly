@@ -9,9 +9,9 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { chatError, openBrowser, paneFor, sendMessage, setLayout, startGateway, until } from './harness.mjs';
+import { chatError, createSession, endpointFor, openBrowser, paneFor, sendMessage, setLayout, startGateway, until } from './harness.mjs';
 
 let gateway, browser, workspace;
 before(async () => {
@@ -32,9 +32,23 @@ after(async () => { await browser?.close(); await gateway?.stop(); });
 
 const LABEL = { claude_code: 'Claude Code', codex: 'Codex', pi: 'Pi' };
 
+const HOST = { claude_code: ['claude-default', '.claude'], codex: ['codex-default', '.codex'], pi: ['pi-default', '.pi/agent'] };
+const hosts = {};
+/**
+ * The client as it is set up on this machine: an endpoint of one's own lists
+ * its models and offers every depth, while here both are what the client says.
+ */
+async function hostEndpoint(provider) {
+  const [source_id, dir] = HOST[provider];
+  await mkdir(join(gateway.home, 'home', dir), { recursive: true });
+  return (hosts[provider] ??= await browser.api('/endpoint-profiles/import-native', { source_id, confirmed_shared_config: true })).id;
+}
+/** An endpoint to switch to. No model list is asked of it: port 9 answers nothing. */
+const switchable = (name, rest = {}) => browser.api('/endpoint-profiles', { name, provider: 'claude_code', endpoint_url: 'http://127.0.0.1:9/v1', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } }, ...rest });
+
 /** A new conversation with `provider`, alone on the canvas, in a page of its own. */
-async function open(provider, id = 'chat') {
-  const session = await browser.api(`/workspaces/${workspace.id}/sessions`, { provider, title: `${provider} e2e`, interaction_mode: 'structured' });
+async function open(provider, id = 'chat', options = {}) {
+  const session = await createSession(browser.api, workspace.id, { provider, title: `${provider} e2e`, interaction_mode: 'structured', ...options });
   await setLayout(browser.api, paneFor(id, session));
   const page = await browser.newPage();
   await page.goto(gateway.base);
@@ -241,15 +255,16 @@ test('queued messages can be removed, edited back and sent now; "interrupt and s
 });
 
 test('the model, thinking depth and permission chips change the running client in place', async () => {
-  const { session, page, pane } = await open('claude_code');
+  const { session, page, pane } = await open('claude_code', 'chat', { endpoint_profile_id: await hostEndpoint('claude_code') });
   await sendMessage(page, 'chat', 'hi');
   await reply(pane);
   const sent = await logFrom();
   const model = await chip(pane, 'model');
   assert.deepEqual(await model.locator('nav button strong').allInnerTexts(), ['Default (Sonnet)', 'Sonnet', 'Opus']);
-  assert.equal(await pane.locator('.chat-effort').count(), 0, 'the default model offers no depth');
   await model.locator('nav button').filter({ hasText: 'Opus' }).click();
   await until(async () => (await pane.locator('.chat-model .chip-menu-label').innerText()) === 'Opus', 5000, 'the chip to say Opus');
+  // Its entry in the client's list names no depth, so there is no control for one.
+  await until(async () => await pane.locator('.chat-effort').count() === 0, 3000, 'no depth on a model that offers none');
   await (await chip(pane, 'model')).locator('nav button').filter({ hasText: /^Sonnet/ }).click();
   const effort = pane.locator('.chat-effort');
   await effort.waitFor();
@@ -350,7 +365,7 @@ test('files attached with + and pasted into the composer go with the message, im
 });
 
 test('changing the endpoint profile starts a new context that carries the conversation', async () => {
-  const profile = await browser.api('/endpoint-profiles', { name: 'Fixture endpoint', provider: 'claude_code', endpoint_url: 'http://127.0.0.1:9/v1', model: 'sonnet' });
+  const profile = await switchable('Fixture endpoint', { model: 'sonnet' });
   const { session, page, pane } = await open('claude_code');
   await sendMessage(page, 'chat', 'first words');
   await reply(pane);
@@ -374,6 +389,8 @@ test('changing the endpoint profile starts a new context that carries the conver
 });
 
 test('a conversation moves to every other client and the new one is told what was said', async () => {
+  // A client is offered under each of its endpoints; one without any has nowhere to start.
+  for (const provider of Object.keys(LABEL)) await endpointFor(browser.api, provider);
   for (const from of ['claude_code', 'codex', 'pi']) {
     for (const to of ['claude_code', 'codex', 'pi'].filter(other => other !== from)) {
       const { page, pane } = await open(from);
@@ -398,7 +415,7 @@ test('a conversation moves to every other client and the new one is told what wa
 });
 
 test('Codex: a command request, a question, and depth and approvals taken at the next turn', async () => {
-  const { session, page, pane } = await open('codex');
+  const { session, page, pane } = await open('codex', 'chat', { endpoint_profile_id: await hostEndpoint('codex') });
   const dock = pane.locator('.chat-approval-dock');
   await sendMessage(page, 'chat', 'approve');
   await dock.waitFor();
@@ -432,7 +449,7 @@ test('Codex: a command request, a question, and depth and approvals taken at the
 });
 
 test('Pi: an extension confirmation, and a model switch that brings thinking depth', async () => {
-  const { session, page, pane } = await open('pi');
+  const { session, page, pane } = await open('pi', 'chat', { endpoint_profile_id: await hostEndpoint('pi') });
   const dock = pane.locator('.chat-approval-dock');
   await sendMessage(page, 'chat', 'confirm');
   await dock.waitFor();
@@ -595,6 +612,7 @@ test('scrolling up with the wheel while a reply streams stops following it', asy
 
 // Regression (found by the exploratory run): after a handoff the earlier replies are labelled with the new client
 test('a conversation carried to another client keeps saying who answered it', async () => {
+  await endpointFor(browser.api, 'codex');
   const { page, pane } = await open('claude_code');
   await sendMessage(page, 'chat', 'who said this');
   await reply(pane);
@@ -607,21 +625,34 @@ test('a conversation carried to another client keeps saying who answered it', as
   assert.equal((await carried.locator('.chat-message-label').innerText()).trim(), 'Claude Code');
 });
 
-// Regression (found by the exploratory run): the boundary names "Isolated configuration" in English in a Chinese page
+// Regression (found by the exploratory run): the boundary names "Isolated configuration" in English in a Chinese page.
+// A session can no longer be switched back to no endpoint, but older conversations hold such a boundary: here one of
+// the two is given the words it was stored with then.
 test('the boundary of a change back to the isolated configuration is in the page\'s language', async () => {
-  const profile = await browser.api('/endpoint-profiles', { name: 'Round trip', provider: 'claude_code', endpoint_url: 'http://127.0.0.1:9/v1' });
-  const { page, pane } = await open('claude_code');
+  await switchable('Round trip'); await switchable('Way back');
+  const { session, page, pane } = await open('claude_code');
   await sendMessage(page, 'chat', 'hi');
   await reply(pane);
-  for (const name of ['Round trip', '原生 · 独立配置']) {
+  for (const name of ['Round trip', 'Way back']) {
     await (await chip(pane, 'endpoint')).locator('nav button').filter({ hasText: name }).first().click();
     await pane.locator('.chat-endpoint-confirm button').first().click();
     await until(async () => (await pane.locator('.chat-endpoint .chip-menu-label').innerText()) === name, 5000, `the chip to say ${name}`);
   }
-  const boundary = pane.locator('.chat-boundary').last();
+  await pane.locator('.chat-boundary').filter({ hasText: 'Way back' }).waitFor();
+  await page.close();
+  const old = await browser.newPage();
+  let rewritten = 0;
+  await old.route(`**/api/sessions/${session.id}/conversation*`, async route => {
+    const response = await route.fetch(), text = await response.text();
+    rewritten += text.split('"profile_name":"Way back"').length - 1;
+    await route.fulfill({ response, body: text.replaceAll('"profile_name":"Way back"', '"profile_name":"Isolated configuration"') });
+  });
+  await old.goto(gateway.base);
+  const boundary = old.locator('[data-pane-id="chat"] .chat-boundary').last();
   await boundary.waitFor();
+  assert.equal(rewritten, 1, 'the old words were in what the page read');
+  assert.match(await boundary.innerText(), /空白配置|独立配置/);
   assert.doesNotMatch(await boundary.innerText(), /Isolated configuration/);
-  assert.ok(profile.id);
 });
 
 // Regression (found by the exploratory run): a steer the turn ended without reading runs as its own turn but stays labelled "Steer" inside the earlier one

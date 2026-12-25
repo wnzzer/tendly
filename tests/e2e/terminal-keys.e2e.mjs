@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openBrowser, paneFor, row, setLayout, startGateway, until } from './harness.mjs';
+import { createSession, openBrowser, paneFor, row, setLayout, startGateway, until } from './harness.mjs';
 
 const ECHO = `#!/usr/bin/env node
 process.stdin.setRawMode?.(true);
@@ -29,7 +29,7 @@ after(async () => { await browser?.close(); await gateway?.stop(); if (dir) awai
 
 /** A phone showing one running session of `provider` in a terminal. */
 async function phoneTerminal(provider) {
-  const session = await browser.api(`/workspaces/${workspace.id}/sessions`, { provider, title: `${provider} keys`, interaction_mode: 'pty' });
+  const session = await createSession(browser.api, workspace.id, { provider, title: `${provider} keys`, interaction_mode: 'pty' });
   await browser.api(`/sessions/${session.id}/start`, {});
   await setLayout(browser.api, row(paneFor('keys', session)));
   const context = await browser.browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, locale: 'zh-CN' });
