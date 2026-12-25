@@ -540,6 +540,58 @@ test('locating a focused temporary window finds its row in the sidebar', async (
 });
 
 // Last: it leaves a second workspace selected, which the tests above do not expect.
+test('deleting several asks with Cancel focused, then the focus goes to the row beside them, or to what an empty list offers', async () => {
+  const { workspace: ws } = await seed(browser.api, gateway, []);
+  const made = [];
+  for (const name of ['一', '二', '三', '四']) {
+    const session = await createSession(browser.api, ws.id, { provider: 'claude_code', title: `焦点 ${name}`, interaction_mode: 'structured' });
+    await browser.api(`/sessions/${session.id}/archive`, { archived: true }, 'PATCH');
+    made.push(session);
+  }
+  await blankCanvas();
+  const page = await openApp();
+  await allSessions(page);
+  await page.locator('.sessions-segments button', { hasText: '已归档会话' }).click();
+  await page.locator('input[type=search]').fill('焦点');
+  const rows = page.locator('.sessions-row:not(.head):not([data-leaving])');
+  await until(async () => (await rows.count()) === 4, 5000, 'four rows');
+  const focused = () => page.evaluate(() => document.activeElement === document.body ? 'body' : document.activeElement.querySelector('strong')?.textContent ?? document.activeElement.textContent.trim());
+  const focusIs = async (what, why) => { await until(async () => (await focused()) === what, 5000, `${why}: ${what}`).catch(async error => { throw Error(`${error.message}, not ${await focused()}`); }); };
+  const bar = page.locator('.sessions-bulk'), names = () => rows.locator('.sessions-title strong').allInnerTexts();
+  const pick = async (...at) => { for (const index of at) await rows.nth(index).locator('input[type=checkbox]').click(); };
+  const ask = async () => { await bar.getByRole('button', { name: '删除', exact: true }).focus(); await page.keyboard.press('Enter'); await focusIs('取消', 'the question starts on Cancel'); };
+
+  await pick(1, 2);
+  await ask();
+  await page.keyboard.press('Enter');
+  await focusIs('删除', 'Cancel gives the focus back');
+  await ask();
+  await page.keyboard.press('Escape');
+  await focusIs('删除', 'so does Esc');
+  assert.equal((await names()).length, 4, 'nothing was deleted');
+
+  // From the middle: the row that takes their place. From the end: the one before.
+  let was = await names();
+  await ask();
+  await page.keyboard.press('Tab'); await page.keyboard.press('Enter');
+  await until(async () => (await rows.count()) === 2, 10000, 'two rows left');
+  await focusIs(was[3], 'the row after them');
+  was = await names();
+  await pick(1);
+  await ask();
+  await page.keyboard.press('Tab'); await page.keyboard.press('Enter');
+  await until(async () => (await rows.count()) === 1, 10000, 'one row left');
+  await focusIs(was[0], 'the row before');
+  await pick(0);
+  await ask();
+  await page.keyboard.press('Tab'); await page.keyboard.press('Enter');
+  await until(async () => (await rows.count()) === 0, 10000, 'none left');
+  await focusIs('清除会话筛选', 'what the empty list offers');
+  await page.keyboard.press('Enter');
+  await until(async () => (await focused()) !== 'body' && !(await page.locator('input[type=search]').inputValue()), 5000, 'the filters cleared, with the focus somewhere');
+  assert.deepEqual(browser.errors, []);
+});
+
 test('a workspace is added from the sidebar; adding its folder again opens it, and a missing folder is refused', async () => {
   await workspace(); await blankCanvas();
   const folder = join(gateway.home, '第二个项目');

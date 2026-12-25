@@ -21,6 +21,7 @@ import Skeleton from "./Skeleton.vue";
 import Spinner from "./Spinner.vue";
 import LeavingRows from "./LeavingRows.vue";
 import { vLeaving } from "./leaving-rows";
+import { vConfirmBar } from "./confirm-bar";
 import ProviderIcon from "./ProviderIcon.vue";
 import { useI18n } from "../i18n";
 
@@ -39,6 +40,8 @@ const props = withDefaults(
     keepBusyIds?: string[];
     deleteBusyIds?: string[];
     sessionsLoading?: boolean;
+    /** Both lists have been read: an empty one is empty, not still on its way. */
+    known?: boolean;
     /** Filters to start from, for "locate" landing on an archived or temporary session. */
     initialArchive?: SessionArchiveFilter;
     highlightId?: string;
@@ -49,6 +52,7 @@ const props = withDefaults(
     keepBusyIds: () => [],
     deleteBusyIds: () => [],
     sessionsLoading: false,
+    known: true,
     initialArchive: "current",
   },
 );
@@ -62,6 +66,8 @@ const emit = defineEmits<{
   deleteSessions: [sessions: Session[]];
   keepSession: [session: Session];
   refreshSessions: [];
+  addWorkspace: [];
+  newSession: [];
 }>();
 const { t } = useI18n();
 
@@ -116,7 +122,36 @@ function clearFilters() {
   status.value = "";
   archive.value = "current";
   ephemeral.value = "all";
+  // The button pressed goes with the filters.
+  void nextTick(() => focusRow());
 }
+
+const table = ref<HTMLElement>(),
+  emptyAction = ref<HTMLButtonElement>();
+/** The row of `id`, else the first; with none on show, the button that stands in their place. */
+function focusRow(id = visibleIds.value[0]) {
+  const row = [...(table.value?.querySelectorAll<HTMLElement>("[data-row-session]") ?? [])].find(
+    element => element.dataset.rowSession === id,
+  );
+  (row?.querySelector<HTMLElement>(".sessions-title") ?? emptyAction.value)?.focus();
+}
+/** What there is to do when nothing is listed. One button, so the focus stays on it as its words change. */
+const nextStep = computed(() =>
+  hasFilters.value
+    ? { label: "Clear session filters", run: clearFilters }
+    : props.workspaces.length
+      ? { label: "New session", icon: "plus", run: () => emit("newSession") }
+      : { label: "Add workspace", icon: "plus", run: () => emit("addWorkspace") },
+);
+const emptyText = computed(() =>
+  hasFilters.value
+    ? "No session matches these filters."
+    : props.sessions.length
+      ? "Every session here is archived."
+      : props.workspaces.length
+        ? "No sessions yet."
+        : "No sessions yet. Add a workspace first.",
+);
 
 const busy = (id: string) =>
   props.archiveBusyIds.includes(id) || props.deleteBusyIds.includes(id) || props.keepBusyIds.includes(id);
@@ -167,6 +202,10 @@ function invert() {
 }
 /** What the bar is doing to several at once. It stays, and so does the choice, until that is over. */
 const bulk = ref<{ kind: "archive" | "restore" | "delete"; ids: string[] }>();
+const bulkBar = ref<HTMLElement>(),
+  deleteButton = ref<HTMLButtonElement>();
+/** What was listed when it began, to find the row beside those it took. */
+let listedBefore: string[] = [];
 const bulkBusy = computed(() => !!bulk.value?.ids.some(id => busy(id)));
 const BULK_LABELS = {
   archive: "Archiving {count} sessions…",
@@ -176,6 +215,7 @@ const BULK_LABELS = {
 async function startBulk(kind: "archive" | "restore" | "delete", list: Session[]) {
   if (bulk.value || !list.length) return;
   bulk.value = { kind, ids: list.map(session => session.id) };
+  listedBefore = [...visibleIds.value];
   if (kind === "delete") emit("deleteSessions", list);
   else emit("archiveSessions", list, kind === "archive");
   await nextTick();
@@ -183,9 +223,43 @@ async function startBulk(kind: "archive" | "restore" | "delete", list: Session[]
   if (!bulkBusy.value) endBulk();
 }
 function endBulk() {
+  const at = listedBefore.findIndex(id => bulk.value?.ids.includes(id));
   bulk.value = undefined;
   checkedIds.value = [];
   confirmBulkDelete.value = false;
+  void focusBeside(at);
+}
+/** The bar goes, and the focus with it: to the row that is now where the first of them was, else the one before. */
+async function focusBeside(at: number) {
+  if (!table.value) return;
+  const held = document.activeElement;
+  // Someone who went elsewhere meanwhile stays there.
+  if (held && held !== document.body && !bulkBar.value?.contains(held)) return;
+  await nextTick();
+  // The page may be gone by now, or a dialog of its own (a super agent's) have come up.
+  if (!table.value || document.querySelector('[aria-modal="true"]')) return;
+  const here = new Set(visibleIds.value);
+  focusRow(
+    listedBefore.slice(Math.max(at, 0)).find(id => here.has(id)) ??
+      listedBefore
+        .slice(0, Math.max(at, 0))
+        .reverse()
+        .find(id => here.has(id)),
+  );
+}
+/** The last row went by itself (its menu, a key) with the focus in it. */
+watch(
+  () => visibleIds.value.length,
+  async count => {
+    if (count || !table.value?.contains(document.activeElement)) return;
+    await nextTick();
+    emptyAction.value?.focus();
+  },
+);
+async function cancelBulkDelete() {
+  confirmBulkDelete.value = false;
+  await nextTick();
+  deleteButton.value?.focus();
 }
 watch(bulkBusy, now => {
   if (!now && bulk.value) endBulk();
@@ -373,6 +447,7 @@ function relative(at?: string | null) {
       </div>
 
       <div
+        ref="table"
         :class="['sessions-table', { 'has-bar': checked.length || bulk }]"
         role="table"
         :aria-label="t('All sessions')"
@@ -395,6 +470,7 @@ function relative(at?: string | null) {
         <LeavingRows :rows="filtered" :row-key="entryId" :busy="busySessions" v-slot="{ row: entry, leaving }"
           ><div
             v-leaving="leaving"
+            :data-row-session="entry.session.id"
             role="row"
             :class="[
               'sessions-row',
@@ -468,31 +544,42 @@ function relative(at?: string | null) {
                 :size="16"
             /></span></div
         ></LeavingRows>
-        <Skeleton v-if="!sessions.length && sessionsLoading" kind="rows" :count="6" :label="t('Loading sessions…')" />
-        <p v-else-if="!filtered.length" class="sessions-empty" role="status">
-          {{ t(hasFilters ? "No session matches these filters." : "No sessions yet.") }}
-        </p>
+        <Skeleton v-if="!sessions.length && !known" kind="rows" :count="6" :label="t('Loading sessions…')" />
+        <div v-else-if="!filtered.length" class="sessions-empty">
+          <p role="status">{{ t(emptyText) }}</p>
+          <button ref="emptyAction" type="button" class="secondary-button" @click="nextStep.run">
+            <Icon v-if="nextStep.icon" :name="nextStep.icon" :size="14" />{{ t(nextStep.label) }}
+          </button>
+        </div>
       </div>
 
       <!-- After the list, so that it pushes no row aside as it comes and covers none at the end. -->
-      <div v-if="checked.length || bulk" class="sessions-bulk" role="toolbar" :aria-label="t('Selected sessions')">
+      <div
+        v-if="checked.length || bulk"
+        ref="bulkBar"
+        class="sessions-bulk"
+        role="toolbar"
+        :aria-label="t('Selected sessions')"
+      >
         <strong v-if="bulk" class="sessions-bulk-running" role="status"
           ><Spinner :size="13" />{{ t(BULK_LABELS[bulk.kind], { count: bulk.ids.length }) }}</strong
         >
         <strong v-else>{{ t("{count} selected", { count: checked.length }) }}</strong>
         <button class="text-button" :disabled="!!bulk" @click="invert">{{ t("Invert selection") }}</button>
         <span class="flex-spacer" />
-        <template v-if="confirmBulkDelete">
+        <div v-if="confirmBulkDelete" v-confirm-bar class="sessions-bulk-confirm">
           <span class="sessions-bulk-warning">{{
             t("Delete {count} sessions? Their records and conversations are removed and cannot be restored.", {
               count: toDelete.length,
             })
           }}</span>
+          <button class="small-button" data-cancel :disabled="!!bulk" @click="cancelBulkDelete">
+            {{ t("Cancel") }}
+          </button>
           <ActionButton class="small-button danger" :busy="!!bulk" :busy-label="t('Deleting…')" @click="bulkDelete">{{
             t("Delete permanently")
           }}</ActionButton>
-          <button class="small-button" :disabled="!!bulk" @click="confirmBulkDelete = false">{{ t("Cancel") }}</button>
-        </template>
+        </div>
         <template v-else>
           <button
             class="small-button"
@@ -509,6 +596,7 @@ function relative(at?: string | null) {
             <Icon name="restore" :size="13" />{{ t("Restore") }}
           </button>
           <button
+            ref="deleteButton"
             class="small-button danger"
             :disabled="!!bulk || !toDelete.length"
             :title="t('Only archived or temporary sessions can be deleted.')"
@@ -632,6 +720,13 @@ function relative(at?: string | null) {
   align-items: center;
   gap: var(--space-2);
 }
+.sessions-bulk-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
 .sessions-bulk-warning {
   color: var(--danger-ink);
 }
@@ -745,6 +840,10 @@ function relative(at?: string | null) {
   color: var(--danger-ink);
 }
 .sessions-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
   padding: var(--space-6);
   text-align: center;
   color: var(--muted);
@@ -775,6 +874,9 @@ function relative(at?: string | null) {
   }
   .sessions-bulk {
     bottom: -8px;
+  }
+  .sessions-empty button {
+    min-height: 40px;
   }
   .sessions-table.has-bar :is(.sessions-row, .sessions-title, input, .icon-button) {
     scroll-margin-bottom: 104px;

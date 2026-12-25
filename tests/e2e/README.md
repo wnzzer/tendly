@@ -37,6 +37,13 @@ The fixture clients answer by scenario: a message reading `approve`, `ask`,
 `write`, `hold`, `fail`, `subagent`… makes Claude's stand-in behave that way
 (see the `switch` in `claude-cli.mjs`); anything else is answered "Hello 🦊".
 
+## First open
+
+`first-open.e2e.mjs` opens an instance with nothing in it, desktop and phone,
+light and dark, and follows what it offers until a first message is answered. It
+also records every frame of the start: no button may show and go again.
+`TENDLY_E2E_SHOTS=dir` saves a picture of each step.
+
 ## Focused fields
 
 `session-badge.e2e.mjs` puts a session in every state beside fifteen finished

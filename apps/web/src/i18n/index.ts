@@ -2293,6 +2293,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   Archived: "已归档",
   "No session matches these filters.": "没有符合筛选条件的会话。",
   "No sessions yet.": "还没有会话。",
+  "No sessions yet. Add a workspace first.": "还没有会话，先添加一个工作区。",
+  "Every session here is archived.": "会话都已归档。",
   Dark: "深色",
   Light: "浅色",
   "Match system": "跟随系统",

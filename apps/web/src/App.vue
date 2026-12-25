@@ -127,6 +127,7 @@ import { conversationCache } from "./features/conversation-cache";
 import { backTargetFor, hasUnsavedWork, rememberPane, resolveReference } from "./features/app-shell";
 import { layoutInTrouble, useCanvasPersistence } from "./features/canvas-persistence";
 import { opensOnArrival, replaceSession, useSessionChanges } from "./features/session-changes";
+import { useDelayed } from "./features/delayed";
 import { paletteItems as buildPaletteItems, shortcutHint } from "./features/palette-items";
 import { WORKSPACE_GIT, useWorkspaceGit } from "./features/workspace-git";
 import { vMenuFit } from "./features/menu-fit";
@@ -271,8 +272,15 @@ const page = computed(() =>
  * with workspaces shows, so nothing on show moves when they arrive. A browser
  * that last saw none (sidebar-head.ts) holds nothing.
  */
-const hadWorkspaces =
-  readSidebarHead(typeof window === "undefined" ? undefined : window.localStorage)?.search !== false;
+const lastHead = readSidebarHead(typeof window === "undefined" ? undefined : window.localStorage);
+const hadWorkspaces = lastHead?.search !== false;
+/** The workspaces have been read, so that none in the list means there are none. */
+const workspacesKnown = ref(false);
+/** Not known yet, and the answer is on its way or waits for the sign-in. */
+const undecided = computed(() => !workspacesKnown.value && (loading.value || showAuth.value));
+/** Nor is there a last time to go by: what depends on it is not drawn, rather than drawn and taken back. */
+const unseen = computed(() => undecided.value && !lastHead);
+const slowStart = useDelayed(() => undecided.value && !showAuth.value);
 const roomHeld = computed(() => loading.value && !workspaces.value.length && hadWorkspaces);
 /** The file panel belongs to the canvas: Settings (and Usage inside it) take the room, and the canvas gets it back. */
 const explorerShown = computed(() => explorerOpen.value && !!explorerWorkspace.value && page.value !== "settings");
@@ -1101,6 +1109,11 @@ async function quickSession(
     quickBusy.value = false;
   }
 }
+/** From a page over the canvas: the session opens on the canvas, so that is shown first. */
+async function newSessionFromPage() {
+  await router.push({ name: "canvas" });
+  await quickSession(contextWorkspace.value?.id);
+}
 /** Created from a tab strip's "+", so it lands in that stack. */
 function createSessionInPane(targetId: string, provider: ProviderKind, ephemeral: boolean) {
   const pane = flattenPanes(layout.value.root).find(item => item.id === targetId);
@@ -1230,6 +1243,7 @@ async function refreshResources() {
     ]);
     if (registryRevision === workspaceRegistryRevision) {
       workspaces.value = workspaceList;
+      workspacesKnown.value = true;
       if (!workspaceList.some(workspace => workspace.id === selectedWorkspaceId.value))
         selectedWorkspaceId.value = workspaceList[0]?.id ?? "";
     }
@@ -1402,7 +1416,13 @@ const PALETTE_COMMANDS = PREFIX_COMMANDS.filter(
 );
 const allPaletteItems = computed(() =>
   buildPaletteItems(
-    { sessions: sessions.value, workspaces: workspaces.value, here: contextWorkspace.value, t },
+    {
+      sessions: sessions.value,
+      workspaces: workspaces.value,
+      here: contextWorkspace.value,
+      known: workspacesKnown.value,
+      t,
+    },
     {
       openSession,
       quickSession: (id, provider) => void quickSession(id, provider),
@@ -1810,6 +1830,7 @@ async function bootstrap() {
     serverVersion.value = health.version;
     setBackendCapabilities(health);
     workspaces.value = workspaceList;
+    workspacesKnown.value = true;
     sessions.value = sessionList;
     profiles.value = profileList;
     const preferred =
@@ -2012,7 +2033,7 @@ onUnmounted(() => {
           ><span class="top-crumb-tail">{{ topCrumbTail }}</span></template
         >
       </div>
-      <div class="top-actions">
+      <div :class="['top-actions', { unseen }]">
         <span v-if="loading || !apiOnline" class="connection-badge"
           ><i :class="['state-dot', apiOnline ? 'connected' : 'stopped']" />{{
             t(loading ? "Connecting" : apiOnline ? "Host connected" : "Offline")
@@ -2359,6 +2380,9 @@ onUnmounted(() => {
             <p>{{ t("Opening workspace…") }}</p>
           </div>
         </template>
+        <div v-else-if="undecided" class="pane-empty" role="status">
+          <p v-if="slowStart && !showAuth">{{ t("Connecting to host…") }}</p>
+        </div>
         <section v-else class="welcome-screen">
           <div class="welcome-composition" aria-hidden="true">
             <span class="welcome-tile"><Icon name="spark" :size="35" /></span
@@ -2399,6 +2423,7 @@ onUnmounted(() => {
           :keep-busy-ids="keepBusyIds"
           :delete-busy-ids="deleteBusyIds"
           :sessions-loading="sessionsLoading"
+          :known="workspacesKnown"
           :initial-archive="route.query.archive === 'archived' ? 'archived' : 'current'"
           :highlight-id="typeof route.query.highlight === 'string' ? route.query.highlight : undefined"
           @back="leavePage"
@@ -2410,6 +2435,8 @@ onUnmounted(() => {
           @delete-sessions="deleteSessions"
           @keep-session="keepSession"
           @refresh-sessions="refreshSessions"
+          @add-workspace="showWorkspace = true"
+          @new-session="newSessionFromPage"
         />
         <SystemPage v-else-if="page === 'system'" :sessions="sessions" @back="leavePage" @open-session="openSession" />
         <UsagePage
@@ -2426,7 +2453,7 @@ onUnmounted(() => {
         :aria-label="t('Close file explorer')"
         @click="explorerOpen = false"
       />
-      <aside v-else-if="explorerRoom" class="explorer-panel explorer-room" aria-hidden="true" />
+      <aside v-else-if="explorerRoom" :class="['explorer-panel', 'explorer-room', { unseen }]" aria-hidden="true" />
       <aside v-if="explorerShown && explorerWorkspace" class="explorer-panel">
         <div class="explorer-workspace-control">
           <label
@@ -2773,6 +2800,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* Whether there are workspaces is not known yet: their room is held, and nothing in it shown. */
+.top-actions.unseen > :not(.connection-badge),
+.explorer-room.unseen {
+  visibility: hidden;
+}
 /* The prefix: a quiet label over the status bar, and after a pause the map of
    keys above it, four columns of key and action. */
 .prefix-hint {
