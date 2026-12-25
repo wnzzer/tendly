@@ -2,7 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ApiConnectionError, ApiError } from "./api.ts";
 import { acknowledgeDraft, restoreSent, takeSent } from "./chat-model.ts";
-import { deliveryUncertain, pendingMessage, settleAccepted, settleFailed } from "./message-delivery.ts";
+import {
+  deliveryUncertain,
+  forgetFailed,
+  outgoingMessages,
+  pendingMessage,
+  refuseSent,
+  settleAccepted,
+  settleFailed,
+  withOutgoing,
+} from "./message-delivery.ts";
 
 const session = { endpoint_profile_id: "work", configuration_revision: 3 };
 const sending = (text = "hello") => ({ text, pending: pendingMessage("m1", text.trim(), text, session) });
@@ -68,7 +77,7 @@ test("a message that may have arrived stays pending and is not resent", () => {
   const draft = sending();
   settleFailed(draft, "m1", "hello", new ApiConnectionError("POST"));
   assert.equal(draft.pending.state, "unknown");
-  assert.match(draft.notice, /Delivery is uncertain/);
+  assert.match(draft.notice, /may have been sent/);
 });
 
 test("a failure for a message already replaced changes nothing", () => {
@@ -186,4 +195,87 @@ test("a failed turn's message sent again never touches the composer", () => {
     settleFailed(failed, "m1", wire, refused);
     assert.equal(failed.text, text);
   }
+});
+
+const said = (id, text = "hello") => ({ type: "message", id, role: "user", text });
+const states = draft => outgoingMessages(draft).map(({ id, state }) => `${id} ${state}`);
+
+test("a sent message is shown from the moment it leaves until the conversation has it, once", () => {
+  const draft = taken();
+  assert.deepEqual(states(draft), ["m1 sending"]);
+  settleAccepted(draft, "m1", "hello", { accepted: true, id: "m1" });
+  assert.equal(draft.pending, undefined, "the next one can be sent");
+  assert.deepEqual(states(draft), ["m1 accepted"]);
+  assert.equal(outgoingMessages(draft)[0].note, undefined);
+
+  const items = [{ type: "message", role: "assistant", id: "a", text: "hi" }];
+  const rows = withOutgoing(items, outgoingMessages(draft), () => undefined);
+  assert.deepEqual(
+    rows.map(row => row.id),
+    ["a", "m1"],
+  );
+  // Its event is there but the draft has not heard yet: still one row, the conversation's own.
+  const arrived = [...items, said("m1")];
+  assert.equal(
+    withOutgoing(arrived, outgoingMessages(draft), () => undefined),
+    arrived,
+  );
+  acknowledgeDraft(draft, [said("m1")]);
+  assert.deepEqual(states(draft), []);
+});
+
+test("an event that comes before the receipt leaves nothing behind", () => {
+  const draft = taken();
+  acknowledgeDraft(draft, [said("m1")]);
+  settleAccepted(draft, "m1", "hello", { accepted: true, id: "m1" });
+  assert.deepEqual(states(draft), []);
+  // The same when what comes back is a failure: it was sent, and nothing says otherwise.
+  const lost = taken();
+  acknowledgeDraft(lost, [said("m1")]);
+  settleFailed(lost, "m1", "hello", new ApiConnectionError("POST"));
+  assert.deepEqual(states(lost), []);
+  assert.equal(lost.text, "");
+  assert.equal(lost.notice, undefined);
+});
+
+test("a refused message stays beside its reason until the next one is sent", () => {
+  const draft = taken();
+  settleFailed(draft, "m1", "hello", refused);
+  assert.deepEqual(outgoingMessages(draft), [{ id: "m1", content: "hello", state: "failed", reason: "Bad request" }]);
+  assert.equal(draft.text, "hello");
+  forgetFailed(draft);
+  assert.deepEqual(states(draft), []);
+  const closed = taken();
+  refuseSent(closed, "The target is closed");
+  assert.equal(closed.pending, undefined);
+  assert.deepEqual(states(closed), ["m1 failed"]);
+});
+
+test("an uncertain message says it may have been sent, and is shown once through a retry", () => {
+  const draft = taken();
+  settleFailed(draft, "m1", "hello", new ApiError("Server error", 500));
+  const [message] = outgoingMessages(draft);
+  assert.equal(message.state, "unknown");
+  assert.match(message.note, /may have been sent/);
+  assert.equal(message.reason, "Server error");
+  draft.pending.state = "sending";
+  assert.deepEqual(states(draft), ["m1 sending"]);
+  settleAccepted(draft, "m1", "hello", { accepted: true, id: "m1", duplicate: true });
+  assert.deepEqual(states(draft), ["m1 accepted"]);
+  assert.equal(draft.text, "");
+});
+
+test("messages the server holds are each shown until delivered, through a fresh read of the conversation", () => {
+  const draft = taken();
+  settleAccepted(draft, "m1", "hello", { accepted: true, id: "m1", delivery: "queued" });
+  draft.pending = pendingMessage("m2", "more", "more", session);
+  settleAccepted(draft, "m2", "more", { accepted: true, id: "m2", delivery: "parked" });
+  draft.pending = pendingMessage("m3", "last", "last", session);
+  settleAccepted(draft, "m3", "last", { accepted: true, id: "m3" });
+  assert.deepEqual(states(draft), ["m1 accepted", "m2 accepted", "m3 accepted"]);
+  assert.match(outgoingMessages(draft)[0].note, /Queued/);
+  assert.equal(outgoingMessages(draft)[1].parked, true);
+  // A conversation read whole has whatever was delivered: one it lacks (older than its page) is not at its end.
+  acknowledgeDraft(draft, [said("m1")], true);
+  assert.deepEqual(states(draft), ["m2 accepted"]);
 });
