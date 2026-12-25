@@ -84,7 +84,7 @@ test('a brain reloads its endpoint on restart and drops overrides on switch and 
   // The panel is narrow: the ring stands alone, its figures kept for the hover and a wider pane.
   await meter.filter({ hasText: '76k' }).waitFor({ state: 'attached' });
   const title = async () =>
-    (await page.locator('.orch-chat .context-ring svg').getAttribute('aria-label')).replace(/,/g, '');
+    (await page.locator('.orch-chat .context-ring').getAttribute('title')).replace(/,/g, '');
   await until(async () => (await title()).includes('80000'), 10000, 'configured window beside the usable budget');
   await setWindow(a, 96000);
   await api('/endpoint-profiles/' + a.id, { environment: environment('after') }, 'PATCH');
