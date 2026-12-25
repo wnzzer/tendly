@@ -76,11 +76,21 @@ const escapeHatch = computed(() => !!props.session && !!escapeHatchSource(props.
  * never showing output: a restored layout, or a session stopped elsewhere. */
 const exitedInPlace = ref(false);
 const attachCount = ref(0);
-watch(running, live => {
+/** This process's end has been dealt with: it is told twice, on the terminal's stream and with the session's record. */
+let exitSeen = false;
+watch([() => props.session?.id, running], ([id, live], [before]) => {
   if (live) {
     attachCount.value++;
     exitedInPlace.value = false;
-  }
+    exitSeen = false;
+  } else if (
+    // The record came first. The view has to stay, to show the last screen.
+    id === before &&
+    !exitSeen &&
+    !ending.value &&
+    ["stopped", "failed"].includes(props.session?.status ?? "")
+  )
+    terminalExited.value();
 });
 watch(
   () => props.session?.id,
@@ -149,6 +159,7 @@ const terminalExited = computed(() => {
   const id = props.session?.id;
   const leave = escapeHatch.value;
   return () => {
+    if (props.session?.id === id) exitSeen = true;
     if (id) {
       if (props.session?.id === id && !leave) exitedInPlace.value = true;
       sessionConnections.ended(id);
