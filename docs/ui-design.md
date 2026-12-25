@@ -219,6 +219,7 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 | 行内小状态「正在进行」 | `Spinner` 加文字；不要再写新的转圈 |
 | 数值进度 | `ProgressBar`（多阶段用 `StageBar`）：`scaleX` 平滑过渡，数字直接变；未知时不传 `value`。`StageBar` 传 `enter`（这条进度的名字）时，首次出现从 0 长出，之后重新挂载也不再播 |
 | 弹层、折叠、分区切换 | `reveal` / `menu-in`：短促淡入加 4px 位移 |
+| 收起一大段（工单面板里的一个需求） | `<Transition name="fold">`：展开用 `reveal`，收起用 `row-leave` 整段收拢；超过 40 张工单时直接开合 |
 | 列表新增一项 | `useFreshKeys` 加 `.reveal`，只动新增的那一项 |
 | 列表删除一项 | `LeavingRows` 加 `v-leaving`：正在删除的那一行原地淡出并收拢，约 180ms，下面的跟着合上 |
 
@@ -267,7 +268,7 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 - 聊天消息流、流式输出、输入框，以及长列表的排序和筛选；长列表不用 `TransitionGroup`，它每次更新都要量每一行。
 - 首次出现的整批内容、轮询刷新后没有变化的内容。
 - 为了把动画播完而推迟操作或结果。
-- 只动 `transform` / `translate` / `opacity`，不动 `width`、`height`、`box-shadow`、`filter`。例外有两处：额度环和上下文环的 `stroke-dasharray`，面积很小；被删除的行用 `row-leave` 收拢高度。后者若只用 `transform`，就得逐行测量再搬动后面每一行，长列表更慢也更容易出错；而它只在用户删除时跑一次，一次操作不超过 40 行。
+- 只动 `transform` / `translate` / `opacity`，不动 `width`、`height`、`box-shadow`、`filter`。例外有三处：额度环和上下文环的 `stroke-dasharray`，面积很小；被删除的行用 `row-leave` 收拢高度；收起一个需求时，整段作为一个元素用同一个 `row-leave`。删除的行若只用 `transform`，就得逐行测量再搬动后面每一行，长列表更慢也更容易出错；而它只在用户删除时跑一次，一次操作不超过 40 行。
 - 只有真正进行中的小图标、未知进度条，以及 `StageBar` 里运行中的那一段可以循环，前提是该阶段确有工单在跑（与面板的运行数同一口径，只在等备用端点等情况不算）；否则它完全静止，各段宽度不变。
 - `prefers-reduced-motion: reduce` 下全部位移和循环关闭，状态要靠文字和形状仍能看懂。
 
@@ -291,6 +292,7 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 | 弹出的提示 | 都进同一摞，在当前窗格的输入框上方；不盖输入框、审批、确认条和弹窗里的按钮，互相不重叠（自动）；细则见下 | `showToast`、`ToastHost` |
 | 空状态 | 一句说明，加一个能点的下一步；筛选无结果时给「清除筛选」 | 参照 `SessionsPage` |
 | 右键与更多 | 两处内容一致；菜单和它的子菜单在任何宽度下都不超出窗口，放不下就滚动，内容换成确认问题或窗口变小时重新定位；关闭或确认后焦点回到那一行，那一行被删掉了就到相邻的一行（自动） | `RowMenu`、`RowMore`、`MenuItems`、`followFocus` |
+| 待办 | 同一批待办只在一处展开，别处只留数字；几处的数字用同一个来源；折叠或筛选藏住待办时，标题或数字要说出来（自动，超级 agent 页） | `waiting-once.e2e.mjs` |
 | 大量数据 | 100 条不铺满整屏；计数写筛选后的数；批量操作栏始终看得见：放在列表后面、贴住窗口底边，出现时不推动行，滚到底不盖住最后一行；还有更多时看得出来 | `VirtualRows` |
 | 标签和行内按钮 | 附带的标签（如提交上的分支）最多显示 2 个加「+n」，窄到两个都读不出时只留 1 个，当前的排第一，正文始终看得到；详情里点「+n」看全部。按钮有自己的位置，不压在文字上，放不下就换到下一行（`git-history.e2e.mjs` 自动检查 Git 历史和差异） | `GitRefs`、`GitDiffLines` |
 | 手机 | 可点区域至少 40×40（图标可以小），互相不重叠，紧挨着的不能是看不出来的删除（自动，390 和 320 宽）；能横向滑动的露出半个，当前那个滑到看得见的地方（设置分类自动） | `BottomSheet`、`navPeek` |

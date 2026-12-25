@@ -3,7 +3,7 @@
  * What a row opens in place instead of sending the person to its page: one
  * line to answer or nudge its worker, or the endpoint it moves to.
  */
-import { computed, nextTick, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import type { EndpointProfile } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 import { isComposingKey } from "./ime";
@@ -30,9 +30,12 @@ const emit = defineEmits<{
   send: [text: string];
   swap: [configuration: TicketConfiguration];
   restartAndDeliver: [text?: string];
+  /** What is written so far. */
+  draft: [text: string];
 }>();
 const { t } = useI18n();
 const text = ref(props.prefill ?? "");
+watch(text, written => emit("draft", written));
 const endpoint = ref(props.initial);
 const field = ref<HTMLInputElement | HTMLSelectElement>();
 const profile = computed(() => props.destinations.find(item => item.id === endpoint.value));

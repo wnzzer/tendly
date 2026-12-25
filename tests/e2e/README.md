@@ -88,6 +88,15 @@ in a second late, one after another: more than 8px fails.
 header, on a desktop, in a pane of 300 pixels and on a phone: the subject stays
 in view and the hunk's buttons overlap none of its words.
 
+## What waits for the person
+
+`waiting-once.e2e.mjs` has twelve things wait at a super agent (work to accept,
+questions, blocked workers, a plan, approvals) and checks that they are listed in
+one place at a time, that the top, the ticket panel and the sidebar show the same
+number, that the number leads to each of them, folded or filtered away as they
+may be, and that a requirement folds with the shared motion. Run it for any
+change to the panel or to what counts as waiting.
+
 ## Toasts
 
 `toast-place.e2e.mjs` puts a ticket's toast and a plain one on the page and
