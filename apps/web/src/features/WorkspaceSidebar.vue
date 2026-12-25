@@ -15,6 +15,7 @@ import {
 import type { WorkspaceGroup } from "./workspace-groups";
 import { recentDays } from "./recent-sessions";
 import { isSessionArchived } from "./session-list";
+import { STATE_LABEL, type SessionState } from "./session-badge";
 import { useI18n } from "../i18n";
 import { isComposingKey } from "./ime";
 import Icon from "./Icon.vue";
@@ -121,9 +122,14 @@ const listedSessions = computed(() =>
           !isBrain(session.id) && (!superAgentHidden.value.has(session.id) || session.id === props.selectedSessionId),
       ),
 );
+/** What the page calls each state, for the search. */
+const statusLabels = computed(() =>
+  Object.fromEntries((Object.keys(STATE_LABEL) as SessionState[]).map(state => [state, t(STATE_LABEL[state])])),
+);
 const groups = computed(() =>
   groupWorkspaces(props.workspaces, listedSessions.value, {
     query: query.value,
+    statusLabels: statusLabels.value,
     selectedWorkspaceId: props.selectedWorkspaceId,
     preferences: preferences.value,
     searchExpanded: searchExpanded.value,
@@ -441,11 +447,11 @@ defineExpose({ revealSession });
             ><i class="state-dot waiting" />{{ group.waitingCount }}</span
           >
           <span
-            v-else-if="group.activeCount"
+            v-else-if="group.workingCount"
             class="workspace-active-count"
-            :title="t('{count} active sessions', { count: group.activeCount })"
-            :aria-label="t('{count} active sessions', { count: group.activeCount })"
-            >{{ group.activeCount }}</span
+            :title="t('{count} sessions at work', { count: group.workingCount })"
+            :aria-label="t('{count} sessions at work', { count: group.workingCount })"
+            >{{ group.workingCount }}</span
           >
           <div class="workspace-group-actions">
             <button

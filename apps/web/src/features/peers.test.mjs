@@ -173,7 +173,17 @@ test("a session there is waiting, working, idle or stopped, whether it is a chat
   assert.equal(remoteState(session("a", { activity: "waiting_for_approval", status: "running" })), "waiting");
   assert.equal(remoteState(session("a", { activity: "working", status: "running" })), "working");
   assert.equal(remoteState(session("a", { activity: "idle", status: "running" })), "idle");
-  assert.equal(remoteState(session("a", { status: "running" })), "working", "a terminal says only that it runs");
+  assert.equal(
+    remoteState(session("a", { status: "running" })),
+    "idle",
+    "an older one does not say, so nothing is claimed",
+  );
+  assert.equal(
+    remoteState(session("a", { provider: "terminal", status: "running" })),
+    "open",
+    "it says only that it runs",
+  );
+  assert.equal(remoteState(session("a", { provider: "terminal" })), "stopped");
   assert.equal(remoteState(session("a", { status: "waiting" })), "waiting");
   assert.equal(remoteState(session("a")), "stopped");
 });

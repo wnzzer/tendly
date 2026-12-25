@@ -1989,7 +1989,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{count} changes": "{count} 项变更",
   "{count} change": "{count} 项变更",
   "Layout {status}": "布局：{status}",
-  "{count} active sessions": "{count} 个活跃会话",
+  "{count} sessions at work": "{count} 个会话在干活",
   Saved: "已保存",
   "Saving…": "保存中…",
   "Save failed": "保存失败",

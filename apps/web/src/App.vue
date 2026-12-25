@@ -171,7 +171,8 @@ const activeSessions = computed(() =>
   sessions.value.filter(session => ["running", "waiting", "starting"].includes(session.status)),
 );
 /** The status bar's dot breathes for work under way, as a session's mark does, not for clients left open. */
-const sessionsWorking = computed(() => sessions.value.some(session => sessionState(session) === "working"));
+/** Those with a turn under way; a client stays open long after its last one. */
+const sessionsWorking = computed(() => sessions.value.filter(session => sessionState(session) === "working").length);
 const sessionProviders = computed(() =>
   Object.fromEntries(sessions.value.map(session => [session.id, session.provider])),
 );
@@ -2545,7 +2546,7 @@ onUnmounted(() => {
         @open="openSettings('system')"
       /><span class="status-agent-count"
         ><i :class="['state-dot', sessionsWorking ? 'running' : 'stopped']" />{{
-          t("{count} active sessions", { count: activeSessions.length })
+          t("{count} sessions at work", { count: sessionsWorking })
         }}</span
       >
     </footer>

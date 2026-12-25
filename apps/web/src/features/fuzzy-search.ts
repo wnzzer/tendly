@@ -1,5 +1,6 @@
-/** Local-only subsequence search. No prompts or filenames are sent to a search service. */
-export function fuzzyScore(query: string, text: string): number | null {
+/** Local-only subsequence search. No prompts or filenames are sent to a search service.
+ * A word in `whole` (lower case) is only found written out, not by its letters. */
+export function fuzzyScore(query: string, text: string, whole?: ReadonlySet<string>): number | null {
   const haystack = text.normalize("NFKC").toLocaleLowerCase();
   const tokens = query.normalize("NFKC").toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
   if (!tokens.length) return 0;
@@ -10,6 +11,7 @@ export function fuzzyScore(query: string, text: string): number | null {
       score += exact / 100 - token.length * 2;
       continue;
     }
+    if (whole?.has(token)) return null;
     let from = 0,
       previous = -1;
     for (const character of token) {

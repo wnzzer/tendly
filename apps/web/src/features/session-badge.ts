@@ -44,6 +44,29 @@ export const STATE_LABEL: Record<SessionState, string> = {
   failed: "failed",
   stopped: "stopped",
 };
+/** What a search finds a session by besides `STATE_LABEL`: how it stands, not that its client is open. */
+const STATE_WORDS: Record<SessionState, string> = {
+  waiting: "waiting",
+  starting: "starting",
+  working: "working running",
+  idle: "idle",
+  open: "open",
+  failed: "failed",
+  stopped: "stopped",
+};
+export type StateLabels = Partial<Record<SessionState, string>>;
+export const stateWords = (session: Standing, labels?: StateLabels): string => {
+  const state = sessionState(session);
+  return `${STATE_WORDS[state]} ${labels?.[state] ?? ""}`;
+};
+/** The single words among them. Each names a state, so a search takes it whole: "running" is not found in the
+ * letters of a long path. "open" is too common a word for that. */
+export const wholeStateWords = (labels?: StateLabels): ReadonlySet<string> =>
+  new Set(
+    [...Object.values(STATE_WORDS).flatMap(words => words.split(" ")), ...Object.values(labels ?? {})]
+      .map(word => word.normalize("NFKC").toLocaleLowerCase())
+      .filter(word => word !== "open" && !/\s/.test(word)),
+  );
 /** What a tooltip says beyond the word, where there is no mark to look at. */
 export const STATE_HINT: Partial<Record<SessionState, string>> = {
   idle: "Nothing under way; its client is still open",

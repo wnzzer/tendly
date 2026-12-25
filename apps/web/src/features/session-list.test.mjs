@@ -41,7 +41,8 @@ test("current list hides archived sessions regardless of whether their agent is 
 });
 
 test("global search combines fuzzy title, provider, workspace and localized status metadata", () => {
-  assert.deepEqual(ids({ query: "frnt tlbr cdx running" }), ["one"]);
+  assert.deepEqual(ids({ query: "frnt tlbr cdx idle" }), ["one"]);
+  assert.deepEqual(ids({ query: "tlbr running" }), [], "its client is open, and nothing is under way");
   assert.deepEqual(ids({ query: "实名认证 claude" }), ["two"]);
   assert.deepEqual(ids({ query: "ＣＯＤＥＸ" }), ["one"]);
   assert.deepEqual(ids({ query: "等待", statusLabels: { waiting: "等待确认" } }), ["two"]);

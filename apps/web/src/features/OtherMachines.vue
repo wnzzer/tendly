@@ -89,7 +89,13 @@ const shown = computed(() =>
     .filter(({ view }) => !view.hidden),
 );
 
-const STATE_LABELS = { waiting: "Waiting for you", working: "Working", idle: "Idle", stopped: "Stopped" } as const;
+const STATE_LABELS = {
+  waiting: "Waiting for you",
+  working: "Working",
+  idle: "Idle",
+  open: "Terminal open",
+  stopped: "Stopped",
+} as const;
 
 /** A tab here, like one of this machine's sessions. What it holds is fetched then, not before. */
 function open(machine: MachineSessions, row: MachineRow) {
@@ -133,7 +139,7 @@ function open(machine: MachineSessions, row: MachineRow) {
         <span
           v-else-if="view.working"
           class="other-machine-count"
-          :title="t('{count} active sessions', { count: view.working })"
+          :title="t('{count} sessions at work', { count: view.working })"
           >{{ view.working }}</span
         >
       </button>
@@ -335,8 +341,9 @@ function open(machine: MachineSessions, row: MachineRow) {
 .other-machine-state.working {
   background: var(--accent);
 }
-.other-machine-state.idle {
-  background: var(--teal);
+/* As for the sessions here: nothing under way, no mark. */
+.other-machine-state:is(.idle, .open) {
+  background: none;
 }
 .other-machine-state.waiting {
   background: var(--warn);

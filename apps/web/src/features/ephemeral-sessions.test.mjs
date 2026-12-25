@@ -303,14 +303,14 @@ test("a temporary window stays in its workspace list, because it is open and in 
   );
 });
 
-test("a running temporary session counts as active, since it is a real running client", () => {
-  const busy = session("busy", { ephemeral: true, status: "running" });
+test("a temporary session at work counts, since it is a real client", () => {
+  const busy = session("busy", { ephemeral: true, status: "running", activity: "working" });
   const [group] = groupWorkspaces([alpha], [busy], { selectedWorkspaceId: alpha.id });
   assert.deepEqual(
     group.sessions.map(item => item.id),
     [busy.id],
   );
-  assert.equal(group.activeCount, 1);
+  assert.equal(group.workingCount, 1);
 });
 
 test("the sidebar row marks a temporary session and only then offers to keep it", async () => {

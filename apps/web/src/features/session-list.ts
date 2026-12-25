@@ -1,7 +1,7 @@
 import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
 import { providerLabel } from "./clients";
 import { fuzzyScore } from "./fuzzy-search";
-import { sessionState, type SessionState } from "./session-badge";
+import { sessionState, stateWords, wholeStateWords, type SessionState, type StateLabels } from "./session-badge";
 
 export type SessionArchiveFilter = "current" | "archived" | "all";
 /** Temporary windows are kept out of workspace lists, so the library is the only
@@ -15,7 +15,7 @@ export interface SessionListOptions {
   status?: SessionState | "";
   archive?: SessionArchiveFilter;
   ephemeral?: SessionEphemeralFilter;
-  statusLabels?: Partial<Record<SessionState, string>>;
+  statusLabels?: StateLabels;
 }
 
 export interface SessionListEntry {
@@ -42,6 +42,7 @@ export function filterSessionList(
   const seen = new Set<string>();
   const archive = options.archive ?? "current",
     ephemeral = options.ephemeral ?? "all";
+  const whole = wholeStateWords(options.statusLabels);
   const matches: (SessionListEntry & { score: number; index: number; updated: number })[] = [];
   sessions.forEach((session, index) => {
     if (seen.has(session.id)) return;
@@ -64,11 +65,11 @@ export function filterSessionList(
         workspace?.name,
         workspace?.root_path,
         session.workspace_id,
-        session.status,
-        options.statusLabels?.[sessionState(session)],
+        stateWords(session, options.statusLabels),
       ]
         .filter(Boolean)
         .join(" "),
+      whole,
     );
     if (score === null) return;
     const timestamp = Date.parse(session.updated_at || session.created_at);

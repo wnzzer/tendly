@@ -25,7 +25,7 @@ const session = (id, workspace_id, title = id, status = "stopped", provider = "c
 });
 const workspaces = [workspace("alpha", "Frontend"), workspace("beta", "后端服务"), workspace("empty")];
 const sessions = [
-  session("a1", "alpha", "Refactor payment", "running"),
+  { ...session("a1", "alpha", "Refactor payment", "running"), activity: "working" },
   session("a2", "alpha", "Fix toolbar"),
   session("b1", "beta", "修复实名认证流程", "waiting", "claude_code"),
 ];
@@ -33,28 +33,28 @@ const sessions = [
 test("workspaces own exactly their sessions and retain empty workspaces without inventing orphan groups", () => {
   const groups = groupWorkspaces(workspaces, [...sessions, session("orphan", "unknown"), sessions[0]]);
   assert.deepEqual(
-    groups.map(group => [group.workspace.id, group.sessions.map(item => item.id), group.activeCount]),
+    groups.map(group => [group.workspace.id, group.sessions.map(item => item.id), group.workingCount]),
     [
       ["alpha", ["a1", "a2"], 1],
-      ["beta", ["b1"], 1],
+      ["beta", ["b1"], 0],
       ["empty", [], 0],
     ],
   );
 });
 
-test("archived sessions stay out of ordinary workspace groups and active counts until restored", () => {
+test("archived sessions stay out of ordinary workspace groups and counts until restored", () => {
   const archived = { ...sessions[0], archived_at: "2026-09-13T00:00:00Z" };
   const grouped = groupWorkspaces(workspaces, [archived, ...sessions]);
   assert.deepEqual(
     grouped[0].sessions.map(item => item.id),
     ["a2"],
   );
-  assert.equal(grouped[0].activeCount, 0);
+  assert.equal(grouped[0].workingCount, 0);
   assert.equal(grouped[0].totalSessions, 1);
   assert.deepEqual(groupWorkspaces(workspaces, [archived], { query: "payment" }), []);
   const restored = groupWorkspaces(workspaces, [{ ...archived, archived_at: null }]);
   assert.equal(restored[0].sessions[0].id, archived.id);
-  assert.equal(restored[0].activeCount, 1);
+  assert.equal(restored[0].workingCount, 1);
   assert.equal(archived.status, "running");
 });
 
@@ -97,6 +97,26 @@ test("workspace-name search reveals its sessions; session search retains only ma
     groups.map(group => [group.workspace.id, group.sessions.map(item => item.id), group.totalSessions]),
     [["alpha", ["a2"], 2]],
   );
+});
+
+test("a search for a state finds the sessions that are in it, not every one with its client open", () => {
+  const list = [
+    { ...session("busy", "alpha", "Refactor payment", "running"), activity: "working" },
+    { ...session("done", "alpha", "Review numbers in the evening", "running"), activity: "idle" },
+    session("old", "alpha", "Fix toolbar", "running"),
+    session("named", "alpha", "Keep it running"),
+  ];
+  const statusLabels = { working: "工作中", idle: "空闲" };
+  const found = query =>
+    groupWorkspaces([{ ...workspace("alpha"), root_path: "/run/nnn/ing" }], list, { query, statusLabels }).flatMap(
+      group => group.sessions.map(item => item.id).sort(),
+    );
+  assert.deepEqual(found("工作中"), ["busy"]);
+  assert.deepEqual(found("工作"), ["busy"]);
+  assert.deepEqual(found("running"), ["busy", "named"], "by its state or its title, not by the letters of a path");
+  assert.deepEqual(found("空闲"), ["done", "old"]);
+  assert.deepEqual(found("payment 工作中"), ["busy"]);
+  assert.equal(groupWorkspaces([workspace("alpha")], list)[0].workingCount, 1);
 });
 
 test("Chinese and NFKC/fullwidth provider searches remain local fuzzy matches", () => {

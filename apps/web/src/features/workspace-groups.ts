@@ -1,7 +1,7 @@
 import type { PaneNode, Session, Workspace } from "@tendly/protocol";
 import { providerLabel } from "./clients";
 import { fuzzyScore } from "./fuzzy-search";
-import { sessionState } from "./session-badge";
+import { sessionState, stateWords, wholeStateWords, type StateLabels } from "./session-badge";
 import { isSessionArchived } from "./session-list";
 
 export interface WorkspaceGroupPreferences {
@@ -21,7 +21,8 @@ export interface WorkspaceGroup {
   recentSessions: Session[];
   olderSessions: Session[];
   totalSessions: number;
-  activeCount: number;
+  /** Sessions with a turn under way: what the breathing marks say. */
+  workingCount: number;
   /** Sessions waiting on you: an approval or a question. */
   waitingCount: number;
   pinned: boolean;
@@ -31,6 +32,8 @@ export interface WorkspaceGroup {
 
 export interface WorkspaceGroupOptions {
   query?: string;
+  /** How each state is called on the page, for the search. */
+  statusLabels?: StateLabels;
   selectedWorkspaceId?: string;
   preferences?: WorkspaceGroupPreferences;
   /** Search expansion is temporary and must not overwrite the normal layout. */
@@ -52,6 +55,7 @@ export function emptyWorkspaceGroupPreferences(): WorkspaceGroupPreferences {
   };
 }
 
+/** Its client is open, whether or not it is doing anything. */
 const active = (session: Session) => ["starting", "running", "waiting"].includes(session.status);
 
 /** Running, temporary or selected sessions are always recent; so is one whose time cannot be read. */
@@ -69,6 +73,7 @@ export function groupWorkspaces(
 ): WorkspaceGroup[] {
   const preferences = options.preferences ?? emptyWorkspaceGroupPreferences();
   const query = options.query?.trim() ?? "";
+  const whole = wholeStateWords(options.statusLabels);
   const grouped = new Map<string, Session[]>();
   const seenSessions = new Set<string>();
   for (const session of sessions) {
@@ -88,9 +93,9 @@ export function groupWorkspaces(
   return workspaces
     .map((workspace, index) => {
       const allSessions = grouped.get(workspace.id) ?? [];
-      const activeCount = allSessions.filter(active).length;
+      const workingCount = allSessions.filter(session => sessionState(session) === "working").length;
       const waitingCount = allSessions.filter(session => sessionState(session) === "waiting").length;
-      const workspaceScore = fuzzyScore(query, `${workspace.name} ${workspace.root_path} ${workspace.id}`);
+      const workspaceScore = fuzzyScore(query, `${workspace.name} ${workspace.root_path} ${workspace.id}`, whole);
       const matchesWorkspace = workspaceScore !== null;
       const matches = allSessions
         .map((session, sessionIndex) => ({
@@ -98,13 +103,14 @@ export function groupWorkspaces(
           index: sessionIndex,
           score: fuzzyScore(
             query,
-            `${session.title} ${session.id} ${providerLabel(session.provider)} ${session.provider} ${workspace.name} ${workspace.root_path} ${session.status}`,
+            `${session.title} ${session.id} ${providerLabel(session.provider)} ${session.provider} ${workspace.name} ${workspace.root_path} ${stateWords(session, options.statusLabels)}`,
+            whole,
           ),
         }))
         .filter((item): item is { session: Session; index: number; score: number } => item.score !== null)
         .sort((a, b) => a.score - b.score || a.index - b.index);
       const visibleSessions = matchesWorkspace ? allSessions.slice() : matches.map(item => item.session);
-      const defaultExpanded = workspace.id === options.selectedWorkspaceId || activeCount > 0;
+      const defaultExpanded = workspace.id === options.selectedWorkspaceId || allSessions.some(active);
       const normalExpanded = Object.hasOwn(preferences.expanded, workspace.id)
         ? preferences.expanded[workspace.id]
         : defaultExpanded;
@@ -126,7 +132,7 @@ export function groupWorkspaces(
         recentSessions,
         olderSessions,
         totalSessions: allSessions.length,
-        activeCount,
+        workingCount,
         waitingCount,
         pinned: pinned.has(workspace.id),
         expanded,
