@@ -5,6 +5,8 @@ import { useI18n } from "../i18n";
 export interface Explained {
   text: string;
   original: string;
+  /** What puts it right, for a place that can offer it as a button. */
+  remedy?: "pull";
 }
 
 const statusOf = (cause: unknown) => (cause instanceof ApiError ? cause.status : undefined);
@@ -24,6 +26,24 @@ const DISK_FULL = "The disk is full on the machine Tendly runs on. Free some spa
 const NOT_PERMITTED =
   "The machine Tendly runs on does not permit it. Check the permissions of the file or folder, then try again.";
 const REFUSED = "Tendly does not allow this. The original message says what was refused.";
+
+/** Why a remote took no push. It says so itself, in lines `said` leaves out: these are told by all of its words. */
+const NOT_PUSHED: [RegExp, string, Explained["remedy"]?][] = [
+  [
+    /\[remote rejected\].*\(protected branch|protected branch update failed|not allowed to (?:force )?push code to protected branches/i,
+    "The branch is protected there. Push to another branch and open a merge request, or ask someone who may change it.",
+  ],
+  [
+    /Permission to \S+ denied to |not allowed to push code to this project|Write access to repository not granted|deploy key does not have write access/i,
+    "The account Git uses may read this repository, but not write to it. Ask for write access, or use another account.",
+  ],
+  // `[remote rejected]` with the same reason is a rule of the remote, which no pull changes.
+  [
+    /^\s*!.*\[rejected\].*\((?:fetch first|non-fast-forward)\)/m,
+    "The remote has new commits. Pull them first, then push again.",
+    "pull",
+  ],
+];
 
 /** The causes that are told for certain, by the words they come with; the first that fits is said. */
 const KNOWN: [RegExp, string][] = [
@@ -73,6 +93,8 @@ export function explainError(action: string, cause: unknown, { reads = false } =
       ? unsure("The connection to Tendly was lost. Once it is back, check how things stand before trying again.")
       : failed("Tendly cannot be reached. Check the network and that Tendly is running, then try again.");
   if (statusOf(cause) === 401) return failed(SIGNED_OUT);
+  const refused = NOT_PUSHED.find(([pattern]) => pattern.test(original));
+  if (refused) return { ...failed(refused[1]), ...(refused[2] ? { remedy: refused[2] } : {}) };
   const text = said(cause);
   const known = KNOWN.find(([pattern]) => pattern.test(text));
   if (known) return failed(known[1]);

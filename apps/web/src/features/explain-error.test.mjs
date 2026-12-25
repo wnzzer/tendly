@@ -42,6 +42,50 @@ test("an unknown cause is not guessed at", () => {
     assert.equal(say(cause), "没能保存 a.txt。");
 });
 
+test("a push the remote did not take says why, and offers to pull only when that puts it right", () => {
+  const push = line => new ApiError(`To https://x.invalid/a.git\n${line}\nerror: failed to push some refs`, 409);
+  for (const line of [
+    "!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)",
+    "!\trefs/heads/main:refs/heads/main\t[rejected] (non-fast-forward)",
+    " ! [rejected]        main -> main (fetch first)",
+  ]) {
+    const { text, remedy, original } = explainError("推送到 origin/main", push(line));
+    assert.equal(text, "没能推送到 origin/main。远程有新的提交，先拉取再推送。");
+    assert.equal(remedy, "pull");
+    assert.match(original, /rejected/);
+  }
+  for (const [line, next] of [
+    ["!\ta:a\t[remote rejected] (protected branch hook declined)", /受保护/],
+    [
+      "remote: GitLab: You are not allowed to push code to protected branches on this project.\n!\ta:a\t[remote rejected] (pre-receive hook declined)",
+      /受保护/,
+    ],
+    [
+      "ERROR: Permission to a/b.git denied to someone.\nfatal: Could not read from remote repository.",
+      /没有这个仓库的写权限/,
+    ],
+    [
+      "remote: You are not allowed to push code to this project.\nfatal: unable to access 'https://x.invalid/': The requested URL returned error: 403",
+      /没有这个仓库的写权限/,
+    ],
+  ]) {
+    const { text, remedy } = explainError("推送", push(line));
+    assert.match(text, next);
+    assert.equal(remedy, undefined, line);
+  }
+  // A rule of the remote's own, a lease that is out of date, a tag that is there: not told apart, so not guessed at.
+  for (const line of [
+    "remote: error: denying non-fast-forward refs/heads/main\n!\ta:a\t[remote rejected] (non-fast-forward)",
+    "!\ta:a\t[remote rejected] (pre-receive hook declined)",
+    "!\ta:a\t[rejected] (stale info)",
+    "!\tv1:v1\t[rejected] (already exists)",
+  ]) {
+    const { text, remedy } = explainError("推送", push(line));
+    assert.equal(text, "没能推送。", line);
+    assert.equal(remedy, undefined);
+  }
+});
+
 test("a write nobody answered is not said to have failed; a read is", () => {
   const late = new DOMException("The operation timed out.", "TimeoutError");
   for (const cause of [new ApiConnectionError("PUT"), late, new ApiError("Git command timed out", 504)])

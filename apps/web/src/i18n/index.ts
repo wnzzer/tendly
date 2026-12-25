@@ -1553,6 +1553,12 @@ export const zhCN: Readonly<Record<string, string>> = {
   "change what {name} may do here": "修改 {name} 在本机的权限",
   "look for machines on your tailnet": "查找 tailnet 上的机器",
   "read the Git status": "读取 Git 状态",
+  "The branch is protected there. Push to another branch and open a merge request, or ask someone who may change it.":
+    "这个分支在远程受保护。换一个分支推送再发起合并请求，或者找有权限的人处理。",
+  "The account Git uses may read this repository, but not write to it. Ask for write access, or use another account.":
+    "Git 用的账号没有这个仓库的写权限。申请写权限，或换一个账号。",
+  "The remote has new commits. Pull them first, then push again.": "远程有新的提交，先拉取再推送。",
+  Pull: "拉取",
   "fetch from the remotes": "从远程获取",
   "pull {upstream}": "拉取 {upstream}",
   "push to {upstream}": "推送到 {upstream}",

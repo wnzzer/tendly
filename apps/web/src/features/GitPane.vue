@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, provide, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from "vue";
 import type { GitBranches, GitOutcome, GitRemote, GitStash, GitStatus } from "@tendly/protocol";
-import { ApiConnectionError, errorMessage } from "./api";
+import { ApiConnectionError, ApiError, errorMessage } from "./api";
 import { explainError, type Explained } from "./explain-error";
 import InlineError from "./InlineError.vue";
 import { gitFailureMatters } from "./workspace-git";
@@ -65,6 +65,10 @@ const problem = ref<Explained>(),
   readProblem = ref<Explained>();
 /** Why the status itself could not be read: not a repository, or no Git. The pane then has nothing to act on. */
 const unavailable = ref("");
+/** Why nothing is known of the repository yet: it could not be asked, which does not say there is none. */
+const unread = ref<Explained>();
+/** Whether there is a repository to show and act on. */
+const shown = computed(() => !unavailable.value && !unread.value);
 const revision = ref(0),
   stashCount = ref(0),
   treeCount = ref(0);
@@ -100,17 +104,19 @@ async function readStatus() {
     if (!alive || requestId !== statusRevision) return;
     status.value = next;
     known = true;
-    readProblem.value = undefined;
+    readProblem.value = unread.value = undefined;
     emit("changed", next);
   } catch (cause) {
     if (!alive || requestId !== statusRevision) return;
     // Not being answered says nothing about the repository: what is shown stays.
-    if (known && gitFailureMatters(cause))
-      readProblem.value = explainError(t("read the Git status"), cause, { reads: true });
+    const untold = gitFailureMatters(cause) || (cause instanceof ApiError && cause.status >= 500);
+    const explained = () => explainError(t("read the Git status"), cause, { reads: true });
+    if (known && gitFailureMatters(cause)) readProblem.value = explained();
     else {
       known = false;
       status.value = { branch: null, files: [] };
-      unavailable.value = errorMessage(cause);
+      unread.value = untold ? explained() : undefined;
+      if (!untold) unavailable.value = errorMessage(cause);
     }
   } finally {
     if (alive && requestId === statusRevision) loading.value = false;
@@ -144,6 +150,15 @@ async function loadRepo() {
   }
 }
 
+const root = ref<HTMLElement>();
+/** Reads a repository that could not be read before. The button for it goes once it is, and the focus moves on. */
+async function readAgain() {
+  void loadRepo();
+  await refreshed();
+  await nextTick();
+  if (document.activeElement === document.body)
+    root.value?.querySelector<HTMLElement>(".git-tabs [aria-selected=true], .git-unavailable button")?.focus();
+}
 /** Read everything again: after a branch moved elsewhere, or on request. */
 function reload() {
   error.value = "";
@@ -273,6 +288,13 @@ const push = () =>
     pushing(),
     t("push to {upstream}", { upstream: status.value.upstream ?? "" }),
   );
+/** Pulls what a push was refused for. What comes next is to push again, so the focus is left on that. */
+async function pullFirst() {
+  await pull();
+  await nextTick();
+  if (alive && document.activeElement === document.body)
+    root.value?.querySelector<HTMLElement>(problem.value ? ".git-problem button" : ".git-push")?.focus();
+}
 async function publish() {
   if (!status.value.branch) return;
   let remote = remoteName.value;
@@ -515,7 +537,7 @@ watch(
     running.value = undefined;
     status.value = { branch: null, files: [] };
     known = false;
-    problem.value = readProblem.value = undefined;
+    problem.value = readProblem.value = unread.value = undefined;
     error.value = "";
     warning.value = "";
     void refresh();
@@ -549,6 +571,7 @@ const tabs = computed(() => [
 
 <template>
   <section
+    ref="root"
     :class="['git-pane', { 'is-phone': mobile, 'show-diff': mobile && detailOpen, 'is-working': busy || running }]"
   >
     <div class="content-toolbar git-toolbar">
@@ -557,7 +580,7 @@ const tabs = computed(() => [
           ><Icon name="branch" :size="14" /><span>{{ status.branch || t("Detached HEAD") }}</span
           ><small>{{ t("Own directory") }}</small></span
         ><WorkspaceBranchMenu
-          v-else-if="!unavailable"
+          v-else-if="shown"
           :key="workspaceId"
           :workspace-id="workspaceId"
           :branch="status.branch"
@@ -570,7 +593,7 @@ const tabs = computed(() => [
           >{{ status.upstream }}</span
         ></span
       >
-      <span v-if="!unavailable" class="toolbar-buttons git-sync">
+      <span v-if="shown" class="toolbar-buttons git-sync">
         <template v-if="status.upstream">
           <ActionButton
             :class="['git-sync-button', { due: status.behind }]"
@@ -584,7 +607,7 @@ const tabs = computed(() => [
             <Icon name="download" :size="16" /><span v-if="status.behind">{{ status.behind }}</span>
           </ActionButton>
           <ActionButton
-            :class="['git-sync-button', { due: status.ahead }]"
+            :class="['git-sync-button', 'git-push', { due: status.ahead }]"
             :busy="isRunning('push')"
             :busy-label="t('Pushing…')"
             :disabled="busy"
@@ -639,7 +662,7 @@ const tabs = computed(() => [
         </button>
       </span>
     </div>
-    <nav v-if="!unavailable" class="git-tabs" role="tablist" :aria-label="t('Git views')">
+    <nav v-if="shown" class="git-tabs" role="tablist" :aria-label="t('Git views')">
       <button
         v-for="tab in tabs"
         :key="tab.id"
@@ -696,7 +719,17 @@ const tabs = computed(() => [
       :error="(problem ?? readProblem)!"
       dismissible
       @dismiss="problem = readProblem = undefined"
-    />
+    >
+      <button
+        v-if="problem?.remedy === 'pull' && status.upstream"
+        type="button"
+        class="text-button git-pull-first"
+        :disabled="busy"
+        @click="pullFirst"
+      >
+        {{ t("Pull") }}
+      </button>
+    </InlineError>
     <div v-if="error" class="inline-error git-message" role="alert">
       <span>{{ error }}</span><button
         type="button"
@@ -737,6 +770,12 @@ const tabs = computed(() => [
         <summary>{{ t("Details") }}</summary>
         <code>{{ unavailable }}</code>
       </details>
+    </div>
+    <div v-else-if="unread" class="pane-empty git-unread">
+      <InlineError :error="unread" />
+      <ActionButton class="small-button" :busy="loading" :busy-label="t('Loading…')" @click="readAgain">
+        <Icon name="refresh" :size="14" />{{ t("Retry") }}
+      </ActionButton>
     </div>
     <GitChanges v-else-if="view === 'changes'" @stash="stash" />
     <GitHistory v-else-if="view === 'history'" />

@@ -196,3 +196,65 @@ test('a failed action gives its button back, and the question stays', async () =
   assert.ok(await bar.locator('.danger').isEnabled());
   assert.equal(await read(join(root, 'a.txt')), 'two\n');
 });
+
+test('a push refused for commits the remote got meanwhile offers to pull, and then goes through', async () => {
+  const { root, remote, git, page, pane, shot } = await open();
+  // Somebody else's commit, made in a clone of the bare remote beside it.
+  const other = `${root}-other`;
+  execFileSync('git', ['clone', '-qb', 'main', remote, other], { stdio: 'ignore' });
+  const there = (...args) => execFileSync('git', ['-c', 'user.name=o', '-c', 'user.email=o@example.invalid', ...args], { cwd: other, stdio: 'ignore' });
+  await writeFile(join(other, 'theirs.txt'), 'theirs\n');
+  there('add', '.'); there('commit', '-qm', 'Theirs'); there('push', '-q', 'origin', 'HEAD:main');
+
+  const said = pane.locator('.explained-error'), push = button(pane, '推送到 origin/main');
+  await push.click();
+  await said.waitFor();
+  assert.match(await said.locator('.explained-text').innerText(), /^没能推送到 origin\/main。远程有新的提交，先拉取再推送。\s*拉取$/);
+  assert.match(await said.locator('pre').textContent(), /\[rejected\]/);
+  await shot('push-behind');
+  await until(() => said.getByRole('button', { name: '拉取' }).isEnabled(), 8000, 'the way out');
+  await said.getByRole('button', { name: '拉取' }).click();
+  await until(() => git('log', '--format=%s').includes('Theirs'), 8000, 'their commit here');
+  await until(async () => (await pane.locator('.spinner').count()) === 0, 8000, 'the pull to settle');
+  assert.equal(await said.count(), 0);
+  await until(() => page.evaluate(() => document.activeElement?.classList.contains('git-push')), 3000, 'the focus on pushing again');
+  await page.keyboard.press('Enter');
+  await until(() => git('--git-dir', remote, 'log', '--format=%s', 'main').includes('Ahead'), 8000, 'the push');
+  await until(async () => (await pane.locator('.spinner').count()) === 0, 8000, 'the push to settle');
+
+  // Refused by a rule of the remote: no pull changes that, so none is offered.
+  await writeFile(join(remote, 'hooks', 'pre-receive'), '#!/bin/sh\necho "GitLab: You are not allowed to push code to protected branches on this project."\nexit 1\n', { mode: 0o755 });
+  git('commit', '-q', '--allow-empty', '-m', 'Refused');
+  await push.click();
+  await said.waitFor();
+  assert.match(await said.locator('.explained-text').innerText(), /受保护/);
+  assert.equal(await said.getByRole('button', { name: '拉取' }).count(), 0);
+  assert.deepEqual(browser.errors.filter(error => !/^409 POST \/api\/workspaces\/[^/]+\/git\/push$/.test(error)), []);
+});
+
+test('Git opened with nobody answering says it could not be read, and shows the repository once it can', async () => {
+  const { page, pane, shot } = await open();
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  for (const [name, answer] of [
+    ['no connection', route => route.abort('connectionrefused')],
+    ['a gateway in between', route => route.fulfill({ status: 502, json: { error: 'Bad gateway' } })],
+  ]) {
+    await page.route(/\/git\//, answer);
+    await page.reload();
+    const said = pane.locator('.git-unread');
+    await said.waitFor({ timeout: 10000 });
+    assert.match(await said.locator('.explained-text').innerText(), /^没能读取 Git 状态。/, name);
+    assert.equal(await pane.locator('.git-unavailable').count(), 0, `${name}: it is not said to be no repository`);
+    assert.equal(await pane.getByRole('button', { name: '初始化仓库' }).count(), 0, name);
+    await shot(`unread-${name.replaceAll(' ', '-')}`);
+    const again = said.getByRole('button', { name: '重试' });
+    await again.click();
+    await until(() => again.isEnabled(), 5000, 'the answer to the second time');
+    assert.equal(await pane.locator('.git-unavailable').count(), 0, name);
+    await page.unroute(/\/git\//, answer);
+    await again.click();
+    await until(async () => (await pane.locator('.git-file').count()) === 4, 8000, 'the changes');
+    assert.equal(await said.count(), 0);
+    await until(() => page.evaluate(() => !!document.activeElement?.closest('.git-tabs')), 3000, 'the focus in the pane');
+  }
+});
