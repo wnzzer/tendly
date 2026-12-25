@@ -8,6 +8,7 @@ import {
   isConflictedFile,
   isStagedFile,
   parseUnifiedDiff,
+  stillToDiscard,
 } from "./git-model.ts";
 
 const diff = `diff --git a/a.txt b/a.txt
@@ -97,4 +98,14 @@ test("the graph keeps a lane per line of history and joins merges", () => {
   );
   assert.deepEqual(tips[1].lanes, [0]);
   assert.deepEqual(tips[1].into, []);
+});
+
+test("a discard keeps to the files it named, as they were when it asked", () => {
+  const file = (path, worktree, index = " ") => ({ path, index, worktree });
+  const asked = [file("a", "M"), file("b", "M"), file("c", "D"), file("new", "?", "?")];
+  const names = files => stillToDiscard(asked, files).map(entry => entry.path);
+  assert.deepEqual(names([...asked, file("later", "M")]), ["a", "b", "c", "new"], "one that joined is not added");
+  // Staged; out of the index, so it would be deleted; written again since; gone.
+  assert.deepEqual(names([file("a", " ", "M"), file("b", "?", "?"), file("c", "M")]), []);
+  assert.deepEqual(names([file("a", "M", "M"), file("b", "U", "U")]), ["a"], "a conflict is not discarded");
 });

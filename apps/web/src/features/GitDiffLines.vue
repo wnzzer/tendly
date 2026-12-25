@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { parseUnifiedDiff } from "./git-model";
+import ActionButton from "./ActionButton.vue";
 import { useI18n } from "../i18n";
 
 /** A unified diff, line-numbered. With `actions`, each hunk's header offers
@@ -9,6 +10,8 @@ const props = defineProps<{
   diff: string;
   actions?: { id: string; label: string; danger?: boolean }[];
   busy?: boolean;
+  /** `action:hunk` being carried out: its button shows it. */
+  running?: string;
 }>();
 const emit = defineEmits<{ hunk: [action: string, index: number] }>();
 const { t } = useI18n();
@@ -21,16 +24,16 @@ const rows = computed(() => parseUnifiedDiff(props.diff));
       <span class="line-number">{{ line.before }}</span><span class="line-number">{{ line.after }}</span
       ><code>{{ line.text || " " }}</code>
       <span v-if="line.kind === 'hunk' && actions?.length" class="diff-hunk-actions">
-        <button
+        <ActionButton
           v-for="action in actions"
           :key="action.id"
-          type="button"
+          :busy="running === `${action.id}:${line.hunk}`"
           :class="{ danger: action.danger }"
           :disabled="busy"
           @click="emit('hunk', action.id, line.hunk!)"
         >
           {{ action.label }}
-        </button>
+        </ActionButton>
       </span>
     </div>
   </div>
