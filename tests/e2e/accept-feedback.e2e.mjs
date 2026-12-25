@@ -99,7 +99,7 @@ test('accepting a ticket answers at once and holds back only that ticket', async
   await page.route(ACCEPT, route => route.continue({ postData: JSON.stringify({ report_id: 1 }) }));
   await open(c);
   await button('验收').click();
-  const reason = dialog.getByRole('alert');
+  const reason = dialog.locator('.inline-error');
   await reason.waitFor();
   t.diagnostic(`refused: ${(await reason.innerText()).trim()}`);
   await button('验收').waitFor();

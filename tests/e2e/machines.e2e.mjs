@@ -167,7 +167,7 @@ test("an agent here lists the other machine's sessions by naming it", async () =
   assert.equal(sessions.isError, false, sessions.content[0].text);
   const result = JSON.parse(sessions.content[0].text);
   assert.equal(result.machine, 'box-there');
-  assert.deepEqual(result.result.map(session => session.title), ['claude_code e2e']);
+  assert.deepEqual(result.result.sessions.map(session => session.title), ['claude_code e2e']);
   // Starting one there takes a session of this machine; a call from outside one is told so.
   const refused = await mine.api('/agent/call', { name: 'tendly_spawn', arguments: { provider: 'codex', prompt: 'hi', machine: 'box-there' } });
   assert.equal(refused.isError, true);

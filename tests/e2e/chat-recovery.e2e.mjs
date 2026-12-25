@@ -566,7 +566,7 @@ for (const way of Object.keys(WAYS)) {
     sends.answer = route => route.continue();
     show();
     await putBack(pane, text).click();
-    await page.getByText('这条消息已经发出').waitFor();
+    await page.locator('.toast-message', { hasText: '这条消息已经发出' }).waitFor();
     await pane.locator('.chat-outgoing').waitFor({ state: 'detached' });
     if (way === 'direct') {
       // The page reads on from where its stream stopped, and has the message.
@@ -673,7 +673,7 @@ test('set aside, a message that did arrive is not put back, and leaves for its o
     sends.answer = route => route.continue();
     if (text === texts[0]) {
       await putBack(pane, text).click();
-      await page.getByText('这条消息已经发出').waitFor();
+      await page.locator('.toast-message', { hasText: '这条消息已经发出' }).waitFor();
       show();
     } else {
       show();

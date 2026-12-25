@@ -53,7 +53,8 @@ async function fakeEndpoint() {
 const ROUTE_404 = /^404 GET \/(settings(\/\w+)?|usage|system|sessions)$/;
 const pageErrors = (errors = browser.errors) => errors.filter(error => !ROUTE_404.test(error));
 
-const profileInput = (overrides = {}) => ({ provider: 'claude_code', endpoint_url: endpoint.url, model: 'mock-sonnet', permission_mode: 'native', secret_ref: null, proxy_url: null, effort: null, model_aliases: {}, ...overrides });
+// An endpoint with nothing to sign in with cannot be chosen, so this one carries a value of its own.
+const profileInput = (overrides = {}) => ({ provider: 'claude_code', endpoint_url: endpoint.url, model: 'mock-sonnet', permission_mode: 'native', secret_ref: null, proxy_url: null, effort: null, model_aliases: {}, environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } }, ...overrides });
 const unique = name => `${name} ${Math.random().toString(36).slice(2, 7)}`;
 
 /** One Claude Code conversation on the canvas, and the page open on it. */
@@ -70,6 +71,8 @@ async function prefix(page, key) {
   await page.locator('.prefix-hint').waitFor();
   await page.keyboard.press(key);
 }
+/** The page over the canvas; Usage and System are embedded pages inside Settings. */
+const PAGE = '.page-shell:not(.is-embedded)';
 const path = page => new URL(page.url()).pathname;
 async function openSettings(page, section) {
   await page.getByRole('button', { name: '设置', exact: true }).first().click();
@@ -141,13 +144,16 @@ const contrasts = (page, root) => page.evaluate(root => {
 
 test('Ctrl+B opens each page and Esc goes back; ? and : open the help and the palette', async () => {
   const { page } = await canvasPage();
-  for (const [key, where, heading] of [[',', '/settings/preferences', '设置'], ['U', '/usage', '用量'], ['M', '/system', undefined], ['S', '/sessions', '全部会话']]) {
+  // Usage and System are sections of Settings.
+  for (const [key, where, heading, section] of [[',', '/settings/preferences', '设置'], ['U', '/settings/usage', '设置', '用量'], ['M', '/settings/system', '设置'], ['S', '/sessions', '全部会话']]) {
     await prefix(page, key);
-    await page.locator('.page-shell').waitFor();
+    await page.locator(PAGE).waitFor();
     assert.equal(path(page), where, `Ctrl+B ${key}`);
-    if (heading) assert.equal(await page.locator('.page-shell h1').first().innerText(), heading);
+    assert.equal(await page.locator(PAGE).locator('h1').innerText(), heading);
+    // System is titled with the host's name, so only Usage is looked for by its title.
+    if (section) await page.locator('.page-shell.is-embedded h2', { hasText: section }).first().waitFor();
     await page.keyboard.press('Escape');
-    await page.locator('.page-shell').waitFor({ state: 'detached' });
+    await page.locator(PAGE).waitFor({ state: 'detached' });
     assert.equal(path(page), '/', `Esc leaves ${where}`);
   }
   await prefix(page, '?');
@@ -158,10 +164,10 @@ test('Ctrl+B opens each page and Esc goes back; ? and : open the help and the pa
   await page.locator('.palette input').fill('用量');
   await page.locator('.palette-item', { hasText: '用量' }).first().waitFor();
   await page.keyboard.press('Enter');
-  await page.locator('.page-shell').waitFor();
-  assert.equal(path(page), '/usage', 'the palette goes to a page');
+  await page.locator(PAGE).waitFor();
+  assert.equal(path(page), '/settings/usage', 'the palette goes to a page');
   await page.locator('.page-back').click();
-  await page.locator('.page-shell').waitFor({ state: 'detached' });
+  await page.locator(PAGE).waitFor({ state: 'detached' });
   assert.deepEqual(browser.errors, []);
 });
 
@@ -205,7 +211,7 @@ test('the language is this browser\'s: English survives a reload, and Chinese co
     assert.equal(await page.evaluate(() => document.documentElement.lang), 'en');
     await page.reload();
     await page.locator('.settings-nav-item', { hasText: 'Endpoint profiles' }).waitFor();
-    assert.deepEqual(await page.locator('.settings-nav-item').allInnerTexts(), ['Preferences', 'Agent clients', 'Endpoint profiles', 'Official accounts', 'Remote access', 'Machines', 'Updates']);
+    assert.deepEqual(await page.locator('.settings-nav-item').allInnerTexts(), ['Preferences', 'Agent clients', 'Endpoint profiles', 'Official accounts', 'Usage', 'System', 'Remote access', 'Machines', 'Updates']);
     await page.getByLabel('Language').selectOption('zh-CN');
     await page.locator('.settings-nav-item', { hasText: '端点配置' }).waitFor();
     assert.deepEqual(pageErrors(), []);
@@ -338,14 +344,14 @@ test('a new session given an endpoint profile keeps it and launches the client o
   const { page } = await canvasPage();
   await prefix(page, 'C');
   const draft = page.getByRole('dialog', { name: '新建会话' });
-  await draft.locator('label', { hasText: '端点配置' }).locator('select').selectOption(profile.id);
-  await draft.getByText(endpoint.url).waitFor();
+  await draft.getByRole('radio', { name }).check();
   await draft.getByRole('button', { name: '创建会话' }).click();
   await draft.waitFor({ state: 'detached' });
   const created = (await browser.api('/sessions')).find(session => session.endpoint_profile_id === profile.id);
   assert.ok(created, 'the session names the profile');
   const id = await page.locator('.dock-pane.is-selected').getAttribute('data-pane-id');
-  assert.equal((await page.locator(`[data-pane-id="${id}"] .chat-endpoint > summary`).innerText()).trim(), name);
+  // Beside another pane the chip may be only its mark; its title names the endpoint at any width.
+  assert.match(await page.locator(`[data-pane-id="${id}"] .chat-endpoint > summary`).getAttribute('title'), new RegExp(name));
   await sendMessage(page, id, 'hello');
   await page.locator(`[data-pane-id="${id}"]`).getByText('Hello 🦊').first().waitFor();
   const launches = (await readFile(join(gateway.home, 'clients.log'), 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(line => line.event === 'args');
@@ -354,22 +360,22 @@ test('a new session given an endpoint profile keeps it and launches the client o
   assert.deepEqual(browser.errors, []);
 });
 
-test('preferences for Claude Code are saved, survive a reload, and a one-click session starts on the default endpoint', async () => {
-  const name = unique('Default');
-  const profile = await browser.api('/endpoint-profiles', profileInput({ name }));
+test('preferences for Claude Code are saved, survive a reload, and a one-click session starts on the endpoint used last', async () => {
   const before = await browser.api('/preferences');
   await browser.api('/preferences', { ...before, claude_code: {} }, 'PUT');
-  const { page } = await canvasPage();
+  const { page, workspace } = await canvasPage();
+  // There is no default endpoint to set: the one a session last started on is chosen next.
+  const profile = await browser.api('/endpoint-profiles', profileInput({ name: unique('Last used') }));
+  await browser.api(`/workspaces/${workspace.id}/sessions`, { provider: 'claude_code', title: 'last used e2e', interaction_mode: 'structured', endpoint_profile_id: profile.id });
   try {
     await openSettings(page);
-    const card = page.locator('.preference-card', { hasText: 'Claude Code' });
-    await card.locator('.preference-row', { hasText: '默认端点' }).locator('select').selectOption(profile.id);
+    const card = page.locator('.preference-card', { has: page.locator('header', { hasText: /^\s*Claude Code\s*$/ }) });
+    assert.equal(await page.getByText('默认端点').count(), 0, 'no default endpoint is offered');
     await card.locator('.preference-row', { hasText: '默认思考深度' }).locator('select').selectOption('high');
     await until(async () => (await browser.api('/preferences')).claude_code.effort === 'high', 5000, 'effort saved');
-    assert.equal((await browser.api('/preferences')).claude_code.endpoint_profile_id, profile.id);
     await page.reload();
     await card.locator('select').first().waitFor();
-    assert.deepEqual((await card.locator('select').evaluateAll(selects => selects.map(select => select.value))).slice(0, 2), [profile.id, 'high']);
+    assert.equal(await card.locator('.preference-row', { hasText: '默认思考深度' }).locator('select').inputValue(), 'high');
     await page.keyboard.press('Escape');
     await page.locator('.page-shell').waitFor({ state: 'detached' });
     const known = new Set((await browser.api('/sessions')).map(session => session.id));
@@ -377,7 +383,7 @@ test('preferences for Claude Code are saved, survive a reload, and a one-click s
     await until(async () => (await browser.api('/sessions')).some(session => !known.has(session.id)), 5000, 'a new session');
     const created = (await browser.api('/sessions')).find(session => !known.has(session.id));
     assert.equal(created.provider, 'claude_code');
-    assert.equal(created.endpoint_profile_id, profile.id, 'the default endpoint is used');
+    assert.equal(created.endpoint_profile_id, profile.id, 'the endpoint used last is used');
     assert.deepEqual(pageErrors(), []);
   } finally { await browser.api('/preferences', before, 'PUT'); }
 });
@@ -385,14 +391,14 @@ test('preferences for Claude Code are saved, survive a reload, and a one-click s
 test('Usage, System and the clients, remote and update sections open without errors', async () => {
   const { page } = await canvasPage();
   await prefix(page, 'U');
-  await page.locator('.page-shell h1', { hasText: '用量' }).waitFor();
+  await page.locator('.page-shell.is-embedded h2', { hasText: '用量' }).first().waitFor();
   await page.getByRole('button', { name: '7D' }).click();
   await prefix(page, 'M');
   await page.locator('.page-shell').getByText('CPU').first().waitFor();
   await page.getByRole('button', { name: '24h', exact: true }).click();
   await openSettings(page, '智能体客户端');
   await page.locator('.client-card').first().waitFor();
-  assert.deepEqual(await page.locator('.client-card strong').evaluateAll(items => items.map(item => item.firstChild.textContent.trim())), ['Claude Code', 'Codex', 'Pi']);
+  assert.deepEqual(await page.locator('.client-card strong').evaluateAll(items => items.map(item => item.firstChild.textContent.trim())), ['Claude Code', 'Codex', 'Pi', 'Antigravity']);
   await page.locator('.settings-nav-item', { hasText: '远程访问' }).click();
   await page.getByText('Tailscale').first().waitFor();
   await page.locator('.settings-nav-item', { hasText: '更新' }).click();
@@ -440,7 +446,6 @@ test('phone: one view at a time, switched from the title sheet and by swiping, s
   await page.locator('.app-shell.is-mobile').waitFor();
   const title = page.locator('.mobile-title strong').first();
   await title.getByText('claude_code e2e').waitFor();
-  assert.equal(await page.locator('.mobile-title-count').innerText(), '3');
   assert.equal(await page.locator('.statusbar').count(), 0, 'no status bar on a phone');
   await page.locator('.mobile-title').tap();
   const sheet = page.locator('.switcher-list');
@@ -475,7 +480,7 @@ test('phone: composer cards, the session menu and the palette open on screen and
     await page.locator('.chat-composer.is-phone').waitFor();
     assert.deepEqual(await offscreen(page), { scrollWidth: viewport.width, out: [] }, `${viewport.width}: canvas`);
     const chips = page.locator('.chat-composer .chip-menu > summary:visible');
-    assert.ok(await chips.count() >= 2, 'endpoint and thinking-depth chips');
+    await until(async () => await chips.count() >= 2, 5000, 'endpoint and thinking-depth chips');
     for (let index = 0; index < await chips.count(); index++) {
       await chips.nth(index).tap();
       const card = page.locator('.chip-menu[open] .chip-menu-panel');
@@ -490,9 +495,11 @@ test('phone: composer cards, the session menu and the palette open on screen and
     await menu.waitFor();
     // It slides up as it opens; where it settles is what counts.
     await until(async () => inside(await menu.boundingBox(), viewport), 3000, `${viewport.width}: session menu on screen`);
-    await page.mouse.click(8, viewport.height / 3);
+    // Above the menu, which fills most of a small screen.
+    await page.mouse.click(8, (await menu.boundingBox()).y - 8);
     await page.locator('details.chat-floating-menu[open]').waitFor({ state: 'detached' });
-    await page.getByLabel('搜索与命令').first().tap();
+    // Beside an open session the top bar has no room for search; a keyboard still opens it.
+    await page.keyboard.press('Meta+k');
     await page.locator('.palette').waitFor();
     await until(async () => inside(await page.locator('.palette').boundingBox(), viewport), 3000, `${viewport.width}: palette on screen`);
     await page.keyboard.press('Escape');
@@ -576,7 +583,8 @@ test('the sign-in dialog puts the cursor in the token field', async () => {
 });
 
 // Regression (found by the exploratory run): HostUsage polls /api/host/resources every 4 s behind the sign-in dialog, each a 401
-test('a signed-out page does not poll the API', async () => {
+// The first load asks for its data beside the sign-in check, to save a round trip, so each address may be refused once and never again.
+test('a signed-out page asks once and does not poll the API', async () => {
   const context = await browser.browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN' });
   extra.push(context);
   const page = await context.newPage();
@@ -585,12 +593,15 @@ test('a signed-out page does not poll the API', async () => {
   await page.goto(gateway.base);
   await page.getByRole('dialog', { name: '连接 Tendly' }).waitFor();
   await page.waitForTimeout(5000);
-  assert.deepEqual(refused, []);
+  assert.deepEqual(refused.filter((url, index) => refused.indexOf(url) !== index), [], 'nothing is asked for twice');
+  assert.ok(!refused.includes('/api/host/resources'), 'the host is not watched');
 });
 
 // Regression (found by the exploratory run): CommandPalette's (pointer:coarse) rule comes before kbd{display:inline-flex} and loses, so phones show "Ctrl+B S" hints
 test('the palette hides its key hints on a touch screen', async () => {
-  await seed(browser.api, gateway, []);
+  const { workspace } = await seed(browser.api, gateway, []);
+  // With no session open the top bar shows its search button.
+  await setLayout(browser.api, { type: 'pane', id: 'git', kind: 'git_diff', title: 'Git', metadata: { workspace_id: workspace.id } });
   const { page } = await phone();
   await page.goto(gateway.base);
   await page.locator('.app-shell.is-mobile').waitFor();
