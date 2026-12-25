@@ -714,7 +714,9 @@ test("automatic failover waiting keeps its reason visible without asking the per
 
 test("the stage bar is lit only while a running ticket is at work", () => {
   const held = key =>
-    ticket(key, "running", { stall: { kind: "rate_limit", reason: "Primary was rate limited", pending_failover: true } });
+    ticket(key, "running", {
+      stall: { kind: "rate_limit", reason: "Primary was rate limited", pending_failover: true },
+    });
   assert.equal(stageAtWork([held("A"), held("B")]), false);
   // One goes on again.
   assert.equal(stageAtWork([held("A"), ticket("B", "running")]), true);

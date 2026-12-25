@@ -144,7 +144,9 @@ onBeforeUnmount(() => {
       @pointerleave="leave"
     >
       <template v-if="reading">
-        <strong :class="reading.meter.level">{{ t("Context {percent}% used", { percent: reading.meter.percent }) }}</strong>
+        <strong :class="reading.meter.level">{{
+          t("Context {percent}% used", { percent: reading.meter.percent })
+        }}</strong>
         <dl>
           <dt>{{ t("Used / limit") }}</dt>
           <dd>{{ reading.used }} / {{ reading.window }} tokens</dd>
