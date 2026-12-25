@@ -81,6 +81,24 @@ pub fn client_program(program: &str, args: &[String]) -> std::io::Result<(String
     process::launcher_with_node(program, args, &js_runtime().to_string_lossy())
 }
 
+/// `spec`'s native client with `args` instead of its own, in a process group of
+/// its own that is killed if dropped, without Tendly's secrets.
+pub fn client_command(
+    spec: &tendly_runtime::SpawnSpec,
+    args: &[&str],
+) -> std::io::Result<tokio::process::Command> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let (program, args) = client_program(&spec.program, &args)?;
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).current_dir(&spec.cwd).kill_on_drop(true);
+    for key in spec.env_remove.iter().cloned().chain(tendly_secrets()) {
+        command.env_remove(key);
+    }
+    command.envs(&spec.env);
+    process::own_group(command.as_std_mut());
+    Ok(command)
+}
+
 /// How often [`client_program`] was consulted on this thread. A test that starts
 /// a client's file by itself never touches it, which is exactly the bug a
 /// regression test needs to see.

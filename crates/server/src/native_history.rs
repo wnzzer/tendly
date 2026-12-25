@@ -1,9 +1,89 @@
-//! Supported metadata APIs only. Import links history; it never adopts an OS process.
+//! The sessions a client saved by itself, listed per workspace. Each client's
+//! own module reads them; nothing here writes to a client's files. Import links
+//! history; it never adopts an OS process.
 use crate::{ApiError, AppState};
 use serde::{Deserialize, Serialize};
-use std::{env, ffi::OsString, path::PathBuf, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tendly_domain::{ProviderKind, Session, WorkspaceId};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+mod claude;
+mod codex;
+mod gemini;
+mod pi;
+#[cfg(test)]
+mod tests;
+
+/// The most sessions one listing names.
+const LIMIT: usize = 500;
+/// The most conversation text one import carries.
+const MAX_TEXT: usize = 4 * 1024 * 1024;
+
+/// One saved session, as its client's module reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    id: String,
+    title: String,
+    /// Absent when the client's listing was already scoped to the workspace.
+    cwd: Option<String>,
+    time_ms: i64,
+    model: Option<String>,
+    effort: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    id: String,
+    role: &'static str,
+    text: String,
+}
+/// A saved conversation, and what it last ran with where the client says.
+#[derive(Debug, Default)]
+pub struct Transcript {
+    messages: Vec<Message>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+/// The text of a message's content, which is a string or a list of blocks.
+fn texts(content: &Value) -> Vec<&str> {
+    match content {
+        Value::String(text) => vec![text],
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+/// Whether a session was run in `cwd`, which is canonical.
+fn is_in(row: &Row, cwd: &Path) -> bool {
+    row.cwd.as_ref().is_none_or(|path| {
+        dunce::canonicalize(path).map_or_else(|_| Path::new(path) == cwd, |path| path == cwd)
+    })
+}
+fn clean(text: &str, limit: usize) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_control() && !matches!(c, '\t' | '\n') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(limit)
+        .collect()
+}
 
 #[derive(Clone)]
 pub struct NativeSource {
@@ -119,6 +199,135 @@ pub async fn list(
 ) -> Result<HistoryList, ApiError> {
     query(state, workspace, source_id, None).await
 }
+/// Ask the source's client module for its listing, or for one conversation.
+async fn read(
+    state: &AppState,
+    source: &NativeSource,
+    config_dir: &Path,
+    cwd: &Path,
+    native_id: Option<&str>,
+) -> Result<HistoryList, ApiError> {
+    #[cfg(test)]
+    if let Some(fixture) = tests::fixture(config_dir) {
+        return Ok(fixture);
+    }
+    let provider = source.provider;
+    let (config_dir, cwd) = (config_dir.to_owned(), cwd.to_owned());
+    if provider == ProviderKind::Codex {
+        let key = crate::adapters::adapter(provider).map_or("", |client| client.config_key());
+        let (_, env_remove) = crate::native_config::launch_environment(key, None);
+        let spec = tendly_runtime::SpawnSpec {
+            program: crate::clients::program(&state.state_dir, &provider),
+            args: Vec::new(),
+            cwd: cwd.clone(),
+            env: [(key.to_owned(), config_dir.to_string_lossy().into_owned())].into(),
+            env_remove,
+        };
+        return match native_id {
+            Some(id) => codex::transcript(&spec, id).await.map(conversation),
+            None => codex::list(&spec, LIMIT)
+                .await
+                .map(|found| listing(provider, &cwd, found)),
+        }
+        .map_err(ApiError::bad)
+        .and_then(|result| result);
+    }
+    let native_id = native_id.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let found = match (provider, native_id) {
+            (ProviderKind::ClaudeCode, None) => claude::list(&config_dir, &cwd, LIMIT),
+            (ProviderKind::Pi, None) => pi::list(&config_dir, &cwd, LIMIT),
+            (ProviderKind::Gemini, None) => {
+                gemini::list(&config_dir, &cwd, LIMIT).map_err(ApiError::bad)?
+            }
+            (ProviderKind::ClaudeCode, Some(id)) => {
+                return claude::transcript(&config_dir, &cwd, &id)
+                    .map_err(|_| ApiError::bad("Native session could not be read"))
+                    .and_then(conversation);
+            }
+            (ProviderKind::Pi, Some(id)) => {
+                return pi::transcript(&config_dir, &cwd, &id)
+                    .map_err(ApiError::bad)
+                    .and_then(conversation);
+            }
+            // agy still holds the conversation and reopens it itself.
+            (ProviderKind::Gemini, Some(_)) => return conversation(Transcript::default()),
+            _ => return Err(ApiError::bad("Unsupported history provider")),
+        };
+        listing(provider, &cwd, found)
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+fn listing(
+    provider: ProviderKind,
+    cwd: &Path,
+    (rows, truncated): (Vec<Row>, bool),
+) -> Result<HistoryList, ApiError> {
+    let items = rows
+        .into_iter()
+        .filter(|row| is_in(row, cwd))
+        .filter_map(|row| {
+            let title = clean(&row.title, 240);
+            Some(HistoryItem {
+                title: if title.is_empty() {
+                    row.id.clone()
+                } else {
+                    title
+                },
+                id: row.id,
+                provider,
+                cwd: cwd.to_string_lossy().into_owned(),
+                updated_at: chrono::DateTime::from_timestamp_millis(row.time_ms)?
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                imported_session_id: None,
+                model: row.model.map(|model| clean(&model, 128)),
+                effort: row.effort.map(|effort| clean(&effort, 32)),
+            })
+        })
+        .collect();
+    Ok(HistoryList {
+        items,
+        truncated,
+        events: Vec::new(),
+    })
+}
+/// The conversation as the events a chat stores: what was said, without
+/// replaying tools or approvals, then what it last ran with, so the session
+/// names its model before the client starts and says so itself.
+fn conversation(transcript: Transcript) -> Result<HistoryList, ApiError> {
+    let messages = &transcript.messages;
+    if messages
+        .iter()
+        .map(|message| message.text.len())
+        .sum::<usize>()
+        > MAX_TEXT
+    {
+        return Err(ApiError::bad("This conversation is too long to load"));
+    }
+    let mut events: Vec<Value> = messages
+        .iter()
+        .filter(|message| !message.text.is_empty())
+        .map(|message| {
+            json!({
+                "type": "message", "id": format!("native-{}", message.id),
+                "role": message.role, "text": message.text,
+            })
+        })
+        .collect();
+    if let Some(model) = &transcript.model {
+        let mut settings = json!({"type": "settings", "model": model});
+        if let Some(effort) = &transcript.effort {
+            settings["effort"] = json!(effort);
+        }
+        events.push(settings);
+    }
+    Ok(HistoryList {
+        items: Vec::new(),
+        truncated: false,
+        events,
+    })
+}
 async fn query(
     state: &AppState,
     workspace: WorkspaceId,
@@ -137,58 +346,12 @@ async fn query(
     let config_dir = crate::paths::canonicalize_async(&source.config_dir)
         .await
         .map_err(|_| ApiError::bad("Native history directory is unavailable"))?;
-    let job = serde_json::json!({"provider":source.provider,"config_dir":config_dir,"cwd":cwd,"native_id":native_id});
-    let mut command = crate::bridge::node_command(&[], &state.native_bridge);
-    let mut child = command.spawn().map_err(|_| {
-        ApiError::bad(
-            "Native history needs Node.js and the installed native bridge; TENDLY_JS_RUNTIME can override the runtime",
-        )
-    })?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ApiError::bad("Cannot open history bridge input"))?;
-    stdin
-        .write_all(job.to_string().as_bytes())
-        .await
-        .map_err(ApiError::internal)?;
-    drop(stdin);
-    let output = child
-        .stdout
-        .take()
-        .ok_or_else(|| ApiError::bad("Cannot open history bridge output"))?;
-    let result = tokio::time::timeout(Duration::from_secs(16), async {
-        let mut bytes = Vec::new();
-        output
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(ApiError::internal)?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(ApiError::bad("History list exceeds limit"));
-        }
-        let status = child.wait().await.map_err(ApiError::internal)?;
-        let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
-            ApiError::bad("Native history bridge could not read this client version")
-        })?;
-        if !status.success() || raw.get("error").is_some() {
-            return Err(ApiError::bad(
-                raw.get("error")
-                    .and_then(|e| e.as_str())
-                    .unwrap_or("Native history query failed"),
-            ));
-        }
-        serde_json::from_value::<HistoryList>(raw).map_err(ApiError::internal)
-    })
-    .await;
-    let mut result = match result {
-        Ok(result) => result,
-        Err(_) => Err(ApiError::bad("Native history query timed out")),
-    };
-    if result.is_err() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
+    let mut result = tokio::time::timeout(
+        Duration::from_secs(16),
+        read(state, source, &config_dir, &cwd, native_id),
+    )
+    .await
+    .unwrap_or_else(|_| Err(ApiError::bad("Native history query timed out")));
     if let Ok(ref mut listing) = result {
         listing.items.retain(|item| {
             valid_id(&item.id)
@@ -325,30 +488,4 @@ pub fn resume_spec(
         env: environment,
         env_remove: remove,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_identifiers_cannot_be_paths_flags_or_unbounded_input() {
-        for id in ["thread_01", "019aa-bb", "A"] {
-            assert!(valid_id(id), "{id:?}");
-        }
-        for id in [
-            "",
-            "../thread",
-            "/thread",
-            "--all",
-            "a b",
-            "a\n",
-            "a\0",
-            "编号",
-        ] {
-            assert!(!valid_id(id), "{id:?}");
-        }
-        assert!(!valid_id(&"a".repeat(129)));
-        assert!(valid_id(&"a".repeat(128)));
-    }
 }

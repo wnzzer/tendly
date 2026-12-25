@@ -9,6 +9,7 @@ mod agent_sessions;
 #[cfg(test)]
 mod api_tests;
 mod app;
+mod app_server;
 mod balances;
 mod bridge;
 mod canvas;
