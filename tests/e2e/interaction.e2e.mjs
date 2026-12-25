@@ -16,7 +16,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { createSession, endpointFor, openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
-import { DIALOGS, PAGES, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, shifted } from './interaction.mjs';
+import { DIALOGS, PAGES, asked, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, shifted } from './interaction.mjs';
 
 const VIEWPORT = { width: 1440, height: 900 };
 const { TENDLY_E2E_SHOTS: SHOTS } = process.env;
@@ -277,6 +277,31 @@ describe('interaction', { concurrency: true }, () => {
       await prepare?.(page);
       right(await feedback(page, control(page), url));
     });
+
+    // ------------------------------------------------ a question is small
+    /** The menu of the workspace's branches. It asks the remote what is gone, and here there is none to answer. */
+    const branches = async page => {
+      await page.route(/\/git\/fetch$/, route => route.fulfill({ json: {} }));
+      await page.locator('footer.statusbar .ws-branch').click();
+    };
+    action('deleting a branch asks in a small space', 'chat', async page => {
+      await branches(page);
+      await page.locator('.ws-row-main', { hasText: 'feature/3' }).click({ button: 'right' });
+      right(await asked(page, () => page.getByRole('menuitem', { name: '删除分支…' }).click()));
+    }, { spent: true });
+    // The last one: it leaves every session here running.
+    action('switching the branch under many running sessions asks under the row, in a small space', 'chat', async page => {
+      for (const { id } of app.others) await app.api(`/sessions/${id}/start`, {});
+      await branches(page);
+      const row = '.ws-row:has([data-ref="feature/3"])', open = page.locator(`${row} [data-ref]`);
+      await open.waitFor();
+      await quiet(page);
+      right(await asked(page, () => open.click()));
+      assert.equal(await page.locator(`${row} .ws-blocking li`).count(), 4, 'three by name and the rest as a number');
+      await page.keyboard.press('Enter');
+      await page.locator('.ws-blocking').waitFor({ state: 'detached' });
+      await until(() => open.evaluate(element => element === document.activeElement), 5000, 'the focus back on the row');
+    }, { spent: true });
   });
 
   // The rules themselves, on a page made for it: each lets the good one through and stops the bad one.
@@ -318,6 +343,14 @@ describe('interaction', { concurrency: true }, () => {
         await page.locator('#gone').click();
         assert.equal(await focusLost(page), lost);
       }
+    });
+    test('rule: a question that is too high, or does not start on Cancel, is found', async () => {
+      const ask = (height, focus) => `<button id="go" onclick="document.body.insertAdjacentHTML('beforeend', '<div role=alertdialog style=height:${height}px><button data-cancel>Cancel</button><button id=yes>Yes</button></div>');document.querySelector('${focus}').focus()">Delete</button>`;
+      const press = () => asked(page, () => page.locator('#go').click());
+      await show(ask(200, '[data-cancel]'));
+      assert.deepEqual(await press(), []);
+      await show(ask(201, '#yes'));
+      assert.deepEqual((await press()).map(problem => problem.replace(/^.*?" /, '')), ['is 201px high, more than 200px', 'does not start on Cancel']);
     });
     test('rule: a button that keeps quiet, and one that speaks for another, are found', async () => {
       const html = (own, other) => `<ul><li><button id="a">Save</button></li></ul><p style="height:90px"></p><div><button id="b">Commit</button></div><script>a.onclick = () => { ${own}; ${other}; fetch('/api/save', { method: 'POST' }).catch(() => {}); }</script>`;
