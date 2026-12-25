@@ -235,7 +235,7 @@ onBeforeUnmount(() => {
         <Icon name="refresh" :size="16" />
       </button>
     </div>
-    <div class="file-search">
+    <div class="file-search field-box">
       <Icon name="search" :size="14" /><input
         v-model="query"
         :placeholder="t('Fuzzy search title, ID or directory…')"

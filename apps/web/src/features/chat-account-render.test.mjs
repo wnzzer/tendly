@@ -95,7 +95,7 @@ test("real chat SFC renders a mobile composer, provider identity and endpoint co
         { id: "claude-profile", name: "Other client account", provider: "claude_code" },
       ],
     });
-    assert.ok(html.includes('class="chat-composer"'));
+    assert.ok(html.includes('class="chat-composer field-box"'));
     assert.ok(html.includes('aria-label="Message your agent"'));
     assert.ok(html.includes('aria-label="Send message"'));
     // Another client's profile is offered only as a move to that client, never as this session's endpoint.

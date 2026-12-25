@@ -363,11 +363,6 @@ async function undo(notice: Notice) {
   font: inherit;
   font-weight: 400;
 }
-.agent-key input:focus {
-  outline: 2px solid var(--focus, var(--focus));
-  outline-offset: 0;
-  border-color: transparent;
-}
 .agent-key small {
   font-weight: 400;
   color: var(--muted);

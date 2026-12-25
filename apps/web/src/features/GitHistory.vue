@@ -268,7 +268,7 @@ async function reset(commit: GitCommit) {
             {{ t("All branches") }}
           </button>
         </div>
-        <label class="git-search"
+        <label class="git-search field-box"
           ><Icon name="search" :size="14" /><input
             v-model="query"
             :placeholder="t('Filter commits…')"
@@ -437,13 +437,8 @@ async function reset(commit: GitCommit) {
   min-width: 0;
   border: 0;
   background: none;
-  outline: 0;
   font-size: var(--text-sm);
   color: var(--ink);
-}
-.git-search:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .git-path-filter {
   display: flex;

@@ -537,7 +537,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 
       <div :class="['pair-link', { apart, ready: apart && !needsTailscale }]">
         <div
-          :class="['pair-box', { dragging }]"
+          :class="['pair-box', 'field-box', { dragging }]"
           role="group"
           :aria-label="t('Pair with the other machine\'s link')"
           @paste="takeTransfer"
@@ -1031,7 +1031,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 /* The address keeps its place; the code, clearing and Pair open beside it. */
 .pair-link {
-  --pair-height: 52px;
+  --pair-height: 50px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 0px;
   min-width: 0;
@@ -1059,9 +1059,10 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   overflow: hidden;
   border-radius: var(--radius-md);
   background: var(--elevated);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
+  border: 1px solid var(--line-strong);
   transition:
     grid-template var(--duration-normal) var(--ease-out),
+    border-color var(--duration-fast),
     background var(--duration-normal);
 }
 .apart > .pair-box {
@@ -1077,8 +1078,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .pair-field > svg {
   position: absolute;
-  top: 18px;
-  left: 14px;
+  top: 17px;
+  left: 13px;
   --icon-color: var(--muted);
   pointer-events: none;
   transition: opacity var(--duration-fast);
@@ -1101,7 +1102,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   padding: 0 12px 0 40px;
   border: 0;
   border-radius: inherit;
-  outline: none;
   background: none;
   font-size: var(--text-sm);
   color: var(--ink);
@@ -1125,11 +1125,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 .apart .pair-field > input {
   padding: 20px 12px 4px;
 }
-.pair-field:focus-within {
-  box-shadow: inset 0 0 0 2px var(--focus);
-}
-.pair-field.bad {
-  box-shadow: inset 0 0 0 1.5px var(--danger);
+.pair-box:has(> .bad) {
+  border-color: var(--danger);
 }
 .pair-field.bad > label {
   color: var(--danger-ink);
@@ -1155,11 +1152,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   left: 0;
   width: 1px;
   background: var(--line);
-}
-.pair-field:focus-within::before,
-.pair-field:focus-within + .pair-code::before,
-.pair-field.bad::before {
-  background: none;
 }
 .pair-code > input {
   font-family: var(--mono);
@@ -1428,10 +1420,6 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 .machine-grants select {
   height: 28px;
   font-size: var(--text-xs);
-}
-.machine-card select:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
 }
 .machine-invite {
   display: flex;

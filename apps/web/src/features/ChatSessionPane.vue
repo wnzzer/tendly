@@ -3150,7 +3150,7 @@ function keydown(event: KeyboardEvent) {
         </button>
       </div>
     </div>
-    <div v-if="searchOpen" class="chat-search" role="search">
+    <div v-if="searchOpen" class="chat-search field-box" role="search">
       <Icon name="search" :size="14" class="chat-search-icon" /><input
         ref="searchInput"
         v-model="searchQuery"
@@ -3778,7 +3778,7 @@ function keydown(event: KeyboardEvent) {
       @update:index="approvalIndex = $event"
       @approve="approve"
     />
-    <div :class="['chat-composer-wrap', { 'has-dock': !!$slots['before-composer'] }]">
+    <div :class="['chat-composer-wrap', { 'has-dock': !!$slots['before-composer'], 'is-phone': mobile }]">
       <slot name="before-composer" />
       <div v-if="orchestrator" :class="['chat-delivery-anchor', { 'is-phone': mobile }]">
         <Transition name="chat-delivery-toast">
@@ -3797,7 +3797,7 @@ function keydown(event: KeyboardEvent) {
           </div>
         </Transition>
       </div>
-      <form :class="['chat-composer', { 'is-phone': mobile }]" @submit.prevent="send()">
+      <form :class="['chat-composer', 'field-box', { 'is-phone': mobile }]" @submit.prevent="send()">
         <div v-if="branchConfirm" class="chat-endpoint-confirm">
           <strong>{{ t("Move this session to {branch}?", { branch: branchConfirm }) }}</strong>
           <p>
@@ -5291,41 +5291,83 @@ function keydown(event: KeyboardEvent) {
   opacity: 0;
   transform: translateY(4px);
 }
+/* The composer's box, all of it: its place, edge, corners and padding at every
+   size. The wrap sets the numbers, because what docks above the composer (the
+   ticket sheet's handle) is joined to it and takes the same edges. The focus
+   colours the edge (styles.css, field-box). */
+.chat-composer-wrap {
+  --composer-width: min(48rem, calc(100% - 2 * var(--chat-gutter)));
+  --composer-radius: var(--radius-md);
+  --composer-padding: 8px;
+  --composer-end: max(5px, env(safe-area-inset-bottom));
+  --composer-gap: 8px;
+}
+@container (max-width:480px) {
+  .chat-composer-wrap {
+    --composer-width: calc(100% - 16px);
+    --composer-radius: var(--radius-lg);
+    --composer-padding: 10px;
+    --composer-end: max(7px, env(safe-area-inset-bottom));
+  }
+}
+/* On a phone, one rounded field. */
+.chat-composer-wrap.is-phone {
+  --composer-width: min(48rem, calc(100% - 20px));
+  --composer-radius: var(--radius-xl);
+  --composer-padding: 6px;
+  --composer-end: max(6px, env(safe-area-inset-bottom));
+}
+/* With the keyboard up the home indicator is under it, not under the composer. */
+:global(html[data-keyboard] .chat-composer-wrap.is-phone) {
+  --composer-end: 6px;
+  --composer-gap: 6px;
+}
+.chat-composer-wrap:not(.has-dock) {
+  display: contents;
+}
+.chat-composer-wrap.has-dock {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: var(--composer-width);
+  margin: 0 auto var(--composer-gap);
+  background: var(--sunken);
+  border-radius: var(--composer-radius);
+  box-shadow: var(--shadow-sm);
+}
 .chat-composer {
   flex-shrink: 0;
-  width: calc(100% - 32px);
-  max-width: 48rem;
-  margin: 0 auto 12px;
-  padding: 12px 13px 7px;
+  width: var(--composer-width);
+  margin: 0 auto var(--composer-gap);
+  padding: var(--composer-padding) var(--composer-padding) var(--composer-end);
   background: var(--glass-surface);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--line);
-  border-radius: var(--radius-xl);
+  border-radius: var(--composer-radius);
   box-shadow:
     var(--shadow-lg),
     inset 0 1px 0 var(--card-highlight);
-  padding-bottom: max(7px, env(safe-area-inset-bottom));
-  transition:
-    border-color var(--duration-fast) var(--ease-out),
-    box-shadow var(--duration-fast) var(--ease-out);
+  transition: border-color var(--duration-fast) var(--ease-out);
+}
+.chat-composer-wrap.has-dock > .chat-composer {
+  width: 100%;
+  margin: 0;
 }
 .chat-composer > .chat-reference-editor,
 .chat-composer > textarea {
   display: block;
   width: 100%;
   resize: vertical;
-  min-height: 66px;
-  max-height: 200px;
+  min-height: 48px;
+  max-height: 160px;
   border: 0;
   background: none;
-  box-shadow: none;
-  outline: 0;
   font-family: inherit;
-  font-size: var(--text-base);
-  line-height: 1.7;
+  font-size: var(--text-md);
+  line-height: 1.6;
   color: var(--ink);
-  padding: 3px 3px 10px;
+  padding: 1px 2px 5px;
 }
 .chat-composer > textarea::placeholder {
   color: var(--muted);
@@ -5338,7 +5380,7 @@ function keydown(event: KeyboardEvent) {
 .chat-composer-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
   min-width: 0;
 } /* The chips themselves are ChipMenu; what stays here is only what goes
    inside their panels. */
@@ -5437,9 +5479,7 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-pane button:focus-visible,
 .chat-pane summary:focus-visible,
-.chat-pane select:focus-visible,
-.chat-pane input:focus-visible,
-.chat-pane textarea:focus-visible {
+.chat-pane input:is([type="checkbox"], [type="radio"], [type="range"]):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
@@ -5462,12 +5502,6 @@ function keydown(event: KeyboardEvent) {
   }
   .chat-message.user {
     max-width: 92%;
-  }
-  .chat-composer {
-    width: calc(100% - 16px);
-    margin: 0 auto 8px;
-    padding: 10px 10px max(7px, env(safe-area-inset-bottom));
-    border-radius: var(--radius-lg);
   }
   .chat-message :deep(.chat-markdown) {
     font-size: var(--text-base);
@@ -6074,26 +6108,9 @@ function keydown(event: KeyboardEvent) {
   color: var(--danger);
 }
 
-/* Compact density and a single focus ring for the composer. The outline is
- * intentionally on the whole card, so keyboard focus is visible without a
- * distracting rectangle around the textarea alone. */
 .chat-message :deep(.chat-markdown) {
   font-size: var(--text-md);
   line-height: 1.7;
-}
-
-/* Focus is a slightly firmer edge, not an accent ring: the caret already says where typing goes. */
-.chat-composer:focus-within {
-  border-color: var(--line-strong);
-}
-.chat-composer > .chat-reference-editor,
-.chat-composer > textarea {
-  font-size: var(--text-md);
-  line-height: 1.6;
-}
-.chat-composer > textarea:focus-visible {
-  outline: 0;
-  box-shadow: none;
 }
 
 .chat-header {
@@ -6208,21 +6225,6 @@ function keydown(event: KeyboardEvent) {
  * the desktop controls compact makes the input feel like a tool bar instead
  * of a second card, while the mobile rule below restores comfortable touch
  * targets. */
-.chat-composer {
-  width: calc(100% - 24px);
-  margin: 0 auto 8px;
-  padding: 8px 9px max(5px, env(safe-area-inset-bottom));
-  border-radius: var(--radius-md);
-}
-.chat-composer > .chat-reference-editor,
-.chat-composer > textarea {
-  min-height: 48px;
-  max-height: 160px;
-  padding: 1px 2px 5px;
-}
-.chat-composer-controls {
-  gap: 5px;
-}
 .chat-composer .chat-attach {
   width: 30px;
   height: 30px;
@@ -6245,12 +6247,6 @@ function keydown(event: KeyboardEvent) {
 /* Width controls layout; it does not decide how the controls are pointed at. A
    narrow pane on a desktop is still a mouse, so only spacing changes here. */
 @container (max-width:480px) {
-  .chat-composer {
-    width: calc(100% - 16px);
-    margin: 0 auto 8px;
-    padding: 10px 10px max(7px, env(safe-area-inset-bottom));
-    border-radius: var(--radius-lg);
-  }
   .chat-composer > .chat-reference-editor,
   .chat-composer > textarea {
     min-height: 66px;
@@ -6339,7 +6335,8 @@ function keydown(event: KeyboardEvent) {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  height: 30px;
+  /* As tall as the chips beside it: it comes and goes, and the composer must not move with it. */
+  height: 28px;
   padding: 0 11px;
   border-radius: var(--radius-md);
   font-size: var(--text-xs);
@@ -6636,9 +6633,6 @@ function keydown(event: KeyboardEvent) {
   box-shadow: var(--shadow-lg);
   transition: border-color 0.15s;
 }
-.chat-search:focus-within {
-  border-color: var(--teal-line);
-}
 /* The floating session menu sits in the corner when the pane has no tab of its own. */
 .chat-pane:not(.has-tab-menu) .chat-search {
   right: 52px;
@@ -6656,18 +6650,11 @@ function keydown(event: KeyboardEvent) {
   border: 0;
   border-radius: 0;
   background: none;
-  box-shadow: none;
   font: inherit;
   font-size: var(--text-sm);
   color: var(--ink);
   padding: 0;
-  outline: none;
   appearance: none;
-}
-.chat-search .chat-search-input:focus {
-  border: 0;
-  box-shadow: none;
-  outline: none;
 }
 .chat-search-input::placeholder {
   color: var(--muted);
@@ -7056,30 +7043,6 @@ function keydown(event: KeyboardEvent) {
    and one row beneath it -- attach, approval, model, depth, send -- like a
    phone chat app. Each control opens one card above the composer (ChipMenu);
    the branch is opened from the top bar. */
-.chat-composer-wrap:not(.has-dock) {
-  display: contents;
-}
-.chat-composer-wrap.has-dock {
-  display: flex;
-  flex-direction: column;
-  flex: none;
-  background: var(--sunken);
-  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
-  box-shadow: var(--shadow-sm);
-}
-.chat-composer-wrap.has-dock > .chat-composer {
-  margin: 0 8px 8px;
-}
-.chat-composer.is-phone {
-  margin: 0 10px 8px;
-  padding: 6px 6px max(6px, env(safe-area-inset-bottom));
-  border-radius: var(--radius-xl);
-}
-/* With the keyboard up the home indicator is under it, not under the composer. */
-:global(html[data-keyboard]) .chat-composer.is-phone {
-  margin-bottom: 6px;
-  padding-bottom: 6px;
-}
 .chat-composer.is-phone:has(.chat-jump) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -7405,13 +7368,6 @@ function keydown(event: KeyboardEvent) {
   margin-top: 4px;
 }
 @container (min-width:480.02px) {
-  .chat-composer:not(.is-phone) {
-    width: calc(100% - 2 * var(--chat-gutter));
-    margin-inline: auto;
-  }
-  .chat-composer-wrap.has-dock > .chat-composer:not(.is-phone) {
-    margin-inline: auto;
-  }
   .chat-pane:not(.is-phone) > .chat-alert {
     margin-inline: max(var(--chat-gutter), calc((100% - 48rem) / 2));
   }

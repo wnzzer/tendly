@@ -1981,8 +1981,7 @@ onBeforeUnmount(() => {
 .accounts-layout button:focus-visible,
 .accounts-layout a:focus-visible,
 .accounts-layout summary:focus-visible,
-.accounts-layout input:focus-visible,
-.accounts-layout select:focus-visible {
+.accounts-layout input:is([type="checkbox"], [type="radio"]):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }

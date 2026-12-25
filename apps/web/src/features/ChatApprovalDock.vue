@@ -191,6 +191,7 @@ const acceptKey = formatChord(CHORDS.confirm),
               :class="[
                 'chat-answer',
                 'chat-answer-other',
+                'field-box',
                 { selected: !!answers.other[item.id]?.[question.id]?.trim() },
               ]"
               ><span class="chat-answer-marker" aria-hidden="true" /><input
@@ -266,9 +267,7 @@ const acceptKey = formatChord(CHORDS.confirm),
 }
 .chat-pane button:focus-visible,
 .chat-pane summary:focus-visible,
-.chat-pane select:focus-visible,
-.chat-pane input:focus-visible,
-.chat-pane textarea:focus-visible {
+.chat-pane input:is([type="checkbox"], [type="radio"], [type="range"]):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
@@ -603,9 +602,9 @@ const acceptKey = formatChord(CHORDS.confirm),
     border-color: var(--line-strong);
   }
 }
-.chat-answer:has(input:focus-visible) {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+.chat-answer:has(input:is([type="radio"], [type="checkbox"]):focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 .chat-answer.selected {
   border-color: var(--accent);
@@ -683,7 +682,6 @@ const acceptKey = formatChord(CHORDS.confirm),
   flex: 1;
   min-width: 0;
   border: 0;
-  outline: 0;
   background: transparent;
   padding: 0;
   font-size: var(--text-md);
@@ -691,10 +689,6 @@ const acceptKey = formatChord(CHORDS.confirm),
 }
 .chat-answer-other input::placeholder {
   color: var(--muted);
-}
-/* The card shows the focus; a second ring on the field inside it doubles it. */
-.chat-answer.chat-answer-other input:focus-visible {
-  outline: 0;
 }
 .chat-question-input {
   width: 100%;
@@ -706,11 +700,6 @@ const acceptKey = formatChord(CHORDS.confirm),
   background: var(--surface);
   font-size: var(--text-md);
   color: var(--ink);
-}
-.chat-question-input:focus {
-  border-color: var(--accent);
-  outline: 0;
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .chat-approval-actions {
   display: flex;

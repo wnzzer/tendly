@@ -517,7 +517,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
         </button>
       </div>
       <div class="git-trees-filter">
-        <label class="git-search"
+        <label class="git-search field-box"
           ><Icon name="search" :size="14" /><input
             ref="search"
             v-model="query"

@@ -614,7 +614,7 @@ defineExpose({ reveal });
         ><span>/</span><button :title="crumb.path" @click="reveal(crumb.path)">{{ crumb.name }}</button></template
       >
     </nav>
-    <form v-if="creating" class="tree-compose" @submit.prevent="createFile">
+    <form v-if="creating" class="tree-compose field-box" @submit.prevent="createFile">
       <Icon :name="creating.directory ? 'folder' : 'file'" :size="14" />
       <span v-if="creating.base" class="tree-compose-base" :title="creating.base">{{ creating.base }}/</span>
       <input
@@ -631,7 +631,7 @@ defineExpose({ reveal });
       </button>
       <button type="button" class="text-button" @click="creating = null">{{ t("Cancel") }}</button>
     </form>
-    <div class="file-search">
+    <div class="file-search field-box">
       <Icon name="search" :size="14" /><input
         v-model="query"
         data-explorer-filter
@@ -914,10 +914,10 @@ defineExpose({ reveal });
   font-size: var(--text-xs);
   background: var(--surface);
 }
-.tree-compose input:focus,
-.tree-rename input:focus {
-  outline: 2px solid var(--faint);
-  outline-offset: -1px;
+.tree-compose input {
+  border: 0;
+  padding: 5px 0;
+  background: none;
 }
 .tree-compose-base {
   flex-shrink: 1;

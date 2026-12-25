@@ -149,9 +149,7 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   opacity: 0.5;
 }
 .chat-pane button:focus-visible,
-.chat-pane select:focus-visible,
-.chat-pane input:focus-visible,
-.chat-pane textarea:focus-visible {
+.chat-pane input:is([type="checkbox"], [type="radio"], [type="range"]):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }

@@ -2403,10 +2403,6 @@ onBeforeUnmount(() => {
   font-family: var(--mono);
   font-size: var(--text-sm);
   resize: vertical;
-  outline: 0;
-}
-.form-stack textarea:focus {
-  border-color: var(--ok-line);
 }
 .form-stack textarea::placeholder {
   color: var(--faint);

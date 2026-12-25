@@ -134,7 +134,7 @@ watch(
 </script>
 
 <template>
-  <div ref="host" :class="['code-editor', { disabled }]" />
+  <div ref="host" :class="['code-editor', 'field-box', { disabled }]" />
 </template>
 
 <style scoped>
@@ -143,13 +143,7 @@ watch(
   border-radius: var(--radius-md);
   overflow: hidden;
   background: var(--surface);
-  transition:
-    border-color var(--duration-fast),
-    box-shadow var(--duration-fast);
-}
-.code-editor:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-glow);
+  transition: border-color var(--duration-fast);
 }
 .code-editor.disabled {
   opacity: 0.6;

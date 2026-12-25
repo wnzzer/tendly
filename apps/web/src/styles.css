@@ -104,6 +104,8 @@
   --accent-ink: #146c60;
   --accent-glow: color-mix(in srgb, var(--accent) 28%, transparent);
   --focus: #2fa08f;
+  /* The border of the field being typed in. */
+  --field-focus: var(--accent);
 
   --ok: #2f9e7f;
   --ok-soft: #e8f5ef;
@@ -767,11 +769,36 @@ a {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
-select:focus-visible,
-textarea:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+/* A field that is typed in or chosen from shows the focus on its outermost
+   border, and only there: the line changes colour where it already is, so it
+   follows the corners, takes no room and no scroller cuts it off. A bare field
+   inside a box with icons or buttons has no border of its own; the box is
+   marked `field-box` and takes the colour instead. The border itself, a
+   transparent one if need be, is the component's. !important, because this is
+   the one place that decides it: no outline, glow or colour of a component's
+   own. Checked in a browser by tests/e2e/input-focus.e2e.mjs. */
+input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]):focus,
+textarea:focus,
+select:focus,
+[contenteditable]:focus,
+.cm-editor.cm-focused {
+  outline: 0 !important;
+  box-shadow: none !important;
+  border-color: var(--field-focus) !important;
+}
+.field-box:has(
+  :is(
+      input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]),
+      textarea,
+      select,
+      [contenteditable]
+    ):not(.chip-menu-panel *):focus
+) {
+  border-color: var(--field-focus) !important;
 }
 /* The page: its backdrop sits under every pane and shows through the glass chrome. */
 .app-shell {

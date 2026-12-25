@@ -398,7 +398,7 @@ function submitRename() {
     </div>
     <form
       v-if="renaming"
-      class="sidebar-session-rename"
+      class="sidebar-session-rename field-box"
       @submit.prevent="submitRename"
       @keydown.esc.prevent.stop="isComposingKey($event) || cancelRename()"
     >
@@ -632,7 +632,7 @@ function submitRename() {
   gap: 4px;
   margin: 2px 2px 6px 27px;
   padding: 3px;
-  border: 1px solid var(--ok-line);
+  border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--sunken);
 }
@@ -644,7 +644,6 @@ function submitRename() {
   padding: 5px 4px;
   font-size: var(--text-xs);
   color: var(--ink-soft);
-  outline: 0;
 }
 .sidebar-session-rename button {
   display: grid;

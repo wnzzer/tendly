@@ -478,7 +478,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
         </div>
         <div class="filter-row">
           <span class="filter-label"><Icon name="search" :size="13" />{{ t("Filter") }}</span>
-          <label :class="['chip select', { selected: !!filter.provider }]"
+          <label :class="['chip select field-box', { selected: !!filter.provider }]"
             ><span>{{ t("Tool") }}</span
             ><select v-model="filter.provider" :aria-label="t('Tool')">
               <option value="">{{ t("All") }}</option>
@@ -487,14 +487,14 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
               </option>
             </select></label
           >
-          <label :class="['chip select', { selected: !!filter.model }]"
+          <label :class="['chip select field-box', { selected: !!filter.model }]"
             ><span>{{ t("Model") }}</span
             ><select v-model="filter.model" :aria-label="t('Model')">
               <option value="">{{ t("All") }}</option>
               <option v-for="model in report?.options.models ?? []" :key="model" :value="model">{{ model }}</option>
             </select></label
           >
-          <label :class="['chip select', { selected: !!filter.project }]"
+          <label :class="['chip select field-box', { selected: !!filter.project }]"
             ><span>{{ t("Project") }}</span
             ><select v-model="filter.project" :aria-label="t('Project')">
               <option value="">{{ t("All") }}</option>
@@ -984,7 +984,8 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   color: var(--surface);
 }
 .chip.select {
-  padding-right: 4px;
+  padding: 0 3px 0 10px;
+  border: 1px solid transparent;
 }
 .chip.select span {
   opacity: 0.75;

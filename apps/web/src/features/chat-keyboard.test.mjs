@@ -3,22 +3,14 @@ import assert from "node:assert/strict";
 import { suggestionKey } from "./chat-keyboard.ts";
 import { markupOf, styleOf } from "../source-text.mjs";
 
-test("the composer marks focus with a firmer neutral edge, not an accent ring, and keeps compact typography", async () => {
+test("messages keep compact typography", async () => {
   const source = styleOf(new URL("./ChatSessionPane.vue", import.meta.url));
-  assert.match(source, /\.chat-composer:focus-within\{border-color:var\(--line-strong\)\}/);
-  assert.match(source, /\.chat-composer>textarea:focus-visible\{outline:0/);
   assert.match(source, /\.chat-message :deep\(\.chat-markdown\)\{font-size:var\(--text-md\);line-height:1\.7\}/);
 });
 
 test("the composer uses compact desktop controls and restores touch targets on mobile", async () => {
   // Compacted: one rule per line, so a block ends at a line that starts with "}".
   const source = styleOf(new URL("./ChatSessionPane.vue", import.meta.url));
-  // The composer is centred under the thread (max-width 48rem); a narrow pane
-  // gives it the pane's width less a small gutter.
-  assert.match(
-    source,
-    /\.chat-composer\{width:calc\(100% - 24px\);margin:0 auto 8px;padding:8px 9px max\(5px,env\(safe-area-inset-bottom\)\);border-radius:var\(--radius-md\)\}/,
-  );
   // Endpoint and thinking depth are one shared chip control now, not a native
   // select, so their density contract lives with that primitive.
   const chip = styleOf(new URL("./ChipMenu.vue", import.meta.url));

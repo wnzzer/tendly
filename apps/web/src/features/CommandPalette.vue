@@ -111,7 +111,7 @@ const startsGroup = (index: number) => index === 0 || results.value[index - 1]?.
 <template>
   <Teleport to="body">
     <div class="palette-backdrop" @mousedown.self="emit('close')">
-      <section class="palette" role="dialog" aria-modal="true" :aria-label="t('Search and commands')">
+      <section class="palette field-box" role="dialog" aria-modal="true" :aria-label="t('Search and commands')">
         <label class="palette-input"
           ><Icon name="search" :size="17" /><input
             ref="input"
@@ -182,9 +182,9 @@ const startsGroup = (index: number) => index === 0 || results.value[index - 1]?.
   max-height: min(560px, calc(100dvh - 120px));
   border-radius: var(--radius-xl);
   background: var(--elevated);
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
   box-shadow:
     var(--shadow-xl),
-    0 0 0 1px color-mix(in srgb, var(--ink) 8%, transparent),
     inset 0 1px 0 var(--card-highlight);
   overflow: hidden;
   animation: palette-in var(--duration-normal) var(--ease-out);
@@ -201,7 +201,6 @@ const startsGroup = (index: number) => index === 0 || results.value[index - 1]?.
   flex: 1;
   min-width: 0;
   border: 0;
-  outline: 0;
   background: none;
   font-size: var(--text-lg);
   color: var(--ink);

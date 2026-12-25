@@ -2900,7 +2900,7 @@ async function setUp() {
   min-height: 44px;
   padding: 0 14px;
   border: 0;
-  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  border-radius: var(--composer-radius) var(--composer-radius) 0 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
@@ -3387,9 +3387,7 @@ async function setUp() {
   background-color: var(--surface);
   color: var(--ink);
   font-size: var(--text-sm);
-  transition:
-    border-color var(--duration-fast, 0.12s),
-    box-shadow var(--duration-fast, 0.12s);
+  transition: border-color var(--duration-fast, 0.12s);
 }
 .orch-setup input::placeholder {
   color: var(--faint);
@@ -3397,12 +3395,6 @@ async function setUp() {
 .orch-setup select:hover,
 .orch-setup input:hover {
   border-color: var(--line-strong);
-}
-.orch-setup select:focus-visible,
-.orch-setup input:focus-visible {
-  outline: none;
-  border-color: var(--focus);
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .orch-setup-endpoint {
   display: grid;

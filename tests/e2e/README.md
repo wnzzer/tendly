@@ -36,3 +36,13 @@ errors and failed requests; most tests end by asserting it is empty.
 The fixture clients answer by scenario: a message reading `approve`, `ask`,
 `write`, `hold`, `fail`, `subagent`… makes Claude's stand-in behave that way
 (see the `switch` in `claude-cli.mjs`); anything else is answered "Hello 🦊".
+
+## Focused fields
+
+`input-focus.e2e.mjs` focuses every text field it can reach, with the mouse and
+the keyboard, light and dark, on a desktop and a phone, and checks that only its
+outermost border changes (the rule is in `docs/ui-design.md`, 输入框聚焦; the
+measuring is in `field-focus.mjs`). Run it for any change to a field's style. A
+new dialog or page with a field needs a test here that opens it.
+`TENDLY_E2E_SHOTS=dir` saves a picture of each field, `TENDLY_E2E_FIELDS=1`
+lists them.

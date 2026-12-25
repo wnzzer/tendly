@@ -262,13 +262,6 @@ async function create() {
   box-shadow: none;
   accent-color: var(--accent);
 }
-.profile-copy-key input[type="radio"]:focus {
-  box-shadow: none;
-}
-.profile-copy-key input[type="radio"]:focus-visible {
-  outline: 2px solid var(--accent-soft);
-  outline-offset: 2px;
-}
 .profile-copy-model {
   display: flex;
   align-items: flex-end;

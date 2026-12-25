@@ -38,7 +38,7 @@ function keydown(event: KeyboardEvent) {
 </script>
 
 <template>
-  <div class="terminal-search" role="search">
+  <div class="terminal-search field-box" role="search">
     <Icon name="search" :size="14" class="terminal-search-icon" />
     <input
       ref="field"

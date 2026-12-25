@@ -286,9 +286,6 @@ defineExpose({ focus, focusEnd, replace, insertReference, contains: (target: Nod
   flex: 1 1 auto;
   min-height: 0;
 }
-.chat-reference-editor :deep(.cm-editor.cm-focused) {
-  outline: none;
-}
 .chat-reference-editor :deep(.cm-scroller) {
   flex: 1 1 auto;
   min-height: 0;

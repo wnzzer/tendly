@@ -251,7 +251,7 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <div v-if="listing" class="directory-filter">
+        <div v-if="listing" class="directory-filter field-box">
           <Icon name="search" :size="14" />
           <input
             v-model="filter"
@@ -520,24 +520,13 @@ onUnmounted(() => {
   border-radius: var(--radius-sm);
   color: var(--faint);
   background: var(--surface);
+  transition: border-color var(--duration-fast);
 }
-.directory-filter {
-  transition:
-    border-color var(--duration-fast),
-    box-shadow var(--duration-fast);
-}
-.directory-filter:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-.form-stack .directory-filter > input,
-.form-stack .directory-filter > input:focus {
+.form-stack .directory-filter > input {
   border: 0;
   padding: 7px 0;
   font-size: var(--text-xs);
   background: none;
-  outline: none;
-  box-shadow: none;
 }
 .directory-list {
   height: 185px;

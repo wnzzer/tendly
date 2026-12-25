@@ -290,7 +290,7 @@ defineExpose({ revealSession });
       @hidden="ids => (superAgentHidden = new Set(ids))"
       @archived="id => emit('showInSessions', id, true)"
     />
-    <div v-if="workspaces.length" class="workspace-group-search">
+    <div v-if="workspaces.length" class="workspace-group-search field-box">
       <Icon name="search" :size="14" /><input
         v-model="query"
         data-sidebar-search
@@ -524,15 +524,16 @@ defineExpose({ revealSession });
   align-items: center;
   gap: 8px;
   height: var(--sidebar-row);
-  padding: 0 8px 0 6px;
+  padding: 0 7px 0 5px;
   margin: 0 0 var(--space-3);
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--fill);
   color: var(--faint);
   flex-shrink: 0;
   transition:
     background var(--duration-fast),
-    box-shadow var(--duration-fast);
+    border-color var(--duration-fast);
 }
 .workspace-group-search > svg {
   flex: none;
@@ -541,9 +542,6 @@ defineExpose({ revealSession });
 }
 .workspace-group-search:focus-within {
   background: var(--surface);
-  box-shadow:
-    var(--shadow-sm),
-    0 0 0 1px var(--line-strong);
 }
 .workspace-group-search > input {
   width: 100%;
@@ -554,7 +552,6 @@ defineExpose({ revealSession });
   font-size: var(--text-sm);
   line-height: 18px;
   color: var(--ink);
-  outline: 0;
 }
 .workspace-group-search > input::placeholder {
   color: var(--faint);

@@ -72,17 +72,13 @@
   color: var(--faint);
   transition:
     border-color var(--duration-fast, 0.12s),
-    box-shadow var(--duration-fast, 0.12s),
     background var(--duration-fast, 0.12s);
 }
 .file-search:hover {
   border-color: var(--line-strong);
 }
-/* The box is the field: it takes the focus ring, not the bare input inside it. */
 .file-search:focus-within {
-  border-color: var(--line-strong);
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
   color: var(--muted);
 }
 .file-search input {
@@ -93,9 +89,6 @@
   line-height: 16px;
   color: var(--ink-soft);
   padding: 0;
-}
-.file-search input:focus-visible {
-  outline: none;
 }
 .file-search input::placeholder {
   color: var(--faint);
@@ -654,7 +647,6 @@
   color: var(--syn-text);
   background: transparent;
   overflow: auto;
-  outline-offset: -2px !important;
 }
 .dirty-indicator {
   color: #b6a065;
@@ -980,6 +972,7 @@
   gap: 8px;
 }
 .native-terminal.dark .terminal-paste {
+  --field-focus: var(--term-accent);
   border-color: var(--term-line);
   background: var(--term-raised);
   box-shadow: 0 6px 24px #0009;
@@ -1451,9 +1444,7 @@
   font-size: var(--text-md);
   font-weight: 400;
   line-height: 20px;
-  transition:
-    border-color var(--duration-fast),
-    box-shadow var(--duration-fast);
+  transition: border-color var(--duration-fast);
 }
 .form-stack input::placeholder {
   color: var(--faint);
@@ -1464,12 +1455,6 @@
 }
 .form-stack label input:is([type="url"], .field-mono)::placeholder {
   font-family: var(--font-ui);
-}
-.form-stack input:focus,
-.form-stack select:focus {
-  border-color: var(--accent);
-  outline: 0;
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .form-help {
   color: var(--faint);
@@ -2029,9 +2014,6 @@
   background: var(--surface);
   box-shadow: var(--shadow-lg);
 }
-.terminal-search:focus-within {
-  border-color: var(--teal-line);
-}
 .terminal-search-icon {
   flex-shrink: 0;
   margin-right: 4px;
@@ -2045,8 +2027,6 @@
   border: 0;
   border-radius: 0;
   background: none;
-  box-shadow: none;
-  outline: none;
   appearance: none;
   font: inherit;
   font-size: var(--text-sm);
@@ -2260,14 +2240,6 @@ label.setting-row.stack {
   font-size: var(--text-sm);
   color: var(--ink);
 }
-.setting-row > input:focus,
-.setting-row > select:focus,
-.setting-pair > input:focus,
-.setting-row textarea:focus {
-  border-color: var(--accent);
-  outline: 0;
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 .setting-row > input::placeholder,
 .setting-pair > input::placeholder {
   color: var(--faint);
@@ -2295,6 +2267,11 @@ label.setting-row.stack {
 }
 .setting-row textarea {
   width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
 }
 @media (max-width: 560px) {
   .setting-row,

@@ -528,7 +528,7 @@ onBeforeUnmount(close);
       >
         {{ t("Workspace directory branch") }}
       </header>
-      <label class="ws-search"
+      <label class="ws-search field-box"
         ><Icon name="search" :size="14" /><input
           ref="search"
           v-model="filter"
@@ -943,15 +943,10 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
   background: var(--surface);
   color: var(--muted);
 }
-.ws-search:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 .ws-filter {
   flex: 1;
   min-width: 0;
   border: 0;
-  outline: 0;
   background: none;
   color: var(--ink);
   font: inherit;

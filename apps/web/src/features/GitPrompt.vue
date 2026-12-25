@@ -98,11 +98,6 @@ function submit() {
   font-size: var(--text-sm);
   resize: vertical;
 }
-.git-prompt textarea:focus {
-  border-color: var(--accent);
-  outline: 0;
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 .form-stack label.git-prompt-check {
   flex-direction: row;
   align-items: flex-start;

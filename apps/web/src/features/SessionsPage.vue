@@ -260,7 +260,7 @@ function relative(at?: string | null) {
     >
     <div class="sessions-page">
       <div class="sessions-toolbar">
-        <label class="sessions-search"
+        <label class="sessions-search field-box"
           ><Icon name="search" :size="15" /><input
             ref="searchInput"
             v-model="query"
@@ -465,15 +465,10 @@ function relative(at?: string | null) {
   background: var(--surface);
   color: var(--muted);
 }
-.sessions-search:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 .sessions-search input {
   flex: 1;
   min-width: 0;
   border: 0;
-  outline: 0;
   background: none;
   font-size: var(--text-md);
   color: var(--ink);
@@ -580,7 +575,10 @@ function relative(at?: string | null) {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 6px 0;
+  /* Room at the sides for the focus ring, taken from the gap. */
+  margin: 0 -5px;
+  padding: 6px 5px;
+  border-radius: var(--radius-sm);
   border: 0;
   background: none;
   text-align: left;
@@ -602,6 +600,10 @@ function relative(at?: string | null) {
 .sessions-title small {
   font-size: var(--text-xs);
   color: var(--muted);
+}
+/* The row leaves no room for the ring outside; the table would cut it off. */
+.sessions-title:focus-visible {
+  outline-offset: -2px;
 }
 .sessions-title:hover strong {
   color: var(--accent-ink);
