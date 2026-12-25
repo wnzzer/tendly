@@ -19,6 +19,7 @@ import { appSessionActions, sessionMenuDelete, sessionMenuMain } from "../featur
 import { isBrain } from "../features/orchestrator";
 import { SESSION_ACTIONS } from "../features/session-actions-context";
 import SessionBadge from "../features/SessionBadge.vue";
+import { STATE_LABEL, sessionState } from "../features/session-badge";
 import { DEFAULT_CLIENT, PROVIDER_KINDS, providerLabel } from "../features/clients";
 import { firstAppearance } from "./pane-entrance";
 import { draggedTab, insertionIsNoop, tabInsertion } from "../features/tab-drag";
@@ -263,6 +264,11 @@ function refreshLastKind() {
 function tabSession(pane: PaneNode) {
   const id = paneString(pane, "session_id") ?? paneString(pane, "brain_session_id");
   return id ? sessionActions?.session(id) : undefined;
+}
+/** How it stands, in a word: a tab has room for the mark only, and what has none is told apart by this. */
+function tabState(pane: PaneNode) {
+  const session = tabSession(pane);
+  return session ? ` · ${t(STATE_LABEL[sessionState(session)])}` : "";
 }
 const titleFor = (pane: PaneNode) => {
   const brainId = paneString(pane, "brain_session_id");
@@ -645,11 +651,11 @@ onBeforeUnmount(() => {
           }"
           :aria-selected="pane.id === activePane?.id"
           :aria-controls="`dock-panel-${pane.id}`"
-          :aria-label="tabLabel(pane)"
+          :aria-label="tabLabel(pane) + tabState(pane)"
           :tabindex="pane.id === activePane?.id ? 0 : -1"
           :title="
             t(isEphemeral(pane) ? '{title} · temporary window · discarded when closed' : '{title} · drag to arrange', {
-              title: qualifiedTitle(pane),
+              title: qualifiedTitle(pane) + tabState(pane),
             })
           "
           draggable="true"
@@ -661,7 +667,12 @@ onBeforeUnmount(() => {
           @keydown.enter.prevent="select(pane)"
           @keydown.space.prevent="select(pane)"
         >
-          <TabIcon :kind="pane.kind" :metadata="pane.metadata" :session-providers="sessionProviders" />
+          <TabIcon
+            :kind="pane.kind"
+            :metadata="pane.metadata"
+            :session-providers="sessionProviders"
+            :off="tabSession(pane)?.status === 'stopped'"
+          />
           <span
             v-if="isEphemeral(pane)"
             class="dock-tab-ephemeral"

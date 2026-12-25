@@ -3,7 +3,15 @@ import { afterEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { toRaw } from "vue";
 import { ApiError, assetUrl, errorMessage, json, request } from "./api.ts";
-import { dirtyPaths, fileDraft, hasDirtyDrafts, isDirtyDraft, moveFileDrafts } from "./file-drafts.ts";
+import {
+  dirtyPaths,
+  fileDraft,
+  hasDirtyDrafts,
+  heardSave,
+  isDirtyDraft,
+  moveFileDrafts,
+  sendRead,
+} from "./file-drafts.ts";
 import { placeKey } from "./checkout-place.ts";
 import { gitViewState, hasGitDrafts } from "./git-view-state.ts";
 import { isChangedFile, isStagedFile, parseUnifiedDiff, pathsForGitFiles } from "./git-model.ts";
@@ -170,4 +178,16 @@ test("an empty pane of the same kind in the same workspace is reused; git change
     "loose",
     "a pane of no workspace can be taken",
   );
+});
+
+test("an answer about a file counts only when nothing newer was heard, whichever pane asked", () => {
+  const draft = fileDraft("order-test", "a.txt");
+  const first = sendRead(draft),
+    second = sendRead(draft);
+  assert.equal(second(), true);
+  assert.equal(first(), false, "sent before the one heard");
+  const beforeSave = sendRead(draft);
+  heardSave(draft);
+  assert.equal(beforeSave(), false, "it may have read the file without the save");
+  assert.equal(sendRead(draft)(), true);
 });

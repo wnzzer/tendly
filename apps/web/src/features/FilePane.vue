@@ -6,7 +6,7 @@ import { ApiError, assetUrl, errorMessage, json, request } from "./api";
 import InlineError from "./InlineError.vue";
 import { explainError, type Explained } from "./explain-error";
 import { placeKey, placeUrl } from "./checkout-place";
-import { fileDraft } from "./file-drafts";
+import { fileDraft, hasTyping, heardSave, sendRead, type FileDraft } from "./file-drafts";
 import {
   caretBand,
   EDITOR_TOP,
@@ -104,6 +104,14 @@ const highlighted = computed(() => {
  * also the moment there is anything to highlight.
  */
 const composing = ref(false);
+/** The draft it is composing in: other panes on the file must not write over it. */
+let composingIn: FileDraft | undefined;
+function setComposing(on: boolean) {
+  composing.value = on;
+  if (composingIn) composingIn.composing = false;
+  composingIn = on ? draft.value : undefined;
+  if (composingIn) composingIn.composing = true;
+}
 const highlightLayer = ref<HTMLElement>();
 const editor = ref<HTMLTextAreaElement>();
 /**
@@ -125,7 +133,7 @@ let watcher: ResizeObserver | undefined;
 watch(editor, element => {
   watcher?.disconnect();
   watcher = undefined;
-  if (!element) return;
+  if (!element) return setComposing(false);
   // A scrollbar appears when the content grows, which changes the content box
   // without changing the border box -- so the content box is what is watched.
   watcher = new ResizeObserver(() => {
@@ -530,11 +538,18 @@ watch(
 /** Why the last save did not go through; the draft stays as it was. */
 const saveProblem = ref<Explained>();
 let revision = 0;
-async function read() {
+const CHANGED =
+  "This file changed on the host. Your draft is kept. Copy your draft, or reload the host version before saving.";
+/**
+ * Read the file into the draft. What was typed up to now may be given up for
+ * it (`reload` has asked); what is typed while it is on its way, here or in
+ * another pane, may not, and is asked about anew.
+ */
+async function read(asked = draft.value.loaded, edits = draft.value.edits) {
   if (!props.path || kind.value !== "text") return;
   const requestId = ++revision,
     target = draft.value,
-    first = !target.loaded;
+    current = sendRead(target);
   loading.value = true;
   error.value = "";
   saveProblem.value = undefined;
@@ -543,8 +558,17 @@ async function read() {
   try {
     const file = await request<TextFile>(placeUrl(place.value, `/file?path=${encodeURIComponent(props.path)}`));
     if (requestId !== revision) return;
-    // Another pane on this file had it first, and it has been typed in since.
-    if (first && dirty.value) return;
+    // Older than what the draft has. When it says something else, the host is asked again.
+    if (!current()) {
+      if (file.version !== target.version) return void read(asked, edits);
+      return;
+    }
+    if (hasTyping(target) && (!asked || target.edits !== edits || target.composing)) {
+      conflict.value = file.version !== target.version;
+      if (conflict.value) error.value = CHANGED;
+      else confirmReload.value = asked;
+      return;
+    }
     Object.assign(target, { content: file.content, original: file.content, version: file.version, loaded: true });
     conflict.value = false;
   } catch (cause) {
@@ -566,7 +590,9 @@ async function save() {
     sentContent = target.content;
   const own = revision,
     at = place.value,
-    path = props.path;
+    path = props.path,
+    sentVersion = target.version;
+  let reloaded = false;
   saving.value = true;
   error.value = "";
   saveProblem.value = undefined;
@@ -574,10 +600,15 @@ async function save() {
   try {
     const file = await request<TextFile>(
       placeUrl(at, `/file?path=${encodeURIComponent(path)}`),
-      json("PUT", { content: sentContent, expected_version: target.version }),
+      json("PUT", { content: sentContent, expected_version: sentVersion }),
     );
-    target.original = sentContent;
-    target.version = file.version;
+    heardSave(target);
+    // Given up and read again in another pane meanwhile: it is no longer the text this saved.
+    reloaded = target.version !== sentVersion;
+    if (!reloaded) {
+      target.original = sentContent;
+      target.version = file.version;
+    }
     if (own === revision) {
       conflict.value = false;
       success.value = "Saved to host";
@@ -586,15 +617,17 @@ async function save() {
   } catch (cause) {
     if (own === revision) {
       conflict.value = cause instanceof ApiError && cause.status === 409;
-      if (conflict.value)
-        error.value = fileGone(cause)
-          ? FILE_GONE
-          : "This file changed on the host. Your draft is kept. Copy your draft, or reload the host version before saving.";
+      if (conflict.value) error.value = fileGone(cause) ? FILE_GONE : CHANGED;
       else saveProblem.value = explainError(t("save {name}", { name: fileName.value }), cause);
     }
   } finally {
     if (own === revision) saving.value = false;
   }
+  if (reloaded && own === revision) void hostChanged();
+}
+function typed() {
+  draft.value.edits = (draft.value.edits ?? 0) + 1;
+  success.value = "";
 }
 function reload() {
   if (dirty.value) confirmReload.value = true;
@@ -608,14 +641,17 @@ function reload() {
 async function hostChanged() {
   if (!props.path || !draft.value.loaded || saving.value || loading.value) return;
   const own = revision,
-    target = draft.value;
+    target = draft.value,
+    current = sendRead(target);
   try {
     const file = await request<TextFile>(placeUrl(place.value, `/file?path=${encodeURIComponent(props.path)}`));
-    if (own !== revision || saving.value || file.version === target.version) return;
-    if (target.content !== target.original) {
+    if (own !== revision || saving.value) return;
+    const newest = current();
+    if (file.version === target.version) return;
+    if (!newest) return void hostChanged();
+    if (hasTyping(target)) {
       conflict.value = true;
-      error.value =
-        "This file changed on the host. Your draft is kept. Copy your draft, or reload the host version before saving.";
+      error.value = CHANGED;
       return;
     }
     const input = editor.value,
@@ -662,10 +698,11 @@ function reloadMedia() {
   void stampMedia();
 }
 async function stampMedia() {
-  const own = revision;
+  const own = revision,
+    of = url.value;
   mediaStamp = undefined;
-  const stamp = await fileStamp(url.value);
-  if (own === revision) mediaStamp = stamp;
+  const stamp = await fileStamp(of);
+  if (own === revision && of === url.value) mediaStamp = stamp;
 }
 async function reloadMediaIfChanged() {
   const own = revision;
@@ -677,6 +714,7 @@ watch(
   [place, () => props.path],
   () => {
     revision++;
+    setComposing(false);
     restored = false;
     saving.value = false;
     error.value = "";
@@ -700,6 +738,7 @@ watch([() => draft.value.content, wrapped, showEditor, editor], measureRows, { f
 watch([numbersTrack, bandTrack], followScroll, { flush: "post" });
 onBeforeUnmount(() => {
   keepView();
+  setComposing(false);
   revision++;
   document.removeEventListener("selectionchange", trackCaret);
   cancelAnimationFrame(rowsFrame);
@@ -775,7 +814,7 @@ onBeforeUnmount(() => {
     <div v-if="success" class="inline-success" role="status">{{ t(success) }}</div>
     <div v-if="confirmReload" class="confirmation-bar">
       {{ t("Reloading discards this unsaved draft.")
-      }}<button class="small-button danger" @click="read">{{ t("Discard draft & reload") }}</button
+      }}<button class="small-button danger" @click="read()">{{ t("Discard draft & reload") }}</button
       ><button class="small-button" @click="confirmReload = false">{{ t("Keep draft") }}</button>
     </div>
     <div v-if="loading" class="pane-empty">
@@ -823,11 +862,11 @@ onBeforeUnmount(() => {
           spellcheck="false"
           autocapitalize="off"
           autocomplete="off"
-          @input="success = ''"
+          @input="typed"
           @scroll="editorScrolled"
           @keydown="editorKey"
-          @compositionstart="composing = true"
-          @compositionend="composing = false"
+          @compositionstart="setComposing(true)"
+          @compositionend="setComposing(false)"
           @focus="trackCaret"
           @blur="caretLine = -1"
         />

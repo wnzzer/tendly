@@ -47,7 +47,7 @@ import Icon from "./features/Icon.vue";
 import TabIcon from "./features/TabIcon.vue";
 import BottomSheet from "./features/BottomSheet.vue";
 import SessionBadge from "./features/SessionBadge.vue";
-import { sessionState } from "./features/session-badge";
+import { STATE_LABEL, sessionState } from "./features/session-badge";
 import AgentActivity, { type ShowTarget } from "./features/AgentActivity.vue";
 import ToastHost from "./features/ToastHost.vue";
 import UpdateHint from "./features/UpdateHint.vue";
@@ -524,6 +524,10 @@ const switcherOpen = ref(false);
 const openPanes = computed(() => flattenPanes(layout.value.root));
 const paneTitle = (pane: PaneNode) =>
   paneDisplayTitle(pane, t, sessions.value.find(session => session.id === paneString(pane, "brain_session_id"))?.title);
+/** The session whose state a view shows in a list: its own, or for the super agent the brain's, as on a tab. */
+const viewSession = (pane: PaneNode) =>
+  paneSession(pane, sessions.value) ??
+  sessions.value.find(session => session.id === paneString(pane, "brain_session_id"));
 function paneDetail(pane: PaneNode) {
   const session = paneSession(pane, sessions.value),
     workspace = paneWorkspace(pane, workspaces.value, sessions.value);
@@ -1378,11 +1382,13 @@ const VIEW_ICONS: Record<string, string> = {
 };
 const viewItems = computed<PaletteItem[]>(() =>
   openPanes.value.map(pane => {
-    const session = paneSession(pane, sessions.value);
+    const session = paneSession(pane, sessions.value),
+      stands = viewSession(pane);
     return {
       id: `view:${pane.id}`,
       title: paneTitle(pane),
-      subtitle: paneDetail(pane) || undefined,
+      subtitle:
+        [paneDetail(pane), stands && t(STATE_LABEL[sessionState(stands)])].filter(Boolean).join(" · ") || undefined,
       group: t("Open views"),
       provider: session && session.provider !== "terminal" ? session.provider : undefined,
       icon: VIEW_ICONS[pane.kind],
@@ -2645,12 +2651,18 @@ onUnmounted(() => {
           :class="{ current: pane.id === focusedPane?.id }"
           @click="switchPane(pane)"
         >
-          <TabIcon :kind="pane.kind" :metadata="pane.metadata" :session-providers="sessionProviders" :size="18" />
+          <TabIcon
+            :kind="pane.kind"
+            :metadata="pane.metadata"
+            :session-providers="sessionProviders"
+            :size="18"
+            :off="viewSession(pane)?.status === 'stopped'"
+          />
           <span class="sheet-row-copy"
             ><strong>{{ paneTitle(pane) }}</strong
             ><small v-if="paneDetail(pane)">{{ paneDetail(pane) }}</small></span
           >
-          <SessionBadge v-if="paneSession(pane, sessions)" inline :session="paneSession(pane, sessions)!" />
+          <SessionBadge v-if="viewSession(pane)" inline worded :session="viewSession(pane)!" />
         </button>
         <button
           type="button"

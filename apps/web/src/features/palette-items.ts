@@ -1,7 +1,7 @@
 import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
 import type { PaletteItem } from "./CommandPalette.vue";
 import { PROVIDER_KINDS, providerLabel } from "./clients";
-import { sessionState } from "./session-badge";
+import { STATE_LABEL, sessionState } from "./session-badge";
 import { isSessionArchived } from "./session-list";
 import { PREFIX_COMMANDS, formatChord, formatPrefix, platformShortcuts } from "./shortcuts";
 import type { SettingsSection } from "../router";
@@ -64,7 +64,7 @@ export function paletteItems(
     items.push({
       id: `session:${session.id}`,
       title: session.title,
-      subtitle: `${label(session.provider)} · ${workspaceName(session.workspace_id)}${waiting ? " · " + t("Needs you") : ""}`,
+      subtitle: `${label(session.provider)} · ${workspaceName(session.workspace_id)} · ${t(STATE_LABEL[sessionState(session)])}`,
       group: waiting ? t("Needs you") : t("Sessions"),
       provider: session.provider,
       suggested: waiting || recent.includes(session.id),

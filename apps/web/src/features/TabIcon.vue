@@ -12,6 +12,8 @@ const props = withDefaults(
     metadata?: Record<string, unknown>;
     sessionProviders?: Record<string, ProviderKind>;
     size?: number;
+    /** Its session is stopped: the icon steps back, as in the sidebar. */
+    off?: boolean;
   }>(),
   { size: 15 },
 );
@@ -19,7 +21,7 @@ const appearance = computed(() => resolveTabIcon(props.kind, props.metadata, pro
 </script>
 <template>
   <span
-    class="tab-icon"
+    :class="['tab-icon', { off }]"
     :style="{
       color: appearance.color,
       '--tab-tint': appearance.background,
@@ -50,5 +52,8 @@ const appearance = computed(() => resolveTabIcon(props.kind, props.metadata, pro
 .tab-icon > svg {
   display: block;
   flex-shrink: 0;
+}
+.tab-icon.off > svg {
+  opacity: 0.45;
 }
 </style>

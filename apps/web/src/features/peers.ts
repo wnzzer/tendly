@@ -133,6 +133,14 @@ export function remoteState(session: RemoteSession): RemoteState {
   if (session.status === "running" && session.provider === "terminal") return "open";
   return session.activity === "idle" || session.status === "running" ? "idle" : "stopped";
 }
+/** The word for each, a text key. */
+export const REMOTE_STATE_LABELS: Record<RemoteState, string> = {
+  waiting: "Needs you",
+  working: "At work",
+  idle: "Idle",
+  open: "Terminal open",
+  stopped: "stopped",
+};
 export interface MachineRow extends RemoteSession {
   workspace: string;
   state: RemoteState;

@@ -53,6 +53,7 @@ test("sessions not archived are listed, those waiting on you in a group of their
   assert.equal(byId("session:waiting").suggested, true);
   assert.equal(byId("session:waiting").subtitle, "Claude Code · Repo · Needs you");
   assert.equal(byId("session:idle").group, "Sessions");
+  assert.equal(byId("session:idle").subtitle, "Claude Code · Repo · Idle");
   assert.equal(items[0].id, "session:idle", "sessions keep the list's order");
 });
 
