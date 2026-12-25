@@ -111,3 +111,14 @@ test("pages, settings, workspaces and commands each run their action", () => {
   assert.equal(byId("settings:accounts").hint, undefined);
   assert.equal(shortcutHint("no-such-command"), undefined);
 });
+
+test("without a workspace, adding one comes first before anything is typed; until that is known, it does not", () => {
+  const none = { workspaces: [], here: undefined };
+  const suggested = input => build(input).items.filter(item => item.suggested);
+  const [first] = suggested(none);
+  assert.equal(first.id, "add-workspace");
+  for (const input of [{}, { ...none, known: false }]) {
+    assert.ok(!suggested(input).some(item => item.id === "add-workspace"));
+    assert.equal(build(input).items.filter(item => item.id === "add-workspace").length, 1);
+  }
+});

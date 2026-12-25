@@ -45,11 +45,13 @@ export function paletteItems(
     sessions: readonly Session[];
     workspaces: readonly Workspace[];
     here: Workspace | undefined;
+    /** The workspaces are known, so that none in the list means there are none. */
+    known?: boolean;
     t: (key: string, values?: Record<string, string>) => string;
   },
   actions: PaletteActions,
 ): PaletteItem[] {
-  const { sessions, workspaces, here, t } = input,
+  const { sessions, workspaces, here, known = true, t } = input,
     hint = shortcutHint;
   const workspaceName = (id: string) => workspaces.find(workspace => workspace.id === id)?.name ?? "";
   const label = (provider: ProviderKind) => (provider === "terminal" ? t("Terminal") : providerLabel(provider));
@@ -59,6 +61,16 @@ export function paletteItems(
     .slice(0, RECENT)
     .map(session => session.id);
   const items: PaletteItem[] = [];
+  const addWorkspace: PaletteItem = {
+    id: "add-workspace",
+    title: t("Add workspace"),
+    group: t("Commands"),
+    icon: "plus",
+    run: actions.addWorkspace,
+  };
+  // Nothing can be done without one, so that comes first, before anything is typed.
+  const first = known && !workspaces.length;
+  if (first) items.push({ ...addWorkspace, suggested: true });
   for (const session of listed) {
     const waiting = sessionState(session) === "waiting";
     items.push({
@@ -160,8 +172,8 @@ export function paletteItems(
       icon: "folder",
       run: () => actions.openWorkspace(workspace.id),
     });
+  if (!first) items.push(addWorkspace);
   items.push(
-    { id: "add-workspace", title: t("Add workspace"), group: t("Commands"), icon: "plus", run: actions.addWorkspace },
     {
       id: "toggle-sidebar",
       title: t("Show or hide the sidebar"),
