@@ -2465,6 +2465,7 @@ export const zhCN: Readonly<Record<string, string>> = {
     "Hard 重置会删除未提交的工作，在这里无法撤销。",
   "{branch} is now at {hash}": "{branch} 现在指向 {hash}",
   "Which history": "显示哪些历史",
+  "Show all {count} branches and tags": "显示全部 {count} 个分支和标签",
   "Current branch": "当前分支",
   "All branches": "全部分支",
   "Filter commits…": "筛选提交…",

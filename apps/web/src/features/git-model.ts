@@ -126,6 +126,14 @@ export function commitRefs(refs: string[], remotes: string[] = []): CommitRef[] 
     return [{ kind: remote ? "remote" : "branch", name: raw }];
   });
 }
+/** The badges there is room for and the rest: the current branch first, then any that `query` found, then as Git lists them. */
+export function foldRefs(refs: CommitRef[], query = "", limit = 2): { shown: CommitRef[]; rest: CommitRef[] } {
+  const needle = query.trim().toLowerCase();
+  const rank = (ref: CommitRef) =>
+    ref.kind === "head" ? 0 : needle && ref.name.toLowerCase().includes(needle) ? 1 : 2;
+  const sorted = [...refs].sort((a, b) => rank(a) - rank(b));
+  return { shown: sorted.slice(0, limit), rest: sorted.slice(limit) };
+}
 
 /**
  * Lanes for drawing history as a graph, one row per commit, in the order

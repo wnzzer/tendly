@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   commitGraph,
   commitRefs,
+  foldRefs,
   hunkPatch,
   isChangedFile,
   isConflictedFile,
@@ -67,6 +68,21 @@ test("decorations read as head, branches, remotes and tags", () => {
     { kind: "tag", name: "v1.0" },
     { kind: "branch", name: "feature/x" },
   ]);
+});
+
+test("a commit shows two names, the current branch first and then what was searched for", () => {
+  const refs = commitRefs(["tag: v1.0", "a", "b", "HEAD -> main", "origin/Fix"], ["origin"]);
+  const names = ({ shown, rest }) => [shown.map(ref => ref.name), rest.map(ref => ref.name)];
+  assert.deepEqual(names(foldRefs(refs)), [
+    ["main", "v1.0"],
+    ["a", "b", "origin/Fix"],
+  ]);
+  assert.deepEqual(names(foldRefs(refs, " fix ")), [
+    ["main", "origin/Fix"],
+    ["v1.0", "a", "b"],
+  ]);
+  assert.deepEqual(names(foldRefs(refs.slice(0, 2))), [["v1.0", "a"], []]);
+  assert.deepEqual(foldRefs([]), { shown: [], rest: [] });
 });
 
 test("the graph keeps a lane per line of history and joins merges", () => {
