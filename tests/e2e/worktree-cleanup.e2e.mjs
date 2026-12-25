@@ -82,7 +82,7 @@ test('a ticket’s right-click, "⋯" and keyboard open one menu; "⋯" stays un
   const rightClick = () => row.click({ button: 'right', position: { x: 30, y: 8 } });
   await rightClick();
   const expected = await items();
-  assert.ok(expected.includes('验收') && !expected.some(item => /仍然验收/.test(item)), expected.join());
+  assert.ok(expected.includes('去验收') && !expected.includes('验收') && !expected.some(item => /仍然验收/.test(item)), expected.join());
   await page.keyboard.press('Escape');
   await menu.waitFor({ state: 'detached' });
   // The focus is back on the row, which now spells itself out; the press takes the focus away again.

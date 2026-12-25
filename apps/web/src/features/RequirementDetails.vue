@@ -125,7 +125,7 @@ const properties = computed(() => {
 });
 const scrolled = ref(false);
 
-useModalDialog(dialog);
+useModalDialog(dialog, () => `[data-requirement="${props.view.requirement.id}"] [data-menu-row]`);
 onMounted(() => {
   if (props.focusId)
     void nextTick(() =>

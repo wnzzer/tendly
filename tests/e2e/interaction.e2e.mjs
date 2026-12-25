@@ -16,7 +16,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { createSession, endpointFor, openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
-import { DIALOGS, PAGES, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, shifted } from './interaction.mjs';
+import { DIALOGS, PAGES, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, refused, shifted } from './interaction.mjs';
 
 const VIEWPORT = { width: 1440, height: 900 };
 const { TENDLY_E2E_SHOTS: SHOTS } = process.env;
@@ -42,7 +42,7 @@ async function stand() {
   // Two requirements: one at work, and one that is still a draft.
   const plan = async title => {
     const known = new Set((await requirements()).map(idOf));
-    const call = { name: 'tendly_ticket', arguments: { action: 'plan', title, tickets: ['A', 'B'].map(key => ({ key, title: `${title} ${key}`, task: 'Correct the total', provider: 'claude_code', endpoint_id: endpoint.id, deliverable: 'code', review: false, workspace: 'E2E', acceptance: [{ label: 'total.txt exists', kind: 'file', path: 'total.txt' }] })) } };
+    const call = { name: 'tendly_ticket', arguments: { action: 'plan', title, acceptance: [{ label: '看过结果', kind: 'person' }], tickets: ['A', 'B'].map(key => ({ key, title: `${title} ${key}`, task: 'Correct the total', provider: 'claude_code', endpoint_id: endpoint.id, deliverable: 'code', review: false, workspace: 'E2E', acceptance: [{ label: 'total.txt exists', kind: 'file', path: 'total.txt' }] })) } };
     await api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), content: `tendly-call ${JSON.stringify(call)}`, target_ref: { kind: 'session', id: brain.id } });
     let made;
     await until(async () => (made = (await requirements()).map(idOf).find(id => !known.has(id))), 30000, `the plan ${title}`);
@@ -68,7 +68,7 @@ async function stand() {
   };
   const shared = await browser.browser.newContext({ viewport: VIEWPORT, locale: 'zh-CN', reducedMotion: 'reduce', storageState: await browser.context.storageState() });
   return {
-    gateway, browser, api, workspace, chat, others, brain,
+    gateway, browser, api, workspace, chat, others, brain, working,
     /** What the canvas shows. */
     async show(what = 'chat', session = chat) {
       if (what === 'task') {
@@ -277,6 +277,31 @@ describe('interaction', { concurrency: true }, () => {
       await prepare?.(page);
       right(await feedback(page, control(page), url));
     });
+
+    // ------------------------------------------------ what failed is not shown as done
+    // Every box and switch that writes as it is pressed: how to come to it, and what the server holds.
+    const preference = key => async () => (await app.api('/preferences'))[key] !== false;
+    const FAILS = [
+      ['ticking a condition', { what: 'brain' }, page => page.locator('.requirement-details .ac-check').first(), /\/orchestrator\/requirements\/[^/]+\/acceptance\//,
+        async () => (await app.api(`/orchestrator/requirements/${app.working}`)).requirement.acceptance[0].met,
+        { prepare: page => page.locator('.orch-drawer .gh-info').first().click(), retry: page => page.locator('.requirement-details .ac-refused').getByRole('button', { name: '重试' }) }],
+      ...['agent_tools', 'cross_review', 'auto_deliver_low_risk', 'resource_monitoring'].map(key =>
+        [`the switch ${key}`, { at: '/settings/preferences' }, page => page.locator(`[data-preference="${key}"]`), /\/api\/preferences$/, preference(key), {}]),
+    ];
+    for (const [name, where, control, url, truth, { prepare, retry }] of FAILS) test(`${name} shows what the server holds after a 500`, () => view.use(app, { ...where, spent: true }, name, async page => {
+      await prepare?.(page);
+      await control(page).waitFor();
+      await quiet(page);
+      const wrong = await refused(page, control(page), url, truth, { retry: retry?.(page) });
+      if (await focusLost(page)) wrong.push('the focus is nowhere after it');
+      right(wrong);
+      // The same with the answer alone lost: it is on the server, so it is on the page. What was said before is gone first.
+      await page.reload();
+      await quiet(page);
+      await prepare?.(page);
+      await control(page).waitFor();
+      right(await refused(page, control(page), url, truth, { kept: true }));
+    }));
   });
 
   // The rules themselves, on a page made for it: each lets the good one through and stops the bad one.
@@ -325,6 +350,16 @@ describe('interaction', { concurrency: true }, () => {
       assert.deepEqual(await feedback(page, page.locator('#a'), /\/api\/save/), []);
       await show(html('', "b.textContent = 'Working…'"));
       assert.deepEqual(await feedback(page, page.locator('#a'), /\/api\/save/), ['button "Save" does not say it is busy, nor does its row', 'another button changes its words: button "Commit" → "Working…"']);
+    });
+    test('rule: a box that stays ticked after a 500, and a failure said twice or barely, are found', async () => {
+      const html = (after, says) => `<label><input type="checkbox" id="a">Read</label><p id="p"></p><p id="q"></p><script>a.onchange = async () => { const { error } = await (await fetch('/api/tick', { method: 'POST' })).json(); ${after}; ${says} }</script>`;
+      const check = async (after, says) => { await show(html(after, says)); return (await refused(page, page.locator('#a'), /\/api\/tick/, () => false)).join('; '); };
+      const back = 'a.checked = false', told = "p.textContent = 'Not saved: ' + error";
+      assert.equal(await check(back, told), '');
+      assert.match(await check('', told), /it shows true after the 500, and the server holds false/);
+      assert.match(await check(back, `${told}; q.textContent = p.textContent`), /said 2 times/);
+      assert.match(await check(back, 'p.textContent = error'), /only the server's own words/);
+      assert.match(await check(back, ''), /said 0 times/);
     });
     test('rule: every route is a page, and an unknown parameter is refused', () => {
       const source = extra => `SETTINGS_SECTIONS = ["one", "two"] as const; routes: [{ path: "/" }, { path: "/old", redirect: "/" }, { path: "/settings/:section?" }, ${extra}]`;

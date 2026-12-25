@@ -17,7 +17,8 @@ export function returnFocusToDialog(before?: HTMLElement | null): boolean {
 /** Hands the focus back to what opened a dialog, once that dialog is gone. An
  * item of a menu that closed on the click cannot take it: the button that shows
  * the menu does. One that has left the page since (the row of a ticket that was
- * accepted) leaves it to what is around it: `around`, from `surroundings`.
+ * accepted), or cannot take it, leaves it to what is around it: `around`,
+ * from `surroundings`.
  * What has the focus by then on purpose keeps it. */
 export function returnFocusToOpener(opener: HTMLElement | null | undefined, around: readonly HTMLElement[] = []) {
   const held = () => !!document.activeElement && document.activeElement !== document.body;
@@ -27,16 +28,30 @@ export function returnFocusToOpener(opener: HTMLElement | null | undefined, arou
     if (!held()) opener.closest("details")?.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
   }
   if (!held() && returnFocusToDialog()) return;
-  for (const place of opener.isConnected ? [] : around.filter(element => element.isConnected))
-    for (const next of place.querySelectorAll<HTMLElement>("button:not([disabled]), a[href], [tabindex='0']")) {
+  for (const place of around.filter(element => element.isConnected))
+    for (const next of [
+      ...(place.matches(ROW) ? [place.querySelector<HTMLElement>("[data-menu-focus]") ?? place] : []),
+      ...place.querySelectorAll<HTMLElement>("button:not([disabled]), a[href], [tabindex='0']"),
+    ]) {
       next.focus({ preventScroll: true });
       if (held()) return;
     }
 }
 
-/** What `opener` is in, the closest first. Asked while it is still on the page. */
+/** A row of a list, as RowMore.vue knows it. */
+const ROW = "[data-menu-row]";
+/** What `opener` is in or beside: its row, the rows next to that one, the
+ * nearest first, then the boxes around it. Asked while it is still on the page. */
 export function surroundings(opener: HTMLElement | null | undefined): HTMLElement[] {
   const around: HTMLElement[] = [];
+  const row = opener?.closest<HTMLElement>(ROW);
+  if (row) {
+    const rows = [...(row.closest("dialog") ?? document).querySelectorAll<HTMLElement>(ROW)];
+    const at = rows.indexOf(row);
+    around.push(row);
+    for (let step = 1; step < rows.length; step++)
+      around.push(...[rows[at + step], rows[at - step]].filter(near => !!near));
+  }
   for (let at = opener?.parentElement; at && at !== document.body; at = at.parentElement) around.push(at);
   return around;
 }

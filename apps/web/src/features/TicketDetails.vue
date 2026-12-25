@@ -356,7 +356,7 @@ function cancel() {
 /** Once the body scrolls, a hairline keeps the head apart from what passes under it. */
 const scrolled = ref(false);
 
-useModalDialog(dialog);
+useModalDialog(dialog, () => `[data-menu-row][data-ticket="${props.ticket.id}"]`);
 onMounted(() => {
   document.addEventListener("pointerdown", outside, true);
 });

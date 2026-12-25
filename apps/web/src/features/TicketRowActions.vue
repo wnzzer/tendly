@@ -45,7 +45,6 @@ const emit = defineEmits<{ act: [id: RowActionId]; details: [] }>();
 const { t } = useI18n();
 const PILL: Partial<Record<RowActionId, string>> = {
   answer: "edit",
-  accept: "check",
   restart: "refresh",
   end_review: "stop",
 };
@@ -57,7 +56,8 @@ const pill = computed(() => {
   const opens = primary?.id === "open" || props.actions.menu.some(action => action.id === "open");
   return props.approval && opens ? APPROVAL : undefined;
 });
-const pillIcon = computed(() => (pill.value === APPROVAL ? "shield" : PILL[pill.value?.id ?? "open"]));
+/** None for the pills that only open the details. */
+const pillIcon = computed(() => (pill.value === APPROVAL ? "shield" : pill.value && PILL[pill.value.id]));
 const main = computed(() => (props.quiet ? undefined : props.actions.primary));
 const ICON: Record<RowActionId, string> = {
   retry: "play",
@@ -67,7 +67,8 @@ const ICON: Record<RowActionId, string> = {
   open: "layout",
   message: "edit",
   answer: "edit",
-  accept: "check",
+  // No tick: that is the mark of what has been accepted.
+  accept: "arrow",
   conditions: "info",
   force: "shield",
   recheck: "refresh",
@@ -142,7 +143,7 @@ const hasMenu = computed(() => !!(props.title ?? props.copy) || !!props.actions.
       :title="hint || t(pill.label)"
       @click="emit('act', pill.id)"
     >
-      <Icon v-if="pill.id !== 'conditions'" :name="pillIcon!" :size="12" />{{ t(pill.label) }}
+      <Icon v-if="pillIcon" :name="pillIcon" :size="12" />{{ t(pill.label) }}
     </button>
     <RowMore
       v-if="hasMenu"
@@ -210,6 +211,7 @@ const hasMenu = computed(() => !!(props.title ?? props.copy) || !!props.actions.
 }
 /* Accepting is a step, not an alarm: outlined, so a list of them stays calm. */
 .tr-pill.accept {
+  padding: 0 8px;
   box-shadow: inset 0 0 0 1px var(--line-strong);
   background: var(--elevated);
   color: var(--ink);

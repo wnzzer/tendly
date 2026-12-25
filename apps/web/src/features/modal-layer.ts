@@ -9,8 +9,10 @@ import { returnFocusToOpener, surroundings } from "./dialog-focus";
 export const modalDialogs = shallowRef<readonly HTMLDialogElement[]>([]);
 
 /** Show a component's dialog as a modal once mounted, and keep it listed while it is open.
- * Taken off the page without `close()`, the browser does not give the focus back: this does. */
-export function useModalDialog(dialog: Ref<HTMLDialogElement | undefined>) {
+ * Taken off the page without `close()`, the browser does not give the focus back: this does.
+ * `row` finds the row of what it shows, for when nothing had the focus as it opened (a
+ * notification's link, a button in Safari). */
+export function useModalDialog(dialog: Ref<HTMLDialogElement | undefined>, row?: () => string) {
   let shown: HTMLDialogElement | undefined, opener: HTMLElement | null, around: HTMLElement[];
   const closed = () => {
     modalDialogs.value = modalDialogs.value.filter(item => item !== shown);
@@ -19,6 +21,7 @@ export function useModalDialog(dialog: Ref<HTMLDialogElement | undefined>) {
     shown = dialog.value;
     if (!shown) return;
     opener = document.activeElement as HTMLElement | null;
+    if (row && (!opener || opener === document.body)) opener = document.querySelector<HTMLElement>(row()) ?? opener;
     around = surroundings(opener);
     shown.showModal();
     // A browser may close it past a cancelled Escape, without unmounting it.

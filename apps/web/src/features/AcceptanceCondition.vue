@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import AcceptanceMeta from "./AcceptanceMeta.vue";
 import Icon from "./Icon.vue";
 import Spinner from "./Spinner.vue";
+import { returnFocusToOpener } from "./dialog-focus";
 import { FileRefButton, InlineFileText } from "./MarkdownContent";
 import {
   acceptanceDetail,
@@ -28,6 +29,8 @@ const props = defineProps<{
   busy: boolean;
   /** Its own tick is on its way. */
   saving?: boolean;
+  /** What its last tick asked for, kept while that is on its way or was refused. */
+  asked?: boolean;
   /** Why its last tick was refused. */
   error?: string;
   now: number;
@@ -45,17 +48,27 @@ const { t } = useI18n();
  * what the server holds otherwise: refused or unanswered, it goes back.
  */
 const box = ref<HTMLInputElement>();
-const asked = ref<boolean>();
+let pressed = false;
 async function toggle(checked: boolean) {
-  asked.value = checked;
+  pressed = true;
   emit("check", checked);
   await nextTick();
   restore();
 }
 function restore() {
-  if (box.value) box.value.checked = props.saving ? (asked.value ?? props.condition.met) : props.condition.met;
+  if (box.value) box.value.checked = props.saving ? (props.asked ?? props.condition.met) : props.condition.met;
 }
 watch([() => props.saving, () => props.condition.met], restore, { flush: "post" });
+/** It is disabled while its tick is on its way, which takes the focus from it: it has it back after. */
+watch(
+  () => props.busy,
+  busy => {
+    if (busy || !pressed) return;
+    pressed = false;
+    returnFocusToOpener(box.value);
+  },
+  { flush: "post" },
+);
 const state = computed(() => acceptanceStatus(props.condition));
 const failure = computed(() => reviewFailure(props.condition));
 const reviewSession = computed(() => reviewSessionId(props.condition));
@@ -178,7 +191,7 @@ const more = computed(
       <slot />
       <p v-if="error" class="ac-refused" role="alert">
         {{ error }}
-        <button v-if="asked !== undefined" type="button" class="ac-link" :disabled="busy" @click="emit('check', asked)">
+        <button v-if="asked !== undefined" type="button" class="ac-link" :disabled="busy" @click="toggle(asked)">
           {{ t("Retry") }}
         </button>
       </p>

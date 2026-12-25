@@ -2,6 +2,7 @@
 // requirement's condition whose answer never comes holds only itself, and is
 // said to be unanswered with a way on; an answer that got lost is found by
 // asking how things stand; a refused tick goes back with its reason beside it.
+// Closing what a row opened gives the focus back to that row, or to the one beside it.
 // On a desktop window and on one 390 pixels wide, at the same time.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +11,7 @@ import { test } from 'node:test';
 import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
 
 const TICK = '**/api/orchestrator/requirements/*/acceptance/*';
+const TICKET_TICK = '**/api/orchestrator/tickets/*/acceptance/*';
 const ACCEPT = '**/api/orchestrator/tickets/*/accept';
 const LIST = '**/api/orchestrator/requirements?*';
 /** The page asks after 10 seconds without an answer. */
@@ -77,6 +79,11 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     const button = label => dialog.getByRole('button', { name: label, exact: true });
     const close = async () => { await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' }); };
     const openTicket = async ticket => { await row(ticket).locator('.tr').click(); await dialog.waitFor(); };
+    /** The row that has the focus: the ticket's ID, the requirement's heading, or nothing. */
+    const focusedRow = () => page.evaluate(() => {
+      const at = document.activeElement?.closest('[data-menu-row]');
+      return at && (at.dataset.ticket ?? at.closest('[data-requirement]')?.dataset.requirement ?? 'another row');
+    });
     const openRequirement = async () => {
       const group = page.locator('.gh-info');
       const own = await group.count() === 1 ? group : group.nth(await page.evaluate(ticket => {
@@ -95,8 +102,8 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     // Held for good, refused, answered nowhere, or let through. The routes stay
     // to the end: taking one away lets go of the requests it held.
     const hold = () => {}, pass = route => route.continue();
-    const answer = { tick: hold, accept: pass, list: pass }, sent = { tick: 0, accept: 0, list: 0 };
-    for (const [what, pattern] of Object.entries({ tick: TICK, accept: ACCEPT, list: LIST }))
+    const answer = { tick: hold, ticket: pass, accept: pass, list: pass }, sent = { tick: 0, ticket: 0, accept: 0, list: 0 };
+    for (const [what, pattern] of Object.entries({ tick: TICK, ticket: TICKET_TICK, accept: ACCEPT, list: LIST }))
       await page.route(pattern, route => (sent[what]++, answer[what](route)));
 
     // 1. The first condition is ticked and nobody answers. It says so in the first frames.
@@ -116,15 +123,28 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     await shot('1-tick-held');
     assert.equal(await condition(1).locator('.ac-check').isEnabled(), true, 'the other condition can be ticked');
     await close();
+    assert.equal(await focusedRow(), id, `${name}: closing the requirement gives its row the focus`);
     // No ticket turns or is held for it, and one is accepted meanwhile.
     assert.deepEqual(await spinning(), []);
     assert.equal(await page.locator('.tr-line :is(button, .tr-pill):disabled').count(), 0);
-    await openTicket(a);
+    // A row only leads to it, and says so: accepting is the page's.
+    const pill = row(a).locator('[data-action="accept"]');
+    assert.equal((await pill.innerText()).trim(), '去验收');
+    assert.equal(await pill.locator('svg').count(), 0, 'no tick on what has not been accepted');
+    await row(a).locator('.tr').click({ button: 'right', position: { x: 30, y: 8 } });
+    await page.getByRole('menuitem', { name: '去验收', exact: true }).click();
+    await dialog.waitFor();
+    assert.equal(sent.accept, 0, 'opening it accepts nothing');
+    await close();
+    assert.equal(await focusedRow(), a.id, `${name}: opened from its menu, the row has the focus again`);
+    await pill.click();
+    await dialog.waitFor();
     await button('验收').click();
     await until(async () => await stage(a) === 'delivered', 5000, `${name}: A delivered while the tick waits`);
     await button('正在验收…').waitFor({ state: 'hidden' });
     await shot('2-other-accepted');
     await close();
+    assert.equal(await focusedRow(), a.id, `${name}: what opened it is gone, its row is not`);
     assert.ok(Date.now() - askedAt < 10_000, 'all that happened while the tick was still being waited for');
 
     // 2. It does not turn for ever: it says what it waits for, and can be sent again.
@@ -157,6 +177,27 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     await reason.waitFor({ state: 'hidden' });
     await close();
 
+    // On a ticket's page as well, and nothing behind the page says it again.
+    answer.ticket = route => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"disk is full"}' });
+    await openTicket(c);
+    await condition(0).locator('.ac-check').click();
+    const failed = condition(0).getByRole('alert');
+    await failed.waitFor();
+    assert.match(await failed.innerText(), /没有保存，已恢复原状：disk is full\s*重试/);
+    assert.equal(await condition(0).locator('.ac-check').isChecked(), false);
+    assert.equal(await page.getByText('disk is full').count(), 1, `${name}: said once`);
+    await shot('4-ticket-tick-failed');
+    // A failed acceptance too says what did not happen, once.
+    answer.accept = answer.ticket;
+    await button('验收').click();
+    await dialog.getByText('「验收」没有完成：disk is full').waitFor();
+    assert.equal(await page.getByText('disk is full').count(), 1, `${name}: the failed acceptance is said once`);
+    assert.equal(await button('验收').isEnabled(), true);
+    await shot('4-accept-failed');
+    await close();
+    assert.equal(await focusedRow(), c.id);
+    answer.accept = answer.ticket = pass;
+
     // 4. Accepted, but the answer is lost: how things stand is asked, not the acceptance again.
     const before = sent.accept;
     answer.accept = route => route.fetch();
@@ -187,11 +228,11 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     await until(async () => await stage(c) === 'delivered', 5000, `${name}: C delivered`);
     await button('正在验收…').waitFor({ state: 'hidden', timeout: 5000 });
 
-    // 6. It was the last one: its row leaves the list, and the focus goes to what is still there.
+    // 6. It was the last one: its row leaves the list, and the focus goes to a row that is still there.
     answer.list = pass;
     await row(c).waitFor({ state: 'detached', timeout: ASKED });
     await close();
-    assert.notEqual(await page.evaluate(() => document.activeElement.tagName), 'BODY', `${name}: the focus is nowhere after closing`);
+    assert.ok(await focusedRow(), `${name}: the focus is on no row after closing`);
   };
   await Promise.all([
     run('desktop', wide, { viewport: { width: 1440, height: 900 } }),

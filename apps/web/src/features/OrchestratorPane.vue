@@ -7,6 +7,7 @@
  */
 import { SESSION_ACTIONS } from "./session-actions-context";
 import { serverText } from "./server-text";
+import { returnFocusToOpener, surroundings } from "./dialog-focus";
 import RiskBadge from "./RiskBadge.vue";
 import RiskDialog from "./RiskDialog.vue";
 import TicketDetails from "./TicketDetails.vue";
@@ -18,7 +19,19 @@ import TicketStateIcon from "./TicketStateIcon.vue";
 import { reviewHidesRowWord, reviewSummaryCounts, ticketReviewState } from "./ticket-review";
 import RequirementDetails from "./RequirementDetails.vue";
 import type { EndReviewResult, TicketConfiguration } from "./orchestrator";
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from "vue";
+import {
+  computed,
+  inject,
+  nextTick,
+  onBeforeUnmount,
+  onBeforeUpdate,
+  onMounted,
+  onUpdated,
+  provide,
+  ref,
+  shallowRef,
+  watch,
+} from "vue";
 import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import SessionPane from "./SessionPane.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -140,6 +153,7 @@ import {
   createLedgerActions,
   NO_ANSWER,
   PENDING_LABEL,
+  PENDING_NAME,
   type LedgerActionTarget,
   type PendingKind,
 } from "./ledger-actions";
@@ -471,13 +485,14 @@ function setActionError(id: string, text = "") {
   const { [id]: _, ...rest } = actionErrors.value;
   actionErrors.value = text ? { ...rest, [id]: text } : rest;
 }
+/** What an open page says of a ticket, or of a requirement's own condition, is not said behind it as well. */
+const onOpenPage = (id: string) =>
+  id === ticketDetail.value?.id || (!!selected.value && id.startsWith(conditionKey(selected.value.requirement.id, "")));
 /** Each refusal with the name of what it is about, for the lines above the conversation. */
 const actionErrorLines = computed(() =>
-  Object.entries(actionErrors.value).map(([id, text]) => ({
-    id,
-    text,
-    name: nameOf(id),
-  })),
+  Object.entries(actionErrors.value)
+    .filter(([id]) => !onOpenPage(id))
+    .map(([id, text]) => ({ id, text, name: nameOf(id) })),
 );
 /** What an action is about, as the lines above the conversation call it. */
 function nameOf(id: string) {
@@ -491,10 +506,12 @@ function nameOf(id: string) {
   return "";
 }
 const waitLines = computed(() =>
-  [...waits.value].filter(([id]) => nameOf(id)).map(([id, wait]) => ({ id, wait, name: nameOf(id) })),
+  [...waits.value]
+    .filter(([id]) => nameOf(id) && !onOpenPage(id))
+    .map(([id, wait]) => ({ id, wait, name: nameOf(id) })),
 );
-/** The condition last ticked on a ticket: its spinner and its refusal are shown there. */
-const ticks = shallowRef<Record<string, { index: number; checked: boolean }>>({});
+/** The condition last ticked, by ticket or `conditionKey`: its spinner and its refusal are shown there. */
+const ticks = shallowRef<Record<string, { requirementId: string; index: number; checked: boolean }>>({});
 const tickOf = (ticket: Ticket, index: number) => {
   const tick = ticks.value[ticket.id];
   return tick?.index === index ? tick : undefined;
@@ -518,7 +535,11 @@ async function actOn<T extends RequirementView | void>(
     return await runAction(target, action);
   } catch (error) {
     const reason = errorMessage(error);
-    if (shown() && !tell?.(reason)) setActionError(target.id, reason);
+    if (shown() && !tell?.(reason))
+      setActionError(
+        target.id,
+        t("“{action}” did not go through: {reason}", { action: t(PENDING_NAME[target.kind]), reason }),
+      );
   }
 }
 const approvePlan = (id: string) => void actOn(approving(id), () => approveRequirement(id));
@@ -1636,18 +1657,47 @@ function toggleCondition(
   item: { requirementId: string; index: number } | { ticket: Ticket; index: number },
   checked: boolean,
 ) {
-  if ("ticket" in item) {
-    const { ticket, index } = item;
-    void actOn(ticking(ticket, index, checked), () => checkTicket(ticket, index, checked));
-    if (turning(ticket.id, "check")) ticks.value = { ...ticks.value, [ticket.id]: { index, checked } };
-  } else {
-    // By the condition: the requirement's others, and its tickets, go on.
-    const { requirementId, index } = item;
-    void actOn(tickingRequirement(requirementId, index, checked), () =>
-      checkRequirement(requirementId, index, checked),
-    );
-  }
+  const { index } = item;
+  // By the condition: the requirement's others, and its tickets, go on.
+  const requirementId = "ticket" in item ? item.ticket.requirement_id : item.requirementId;
+  const target =
+    "ticket" in item ? ticking(item.ticket, index, checked) : tickingRequirement(requirementId, index, checked);
+  if (locked(target.id)) return;
+  void actOn<RequirementView>(
+    target,
+    () =>
+      "ticket" in item ? checkTicket(item.ticket, index, checked) : checkRequirement(requirementId, index, checked),
+    reason => {
+      setActionError(target.id, t("Not saved, so it is back as it was: {reason}", { reason: serverText(reason, t) }));
+      return true;
+    },
+  );
+  ticks.value = { ...ticks.value, [target.id]: { requirementId, index, checked } };
 }
+/** A tick said to be refused that the server has after all (it failed only in answering) is no refusal. */
+watch([views, fullViews], () => {
+  for (const [id, { requirementId, index, checked }] of Object.entries(ticks.value)) {
+    if (!actionErrors.value[id]) continue;
+    const view = fullOf(views.value.find(item => item.requirement.id === requirementId));
+    const about =
+      id === conditionKey(requirementId, index) ? view?.requirement : view?.tickets.find(item => item.id === id);
+    if (about?.acceptance[index]?.met === checked) setActionError(id);
+  }
+});
+/**
+ * A row leaves the list, or its button goes, while it has the focus (a ticket
+ * accepted a moment after its page was closed): what is beside it takes over.
+ */
+let focused: HTMLElement | undefined;
+let beside: HTMLElement[] = [];
+onBeforeUpdate(() => {
+  const now = document.activeElement as HTMLElement | null;
+  focused = now && root.value?.contains(now) && now.closest("[data-menu-row]") ? now : undefined;
+  beside = surroundings(focused);
+});
+onUpdated(() => {
+  if (focused && !focused.isConnected) returnFocusToOpener(focused, beside);
+});
 
 // Every agent client can be the brain.
 const brainClients = AGENT_CLIENTS;
@@ -1938,7 +1988,7 @@ async function setUp() {
             />
           </template>
         </section>
-        <p v-if="loadError" class="orch-error">{{ loadError }}</p>
+        <p v-if="loadError && !ticketDetail" class="orch-error">{{ loadError }}</p>
         <p v-for="line in actionErrorLines" :key="line.id" class="orch-error" role="alert">
           <b v-if="line.name">{{ line.name }}: </b>{{ line.text }}
           <button type="button" class="ac-dismiss" :aria-label="t('Dismiss')" @click="setActionError(line.id)">
@@ -2257,7 +2307,11 @@ async function setUp() {
                     </template>
                   </TicketRowActions>
                 </div>
-                <p v-if="actionErrors[ticket.id]" class="tr-note refused" :title="actionErrors[ticket.id]">
+                <p
+                  v-if="actionErrors[ticket.id] && !onOpenPage(ticket.id)"
+                  class="tr-note refused"
+                  :title="actionErrors[ticket.id]"
+                >
                   {{ actionErrors[ticket.id] }}
                 </p>
                 <p v-else-if="rowNote(ticket)" class="tr-note" :title="rowNote(ticket)">{{ rowNote(ticket) }}</p>
@@ -2482,6 +2536,7 @@ async function setUp() {
           :editable="selected.requirement.status === 'active'"
           :busy="locked(conditionKey(selected.requirement.id, index))"
           :saving="turning(conditionKey(selected.requirement.id, index))"
+          :asked="ticks[conditionKey(selected.requirement.id, index)]?.checked"
           :error="actionErrors[conditionKey(selected.requirement.id, index)]"
           :now="now"
           :open-file="refFor(undefined, condition.workspace)"
@@ -2573,6 +2628,7 @@ async function setUp() {
           :editable="condition.kind === 'person' && ticketAcceptanceActions(ticketDetail) !== undefined"
           :busy="locked(ticketDetail.id)"
           :saving="!!tickOf(ticketDetail, index) && turning(ticketDetail.id, 'check')"
+          :asked="tickOf(ticketDetail, index)?.checked"
           :error="tickOf(ticketDetail, index) && actionErrors[ticketDetail.id]"
           :now="now"
           :open-file="refFor(ticketDetail, condition.workspace)"
