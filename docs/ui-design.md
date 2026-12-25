@@ -181,6 +181,10 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 | --- | --- |
 | 首次载入，页面上还没有内容 | `Skeleton`：形状贴近真实内容，立即占位，200ms 后才显示；不闪光 |
 | 首次载入，侧栏的工作区列表 | 一次画在最终位置，不被晚到的内容往下推。上面的搜索框和超级 Agent 行按上次的样子先占位（`features/sidebar-head.ts`）；这个浏览器没有记录时不猜，先用 `Skeleton` 代替列表，两个接口都到了再画，最多等 5 秒 |
+| 首次载入，几个接口先后答复，高度要都到了才知道 | 会被往下推的那部分等齐了再画，最多等 5 秒：工作树列表等两份清单，首选项里「通用」以下等目录和临时授权，重新打开的文件树等展开过的文件夹。切回看过的工作树标签，先显示上次的清单 |
+| 逐项计算的数值（工作树大小） | 每行先占好位置，只在汇总处写一次「计算中…」并转一个圈，算完原位填上 |
+| 展开文件夹 | 不占位：200ms 后箭头换成 `Spinner`，内容到了下面的行只移动一次 |
+| 选项晚到的下拉菜单 | 宽度固定，不随最长的选项变 |
 | 已有内容，后台刷新 | 保留旧内容；若由按钮触发，只在按钮里转圈，不换成骨架 |
 | 点击后要等结果 | `ActionButton`：立即转圈、宽度不变、忙时不接受第二次点击；点过且成功才短暂显示对勾 |
 | 同一页同时只能跑一个操作（如 Git） | 只有被点的那个按钮转圈；其他按钮不接受点击，但不改字、不变灰。按钮要转到列表更新为止 |
@@ -278,6 +282,8 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 pnpm build:web && cargo build -p tendly-server
 TENDLY_E2E_SHOTS=/tmp/interaction pnpm test:interaction
 ```
+
+接口一个接一个答复时的位移另有逐帧检查：`node --test tests/e2e/load-shift.e2e.mjs`（工作树、文件树、首选项、系统、用量，桌面和手机）。
 
 页面清单取自 `router.ts`，新路由自动进入检查。新弹窗要登记到 `tests/e2e/interaction.mjs` 的 `DIALOGS`，写明怎么打开；打不开的写理由。漏登记时 `pnpm test` 会失败。改用 `InlineError` 的地方登记到 `tests/e2e/interaction.e2e.mjs` 的 `FAILURES`，写明操作、接口和服务端的值。CI 的 `input-focus` 任务每次推送也跑这项检查，和输入框聚焦检查共用一次构建。
 

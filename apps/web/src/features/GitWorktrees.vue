@@ -3,6 +3,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } fr
 import type { GitBranches } from "@tendly/protocol";
 import { ApiError, errorMessage, json, request, workspacePath } from "./api";
 import { placeOf } from "./checkout-place";
+import { useDelayed } from "./delayed";
 import { useGit } from "./git-context";
 import { gitViewState } from "./git-view-state";
 import { isComposingKey } from "./ime";
@@ -68,12 +69,24 @@ const query = computed({
 });
 
 // ---------------------------------------------------------------- the list
-const branches = ref<GitBranches>(),
-  cleanup = ref<CleanupListing>();
+const branches = ref(state.value.trees?.branches),
+  cleanup = ref(state.value.trees?.cleanup);
+/**
+ * A row's height is known once the cleanup listing says whose it is and what
+ * can become of it. So the first list waits for both answers, and is drawn
+ * once, where it stays; but not for longer than a few seconds.
+ */
+const listed = ref(!!cleanup.value);
+const waited = useDelayed(() => !listed.value, 5000);
+const held = computed(() => !listed.value && !waited.value);
 const loading = ref(false),
   error = ref(""),
   /** Why the cleanup listing is missing, when the server has one and it failed. */
   unchecked = ref("");
+/** The server is from before the cleanup listing. */
+const unlisted = ref(false);
+/** The cleanup listing is still to come, and its place is held. */
+const awaited = computed(() => !cleanup.value && !unlisted.value && !unchecked.value && (held.value || loading.value));
 let revision = 0,
   poll: ReturnType<typeof setTimeout> | undefined,
   wait = 0;
@@ -92,8 +105,10 @@ async function readCleanup(id: number) {
   } catch (cause) {
     if (id !== revision) return;
     // An older server has no such listing: the plain one does.
-    if (cause instanceof ApiError && cause.status === 404) cleanup.value = undefined;
-    else unchecked.value = errorMessage(cause);
+    if (cause instanceof ApiError && cause.status === 404) {
+      cleanup.value = undefined;
+      unlisted.value = true;
+    } else unchecked.value = errorMessage(cause);
   }
 }
 async function load() {
@@ -102,7 +117,7 @@ async function load() {
   wait = 0;
   loading.value = true;
   error.value = "";
-  const listed = request<GitBranches>(`${base.value}/git/branches`).then(
+  const plain = request<GitBranches>(`${base.value}/git/branches`).then(
     next => {
       if (id === revision) branches.value = next;
     },
@@ -110,17 +125,25 @@ async function load() {
       if (id === revision) error.value = errorMessage(cause);
     },
   );
-  await Promise.all([listed, readCleanup(id)]);
-  if (id === revision) loading.value = false;
+  await Promise.all([plain, readCleanup(id)]);
+  if (id !== revision) return;
+  loading.value = false;
+  listed.value = true;
 }
 watch(
   () => git.place(),
   () => {
-    branches.value = undefined;
-    cleanup.value = undefined;
+    branches.value = state.value.trees?.branches;
+    cleanup.value = state.value.trees?.cleanup;
+    listed.value = !!cleanup.value;
+    unlisted.value = false;
+    unchecked.value = "";
     void load();
   },
 );
+watch([branches, cleanup], ([branches, cleanup]) => {
+  state.value.trees = { branches, cleanup };
+});
 watch(git.revision, () => void load());
 onMounted(load);
 onBeforeUnmount(() => {
@@ -153,9 +176,12 @@ const status = computed({
   },
 });
 const shown = computed(() =>
-  rows.value.filter(tree => (!status.value || tree.status === status.value) && matchesTree(tree, query.value)),
+  (held.value ? [] : rows.value).filter(
+    tree => (!status.value || tree.status === status.value) && matchesTree(tree, query.value),
+  ),
 );
 const name = (tree: TreeRow) => tree.branch || t("Detached HEAD");
+/** Its size is still to come. Its place is held; that sizes are being measured is said once, above the list. */
 const isMeasuring = (tree: TreeRow) => tree.size === null && !!cleanup.value?.measuring;
 const size = (tree: TreeRow) => (tree.size === null ? "—" : formatBytes(tree.size));
 /** The end of a path is what tells two apart; the whole of it is in the tooltip. */
@@ -405,13 +431,22 @@ const gain = computed(() => freeable(candidates.value));
 const gainText = computed(() => {
   const bytes = cleanup.value?.reclaimable_bytes ?? gain.value.bytes;
   if (bytes) return formatBytes(bytes);
-  return cleanup.value?.measuring ? t("Measuring…") : formatBytes(0);
+  return !cleanup.value || cleanup.value.measuring ? "—" : formatBytes(0);
 });
 const cleaning = ref(false),
   picked = ref(new Set<string>()),
   /** What the last clean-up left alone although it was asked to. */
   left = ref<{ path: string; name: string; reason: string }[]>([]);
 const leftOf = computed(() => new Map(left.value.map(entry => [entry.path, entry.reason])));
+/** What the summary says under its figure, and whether that is still to be finished. */
+const summing = computed(() => awaited.value || !!cleanup.value?.measuring);
+const summary = computed(() => [
+  ...(held.value ? [] : [t("Worktrees: {count}", { count: rows.value.length })]),
+  ...(!held.value && cleanup.value && (total.value || !cleanup.value.measuring)
+    ? [t("{size} on disk", { size: formatBytes(total.value) })]
+    : []),
+  ...(summing.value ? [t("Measuring…")] : []),
+]);
 /** How far a clean-up of several has come; `stop` ends it after the one it is on. */
 const progress = ref<{ done: number; total: number; stop: boolean }>();
 const pickedGain = computed(() => freeable(chosen.value));
@@ -526,20 +561,15 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
 <template>
   <div class="git-trees">
     <div class="git-trees-head">
-      <div v-if="cleanup" class="git-trees-free">
+      <div v-if="cleanup || awaited || unchecked" class="git-trees-free">
         <span class="git-trees-sum">
           <strong>{{ t("{size} can be freed", { size: gainText }) }}</strong>
-          <small
-            >{{ t("Worktrees: {count}", { count: rows.length }) }} ·
-            {{ total || !cleanup.measuring ? t("{size} on disk", { size: formatBytes(total) }) : t("Measuring…")
-            }}<template v-if="cleanup.measuring && total"> · {{ t("still measuring") }}</template
-            ><Spinner v-if="cleanup.measuring" :size="10"
-          /></small>
+          <small>{{ summary.join(" · ") }}<Spinner v-if="summing" :size="10" /></small>
         </span>
         <button
           type="button"
           class="small-button primary"
-          :disabled="git.busy.value || !candidates.length"
+          :disabled="git.busy.value || held || !candidates.length"
           @click="beginCleanup"
         >
           <Icon name="trash" :size="14" />{{ t("Clean up what is safe…") }}
@@ -556,7 +586,12 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
             autocomplete="off"
             @keydown.esc="isComposingKey($event) || searchEscape($event)"
         /></label>
-        <div v-if="counts.length > 1" class="git-tree-statuses" role="group" :aria-label="t('Filter by status')">
+        <div
+          v-if="!held && counts.length > 1"
+          class="git-tree-statuses"
+          role="group"
+          :aria-label="t('Filter by status')"
+        >
           <button type="button" :aria-pressed="!status" @click="status = undefined">
             {{ t("All") }}<span>{{ rows.length }}</span>
           </button>
@@ -638,6 +673,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
               :title="[why(tree), automatic(tree)].filter(Boolean).join(' · ')"
               >{{ why(tree) }}<template v-if="automatic(tree)"> · {{ automatic(tree) }}</template></small
             >
+            <small v-else-if="awaited" class="git-tree-why" aria-hidden="true">&nbsp;</small>
             <small v-if="leftOf.get(tree.path)" class="git-tree-kept">{{
               t("Not cleaned up: {reason}", { reason: leftOf.get(tree.path)! })
             }}</small>
@@ -645,9 +681,10 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
           <span v-if="working.has(tree.path)" class="git-tree-size busy" role="status"
             ><Spinner :size="11" />{{ working.get(tree.path) }}</span
           >
-          <span v-else-if="cleanup" :class="['git-tree-size', { busy: isMeasuring(tree) }]"
-            ><template v-if="isMeasuring(tree)"><Spinner :size="11" />{{ t("Measuring…") }}</template
-            ><template v-else>{{ size(tree) }}</template></span
+          <span v-else-if="cleanup" class="git-tree-size"
+            ><i v-if="isMeasuring(tree)" class="git-tree-unmeasured" aria-hidden="true" /><template v-else>{{
+              size(tree)
+            }}</template></span
           >
           <button
             type="button"
@@ -684,7 +721,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
             </button>
           </span></div
       ></LeavingRows>
-      <Skeleton v-if="loading && !rows.length" kind="rows" :count="5" />
+      <Skeleton v-if="held || (loading && !rows.length)" kind="rows" :count="5" />
       <div v-else-if="!rows.length && !error" class="pane-empty">
         <span class="empty-icon"><Icon name="branch" :size="24" /></span>
         <h3>{{ t("No worktrees") }}</h3>
@@ -764,7 +801,7 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
             <small v-else
               ><template v-if="group.key === 'legacy'"
                 >{{ cleanupMode(tree) === "worktree" ? t("Whole directory") : t("Build output only") }} · </template
-              >{{ tree.free === null ? t("Measuring…") : formatBytes(tree.free) }}</small
+              >{{ tree.free === null ? "—" : formatBytes(tree.free) }}</small
             >
           </label>
         </section>
@@ -1062,6 +1099,15 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
   line-height: 28px;
   color: var(--ink-soft);
   text-align: right;
+}
+/* Where a size will be, once it is measured. */
+.git-tree-unmeasured {
+  display: inline-block;
+  width: 44px;
+  height: 8px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  vertical-align: middle;
 }
 .git-trees .busy,
 .git-clean .busy {

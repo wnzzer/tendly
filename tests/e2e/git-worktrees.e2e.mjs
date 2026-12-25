@@ -306,7 +306,9 @@ test('one that would lose its directory instead of its build output is no longer
 test('sizes still being measured do not hold the list back', async () => {
   preview.state.started = Infinity;
   const page = await openTrees();
-  assert.match(await rowOf(page, 'tendly/rel170').textContent(), /计算中/);
+  // Said once, above the list; a row only holds the place of its size.
+  assert.match(await page.locator('.git-trees-sum').textContent(), /计算中/);
+  assert.equal(await rowOf(page, 'tendly/rel170').locator('.git-tree-unmeasured').count(), 1);
   preview.state.started = 0;
   await until(async () => /[MG]B/.test(await rowOf(page, 'tendly/rel170').locator('.git-tree-size').textContent()), 10000, 'the size to arrive');
 });

@@ -478,7 +478,7 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
         </div>
         <div class="filter-row">
           <span class="filter-label"><Icon name="search" :size="13" />{{ t("Filter") }}</span>
-          <label :class="['chip select field-box', { selected: !!filter.provider }]"
+          <label :class="['chip select provider field-box', { selected: !!filter.provider }]"
             ><span>{{ t("Tool") }}</span
             ><select v-model="filter.provider" :aria-label="t('Tool')">
               <option value="">{{ t("All") }}</option>
@@ -487,14 +487,14 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
               </option>
             </select></label
           >
-          <label :class="['chip select field-box', { selected: !!filter.model }]"
+          <label :class="['chip select model field-box', { selected: !!filter.model }]"
             ><span>{{ t("Model") }}</span
             ><select v-model="filter.model" :aria-label="t('Model')">
               <option value="">{{ t("All") }}</option>
               <option v-for="model in report?.options.models ?? []" :key="model" :value="model">{{ model }}</option>
             </select></label
           >
-          <label :class="['chip select field-box', { selected: !!filter.project }]"
+          <label :class="['chip select project field-box', { selected: !!filter.project }]"
             ><span>{{ t("Project") }}</span
             ><select v-model="filter.project" :aria-label="t('Project')">
               <option value="">{{ t("All") }}</option>
@@ -992,14 +992,22 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
 }
 .chip.select select {
   height: 26px;
-  max-width: 180px;
+  /* Not as wide as its longest choice: the choices come with the report, and would push what is beside it. */
+  width: 116px;
   padding: 0 24px 0 0 !important;
   border: 0;
   background-color: transparent;
   color: inherit;
   font: inherit;
   font-weight: 600;
+  text-overflow: ellipsis;
   background-position: right 4px center !important;
+}
+.chip.select.model select {
+  width: 180px;
+}
+.chip.select.project select {
+  width: 140px;
 }
 .tiles {
   display: grid;

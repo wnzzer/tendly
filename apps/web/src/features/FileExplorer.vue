@@ -25,6 +25,8 @@ import Icon from "./Icon.vue";
 import RowMenu from "./RowMenu.vue";
 import { openAt, type MaybeEntry } from "./row-menu";
 import Skeleton from "./Skeleton.vue";
+import Spinner from "./Spinner.vue";
+import { useDelayed } from "./delayed";
 import { filePane } from "./pane-context";
 import { useI18n } from "../i18n";
 import { isComposingKey } from "./ime";
@@ -258,6 +260,19 @@ async function renameEntry() {
   }
 }
 const refreshing = ref(false);
+/**
+ * The first listing of a tree that had folders open: drawn once, with what is
+ * in them, rather than pushed apart as each answers. Not waited for for ever.
+ */
+const restoring = ref(false);
+const restoredLate = useDelayed(() => restoring.value, 5000);
+const held = computed(() => restoring.value && !restoredLate.value);
+/**
+ * A folder that takes a while says so in its own row: the rows below it move
+ * once, when its files are there. A quick one shows nothing in between.
+ */
+const slowFolder = useDelayed(() => [...directories.value.values()].some(reading));
+const reading = (state?: TreeDirectory) => !!state?.loading && !state.loaded;
 const treeElement = ref<HTMLElement>();
 const rowElements = new Map<string, HTMLElement>();
 let generation = 0,
@@ -299,7 +314,7 @@ function openHit(hit: { path: string; name: string; kind: "file" | "directory" }
   emit("open", { path: hit.path, name: hit.name, kind: "file" } as FileEntry);
 }
 
-const rows = computed(() => flattenTree(directories.value, expanded.value, query.value));
+const rows = computed(() => (held.value ? [] : flattenTree(directories.value, expanded.value, query.value)));
 /** As one string, so that typing on in a file already marked does not draw the tree again. */
 const unsavedPaths = computed(() => dirtyPaths(place.value).sort().join("\u0000"));
 const unsavedRows = computed(() =>
@@ -430,6 +445,7 @@ async function navigate(event: KeyboardEvent, row: TreeRow) {
 
 /** A change announced mid-refresh may predate the listings it already read. */
 let changedDuringRefresh = false;
+/** Reads every known folder again, in place: what is on show stays until its new listing is there. */
 async function refresh() {
   if (refreshing.value) return;
   changedDuringRefresh = false;
@@ -441,21 +457,35 @@ async function refresh() {
   generation++;
   revealRevision++;
   const refreshGeneration = generation;
+  // Answers still on their way are for the generation before, and are dropped.
   pending = new Map();
-  directories.value = new Map();
+  for (const state of directories.value.values()) state.loading = false;
   refreshing.value = true;
+  restoring.value = !root.value?.loaded;
   revealFailure.value = "";
   try {
-    if (!(await loadDirectory(""))) return;
-    for (const path of reloadPaths.sort((a, b) => a.split("/").length - b.split("/").length)) {
+    if (!(await loadDirectory("", true))) return;
+    // Level by level: whether a folder is still there is in its parent's listing.
+    const levels = new Map<number, string[]>();
+    for (const path of reloadPaths) {
+      const depth = path.split("/").length;
+      levels.set(depth, [...(levels.get(depth) ?? []), path]);
+    }
+    for (const depth of [...levels.keys()].sort((a, b) => a - b)) {
       if (generation !== refreshGeneration) return;
-      const entry = directories.value.get(treeParent(path))?.entries.find(file => file.path === path);
-      if (entry?.kind === "directory") await loadDirectory(path);
-      else expanded.value.delete(path);
+      await Promise.all(
+        levels.get(depth)!.map(path => {
+          const entry = directories.value.get(treeParent(path) ?? "")?.entries.find(file => file.path === path);
+          if (entry?.kind === "directory") return loadDirectory(path, true);
+          expanded.value.delete(path);
+          directories.value.delete(path);
+        }),
+      );
     }
   } finally {
     if (generation === refreshGeneration) {
       refreshing.value = false;
+      restoring.value = false;
       if (changedDuringRefresh) {
         changedDuringRefresh = false;
         void refresh();
@@ -502,6 +532,8 @@ async function reveal(path: string): Promise<void> {
   }
   selected.value = path;
   focusedPath.value = path;
+  // Asked for by name, it is shown now, whatever else is still being read.
+  restoring.value = false;
   await nextTick();
   if (!current()) return;
   const element = rowElements.get(path);
@@ -805,7 +837,10 @@ defineExpose({ reveal });
             @keydown="navigate($event, row)"
           >
             <i class="tree-disclosure" :class="{ expanded: row.expanded }"
-              ><Icon v-if="row.entry.kind === 'directory'" name="chevron" :size="11" /></i
+              ><Spinner v-if="slowFolder && reading(directories.get(row.entry.path))" :size="11" /><Icon
+                v-else-if="row.entry.kind === 'directory'"
+                name="chevron"
+                :size="11" /></i
             ><Icon :name="row.entry.kind === 'directory' ? 'folder' : 'file'" :size="15" /><span>{{
               row.entry.name
             }}</span
@@ -833,13 +868,7 @@ defineExpose({ reveal });
           class="tree-folder-state"
           :style="{ '--tree-depth': row.depth + 1 }"
         >
-          <Skeleton
-            v-if="directories.get(row.entry.path)?.loading"
-            kind="rows"
-            :count="2"
-            :label="t('Loading files…')"
-          />
-          <div v-else-if="directories.get(row.entry.path)?.error" class="tree-error" role="alert">
+          <div v-if="directories.get(row.entry.path)?.error" class="tree-error" role="alert">
             <span>{{ directories.get(row.entry.path)?.error }}</span><button
               class="text-button"
               @click="loadDirectory(row.entry.path, true)"
@@ -852,7 +881,7 @@ defineExpose({ reveal });
           </p>
         </div>
       </template>
-      <Skeleton v-if="root?.loading" kind="rows" :count="8" :label="t('Loading files…')" />
+      <Skeleton v-if="held || reading(root)" kind="rows" :count="8" :label="t('Loading files…')" />
       <div v-else-if="root?.loaded && !rows.length" class="small-empty">
         {{ t(query.trim() ? "No matching loaded files." : "This directory is empty.") }}
       </div>
