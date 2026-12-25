@@ -8,6 +8,8 @@ pub struct MessageRoute {
     pub id: Uuid,
     pub refs: RefEnvelope,
     pub requested_session: Option<SessionId>,
+    /// The chat the person wrote it in, whoever it is for.
+    pub written_in: Option<SessionId>,
     pub allow_delivered_worker: bool,
     pub steer: bool,
     pub text: String,
@@ -42,6 +44,13 @@ pub(crate) fn payload_mentions(payload: &Value) -> Vec<Mention> {
         .get("mentions")
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default()
+}
+
+/// The chat a message event says it was written in; none for older events.
+fn payload_written_in(payload: &Value) -> Option<Ref> {
+    payload
+        .get("written_in_ref")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
 impl MessageRoute {
@@ -137,6 +146,9 @@ impl Store {
             "requested_session_ref": message.requested_session.map(|id| Ref::uuid(RefKind::Session, id)),
             "allow_delivered_worker": message.allow_delivered_worker,
         });
+        if let Some(chat) = message.written_in {
+            payload["written_in_ref"] = json!(Ref::uuid(RefKind::Session, chat));
+        }
         if !message.mentions.is_empty() {
             payload["mentions"] = json!(message.mentions);
         }
@@ -231,6 +243,7 @@ impl Store {
                     id: reference.uuid_id().ok_or(rusqlite::Error::InvalidQuery)?,
                     refs: event.refs,
                     requested_session: requested.map(parse_uuid).transpose()?,
+                    written_in: payload_written_in(&event.payload).and_then(|chat| chat.uuid_id()),
                     allow_delivered_worker: event.payload["allow_delivered_worker"] == true,
                     steer: mode == "steer",
                     text,
@@ -440,6 +453,7 @@ fn concerns(connection: &Connection, session: SessionId, reference: &Ref) -> Res
     else {
         return Ok(false);
     };
+    let written_in = payload_written_in(&event.payload);
     let RefEnvelope {
         target_ref: target,
         source_ref: source,
@@ -463,17 +477,31 @@ fn concerns(connection: &Connection, session: SessionId, reference: &Ref) -> Res
     {
         return Ok(true);
     }
-    // A requirement stands for its super agent. What the person writes there to
-    // a ticket names no session: the chat is the one that has the ticket, or
-    // had it before it was handed on.
+    // A requirement stands for its super agent, and what the person writes to a
+    // ticket names no session.
     let written_there =
         target.kind == RefKind::Ticket && source == Ref::person() && requested.is_none();
     if target.kind != RefKind::Requirement && !written_there {
         return Ok(false);
     }
+    // It belongs to the chat it came from and to those that took over from it,
+    // never to one that had already handed over when it was sent.
+    let from = written_in
+        .or_else(|| (source.kind == RefKind::Session).then(|| source.clone()))
+        .or_else(|| requested.and_then(|id| format!("session:{id}").parse().ok()));
+    if let Some(from) = from {
+        return handed_on(connection, &from, &me);
+    }
+    // An older message to a ticket does not say. Whoever has or had the ticket
+    // knows it: a chat told "absent" would let the same words be sent twice.
     let Some(brain) = orchestration_refs::origin(connection, &target, RefKind::Session)? else {
         return Ok(false);
     };
+    handed_on(connection, &me, &brain)
+}
+
+/// Whether `to` is `from` or took over from it, through any number of handoffs.
+fn handed_on(connection: &Connection, from: &Ref, to: &Ref) -> Result<bool> {
     connection
         .prepare(
             "WITH RECURSIVE later(ref, depth) AS (
@@ -484,7 +512,7 @@ fn concerns(connection: &Connection, session: SessionId, reference: &Ref) -> Res
                  WHERE o.superseded_by IS NOT NULL AND later.depth<64
              ) SELECT 1 FROM later WHERE ref=?2",
         )?
-        .exists(params![me.to_string(), brain.to_string()])
+        .exists(params![from.to_string(), to.to_string()])
 }
 
 fn stage_name(value: &impl serde::Serialize) -> String {
