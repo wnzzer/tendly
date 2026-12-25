@@ -39,6 +39,9 @@ The fixture clients answer by scenario: a message reading `approve`, `ask`,
 
 ## Focused fields
 
+`session-badge.e2e.mjs` puts a session in every state beside fifteen finished
+ones and checks that only the one at work breathes, wherever it is shown.
+
 `input-focus.e2e.mjs` focuses every text field it can reach, with the mouse and
 the keyboard, light and dark, on a desktop and a phone, and checks that only its
 outermost border changes (the rule is in `docs/ui-design.md`, 输入框聚焦; the

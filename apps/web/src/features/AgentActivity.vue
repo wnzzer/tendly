@@ -9,7 +9,7 @@
  * same cards; answering in one clears it in all.
  */
 import { onBeforeUnmount, reactive, ref, watch } from "vue";
-import type { ProviderKind } from "@tendly/protocol";
+import type { ProviderKind, Session } from "@tendly/protocol";
 import { errorMessage, json, request } from "./api";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
@@ -58,7 +58,15 @@ export type ShowTarget =
   | { kind: "session"; session_id: string };
 
 const props = defineProps<{ enabled: boolean }>();
-const emit = defineEmits<{ changed: []; show: [target: ShowTarget]; canvas: [revision: number] }>();
+const emit = defineEmits<{
+  changed: [];
+  show: [target: ShowTarget];
+  canvas: [revision: number];
+  /** A session began or ended a turn, asked something, started or stopped. */
+  session: [session: Session];
+  /** Connected, or fell behind: what was pushed before then was missed. */
+  resync: [];
+}>();
 const { t } = useI18n();
 const requests = ref<AgentRequest[]>([]),
   notices = ref<Notice[]>([]);
@@ -96,6 +104,7 @@ function received(event: MessageEvent) {
   if (message.type === "snapshot") {
     requests.value = message.requests ?? [];
     if (message.window) windowKey = message.window;
+    emit("resync");
   } else if (message.type === "request") {
     const next = message as unknown as AgentRequest;
     requests.value = [...requests.value.filter(item => item.id !== next.id), next];
@@ -112,6 +121,7 @@ function received(event: MessageEvent) {
     );
     emit("changed");
   } else if (message.type === "show") emit("show", (message as unknown as { target: ShowTarget }).target);
+  else if (message.type === "session") emit("session", (message as unknown as { session: Session }).session);
   else if (message.type === "canvas") emit("canvas", Number((message as unknown as { revision: number }).revision));
 }
 function connect() {

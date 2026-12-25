@@ -47,8 +47,12 @@ pub(super) async fn list_sessions(
     if let Some(id) = q.workspace_id {
         workspace(&state, id).await?;
     }
+    let sessions = db(&state, move |s| s.list_sessions(q.workspace_id)).await?;
     Ok(Json(
-        db(&state, move |s| s.list_sessions(q.workspace_id)).await?,
+        sessions
+            .into_iter()
+            .map(|session| with_activity(&state, session))
+            .collect(),
     ))
 }
 pub(super) async fn get_session(
@@ -310,6 +314,7 @@ pub(super) async fn start_session(
         s.set_session_status(id, SessionStatus::Running)
     })
     .await?;
+    crate::activity::session_changed(&state, id).await;
     watch_exit(&state, id, runtime);
     Ok(Json(session_record(&state, id).await?))
 }
@@ -342,6 +347,7 @@ fn watch_exit(state: &AppState, id: SessionId, runtime: Arc<RuntimeSession>) {
                 }
             })
             .await;
+            crate::activity::session_changed(&watcher, id).await;
         }
     });
 }
@@ -412,6 +418,7 @@ pub(super) async fn stop_session_locked(state: &AppState, id: SessionId) -> Resu
         s.set_session_status(id, SessionStatus::Stopped)
     })
     .await?;
+    crate::activity::session_changed(state, id).await;
     Ok(())
 }
 
@@ -439,7 +446,7 @@ pub(super) async fn update_session_title(
         .await?
         .ok_or_else(|| ApiError::missing("Session"))?;
     state.chats.session_renamed(id);
-    Ok(Json(session))
+    Ok(Json(with_activity(&state, session)))
 }
 
 /// Promote a temporary session to a permanent one. Deliberately one-way: an
@@ -448,11 +455,10 @@ pub(super) async fn keep_session(
     State(state): State<AppState>,
     Path(id): Path<SessionId>,
 ) -> Result<Json<Session>> {
-    Ok(Json(
-        db(&state, move |store| store.keep_session(id))
-            .await?
-            .ok_or_else(|| ApiError::missing("Session"))?,
-    ))
+    let session = db(&state, move |store| store.keep_session(id))
+        .await?
+        .ok_or_else(|| ApiError::missing("Session"))?;
+    Ok(Json(with_activity(&state, session)))
 }
 
 /// Discard a temporary session: stop whatever it is running, then remove the
@@ -527,7 +533,7 @@ pub(super) async fn update_session_archive(
     })
     .await?
     .ok_or_else(|| ApiError::missing("Session"))?;
-    Ok(Json(session))
+    Ok(Json(with_activity(&state, session)))
 }
 
 #[derive(Deserialize)]

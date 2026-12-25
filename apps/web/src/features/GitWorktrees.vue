@@ -41,6 +41,7 @@ import Icon from "./Icon.vue";
 import LeavingRows from "./LeavingRows.vue";
 import ModalDialog from "./ModalDialog.vue";
 import ProgressBar from "./ProgressBar.vue";
+import SessionBadge from "./SessionBadge.vue";
 import Skeleton from "./Skeleton.vue";
 import Spinner from "./Spinner.vue";
 import { useI18n } from "../i18n";
@@ -623,7 +624,9 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
               :title="t('Open {session}', { session: session.title })"
               @click="openSession(session.id)"
             >
-              <i :class="['state-dot', { running: session.running }]" /><span>{{ session.title }}</span
+              <SessionBadge v-if="sessionOf(session.id)" inline :session="sessionOf(session.id)!" /><span>{{
+                session.title
+              }}</span
               ><small v-if="session.running">{{ t("Running now") }}</small>
             </button>
             <small v-if="tree.sessions.length > 2" class="git-tree-why">{{

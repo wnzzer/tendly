@@ -1,6 +1,7 @@
 import type { PaneNode, Session, Workspace } from "@tendly/protocol";
 import { providerLabel } from "./clients";
 import { fuzzyScore } from "./fuzzy-search";
+import { sessionState } from "./session-badge";
 import { isSessionArchived } from "./session-list";
 
 export interface WorkspaceGroupPreferences {
@@ -88,7 +89,7 @@ export function groupWorkspaces(
     .map((workspace, index) => {
       const allSessions = grouped.get(workspace.id) ?? [];
       const activeCount = allSessions.filter(active).length;
-      const waitingCount = allSessions.filter(session => session.status === "waiting").length;
+      const waitingCount = allSessions.filter(session => sessionState(session) === "waiting").length;
       const workspaceScore = fuzzyScore(query, `${workspace.name} ${workspace.root_path} ${workspace.id}`);
       const matchesWorkspace = workspaceScore !== null;
       const matches = allSessions

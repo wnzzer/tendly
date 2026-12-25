@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { attentionTitle, sessionStatuses, trackSessions, waitingIds } from "./attention.ts";
+import { attentionTitle, sessionStates, trackSessions, waitingIds } from "./attention.ts";
 import { dismissToast, toasts } from "./toasts.ts";
 
 const session = (id, status) => ({ id, workspace_id: "w", title: `Fixture ${id}`, provider: "claude_code", status });
@@ -23,7 +23,7 @@ test("a session that starts waiting is announced once, unless it is the one in f
 
   trackSessions([session("a", "waiting"), session("b", "waiting")], context());
   assert.equal(toasts.length, 1, "still waiting is not a new announcement");
-  assert.equal(sessionStatuses.c, undefined, "a session that left the list is forgotten");
+  assert.equal(sessionStates.c, undefined, "a session that left the list is forgotten");
   for (const toast of [...toasts]) dismissToast(toast.id);
 });
 

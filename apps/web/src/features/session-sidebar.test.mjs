@@ -344,12 +344,13 @@ test("a row says what was last asked there, and archives in one step", async () 
   assert.ok(!bare.includes("session-archive-quick"), "and no archive where the server cannot");
 });
 
-test("a row's state is a badge on the client's icon, one of the four the status dot always had", async () => {
-  const states = { starting: "starting", running: "running", waiting: "Needs you", failed: "failed" };
-  // Only what is under way moves: an ordinary running session breathes, as a ticket's worker does.
+test("a row's state is a badge on the client's icon, and only work under way moves", async () => {
+  const states = { starting: "starting", running: "At work", waiting: "Needs you", failed: "failed" };
   const moving = { starting: true, running: true, waiting: false, failed: false };
   for (const [status, label] of Object.entries(states)) {
-    const { html } = await render(SessionRow, { session: session(status, { status }) });
+    const { html } = await render(SessionRow, {
+      session: session(status, { status, activity: status === "running" ? "working" : undefined }),
+    });
     const badge = html.match(/<span[^>]*class="status-badge ([a-z ]+)"[^>]*>/);
     assert.ok(badge, `${status} has a badge`);
     assert.deepEqual(
@@ -362,9 +363,17 @@ test("a row's state is a badge on the client's icon, one of the four the status 
     assert.match(html, /workspace-session-provider[^>]*>.*<svg.*status-badge/s);
     assert.doesNotMatch(html, /state-dot/);
   }
-  // A stopped session is not a fifth state: it draws no badge.
-  const { html } = await render(SessionRow, { session: session("stopped", { status: "stopped" }) });
-  assert.doesNotMatch(html, /status-badge|state-dot/);
+  // Stopped, finished with its client still open, and a terminal wear none: the
+  // tooltip tells which, and a stopped one's icon is faint.
+  const quiet = async changes => (await render(SessionRow, { session: session("quiet", changes) })).html;
+  const stopped = await quiet({ status: "stopped" }),
+    idle = await quiet({ status: "running", activity: "idle" }),
+    terminal = await quiet({ status: "running", provider: "terminal" });
+  for (const html of [stopped, idle, terminal]) assert.doesNotMatch(html, /status-badge|state-dot/);
+  assert.match(stopped, /workspace-session-provider codex off/);
+  assert.doesNotMatch(idle, /workspace-session-provider codex off/);
+  assert.match(idle, /title="[^"]*Nothing under way; its client is still open"/);
+  assert.match(terminal, /title="[^"]*a terminal does not say whether it is working"/);
 });
 
 test("reviewer sessions in the sidebar are distinguished from ordinary sessions and show their status", async () => {
@@ -386,12 +395,18 @@ test("reviewer sessions in the sidebar are distinguished from ordinary sessions 
   ];
   try {
     const running = await render(SessionRow, {
-      session: session("rv-run", { title: "T-13 · reviewer", status: "running" }),
+      session: session("rv-run", { title: "T-13 · reviewer", status: "running", activity: "working" }),
     });
     assert.match(running.html, /sidebar-session-row[^>]*reviewer/);
     assert.match(running.html, /status-badge review live/);
     assert.match(running.html, /session-ticket-mark reviewer[^>]*>T-13 · Review session</);
     assert.match(running.html, /session-reviewer-status review[^>]*>Reviewing</);
+
+    const done = await render(SessionRow, {
+      session: session("rv-run", { title: "T-13 · reviewer", status: "running", activity: "idle" }),
+    });
+    assert.doesNotMatch(done.html, /status-badge/);
+    assert.match(done.html, /session-reviewer-status idle[^>]*>Idle</);
 
     const failed = await render(SessionRow, {
       session: session("rv-fail", { title: "T-14 · reviewer", status: "failed", error: "HTTP 400" }),

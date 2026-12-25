@@ -711,6 +711,7 @@ mod tests {
             checkout_base: None,
             preview: None,
             stop_reason: None,
+            activity: None,
             ephemeral: false,
         }
     }

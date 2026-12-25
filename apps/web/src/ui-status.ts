@@ -12,14 +12,21 @@ import TicketStateIcon from "./features/TicketStateIcon.vue";
 import type { Ticket } from "./features/orchestrator";
 import "./styles.css";
 
-const session = (id: string, title: string, status: Session["status"], provider: Session["provider"]) =>
+const session = (
+  id: string,
+  title: string,
+  status: Session["status"],
+  provider: Session["provider"],
+  activity?: Session["activity"],
+) =>
   ({
     id,
     workspace_id: "w",
     provider,
     title,
     status,
-    interaction_mode: "structured",
+    activity,
+    interaction_mode: provider === "terminal" ? "pty" : "structured",
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     endpoint_profile_id: null,
@@ -27,7 +34,9 @@ const session = (id: string, title: string, status: Session["status"], provider:
     error: null,
   }) as Session;
 const rows: Session[] = [
-  session("a", "Fix the flaky login test", "running", "claude_code"),
+  session("a", "Fix the flaky login test", "running", "claude_code", "working"),
+  session("g", "Done, client still open", "running", "claude_code", "idle"),
+  session("h", "Terminal", "running", "terminal"),
   session("b", "Write the release notes", "waiting", "codex"),
   session("c", "Refactor the exporter", "starting", "claude_code"),
   session("d", "Upgrade dependencies", "failed", "pi"),

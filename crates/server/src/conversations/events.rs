@@ -319,6 +319,7 @@ pub(super) async fn handle_event(
                 *runtime.turn_health.lock().unwrap() = Some((Instant::now(), None));
                 runtime.busy.store(true, Ordering::Release);
                 crate::agent_roles::turn_started(runtime);
+                crate::activity::session_changed(state, id).await;
             }
             Some(status @ ("completed" | "failed" | "interrupted")) => {
                 if status == "completed" {
@@ -341,6 +342,7 @@ pub(super) async fn handle_event(
                     );
                 }
                 runtime.busy.store(false, Ordering::Release);
+                crate::activity::session_changed(state, id).await;
                 crate::agent_roles::turn_ended(state, id, runtime, status).await;
                 crate::scheduler::wake();
                 return Ok(());
@@ -395,6 +397,7 @@ pub(super) async fn handle_event(
                     s.set_session_status(id, SessionStatus::Waiting)
                 })
                 .await?;
+                crate::activity::session_changed(state, id).await;
             }
         }
         Some("approval_resolved") => {
@@ -416,6 +419,7 @@ pub(super) async fn handle_event(
                         s.set_session_status(id, SessionStatus::Running)
                     })
                     .await?;
+                    crate::activity::session_changed(state, id).await;
                 }
             }
         }

@@ -18,7 +18,7 @@ import type { MaybeEntry } from "../features/row-menu";
 import { appSessionActions, sessionMenuDelete, sessionMenuMain } from "../features/session-menu";
 import { isBrain } from "../features/orchestrator";
 import { SESSION_ACTIONS } from "../features/session-actions-context";
-import { sessionStatuses } from "../features/attention";
+import SessionBadge from "../features/SessionBadge.vue";
 import { DEFAULT_CLIENT, PROVIDER_KINDS, providerLabel } from "../features/clients";
 import { firstAppearance } from "./pane-entrance";
 import { draggedTab, insertionIsNoop, tabInsertion } from "../features/tab-drag";
@@ -259,11 +259,10 @@ const lastKind = computed(
 function refreshLastKind() {
   lastProvider.value = lastQuickProvider();
 }
-/** Running or waiting on you, for the dot on a session's tab; nothing for the rest. */
-function tabStatus(pane: PaneNode) {
-  const id = pane.metadata?.session_id;
-  const status = typeof id === "string" ? sessionStatuses[id] : undefined;
-  return status === "waiting" || status === "running" || status === "starting" ? status : undefined;
+/** The session a tab shows, for the mark it wears there as in the sidebar. */
+function tabSession(pane: PaneNode) {
+  const id = paneString(pane, "session_id") ?? paneString(pane, "brain_session_id");
+  return id ? sessionActions?.session(id) : undefined;
 }
 const titleFor = (pane: PaneNode) => {
   const brainId = paneString(pane, "brain_session_id");
@@ -670,12 +669,11 @@ onBeforeUnmount(() => {
             :aria-label="t('Temporary window')"
             :title="t('Temporary window')"
           />
-          <span class="dock-tab-title">{{ titleFor(pane) }}</span><span
-            v-if="tabStatus(pane)"
-            :class="['dock-tab-status', tabStatus(pane)]"
-            role="img"
-            :aria-label="t(tabStatus(pane)!)"
-            :title="t(tabStatus(pane) === 'waiting' ? 'Needs you' : tabStatus(pane)!)"
+          <span class="dock-tab-title">{{ titleFor(pane) }}</span><SessionBadge
+            v-if="tabSession(pane)"
+            class="dock-tab-status"
+            inline
+            :session="tabSession(pane)!"
           />
           <span v-if="mixedWorkspaces && workspaceFor(pane) && pane.id === activePane?.id" class="dock-tab-workspace">{{
             workspaceFor(pane)
@@ -903,18 +901,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* Room for its halo beside the title. */
 .dock-tab-status {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ok);
+  margin-inline: 3px;
 }
-.dock-tab-status.starting {
-  background: var(--muted);
-}
-.dock-tab-status.waiting {
-  background: var(--warn);
+/* The sidebar's mark (SessionBadge); one waiting for you also pulses here. */
+.dock-tab-status.status-badge.waiting {
   box-shadow: 0 0 0 3px var(--warn-soft);
   animation: attention-pulse 1.6s ease-in-out infinite;
 }
@@ -924,7 +916,7 @@ onBeforeUnmount(() => {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .dock-tab-status.waiting {
+  .dock-tab-status.status-badge.waiting {
     animation: none;
   }
 }

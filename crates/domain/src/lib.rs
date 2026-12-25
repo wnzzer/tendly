@@ -429,6 +429,12 @@ pub struct Session {
     /// any stopped session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// What its client is doing this moment: `working` (a turn is under way),
+    /// `idle`, `starting`, `waiting_for_approval` or `stopped`. The server's
+    /// own reading of the running client, never stored and never taken from a
+    /// caller. Absent for a terminal, which does not say when it is working.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

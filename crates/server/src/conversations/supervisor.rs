@@ -179,6 +179,7 @@ async fn supervise_adapter<A: ClientAdapter>(
         .lock()
         .expect("chat sessions")
         .insert(id, runtime.clone());
+    crate::activity::session_changed(state, id).await;
     let task = tokio::spawn(supervise(
         state.clone(),
         id,
@@ -207,6 +208,7 @@ async fn supervise_adapter<A: ClientAdapter>(
             )
         })
         .await?;
+        crate::activity::session_changed(state, id).await;
         return Err(error);
     }
     let mode = start_permission(state, session, managed_permissions).await?;
@@ -219,6 +221,7 @@ async fn supervise_adapter<A: ClientAdapter>(
         s.set_session_status(id, SessionStatus::Running)
     })
     .await?;
+    crate::activity::session_changed(state, id).await;
     Ok(runtime)
 }
 
@@ -356,6 +359,7 @@ async fn supervise<A: ClientAdapter>(
             )
         })
         .await;
+        crate::activity::session_changed(&state, id).await;
     }
     if let Some(failure) = unexpected {
         crate::stall::exited(&state, id, failure).await;

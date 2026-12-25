@@ -120,7 +120,15 @@ pub(super) async fn workspace(state: &AppState, id: WorkspaceId) -> Result<Works
 pub(super) async fn session_record(state: &AppState, id: SessionId) -> Result<Session> {
     db(state, move |s| s.get_session(id))
         .await?
+        .map(|session| with_activity(state, session))
         .ok_or_else(|| ApiError::missing("Session"))
+}
+/// The record as the page is told it: with what its client is doing now. A
+/// terminal has no turns, so nothing is said of one.
+pub(super) fn with_activity(state: &AppState, mut session: Session) -> Session {
+    session.activity = (session.interaction_mode == InteractionMode::Structured)
+        .then(|| crate::agent_sessions::activity(state, session.id).to_owned());
+    session
 }
 pub(super) async fn root(state: &AppState, id: WorkspaceId) -> Result<PathBuf> {
     let w = workspace(state, id).await?;

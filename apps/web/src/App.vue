@@ -46,6 +46,8 @@ import { linkSignIn } from "./features/link-sign-in";
 import Icon from "./features/Icon.vue";
 import TabIcon from "./features/TabIcon.vue";
 import BottomSheet from "./features/BottomSheet.vue";
+import SessionBadge from "./features/SessionBadge.vue";
+import { sessionState } from "./features/session-badge";
 import AgentActivity, { type ShowTarget } from "./features/AgentActivity.vue";
 import ToastHost from "./features/ToastHost.vue";
 import UpdateHint from "./features/UpdateHint.vue";
@@ -126,7 +128,7 @@ import { sessionConnections } from "./features/session-connection";
 import { conversationCache } from "./features/conversation-cache";
 import { backTargetFor, hasUnsavedWork, rememberPane, resolveReference } from "./features/app-shell";
 import { layoutInTrouble, useCanvasPersistence } from "./features/canvas-persistence";
-import { opensOnArrival, useSessionChanges } from "./features/session-changes";
+import { opensOnArrival, replaceSession, useSessionChanges } from "./features/session-changes";
 import { paletteItems as buildPaletteItems, shortcutHint } from "./features/palette-items";
 import { WORKSPACE_GIT, useWorkspaceGit } from "./features/workspace-git";
 import { vMenuFit } from "./features/menu-fit";
@@ -170,6 +172,8 @@ const selectedSessionId = computed(() => (focusedPane.value ? paneString(focused
 const activeSessions = computed(() =>
   sessions.value.filter(session => ["running", "waiting", "starting"].includes(session.status)),
 );
+/** The status bar's dot breathes for work under way, as a session's mark does, not for clients left open. */
+const sessionsWorking = computed(() => sessions.value.some(session => sessionState(session) === "working"));
 const sessionProviders = computed(() =>
   Object.fromEntries(sessions.value.map(session => [session.id, session.provider])),
 );
@@ -1147,6 +1151,12 @@ async function refreshSessions() {
     sessionsLoading.value = false;
   }
 }
+/** A session's record as the server just changed it: in place at once, over whatever a poll under way brings. */
+function sessionPushed(session: Session) {
+  if (!sessions.value.some(item => item.id === session.id)) return void refreshSessions();
+  sessionsRevision++;
+  sessions.value = replaceSession(sessions.value, session);
+}
 let profileRefreshRevision = 0;
 let lastProfileRefresh = 0;
 async function refreshProfiles(imported?: EndpointProfile) {
@@ -1999,7 +2009,7 @@ onUnmounted(() => {
       </div>
       <div class="top-actions">
         <span v-if="loading || !apiOnline" class="connection-badge"
-          ><i :class="['state-dot', apiOnline ? 'running' : 'stopped']" />{{
+          ><i :class="['state-dot', apiOnline ? 'connected' : 'stopped']" />{{
             t(loading ? "Connecting" : apiOnline ? "Host connected" : "Offline")
           }}</span
         >
@@ -2531,7 +2541,7 @@ onUnmounted(() => {
         :sessions="sessions"
         @open="openSettings('system')"
       /><span class="status-agent-count"
-        ><i :class="['state-dot', activeSessions.length ? 'running' : 'stopped']" />{{
+        ><i :class="['state-dot', sessionsWorking ? 'running' : 'stopped']" />{{
           t("{count} active sessions", { count: activeSessions.length })
         }}</span
       >
@@ -2612,7 +2622,14 @@ onUnmounted(() => {
       })
     "
   />
-  <AgentActivity :enabled="!showAuth && apiOnline" @changed="agentChanged" @show="agentShow" @canvas="agentCanvas" />
+  <AgentActivity
+    :enabled="!showAuth && apiOnline"
+    @changed="agentChanged"
+    @show="agentShow"
+    @canvas="agentCanvas"
+    @session="sessionPushed"
+    @resync="refreshSessions"
+  />
   <BottomSheet v-if="switcherOpen" :title="t('Open views')" @close="switcherOpen = false">
     <div class="switcher-list">
       <div
@@ -2631,7 +2648,7 @@ onUnmounted(() => {
             ><strong>{{ paneTitle(pane) }}</strong
             ><small v-if="paneDetail(pane)">{{ paneDetail(pane) }}</small></span
           >
-          <i v-if="paneSession(pane, sessions)" :class="['state-dot', paneSession(pane, sessions)!.status]" />
+          <SessionBadge v-if="paneSession(pane, sessions)" inline :session="paneSession(pane, sessions)!" />
         </button>
         <button
           type="button"
