@@ -276,6 +276,33 @@ test('cleaning up lists what goes and what stays, never forces, and says what wa
   assert.deepEqual(browser.errors, []);
 });
 
+test('one that would lose its directory instead of its build output is no longer ticked, and that is said', async () => {
+  const page = await openTrees();
+  let changed, now = false;
+  await page.route(/\/worktrees\/cleanup$/, async route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const listing = await (await route.fetch()).json();
+    listing.measuring = true; // so it is read again every little while
+    const tree = listing.worktrees.find(entry => entry.status === 'artifacts_only' && !entry.reasons.includes('legacy'));
+    changed = tree.branch;
+    tree.reclaimable_bytes = 5e6; // an earlier test may have cleared it
+    if (now) tree.status = 'removable';
+    await route.fulfill({ json: listing });
+  });
+  await page.reload();
+  await page.getByRole('tab', { name: /工作树/ }).click();
+  await until(() => !!changed, 8000, 'the listing');
+  await page.locator('.git-trees-free button').click();
+  const clean = dialog(page, '清理工作树');
+  const box = group => clean.locator(`section[data-group="${group}"] label`, { hasText: changed }).locator('input');
+  assert.ok(await box('artifacts').isChecked());
+  now = true;
+  await box('worktree').waitFor({ timeout: 20000 });
+  assert.equal(await box('worktree').isChecked(), false);
+  await clean.locator('[role=alert]', { hasText: '重新确认' }).waitFor();
+  assert.equal(preview.state.calls.length, 0);
+});
+
 test('sizes still being measured do not hold the list back', async () => {
   preview.state.started = Infinity;
   const page = await openTrees();

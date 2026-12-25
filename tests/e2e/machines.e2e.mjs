@@ -311,6 +311,35 @@ test('the box fits whatever room it has', async () => {
   await page.close();
 });
 
+test('machines removed at the same time each keep their own progress, question and failure', async () => {
+  const page = await mine.newPage(), held = {};
+  const peers = ['one', 'two', 'three'].map(id => ({ id, name: `box-${id}`, url: `http://${id}.invalid`, grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z', online: false }));
+  await page.route(/\/api\/peers$/, route => route.fulfill({ json: { name: 'mac-here', peers } }));
+  await page.route(/\/api\/peers\/(one|two|three)$/, async route => {
+    const id = route.request().url().split('/').pop();
+    const status = await new Promise(done => { held[id] = done; });
+    if (status === 204) peers.splice(peers.findIndex(peer => peer.id === id), 1);
+    await route.fulfill(status === 204 ? { status } : { status, json: { error: `refused ${id}` } });
+  });
+  await page.goto(here.base + '/settings/machines');
+  const remove = id => row(page, `box-${id}`).locator('.machine-remove button').first();
+  for (const id of ['one', 'two']) {
+    await remove(id).click();
+    await remove(id).click();
+    await until(() => !!held[id], 5000, `the request for ${id}`);
+  }
+  await remove('three').click();
+  held.one(204);
+  await row(page, 'box-one').waitFor({ state: 'detached' });
+  assert.equal(await remove('two').getAttribute('aria-busy'), 'true', 'still being removed');
+  assert.match(await remove('three').innerText(), /两边同时/, 'still asked about');
+  held.two(409);
+  await row(page, 'box-two').locator('[role=alert]', { hasText: 'refused two' }).waitFor();
+  assert.equal(await remove('two').getAttribute('aria-busy'), null);
+  assert.match(await remove('three').innerText(), /两边同时/);
+  await page.close();
+});
+
 async function peerId() {
   const { peers } = await mine.api('/peers');
   return peers.find(peer => peer.name === 'box-there').id;

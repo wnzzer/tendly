@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
+import { openBrowser, row as split, setLayout, startGateway, until } from './harness.mjs';
 
 const DEVICES = {
   desktop: { viewport: { width: 1280, height: 860 } },
@@ -75,12 +75,12 @@ async function open(device, { motion = 'no-preference' } = {}) {
   const gate = kind => { let release; const wait = new Promise(done => { release = done; }); gates[kind] = wait; return release; };
   await page.route(/\/git\/(branches\/(cleanup|delete)|push)$/, async route => {
     const request = route.request(), kind = `${request.method()} ${request.url().split('/git/')[1]}`;
-    if (request.method() === 'POST') posts.push({ kind, body: request.postDataJSON() });
+    if (request.method() === 'POST') posts.push({ kind, url: request.url(), body: request.postDataJSON() });
     await gates[kind];
     await route.continue().catch(() => {});
   });
   await page.goto(gateway.base);
-  await page.locator('.git-pane .ws-branch').waitFor();
+  await page.locator('.git-pane .ws-branch').first().waitFor();
   const panel = page.locator('.ws-branch-panel');
   return {
     page, panel, errors, posts, gate,
@@ -97,6 +97,19 @@ const places = panel => panel.evaluate(element => Object.fromEntries(
 ));
 const focusInMenu = page => page.evaluate(() => { const at = document.activeElement; return !!at?.closest('.ws-branch-panel') && at !== document.querySelector('.ws-branch-panel'); });
 const row = (panel, group, name) => panel.locator('.ws-row', { has: panel.page().locator(`[data-group="${group}"][data-ref="${name}"]`) });
+
+/** The branches a confirmation names, in its order. */
+const listed = bar => bar.locator('li > span').allInnerTexts();
+/** Notes the most rows seen leaving at one time, and whether any of them could still be used. */
+const watchLeaving = panel => panel.evaluate(element => {
+  window.leaving = { most: 0, usable: 0 };
+  new MutationObserver(() => {
+    const rows = [...element.querySelectorAll('.ws-row[data-leaving]')];
+    window.leaving.most = Math.max(window.leaving.most, rows.length);
+    window.leaving.usable += rows.filter(item => !item.inert || getComputedStyle(item).pointerEvents !== 'none').length;
+  }).observe(element, { subtree: true, childList: true, attributes: true });
+});
+const LONG = `done/${'a-rather-long-branch-name-'.repeat(4)}end`;
 
 for (const device of Object.keys(DEVICES)) {
   test(`${device}: what can be cleaned up arrives late as one line, and moves nothing`, async () => {
@@ -151,7 +164,7 @@ for (const device of Object.keys(DEVICES)) {
     assert.ok(await panel.locator('.ws-sweep').evaluate(button => button === document.activeElement), 'Esc hands the focus back');
 
     await panel.locator('.ws-sweep').click();
-    const release = gate('POST branches/cleanup');
+    const release = gate('POST branches/cleanup'), confirmed = await listed(bar);
     const press = bar.locator('.danger');
     const width = (await press.boundingBox()).width;
     await press.evaluate(button => { button.click(); button.click(); });
@@ -166,6 +179,7 @@ for (const device of Object.keys(DEVICES)) {
     assert.ok(await bar.isVisible(), 'Esc does not walk away from it');
     await until(() => posts.length > 0, 2000, 'the request');
     assert.equal(posts.length, 1, 'asked once');
+    assert.deepEqual(posts[0].body, { branches: confirmed }, 'what was listed is what is sent');
     await shot('5-running');
     release();
     await panel.getByText('已清理 30 个，2 个保留').waitFor(GIT);
@@ -233,11 +247,212 @@ for (const device of Object.keys(DEVICES)) {
     await ask('done/02');
     await row(panel, 'recent', 'done/02').locator('.ws-confirm .danger').click();
     await row(panel, 'recent', 'done/02').locator('.ws-problem', { hasText: 'cannot lock ref' }).waitFor();
+    const described = await row(panel, 'recent', 'done/02').locator('.ws-row-main').getAttribute('aria-describedby');
+    assert.match(await page.evaluate(id => document.getElementById(id)?.textContent ?? '', described), /cannot lock ref/, 'the row is described by why');
+    assert.equal(await panel.locator('[role=status], [role=alert]', { hasText: 'cannot lock ref' }).count(), 1, 'announced in one place');
+    await shot('9-one-refused');
     await until(() => focusInMenu(page), 1000, 'the focus on the row');
     assert.ok(branches().includes('done/02'));
     assert.deepEqual(errors, []);
   });
 }
+
+for (const refreshed of [true, false]) {
+  test(`a worktree made while the question is open is asked about again, ${refreshed ? 'when a refresh finds it' : 'when only the press does'}`, async () => {
+    const { git, branches } = await repository({ merged: 6, kept: [] });
+    const { page, panel, show, shot, posts, errors } = await open('desktop');
+    let fetched;
+    const wait = new Promise(done => { fetched = done; });
+    await page.route(/\/git\/fetch$/, async route => { await wait; await route.fulfill({ json: {} }).catch(() => {}); });
+    await show();
+    await panel.locator('.ws-sweep').click();
+    const bar = panel.locator('.ws-clean-confirm'), press = bar.locator('.danger');
+    assert.equal((await listed(bar)).length, 6);
+    assert.doesNotMatch(await bar.innerText(), /独立目录/);
+    const tree = join(gateway.home, `extra-${repos}`);
+    git('worktree', 'add', '-q', tree, 'done/03');
+    git('branch', 'done/new', 'main~2');
+    if (refreshed) fetched(); else await press.click();
+    await until(async () => (await listed(bar)).length === 7 || posts.length > 0, 20000, 'the new list');
+    assert.deepEqual(posts, [], 'nothing is sent on the old answer');
+    assert.match(await bar.innerText(), /重新确认/);
+    assert.match(await bar.innerText(), /独立目录会一起删除/);
+    assert.match(await bar.locator('li', { hasText: 'done/03' }).innerText(), /连同工作树/);
+    assert.ok(await bar.locator('[data-cancel]').evaluate(button => button === document.activeElement), 'on Cancel again');
+    assert.ok(git('worktree', 'list').includes(tree), 'the worktree is still there');
+    await shot(refreshed ? '10-asked-again' : '10-asked-again-on-press');
+    const confirmed = await listed(bar);
+    await press.click(); // waits until the new list has been up for a moment
+    await panel.getByText('已清理 7 个分支').waitFor(GIT);
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].body, { branches: confirmed });
+    assert.ok(!git('worktree', 'list').includes(tree));
+    assert.deepEqual(branches().sort(), ['main', ...OPEN, ...GONE].sort());
+    assert.deepEqual(errors, []);
+  });
+}
+
+/** Two workspaces side by side; the status bar's branch menu follows the pane in use. */
+async function twoWorkspaces() {
+  const a = await repository({ merged: 6, kept: [] }), b = await repository({ merged: 5, kept: [] });
+  b.git('checkout', '-qb', 'other');
+  const pane = ({ workspace }, id) => ({ type: 'pane', id, kind: 'git_diff', title: id, metadata: { workspace_id: workspace.id } });
+  await setLayout(browser.api, split(pane(a, 'gitA'), pane(b, 'gitB')));
+  const view = await open('desktop'), chip = view.page.locator('footer.statusbar .ws-branch');
+  const use = async (index, branch) => {
+    await view.page.locator('.git-pane .git-toolbar').nth(index).click({ position: { x: 2, y: 2 } });
+    await until(async () => (await chip.innerText()).includes(branch), 5000, `the status bar to show ${branch}`);
+  };
+  await use(1, 'other');
+  await use(0, 'main');
+  await chip.click();
+  await view.panel.getByText('6 个已合并分支可清理').waitFor();
+  return { ...view, a, b, chip, use };
+}
+test('what one workspace listed is never offered in, or sent to, another', async () => {
+  const { panel, gate, posts, errors, a, b, chip, use } = await twoWorkspaces();
+  await panel.locator('.ws-sweep').click();
+  const before = a.branches();
+  await use(1, 'other');
+  const release = gate('GET branches/cleanup');
+  await chip.click();
+  await panel.locator('.ws-row').first().waitFor();
+  assert.equal(await panel.locator('.ws-sweep, .ws-clean-confirm').count(), 0, 'nothing to confirm before this workspace has been read');
+  assert.match(await panel.locator('.ws-clean').innerText(), /正在检查/);
+  release();
+  await panel.getByText('5 个已合并分支可清理').waitFor();
+  await panel.locator('.ws-sweep').click();
+  const bar = panel.locator('.ws-clean-confirm'), confirmed = await listed(bar);
+  assert.equal(confirmed.length, 5);
+  await bar.locator('.danger').click();
+  await panel.getByText('已清理 5 个分支').waitFor(GIT);
+  assert.equal(posts.length, 1);
+  assert.ok(posts[0].url.includes(b.workspace.id));
+  assert.deepEqual(posts[0].body, { branches: confirmed });
+  assert.deepEqual(a.branches(), before, 'the other repository is as it was');
+  assert.deepEqual(errors, []);
+});
+test('switching workspace while the list is checked once more sends nothing, and says so there', async () => {
+  const { page, panel, gate, posts, errors, a, b, chip, use } = await twoWorkspaces();
+  const before = [a.branches(), b.branches()];
+  await panel.locator('.ws-sweep').click();
+  const release = gate('GET branches/cleanup');
+  await panel.locator('.ws-clean-confirm .danger').click();
+  await use(1, 'other');
+  release();
+  await page.waitForTimeout(1500);
+  assert.deepEqual(posts, []);
+  assert.deepEqual([a.branches(), b.branches()], before);
+  await chip.click();
+  await panel.getByText('5 个已合并分支可清理').waitFor();
+  assert.equal(await panel.getByText(/没有删除/).count(), 0, 'not here');
+  await use(0, 'main');
+  await chip.click();
+  await panel.getByText(/切换了工作区.*没有删除/).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test('a failure that came with the menu closed waits for its workspace to be shown again', async () => {
+  const { page, panel, chip, use } = await twoWorkspaces();
+  let release;
+  const wait = new Promise(done => { release = done; });
+  await page.route(/\/git\/branches\/cleanup$/, async route => {
+    if (route.request().method() === 'GET') return route.fallback();
+    await wait;
+    await route.fulfill({ status: 409, json: { error: 'held cleanup' } });
+  });
+  await panel.locator('.ws-sweep').click();
+  const answered = page.waitForResponse(response => response.request().method() === 'POST' && /branches\/cleanup$/.test(response.url()));
+  const sent = page.waitForRequest(request => request.method() === 'POST' && /branches\/cleanup$/.test(request.url()));
+  await panel.locator('.ws-clean-confirm .danger').click();
+  await sent;
+  await chip.click();
+  await panel.waitFor({ state: 'detached' });
+  release();
+  await answered;
+  await use(1, 'other');
+  await use(0, 'main');
+  await chip.click();
+  await panel.locator('[role=alert]', { hasText: 'held cleanup' }).waitFor();
+});
+
+for (const device of Object.keys(DEVICES))
+  test(`${device}: a request that fails with the menu closed is told when it opens again`, async () => {
+    await repository({ merged: 6, kept: [] });
+    const { page, panel, show, shot, errors } = await open(device);
+    let release;
+    const refuse = kind => {
+      const wait = new Promise(done => { release = done; });
+      return page.route(new RegExp(`/git/branches/${kind}$`), async route => {
+        if (route.request().method() === 'GET') return route.fallback();
+        await wait;
+        await route.fulfill({ status: 409, json: { error: `held ${kind}` } });
+      });
+    };
+    const away = async () => { await page.locator('.git-pane .ws-branch').click(); await panel.waitFor({ state: 'detached' }); };
+    // Opened again before the answer: still at work, then the reason.
+    await refuse('cleanup');
+    await show();
+    await panel.locator('.ws-sweep').click();
+    let sent = page.waitForRequest(request => request.method() === 'POST' && /branches\/cleanup$/.test(request.url()));
+    await panel.locator('.ws-clean-confirm .danger').click();
+    await sent;
+    await away();
+    await show();
+    await panel.locator('.ws-clean', { hasText: '正在清理 6 个' }).waitFor();
+    release();
+    await panel.locator('[role=alert]', { hasText: 'held cleanup' }).waitFor();
+    await shot('11-failure-after-reopening');
+    await away();
+    // And after it, for one branch.
+    await refuse('delete');
+    await show();
+    assert.equal(await panel.getByText('held cleanup').count(), 0, 'told once');
+    await panel.getByText('6 个已合并分支可清理').waitFor();
+    await row(panel, 'recent', 'wip/1').locator('.ws-more').click();
+    await page.getByRole('menuitem', { name: /删除分支/ }).click();
+    sent = page.waitForResponse(response => /branches\/delete$/.test(response.url()));
+    await row(panel, 'recent', 'wip/1').locator('.ws-confirm .danger').click();
+    await away();
+    release();
+    await sent;
+    await show();
+    await panel.locator('[role=alert]', { hasText: /wip\/1.*held delete/ }).waitFor();
+    assert.deepEqual(errors, []);
+  });
+
+test('phone: a long branch name can be read in full before it is deleted', async () => {
+  const { git } = await repository({ merged: 3, kept: [] });
+  git('branch', LONG, 'main~2');
+  const { page, panel, show, shot } = await open('phone');
+  await show();
+  await panel.locator('.ws-sweep').click();
+  const name = panel.locator('.ws-clean-confirm li > span', { hasText: LONG });
+  await name.scrollIntoViewIfNeeded();
+  assert.ok(await name.evaluate(item => item.scrollWidth <= item.clientWidth && getComputedStyle(item).textOverflow !== 'ellipsis' && item.getBoundingClientRect().height > 30), 'wrapped, not cut');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.waitForTimeout(250);
+  await shot('12-long-name');
+});
+
+for (const [merged, all] of [[12, true], [41, false]])
+  test(`${merged} at once ${all ? 'close up together, and take no pointer or focus meanwhile' : 'are too many to close up, and just go'}`, async () => {
+    await repository({ merged, kept: [] });
+    const { page, panel, show, errors } = await open('desktop');
+    await show();
+    await panel.locator('.ws-clean-toggle[aria-expanded]').click();
+    await panel.locator('.ws-show-all', { hasText: String(merged) }).last().click();
+    const drawn = await panel.locator('.ws-row [data-ref^="done/"]').count();
+    await watchLeaving(panel);
+    await panel.locator('.ws-sweep').click();
+    await panel.locator('.ws-clean-confirm .danger').click();
+    await panel.getByText(`已清理 ${merged} 个分支`).waitFor(GIT);
+    await until(async () => (await panel.locator('[data-leaving]').count()) === 0, 1500, 'all of them to have left');
+    const { most, usable } = await page.evaluate(() => window.leaving);
+    assert.equal(most, all ? drawn : 0);
+    assert.equal(usable, 0);
+    assert.deepEqual(errors, []);
+  });
 
 test('with motion reduced nothing is drawn leaving', async () => {
   await repository({ merged: 30, kept: [] });

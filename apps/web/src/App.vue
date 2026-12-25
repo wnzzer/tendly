@@ -2139,6 +2139,7 @@ onUnmounted(() => {
                 >{{ currentGit.branch || (currentGitKnown ? t("Detached HEAD") : "") }}</span
               ><WorkspaceBranchMenu
                 v-else-if="currentGitAvailable"
+                :key="contextWorkspace.id"
                 :workspace-id="contextWorkspace.id"
                 :branch="currentGit.branch"
                 @switched="branchSwitched(contextWorkspace.id)"
@@ -2435,6 +2436,7 @@ onUnmounted(() => {
           >{{ currentGit.branch || (currentGitKnown ? t("Detached HEAD") : "") }}</span
         ><WorkspaceBranchMenu
           v-else-if="contextWorkspace && currentGitAvailable"
+          :key="contextWorkspace.id"
           :workspace-id="contextWorkspace.id"
           :branch="currentGit.branch"
           @switched="branchSwitched(contextWorkspace.id)"

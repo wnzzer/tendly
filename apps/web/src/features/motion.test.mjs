@@ -182,12 +182,17 @@ test("only what was being deleted leaves a list, together, and holds nothing bac
     assert.equal(drawn(), "(a)bcd", "one that came back is a row again");
     await sleep(LEAVE_FOR + 40);
     assert.equal(drawn(), "bcd");
-    list.value = Array.from({ length: 200 }, (_, index) => `n${index}`);
-    busy.value = [...list.value];
-    await nextTick();
-    list.value = [];
-    await nextTick();
-    assert.equal(rows.value.length, LEAVE_MOST, "of very many only the first are drawn leaving");
+    for (const [length, leaving] of [
+      [LEAVE_MOST + 1, 0],
+      [LEAVE_MOST, LEAVE_MOST],
+    ]) {
+      list.value = Array.from({ length }, (_, index) => `n${index}`);
+      busy.value = [...list.value];
+      await nextTick();
+      list.value = [];
+      await nextTick();
+      assert.equal(rows.value.length, leaving, `${length} at once`);
+    }
     globalThis.matchMedia = () => ({ matches: true });
     list.value = ["x", "y"];
     busy.value = ["x"];

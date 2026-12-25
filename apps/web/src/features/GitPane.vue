@@ -474,6 +474,7 @@ const tabs = computed(() => [
           ><small>{{ t("Own directory") }}</small></span
         ><WorkspaceBranchMenu
           v-else-if="!unavailable"
+          :key="workspaceId"
           :workspace-id="workspaceId"
           :branch="status.branch"
           @switched="reload"

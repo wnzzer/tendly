@@ -2539,6 +2539,15 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Branches to delete": "要删除的分支",
   "Deleted {name}": "已删除 {name}",
   "with its worktree": "连同工作树",
+  changed: "有变化",
+  "What would be deleted has changed. Check the new list and confirm again.":
+    "删除范围有变化，请核对新名单后重新确认。",
+  "What would be deleted has changed, so nothing was deleted. Look again and confirm.":
+    "删除范围有变化，没有删除任何内容，请查看后重新确认。",
+  "You switched workspace before the clean-up began, so nothing was deleted.":
+    "清理开始前切换了工作区，没有删除任何分支。",
+  "Some of what you ticked would now be deleted differently, so it is no longer ticked. Check the list and confirm again.":
+    "部分已勾选项的清理范围有变化，已取消勾选，请核对后重新确认。",
   "Cleaning up {count}…": "正在清理 {count} 个…",
   "It was not deleted.": "没有删除。",
   "Not deleted: {reason}": "没有删除：{reason}",

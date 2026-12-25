@@ -209,16 +209,21 @@ const pairing = ref<string>(),
   pairErrors = ref<Record<string, string>>({});
 const open = ref<Record<string, RemoteSessions | "loading" | { error: string }>>({});
 const confirmRemove = ref<string>(),
-  busy = ref<string>();
+  /** Machines whose grant is being saved: several may be at once. */
+  busy = ref(new Set<string>());
 
 let timer: ReturnType<typeof setTimeout> | undefined,
-  disposed = false;
+  disposed = false,
+  /** Counts removals: a list read before one still has the machine in it. */
+  removals = 0;
 async function load(quiet = false) {
   if (!quiet) loading.value = true;
   try {
-    const next = await readPeers();
+    const before = removals,
+      next = await readPeers();
     name.value = next.name;
-    peers.value = next.peers;
+    // A removal that finished meanwhile reads the list again itself.
+    if (before === removals) peers.value = next.peers;
     if (!quiet) error.value = "";
   } catch (cause) {
     if (!quiet) error.value = errorMessage(cause);
@@ -286,37 +291,40 @@ async function pair() {
   }
 }
 async function regrant(peer: Peer, grant: Grant) {
-  busy.value = peer.id;
+  busy.value.add(peer.id);
   try {
     Object.assign(peer, await regrantPeer(peer.id, grant));
   } catch (cause) {
     error.value = errorMessage(cause);
   } finally {
-    busy.value = undefined;
+    busy.value.delete(peer.id);
   }
 }
-/** The machine being removed, and why one was not: said on its own row. */
-const removing = ref<string>(),
-  removeProblem = ref<{ id: string; reason: string }>();
+/** The machines being removed, and why one was not: each said on its own row. */
+const removing = ref(new Set<string>()),
+  removeProblems = ref(new Map<string, string>());
 const peerId = (peer: Peer) => peer.id;
 async function remove(peer: Peer) {
   if (confirmRemove.value !== peer.id) {
     confirmRemove.value = peer.id;
     return;
   }
-  busy.value = removing.value = peer.id;
-  removeProblem.value = undefined;
+  if (removing.value.has(peer.id)) return;
+  removing.value.add(peer.id);
+  removeProblems.value.delete(peer.id);
   try {
     await removePeer(peer.id);
+    removals++;
     delete open.value[peer.id];
     peers.value = peers.value?.filter(other => other.id !== peer.id);
     showToast(t("Removed {name}", { name: peer.name }));
     void load(true);
   } catch (cause) {
-    removeProblem.value = { id: peer.id, reason: errorMessage(cause) };
+    removeProblems.value.set(peer.id, errorMessage(cause));
   } finally {
-    confirmRemove.value = undefined;
-    busy.value = removing.value = undefined;
+    // By now the question may be about another machine.
+    if (confirmRemove.value === peer.id) confirmRemove.value = undefined;
+    removing.value.delete(peer.id);
   }
 }
 async function toggleSessions(peer: Peer) {
@@ -439,7 +447,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
       <Skeleton v-if="!peers" kind="rows" :count="2" />
       <p v-else-if="!peers.length" class="machine-hint">{{ t("None yet. Add one below.") }}</p>
       <ul v-else class="machine-list">
-        <LeavingRows :rows="peers" :row-key="peerId" :busy="removing ? [removing] : []" v-slot="{ row: peer, leaving }"
+        <LeavingRows :rows="peers" :row-key="peerId" :busy="[...removing]" v-slot="{ row: peer, leaving }"
           ><li v-leaving="leaving" class="machine-row">
             <div class="machine-line">
               <span :class="['machine-dot', state(peer)]" aria-hidden="true" />
@@ -467,15 +475,15 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               </div>
             </div>
             <p v-if="peer.problem" class="machine-problem">{{ peer.problem }}</p>
-            <p v-if="removeProblem?.id === peer.id" class="machine-problem" role="alert">
-              {{ t("Not removed: {reason}", { reason: removeProblem.reason }) }}
+            <p v-if="removeProblems.has(peer.id)" class="machine-problem" role="alert">
+              {{ t("Not removed: {reason}", { reason: removeProblems.get(peer.id)! }) }}
             </p>
             <div class="machine-grants">
               <label>
                 <span>{{ t("It may, here") }}</span>
                 <select
                   :value="peer.grant"
-                  :disabled="busy === peer.id"
+                  :disabled="busy.has(peer.id) || removing.has(peer.id)"
                   @change="regrant(peer, ($event.target as HTMLSelectElement).value as Grant)"
                 >
                   <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
@@ -487,19 +495,19 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               >
               <span class="machine-remove">
                 <ActionButton
-                  :class="['small-button', { danger: confirmRemove === peer.id }]"
-                  :busy="removing === peer.id"
+                  :class="['small-button', { danger: confirmRemove === peer.id || removing.has(peer.id) }]"
+                  :busy="removing.has(peer.id)"
                   :busy-label="t('Removing…')"
-                  :disabled="busy === peer.id"
+                  :disabled="busy.has(peer.id) || removing.has(peer.id)"
                   @click="remove(peer)"
                 >
                   {{ confirmRemove === peer.id ? t("Remove, on both sides") : t("Remove") }}
                 </ActionButton>
                 <button
-                  v-if="confirmRemove === peer.id"
+                  v-if="confirmRemove === peer.id || removing.has(peer.id)"
                   type="button"
                   class="small-button"
-                  :disabled="removing === peer.id"
+                  :disabled="removing.has(peer.id)"
                   @click="confirmRemove = undefined"
                 >
                   {{ t("Cancel") }}

@@ -2,7 +2,7 @@ import { computed, nextTick, onScopeDispose, shallowRef, watch, type ComputedRef
 
 /** As long as `row-leave` plays (motion.css, --duration-normal). */
 export const LEAVE_FOR = 180;
-/** What leaves at once plays together; past this many it is a different list, and the rest just goes. */
+/** What one operation deletes leaves together; with more rows than this, over all its lists, all of it just goes. */
 export const LEAVE_MOST = 40;
 
 export interface LeavingRow<T> {
@@ -29,6 +29,8 @@ export function useLeavingRows<T>(
   list: () => readonly T[],
   keyOf: (row: T) => string,
   busy: () => Iterable<string>,
+  /** The rows the operation takes, where `busy` does not say: some are drawn twice. */
+  count: () => number | undefined = () => undefined,
 ): ComputedRef<LeavingRow<T>[]> {
   const ghosts = shallowRef<readonly { key: string; row: T; after?: string }[]>([]);
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -47,14 +49,14 @@ export function useLeavingRows<T>(
     return now;
   });
   watch(
-    () => [list(), new Set(busy())] as const,
-    ([now], [was, worked]) => {
-      if (!worked.size) return;
+    () => [list(), new Set(busy()), count()] as const,
+    ([now], [was, worked, total]) => {
+      if (!worked.size || (total ?? worked.size) > LEAVE_MOST) return;
       const present = new Set(now.map(keyOf));
       const gone: { key: string; row: T; after?: string }[] = [];
       was.forEach((row, index) => {
         const key = keyOf(row);
-        if (present.has(key) || !worked.has(key) || gone.length >= LEAVE_MOST) return;
+        if (present.has(key) || !worked.has(key)) return;
         // The one before it is still there, or leaves with it and is put back first.
         gone.push({ key, row, after: index ? keyOf(was[index - 1]!) : undefined });
       });

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
 import type {
   GitBranches,
   GitCleanup,
@@ -10,6 +10,7 @@ import type {
 } from "@tendly/protocol";
 import { ApiError, errorMessage, json, refusal, request, workspacePath } from "./api";
 import { claimPrune } from "./branch-prune";
+import { branchWork, mergedOf, rescope, type SweepScope } from "./branch-work";
 import { relativeTime } from "./git-model";
 import { copyText } from "./clipboard";
 import { vConfirmBar } from "./confirm-bar";
@@ -46,13 +47,21 @@ const prunedAt = new Map<string, number>();
  * branch that tracks it. Worktrees have a view of their own in the Git pane;
  * here is only the way to it. A session on a branch of its own moves from its
  * own chip instead.
+ *
+ * An instance is one workspace's for life, and whoever shows it keys it by
+ * that: what was listed, asked and sent can then never be another's.
  */
 type Repo = GitBranches;
 const props = defineProps<{ workspaceId: string; branch?: string | null; compact?: boolean }>();
 const emit = defineEmits<{ switched: []; changed: [] }>();
 const { t } = useI18n();
+const workspace = props.workspaceId;
+/** Shared with the workspace's other menus, and still there after this one is gone. */
+const work = branchWork(workspace);
+const uid = useId();
 const open = ref(false),
-  busy = ref(false),
+  /** Something this menu asked for is under way. */
+  acting = ref(false),
   error = ref(""),
   created = ref(""),
   note = ref(""),
@@ -80,14 +89,19 @@ const checking = ref(false),
   unfolded = ref(false),
   allMerged = ref(false),
   allGone = ref(false);
-/** What is asked about and then sent: what the list held when the question opened. */
-const sweeping = ref<GitCleanupCandidate[]>();
+/** What is asked about and then sent; anything else the list comes to hold is asked about anew. */
+const sweeping = shallowRef<SweepScope>();
+/** Counts the questions, so that each new one is a bar of its own. */
+const askedTimes = ref(0),
+  /** A new list has only just taken the place of the one being read: a press now was meant for that. */
+  unread = ref(false);
 const sweepError = ref("");
 /** What the last clean-up came to; `folded` once nothing is left to clean up and its line has gone. */
 const swept = ref<{ removed: number; kept: number }>(),
   folded = ref(false);
 /** Branches being deleted now, and why one was not, each said on its row. */
-const working = ref<ReadonlySet<string>>(new Set()),
+const working = computed<ReadonlySet<string>>(() => new Set(work.running)),
+  busy = computed(() => acting.value || !!work.running),
   problems = ref<ReadonlyMap<string, string>>(new Map());
 /** For assistive tech: the row that says it to the eye is gone. */
 const said = ref("");
@@ -145,7 +159,7 @@ const searching = computed(() => !!filter.value.trim());
 // Another list is another place for each row, so nothing is held to its own.
 watch(filter, () => (pinned.value = new Set()));
 /** What one press cleans up: only work found on the base, never a branch whose upstream is merely gone. */
-const merged = computed(() => (cleanup.value?.branches ?? []).filter(entry => entry.reason !== "gone"));
+const merged = computed(() => mergedOf(cleanup.value));
 /** What only looks finished: its upstream is gone, but its work was not found. Never cleaned up with the rest. */
 const gone = computed(() => (cleanup.value?.branches ?? []).filter(entry => entry.reason === "gone"));
 const CLEAN_LIMIT = 5;
@@ -161,7 +175,7 @@ interface Group {
   more?: number;
   showAll?: () => void;
 }
-const names = (entries: GitCleanupCandidate[]) => entries.map(entry => entry.name);
+const names = (entries: readonly GitCleanupCandidate[]) => entries.map(entry => entry.name);
 /** What the menu lists above the clean-up line. */
 const groups = computed<Group[]>(() => {
   const current = repo.value?.current;
@@ -212,10 +226,12 @@ const cleanGroups = computed<Group[]>(() => {
     },
   ];
 });
-const sweepRunning = computed(() => busy.value && !!sweeping.value);
+const sweepRunning = computed(() => !!work.sweeping);
 /** The clean-up line in words. */
 const cleanLine = computed(() => {
   const count = merged.value.length;
+  // Closed and opened again meanwhile: the question that said so is gone.
+  if (sweepRunning.value && !sweeping.value) return t("Cleaning up {count}…", { count: work.running?.length ?? 0 });
   if (swept.value)
     return swept.value.kept
       ? t("Cleaned up {count}, kept {kept}", { count: swept.value.removed, kept: swept.value.kept })
@@ -251,6 +267,11 @@ const rowsOf = (group: Group): BranchRow[] =>
     };
   });
 const rowName = (row: { name: string }) => row.name;
+/** How many rows the deletion under way takes, over all the lists: a branch may be in two. */
+const taking = computed(() => {
+  const drawn = [...groups.value, ...cleanGroups.value].flatMap(group => group.names);
+  return Math.max(working.value.size, drawn.filter(name => working.value.has(name)).length);
+});
 const remotes = computed(() => (repo.value?.remote ?? []).filter(entry => matches(entry.name)));
 const showRemotes = ref(false);
 const age = (name: string) => {
@@ -267,12 +288,12 @@ const REASONS: Record<GitCleanupCandidate["reason"], [label: string, how: string
 };
 /** The worktrees, in the Git pane; `query` narrows them to one branch. */
 function openWorktrees(query = "") {
-  const view = gitViewState(props.workspaceId);
+  const view = gitViewState(workspace);
   view.view = "worktrees";
   view.treeQuery = query;
   view.treeStatus = undefined;
   close();
-  workspaceGit?.openGit(props.workspaceId);
+  workspaceGit?.openGit(workspace);
 }
 /** `origin/feature/x` checks out as `feature/x`. */
 const localFor = (remote: string) => remote.slice(remote.indexOf("/") + 1);
@@ -290,9 +311,12 @@ function setRepo(next: Repo) {
 }
 async function load() {
   void loadCleanup();
+  await loadList();
+}
+async function loadList() {
   const id = ++listRun;
   try {
-    const next = await request<Repo>(`${workspacePath(props.workspaceId)}/git/branches`);
+    const next = await request<Repo>(`${workspacePath(workspace)}/git/branches`);
     if (id !== listRun) return;
     repo.value = next;
     await nextTick();
@@ -301,23 +325,35 @@ async function load() {
     if (id === listRun) error.value = errorMessage(cause);
   }
 }
-/** Read apart from the list, since it runs a few Git commands per branch; the list shows without it. */
-async function loadCleanup() {
+/** Read apart from the list, since it runs a few Git commands per branch; the
+ * list shows without it. Nothing comes back once a later reading has begun. */
+async function readCleanup(): Promise<GitCleanup | undefined> {
   const id = ++cleanRun;
   checking.value = true;
   try {
-    const next = await request<GitCleanup>(`${workspacePath(props.workspaceId)}/git/branches/cleanup`);
-    if (id !== cleanRun) return;
+    const next = await request<GitCleanup>(`${workspacePath(workspace)}/git/branches/cleanup`);
+    if (id !== cleanRun) return undefined;
     // The rows on show stay where they are, whatever was found out about them.
     if (!searching.value && recentShown.value.length < recent.value.length) restBelow.value = true;
     pinned.value = new Set([...pinned.value, ...recentShown.value]);
     cleanup.value = next;
     unchecked.value = false;
-  } catch {
-    // What was known stays: the server checks each branch again before it deletes one.
-    if (id === cleanRun) unchecked.value = true;
+    return next;
+  } catch (cause) {
+    if (id === cleanRun) throw cause;
+    return undefined;
   } finally {
     if (id === cleanRun) checking.value = false;
+  }
+}
+async function loadCleanup() {
+  try {
+    const next = await readCleanup();
+    // One being sent was compared just before; see `sweep`.
+    if (next && sweeping.value && !busy.value) askAgain(sweeping.value, next);
+  } catch {
+    // What was known stays: it is read once more before anything is deleted.
+    unchecked.value = true;
   }
 }
 /** Deleted: off the clean-up list at once, without waiting for it to be worked out again. */
@@ -330,6 +366,8 @@ function dropCandidates(deleted: ReadonlySet<string>) {
     cleanup.value = { ...cleanup.value, branches: cleanup.value.branches.filter(entry => !deleted.has(entry.name)) };
   if (late) void loadCleanup();
 }
+/** This menu is gone, and its workspace with it as far as the person is concerned. */
+let disposed = false;
 /** Keeps the focus in the menu while the button that had it cannot, and Esc with it. */
 const hold = () => panel.value?.focus({ preventScroll: true });
 /** Puts the focus somewhere sensible, unless it has gone to a place of its own. */
@@ -348,47 +386,109 @@ const refSelector = (key: string, group?: string) =>
   `${group ? `[data-group="${group}"]` : ""}[data-ref="${CSS.escape(key)}"]`;
 function askSweep() {
   resetRow();
-  sweeping.value = merged.value;
+  sweeping.value = { base: cleanup.value?.base ?? "", entries: merged.value };
 }
-/** Deletes every branch found on the base, and a clean worktree holding one;
- * the server checks each again and says why it left any. */
+/** Whether what `asked` named is no longer what would go. Then it is void, and the new list is asked about. */
+function askAgain(asked: SweepScope, next: GitCleanup): boolean {
+  const scope = rescope(asked, next);
+  if (!scope) return false;
+  if (sweeping.value !== asked) return true;
+  sweepError.value = "";
+  sweeping.value = scope.entries.length ? scope : undefined;
+  askedTimes.value++;
+  unread.value = true;
+  clearTimeout(reading);
+  reading = setTimeout(() => (unread.value = false), READ_FOR);
+  return true;
+}
+let reading: ReturnType<typeof setTimeout> | undefined;
+const READ_FOR = 800;
+/** Says a failure where it will be seen: here, or in the next menu opened on this workspace. */
+function tell(text: string) {
+  if (open.value) error.value = text;
+  else work.notice = text;
+}
+/** Deletes every branch that was confirmed, and a clean worktree holding one.
+ * The list is read once more first: what is sent is what was confirmed, and
+ * what was confirmed is what would go now. The server then checks each again
+ * and says why it left any. */
 async function sweep() {
   const asked = sweeping.value;
-  if (busy.value || !asked?.length) return;
-  busy.value = true;
+  if (busy.value || unread.value || !asked?.entries.length) return;
+  const sent = names(asked.entries);
+  acting.value = true;
   error.value = "";
   sweepError.value = "";
-  working.value = new Set(names(asked));
+  work.notice = work.result = undefined;
+  work.sweeping = true;
+  work.running = sent;
   hold();
   try {
+    let next: GitCleanup | undefined;
+    // A refresh begun meanwhile knows more, so it is waited for.
+    while (!next && !disposed) next = await readCleanup();
+    if (!next || disposed) {
+      tell(t("You switched workspace before the clean-up began, so nothing was deleted."));
+      return;
+    }
+    if (askAgain(asked, next)) {
+      void loadList();
+      if (!sweeping.value)
+        tell(t("What would be deleted has changed, so nothing was deleted. Look again and confirm."));
+      return;
+    }
     const outcome = await request<GitCleanupOutcome>(
-      `${workspacePath(props.workspaceId)}/git/branches/cleanup`,
-      json("POST", { branches: names(asked) }),
+      `${workspacePath(workspace)}/git/branches/cleanup`,
+      json("POST", { branches: sent }),
     );
     const removed = new Set(outcome.results.filter(result => result.removed).map(result => result.name));
-    const kept = outcome.results.filter(result => !result.removed);
+    const reasons = new Map(outcome.results.map(result => [result.name, result.reason]));
+    const kept = new Map(
+      sent
+        .filter(name => !removed.has(name))
+        .map(name => {
+          const reason = reasons.get(name);
+          return [name, reason ? t(refusal(reason)) : t("It was not deleted.")];
+        }),
+    );
     setRepo(outcome.branches);
     dropCandidates(removed);
     sweeping.value = undefined;
-    if (open.value) {
-      swept.value = { removed: removed.size, kept: kept.length };
-      problems.value = new Map(
-        kept.map(({ name, reason }) => [name, reason ? t(refusal(reason)) : t("It was not deleted.")]),
-      );
-      // What was kept is shown where it is, with why.
-      if (kept.length) unfolded.value = true;
-      else foldLater();
-    }
+    work.result = { removed: removed.size, kept };
+    if (open.value) showResult();
+    else if (!kept.size) work.result = undefined;
     emit("changed");
   } catch (cause) {
-    sweepError.value = errorMessage(cause);
+    const reason = errorMessage(cause);
+    if (sweeping.value === asked) sweepError.value = reason;
+    else tell(t("Not cleaned up: {reason}", { reason }));
   } finally {
-    busy.value = false;
-    working.value = new Set();
+    work.running = work.sweeping = undefined;
+    acting.value = false;
     if (sweeping.value) void land(".ws-clean-confirm [data-cancel]");
     else void land(kept0(), ".ws-clean-toggle");
   }
 }
+/** What a clean-up came to, once; what was kept is shown where it is, with why. */
+function showResult() {
+  const result = work.result;
+  if (!result) return;
+  work.result = undefined;
+  swept.value = { removed: result.removed, kept: result.kept.size };
+  problems.value = result.kept;
+  if (result.kept.size) unfolded.value = true;
+  else foldLater();
+}
+// Asked for by another menu, or by this one's predecessor before its workspace was left.
+watch(
+  () => work.running,
+  running => {
+    if (running || acting.value || !open.value) return;
+    showResult();
+    void load();
+  },
+  { flush: "sync" },
+);
 /** The first branch a clean-up left. */
 const kept0 = () => {
   const name = problems.value.keys().next().value;
@@ -415,9 +515,9 @@ function foldLater() {
  * lingering, then a reload to show it -- throttled per workspace, and silent:
  * offline, no remote or a declined credential just leaves the cached list. */
 async function prune() {
-  if (!claimPrune(prunedAt, props.workspaceId, Date.now())) return;
+  if (!claimPrune(prunedAt, workspace, Date.now())) return;
   try {
-    await request(`${workspacePath(props.workspaceId)}/git/fetch`, json("POST", {}));
+    await request(`${workspacePath(workspace)}/git/fetch`, json("POST", {}));
     if (open.value) await load();
   } catch {
     /* keep the list we have */
@@ -430,7 +530,7 @@ async function toggle() {
   }
   open.value = true;
   error.value = "";
-  resetRow();
+  clearRow();
   filter.value = "";
   creating.value = false;
   showAll.value = false;
@@ -443,6 +543,7 @@ async function toggle() {
   swept.value = undefined;
   problems.value = new Map();
   said.value = "";
+  showResult();
   await nextTick();
   position();
   // Typing narrows the list at once; on a phone it would only raise the keyboard.
@@ -459,13 +560,20 @@ function anchorEscape(event: KeyboardEvent) {
   escape();
 }
 function close() {
+  // It was on show here. One that came while this was closed waits for the next
+  // menu, also when this one goes with its workspace.
+  if (open.value) work.notice = undefined;
   open.value = false;
   menu.value = undefined;
-  resetRow();
+  clearRow();
   clearTimeout(folding);
   document.removeEventListener("pointerdown", outside, true);
 }
 function resetRow() {
+  work.notice = undefined;
+  clearRow();
+}
+function clearRow() {
   renaming.value = "";
   confirming.value = undefined;
   blocking.value = undefined;
@@ -536,7 +644,7 @@ function position() {
 }
 async function run(work: () => Promise<Repo | unknown>, after?: () => void) {
   if (busy.value) return false;
-  busy.value = true;
+  acting.value = true;
   error.value = "";
   try {
     const result = await work();
@@ -547,10 +655,10 @@ async function run(work: () => Promise<Repo | unknown>, after?: () => void) {
     emit("changed");
     return true;
   } catch (cause) {
-    error.value = errorMessage(cause);
+    tell(errorMessage(cause));
     return false;
   } finally {
-    busy.value = false;
+    acting.value = false;
   }
 }
 /** Sessions in the workspace directory that a switch would change the files under. */
@@ -558,11 +666,11 @@ const blocking = ref<{ branch: string; create: boolean; start?: string; titles: 
 async function switchTo(branch: string, create = false, stopSessions = false, start?: string) {
   branch = branch.trim();
   if (!branch || branch === repo.value?.current || heldElsewhere(branch) || busy.value) return;
-  busy.value = true;
+  acting.value = true;
   error.value = "";
   try {
     await request(
-      `${workspacePath(props.workspaceId)}/git/switch`,
+      `${workspacePath(workspace)}/git/switch`,
       json("POST", { branch, create, stop_sessions: stopSessions, ...(start ? { start_point: start } : {}) }),
     );
     blocking.value = undefined;
@@ -572,16 +680,16 @@ async function switchTo(branch: string, create = false, stopSessions = false, st
     emit("changed");
   } catch (cause) {
     const titles = cause instanceof ApiError && cause.status === 409 && !stopSessions ? await runningHere() : [];
-    if (titles.length) blocking.value = { branch, create, start, titles };
-    else error.value = errorMessage(cause);
+    if (titles.length && open.value) blocking.value = { branch, create, start, titles };
+    else tell(errorMessage(cause));
   } finally {
-    busy.value = false;
+    acting.value = false;
   }
 }
 async function runningHere() {
   try {
     const sessions = await request<Array<{ title: string; status: string; checkout_path?: string | null }>>(
-      `/sessions?workspace_id=${encodeURIComponent(props.workspaceId)}`,
+      `/sessions?workspace_id=${encodeURIComponent(workspace)}`,
     );
     return sessions
       .filter(session => !session.checkout_path && ["running", "starting", "waiting"].includes(session.status))
@@ -599,20 +707,20 @@ function checkoutRemote(name: string) {
 /** Merge a branch into the current one, or rebase the current one onto it. */
 async function integrate(kind: "merge" | "rebase", rev: string) {
   if (busy.value) return;
-  busy.value = true;
+  acting.value = true;
   error.value = "";
   note.value = "";
   try {
-    const outcome = await request<GitOutcome>(`${workspacePath(props.workspaceId)}/git/${kind}`, json("POST", { rev }));
+    const outcome = await request<GitOutcome>(`${workspacePath(workspace)}/git/${kind}`, json("POST", { rev }));
     note.value = outcome.conflicts
       ? t("Stopped on conflicts. Resolve them under Changes in the Git pane, then continue.")
       : t(kind === "merge" ? "Merged {branch}" : "Rebased onto {branch}", { branch: rev });
     emit("changed");
     await load();
   } catch (cause) {
-    error.value = errorMessage(cause);
+    tell(errorMessage(cause));
   } finally {
-    busy.value = false;
+    acting.value = false;
   }
 }
 function openMenu(
@@ -714,7 +822,7 @@ async function rename() {
     return;
   }
   await run(
-    () => request(`${workspacePath(props.workspaceId)}/git/branches/rename`, json("POST", { from, to })),
+    () => request(`${workspacePath(workspace)}/git/branches/rename`, json("POST", { from, to })),
     () => {
       if (from === repo.value?.current || from === props.branch) emit("switched");
     },
@@ -727,9 +835,10 @@ async function confirm() {
   const target = confirming.value;
   if (!target || busy.value) return;
   const { key, group } = target;
-  busy.value = true;
-  error.value = "";
-  working.value = new Set([key]);
+  acting.value = true;
+  error.value = said.value = "";
+  work.notice = undefined;
+  work.running = [key];
   // The row the focus goes to when this one is gone.
   const row = panel.value?.querySelector(refSelector(key, group))?.closest(".ws-row");
   const next = [row?.nextElementSibling, row?.previousElementSibling]
@@ -741,7 +850,7 @@ async function confirm() {
   try {
     if (target.kind === "remote") {
       await request(
-        `${workspacePath(props.workspaceId)}/git/push`,
+        `${workspacePath(workspace)}/git/push`,
         json("POST", { remote: remoteOf(key), branch: localFor(key), delete: true }),
       );
       if (repo.value) setRepo({ ...repo.value, remote: (repo.value.remote ?? []).filter(entry => entry.name !== key) });
@@ -749,32 +858,39 @@ async function confirm() {
     } else {
       setRepo(
         await request<Repo>(
-          `${workspacePath(props.workspaceId)}/git/branches/delete`,
+          `${workspacePath(workspace)}/git/branches/delete`,
           json("POST", { branch: key, force: target.force }),
         ),
       );
       dropCandidates(new Set([key]));
     }
-    resetRow();
+    if (confirming.value === target) resetRow();
     said.value = t("Deleted {name}", { name: key });
     emit("changed");
   } catch (cause) {
     const reason = errorMessage(cause);
     after = refSelector(key, group);
-    if (target.kind === "delete" && !target.force && /not fully merged/i.test(reason)) {
+    // Closed meanwhile, perhaps opened again: its row may not be on show.
+    if (confirming.value !== target) tell(`${key} · ${t("Not deleted: {reason}", { reason })}`);
+    else if (target.kind === "delete" && !target.force && /not fully merged/i.test(reason)) {
       confirming.value = { ...target, force: true };
       after = ".ws-row .ws-confirm [data-cancel]";
     } else {
       confirming.value = undefined;
       setProblem(key, t("Not deleted: {reason}", { reason }));
+      said.value = `${key} · ${problems.value.get(key)}`;
     }
   } finally {
-    busy.value = false;
-    working.value = new Set();
+    work.running = undefined;
+    acting.value = false;
     void land(after);
   }
 }
-onBeforeUnmount(close);
+onBeforeUnmount(() => {
+  disposed = true;
+  close();
+  clearTimeout(reading);
+});
 </script>
 
 <template>
@@ -820,6 +936,7 @@ onBeforeUnmount(close);
       /></label>
       <p v-if="error" class="ws-branch-error" role="alert">{{ error }}</p>
       <div v-else-if="note" class="ws-branch-ok" role="status">{{ note }}</div>
+      <p v-if="work.notice" class="ws-branch-error" role="alert">{{ work.notice }}</p>
       <p class="ws-said" role="status">{{ said }}</p>
       <div v-if="blocking" v-confirm-bar class="ws-confirm ws-blocking" role="alertdialog">
         <p>
@@ -887,19 +1004,23 @@ onBeforeUnmount(close);
           </LeavingRows>
           <div
             v-if="group.key === 'merged' && sweeping"
+            :key="`ask-${askedTimes}`"
             v-confirm-bar
             class="ws-confirm ws-clean-confirm reveal"
             role="alertdialog"
           >
+            <p v-if="sweeping.changed" class="ws-clean-changed" role="alert">
+              {{ t("What would be deleted has changed. Check the new list and confirm again.") }}
+            </p>
             <p>
               {{
                 t(
-                  sweeping.length === 1
+                  sweeping.entries.length === 1
                     ? "Delete {count} branch whose work is already on {base}?"
                     : "Delete {count} branches whose work is already on {base}?",
-                  { count: sweeping.length, base: cleanup?.base ?? "" },
+                  { count: sweeping.entries.length, base: sweeping.base },
                 )
-              }}<template v-if="sweeping.some(entry => entry.worktree)">
+              }}<template v-if="sweeping.entries.some(entry => entry.worktree)">
                 {{
                   t(
                     "A worktree holding one goes too, unless a session runs there or it holds uncommitted changes or files Git ignores, such as .env.",
@@ -908,20 +1029,28 @@ onBeforeUnmount(close);
               >
             </p>
             <ul class="ws-clean-names" tabindex="0" :aria-label="t('Branches to delete')">
-              <li v-for="entry in sweeping" :key="entry.name" :title="entry.worktree ?? entry.name">
-                <span>{{ entry.name }}</span><small v-if="entry.worktree">{{ t("with its worktree") }}</small>
+              <li
+                v-for="entry in sweeping.entries"
+                :key="entry.name"
+                :title="[entry.name, entry.worktree].filter(Boolean).join('\n')"
+              >
+                <span>{{ entry.name }}</span><small v-if="sweeping.changed?.has(entry.name)" class="ws-clean-new">{{
+                  t("changed")
+                }}</small
+                ><small v-if="entry.worktree">{{ t("with its worktree") }}</small>
               </li>
             </ul>
             <p v-if="sweepError" role="alert">{{ sweepError }}</p>
             <div>
               <span v-if="sweepRunning" class="ws-clean-running" role="status">{{
-                t("Cleaning up {count}…", { count: sweeping.length })
+                t("Cleaning up {count}…", { count: sweeping.entries.length })
               }}</span>
               <button type="button" class="ws-btn quiet" data-cancel :disabled="busy" @click="dismiss">
                 {{ t("Cancel") }}</button><ActionButton
                 class="ws-btn danger solid"
                 :busy="busy"
                 :busy-label="t('Cleaning up…')"
+                :disabled="unread"
                 @click="sweep"
               >
                 {{ t("Clean up") }}
@@ -934,7 +1063,13 @@ onBeforeUnmount(close);
             >
             <span v-if="group.note">{{ group.note }}</span>
           </div>
-          <LeavingRows :rows="rowsOf(group)" :row-key="rowName" :busy="working" v-slot="{ row, leaving }">
+          <LeavingRows
+            :rows="rowsOf(group)"
+            :row-key="rowName"
+            :busy="working"
+            :count="taking"
+            v-slot="{ row, leaving }"
+          >
             <div
               v-leaving="leaving"
               :class="[
@@ -971,6 +1106,7 @@ onBeforeUnmount(close);
                   :data-ref="row.name"
                   :data-group="group.key"
                   :aria-current="row.name === repo.current || undefined"
+                  :aria-describedby="problems.get(row.name) ? `${uid}-${group.key}-${row.name}` : undefined"
                   :title="
                     treeOf(row.name)
                       ? `${row.name} · ${t('Checked out in another worktree')}`
@@ -1036,7 +1172,9 @@ onBeforeUnmount(close);
                   </ActionButton>
                 </div>
               </div>
-              <p v-if="problems.get(row.name) && !leaving" class="ws-problem">{{ problems.get(row.name) }}</p>
+              <p v-if="problems.get(row.name) && !leaving" :id="`${uid}-${group.key}-${row.name}`" class="ws-problem">
+                {{ problems.get(row.name) }}
+              </p>
             </div>
           </LeavingRows>
           <button
@@ -1113,6 +1251,7 @@ onBeforeUnmount(close);
                   class="ws-row-main"
                   :data-ref="entry.name"
                   data-group="remote"
+                  :aria-describedby="problems.get(entry.name) ? `${uid}-remote-${entry.name}` : undefined"
                   :disabled="busy"
                   :title="t('Check out {branch} as a local branch that tracks it', { branch: entry.name })"
                   @click="checkoutRemote(entry.name)"
@@ -1160,7 +1299,9 @@ onBeforeUnmount(close);
                     </ActionButton>
                   </div>
                 </div>
-                <p v-if="problems.get(entry.name) && !leaving" class="ws-problem">{{ problems.get(entry.name) }}</p>
+                <p v-if="problems.get(entry.name) && !leaving" :id="`${uid}-remote-${entry.name}`" class="ws-problem">
+                  {{ problems.get(entry.name) }}
+                </p>
               </div></LeavingRows
             >
           </template>
@@ -1382,17 +1523,22 @@ body:has(> .ws-branch-panel) > .context-menu-backdrop {
   display: flex;
   gap: 8px;
 }
+/* Whole, on as many lines as it takes: this is what is about to be deleted. */
 .ws-clean-names span {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .ws-clean-names small {
   flex: none;
   font-size: inherit;
   color: var(--muted);
+}
+.ws-clean-names .ws-clean-new {
+  color: var(--warn-ink);
+}
+.ws-confirm .ws-clean-changed {
+  font-weight: 600;
 }
 .ws-confirm .ws-clean-running {
   flex: 1;

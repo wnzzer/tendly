@@ -414,7 +414,20 @@ const leftOf = computed(() => new Map(left.value.map(entry => [entry.path, entry
 /** How far a clean-up of several has come; `stop` ends it after the one it is on. */
 const progress = ref<{ done: number; total: number; stop: boolean }>();
 const pickedGain = computed(() => freeable(chosen.value));
+/** Something ticked would now lose more, or less, than it did when it was. */
+const rescoped = ref(false);
+watch(candidates, (now, was) => {
+  if (!cleaning.value || git.busy.value) return;
+  const modes = new Map(now.map(tree => [tree.path, cleanupMode(tree)]));
+  const changed = was.filter(tree => picked.value.has(tree.path) && modes.get(tree.path) !== cleanupMode(tree));
+  if (!changed.length) return;
+  const next = new Set(picked.value);
+  for (const tree of changed) next.delete(tree.path);
+  picked.value = next;
+  rescoped.value = true;
+});
 function beginCleanup() {
+  rescoped.value = false;
   picked.value = new Set([...plan.value.worktree, ...plan.value.artifacts].map(tree => tree.path));
   left.value = [];
   cleaning.value = true;
@@ -710,6 +723,13 @@ async function cleanUp(jobs: { mode: CleanupMode; path: string }[]) {
       <div class="git-clean">
         <p class="form-description">
           {{ t("Branches always stay. Each one is checked again first, and anything not safe by then is left alone.") }}
+        </p>
+        <p v-if="rescoped" class="inline-notice" role="alert">
+          {{
+            t(
+              "Some of what you ticked would now be deleted differently, so it is no longer ticked. Check the list and confirm again.",
+            )
+          }}
         </p>
         <section v-for="group in groups" :key="group.key" :data-group="group.key">
           <h3>
