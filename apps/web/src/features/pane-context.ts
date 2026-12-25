@@ -125,6 +125,17 @@ export function withoutDiscardedPanes(root: LayoutNode, sessions: readonly Sessi
   for (const pane of gone) root = closePane(root, pane.id);
   return root;
 }
+/** `root` without the panes bound to any of `sessionIds`, the super agent's by its brain. */
+export function withoutSessionPanes(root: LayoutNode, sessionIds: ReadonlySet<string>): LayoutNode {
+  if (sessionIds.size) for (const pane of sessionPanes(root, sessionIds)) root = closePane(root, pane.id);
+  return root;
+}
+/** The panes in `root` bound to any of `sessionIds`. */
+export function sessionPanes(root: LayoutNode, sessionIds: ReadonlySet<string>): PaneNode[] {
+  return flattenPanes(root).filter(pane =>
+    sessionIds.has(paneString(pane, "session_id") ?? paneString(pane, "brain_session_id") ?? ""),
+  );
+}
 /** The session a pane's "⋯" session menu acts on: the super agent's pane names its brain apart. */
 export function paneMenuSessionId(pane: PaneNode | undefined): string | undefined {
   if (!pane) return undefined;

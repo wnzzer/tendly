@@ -379,6 +379,7 @@ const {
   cacheLayout,
   queueLayout,
   flushLayout,
+  deleteBetweenSaves,
   initializeCanvas,
   resolveCanvasConflict,
   restoreLocalRecovery,
@@ -430,6 +431,7 @@ const {
   touch: () => {
     sessionsRevision++;
   },
+  deleteBetweenSaves,
   returnTo: returnToConversation,
 });
 type BrainAction = "archive" | "delete";

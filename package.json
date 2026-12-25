@@ -17,7 +17,7 @@
     "dev:web": "pnpm --dir apps/web dev",
     "build:web": "pnpm --dir apps/web build",
     "typecheck:web": "pnpm --dir apps/web typecheck",
-    "test": "node --no-experimental-webstorage --import tsx --test --test-timeout=30000 --test-concurrency=3 \"apps/web/src/**/*.test.mjs\" \"npm/**/*.test.mjs\" \"scripts/**/*.test.mjs\"",
+    "test": "node --no-experimental-webstorage --import tsx --test --test-global-setup=apps/web/src/test-setup.mjs --test-timeout=30000 --test-concurrency=3 \"apps/web/src/**/*.test.mjs\" \"npm/**/*.test.mjs\" \"scripts/**/*.test.mjs\"",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "check": "pnpm format:check && pnpm typecheck:web && pnpm test",

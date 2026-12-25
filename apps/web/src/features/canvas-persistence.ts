@@ -4,7 +4,7 @@ import { createDefaultLayoutDocument, flattenPanes, validateLayout } from "../la
 import { ApiError, json, request, workspacePath } from "./api";
 import { backendCapabilities } from "./backend-capabilities";
 import { readCanvasCache, sameCanvasLayout, writeCanvasCache, type browserStorage } from "./canvas-cache";
-import { markEphemeralPanes, scopeLegacyLayout } from "./pane-context";
+import { markEphemeralPanes, scopeLegacyLayout, withoutSessionPanes } from "./pane-context";
 
 /**
  * Where the shared canvas lives and how it gets there: loaded from the server
@@ -73,12 +73,16 @@ export function useCanvasPersistence({
     disposed = false;
   let layoutTimer: ReturnType<typeof setTimeout> | undefined, pendingLayout: LayoutDocument | undefined;
   let saveQueue: Promise<void> = Promise.resolve();
+  /** Sessions this page has deleted. The server refuses a whole layout that names one. */
+  const deleted = new Set<string>();
 
   /** Everything that leaves this page — server canvas, browser cache, recovery
    * snapshot — marks temporary windows, so a reload keeps them open (and
-   * closable) while their session lives, and drops them once it is discarded. */
+   * closable) while their session lives, and drops them once it is discarded.
+   * A pane still closing after its session was deleted here is left out. */
   function persistableLayout(document: LayoutDocument) {
-    return markEphemeralPanes(document, sessions.value);
+    const root = withoutSessionPanes(document.root, deleted);
+    return markEphemeralPanes(root === document.root ? document : { ...document, root }, sessions.value);
   }
   function cacheLayout(document: LayoutDocument, pending: boolean) {
     return writeCanvasCache(storage, storageKey.value, persistableLayout(document), pending);
@@ -95,8 +99,12 @@ export function useCanvasPersistence({
     clearTimeout(layoutTimer);
     layoutTimer = setTimeout(() => void flushLayout(), 450);
   }
-  function persist(document: LayoutDocument) {
+  /** Sends the layout waiting when its turn comes, not when it was asked for: a session may be deleted in between. */
+  function persist() {
     saveQueue = saveQueue.then(async () => {
+      if (!pendingLayout) return;
+      const document = persistableLayout(pendingLayout);
+      pendingLayout = undefined;
       if (canvasConflict.value || disposed) return;
       layoutStatus.value = "Saving…";
       try {
@@ -123,12 +131,20 @@ export function useCanvasPersistence({
   }
   async function flushLayout() {
     clearTimeout(layoutTimer);
-    if (pendingLayout) {
-      const document = pendingLayout;
-      pendingLayout = undefined;
-      void persist(document);
-    }
+    if (pendingLayout) void persist();
     await saveQueue;
+  }
+  /**
+   * Deletes sessions between two saves. A save under way still names them, so
+   * it reaches the server first; one asked for meanwhile waits, and goes
+   * without the sessions `run` says are gone. Whatever else changed is saved.
+   */
+  function deleteBetweenSaves(run: () => Promise<readonly string[]>): Promise<void> {
+    const turn = saveQueue.then(async () => {
+      for (const id of await run()) deleted.add(id);
+    });
+    saveQueue = turn.catch(() => {});
+    return turn;
   }
   watch(
     layout,
@@ -268,6 +284,7 @@ export function useCanvasPersistence({
     cacheLayout,
     queueLayout,
     flushLayout,
+    deleteBetweenSaves,
     initializeCanvas,
     resolveCanvasConflict,
     restoreLocalRecovery,
