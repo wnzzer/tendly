@@ -556,7 +556,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
       </ul>
     </article>
 
-    <article class="machine-card machine-add">
+    <!-- Below a list whose length is not known before it answers. -->
+    <article v-if="peers || error" class="machine-card machine-add">
       <header>
         <span class="machine-mark"><Icon name="plus" :size="16" /></span><strong>{{ t("Add a machine") }}</strong>
       </header>
@@ -1268,6 +1269,11 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   min-width: 0;
   padding-top: 14px;
   border-top: 1px solid var(--border);
+}
+/* As high while it looks as with a short answer, so what is below stays. */
+.machine-tailnet {
+  align-content: start;
+  min-height: 158px;
 }
 .machine-way-head {
   display: flex;

@@ -1961,6 +1961,9 @@ svg {
     z-index: 45;
     box-shadow: var(--shadow-lg);
   }
+  .explorer-room {
+    display: none;
+  }
   .explorer-overlay {
     display: block;
     position: fixed;

@@ -29,6 +29,8 @@ const props = withDefaults(
     section: SettingsSection;
     sessions?: Session[];
     workspaces?: Workspace[];
+    /** The first answers are still out: an empty list does not yet mean there is none. */
+    loading?: boolean;
   }>(),
   { sessions: () => [], workspaces: () => [] },
 );
@@ -145,6 +147,7 @@ function select(next: SettingsSection) {
           ref="profilesPage"
           embedded
           :profiles="profiles"
+          :loading="loading"
           @close="emit('back')"
           @changed="emit('changed', $event)"
           @accounts="select('accounts')"

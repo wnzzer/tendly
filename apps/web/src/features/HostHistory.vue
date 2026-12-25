@@ -38,7 +38,7 @@ const props = defineProps<{
   clockMaxMhz?: number;
   offNoted?: boolean;
 }>();
-const emit = defineEmits<{ openSession: [session: Session] }>();
+const emit = defineEmits<{ openSession: [session: Session]; settled: [] }>();
 const { t } = useI18n();
 const range = ref<RangeKey>("1h"),
   history = ref<HostHistory>(),
@@ -67,7 +67,8 @@ async function load() {
   timer = setTimeout(load, 60_000);
 }
 onMounted(() => {
-  void load();
+  // Answered or not, its height is known from here on.
+  void load().finally(() => emit("settled"));
 });
 onBeforeUnmount(() => {
   disposed = true;

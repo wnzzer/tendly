@@ -16,6 +16,7 @@ import {
   schedulerSaving,
   schedulerSettings,
   updateSchedulerSettings,
+  type SchedulerSettings,
 } from "./orchestrator";
 
 function saveWorkerLimit(event: Event, endpointId?: string) {
@@ -300,6 +301,8 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
     rootBusy.value = false;
   }
 }
+/** An older server leaves out what it cannot change. Until it has answered, the row holds its place. */
+const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || schedulerSettings.value[key] !== undefined;
 </script>
 
 <template>
@@ -333,7 +336,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
         <SlotStepper reserve />
       </div>
       <!-- Only where the server can change it: an older one keeps the limit it was built with. -->
-      <label v-if="schedulerSettings.native_chat_limit !== undefined" class="preference-row">
+      <label v-if="offered('native_chat_limit')" class="preference-row">
         <span>
           <strong>{{ t("Native process limit") }}</strong>
           <small>{{
@@ -349,7 +352,10 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           @change="saveNativeChatLimit"
         >
           <option
-            v-if="!NATIVE_CHAT_LIMITS.some(n => n === schedulerSettings.native_chat_limit)"
+            v-if="
+              schedulerSettings.native_chat_limit !== undefined &&
+              !NATIVE_CHAT_LIMITS.some(n => n === schedulerSettings.native_chat_limit)
+            "
             :value="schedulerSettings.native_chat_limit"
           >
             {{ schedulerSettings.native_chat_limit }}
@@ -359,7 +365,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           </option>
         </select>
       </label>
-      <label v-if="schedulerSettings.idle_stop_minutes !== undefined" class="preference-row">
+      <label v-if="offered('idle_stop_minutes')" class="preference-row">
         <span>
           <strong>{{ t("Put idle helpers to sleep") }}</strong>
           <small>{{
@@ -375,7 +381,10 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           @change="saveIdleStop"
         >
           <option
-            v-if="!IDLE_STOP_CHOICES.some(n => n === schedulerSettings.idle_stop_minutes)"
+            v-if="
+              schedulerSettings.idle_stop_minutes !== undefined &&
+              !IDLE_STOP_CHOICES.some(n => n === schedulerSettings.idle_stop_minutes)
+            "
             :value="schedulerSettings.idle_stop_minutes"
           >
             {{ idleStopLabel(schedulerSettings.idle_stop_minutes) }}
@@ -383,7 +392,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           <option v-for="n in IDLE_STOP_CHOICES" :key="n" :value="n">{{ idleStopLabel(n) }}</option>
         </select>
       </label>
-      <label v-if="schedulerSettings.review_max_tool_calls !== undefined" class="preference-row">
+      <label v-if="offered('review_max_tool_calls')" class="preference-row">
         <span>
           <strong>{{ t("Review tool-call limit") }}</strong>
           <small>{{ t("Maximum tool calls a reviewer may make in one round before it must conclude.") }}</small>
@@ -395,7 +404,10 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           @change="saveReviewToolCalls"
         >
           <option
-            v-if="!REVIEW_TOOL_CALL_CHOICES.some(n => n === schedulerSettings.review_max_tool_calls)"
+            v-if="
+              schedulerSettings.review_max_tool_calls !== undefined &&
+              !REVIEW_TOOL_CALL_CHOICES.some(n => n === schedulerSettings.review_max_tool_calls)
+            "
             :value="schedulerSettings.review_max_tool_calls"
           >
             {{ schedulerSettings.review_max_tool_calls }}
@@ -405,7 +417,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           </option>
         </select>
       </label>
-      <label v-if="schedulerSettings.review_max_duration_secs !== undefined" class="preference-row">
+      <label v-if="offered('review_max_duration_secs')" class="preference-row">
         <span>
           <strong>{{ t("Review duration limit") }}</strong>
           <small>{{ t("Maximum wall-clock time a review round may run before timing out without a verdict.") }}</small>
@@ -417,7 +429,10 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           @change="saveReviewDuration"
         >
           <option
-            v-if="!REVIEW_DURATION_CHOICES.some(n => n === schedulerSettings.review_max_duration_secs)"
+            v-if="
+              schedulerSettings.review_max_duration_secs !== undefined &&
+              !REVIEW_DURATION_CHOICES.some(n => n === schedulerSettings.review_max_duration_secs)
+            "
             :value="schedulerSettings.review_max_duration_secs"
           >
             {{ reviewDurationLabel(schedulerSettings.review_max_duration_secs) }}
@@ -425,7 +440,7 @@ async function changeRoots(change: () => Promise<HostRoots>, clear = false) {
           <option v-for="n in REVIEW_DURATION_CHOICES" :key="n" :value="n">{{ reviewDurationLabel(n) }}</option>
         </select>
       </label>
-      <label v-if="schedulerSettings.account_soft_limit !== undefined" class="preference-row">
+      <label v-if="offered('account_soft_limit')" class="preference-row">
         <span>
           <strong>{{ t("Maximum per subscription account") }}</strong>
           <small>{{

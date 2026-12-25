@@ -13,6 +13,7 @@ import type {
 import Canvas from "./components/Canvas.vue";
 import { createDefaultLayoutDocument, flattenPanes } from "./layout/layout-engine";
 import WorkspaceSidebar from "./features/WorkspaceSidebar.vue";
+import { readSidebarHead } from "./features/sidebar-head";
 import WorkspacePane from "./features/WorkspacePane.vue";
 import FileExplorer from "./features/FileExplorer.vue";
 import LoadHistoryDialog from "./features/LoadHistoryDialog.vue";
@@ -262,8 +263,25 @@ const page = computed(() =>
     ? route.name
     : undefined,
 );
+/**
+ * Until the first answers are in: whether to hold the room of what only a page
+ * with workspaces shows, so nothing on show moves when they arrive. A browser
+ * that last saw none (sidebar-head.ts) holds nothing.
+ */
+const hadWorkspaces =
+  readSidebarHead(typeof window === "undefined" ? undefined : window.localStorage)?.search !== false;
+const roomHeld = computed(() => loading.value && !workspaces.value.length && hadWorkspaces);
 /** The file panel belongs to the canvas: Settings (and Usage inside it) take the room, and the canvas gets it back. */
 const explorerShown = computed(() => explorerOpen.value && !!explorerWorkspace.value && page.value !== "settings");
+/** Its room, from the first frame until its workspace is known, which takes a second answer. */
+const explorerRoom = computed(
+  () =>
+    loading.value &&
+    (workspaces.value.length > 0 || hadWorkspaces) &&
+    explorerOpen.value &&
+    !explorerWorkspace.value &&
+    page.value !== "settings",
+);
 const settingsRouteSection = computed(() => String(route.params.section ?? "preferences") as SettingsSection);
 // Session menus are teleported out of their tabs to the body, so a page over
 // the canvas cannot cover them; the body says a page is open and they step aside.
@@ -1881,7 +1899,7 @@ onUnmounted(() => {
     :class="[
       'app-shell',
       {
-        'explorer-hidden': !explorerShown,
+        'explorer-hidden': !explorerShown && !explorerRoom,
         'sidebar-collapsed': sidebarCollapsed,
         'is-mobile': mobile,
       },
@@ -1996,7 +2014,7 @@ onUnmounted(() => {
           <Icon name="search" :size="14" /><span>{{ t("Search…") }}</span
           ><kbd>{{ hint("palette") }}</kbd>
         </button>
-        <div v-if="workspaces.length" class="new-session-split">
+        <div v-if="workspaces.length || roomHeld" class="new-session-split">
           <button
             class="secondary-button new-session-top"
             :disabled="!contextWorkspace || quickBusy"
@@ -2068,7 +2086,7 @@ onUnmounted(() => {
           <Icon name="settings" />
         </button>
         <button
-          v-if="workspaces.length && page !== 'settings'"
+          v-if="(workspaces.length || roomHeld) && page !== 'settings'"
           :class="['icon-button', { selected: explorerOpen }]"
           :aria-pressed="explorerOpen"
           :aria-label="t(explorerOpen ? 'Collapse file panel' : 'Expand file panel')"
@@ -2351,6 +2369,7 @@ onUnmounted(() => {
           :section="settingsRouteSection"
           @back="leavePage"
           @navigate="section => router.replace({ name: 'settings', params: { section } })"
+          :loading="loading"
           @changed="refreshProfiles"
           @open-session="openSession"
         />
@@ -2391,6 +2410,7 @@ onUnmounted(() => {
         :aria-label="t('Close file explorer')"
         @click="explorerOpen = false"
       />
+      <aside v-else-if="explorerRoom" class="explorer-panel explorer-room" aria-hidden="true" />
       <aside v-if="explorerShown && explorerWorkspace" class="explorer-panel">
         <div class="explorer-workspace-control">
           <label
@@ -2476,7 +2496,10 @@ onUnmounted(() => {
           @switched="branchSwitched(contextWorkspace.id)"
           @changed="branchSwitched(contextWorkspace.id)"
         /><template v-else-if="currentGitKnown">{{ t("Git unavailable") }}</template></span
-      ><button v-if="(page || focusedPane?.kind !== 'orchestrator') && contextWorkspace" @click="openChanges()">
+      ><button
+        v-if="(page || focusedPane?.kind !== 'orchestrator') && contextWorkspace && currentGitKnown"
+        @click="openChanges()"
+      >
         {{
           currentGitAvailable
             ? t(currentGit.files.length === 1 ? "{count} change" : "{count} changes", {

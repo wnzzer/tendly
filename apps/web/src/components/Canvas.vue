@@ -217,6 +217,10 @@ async function close(id: string) {
     const next = sibling ?? previous ?? remaining[0];
     selected.value = next?.id ?? null;
     if (next) selectPane(next);
+    // The button that closed it is gone with its tab: the focus goes to the tab now shown.
+    await nextTick();
+    if (next && (!document.activeElement || document.activeElement === document.body))
+      document.getElementById(`dock-tab-${next.id}`)?.focus({ preventScroll: true });
   }
 }
 async function maximize(id: string) {

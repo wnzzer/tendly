@@ -14,6 +14,19 @@ export function returnFocusToDialog(before?: HTMLElement | null): boolean {
   return true;
 }
 
+/** Hands the focus back to what opened a dialog, once that dialog is gone. An
+ * item of a menu that closed on the click cannot take it: the button that shows
+ * the menu does. What has the focus by then on purpose keeps it. */
+export function returnFocusToOpener(opener: HTMLElement | null | undefined) {
+  const held = () => !!document.activeElement && document.activeElement !== document.body;
+  if (held() || !opener) return;
+  if (opener.isConnected) {
+    opener.focus({ preventScroll: true });
+    if (!held()) opener.closest("details")?.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
+  }
+  if (!held()) returnFocusToDialog();
+}
+
 const FIELDS = ["input", "textarea", "select"]
   .map(tag => `.dialog-content ${tag}:not([disabled]):not([readonly]):not([tabindex="-1"])`)
   .join(", ");

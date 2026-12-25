@@ -2,7 +2,7 @@
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
-import { initialDialogFocus, returnFocusToDialog } from "./dialog-focus";
+import { initialDialogFocus, returnFocusToDialog, returnFocusToOpener } from "./dialog-focus";
 import { cancelConfirmBarIn } from "./confirm-bar";
 import { isComposingKey } from "./ime";
 const { t } = useI18n();
@@ -71,7 +71,7 @@ onMounted(() => {
   if (dialog.value) initialDialogFocus(dialog.value)?.focus();
 });
 onUnmounted(() => {
-  if (!props.embedded) previousFocus?.focus();
+  if (!props.embedded) returnFocusToOpener(previousFocus);
 });
 </script>
 <template>

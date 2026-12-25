@@ -1648,12 +1648,28 @@ async function confirmHandoff() {
 const repoState = ref<{ current?: string | null; branches: string[] }>();
 const branchMenu = ref<InstanceType<typeof ChatBranchChip>>(),
   branchConfirm = ref("");
+const repoAsked = ref(false);
+/** The chips are drawn once, where they will stay: the branch comes first in the
+ * row, and only its answer says whether there is one. No longer than this. */
+const CHIPS_WAIT = 5000;
+const chipsWaited = ref(false);
+const chipsHeld = computed(
+  () =>
+    mounted.value && !isPreview.value && !chipsWaited.value && (loading.value || !(repoAsked.value || orchestrator)),
+);
+let chipsTimer: ReturnType<typeof setTimeout> | undefined;
+onMounted(() => {
+  chipsTimer = setTimeout(() => (chipsWaited.value = true), CHIPS_WAIT);
+});
+onBeforeUnmount(() => clearTimeout(chipsTimer));
 async function loadRepo() {
   if (orchestrator) return;
   try {
     repoState.value = await request(`${workspacePath(props.session.workspace_id)}/git/branches`);
   } catch {
     repoState.value = undefined;
+  } finally {
+    repoAsked.value = true;
   }
 }
 // After mount, never while rendering: a pane that is only drawn -- a preview,
@@ -4340,7 +4356,7 @@ function keydown(event: KeyboardEvent) {
           >
             <Icon name="plus" :size="18" />
           </button>
-          <div ref="chipStrip" class="chat-chip-strip">
+          <div ref="chipStrip" :class="['chat-chip-strip', { held: chipsHeld }]">
             <BrainTargetChip
               v-if="orchestrator && !isPreview"
               :targets="composerTargets"
@@ -7073,6 +7089,9 @@ function keydown(event: KeyboardEvent) {
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   padding: 2px 0;
+}
+.chat-chip-strip.held {
+  visibility: hidden;
 }
 .chat-chip-strip::-webkit-scrollbar {
   display: none;

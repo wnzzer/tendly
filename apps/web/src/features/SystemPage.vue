@@ -84,6 +84,8 @@ interface CpuFrequency {
   mhz: number | null;
   max_mhz: number | null;
 }
+/** The trends have answered, so what is below them can be placed. */
+const trendsSettled = ref(false);
 const props = defineProps<{ sessions: Session[]; embedded?: boolean }>();
 const emit = defineEmits<{ back: []; openSession: [session: Session] }>();
 const { t } = useI18n();
@@ -404,10 +406,12 @@ const subtitle = computed(() => {
           :cores="detail.cpu.count"
           :fan-max-rpm="fanMax"
           :clock-max-mhz="clockMax"
+          @settled="trendsSettled = true"
           @open-session="emit('openSession', $event)"
         />
 
-        <div class="system-grid">
+        <!-- After the trends, whose height is not known before they answer. -->
+        <div v-if="trendsSettled" class="system-grid">
           <section class="system-card">
             <h2>{{ t("CPU cores") }}</h2>
             <div class="cores">

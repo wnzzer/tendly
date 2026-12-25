@@ -44,6 +44,7 @@ import LeavingRows from "./LeavingRows.vue";
 import Icon from "./Icon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import ModelPicker from "./ModelPicker.vue";
+import Skeleton from "./Skeleton.vue";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
 import ProfileCopyDialog from "./ProfileCopyDialog.vue";
@@ -65,7 +66,9 @@ import {
   type KeyMode,
 } from "./profile-form";
 const { t } = useI18n();
-const props = defineProps<{ profiles: EndpointProfile[]; embedded?: boolean }>();
+const props = defineProps<{ profiles: EndpointProfile[]; embedded?: boolean; loading?: boolean }>();
+/** Not known yet: the form for a first profile would give way to a saved one. */
+const awaiting = computed(() => props.loading === true && !props.profiles.length);
 const embedded = computed(() => props.embedded === true);
 const emit = defineEmits<{ close: []; changed: [profile?: EndpointProfile]; accounts: [] }>();
 // The settings shell owns the outer close, so it needs this page's unsaved guard.
@@ -1155,10 +1158,11 @@ onBeforeUnmount(() => {
               />
             </div>
           </LeavingRows>
-          <p v-if="!profiles.length" class="small-empty">
+          <Skeleton v-if="awaiting" kind="rows" :count="2" />
+          <p v-if="!profiles.length && !awaiting" class="small-empty">
             {{ t("No profiles yet. A session needs one: link a host sign-in or add an endpoint.") }}
           </p>
-          <p v-if="embedded" class="small-empty profiles-accounts-hint">
+          <p v-if="embedded && !awaiting" class="small-empty profiles-accounts-hint">
             {{ t("Already signed in to Claude Code or Codex on this host?") }}
             <button type="button" class="profiles-accounts-link" @click="requestLeave(() => emit('accounts'))">
               {{ t("Link it in Official accounts") }} →
@@ -1209,8 +1213,9 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+          <Skeleton v-if="awaiting" :count="6" />
           <form
-            v-if="formVisible"
+            v-else-if="formVisible"
             ref="formElement"
             :class="['form-stack', 'profile-form', { embedded }]"
             @submit.prevent="editing ? flush() : create()"
